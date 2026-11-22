@@ -11,6 +11,8 @@ oc_peek answers *what exactly happened here?*
         --turns N | --since 10m        the 'recent' shortcuts when an index is not needed (units s/m/h/d)
         --tools none|names|io          how tool parts render inside a window (default io for --at; names otherwise)
         --crop N (default 4000) | --full   per-part crop in windows
+    oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z
+                                       exact recorded relay: wait in the foreground for its reply and live disposition
 
 The message index is the 0-based position in GET /api/session/{id}/message, oldest first — append-only, so it is a
 stable pin: grep to find, window to read (the node.search → node.read(offset, limit) pattern). Every message type shows:
@@ -37,17 +39,21 @@ import json
 import re
 import sys
 import time
+from datetime import datetime, timedelta
 
-from oc_backend import is_claude_handle
+from oc_backend import EXIT_RUNNING, is_claude_handle
 from oc_claude_view import inventory as claude_inventory
 from oc_claude_view import is_claude_id, phase_note, resolve_claude_session
 from oc_claude_view import archived_sessions, conversation, CopyUnavailable
-from oc_client import tool_output_text
+from oc_client import msg_tools, tool_output_text
 from oc_common import (
+    AP_RE,
     Workflowy,
+    WorkflowyHTTP,
     claude_live_checker,
     row_backend,
     row_session_id,
+    extract_yaml_block,
     hms,
     model_ref_str,
     match_session_id,
@@ -57,12 +63,14 @@ from oc_common import (
     msg_tokens,
     msg_type,
     newest_live_row,
+    note_json,
     oc_messages,
     oc_sessions,
     oc_status,
     pick_workers,
     registry_rows,
     resolve_sid_prefix,
+    run_bounded,
     sessions_by_id,
     who,
 )
@@ -70,6 +78,215 @@ from oc_common import (
 RULE = "=" * 96
 THIN = "-" * 96
 WS = re.compile(r"\s+")
+STEER_HEADER = re.compile(r"(?m)^\*Sent by oc_steer\.py · steer to the Conductor · session "
+                          r"`(?P<sid>(?:ses_|cc-)[\w-]+)` · status at send: \*\*[^\n]*?\*\* · (?P<delivery>[^\n]+)\*$")
+STEER_ID = re.compile(r"\b(?:msg_[A-Za-z0-9]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
+                      re.I)
+RELAY_FROM = re.compile(r"(?m)^Relay from: +((?:ses_|cc-)[A-Za-z0-9_-]+)[ \t]*$")
+DECISION_NAME = re.compile(r"^(?:\[name: [^]]+\]\s*)?(?:\[ap:[A-Za-z0-9]+\]\s*)?[^\w]*DECISION\b"
+                           r"|(?<!\S)#prog-decision(?:--[\w-]+)?(?=\s|$)")
+
+
+def utc_deadline(value: str) -> datetime:
+    """The same absolute UTC deadline stated in the steer, not a new duration from each read."""
+    if value.endswith(" UTC"):
+        value = value.removesuffix(" UTC") + "+00:00"
+    try:
+        deadline = datetime.fromisoformat(value)
+        if deadline.utcoffset() == timedelta(0):
+            return deadline
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("use an absolute UTC deadline, e.g. 2026-11-22T12:50:00Z")
+
+
+async def _live_note(wf, handle: str) -> tuple[str, str]:
+    # Do not silently promote an archived record to a live disposition.
+    raw = await wf.read_note_text(handle)
+    name, _, body = raw.partition("\n")
+    if not name or (note_json(raw) or {}).get("error") or "ARCHIVED NODE" in name:
+        raise RuntimeError(f"could not read {handle} live: {name or 'no note returned'}")
+    return name, body
+
+
+def _steer_input(note: str) -> tuple[str, str, str, str | None]:
+    # Only the send header can supply the session and message ID, never a quote in the steer's body.
+    _, _, tail = note.lstrip("\n").partition("\n\n")
+    header, _, message = tail.partition("\n\n")
+    m = STEER_HEADER.match(header)
+    if not m or not (mid := STEER_ID.search(m["delivery"])):
+        raise ValueError("the Steer AP has no recorded Conductor session and native message ID")
+    relay = RELAY_FROM.search(message)
+    return m["sid"], mid[0], m["delivery"], relay[1] if relay else None
+
+
+def _after_steer(sid: str, mid: str) -> list[dict] | None:
+    if not is_claude_handle(sid):
+        from oc_ask import opencode_after
+        return opencode_after(sid, mid)[0]
+    from oc_claude_view import messages
+    history = messages(sid)
+    found = next((i for i, m in enumerate(history) if m["id"] == mid and msg_type(m) == "user"), None)
+    return history[found + 1:] if found is not None else None
+
+
+def _captured_decisions(window: list[dict]) -> set[str]:
+    """Legacy replies can cite a Decision the Conductor captured in this input's own window."""
+    handles = set()
+    for m in window:
+        for tool in msg_tools(m):
+            args = tool["input"]
+            params = args.get("params") if isinstance(args, dict) else None
+            if (not isinstance(params, dict) or args.get("verb") != "point.capture"
+                    or tool["status"] != "completed" or not DECISION_NAME.search(str(params.get("name") or ""))):
+                continue
+            ack = note_json(tool["output"]) or {}
+            ap = ack.get("ap_id") or (ack.get("detail") or {}).get("ap_id")
+            if ack.get("success") and isinstance(ap, str) and AP_RE.fullmatch(ap):
+                handles.add(ap)
+    return handles
+
+
+async def _steer_disposition(wf, program: str, steer: str, mid: str, relay: str | None, after: list[dict],
+                             *, quick: bool, claude: bool) -> tuple[bool, str, str, str]:
+    """(linked pair?, chat reply, live record, read gap). Unlinked chat is only cutoff evidence."""
+    from oc_ask import cut_window
+    window, _ = cut_window(after)
+
+    def cites(text: str) -> bool:
+        return steer.casefold() in text.casefold() or any(
+            re.search(rf"(?<![\w-]){re.escape(key)}(?![\w-])", text) for key in (mid, relay) if key)
+
+    replies = [(i < len(window), msg_text(m)) for i, m in enumerate(after)
+               if msg_type(m) == "assistant" and (claude or m.get("finish") or (m.get("time") or {}).get("completed"))
+               and msg_text(m).strip()]
+    # Consider a completed assistant step, not the session's idle state: a Conductor can have background work.
+    links = [(own, reply, [m[0] for m in AP_RE.finditer(reply)]) for own, reply in replies]
+    captured = _captured_decisions(window)
+    candidates = dict.fromkeys(sorted(captured) + [
+        h for own, reply, hs in links if own or cites(reply) for h in hs if h not in (program, steer)
+    ])
+    seen_reply = next((r for own, r, hs in reversed(links)
+                       if cites(r) or (own and (hs or "quick_state.record" in r))), "")
+    record, gap = "", ""
+
+    if quick:
+        _, root = await _live_note(wf, program)
+        state = (extract_yaml_block(root, "quick_state") or {}).get("quick_state") or {}
+        line = state.get("record") if isinstance(state, dict) else None
+        if isinstance(line, str) and cites(line):
+            record = f"quick_state.record · {program}\n{line}"
+            for own, reply, hs in links:
+                if (own or cites(reply)) and (program in hs or "quick_state.record" in reply):
+                    return True, reply, record, ""
+
+    async def decisions(handles):
+        nonlocal record, gap
+        for handle in handles:
+            try:
+                name, body = await _live_note(wf, handle)
+            except (RuntimeError, OSError) as e:
+                gap = str(e).splitlines()[0]
+                continue
+            if not DECISION_NAME.search(name) or not body.strip():
+                continue
+            linked = cites(body)
+            if not linked and (relay or handle not in captured):
+                continue
+            decision = f"DECISION · {handle}\n" + body.rstrip("\n")
+            for own, reply, hs in links:
+                if handle in hs and (own or linked):
+                    return True, reply, decision, ""
+            if not record:
+                record = decision
+        return None
+
+    if pair := await decisions(candidates):
+        return pair
+    if relay and not record:
+        # An acceptance can be written before the chat reply, even outside the Conductor's current tool window.
+        # Search just this unique relay witness in the program's DECISIONs; read any hit live before using it.
+        hits = await wf.call("node", "search", {"root_handle": program, "name_filter": "DECISION",
+                                               "query": relay, "case_sensitive": True, "context_lines": 0})
+        if error := (note_json(hits) or {}).get("error"):
+            gap = str(error)
+        found = [m[0] for line in hits.splitlines() if line.startswith("Matched ")
+                 and (m := AP_RE.search(line)) and m[0] not in candidates]
+        if pair := await decisions(dict.fromkeys(found)):
+            return pair
+    return False, seen_reply, record, gap
+
+
+# @beacon[
+#   id=oc-peek@wait_steer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Foreground wait on one recorded Conductor steer until its original UTC cutoff. Follow the native input ID, return the matching chat reply and live DECISION or quick state record, and report any partial evidence at cutoff without resending or choosing a launcher.,
+# ]
+def wait_steer(program: str, steer: str, deadline: datetime, *, clock=time.monotonic, wall=time.time,
+               sleep=time.sleep, out=print) -> int:
+    """Read only. The deadline bounds history and Workflowy I/O as well as sleeps; evidence seen late is not an answer."""
+    from oc_ask import POLL
+    cutoff = clock() + deadline.timestamp() - wall()
+    until = deadline.isoformat().replace("+00:00", "Z")
+    delivery, reply, record, gap = "record not read before cutoff", "", "", ""
+    sid = mid = relay = quick = None
+
+    async def start():
+        async with WorkflowyHTTP() as wf:
+            _, text = await _live_note(wf, steer)
+            return text
+
+    async def inspect(after):
+        nonlocal quick
+        async with WorkflowyHTTP() as wf:
+            if quick is None:
+                _, root = await _live_note(wf, program)
+                quick = bool(extract_yaml_block(root, "quick_state"))
+            return await _steer_disposition(wf, program, steer, mid, relay, after,
+                                             quick=quick, claude=is_claude_handle(sid))
+
+    async def history():
+        return await asyncio.to_thread(_after_steer, sid, mid)
+
+    while (remaining := cutoff - clock()) > 0:
+        try:
+            if sid is None:
+                text = run_bounded(start, remaining)
+                try:
+                    sid, mid, delivery, relay = _steer_input(text)
+                except ValueError as e:
+                    out(f"Cannot follow {steer}: {e}. Nothing was sent.")
+                    return 1
+            if (remaining := cutoff - clock()) <= 0:
+                break
+            after = run_bounded(history, remaining)
+            if after is not None:
+                delivery = "delivered; exact input is in the Conductor's conversation"
+                if (remaining := cutoff - clock()) <= 0:
+                    break
+                complete, said, saved, gap = run_bounded(lambda: inspect(after), remaining)
+                if clock() >= cutoff:
+                    break
+                if complete:
+                    out(f"Answer to {steer} · {sid} · {mid} (before {until})")
+                    out(f"Conductor reply:\n{said}\n\n{saved}")
+                    return 0
+                reply, record = said or reply, saved or record
+        except Exception as e:  # A read gap says nothing about the Conductor's judgment.
+            gap = str(e).splitlines()[0] if str(e) else type(e).__name__
+        if (remaining := cutoff - clock()) > 0:
+            sleep(min(POLL, remaining))
+
+    out(f"No complete answer observed for {steer} by {until}.")
+    out(f"Delivery: {delivery}" + (f" · {sid} · {mid}" if sid else ""))
+    if reply:
+        out(f"Reply evidence (not a complete answer):\n{reply}")
+    if record:
+        out(f"Live disposition read before cutoff:\n{record}")
+    if gap:
+        out(f"Last read gap: {gap}")
+    return EXIT_RUNNING
 
 
 # ----------------------------------------------------------------------------- session selection
@@ -420,7 +637,17 @@ def main() -> None:
     ap.add_argument("--tools", choices=["none", "names", "io"], help="tool parts in windows (default: io for --at, names otherwise)")
     ap.add_argument("--crop", type=int, default=4000, help="per-part crop in windows (default 4000 chars)")
     ap.add_argument("--full", action="store_true", help="no cropping")
+    ap.add_argument("--wait-steer", metavar="STEER_AP", help="foreground wait for the reply to this recorded Conductor steer "
+                    "and its live DECISION or quick_state.record (give its program and --deadline); never sends")
+    ap.add_argument("--deadline", type=utc_deadline, help="with --wait-steer: the original absolute UTC deadline")
     args = ap.parse_args()
+    if args.wait_steer is not None or args.deadline is not None:
+        if not args.program or not args.wait_steer or args.deadline is None:
+            ap.error("--wait-steer needs the program root, the recorded Steer AP and --deadline")
+        if args.worker or args.sid or args.index or any(v is not None for v in
+                                                       (args.grep, args.at, args.turns, args.since)):
+            ap.error("--wait-steer follows the recorded Conductor; omit other peek selectors and modes")
+        sys.exit(wait_steer(args.program, args.wait_steer, args.deadline))
     if not args.program and not args.sid:
         ap.error("give a program handle or --sid")
     sys.exit(asyncio.run(run(args)))

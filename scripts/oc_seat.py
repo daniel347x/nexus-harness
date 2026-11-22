@@ -81,6 +81,9 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              sent the one worker line: read the Primary Worker Clause, then
                                                              the socket. How a Conductor starts every program worker (never
                                                              the subagent tool). anthropic/* → Claude Code on Max (cc-…)
+  report  --receipt "[ap:R]" --title T --human-file F --report-file F
+                                                           → write a Manager fork's human child and receipt, then
+                                                             print its final message for the doorbell
   socket  "[ap:S]"                                         → every session ever started on that socket, busy or idle, newest
                                                              first, OpenCode and Claude (a resumed quick-program
                                                              Conductor's reconciliation)
@@ -2388,6 +2391,62 @@ def drop_fork_receipt(receipt: str) -> None:
               "it stays empty", flush=True)
 
 
+# @beacon[
+#   id=oc-seat@cmd_report,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Finish either kind of Manager fork in one call: capture the human child with its backlink, append the linked report below the existing receipt stub, and print the final message only after both writes are acknowledged. The doorbell still reads that final message.,
+# ]
+def cmd_report(a: argparse.Namespace) -> int:
+    """Write the two fork records in order. A failed append names the existing child for repair, never recaptures it."""
+    try:
+        human = Path(a.human_file).read_text(encoding="utf-8-sig").strip("\n")
+        report = Path(a.report_file).read_text(encoding="utf-8-sig").strip("\n")
+    except (OSError, UnicodeError) as e:
+        raise SystemExit(f"Could not read report inputs: {e}") from None
+    if not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", a.receipt):
+        raise SystemExit("Pass the receipt's AP-ID, for example --receipt '[ap:ABC123]'.")
+    link = re.compile(r"^For the human →[ \t]*$", re.M)
+    if not human.strip() or not report.startswith("ROUTE:") or len(link.findall(report)) != 1:
+        raise SystemExit("Give a human account and a report starting with ROUTE: and containing one blank "
+                         "'For the human →' line.")
+
+    child = None
+
+    async def save() -> str:
+        nonlocal child
+        async with WorkflowyHTTP() as wf:
+            captured = await wf.call("anchor", "point.capture", {
+                "parent_handle": a.receipt, "name": f"🗣️ For the human · {a.title}", "tags": ["prog-human"],
+                "ap_id": "auto", "content": f"{human}\n\nFull record → {a.receipt}",
+            })
+            ack = note_json(captured) or {}
+            ap = (ack.get("detail") or {}).get("ap_id") or ack.get("ap_id")
+            if ack.get("success") is not True or not isinstance(ap, str) or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", ap):
+                raise RuntimeError(f"child capture was not confirmed: {captured}")
+            child = ap
+            body = link.sub(f"For the human → {child}", report)
+            appended = await wf.call("node", "append_note", {
+                "node_handle": a.receipt, "text": body, "separator": "\n\n",
+            })
+            if not (note_json(appended) or {}).get("success"):
+                raise RuntimeError(f"receipt append was not confirmed: {appended}")
+            return body
+
+    try:
+        body = asyncio.run(save())
+    except Exception as e:  # Workflowy recovers its own invocations; do not repeat either write here.
+        print(f"Report not confirmed for {a.receipt}: {e}", file=sys.stderr)
+        if child:
+            print(f"Human child {child} is already saved. Read the receipt before repairing its append; "
+                  "reuse that child, do not capture another.", file=sys.stderr)
+        else:
+            print("Read the receipt's children before retrying an uncertain capture.", file=sys.stderr)
+        return 1
+    print(f"{a.receipt}\n{body}")
+    return 0
+
+
 PLAN_THEN_READ = (
     "**Plan your reading, then read.** Every reply you make re-reads this whole conversation, so the expensive thing "
     "here is a round trip, not a read, and thinking costs less than either. Before your next tool call, write your "
@@ -2407,7 +2466,7 @@ PLAN_THEN_READ = (
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless fork doctrine (native tools, helpers, overlap routing, receipts, allocator seed and Purpose duties) whose starters append the fixed reads its call gathered (oc_fork_packet); forklifts plan then read, and write and launch a quick job in one call. Relays use only the clause's three asks and end with its close line. A reported STEERED, WAITING or ASK DAN route is a clean outcome relayed in plain words. Fork results and forklift receipts point to a For the human child for verbatim relay; fork booms use their own output. Results stay local and pre-created receipts are filled, not duplicated; only full programs get Board rows. Under the auto doorbell a forklift's report ends with its RING line (NOW or AT END), chosen by what Dan should hear before the program finishes.,
+#   comment=Shared socketless fork doctrine: overlap routing, native tools, fixed reads, allocator seed and Purpose. Forklifts write and launch a quick job in one call. Relays use only the clause's three asks and its close line. Both fork tails use seat report for the human child, receipt append and final message; a fork boom keeps its byte-exact output. The final message starts with the receipt AP and ROUTE, and an auto forklift's RING line is last. Only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2416,13 +2475,12 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome,
     and whatever its route leaves one local receipt AP. `receipt` is that AP when the call pre-created it
-    (fork_receipt): the fork fills it in below its stub line rather than replacing it; None keeps create-your-own.
+    (fork_receipt): seat report appends below its stub rather than replacing it; None keeps create-your-own.
     Both kinds' final messages share one first-lines order: the AP-ID, the clause's ROUTE line and comparison, then
     the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. A relay uses only
-    the clause's three asks and ends with its close line. Results point to
-    their For the human child rather than restating it; a fork boom uses its own output. A forklift copies its
-    receipt report word for word into its final message; under the auto bell that report ends with its RING line
-    (ring_choice reads it). Quick cards replace
+    the clause's three asks and ends with its close line. Seat report creates the human child and prints the
+    linked report verbatim as the final message; a fork boom keeps its own byte-exact output. Under the auto bell
+    a forklift's report ends with its RING line (ring_choice reads it). Quick cards replace
     Board rows. Helpers try Go, Ollama, Command Code and Open Design before OpenRouter on outages only;
     the named company-facing exception stays unchanged.
     This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged.
@@ -2436,10 +2494,12 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
                 .replace("Leave the Agent and SendMessage tools unused", "Leave the `subagent` tool unused (never for program work)")
                 .replace("Bash `timeout` 300000", "the `shell` tool, `timeout: 300000`")
                 .replace("in one Bash call", "in one `shell` call")
+                .replace("In one Bash call", "In one `shell` call")
                 .replace("one `node.edit` search/replace", "one `workflowy_node` (`verb: edit`) search/replace")
-                .replace("(`node.append_note`, then `node.edit`)", "(`workflowy_node`, `verb: append_note`, then `edit`)")
+                .replace("`node.append_note`", "`workflowy_node` (`verb: append_note`)")
                 + " Use the tools you actually have: `workflowy_node` (`verb: read`/`edit`) and `workflowy_anchor` "
-                  "(`verb: point.capture`, with `ap_id: auto`). Long waits use `shell` with `background: true`; "
+                  "(`verb: point.capture`, with `ap_id: auto`). Except for the clause's foreground relay wait, "
+                  "long waits use `shell` with `background: true`; "
                   "the completion notification is the doorbell, never a native subagent for program work.")
     ring_on = bell
     bell = {
@@ -2509,9 +2569,17 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "The same goes for every other background task the Manager started (its timers, doorbells, other fork "
             "calls): a notice in your copy may mark them stopped, because they run in the Manager's process, not "
          "yours. They are the Manager's to track: don't report them as stopped, and never re-arm them.")
-    made = ("the local Anchor Point this call already made for it in this session's Dock: keep its one stub line, "
-            "write below it (`node.append_note`, then `node.edit`) and never create another in its place")
-    first = f", {receipt}," if receipt else ","
+    made = "the local Anchor Point this call already made in this session's Dock; do not create another"
+    target = receipt or "[ap:RECEIPT]"
+    report_call = (
+        "In one Bash call, write both UTF-8 files in project scratch and run "
+        f'`oc.sh seat report --receipt "{target}" --title "‹title›" '
+        '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
+        "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
+        "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
+        "filled in. End with exactly the command's output, under 20,000 characters: the receipt's AP-ID first, "
+        "then the report starting with ROUTE. The doorbell prints that message. "
+    )
     if not forklift:
         return native(head + (
             " Your job is what was asked for just before that call: Dan's request as the conversation up to and including "
@@ -2527,13 +2595,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             f"{PLAN_THEN_READ} Where the rules speak of your socket, this message replaces it: your prompt is that "
             "request, and there is no note to read first; write your result, and any PARTIAL, "
             + (f"into {receipt} (`🍴 Result · {title}`), {made}; " if receipt else
-               f"to a local Anchor Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`); ")
-            + "Anchor Points are encouraged, consolidated there. The account for Dan is that note's one child, never a "
-            f"section of it: create `🗣️ For the human · {title}` beneath it (`point.capture`, `tags: ['prog-human']`, "
-            "`ap_id: auto`), short and standing alone (what you did or found, and anything he must decide), ending "
-            "`Full record → ` and the result's AP-ID; the result note then opens, below any stub line, with "
-            "`For the human → ` and that child's AP-ID (a fork boom writes no such child: its result is the boom's "
-            "own output); "
+               f"to a local Anchor Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`), "
+               f"creating its stub first: `{fork_receipt_stub(title, sid, False)}`; ")
+            + "Anchor Points are encouraged, consolidated there. "
             "your helpers' sockets go in this session's "
             f"Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they "
             "differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: "
@@ -2552,12 +2616,15 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "`quick-haiku55-high` is the exception for restricted/company-facing programs (e.g. rule:no_chinese, "
             "where no Chinese model may run there), and Dan may change the default or name a "
             f"different helper for a particular program. {cwd} is not your project: use absolute paths in "
-            "the repository the request names. Below that line the result Anchor Point holds the outcome (done, partial or failed), "
-            "what you did and found, the evidence, the files and commits, and anything the Manager must decide or do. "
-            f"End with a short final message, under 20,000 characters: its first line is the result's AP-ID{first} then "
-            "the clause's ROUTE line and one-sentence comparison, then "
-            f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then `For the human → ` and the child's AP-ID, then the outcome in a line; the account itself is not written again there. "
-            "The doorbell prints that message; the Manager reads that child, quotes it to Dan and gives him its handle."))
+            "the repository the request names. Your report file starts with the clause's ROUTE line and one-sentence "
+            f"comparison, then `Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then a line containing "
+            "only `For the human →`, then the outcome (done, partial or failed), evidence, files and commits, and "
+            "anything the Manager must decide or do. The separate human file is short and stands alone: what you did "
+            "or found, and anything Dan must decide. "
+            + report_call +
+            "The Manager quotes and links the child to Dan. A fork boom instead appends the boom's own final output "
+            "byte for byte (`node.append_note` with `text_file`), with no human child; end with its Result AP-ID, "
+            "ROUTE, Worker line and outcome in a line."))
     return native(head + (
          "\n\nYou are now the Manager's FORKLIFT: a quick worker that prepares and launches, for the Manager, the one "
         "program asked for just before that call, as the conversation up to and including that call states it "
@@ -2639,24 +2706,20 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "where no Chinese model may run there), and Dan may change the default or name a "
          f"different helper for a particular program. {cwd} is not your project.\n\nAt the end, whatever your "
         "route (launched, PROCEED or PROCEED+NOTE, STEERED, WAITING, ASK DAN, refused or blocked), write your receipt"
-        + (f" into {receipt} (`🚜 Forklift · {title}`), {made}. Below that stub, its `Created by forklift` line, it "
-           "holds your report: " if receipt else
-           f": one local Anchor Point in this session's Dock, `🚜 Forklift · {title}` (`ap_id: auto`). After its "
-           "`Created by forklift` line it holds your report: ")
-        + "the clause's ROUTE line and one-sentence comparison, then "
-        f"`Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then `For the human → ` and the AP-ID of the receipt's one child (below), then the "
+         + (f" into {receipt} (`🚜 Forklift · {title}`), {made}. " if receipt else
+            f": one local Anchor Point in this session's Dock, `🚜 Forklift · {title}` (`ap_id: auto`), "
+            f"creating its stub first: `{fork_receipt_stub(title, sid, True)}`. ")
+         + "The report file starts with the clause's ROUTE line and one-sentence comparison, then "
+         f"`Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose paragraph, "
+         "then a line containing only `For the human →`, then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
         "Board row landed, every other Anchor Point you created, minor issues and the choices you made, or the steer "
         "receipt, named wait event or question for Dan"
         + (", and last your RING line (below)" if ring_on == "auto" else "")
-        + ". The account for Dan is the receipt's one child, never a "
-        f"section of it: `🗣️ For the human · {title}` beneath the receipt (`point.capture`, `tags: ['prog-human']`, "
-        "`ap_id: auto`, no `Created by` line), short and standing alone: what you launched or why you did not, the "
-        "choices you made for him, your answer to anything he asked you and anything he must decide, ending "
-        "`Full record → ` and the receipt's AP-ID. Create it first: the receipt and your final message carry its "
-        "AP-ID. Then end with your final message, whole and under 20,000 "
-        f"characters: its first line is the receipt's AP-ID{first} then that same report, copied from the receipt word for word and not written again. The doorbell prints that message; "
-        "the Manager reads the receipt and, for Dan, its child, which it quotes to him with its handle. STEERED, WAITING or ASK DAN with no launch ends "
+         + ". The separate human file is short and stands alone: what you launched or why you did not, the choices "
+         "you made for Dan, your answer to anything he asked and anything he must decide. "
+         + report_call +
+         "The Manager reads the receipt and quotes and links the child to Dan. STEERED, WAITING or ASK DAN with no launch ends "
         "cleanly; the Manager relays the outcome in one line without redoing your reconnaissance or discussing exit codes."
         + ring_line))
 
@@ -4944,6 +5007,12 @@ def main() -> int:
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
                    "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
     q.set_defaults(fn=cmd_quick)
+    r = sub.add_parser("report", help="save a Manager fork's human child and append its report, then print its final message")
+    r.add_argument("--receipt", required=True, help="the AP-ID of the fork's existing receipt or Result")
+    r.add_argument("--title", required=True, help="the fork's title (used for its human child's name)")
+    r.add_argument("--human-file", required=True, help="plain human account; the command adds the backlink")
+    r.add_argument("--report-file", required=True, help="report starting with ROUTE: and a standalone For the human → placeholder")
+    r.set_defaults(fn=cmd_report)
     d = sub.add_parser("dispatch", help="FRESH SEATS: start a program worker (or, with --lead, a lead seat with no seat "
                        "base) as a top-level session of its own for a CAST agent on a socket, and send it the one worker "
                        "line (read the Primary Worker Clause, then the socket). An anthropic/* agent runs on Claude Code "

@@ -207,6 +207,15 @@ FORK_PLAN_INTRO = ("For everything you read, the worker clause PLAN, THEN READ [
                    "and you make the reads yourself. ")
 PACKET_TEXT = "===== FIXED READS · fake =====\nFake live reads\n===== END OF FIXED READS ====="
 PACKET_LABEL = "fake · 81 B · ok 1 · cut — · missing —"
+PINNED_REPORT_CALL = (
+    "In one Bash call, write both UTF-8 files in project scratch and run "
+    '`oc.sh seat report --receipt "[ap:RECEIPT]" --title "‹title›" '
+    '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
+    "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
+    "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
+    "filled in. End with exactly the command's output, under 20,000 characters: the receipt's AP-ID first, "
+    "then the report starting with ROUTE. The doorbell prints that message. "
+)
 
 
 def note(*, forklift=False, bell="done"):
@@ -248,13 +257,12 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
                       f'Created by forklift "X" ({NEW}).', "your receipt is one of them and lists the others",
                       "Edit no other existing Anchor Point", "its one Board-row insert", "🚜 Forklift · X", "ap_id: auto",
                       "whatever your route", "STEERED, WAITING, ASK DAN, refused or blocked",
-                      "write your receipt and end at once", "its first line is the receipt's AP-ID",
-                      "the Manager reads the receipt"):
+                      "write your receipt and end at once", "the receipt's AP-ID first",
+                      "The Manager reads the receipt"):
             assert words in text
     else:
         for words in ("🍴 Result · X", "ap_id: auto", "Anchor Points are encouraged, consolidated there",
-                      "its first line is the result's AP-ID",
-                      "Manager reads that child, quotes it to Dan and gives him its handle"):
+                      "the receipt's AP-ID first", "The Manager quotes and links the child to Dan"):
             assert words in text
 
 
@@ -262,17 +270,16 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
 def test_both_kinds_lead_the_final_message_with_the_ap_id_then_route_then_the_worker_line(forklift):
     """One first-lines order for both kinds, as PARALLEL PROGRAMS puts ROUTE right after the first line: the AP-ID
     (a fork's 🍴 Result, a forklift's 🚜 receipt), the ROUTE line and comparison, the Worker line; a forklift's
-    Purpose follows that line, and its final message repeats the receipt's report after the AP-ID."""
+    Purpose follows that line. The shared command builds the final message from the report."""
     text = note(forklift=forklift)
+    assert "the receipt's AP-ID first, then the report starting with ROUTE" in text
+    report = text[text.index("report file starts with"):text.index("In one Bash call, write both UTF-8 files")]
     if forklift:
-        assert ("its first line is the receipt's AP-ID, then that same report, copied from the receipt word "
-                "for word and not written again.") in text
-        report = text[text.index("it holds your report: "):text.index("Then end with your final message")]
         marks = ("ROUTE line and one-sentence comparison", f"`Worker: {NEW} · forklift of Manager-Session-219",
-                 "the same Purpose paragraph", "the program root")
+                 "the same Purpose paragraph", "only `For the human →`", "the program root")
     else:
-        report = text[text.index("its first line is the result's AP-ID"):]
-        marks = ("AP-ID", "ROUTE line and one-sentence comparison", f"`Worker: {NEW} · fork of Manager-Session-219")
+        marks = ("ROUTE line and one-sentence comparison", f"`Worker: {NEW} · fork of Manager-Session-219",
+                 "only `For the human →`", "the outcome")
     at = [report.index(m) for m in marks]
     assert at == sorted(at)
     assert "first line `Worker:" not in text and "fixed first line" not in text
@@ -328,8 +335,6 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
              "and otherwise steer, wait on, seal, resume, cancel or restart nothing the request does not name. " +
              PINNED_FORK_ROUTING + PINNED_ROUTING_TAIL +
              "For you, PROCEED means doing your assigned job, not launching a program. Never pass"),
-            ("its first line is the result's AP-ID, then `Worker:",
-             "its first line is the result's AP-ID, then the clause's ROUTE line and one-sentence comparison, then `Worker:"),
         )
     )
     for old, new in changes:
@@ -361,30 +366,39 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
              "paragraph, then the clause's ROUTE line and one-sentence comparison, then the program root",
              "is not your project.\n\nAt the end, whatever your route (launched, PROCEED or PROCEED+NOTE, STEERED, "
              "WAITING, ASK DAN, refused or blocked), write your receipt: one local Anchor Point in this session's Dock, "
-             "`🚜 Forklift · {title}` (`ap_id: auto`). After its `Created by forklift` line it holds your report: the "
-             "clause's ROUTE line and one-sentence comparison, then `Worker: {sid} · forklift of "
-             "Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then `For the human → ` and "
-             "the AP-ID of the receipt's one child (below), then the program root"),
+             '`🚜 Forklift · {title}` (`ap_id: auto`), creating its stub first: `Created by forklift "{title}" ({sid}).`. '
+             "The report file starts with the clause's ROUTE line and one-sentence comparison, then "
+             "`Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose paragraph, "
+             "then a line containing only `For the human →`, then the program root"),
             ("every Anchor Point you created, minor", "every other Anchor Point you created, minor"),
             ("question for Dan. STEERED",
-             "question for Dan. The account for Dan is the receipt's one child, never a section of it: "
-             "`🗣️ For the human · {title}` beneath the receipt (`point.capture`, `tags: ['prog-human']`, `ap_id: auto`, "
-             "no `Created by` line), short and standing alone: what you launched or why you did not, the choices you "
-             "made for him, your answer to anything he asked you and anything he must decide, ending `Full record → ` "
-             "and the receipt's AP-ID. Create it first: the receipt and your final message carry its AP-ID. Then end "
-             "with your final message, whole and under 20,000 characters: its first line is the receipt's AP-ID, then "
-             "that same report, copied from the receipt word for word and not written again. The doorbell prints "
-             "that message; the Manager reads the receipt and, for Dan, its child, which it quotes to him with its "
-             "handle. STEERED"),
+             "question for Dan. The separate human file is short and stands alone: what you launched or why you did "
+             "not, the choices you made for Dan, your answer to anything he asked and anything he must decide. "
+             + PINNED_REPORT_CALL + "The Manager reads the receipt and quotes and links the child to Dan. STEERED"),
         )
         for old, new in card_changes + receipt_changes:
             assert template.count(old) == 1
             template = template.replace(old, new, 1)
         if bell == "auto":
-            old = "named wait event or question for Dan. The account for Dan"
+            old = "named wait event or question for Dan. The separate human file"
             assert template.count(old) == 1
             template = template.replace(old, "named wait event or question for Dan, and last your RING line (below). "
-                                        "The account for Dan", 1) + PINNED_RING_LINE
+                                        "The separate human file", 1) + PINNED_RING_LINE
+    else:
+        start = template.index("`🍴 Result · {title}`")
+        end = template.index("your helpers' sockets", start)
+        template = (template[:start] + '`🍴 Result · {title}`, `ap_id: auto`), creating its stub first: '
+                    '`Created by quick fork worker "{title}" ({sid}).`; Anchor Points are encouraged, consolidated there. '
+                    + template[end:])
+        template = template[:template.index("Below that line the result Anchor Point")] + (
+            "Your report file starts with the clause's ROUTE line and one-sentence comparison, then "
+            "`Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then a line containing only "
+            "`For the human →`, then the outcome (done, partial or failed), evidence, files and commits, and anything "
+            "the Manager must decide or do. The separate human file is short and stands alone: what you did or found, "
+            "and anything Dan must decide. " + PINNED_REPORT_CALL +
+            "The Manager quotes and links the child to Dan. A fork boom instead appends the boom's own final output "
+            "byte for byte (`node.append_note` with `text_file`), with no human child; end with its Result AP-ID, "
+            "ROUTE, Worker line and outcome in a line.")
     expected = template.format(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
                                cwd="/mnt/e/x/manager-sessions", title="X", tool_use_id="toolu_1",
                                QUICK_RULES=oc_seat.QUICK_RULES, PLAN_THEN_READ=oc_seat.PLAN_THEN_READ, bell=BELLS[bell])
@@ -1016,24 +1030,79 @@ def test_a_pre_created_receipt_changes_only_where_the_fork_writes(forklift):
     """With the call's AP, the fork fills it in below its stub rather than replacing it; the first-lines order stays."""
     kw = dict(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd="/mnt/e/x/manager-sessions",
               title="X", tool_use_id="toolu_1", forklift=forklift, bell="done")
-    made = ("the local Anchor Point this call already made for it in this session's Dock: keep its one stub line, "
-            "write below it (`node.append_note`, then `node.edit`) and never create another in its place")
+    made = "the local Anchor Point this call already made in this session's Dock; do not create another"
     text = oc_seat.manager_fork_prompt(**kw)
-    changes = ((("write your receipt: one local Anchor Point in this session's Dock, `🚜 Forklift · X` (`ap_id: auto`). "
-                 "After its `Created by forklift` line it holds your report: ",
-                 f"write your receipt into {RCPT} (`🚜 Forklift · X`), {made}. Below that stub, its `Created by "
-                 "forklift` line, it holds your report: "),
-                ("its first line is the receipt's AP-ID, then", f"its first line is the receipt's AP-ID, {RCPT}, then"))
-               if forklift else
-               (("write your result, and any PARTIAL, to a local Anchor Point in this session's Dock (`🍴 Result · X`, "
-                 "`ap_id: auto`); ", f"write your result, and any PARTIAL, into {RCPT} (`🍴 Result · X`), {made}; "),
-                ("its first line is the result's AP-ID, then", f"its first line is the result's AP-ID, {RCPT}, then")))
+    birth = (("write your receipt: one local Anchor Point in this session's Dock, `🚜 Forklift · X` (`ap_id: auto`), "
+              f'creating its stub first: `Created by forklift "X" ({NEW}).`. ',
+              f"write your receipt into {RCPT} (`🚜 Forklift · X`), {made}. ") if forklift else
+             ("write your result, and any PARTIAL, to a local Anchor Point in this session's Dock (`🍴 Result · X`, "
+              f'`ap_id: auto`), creating its stub first: `Created by quick fork worker "X" ({NEW}).`; ',
+              f"write your result, and any PARTIAL, into {RCPT} (`🍴 Result · X`), {made}; "))
+    changes = (birth, ('--receipt "[ap:RECEIPT]"', f'--receipt "{RCPT}"'))
     for old, new in changes:
         assert text.count(old) == 1
         text = text.replace(old, new, 1)
     assert oc_seat.manager_fork_prompt(**kw, receipt=RCPT) == text
     native = oc_seat.manager_fork_prompt(**kw, receipt=RCPT, runtime="opencode")
-    assert "(`workflowy_node`, `verb: append_note`, then `edit`)" in native and "`node.append_note`" not in native
+    assert f'In one `shell` call, write both UTF-8 files in project scratch and run `oc.sh seat report --receipt "{RCPT}"' in native
+    assert "`node.append_note`" not in native
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+@pytest.mark.parametrize("failure", [None, "capture", "append"])
+def test_report_cli_writes_the_child_then_appends_under_the_stub(
+        forklift, failure, tmp_path, monkeypatch, capsys):
+    human_file = tmp_path / "human.md"
+    human_file.write_text("The change is ready.\n", encoding="utf-8")
+    report_file = tmp_path / "report.md"
+    report = (f"ROUTE: PROCEED\nNo overlap.\nWorker: {NEW}\n\n"
+              "For the human →\n\n**Done.**\n" + ("RING: AT END · routine\n" if forklift else ""))
+    report_file.write_text(report, encoding="utf-8")
+    child = "[ap:HUMAN1]"
+    stub = oc_seat.fork_receipt_stub("Use both", NEW, forklift)
+    note = stub
+    operations = []
+
+    class Workflowy:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def call(self, family, verb, params):
+            nonlocal note
+            operations.append((family, verb))
+            if verb == "point.capture":
+                assert params == {"parent_handle": RCPT, "name": "🗣️ For the human · Use both",
+                                  "tags": ["prog-human"], "ap_id": "auto",
+                                  "content": f"The change is ready.\n\nFull record → {RCPT}"}
+                return '{"success": false}' if failure == "capture" else json.dumps(
+                    {"success": True, "detail": {"ap_id": child}})
+            assert failure != "capture" and params["node_handle"] == RCPT
+            assert params["text"] == report.rstrip("\n").replace("For the human →", f"For the human → {child}")
+            if failure == "append":
+                return '{"success": false, "error": {"message": "append failed"}}'
+            note += params["separator"] + params["text"]
+            return '{"success": true}'
+
+    monkeypatch.setattr(oc_seat, "WorkflowyHTTP", Workflowy)
+    monkeypatch.setattr(sys, "argv", ["oc_seat", "report", "--receipt", RCPT, "--title", "Use both",
+                                     "--human-file", str(human_file), "--report-file", str(report_file)])
+    assert oc_seat.main() == (1 if failure else 0)
+    assert operations == [("anchor", "point.capture")] + (
+        [] if failure == "capture" else [("node", "append_note")])
+    captured = capsys.readouterr()
+    if failure:
+        assert not captured.out and note == stub
+        assert "Report not confirmed" in captured.err
+        if failure == "append":
+            assert f"Human child {child} is already saved" in captured.err
+    else:
+        assert not captured.err
+        assert captured.out == RCPT + "\n" + note.removeprefix(stub + "\n\n") + "\n"
+        assert captured.out.splitlines()[:2] == [RCPT, "ROUTE: PROCEED"]
+        assert captured.out.splitlines()[-1] == ("RING: AT END · routine" if forklift else "**Done.**")
 
 
 def test_a_subagent_caller_is_refused(forking):

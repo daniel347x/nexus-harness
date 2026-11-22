@@ -1,0 +1,195 @@
+"""The recorded relay wait, over native history reads and live Workflowy notes."""
+import json
+import sys
+from datetime import timedelta
+
+import pytest
+
+import oc_ask
+import oc_claude_view
+import oc_peek
+
+
+ROOT, STEER, DECISION, OLD = "[ap:PROG]", "[ap:STEER]", "[ap:DECISION]", "[ap:OTHER]"
+DEADLINE = oc_peek.utc_deadline("2026-11-22T12:50:00Z")
+RELAY = "cc-abf00123-baa0-4000-8123-ae0102030405"
+OC_SID, OC_MID = "ses_dfcd1e9beffeUXJ4JznwzoYyhr", "msg_2034a4414001hv0WfHfqyhOxpM"
+CC_SID, CC_MID = "cc-aabbccdd-abcd-4000-8123-ae0102030405", "baddcafe-abcd-4000-8123-ae0102030405"
+REPLY = f"A · GREEN LIGHT {DECISION}, with the recorded conditions.\nNo other launch."
+
+
+def user(mid):
+    return {"id": mid, "type": "user", "text": f"Ask {mid}"}
+
+
+def said(text, *, finish="stop", parts=()):
+    return {"id": "reply", "type": "assistant", "finish": finish,
+            "content": [{"type": "text", "text": text}, *parts]}
+
+
+def decision(text, ap=DECISION):
+    return f"[name: not editable] {ap} ⚖️ DECISION · Relay #prog-decision--expand\n{text}"
+
+
+class World:
+    now = 0
+
+    def __init__(self, monkeypatch, claude=False, relay=RELAY):
+        self.sid, self.mid = (CC_SID, CC_MID) if claude else (OC_SID, OC_MID)
+        self.sent = ("queued, not yet delivered: it lands when the current command finishes "
+                     f"(receipt {self.mid}; never resent)" if claude else
+                     f"{self.mid} is pending in the session's inbox (taken at its next step boundary)")
+        self.notes = {
+            STEER: (f"[name: not editable] {STEER} 📨 Steer · for -219\n\n"
+                    f"# 📨 Steer · for -219\n\n"
+                    f"*Sent by oc_steer.py · steer to the Conductor · session `{self.sid}` · status at send: "
+                    f"**busy** · {self.sent}*\n\nDan rules: permission ask.\n" +
+                    (f"Relay from: {relay}\n" if relay else "") + f"Another ID quoted in the ask: {CC_MID}.\n"),
+            ROOT: f"[name: not editable] {ROOT} Program\n\nThe program root.",
+        }
+        self.messages = lambda: [user(self.mid)]
+        self.hits = ""
+        self.reads = []
+        self.out = []
+        self.laps = []
+        self.sleeps = []
+        me = self
+
+        class Workflowy:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            async def read_note_text(self, handle):
+                me.reads.append(handle)
+                found = me.notes.get(handle, '{"success":false,"error":{"code":"node_not_found"}}')
+                return found() if callable(found) else found
+
+            async def call(self, family, verb, params):
+                assert (family, verb) == ("node", "search")
+                assert (params["root_handle"], params["name_filter"], params["query"]) == (ROOT, "DECISION", RELAY)
+                return me.hits
+
+        monkeypatch.setattr(oc_peek, "WorkflowyHTTP", Workflowy)
+
+        def messages(sid):
+            assert sid == self.sid
+            self.laps.append(self.now)
+            return self.messages()
+
+        monkeypatch.setattr(oc_claude_view, "messages", messages)
+        monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, **kw: messages(sid)[::-1])
+        monkeypatch.setattr(oc_ask, "prompt_evidence", lambda sid, mid: ("pending", None))
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def wait(self, seconds=6):
+        return oc_peek.wait_steer(ROOT, STEER, DEADLINE, clock=lambda: self.now,
+                                  wall=lambda: DEADLINE.timestamp() - seconds, sleep=self.sleep, out=self.out.append)
+
+    @property
+    def text(self):
+        return "\n".join(self.out)
+
+
+@pytest.mark.parametrize("claude", [True, False])
+def test_first_linked_reply_and_whole_record_return_without_waiting_for_idle(monkeypatch, claude):
+    w = World(monkeypatch, claude)
+    body = f"A: GREEN LIGHT.\nMaintain the hold on the other work.\nRelay from: {RELAY}\n"
+    w.notes[DECISION] = decision(body)
+    w.notes[OLD] = decision("Green light for an unrelated request.", OLD)
+    # A real accepted input can intervene; the exact relay witness still links this reply to its own record.
+    w.messages = lambda: [
+        user("old"), said(f"Old reply {DECISION}"), user(w.mid), {"type": "synthetic", "text": f"not a reply {DECISION}"},
+        said(f"An unrelated decision is {OLD}."), user("intervening"), said(f"Other answer {OLD}."), said(REPLY),
+    ]
+    w.hits = f'Source: cache.\nMatched 1 lines in 01234567-0000-0000-0000-000000000000 "{DECISION} ⚖️ DECISION":'
+    assert w.wait() == 0
+    assert w.laps == [0] and not w.sleeps
+    assert w.out == [f"Answer to {STEER} · {w.sid} · {w.mid} (before 2026-11-22T12:50:00Z)",
+                     f"Conductor reply:\n{REPLY}\n\nDECISION · {DECISION}\n{body.rstrip()}"]
+
+
+def test_open_code_queued_then_chat_then_live_record(monkeypatch):
+    w = World(monkeypatch)
+    w.messages = lambda: [user("previous"), said(f"A stale green light {OLD}")] + (
+        [user(w.mid), said(REPLY)] if w.now >= 2 else [])
+    w.notes[DECISION] = lambda: decision(f"GREEN LIGHT with conditions. {STEER}") if w.now >= 4 else (
+        '{"success":false,"error":{"code":"node_not_found"}}')
+    assert w.wait() == 0
+    assert w.laps == [0, 2, 4] and w.sleeps == [2, 2]
+    assert REPLY in w.text and "stale" not in w.text
+
+
+def test_legacy_relay_uses_its_own_decision_capture_but_not_an_old_cited_decision(monkeypatch):
+    w = World(monkeypatch, relay=None)
+    ack = {"success": True, "detail": {"ap_id": DECISION}}
+    capture = {"type": "tool", "name": "workflowy_anchor", "state": {"status": "completed",
+               "input": {"verb": "point.capture", "params": {"name": "⚖️ DECISION · Relay"}},
+               "content": [{"type": "text", "text": json.dumps(ack)}]}}
+    w.notes.update({OLD: decision("An old record.", OLD), DECISION: decision("The new record.")})
+    w.messages = lambda: [user(w.mid), said(f"Prior example: {OLD}.")] + (
+        [said("", parts=[capture]), said(REPLY)] if w.now >= 2 else [])
+    assert w.wait() == 0 and w.laps == [0, 2]
+    assert "The new record." in w.text and "old record" not in w.text
+
+
+def test_quick_state_record_from_the_live_root_is_whole_and_must_name_this_relay(monkeypatch):
+    w = World(monkeypatch, claude=True)
+    def root_note():
+        who = RELAY if w.now else "ses_other_fork"
+        return f"{ROOT} Quick\n```yaml\nquick_state:\n  record: |-\n    Absorbed as a second leg.\n    Relay from: {who}\n```"
+    w.notes[ROOT] = root_note
+    w.messages = lambda: [user(w.mid), said(f"Absorbed; written in {ROOT} quick_state.record.", finish=None)]
+    assert w.wait() == 0 and w.laps == [0, 2]
+    assert f"quick_state.record · {ROOT}\nAbsorbed as a second leg.\nRelay from: {RELAY}" in w.text
+    assert "ses_other_fork" not in w.text
+
+
+def test_cutoff_keeps_timely_record_evidence_even_if_chat_has_not_arrived(monkeypatch):
+    w = World(monkeypatch)
+    w.hits = f'Source: cache.\nMatched 1 lines in 01234567-0000-0000-0000-000000000000 "{DECISION} ⚖️ DECISION":'
+    w.notes[DECISION] = decision(f"Accepted before the deadline. Relay from: {RELAY}")
+    assert w.wait(5) == 2 and w.sleeps == [2, 2, 1]
+    assert w.out[0] == f"No complete answer observed for {STEER} by 2026-11-22T12:50:00Z."
+    assert "Delivery: delivered" in w.text
+    assert f"Live disposition read before cutoff:\nDECISION · {DECISION}\nAccepted" in w.text
+    assert "Conductor reply:" not in w.text
+
+
+def test_queued_at_cutoff_does_not_read_unrelated_history_or_records(monkeypatch):
+    w = World(monkeypatch)
+    w.messages = lambda: [user("other"), said(REPLY)]
+    assert w.wait(3) == 2 and w.laps == [0, 2] and w.sleeps == [2, 1]
+    assert w.reads == [STEER] and w.sent in w.text
+    assert REPLY not in w.text and "No complete answer observed" in w.text
+
+
+def test_reply_without_its_record_is_partial_and_a_cutoff_race_is_not_a_green_light(monkeypatch):
+    w = World(monkeypatch)
+    w.messages = lambda: [user(w.mid), said(REPLY)]
+    def note_that_arrives_too_late():
+        if w.now >= 2:
+            w.now = 4  # the read started before the cutoff, but no pair was observed then
+            return decision(f"Late green light {STEER}")
+        return '{"success":false,"error":{"code":"node_not_found"}}'
+    w.notes[DECISION] = note_that_arrives_too_late
+    assert w.wait(3) == 2
+    assert "Reply evidence (not a complete answer):" in w.text and REPLY in w.text
+    assert "Late green light" not in w.text
+
+
+def test_wait_steer_main_routes_to_read_only_wait_with_the_absolute_deadline(monkeypatch):
+    calls = []
+    monkeypatch.setattr(oc_peek, "wait_steer", lambda *args: calls.append(args) or 2)
+    monkeypatch.setattr(sys, "argv", ["oc_peek", ROOT, "--wait-steer", STEER, "--deadline", "2026-11-22 12:50 UTC"])
+    with pytest.raises(SystemExit) as error:
+        oc_peek.main()
+    assert error.value.code == 2
+    assert calls == [(ROOT, STEER, DEADLINE)] and DEADLINE.utcoffset() == timedelta(0)
+    with pytest.raises(oc_peek.argparse.ArgumentTypeError):
+        oc_peek.utc_deadline("2026-11-22T12:50:00")

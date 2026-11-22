@@ -672,9 +672,9 @@ Dock, each opening with `Created by forklift "‹title›" (cc-…).` Whatever i
 waiting, asking Dan, refused or blocked), it ends by filling in its receipt `🚜 Forklift · ‹title›`
 (or, with no pre-created one, capturing it): ROUTE line and comparison, `Worker:` line, Purpose,
 `For the human →` and the child's AP-ID, then what it launched or steered, the other APs it created,
-its choices, minor issues and any question for Dan. Its final message is the receipt's AP-ID, then
-that same report, copied from the receipt word for word and not written again. The Manager reads
-the receipt and, for Dan, its child, which it quotes to him with its handle.
+its choices, minor issues and any question for Dan. Both fork kinds use `oc.sh seat report` to create
+the human child, append the linked report below the existing stub, and print the exact final message
+with the receipt's AP-ID first. The Manager reads the receipt and quotes and links its child to Dan.
 Both fork kinds route by PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation,
 on fresh program views (`oc.sh view --running --records` and `--recent 30 --records`: a forklift's come in its
 first message, a quick fork worker runs them in its first read batch) and the git overview each runs itself,
@@ -685,7 +685,8 @@ needed, spending the throwaway fork's context rather than guessing.
 Small independent overlaps ordinarily proceed; small requests prefer STEER into an already-launched,
 unmerged small quick job in the same repository/area, keeping one writer for a sentence or passage.
 They may relay this request once and recorded to the Conductor of a running program that already owns
-its subject, instead of launching, and wait a few minutes for its answer. The clause distinguishes an
+its subject, instead of launching, and wait in the foreground with `oc.sh peek --wait-steer … --deadline …`
+for its reply and live disposition. The clause distinguishes an
 ordinary handover (that Conductor owns any declined request's fresh quick launch, even late) from a
 piggyback offer (the fork retains decline/timeout fallback, so the Conductor does not also launch).
 A permission ask is the third, when the owner must say whether a beside-it launch interferes: a timely

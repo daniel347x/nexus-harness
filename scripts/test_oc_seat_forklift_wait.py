@@ -7,6 +7,7 @@ import json
 import sys
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -671,14 +672,41 @@ def receipt(verdict):
                                "evidence": {"record": "user", "uuid": "u1"} if verdict == "received" else {}}
 
 
-@pytest.mark.parametrize("doorbell,final", [("program", None), (None, ring_report("RING: AT END · routine"))])
+@pytest.mark.parametrize("doorbell", ["program", None])
 def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_receipt(
-        world, monkeypatch, capsys, doorbell, final):
+        world, monkeypatch, capsys, tmp_path, doorbell):
     row, st = conductor(21)
     add(world, (row, st))
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT21]", monkeypatch)
     world["notes"]["[ap:ROOT21]"] = quick_note()
+    final = None
+    if doorbell is None:
+        class ReportWrites:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            async def call(self, family, verb, params):
+                if verb == "point.capture":
+                    return '{"success": true, "detail": {"ap_id": "[ap:HUMAN1]"}}'
+                assert (family, verb) == ("node", "append_note")
+                return '{"success": true}'
+
+        human_file, report_file = tmp_path / "human.md", tmp_path / "report.md"
+        human_file.write_text("The quick program started.", encoding="utf-8")
+        report_file.write_text("ROUTE: PROCEED\nNo overlap.\nFor the human →\nRING: AT END · routine\n",
+                               encoding="utf-8")
+        capsys.readouterr()
+        with monkeypatch.context() as report_patch:
+            report_patch.setattr(oc_seat, "WorkflowyHTTP", ReportWrites)
+            assert oc_seat.cmd_report(SimpleNamespace(receipt="[ap:RECEIPT]", title="Routine launch",
+                                                      human_file=human_file, report_file=report_file)) == 0
+        final = capsys.readouterr().out
+        assert final.startswith("[ap:RECEIPT]\nROUTE: PROCEED") and "For the human → [ap:HUMAN1]" in final
+
     rung = []
     code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell=doorbell, final=final,
                       sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))

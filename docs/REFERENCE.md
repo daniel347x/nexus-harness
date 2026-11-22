@@ -854,6 +854,13 @@ and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). T
 first message and prints its AP-ID at the end of its `🍴 QUICK FORK WORKER` / `🚜 FORKLIFT` line; the fork fills it in,
 and its final message leads with that ID. A `⚠️ … not pre-created` line instead (no certain session Dock, a Workflowy
 error, or no reply within 20 s) means the fork creates its own.
+Except for a fork boom, both tails use
+`oc.sh seat report --receipt "[ap:R]" --title "‹fork title›" --human-file human.md --report-file report.md`.
+The report file starts with `ROUTE:` and contains a standalone `For the human →` placeholder. The call writes
+the human child, appends the linked report below the stub, and prints the final message to paste verbatim.
+For a recorded relay under PARALLEL PROGRAMS [ap:8TRTVQ], use
+`oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z` in the foreground. It never sends;
+it returns the linked native reply and live disposition or, at cutoff, the evidence it observed.
 The call is its doorbell: worker completion, or a forklift's no-launch route, full-program launch or quick program,
 with the final message printed. For a quick program `--doorbell auto` (the default) obeys the forklift's own last line,
 `RING: NOW · why` (ring at its end, as `--doorbell launch`) or `RING: AT END · why` (as `--doorbell program`); a
