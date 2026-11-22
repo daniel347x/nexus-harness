@@ -452,12 +452,17 @@
       return () => bindingRevision === revision && (options.active?.() ?? true);
     }
     async function readStep(cursor, mode, bookmark, options) {
-      while (job && options.current()) await job.done;
+      while (options.current()) {
+        const checked = options.beforeRead?.();
+        if (checked) return checked;
+        if (!job) break;
+        await job.done;
+      }
       if (!options.current()) return {count:0};
-      let error, continuation;
+      let error, page;
       const count = await readPage(cursor, mode, bookmark, {...options,
-        onPage:page => { continuation = page.next; }, onError:e => { error = e; }});
-      return {count, error, continuation};
+        onPage:checkpoint => { page = checkpoint; }, onError:e => { error = e; }});
+      return {count, error, page};
     }
     function stalled(mode, options) {
       status = 'partial';
@@ -485,10 +490,15 @@
     }
     async function extendEarlier(lo, options) {
       const first = rowsById.get(order[0]), at = pages.indexOf(first?.page);
+      const done = step => !options.current() || step.error || step.stop || step.restart || coverage().lo < lo ||
+        // Once a post-hit page reaches the seam, lack of head progress is a
+        // stall, not a byte-short page whose forward cursor we should follow.
+        (options.headTarget && (coverage().lo > lo ||
+          (step.page?.lo != null && step.page.lo < lo && step.page.hi >= lo - 1)));
       // Reuse a checkpoint only if it can actually contain rows before the seam.
       if (at >= 0 && first.page.lo < lo) {
         const step = await readStep(first.page.cursor, 'older', at, options);
-        if (!options.current() || step.error || coverage().lo < lo) return step;
+        if (done(step)) return step;
       }
       if (!(lo > 0 && epoch)) return {};
       const seen = new Set();
@@ -496,27 +506,47 @@
       while (cursor && options.current() && !seen.has(cursorKey(cursor))) {
         seen.add(cursorKey(cursor));
         const step = await readStep(cursor, 'older', 'prepend', options);
-        if (!options.current() || step.error || coverage().lo < lo) return step;
-        cursor = step.continuation;
+        if (done(step)) return step;
+        cursor = step.page?.next;
       }
       return {};
     }
     async function walk(edge, options) {
-      const {current, until, drain, indexing, mode = edge === 'head' ? 'older' : 'forward'} = options;
+      const {current, until, headTarget, needsEarlier, drain, indexing, mode = edge === 'head' ? 'older' : 'forward'} = options;
+      const probe = () => {
+        if (headTarget) {
+          const row = headTarget(), {atStart, earlierKnown} = coverage();
+          if (!row) return {outcome:'missing'};
+          if (atStart || !earlierKnown || !needsEarlier(row)) return {outcome:'landed', row};
+        } else {
+          // A miss during the exact search means keep looking.
+          const row = until?.();
+          if (row) return {outcome:'landed', row};
+        }
+      };
       const seen = new Set();
       let count = 0;
       while (binding && current()) {
         // Probe before parking: a resident destination is free even during another read.
-        const row = until?.();
-        if (row) return {outcome:'landed', row, count};
+        const stop = probe();
+        if (stop) return {...stop, count};
         const before = coverage();
         if (edge === 'head' ? before.atStart : options.toEnd && before.atEnd && !next)
           return {outcome:'exhausted', count};
         if (options.canRead?.() === false) return {outcome:'unavailable', count};
         if (job) { await job.done; continue; }
+        const checkedVersion = version;
+        const readOptions = needsEarlier ? {...options, beforeRead:() => {
+          // A checkpoint, short page or parked read may have changed the
+          // published target or head. Never start a read on that old decision.
+          const stop = version !== checkedVersion && probe();
+          if (stop) return {stop};
+          if (options.canRead?.() === false) return {stop:{outcome:'unavailable'}};
+          if (edge === 'head' && coverage().lo !== before.lo) return {restart:true};
+        }} : options;
         let step;
         if (edge === 'head') {
-          step = await extendEarlier(before.lo, options);
+          step = await extendEarlier(before.lo, readOptions);
         } else {
           let cursor = indexing ? indexingContinuation : next;
           if (!cursor && !indexing && (tailEvicted || dropped) && epoch && before.hi != null)
@@ -528,15 +558,21 @@
           const mark = cursorKey(cursor);
           if (seen.has(mark)) return {...stalled(mode, options), count};
           seen.add(mark);
-          step = await readStep(cursor, mode, null, options);
+          step = await readStep(cursor, mode, null, readOptions);
         }
         if (!current()) break;
         if (step.error) return {outcome:'unavailable', count, error:step.error};
+        if (step.stop) return {...step.stop, count};
+        if (step.restart) continue;
         const after = coverage();
         const progress = edge === 'head' ? after.lo != null && (before.lo == null || after.lo < before.lo) :
           after.hi != null && (before.hi == null || after.hi > before.hi);
         if (progress) count += step.count || 0;
-        const found = until?.();
+        const found = headTarget ? headTarget() : until?.();
+        if (headTarget && !found) return {outcome:'missing', count};
+        if (headTarget && !progress) return {...stalled(mode, options), count};
+        if (headTarget && after.atStart) return {outcome:'landed', row:found, count};
+        if (headTarget) { await schedule(0); continue; }
         if (found) return {outcome:'landed', row:found, count};
         if (progress && !drain && !until) return {outcome:'advanced', count};
         if (edge === 'head' && !progress) return {...stalled(mode, options), count};
@@ -594,7 +630,7 @@
     //   id=opc-conversation@ensureRow,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Finds the exact row or earliest resident part of an item for a model-scoped intent. A sequence hint chooses where to extend, never which row can land. A position-only turn names a position explicitly within its own reader and epoch.,
+    //   comment=Finds the exact row or earliest resident item carrier. A hint chooses the search direction, not the landing. For a Show that was not resident at entry, a synchronous host probe can continue directly at the head under the same intent, protecting the current exact destination.,
     // ]
     async function ensureRow({rowId, itemKey, seqHint, epoch:wantedEpoch}, intent = beginNavigation(), options = {}) {
       const nav = navigation(intent, options);
@@ -618,13 +654,34 @@
       const {lo, hi} = coverage(), hint = exactPosition ?? seqHint;
       const firstEdge = hint < lo || (hint <= hi && hint - lo < hi - hint) ? 'head' : 'tail';
       const edges = exactPosition !== null ? [firstEdge] : [firstEdge, firstEdge === 'head' ? 'tail' : 'head'];
+      // Only the Show host knows residency before its own cross-view open.
+      const {needsEarlier} = options;
+      let result;
       for (const edge of edges) {
-        const result = await walk(edge, {...nav, current, until, drain:true, toEnd:true, destination:toward(edge, matches)});
+        result = await walk(edge, {...nav, current, until, drain:true, toEnd:true, destination:toward(edge, matches)});
         if (!nav.current()) return {outcome:'superseded'};
         if (!current()) return {outcome:'unavailable'};
-        if (result.outcome !== 'exhausted') return result;
+        if (result.outcome !== 'exhausted') break;
       }
-      return {outcome:'missing'};
+      if (result.outcome === 'exhausted') return {outcome:'missing'};
+      if (result.outcome !== 'landed' || !needsEarlier) return result;
+
+      const hitEpoch = epoch, stillCurrent = () => current() && epoch === hitEpoch;
+      const head = await walk('head', {...nav, current:stillCurrent,
+        headTarget:until, destination:entering => {
+          let row = until();
+          // The eviction seam exposes joining rows, not staged resident
+          // replacements. Pick the earliest exact item among those visible
+          // candidates; the next step resolves the actual published lookup.
+          if (itemKey && row) for (const candidate of entering)
+            if (matches(candidate) && (candidate.seq ?? Infinity) < (row.seq ?? Infinity)) row = candidate;
+          return {edge:'head', rowId:row?.key};
+        }});
+      if (!nav.current()) return {outcome:'superseded'};
+      if (!stillCurrent()) return {outcome:'unavailable'};
+      const row = until();
+      if (!row) return {outcome:'missing'};
+      return {...head, count:result.count + head.count, ...(head.outcome === 'landed' && {row})};
     }
 
     return {open, close, pageEarlier, pageLater, first, latest, ensureRow, lookupRow, lookupItem, snapshot, subscribe,

@@ -2422,7 +2422,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bridge adapter for View, Find the writer, rounds and stars. Only the current intent can open the addressed conversation and flash an exact row or call. A miss extends the loaded run without reloading; landing replaces the width anchor. Read-only opens keep Send and drafts untouched.,
+    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history. A miss can ask the model for earlier room to centre the exact painted row or call under the same intent. Only a current landing scrolls and flashes; read-only opens keep Send and drafts untouched.,
     // ]
     async function showTurn(turn, intent=model.beginNavigation()) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -2430,6 +2430,20 @@
       const current=()=>model.isCurrentNavigation(intent);
       const sameView=()=>identityOf(state.session)===d.identity && (!d.scopeLabel || state.scope?.label===d.scopeLabel);
       if(!current())return false;
+      const positional=!key && !turn.uuid, wantedEpoch=turn.epoch ?? (positional?d.fileEpoch:null);
+      const exactRow=({epoch,coverage:{lo},rowsById,order})=>{
+        if(wantedEpoch!=null && epoch!==wantedEpoch)return;
+        if(key)return model.lookupItem(key);
+        const at=lo==null?null:rowsById.get(order[turn.seq-lo]);
+        const hinted=at?.seq===turn.seq?at:null;
+        if(positional)return hinted;
+        const named=model.lookupRow(turn.uuid),matches=row=>row &&
+          (row.key===turn.uuid || row.ownNames.includes(turn.uuid) || row.event.uuid===turn.uuid);
+        return matches(named)?named:matches(hinted)?hinted:undefined;
+      };
+      // Freeze residency in the addressed view at entry, not after this Show's
+      // own open. A caller that already opened that view has handed it to us.
+      const resident=sameView() && !!exactRow(snapshot());
       if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
       if(!sameView()) {
         let opening;
@@ -2451,24 +2465,42 @@
         await opening;
         if(!current() || !sameView())return false;
       }
-      const positional=!key && !turn.uuid;
+      const {epoch,bindingRevision}=snapshot(), viewport=$('history-viewport');
+      const paintedTarget=record=>{
+        if(!record)return null;
+        const row=rowView(record.key);
+        const starCall=key?(record.event.calls || []).find(c=>(c.item?.key || c.star?.key)===key):null;
+        const call=starCall?row?.calls.find(c=>c.id===starCall.id && c.block===starCall.block):turn.call?row?.calls.find(c=>c.id===turn.call):null;
+        if(!row || ((starCall || turn.call) && !call))return null;
+        if(turn.kind==='thinking')for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=true;
+        return call?.node || row.node;
+      };
+      const placement=target=>{
+        const r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect(),height=viewport.clientHeight;
+        const top=viewport.scrollTop+(r.top-v.top-Math.max(8,(height-Math.min(r.height,height))/2));
+        return {top,measurable:height>0 && r.height>0 && Number.isFinite(top)};
+      };
+      const options={active:sameView,canRead:()=>!state.blocked};
+      if(!resident)options.needsEarlier=record=>{
+        const target=paintedTarget(record); // the model's synchronous subscriber has already painted this page
+        if(!target?.isConnected)return false;
+        const {top,measurable}=placement(target);
+        return measurable && top < -2;
+      };
       const result=await model.ensureRow({itemKey:key,rowId:key?null:turn.uuid || {seq:turn.seq},seqHint:turn.seq,
-        epoch:turn.epoch ?? (positional?d.fileEpoch:null) ?? snapshot().epoch},intent,{active:sameView,canRead:()=>!state.blocked});
+        epoch:wantedEpoch ?? epoch},intent,options);
       if(!current() || !sameView() || result.outcome==='superseded')return false;
       ribbon();
-      const row=result.outcome==='landed'?rowView(result.row.key):null;
-      const starCall=key?(result.row?.event.calls || []).find(c=>(c.item?.key || c.star?.key)===key):null;
-      const call=starCall?row?.calls.find(c=>c.id===starCall.id && c.block===starCall.block):turn.call?row?.calls.find(c=>c.id===turn.call):null;
-      if(!row || ((starCall || turn.call) && !call)){
+      const published=snapshot();
+      if(published.bindingRevision!==bindingRevision || (epoch!=null && published.epoch!==epoch))return false;
+      const target=result.outcome==='landed'?paintedTarget(exactRow(published)):null;
+      if(!target){
         if(result.outcome==='unavailable')notice('That turn could not be loaded. The last visible rows are still here.',true);
         else if(key)starNotice('That starred item is not in this conversation any more; its saved copy stays in the ★ list.');
         else notice('That turn is not in this conversation any more.',true);
         return false;
       }
-      if(turn.kind==='thinking')for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=true;
-      const target=call?.node || row.node;
-      const viewport=$('history-viewport'),r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect();
-      viewport.scrollTop+=r.top-v.top-Math.max(8,(viewport.clientHeight-Math.min(r.height,viewport.clientHeight))/2);
+      viewport.scrollTop=placement(target).top;
       rememberReading({landed:true});
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
