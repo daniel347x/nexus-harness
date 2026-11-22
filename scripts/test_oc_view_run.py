@@ -2292,6 +2292,53 @@ def test_a_failed_answering_agent_fails_the_build_and_waits_its_hour(tools_env):
     assert tool_observe(cache, now=11500, start=lambda *a: pytest.fail("inside the hour"))["update"]["state"] == "failed"
 
 
+def test_a_partial_answer_stays_labelled_in_the_cache_and_in_print(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    text = "Partial answer — Important work remains unchecked.\n\nI checked desktop, not phone."
+    build = ToolBuild(tool_packet(), answer_text=text)
+    fake_answer = build.answer
+
+    async def partial(*args, **kwargs):
+        result = await fake_answer(*args, **kwargs)
+        return {**result, "answerer": {**result["answerer"], "partialReason": "unchecked"}}
+    build.answer = partial
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    shown = tool_observe(cache, now=11500, start=lambda *a: pytest.fail("no rebuild"))
+    assert shown["cached"] and shown["text"] == text
+    lines = S.summary_lines(shown)
+    assert lines[0].startswith("🧰 Partial answer ·")
+    assert "context in use: 200K input tokens" in lines[0] and "summed over all 14 model calls" in lines[0]
+    assert "cached from" in lines[0] and "   Partial answer — Important work remains unchecked." in lines
+    assert S.summary_wire(shown)["answerer"]["partialReason"] == "unchecked"
+
+
+@pytest.mark.parametrize("previous", [True, False])
+def test_a_confirmed_answer_stop_explains_refresh_and_keeps_the_previous_answer(tools_env, previous):
+    cache = tools_env.cache
+    if previous:
+        key, entry = seed_tool(cache)
+    run = tool_observe(cache, refresh=previous)["update"]
+    build = ToolBuild(tool_packet())
+
+    async def stopped(*args, **kwargs):
+        return S.summary_result("unavailable", error="No new answer: context window exceeded")
+    build.answer = stopped
+    result = build.owner(cache, run)
+    assert result["state"] == "failed" and result["nextAutomaticAt"] == 14600
+    shown = tool_observe(cache, now=11500, start=lambda *a: pytest.fail("no automatic retry"))
+    lines = S.summary_lines(shown)
+    assert lines[0] == "⚠️ No new answer: context window exceeded. Ask the same question with --refresh to try now."
+    if previous:
+        assert cache.load_entry(key)["account"] == entry["account"]
+        assert lines[1] == "Showing the previous saved answer." and lines[2].startswith("🧰 Answer ·")
+        assert "   THE STORED TOOL ANSWER." in lines
+    else:
+        assert shown["status"] == "unavailable" and not (cache.load_entry(run["key"]) or {}).get("account")
+        assert all("previous saved answer" not in line and "Summary unavailable" not in line for line in lines)
+
+
 def test_the_sealed_boom_reads_its_earlier_records_and_never_starts_tool_agents(cache):
     seen = []
 

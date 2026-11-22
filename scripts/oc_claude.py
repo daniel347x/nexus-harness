@@ -1120,15 +1120,17 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native wait retains raw running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the same snapshot's final text; a Manager fork with no final Result needs attention. Manager CLI notification exits are normalized outside this wait.,
+#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager fork with no final Result needs attention. Manager CLI notification exits are normalized outside this wait.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
-          superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None) -> int:
+          superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None,
+          terminal: dict | None = None) -> int:
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
     observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
     doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
-    Quota lines describe this generation's account, including after a default-only switch."""
+    Quota lines describe this generation's account, including after a default-only switch.
+    Opt-in `terminal` names a socket; use its current receipt, not older results or tool errors."""
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
@@ -1158,6 +1160,20 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         if notice and notice != channel_notice:
             out("   " + notice)
             channel_notice = notice
+        if terminal is not None and phase in ("done", "attention") and receipt:
+            socket = terminal["socket"]
+            head = str(receipt.get("submitted") or "").partition("\n\n")[0]
+            if f"Your socket is {socket}:" in head or f"current socket {socket} and follow it" in head:
+                result = last_result(receipt)
+                # A wake result can only follow this prompt once its primary result is recorded.
+                native = ((wake_result(record) or result) if result else {})
+                category = native.get("category")
+                reason = str(native.get("terminal_reason") or "")
+                if category == "interrupted" or reason in ("interrupted", "aborted") or reason.startswith("aborted_"):
+                    terminal["reason"] = "the answering turn was interrupted"
+                elif native.get("terminal_error") or native.get("is_error"):
+                    terminal["reason"] = ("context window exceeded" if category == "context" else
+                                          reason or str(category or native.get("subtype") or "native error").replace("_", " "))
         if phase == "done":
             result = last_result(receipt)
             final = str((wake_result(record) or result or {}).get("result") or "").strip()

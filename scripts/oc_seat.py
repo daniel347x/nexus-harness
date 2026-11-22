@@ -3664,10 +3664,10 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Native active/inbox/paged-idle wait with unchanged numeric codes own-spend frozen fork accounting and shell settle; optionally return the same snapshot's own final text to the fork doorbell. A Manager fork ending on an error interruption or no final result needs attention. One proxy read per lap and one relay marker on non-done returns; no wake.,
+#   comment=Native active/inbox/paged-idle wait with unchanged numeric codes own-spend frozen fork accounting and shell settle; optionally return the final text to the fork doorbell or the requested socket's terminal facts to the boom. A Manager fork ending on an error interruption or no final result needs attention. One proxy read per lap and one relay marker on non-done returns; no wake.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
-            result_text: list[str] | None = None) -> int:
+            result_text: list[str] | None = None, terminal: dict | None = None) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
@@ -3677,7 +3677,8 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     The exit codes
     are the Claude wait's where they mean the same: a server that cannot be read is UNKNOWN (5 at --max, observed
     again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait.
-    `tail` is the result budget on either runtime; Manager forks signal failed/interrupted work with exit 4."""
+    `tail` is the result budget on either runtime; Manager forks signal failed/interrupted work with exit 4.
+    Opt-in `terminal` names a socket; fill it only from that input's deciding idle snapshot."""
     from oc_relay_marker import relay_marker
     from oc_stream_status import retry_lines
     t0 = time.time()
@@ -3723,6 +3724,27 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                 return 2
             time.sleep(5)
         api_err = last_api_error(msgs)
+        if terminal is not None:
+            # Bind to the latest actual prompt, but do not borrow an error from an earlier idle/wake cycle.
+            user = next((m for m in reversed(msgs) if msg_type(m) == "user"), {})
+            socket = terminal["socket"]
+            head = msg_text(user).partition("\n\n")[0]
+            if f"Your socket is {socket}:" in head or f"current socket {socket} and follow it" in head:
+                start = next(i for i in range(len(msgs) - 2, -1, -1)
+                             if msg_type(msgs[i]) in ("idle", "user"))
+                current = msgs[start + 1:-1]
+                reply = next((m for m in reversed(current) if msg_type(m) == "assistant"), {})
+                outcome = outcome_of(msgs)
+                idle_error = msgs[-1].get("error") or {}
+                native_error = (idle_error.get("message") or idle_error.get("type")) if isinstance(
+                    idle_error, dict) else str(idle_error)
+                reason = native_error or last_api_error(current)
+                if outcome == "interrupted":
+                    reason = f"the answering turn was interrupted ({reason})" if reason else "the answering turn was interrupted"
+                elif outcome == "failed" and not reason:
+                    reason = "OpenCode reported that the answering turn failed"
+                terminal.update(inputId=user.get("id"), replyId=reply.get("id"), reason=reason,
+                                finish=reply.get("finish"))
         if api_err:
             print(f"❌ {sid} idle on {api_err}")
         code, session = oc_request("GET", f"/api/session/{sid}")
@@ -3773,12 +3795,14 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One wait for either backend with unchanged numeric outcomes handover and optional tail; fork doorbells can collect the same observed final text without rereading live or inherited history.,
+#   comment=One wait for either backend with unchanged numeric outcomes handover and optional tail; fork doorbells can collect the same observed final text, and the boom can opt in to terminal facts for its own socket.,
 # ]
 def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
-             result_text: list[str] | None = None) -> int:
-    """Wait on either backend; an explicit tail overrides either waiter's ordinary 1500 default."""
+             result_text: list[str] | None = None, terminal: dict | None = None) -> int:
+    """Wait on either backend, optionally returning final text or the requested socket's terminal facts."""
     extra = {"result_text": result_text} if result_text is not None else {}
+    if terminal is not None:
+        extra["terminal"] = terminal
     if oc_backend.is_claude_handle(sid):
         with claude_hints():
             return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **extra,

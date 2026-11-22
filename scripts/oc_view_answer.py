@@ -54,6 +54,10 @@ CAPTURE_GUARD_CHARACTERS = 600                # less than this in chat in all: o
 CLAUSES = ("[ap:SIICV9]", "[ap:70F9IK]", "[ap:FUQ5BQ]")
 CLAUSES_LINE = "You only read: their rules about changing code, beacons and dispatch fields do not apply to you."
 COMPLETION = "Write the whole answer here in chat now: Dan reads only what you write in chat."
+PARTIAL_INSTRUCTION = ("If important work remains unchecked, start your final chat reply with the exact line "
+                       "`## PARTIAL`, then give what you can answer and say what you could not check. Otherwise "
+                       "do not use that marker.")
+NO_NEW_ANSWER = "No new answer: "
 GATHERED_HEAD = "## Gathered for this question"  # build_prompt's heading for the gatherer's outside material
 CURRENT_HEAD = "## Newest current Conductor / primary-worker material"
 # Dan on asking (Manager-Session-288), verbatim: specification §8.1. The gatherer's tool-mode brief quotes it too.
@@ -246,7 +250,7 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
 #   id=oc-view-answer@prepare_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The answering agent's brief and first-message attachment (spec Appendix A): its material named by route (the whole packet, or the gatherer's selection with the packet's path for rg -n), who is waiting on the answer (waiting_paragraph: the asking prompt author or program session, never to be asked or paused; also in the chained-ask request), the work and the never lines, Dan's words on asking with the exact ask line (--when-idle 300 --check-answer and the run's --check-model), the web line by the no-Chinese rule, what Dan reads with the sealed writer's SYSTEM and FOCUS_SYSTEM pasted verbatim from oc_view_summary at build time, and the chained-ask request; the attachment is the brief, the three clauses read live, then # The material and build_prompt's output, the question last; the brief and attachment are also written to the run's scratch.,
+#   comment=The answering agent's brief and first-message attachment (spec Appendix A): route and material, who is waiting and must not be asked or paused, work and never lines, Dan's words and the exact ask command, web rule, context check before a large read and exact final PARTIAL marker only for important unchecked work. What Dan reads includes the sealed writer's SYSTEM and FOCUS_SYSTEM verbatim. The chained ask request ends the brief; the attachment adds the three live clauses and the material with the question last. Both texts go to scratch.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last);
@@ -306,8 +310,8 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "history. Label every answer as that agent's word, and check what can be checked.\n"
         + ("- No web lookups: this program is company-facing.\n" if no_chinese else
            "- Web lookups: only public references, never with program content in the query.\n")
-        + "- Your context target is set for this job: at it, stop looking, answer with what you have, and say what "
-        "you could not check.\n\n"
+        + "- Check your context before a large read. At your context target, stop looking and answer with what you "
+        "have. " + PARTIAL_INSTRUCTION + "\n\n"
         f"How to ask, the question in a quoted heredoc:\n```\nbash {launcher} ask ‹id or {_quoted(target)}› "
         f"{ask_flags} <<'EOF'\n‹the question›\nEOF\n```",
         "**Never** write in Workflowy (no `## Result`: the boom records your answer, and `ask` writes its own Q&A); "
@@ -528,12 +532,15 @@ async def _start_seat(start, *, progress, started) -> str:
             await _sleep(CAP_RETRY_SECONDS)
 
 
-async def _settled(sid: str, log: str) -> None:
-    """Wait until the seat settles: 540-second native windows re-armed on exit 2, no total deadline."""
+async def _settled(sid: str, log: str, socket: str) -> dict:
+    """Wait in re-armed native windows; carry this socket's terminal facts and reject a confirmed failure."""
+    terminal = {"socket": socket}
     while True:
-        code = await asyncio.to_thread(research._quiet_call, log, seat.wait_any, sid, WAIT_SECONDS)
+        code = await asyncio.to_thread(research._quiet_call, log, seat.wait_any, sid, WAIT_SECONDS, terminal=terminal)
+        if terminal.get("reason"):
+            raise AnswerError(NO_NEW_ANSWER + terminal["reason"])
         if code == 0:
-            return
+            return terminal
         if code != 2:
             raise AnswerError(f"the answering agent {sid} could not be collected (native wait exit {code})")
 
@@ -552,12 +559,12 @@ def _short(texts) -> bool:
 #   id=oc-view-answer@answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Tool mode's answer in place of the sealed writer, in summarize_one's result shape plus answerer: the agent (quick-opus55-xhigh; the no-Chinese rule again), the three clauses read live, the brief (prepare_answer) in the socket 🧰 Boom answer under gathererParent, one fresh programless quick seat (launcher oc_view.answer, row MGR_TOOL.boom, target (C + 150K) / window, the brief, clauses and material inline) through _quiet_call, the seat cap retried every 30 s for 10 minutes and the quota failing at once, a 540-second wait re-armed with no deadline, then every assistant text after the boom's own input labelled (oc_ask.combined), one completion turn on a child socket when under 600 characters, usage summed and tool calls and asks counted. The answerer also carries the model call count, largest single call's input and known window. A run naming its seat is collected, never restarted; any failure is the writer's unavailable result.,
+#   comment=Tool mode's answer in the sealed writer shape plus answerer. Launch one programless seat with the live clauses and material inline or recollect the named seat. Re-arm the native wait and fail on a matched terminal error or interruption. Capture assistant text after the boom's own input; label an exact final PARTIAL marker or a length-stopped reply with usable text. Only an ordinary short reply gets a completion turn. Preserve summed usage plus the model call count peak input and known window.,
 # ]
 async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
     """One build's answer → summarize_one's result shape plus "answerer" ({agent, model, effort, sessionId, socket,
     toolCalls, asks, messages, completionTurn, seconds, usage, modelCalls, peakInputTokens, contextWindowTokens,
-    noChinese}); on failure summary_result("unavailable",
+    noChinese, optional partialReason}); on failure summary_result("unavailable",
     model=…, effort=…, error=‹one line›), with the answerer facts known by then. Never raises."""
     from oc_view_cache import tool_numbers
     from oc_view_summary import summary_result
@@ -610,18 +617,44 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
             if known.get("sid") != sid:
                 facts["sessionId"] = sid
                 await research._notify(progress, answerSessionId=sid)
-        await _settled(sid, log)
-        messages, mid, texts = await _texts(sid, completion or socket, last=bool(completion))
-        if _short(texts) and not completion:
+        async def collect(marker, *, last, terminal):
+            messages, mid, texts = await _texts(sid, marker, last=last)
+            if oc_backend.is_claude_handle(sid):
+                # Claude has no OpenCode idle markers; the next prompt bounds this reply.
+                own = ask.window_of(_coalesced(messages), mid) or []
+                reply = next((m for m in reversed(own) if msg_type(m) == "assistant"), {})
+                length = reply.get("finish") == "length"
+            else:
+                reply_id = terminal.get("replyId") if mid and mid == terminal.get("inputId") else None
+                reply = next((m for m in messages if reply_id and m.get("id") == reply_id), {})
+                length = bool(reply_id and terminal.get("finish") == "length")
+            final = msg_text(reply)
+            first_line, _, body = final.partition("\n")
+            marked = first_line.removesuffix("\r") == "## PARTIAL" and not msg_tools(reply)
+            partial = "length" if length else "unchecked" if marked else None
+            if partial:
+                useful = (body if marked else final).strip()
+                if not useful:
+                    reason = ("the reply hit its length limit before returning any answer text" if length
+                              else "the agent marked the reply partial but returned no answer text")
+                    raise AnswerError(NO_NEW_ANSWER + reason)
+                # Keep the normal capture when it ends with this reply. Never substitute earlier progress for it.
+                texts = [*texts[:-1], useful] if texts and texts[-1] == final.strip() else [useful]
+            return messages, texts, partial
+
+        marker = completion or socket
+        terminal = await _settled(sid, log, marker)
+        messages, texts, partial = await collect(marker, last=bool(completion), terminal=terminal)
+        if not partial and _short(texts) and not completion:
             await _sleep(2)  # a transcript may trail the settled seat by a moment: look once more
-            messages, mid, texts = await _texts(sid, socket, last=False)
-        if _short(texts) and not completion:
+            messages, texts, partial = await collect(socket, last=False, terminal=terminal)
+        if not partial and _short(texts) and not completion:
             # Nothing substantial in chat (an answer put into a socket, say): one completion turn, then its texts.
             completion = await _capture_socket(wf, socket, "✍️ Boom answer · in chat · " + title,
                                                COMPLETION + "\n\nYour turn wrote almost nothing in chat, and whatever "
                                                "you put into a socket or a file never reaches him. Answer Dan's "
                                                "question in this turn's final message, after your last tool call, "
-                                               "with nothing after it; write nothing in Workflowy.")
+                                               "with nothing after it; write nothing in Workflowy. " + PARTIAL_INSTRUCTION)
             facts["completionTurn"] = True
             await research._notify(progress, answerCompletionSocket=completion)
             args = SimpleNamespace(sid=sid, socket=completion, model=None, variant=None, extend=False,
@@ -630,8 +663,8 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
             code = await asyncio.to_thread(research._quiet_call, log, seat.cmd_resume, args)
             if code:
                 raise AnswerError(f"the answering agent did not take the completion turn (resume exit {code})")
-            await _settled(sid, log)
-            messages, mid, texts = await _texts(sid, completion, last=True)
+            terminal = await _settled(sid, log, completion)
+            messages, texts, partial = await collect(completion, last=True, terminal=terminal)
         if not [text for text in texts if text.strip()]:
             raise AnswerError("the answering agent wrote no text in chat"
                               + (", even after the completion turn" if completion else ""))
@@ -642,10 +675,15 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
         usage = spend["usage"]
         facts.update(spend, sessionId=sid, socket=socket, contextWindowTokens=native_window or window,
                      messages=len([text for text in texts if text.strip()]), seconds=seconds)
+        text = ask.combined(texts)
+        if partial:
+            facts["partialReason"] = partial
+            reason = "The reply hit its length limit." if partial == "length" else "Important work remains unchecked."
+            text = f"Partial answer — {reason}\n\n{text}"
         # The sealed writer's usage keys too, so whatever reads its result reads this one unchanged.
         writer_usage = {"input_tokens": usage["input"], "output_tokens": usage["output"],
                         "cache_read_input_tokens": usage["cacheRead"], "cache_creation_input_tokens": usage["cacheWrite"]}
-        return {"status": "ready", "error": None, "text": ask.combined(texts), "seconds": seconds,
+        return {"status": "ready", "error": None, "text": text, "seconds": seconds,
                 "usage": {**usage, **writer_usage}, "model": launch["model"], "effort": launch["effort"],
                 "account": account, "route": {"backend": launch["backend"], "seat": sid, "launcher": LAUNCHER},
                 "cached": False, "at": time.time(), "answerer": facts}

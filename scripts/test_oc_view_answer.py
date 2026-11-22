@@ -134,7 +134,7 @@ class FakeSeat:
         print("   first message u-first · acknowledged by Claude", flush=True)
         return self.sid
 
-    def wait_any(self, sid, max_s):
+    def wait_any(self, sid, max_s, *, terminal=None):
         self.waited.append((sid, max_s))
         print("native wait diagnostic", flush=True)
         return self.codes.pop(0) if self.codes else 0
@@ -508,6 +508,67 @@ def test_a_refused_completion_turn_fails_the_build(tmp_path, monkeypatch, clock)
     FakeSeat(monkeypatch, [reply("msg_A", "short", at=1_000_100)], resume_code=3)
     result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
     assert result["error"] == "the answering agent did not take the completion turn (resume exit 3)"
+
+
+def test_an_exact_partial_marker_on_the_final_reply_skips_the_completion_turn(tmp_path, monkeypatch, clock):
+    seat = FakeSeat(monkeypatch, [reply("msg_A", "Checking sources.", at=1_000_100),
+                                reply("msg_B", "## PARTIAL\nI checked desktop, not phone.", at=1_000_900)])
+    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
+    assert result["status"] == "ready" and result["answerer"]["partialReason"] == "unchecked"
+    assert result["text"].startswith("Partial answer — Important work remains unchecked.\n\n")
+    assert result["text"].endswith("I checked desktop, not phone.") and "## PARTIAL" not in result["text"]
+    assert seat.resumes == [] and clock.sleeps == []
+    assert "`## PARTIAL`" in seat.starts[0]["attachment"]
+
+
+@pytest.mark.parametrize("last", ["The complete answer. ", "## PARTIAL is not an exact marker. "])
+def test_a_progress_marker_and_an_inexact_marker_do_not_label_the_answer(tmp_path, monkeypatch, clock, last):
+    FakeSeat(monkeypatch, [reply("msg_A", "## PARTIAL\nI am still looking.", at=1_000_100,
+                                tools=[("Bash", {"command": "ls"})]),
+                          reply("msg_B", last + LONG, at=1_000_900)])
+    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
+    assert result["status"] == "ready" and "partialReason" not in result["answerer"]
+    assert result["text"].endswith(last + LONG)
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("text", ["The verified cause is X.", ""])
+def test_a_native_length_stop_requires_its_own_reply_text(tmp_path, monkeypatch, clock, backend, text):
+    seat = FakeSeat(monkeypatch, [reply("msg_A", "Earlier progress. " + LONG, at=1_000_100),
+                                {**reply("msg_B", text, at=1_000_900), "finish": "length"}],
+                    sid=SID if backend == "claude" else "ses_length")
+    run = run_record(tmp_path)
+    if backend == "opencode":
+        def wait(sid, maximum, *, terminal):
+            terminal.update(inputId="u-first", replyId="msg_B", finish="length")
+            return seat.wait_any(sid, maximum)
+        monkeypatch.setattr(answering.seat, "wait_any", wait)
+        monkeypatch.setattr(answering.common, "oc_session", lambda sid: {"account": "personal"})
+        run["answerAgent"] = "quick-grok47sub-xhigh"
+    result = asyncio.run(answering.answer(run, PROMPT, wf=FakeWF()))
+    if text:
+        assert result["status"] == "ready" and result["answerer"]["partialReason"] == "length"
+        assert result["text"].startswith("Partial answer — The reply hit its length limit.\n\n")
+        assert result["text"].endswith(text)
+    else:
+        assert result["status"] == "unavailable" and result["text"] is None
+        assert result["error"] == "No new answer: the reply hit its length limit before returning any answer text"
+    assert seat.resumes == [] and clock.sleeps == []
+
+
+@pytest.mark.parametrize("code", [0, 4])
+def test_a_confirmed_failure_does_not_publish_earlier_chat(tmp_path, monkeypatch, clock, code):
+    seat = FakeSeat(monkeypatch, [reply("msg_A", "Earlier progress. " + LONG, at=1_000_100)], waits=[code])
+
+    def wait(sid, maximum, *, terminal):
+        assert terminal["socket"] == "[ap:ANSWER1]"
+        terminal["reason"] = "context window exceeded"
+        return seat.wait_any(sid, maximum)
+    monkeypatch.setattr(answering.seat, "wait_any", wait)
+    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert result["error"] == "No new answer: context window exceeded"
+    assert seat.resumes == [] and clock.sleeps == []
 
 
 # ----------------------------------------------------------------------------- start refusals, on a fake clock

@@ -556,13 +556,15 @@ def _ago(seconds) -> str:
 
 
 def _tool_header(result: dict) -> list[str]:
-    """A tool answer's provenance ([ap:GMOCN3] §7.7): the 🧰 answerer line (`cached from …` for a cached answer, as the
-    🧭 line has it), the gatherer's Investigated by line with its job and asks, and once the shown answer is more than
+    """A tool answer's provenance ([ap:GMOCN3] §7.7): the 🧰 answerer line, labelled if partial and dated if cached,
+    the gatherer's Investigated by line with its job and asks, and once the shown answer is more than
     an hour old the age line ([ap:UZA2ED] tweak 2): a stored tool answer is never rebuilt on its own."""
     from oc_view_answer import answerer_line
     from oc_view_now import clock
     from oc_view_research import investigator_line
     header = answerer_line(result["answerer"])
+    if result["answerer"].get("partialReason"):
+        header = "🧰 Partial answer" + header.removeprefix("🧰 Answer")
     if result.get("cached") and result.get("at"):
         header += f" · cached from {clock(result['at'] * 1000)}"
     lines = [header]
@@ -583,15 +585,26 @@ def _tool_header(result: dict) -> list[str]:
 
 def summary_lines(result: dict) -> list[str]:
     """Readable display with real account provenance, blank lines and a caller-owned socket wait when available.
-    A tool answer (its `answerer`) opens with the 🧰 header instead of the 🧭 one (_tool_header)."""
+    A tool answer opens with its 🧰 header, or a confirmed stop notice above any previous answer."""
     from oc_view_now import clock
     from oc_view_run import update_wire
     if result.get("status") == "disabled":
         return []
+    update = update_wire(result.get("update"), json_mode=False)
+    error = str((update or {}).get("error") or "")
+    answer_stopped = False
+    if result.get("mode") == "tools" and (update or {}).get("state") == "failed":
+        from oc_view_answer import NO_NEW_ANSWER
+        answer_stopped = error.startswith(NO_NEW_ANSWER)
     lines = []
+    if answer_stopped:
+        lines.append(f"⚠️ {error.rstrip('.!?:;')}. Ask the same question with --refresh to try now.")
+        if result.get("status") == "ready" and (result.get("cache") or {}).get("focusMatched"):
+            lines.append("Showing the previous saved answer.")
     if result.get("status") != "ready":
         label = "skipped" if result.get("status") == "skipped" else "unavailable"
-        lines.append(f"🧭 Summary {label}: {result.get('error') or 'No account is available yet.'}")
+        if not answer_stopped:
+            lines.append(f"🧭 Summary {label}: {result.get('error') or 'No account is available yet.'}")
         if (result.get("live") or {}).get("text"):
             lines.extend("   " + line for line in result["live"]["text"].split("\n"))
     else:
@@ -613,11 +626,10 @@ def summary_lines(result: dict) -> list[str]:
         lines.extend("   " + line for line in (result.get("text") or "").split("\n"))
     for note in result.get("notes") or []:
         lines.append("   (" + note + ")")
-    update = update_wire(result.get("update"), json_mode=False)
     if update:
         if update.get("state") not in ("ready", "failed"):
             lines.append(f"↻ Account update {update['runId']} · {update['state']}; the account above remains available.")
-        if update.get("error"):
+        if update.get("error") and not answer_stopped:
             retry = clock(update["nextAutomaticAt"]) if update.get("nextAutomaticAt") else "unknown"
             lines.append(f"   Update failed: {update['error']} · next automatic eligibility {retry}; --refresh retries now.")
         doorbell = update.get("doorbell")

@@ -520,9 +520,14 @@ def test_wait_any_passes_an_explicit_tail_to_either_backend(world, monkeypatch):
     assert oc_seat.wait_any(FORK, 60, tail=20000) == 0
     assert calls == [(FORK, {"max_s": 60, "superseded": None}),
                      (FORK, {"max_s": 60, "superseded": None, "tail": 20000})]
+    terminal = {"socket": "[ap:BOOM]"}
+    assert oc_seat.wait_any(FORK, 60, terminal=terminal) == 0
+    assert calls[-1] == (FORK, {"max_s": 60, "superseded": None, "terminal": terminal})
     monkeypatch.setattr(oc_seat, "do_wait", lambda sid, max_s, **kw: (calls.append((sid, kw)), 2)[1])
     assert oc_seat.wait_any("ses_sol", 60, tail=20000) == 2
     assert calls[-1] == ("ses_sol", {"superseded": None, "tail": 20000})
+    assert oc_seat.wait_any("ses_sol", 60, terminal=terminal) == 2
+    assert calls[-1] == ("ses_sol", {"superseded": None, "terminal": terminal})
 
 
 @pytest.mark.parametrize("doorbell,quick,phase1", [(None, True, 0), (None, False, 0), ("program", True, 0),

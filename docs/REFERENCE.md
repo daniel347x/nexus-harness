@@ -668,10 +668,12 @@ A question's key adds a `"tools"` marker, so an older ordinary answer to the sam
 follow-ups go through the combiner above. **A stored tool answer is never rebuilt on its own,** whatever changed:
 only `--refresh` asks again, and past an hour its display says how old it is. While one builds, the stand-in is
 labelled: an older ordinary answer to the same words if one is still kept, else the standing account, else none.
-The answer opens `🧰 Answer · ‹model› (‹agent›) on Max · … · context in use: 155K input tokens (largest single
+A complete answer opens `🧰 Answer · ‹model› (‹agent›) on Max · … · context in use: 155K input tokens (largest single
 call; 15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`, then the
 gatherer's `Investigated by …` line (its job and asks). Both input figures include cache reads and writes. The
 window share appears only when known; older answers report that the largest single call was not recorded.
+`Partial answer` labels useful text when the agent leaves important work unchecked or the reply hits a length
+limit. `No new answer` names a confirmed stop without a usable reply; any previous saved answer stays available.
 Overrides, each flag beating its environment
 twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses): `--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`

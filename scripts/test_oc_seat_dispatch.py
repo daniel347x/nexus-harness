@@ -347,6 +347,38 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
     assert code == 0 and "UNAVAILABLE" in out and "no completed copied" in out
 
 
+@pytest.mark.parametrize("outcome,idle_error,reason", [
+    ("failed", {"message": "Prompt is too long"}, "Prompt is too long"),
+    ("interrupted", None, "the answering turn was interrupted"),
+    ("succeeded", None, None),
+])
+def test_opencode_wait_carries_the_current_idle_reason_without_changing_the_wait(
+        monkeypatch, outcome, idle_error, reason):
+    turns = [
+        {"type": "user", "id": "old", "text": "Your socket is [ap:PREVIOUS]: its note is your prompt."},
+        {"type": "assistant", "error": {"message": "Stale error"}},
+        {"type": "idle", "outcome": "failed"},
+        {"type": "user", "id": "current", "text": "Then read your current socket [ap:CURRENT] and follow it."},
+        {"type": "assistant", "id": "reply", "finish": "length", "content": [{"type": "text", "text": "Useful text."}]},
+        {"type": "idle", "outcome": outcome, "error": idle_error},
+    ]
+    session = {"id": "ses_answer", "metadata": {"kind": "seat", "fresh": True}, "time": {"created": 0}}
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", turns, ""))
+    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
+    monkeypatch.setattr(oc_seat, "oc_request", lambda method, path, *a: (200, session))
+    monkeypatch.setattr(oc_seat, "split_session_turns", lambda s, msgs: ([m for m in msgs if m.get("id") == "reply"], []))
+    previous = {"socket": "[ap:PREVIOUS]"}
+    terminal = {"socket": "[ap:CURRENT]"}
+    plain = run(oc_seat.do_wait, "ses_answer", 5)
+    assert plain[0] == 0
+    assert plain == run(oc_seat.do_wait, "ses_answer", 5, terminal=terminal)
+    assert plain == run(oc_seat.do_wait, "ses_answer", 5, terminal=previous)
+    assert previous == {"socket": "[ap:PREVIOUS]"}
+    assert terminal == {"socket": "[ap:CURRENT]", "inputId": "current", "replyId": "reply", "reason": reason,
+                        "finish": "length"}
+
+
 def test_opencode_pre_pass_pins_fast_and_announces_before_send(host, opencode, monkeypatch, capsys):
     def send(sid, text, **k):
         announced = capsys.readouterr().out
