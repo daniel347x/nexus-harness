@@ -234,7 +234,7 @@ window.opcHelpContent = {
               '- Code: `scripts/oc_seat.py` (`manager_fork_prompt`, `forklift_wait`); the overlap rules are 🚦 PARALLEL PROGRAMS [ap:8TRTVQ].',
             ],
           },
-          {note: '**You don\'t have to forklift.** The Manager can do the work itself, or start a quick or a full program itself: "kick off", "launch" or "start" without the word "forklift" means the Manager does it. A quick worker can be asked to start one too (a plain fork cannot: it leaves that to the forklift). The forklift is the usual way, not the only one.'},
+          {note: '**The forklift is the default.** Ask the Manager to run, kick off, launch or start a quick or a full program and it forklifts it, whether or not you say "forklift". It prepares and launches one itself only when you ask it to, or when the forklift can\'t take it (the call is refused, or a full program comes too late in the Manager\'s window). The Manager can still do the work itself without a program, and a quick worker can be asked to start one too (a plain fork cannot: it leaves that to the forklift).'},
           {
             id: 'quick-program', cat: 'quick-program', name: '⚡ Quick program', tag: 'generally kicked off by a forklift', cmd: 'oc.sh quick',
             in: 'A job file. The script makes the program, its job Anchor Point and a [[Conductor]] that owns the job.',

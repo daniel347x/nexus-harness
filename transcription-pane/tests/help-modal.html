@@ -387,7 +387,7 @@
       rect(qa('.opc-help-card',jobs())[1]).left>rect(qa('.opc-help-card',jobs())[0]).right);
     check('desktop: its entries in order, all closed, the plain note between the forklift and the quick program not an expander',
       entries('jobs').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='quick-worker subagent fork-worker forklift quick-program program-worker follow-up'&&
-      entries('jobs').every(e=>!e.open)&&(()=>{const note=q('.opc-help-note',jobs());return note&&note.tagName==='P'&&/don.t have to forklift/.test(note.textContent)&&
+      entries('jobs').every(e=>!e.open)&&(()=>{const note=q('.opc-help-note',jobs());return note&&note.tagName==='P'&&/forklift is the default/.test(note.textContent)&&
         (entry('forklift').compareDocumentPosition(note)&4)&&(note.compareDocumentPosition(entry('quick-program'))&4);})());
     const colour=id=>dw.getComputedStyle(entry(id)).borderLeftColor;
     check('desktop: a colour to each category: the workers share one; the forklift, the quick program, the program worker and the follow-up each have their own',
