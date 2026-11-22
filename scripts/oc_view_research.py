@@ -57,6 +57,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+import oc_backend
 import oc_common as common
 import oc_pack as pack
 import oc_seat as seat
@@ -89,6 +90,7 @@ GUARDED_SNIPPET = ("Guarded snippet: its head and tail; the elision row names th
                    "omitted lines.")
 OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in its order; gaps and qualifications are "
                    "not empty sources.")
+RESEARCH_INCOMPLETE = "Research incomplete"
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
 _START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b")
@@ -253,9 +255,12 @@ def investigator_of(launch: dict, usage=None) -> dict:
 
 
 def investigator_line(info) -> str | None:
-    """One provenance sentence naming the investigator's actual model, or None when research did not run."""
-    if not isinstance(info, dict) or not (info.get("model") or info.get("agent")):
+    """Render the investigator's provenance and any confirmed research cutoff."""
+    if not isinstance(info, dict):
         return None
+    incomplete = info.get("researchIncomplete")
+    if not (info.get("model") or info.get("agent")):
+        return RESEARCH_INCOMPLETE if incomplete else None
     model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
     pinned = f"{model}:{effort}" if model and effort else (model or agent)
     who = f"{pinned} ({agent})" if agent and pinned != agent else pinned
@@ -266,6 +271,8 @@ def investigator_line(info) -> str | None:
         line += "; no Chinese model (the no-Chinese rule)"
     if info.get("chineseHelpers"):
         line += "; ⚠️ yet a helper ran on a Chinese model: " + ", ".join(map(str, info["chineseHelpers"]))
+    if incomplete:
+        line += "; " + RESEARCH_INCOMPLETE
     return line
 
 
@@ -703,6 +710,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "**Gather, never answer.** You never draft the answer: hand over records whole, your labelled summaries and "
         "the Q&As. You publish no account and write no answer AP. After saving the manifest, put a short receipt under "
         "## Result in your own socket.",
+        "**Save usable evidence early.** Write a valid manifest once you have useful material, before you run out of "
+        "context. Update it as you go. In your dossier, name important sources or checks you could not finish.",
         f"**The hand-off.** One manifest at {manifest_path}, in the oc_pack grammar below, in the order the answering "
         f"agent should read it; your dossier at {dossier_path}, listed with one `file {dossier_path}` line. The dossier "
         "holds your summaries, each under `### Summary by the gatherer · ‹what it covers›` with a next line `Covers: "
@@ -1351,7 +1360,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT; under the no-Chinese rule, the run's or the program's, a Chinese choice becomes Grok, the fallback is Haiku and a helper on a Chinese model is flagged on the investigator) for a full or delta selection, its first message carrying the frame inline (prepare_research's attachment), then returns its rendered manifest, native usage and investigator provenance without writing an account. In tool mode (run["tools"]) the attachment also holds the earlier questions and the question, and any seat target passes through to the start, defaults to quick-grok47sub-xhigh with the tool fallback (research_fallback), and renders by identity (render_handoff: text, outsideText, earlier, gaps).,
+#   comment=Starts or recollects one programless gatherer and returns its rendered manifest native usage and investigator provenance. Keeps the one Grok start fallback to GLM or Haiku under the no-Chinese rule. Tool mode renders by identity and keeps usable evidence from a confirmed native cutoff with Research incomplete; a cutoff with no usable evidence still fails.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:
@@ -1371,7 +1380,8 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
     Tool mode (`run["tools"]`, the run's tool_numbers, with its route and job)
     writes the tool brief, starts the seat with its attachment and
     `target` (a context fraction; None: the agent's own profile), falls back by
-    research_fallback, and renders through render_handoff.
+    research_fallback, and renders through render_handoff. Only tool mode can
+    collect usable evidence after a confirmed cutoff of its own gatherer turn.
     """
     no_chinese = run_no_chinese(run)
     tools = run.get("tools") if isinstance(run.get("tools"), dict) else None
@@ -1422,16 +1432,20 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
             recovery["sessionId"] = sid
             await _notify(progress, sessionId=sid, phase="gathering")
         while True:
-            code = await asyncio.to_thread(_quiet_call, prepared["logPath"], seat.wait_any, sid, WAIT_SECONDS)
+            terminal = {"socket": socket}
+            code = await asyncio.to_thread(_quiet_call, prepared["logPath"], seat.wait_any, sid, WAIT_SECONDS,
+                                           **({"terminal": terminal} if tools else {}))
             if code != 2:
                 break
+        incomplete = (tools is not None and code in (0, oc_backend.EXIT_ATTENTION)
+                      and (bool(terminal.get("reason")) or terminal.get("finish") == "length"))
         usage = await asyncio.to_thread(_quiet_call, prepared["logPath"], _collect_native_usage, sid)
         if launch:
             if no_chinese:  # the brief forbids it; a breach is shown on the account, never hidden
                 launch["chineseHelpers"] = [helper.get("sessionId") for helper in usage.get("helpers") or []
                                             if helper.get("model") and not non_chinese_model(helper["model"])]
             recovery["investigator"] = investigator_of(launch, usage)
-        if code != 0:
+        if code != 0 and not incomplete:
             raise ResearchError(f"Research gatherer could not be collected (native wait exit {code}); its known seat is retained.",
                                 nativeWaitExit=code)
         manifest_file = Path(prepared["manifestPath"])
@@ -1443,6 +1457,12 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         rendered = (await render_handoff(run, manifest, bundle, wf=wf) if tools else
                     await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
                                           coverage=bundle.get("coverage")))
+        if incomplete:
+            if not any(row["status"] in ("rendered", "partial") and section[2].strip()
+                       for row, section in zip(rendered["items"], rendered["sections"])):
+                raise ResearchError("Research gatherer stopped without usable evidence in its manifest.")
+            recovery["investigator"] = {**(recovery.get("investigator") or run.get("investigator") or {}),
+                                        "researchIncomplete": True}
         action = _gathering_action(run, prepared, rendered["items"])
         await _notify(progress, phase="rendering", gatheringAction=action)
         rendered.update(usage=usage, sessionId=sid, gathererSocket=socket,

@@ -1347,13 +1347,14 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One tool-mode generation in the owner: the packet with its earlier-record Docks (earlier_records=True), its frame (the card whole, SkyView, current Briefs) fitted to C/2 by §4's fallback (_fit_frame), then the references block (Part A and the curated DECISIONs) and the other-sources index (Part B) appended to orientation (other_sources, both kept in the scratch), the earlier questions offered (offer_thread) and the combiner's picks attached whole, P measured and routed by the size's budget D (direct, job outside; gathered, job select), the Max quota checked only for a Claude answering agent, research-input.json frozen on both routes, then always the gatherer (its asks and hand-off on the investigator), the answering agent's material composed (tool_material) and kept under the ceiling C (_within_ceiling's tool order), and the answering agent (oc_view_answer.answer) in place of the sealed writer; an owner restarted mid-build recollects the same gatherer and the same answering seat.,
+#   comment=One tool mode generation: freeze the packet with earlier records references and the other sources index; route its measured material and check Max quota only for a Claude answerer. Collect the gatherer and record its asks and any confirmed cutoff on the investigator. Compose the answer material under the ceiling without a trim turn for an interrupted gatherer. Invoke the answering seat not the sealed writer. Recovery recollects the same seats.,
 # ]
 async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
                            prompt_builder, clock, previous):
     """One tool run's generation (specification [ap:GMOCN3] §3.1 steps 4-9; contract [ap:547BDB] §1-§3, §7.2) →
     (account, bundle, packet) for _execute's publication tail, or None when the run ended here (the Max quota refused,
-    recorded as the sealed writer's refusal is). The sealed writer is never called."""
+    recorded as the sealed writer's refusal is). Usable incomplete research reaches the answerer with its label
+    and without another turn for the gatherer. The sealed writer is never called."""
     from oc_view_cache import opus_tokens, plan_build
     from oc_view_research import gather_research, trim_research
     from oc_view_summary import thread_block
@@ -1462,7 +1463,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         return prompt_builder(source, card=run["row"].get("card"), prior=None, current=material, hint=run.get("hint"),
                               now=clock(), state=run["row"].get("state"), thread=thread, gathered=gathered)
     handoff = {"packet": packet, "rendered": rendered}
-    prompt, bundle, current = await _within_ceiling(cache, run, None, current, build, trim=trim_research, wf=wf,
+    trim = None if run["investigator"].get("researchIncomplete") else trim_research
+    prompt, bundle, current = await _within_ceiling(cache, run, None, current, build, trim=trim, wf=wf,
                                                     progress=progress, ceiling=numbers["ceiling"], handoff=handoff)
     packet, rendered, material = handoff["packet"], handoff["rendered"], handoff["material"]
     thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
@@ -1791,7 +1793,9 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
     "chosen", "threadRecord"} for build_prompt(bundle, …, thread=, gathered=). Direct: the whole packet; gathered:
     the packet's frame with the gatherer's packet selection in place of its history, as the sealed gathered route
     has it. The thread is every chosen earlier question whole (earlier_keys, thread_block); `chosen`
-    (the owner's ceiling, past its other steps) replaces that choice with the keys still attached."""
+    (the owner's ceiling, past its other steps) replaces that choice with the keys still attached. Confirmed
+    incomplete research is labelled in the material and counted against the same ceiling."""
+    from oc_view_research import RESEARCH_INCOMPLETE
     from oc_view_summary import thread_block
     whole = {key: value for key, value in (packet or {}).items() if key != "changes"}
     if run.get("route") == "gathered":
@@ -1803,6 +1807,10 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
         bundle = whole
     chosen = earlier_keys(run.get("thread"), rendered.get("earlier")) if chosen is None else list(chosen)
     thread = thread_block(cache.entries(), chosen) if chosen else {"text": ""}
+    if (run.get("investigator") or {}).get("researchIncomplete"):
+        note = (f"**{RESEARCH_INCOMPLETE}** — The gatherer stopped before finishing. "
+                "Use the evidence it saved, and check any gaps that matter to the answer.")
+        bundle["orientation"] = "\n\n".join(part for part in (bundle.get("orientation"), note) if part)
     return {"bundle": bundle, "thread": thread["text"], "gathered": rendered.get("outsideText") or "",
             "chosen": chosen, "threadRecord": {key: value for key, value in thread.items() if key != "text"}}
 

@@ -2314,6 +2314,27 @@ def test_a_partial_answer_stays_labelled_in_the_cache_and_in_print(tools_env):
     assert S.summary_wire(shown)["answerer"]["partialReason"] == "unchecked"
 
 
+@pytest.mark.parametrize("size", [2_000, 30_000])
+def test_incomplete_research_reaches_the_answerer_and_stays_labelled_in_the_cache(tools_env, size):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    packet = tool_packet(size)
+    rendered = handoff_render(packet["items"][:1])
+    rendered["investigator"]["researchIncomplete"] = True
+    build = ToolBuild(packet, rendered)
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert "**Research incomplete** — The gatherer stopped before finishing." in build.prompts[0]
+    assert OUTSIDE in build.prompts[0]
+    entry = cache.load_entry(run["key"])
+    assert entry["investigator"]["researchIncomplete"] is True
+    shown = tool_observe(cache, now=11500, start=lambda *a: pytest.fail("no rebuild"))
+    lines = S.summary_lines(shown)
+    assert lines[0].startswith("🧰 Answer ·") and "cached from" in lines[0]
+    assert lines[1].startswith("   Investigated by ") and "; Research incomplete · " in lines[1]
+    assert S.summary_wire(shown)["investigator"]["researchIncomplete"] is True
+
+
 @pytest.mark.parametrize("previous", [True, False])
 def test_a_confirmed_answer_stop_explains_refresh_and_keeps_the_previous_answer(tools_env, previous):
     cache = tools_env.cache

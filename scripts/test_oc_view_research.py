@@ -76,10 +76,16 @@ def fake_native(monkeypatch, wf, manifest=None, waits=(0,), allocation_check=Non
 
     statuses = iter(waits)
 
-    def wait(sid, max_s):
+    def wait(sid, max_s, *, terminal=None):
         observations.append((sid, max_s))
         print("Native wait diagnostic.")
-        return next(statuses)
+        value = next(statuses)
+        if isinstance(value, tuple):
+            code, facts = value
+            assert terminal == {"socket": "[ap:GATHER]"}
+            terminal.update(facts)
+            return code
+        return value
 
     usage = {"gatherer": {"sessionId": native_id, "status": "available", "input": 42, "cost": 0.25},
              "helpers": [{"sessionId": "ses_HELPER", "status": "partial", "input": None}]}
@@ -1094,6 +1100,46 @@ def test_the_tool_gatherer_starts_with_its_attachment_and_target_and_renders_by_
     assert "attachment" not in inputs and "prompt" not in inputs and inputs["job"] == "outside"
     assert result["earlier"] == [1] and "Actual source body." in result["outsideText"] and result["text"] == ""
     assert result["gatheringAction"] == "outside" and result["items"][0]["status"] == "omitted"
+    assert "**Save usable evidence early.**" in wf.prompt and "In your dossier, name important sources" in wf.prompt
+    assert "researchIncomplete" not in result["investigator"]
+
+
+@pytest.mark.parametrize("waits", [
+    ((0, {"reason": "the answering turn was interrupted"}),),
+    ((4, {"reason": "context window exceeded"}),),
+    ((0, {"finish": "length"}),),
+])
+def test_a_confirmed_tool_gatherer_cutoff_keeps_usable_research(tmp_path, monkeypatch, waits):
+    wf = ToolWF(uuids={"[ap:OUT001]": OUT_UUID})
+    launches, waited, _ = fake_native(monkeypatch, wf, "ap [ap:OUT001]\n", waits=waits)
+    result = asyncio.run(research.gather_research(tool_run(tmp_path), tool_bundle(), wf=wf))
+    assert "Actual source body." in result["outsideText"]
+    assert result["investigator"]["researchIncomplete"] is True
+    assert research.investigator_line(result["investigator"]).endswith("; Research incomplete")
+    assert len(launches) == len(waited) == 1
+
+
+@pytest.mark.parametrize("manifest,expected", [
+    (None, "without a nonempty manifest"),
+    (" \n", "without a nonempty manifest"),
+    ("not-a-command xyz\n", "manifest could not be parsed"),
+    ("file /nonexistent/boom-research-dossier.md\n", "without usable evidence"),
+])
+def test_a_cutoff_without_usable_tool_research_still_fails(tmp_path, monkeypatch, manifest, expected):
+    wf = ToolWF()
+    fake_native(monkeypatch, wf, manifest, waits=((4, {"reason": "context window exceeded"}),))
+    with pytest.raises(research.ResearchError, match=expected) as failed:
+        asyncio.run(research.gather_research(tool_run(tmp_path), tool_bundle(), wf=wf))
+    assert "researchIncomplete" not in failed.value.details["investigator"]
+
+
+def test_a_nonterminal_observation_does_not_label_normal_research(tmp_path, monkeypatch):
+    wf = ToolWF(uuids={"[ap:OUT001]": OUT_UUID})
+    fake_native(monkeypatch, wf, "ap [ap:OUT001]\n",
+                waits=((2, {"reason": "a previous turn stopped"}), (0, {})))
+    result = asyncio.run(research.gather_research(tool_run(tmp_path), tool_bundle(), wf=wf))
+    assert "Actual source body." in result["outsideText"]
+    assert "researchIncomplete" not in result["investigator"]
 
 
 def test_the_start_fallback_and_the_default_follow_the_mode(tmp_path, monkeypatch, capsys):
