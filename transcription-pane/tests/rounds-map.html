@@ -706,7 +706,8 @@
         }
         else if(url.startsWith('/api/history/events')){
           if(q.lean!==undefined)return new Response(JSON.stringify(envelope('history',{status:'bad-request',error:'unknown History parameter lean'})),{status:400});
-          const E=fixture.archives[q.key],at=q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(E.length,at+100),more=end<E.length;
+          if(fixture.failEarlier && q.fromSeq!==undefined)return new Response(JSON.stringify(envelope('history',{status:'unavailable',error:'fixture Earlier unavailable'})),{status:502});
+          const E=fixture.archives[q.key],at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(E.length,at+100),more=end<E.length;
           data=envelope('history',{source:'history',sessionRef:'hs-1',scopeRef:'hsc-1',fileEpoch:'h_e1',events:E.slice(at,end).map(e=>({...e})),
             hasMore:more,nextCursor:more?'history-'+end:null,deltaCursor:null,rowsAhead:more,leafRef:null,targetRef:null,branches:[],traces:[],diagnostics:[],status:'complete',change:'snapshot'});
         }
@@ -774,21 +775,34 @@
     await until(()=>dapi.state.session?.storeRef==='history'&&!dapi.state.loading&&drow('Recovery answer'),'desktop History open');await sleep(80);
     check('desktop 📦: a History conversation: the pill grey "Rounds", no round under way '+dsay(),!badge.hidden&&badge.textContent==='Rounds'&&
       !badge.dataset.unseen&&!drounds().streaming&&!drounds().live);
-    const dhplace=JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow});
-    badge.click();await until(()=>dreplies().length===75,'desktop History outline');await sleep(60);
     const dhreads=()=>deskFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
+    const historyTail=drow('Recovery answer'),historyPosts=RR.posts.length;
+    for(const button of ['history-latest','history-follow']) {
+      await dscroll(v.scrollHeight/2);
+      deskFixture.failEarlier=true;
+      await dapi.loadOlder();
+      deskFixture.failEarlier=false;
+      const before=dhreads().length;
+      de(button).click();
+      await sleep(60);
+      check('desktop CV-219: '+button+' follows a resident History end after an unrelated Earlier failure, with no read or mark write',
+        dapi.state.follow&&v.scrollHeight-v.scrollTop-v.clientHeight<=1&&dhreads().length===before&&RR.posts.length===historyPosts&&drow('Recovery answer')===historyTail);
+    }
+    const dhplace=JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow});
+    const beforeOutline=dhreads().length;
+    badge.click();await until(()=>dreplies().length===75,'desktop History outline');await sleep(60);
     check('desktop 📦 Claude: every text message listed including prose beside calls before an interrupt, nothing unread (not a Manager\'s copy: no dot), none under way',!dpanel.hidden&&de('history-rounds-empty').hidden&&dreplies().length===75&&dyours().length===74&&
       drounds().rounds.every(e=>e.info.final)&&dreplies().every(n=>n.dataset.state==='read')&&!dlist.querySelector('.round-read')&&
       de('history-rounds-summary').textContent==='Nothing unread'&&!drounds().streaming);
     check('desktop 📦 wake: a raw Claude task summary labels its reply without a receipt',dli('Historytask').querySelector('.round-wake').textContent==='⚙ archive check');
     check('desktop 📦 outline: accepts History envelopes and reads five ordinary pages, no lean, scroll or read state changed',
-      dhreads().filter(u=>u.includes('fromSeq=')).map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()==='0,100,200,300,400'&&dhreads().every(u=>!u.includes('lean='))&&
+      dhreads().slice(beforeOutline).filter(u=>u.includes('fromSeq=')).map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()==='0,100,200,300,400'&&dhreads().every(u=>!u.includes('lean='))&&
       JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow})===dhplace&&!badge.dataset.unseen&&rgb(dw,badge,'backgroundColor')===GREY);
     check('desktop 📦 previews: full History text has its true end, including exactly 2000 characters',
       dclip(dli('H01'))==='split'&&dend(dli('H01')).endsWith('H01 closing words.')&&dclip(dmine('H02'))==='split'&&dend(dmine('H02')).endsWith('H02 closing words.'));
     dli('H01').querySelector('.round-jump').click();await until(()=>drow('H01 answer')&&!dapi.state.loading,'desktop History round jump');await sleep(80);
-    check('desktop 📦 jump: an outline round uses its own History position and uuid, read around it and flashed',dpanel.hidden&&drow('H01 answer').classList.contains('reveal-flash')&&
-      deskFixture.requests.some(u=>u.startsWith('/api/history/events')&&u.includes('fromSeq='+Math.max(0,h01.seq-20))));
+    check('desktop 📦 jump: an outline round extends the same History run and flashes its own row',dpanel.hidden&&drow('H01 answer').classList.contains('reveal-flash')&&
+      drow('Recovery answer')===historyTail&&dapi.state.rows.get(dapi.state.order[0]).seq<=h01.seq);
     await dapi.browse({storeRef:'history',backend:'history',key:ockey,archivedBackend:'opencode',id:'ses_archived00001',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived OpenCode',source:'opencode',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
     await until(()=>dapi.state.session?.key===ockey&&!dapi.state.loading&&drow('OClast answer'),'desktop OpenCode History');await sleep(40);
@@ -852,10 +866,12 @@
     badge.click();await sleep(80);
     check('desktop ◎ (c): nothing unread: opened at your place (D22) as before, focused',drounds().total===0&&dnearTop(dli('D22'))&&dd.activeElement===dli('D22').querySelector('.round-jump'));
     const d02=DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D02 answer'));
+    const keptD30=drow('D30 answer');
     dli('D02').querySelector('.round-jump').click();
     await until(()=>drow('D02 answer')&&!dapi.state.loading,'desktop jump to an outline round');await sleep(120);
-    check('desktop ⤓: clicking a round older than the window reads around its position (showTurn) and shows it flashed',dpanel.hidden&&!!drow('D02 answer')&&
-      drow('D02 answer').classList.contains('reveal-flash')&&deskFixture.requests.some(u=>u.includes('sessionRef=s2&')&&u.includes('fromSeq='+Math.max(0,d02.seq-20))&&!u.includes('lean=1')));
+    check('desktop ⤓: clicking a round older than the window bridges to its exact row and keeps the tail',dpanel.hidden&&!!drow('D02 answer')&&
+      drow('D02 answer').classList.contains('reveal-flash')&&drow('D30 answer')===keptD30&&
+      dapi.state.rows.get(dapi.state.order[0]).seq<=d02.seq);
     await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s3'));
     await until(()=>dapi.state.session?.sessionRef==='s3'&&!dapi.state.loading&&drow('D30 answer'),'desktop old-server open');await sleep(80);
     const dstatus=de('history-status').textContent;

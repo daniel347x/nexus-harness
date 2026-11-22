@@ -74,6 +74,18 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
   return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
+test('U21 Show does not reopen or land on a different host row at the same sequence',async()=>{
+  const rows=Array.from({length:100},(_,i)=>({...event(i),rowId:'uuid'+i,seq:i}));
+  const f=fixture(url=>url.startsWith('/api/claude/events')?page(rows):undefined,{limits:{}});
+  await f.api.browse(host);
+  const mounted=f.api.state.rows.values().next().value.node;
+  const showing=f.api.showTurn({session:{descriptor:{identity:'host:'+host.executionId,scopeLabel:'main'}},seq:14,uuid:'gone_uuid'});
+  // Reopening the view synchronously is itself a failure, before any final geometry.
+  assert.equal(f.api.state.rows.values().next().value?.node,mounted);
+  assert.equal(await showing,false);
+  assert.ok([...f.api.state.rows.values()].every(row=>!row.node.classList.contains('reveal-flash')));
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/events')).length,1);
+});
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
   const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-old',title:'An unmanaged transcript'};
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:new URLSearchParams(url.split('?')[1]).get('native')==='0'?[host]:[host,native],status:'complete',hasMore:false}):undefined);
@@ -449,10 +461,23 @@ test('a replacement that removes a focused tool defers removal until focus leave
   f.api.reconcile([{...event(1),text:null,status:'response-limit'}],'delta','epoch');f.api.flushRepaints();assert.equal(row.calls[0].node,button);assert.ok(row.deferred);assert.equal(button.parentNode,row.node);
   f.doc.activeElement=null;f.api.flushRepaints();assert.equal(row.calls.length,0);assert.equal(button.parentNode,null);assert.match(row.node.textContent,/Stored body unavailable.*response-limit/);
 });
-test('Jump latest reloads durable pages if selected/focused rows forced tail eviction',async()=>{
-  const f=fixture(undefined,{limits:{maxResidentRows:2}});await f.api.browse(host);f.api.setFollow(false,{byScroll:true});f.doc.activeElement=f.api.state.rows.get('r1').calls[0].node;
-  f.api.reconcile([event(2),event(3)],'forward','epoch');assert.equal(f.api.state.tailEvicted,true);assert.equal(f.api.state.next,null);
-  await f.api.latest();assert.equal(f.requests.length,2);assert.equal(f.api.state.tailEvicted,false);assert.equal(f.api.state.rows.has('r3'),false);assert.equal(f.el('history-viewport').scrollTop,f.el('history-viewport').scrollHeight);
+test('Jump latest extends durable pages after a focused row forced tail eviction',async()=>{
+  const rows=[{...tool(1),seq:0},{...event(2),seq:1},{...event(3),seq:2}];
+  const f=fixture(url=>url.startsWith('/api/claude/events')?page(url.includes('fromSeq=2')?rows.slice(2):rows.slice(0,1)):undefined,
+    {limits:{maxResidentRows:2}});
+  await f.api.browse(host);f.api.setFollow(false,{byScroll:true});
+  const focused=f.api.state.rows.get('r1').calls[0].node;
+  f.doc.activeElement=focused;
+  f.api.reconcile(rows.slice(1),'forward','epoch');
+  const kept=f.api.state.rows.get('r2').node;
+  assert.equal(f.api.state.tailEvicted,true);
+  assert.equal(f.api.state.rows.has('r3'),false);
+  f.doc.activeElement=null;
+  await f.api.latest();
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/events')).length,2);
+  assert.equal(f.api.state.tailEvicted,false);assert.equal(f.api.state.rows.has('r3'),true);
+  assert.equal(f.api.state.rows.get('r2').node,kept);
+  assert.equal(f.el('history-viewport').scrollTop,f.el('history-viewport').scrollHeight);
 });
 test('Q1 shipped host window accounts for selected old words while new facts arrive below the stop',async()=>{
   const f=fixture(undefined,{limits:{}});await f.api.browse(host);

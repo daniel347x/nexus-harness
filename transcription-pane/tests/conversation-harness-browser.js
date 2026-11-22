@@ -111,8 +111,8 @@
       const opened=finish(start);
       Object.assign(opened,observeRun(api.conversationSnapshot()),io());
       sample.openMs=opened.ms;sample.openRows=opened.rows;
-      start=begin('fromStart');
-      await api.fromStart();
+      start=begin('First bridge');
+      await api.toFirst();
       const first=finish(start);
       Object.assign(first,observeRun(api.conversationSnapshot()),io());
       sample.firstMs=first.ms;
@@ -960,6 +960,15 @@
       check('scheduled HTTP failures retain the actual last-good row identities',errorObservations.every(o=>o.passed));
       check('fixture receipts record nonempty errors rather than a successful empty page',reader.requests.filter(r=>r.reply?.error==='Scheduled page failure').length===3&&
         reader.requests.filter(r=>r.reply?.error==='Scheduled page failure').every(r=>r.status===503&&r.reply.events===undefined));
+      const residentShow=desktop.snapshot(),target=residentShow.rows.find(row=>row.kind==='assistant'&&row.sourceText);
+      const showStart=reader.requests.length;
+      await desktop.dispatch({type:'show',rowId:target.rowId});
+      const showRequests=reader.requests.slice(showStart).filter(request=>request.tab===desktop.id);
+      const shown=desktop.snapshot();
+      check('U21 desktop resident positional Show flashes its exact row without reading or writing marks',
+        shown.rows.some(row=>row.rowId===target.rowId&&row.flash)&&
+        residentShow.rows.every(row=>shown.rows.some(next=>next.rowId===row.rowId))&&
+        !showRequests.some(request=>request.lane==='read'||request.method==='POST'&&request.path.startsWith('/api/marks')));
       for(const actor of actors)reader.plan({id:'short-'+actor.id,lane:'read',tab:actor.id,short:7,partial:true});
       await drive([{type:'first'}]);
       observations.push({matrix:'short-partial-pages',snapshots:actors.map(a=>a.snapshot())});
@@ -983,6 +992,11 @@
       reader.plan({id:'u11-provider-i',path:'/__fixture__/refine',tab:phone.id,hold:true});
       const rasA=phone.api.refineSend('refine');
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-provider-i'),'(i) tab A provider held');
+      const backgroundDraft=phone.snapshot().draftText;
+      await desktop.dispatch({type:'first',source:'host-stored'});
+      check('U21 a desktop First can land while the other actor’s RA&S remains held and keeps its words',
+        desktop.snapshot().coverage.lo===0&&phone.snapshot().draftText===backgroundDraft&&
+        [...reader.pending.values()].some(p=>p.request.rule==='u11-provider-i')&&sendsOf(phone.id).length===0);
       // Dan's real timing: the phone's own list refresh rebinds the target underneath the held Refine.
       const targetBeforeRefresh=phone.api.state.target;
       await phone.dispatch({type:'inventory'});
@@ -1220,13 +1234,20 @@
     for(const source of H.SOURCES){
       const trace=traceFile.common.map(action=>({...action,source}));
       const fixture=reader.datasets.get(source);
-      trace.splice(1,0,{type:'observe',expect:Object.fromEntries([desktop,phone].map(actor=>[actor.id,
-        {viewId:fixture.viewId,rowIds:fixture.oracles.cold[actor.device],words:fixture.oracles.cold.words,paintedContains:fixture.oracles.cold.paintedContains,
-          coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}}]))});
+      // Observe each presenter's own first useful page. The shared settle after
+      // both opens can otherwise let a native Following poll replace that sample.
+      const open=trace.shift();
+      const cold=await Promise.all([desktop,phone].map(async actor=>{
+        const snapshot=await actor.dispatch({...open,captureFirstPage:true});
+        return H.observePresenter({id:actor.id,snapshot:()=>snapshot},
+          {viewId:fixture.viewId,rowIds:fixture.oracles.cold[actor.device],words:fixture.oracles.cold.words,
+            paintedContains:fixture.oracles.cold.paintedContains,coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}});
+      }));
       trace.push({type:'observe',expect:{all:{viewId:reader.datasets.get(source).viewId,draftText:'Unsent fixture words — not a Send.'}}});
       const result=await H.runTrace({trace,presenters:[desktop,phone],reader,clock:desktop.clock});
-      runs.push({source,...result});observations.push(...result.observations);
-      check(source+': the same trace drives both actual presenters and records rows/coverage/words',result.passed&&result.observations.every(o=>o.snapshot.rows.length&&o.snapshot.rows.every(r=>r.connected)));
+      runs.push({source,cold,...result});observations.push(...cold,...result.observations);
+      check(source+': the same trace drives both actual presenters and records rows/coverage/words',
+        cold.every(o=>o.passed)&&result.passed&&result.observations.every(o=>o.snapshot.rows.length&&o.snapshot.rows.every(r=>r.connected)));
       check(source+': each action was dispatched identically to desktop and phone',
         JSON.stringify(result.dispatches.filter(x=>x.actor===desktop.id).map(x=>x.action.type))===JSON.stringify(result.dispatches.filter(x=>x.actor===phone.id).map(x=>x.action.type)));
     }

@@ -166,9 +166,9 @@ between your messages and between final answers, a thinking open/close switch, T
 position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
 the same holds forward (scrolling to the bottom, ↓, **Load later messages**). ↑/↓ clicks queue:
 five quick clicks are five moves, in order. ⤒ First lands on the conversation's first message (paused): in place when
-its first row is still loaded, nothing read again, else it reopens the conversation at its first page. First and the
-other deliberate jumps replace the remembered width-reading position immediately, so a pending resize cannot return
-to the place before the jump; reopening a window discards its old anchor. Following resumes only at the true newest turn. **Following lit always means pinned to
+its first row is still loaded, otherwise by loading the missing pages above it without reopening. First and the
+other deliberate jumps replace the remembered width-reading position when they land, so a pending resize cannot return
+to the place before the jump. Latest and the Following toggle extend the same run to the true newest turn before Following resumes. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
 **A change of the conversation column's width keeps what was being read:** a pane closed or opened, a divider dragged, the window
 resized and the column shown again are one event. Not Following, the line in the middle of the view stays in the middle
@@ -180,7 +180,8 @@ The restore is the viewer's own scroll: it never pauses or resumes Following and
 **One contiguous run, never a silent gap (round 9b).** Every page row carries its position (`seq`) and
 the viewer keeps exactly one contiguous run of rows: a row is mounted only where it extends either end,
 and what has been loaded stays while the conversation is open (so a round tapped in the rounds panel, or ⤒ First, scrolls
-to it in place). The shared conversation model owns the desktop run, checkpoints and accounting. Its sole retention bound,
+to it in place, with no history read or mark write). An unloaded destination extends that same run to the exact row or item;
+a previous jump cannot land after a newer choice. The shared conversation model owns the desktop run, checkpoints and accounting. Its sole retention bound,
 16 MiB with no row limit, only stops a runaway (Manager conversations measured 531–1,290 rows,
 ≤2.2 MiB); over it rows leave from an end only (following: the oldest; paused: the oldest above
 the reading position, else the newest, and the view is then *behind*). It used to keep the row being read
@@ -194,7 +195,8 @@ blanks the rows on screen (U1.1):** a read still unanswered after 4 s, or one th
 without a refusal (a 5xx, the 12 s observer deadline, the network), reads *Catching up … the rows on screen
 stay; newer messages follow by themselves.* (plus *Feel free to send messages meanwhile.* for a writable
 Manager), retries on the usual backoff and clears itself with the next good read; the detail status line
-keeps its T5.6 wording. The phone's `/m` chat keeps the same rule with *Catching up … the messages on screen
+keeps its T5.6 wording. A failed or stalled navigation keeps the last visible rows and reports that it did not reach the destination.
+If the newest turn is already loaded, an unrelated Earlier failure does not stop Latest from following it. The phone's `/m` chat keeps its rule with *Catching up … the messages on screen
 stay; newer ones follow by themselves.*, and its resync (void handles, `stale-epoch`; also the same Manager
 rebound at a new generation, as after a Send reconnects a sleeping one) keeps the messages on screen until the same
 conversation's fresh first page arrives, instead of clearing them first. Read above the newest, the swap then keeps the
@@ -1092,7 +1094,7 @@ preview and a live `12s so far` timer. Tool rows also tick in place once a secon
 stored duration. The strip and busy banner also read the fast activity snapshot independently, so a slow
 or failed history-index read cannot hide current tools on either page. Failed/stale/idle activity evidence
 stops the running claim. This is a display clock, not telemetry.
-⤒ First reads its first row and every row in between pages in. It is view only: never a
+On desktop, ⤒ First loads only the missing pages above the current run and keeps the pages already loaded below it. This conversation is view only: never a
 Send, Refine or control target, and a tool click uses the shared inspector. A `subagent` call's **Open
 child conversation** link opens that child the same way, listed or not. The conversation's header
 shows OpenCode, its title (else the bare id), the `ses_…` id with copy and **Open in CodeNomad**. The
@@ -1136,9 +1138,10 @@ view explicitly refuses targeting. Absent parent says not applied; timeout
 withholds an applied claim. Manual target actions do not retry automatically; automatic live-row
 selection retries only validation of that same deliberate choice, neutrally, never Send/control.
 While connecting, the old destination cannot receive a hotkey Send. Paging: complete host rows open at
-the tail; native history and the replay fallback start chronologically (later pages continue their cursor, Jump to latest
-exhausts later pages, earlier pages reload a checkpoint/prepend while preserving an
-event/pixel anchor, and the start is always page one); a unique append while scrolled up retains the viewport. A
+the tail; native history and the replay fallback start chronologically. On desktop, later pages continue their cursor,
+and earlier pages use a checkpoint or an epoch-qualified position to prepend above a stable reading point.
+First, Latest and Show extend the loaded run at its ends; none reopens the same conversation to reach an unloaded row.
+A unique append while scrolled up retains the viewport. A
 unique append may update earlier tool status/counts through reader-owned
 `summaryUpdates` metadata only — no body/snapshot fetch to update a bar.
 
@@ -4305,14 +4308,13 @@ secondary lines keep the description then source):
   session, the row's position (`seq`) and UUID, the kind and, in a tool, input or output (the phone) or the call (a
   desktop tool bar). Its pop-up's **Show in conversation** (`opcShowTurn`) brings the conversation back on that session:
   - **phone** (`phoneShowTurn`): Chat on its Manager chip, or the viewed session reopened; a tool turn opens at the input
-    or output it came from;
+    or output it came from. When its turn is not loaded, the phone reads from 20 rows before its position;
   - **desktop** (`showTurn`): 💬 comes forward, on that session (found in the list by its identity, a subagent under its
     parent, an OpenCode conversation by its `ses_` id); a thinking turn opens its thinking, a tool turn flashes its bar
-    (never an Inspect).
+    (never an Inspect). If the turn is not loaded, the missing pages extend the current run. A missing row or item is
+    reported as missing, never replaced with a neighbour. **Find the writer** and ★ Show use the same bridge, read-only.
 
-  Either way the page around the turn is read from its position when it is not on screen (⤒ First's paging, starting 20
-  rows before it, Paused; ↓ Latest returns to the newest), and the turn is scrolled into view and flashed. Kept like the
-  other roots.
+  The turn is scrolled into view and flashed, Paused; ↓ Latest returns to the newest. The root is kept like the other roots.
 
 **The sheet's root card opens the root's pop-up** (the name, then that card).
 - **Show** returns to the root, history kept.
@@ -6389,8 +6391,8 @@ HTTP also connect production history → Handler → one mailbox → reader → 
 inspector with exact raw Copy/counts, plus actual sender/receiver channel owners.
 Named wrong-adapter/guard mutations must fail real assertions, not just import errors.
 The viewer's Node suites (`claude-sessions`, `claude-live-sessions`, `claude-history-gap`, `opencode-conversations`) drive
-eviction over the window's bound at a 200-row test window, the size their fixtures were written for (the shipped 2,000 never
-binds a real conversation); their *shipped window* cases run `sessions.js` exactly as shipped.
+eviction with factory-injected limits such as a 200-row fixture window. The shipped default has no row cap and a
+16 MiB accounted byte stop; the *shipped window* cases use that default.
 Use the runners' unique disposable profiles under `oc-scratch/opencode-companion/profiles/`, never Dan's profile/live9911/9899.
 
 Live-mode checks additionally use `tests/test_claude_live.py`,
