@@ -105,7 +105,7 @@
         semanticKind === 'assistant' ? 'assistant' : semanticKind === 'task' ? 'task' : 'other',
     };
     const round = {
-      kind:facts.kind, uuid:facts.uuid, time:facts.time, text:facts.head, partial:facts.partial,
+      kind:facts.kind, uuid:facts.uuid, time:facts.time, text:facts.isMeta === true ? '' : facts.head, partial:facts.partial,
       calls:facts.calls, receipt:facts.receipt, turnEnd:facts.turnEnd, runId:facts.runId, star:facts.star, keys:facts.keys,
       ...(facts.isMeta === true ? {isMeta:true} : {}), ...(typeof facts.originKind === 'string' ? {originKind:facts.originKind} : {}),
       ...(facts.tail !== undefined ? {end:facts.tail} : {}),
