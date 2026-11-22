@@ -432,6 +432,17 @@ test('Jump latest reloads durable pages if selected/focused rows forced tail evi
   f.api.reconcile([event(2),event(3)],'forward','epoch');assert.equal(f.api.state.tailEvicted,true);assert.equal(f.api.state.next,null);
   await f.api.latest();assert.equal(f.requests.length,2);assert.equal(f.api.state.tailEvicted,false);assert.equal(f.api.state.rows.has('r3'),false);assert.equal(f.el('history-viewport').scrollTop,f.el('history-viewport').scrollHeight);
 });
+test('Q1 shipped host window accounts for selected old words while new facts arrive below the stop',async()=>{
+  const f=fixture(undefined,{limits:{}});await f.api.browse(host);
+  const row=f.api.state.rows.get('r1'),validation=row.prose.textContent,initial=f.api.state.used;
+  const final={...tool(1,'stored','new 🌈 tool input'),text:'Full final response'};
+  f.select(row.prose);f.api.reconcile([final],'delta','epoch');
+  const mapped=f.api.conversationSnapshot();
+  assert.equal(mapped.accounting.heldBytes,initial);
+  assert.equal(mapped.accounting.residentBytes,initial+2*Buffer.byteLength(JSON.stringify(final)));
+  assert.equal(mapped.rowsById.get('r1').event.text,final.text);assert.equal(row.prose.textContent,validation);
+  f.select(null);assert.equal(row.prose.textContent,final.text);assert.equal(f.api.conversationSnapshot().accounting.heldBytes,0);
+});
 test('a newly projected earlier tool block inserts ahead of existing tools without moving the focused tool',async()=>{
   const initial=tool(1);initial.calls[0].block=1;const f=fixture(()=>page([initial]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),button=row.calls[0].node;f.doc.activeElement=button;
   const final={...initial,calls:[{...tool(2).calls[0],block:0},initial.calls[0]]};f.api.reconcile([final],'delta','epoch');assert.equal(row.node.children[2],row.calls[0].node);assert.equal(row.node.children[3],button);assert.equal(f.doc.activeElement,button);

@@ -683,6 +683,11 @@ test('R12 actual desktop paging retains more than 2,000 rows below the byte stop
   assert.equal(f.requests.length,22);
   assert.equal(f.api.state.order.length,2200);
   assert.equal(f.api.state.rows.size,2200);
+  const run=f.api.conversationSnapshot();
+  assert.equal(f.api.state.order,run.order);
+  assert.equal(f.api.state.pages,run.pages);
+  assert.equal(f.api.state.rows.get('r0').signature,run.rowsById.get('r0').signature);
+  assert.equal(Object.getOwnPropertyDescriptor(f.api.state,'order').set,undefined);
   assert.ok(f.api.state.used<16*1024*1024);
   assert.equal(f.api.state.order[0],'r0');
   assert.equal(f.api.state.order.at(-1),'r2199');

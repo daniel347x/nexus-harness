@@ -68,14 +68,14 @@
     }
     function close() {
       invalidate();
-      const remove = order.map(rowId => ({rowId, reason:'close'}));
+      const previousView = viewId, remove = order.map(rowId => ({rowId, reason:'close'}));
       rowsById.clear(); aliases.clear(); identities.clear(); items.clear(); order.length = 0;
       clearContinuations();
       binding = viewId = rowsAhead = newestKnown = observation = reading = null;
       tailEvicted = dropped = startKnown = earlierEvicted = false;
       used = heldBytes = 0;
       status = 'closed';
-      publish({phase:'close', remove});
+      publish({phase:'close', viewId:previousView, remove});
     }
     function replaceBinding(value) {
       invalidate();
@@ -188,7 +188,8 @@
         const held = !!old && (same ? !!prior.deferred : !!anchorHost.defer?.(key, event));
         const size = same ? prior.bodyBytes : bytes(signature);
         const holding = held ? old.heldBytes || old.bodyBytes : 0;
-        const row = {key, event, rendered:held ? old.rendered : event, signature, identity, seq:prior?.seq ?? position(event), time:event.time,
+        const row = {key, event, rendered:held ? old.rendered : event, renderedEpoch:held ? old.renderedEpoch : atEpoch,
+          signature, identity, seq:prior?.seq ?? position(event), time:event.time,
           from:adopted.has(event.recordRef) ? cursor : prior ? prior.from : cursor,
           page:adopted.has(event.recordRef) ? checkpoint : prior?.page || checkpoint,
           aliases:[...new Set([...(prior?.aliases || []), ...names(event)])], items:itemKeys(event),
@@ -278,6 +279,7 @@
       for (const row of rowsById.values()) {
         if (!row.deferred || anchorHost.defer?.(row.key, row.event)) continue;
         used -= row.heldBytes; heldBytes -= row.heldBytes;
+        row.renderedEpoch = row.deferred.epoch;
         row.size = row.bodyBytes; row.heldBytes = 0; row.deferred = null; row.rendered = row.event; paint.push(row.key);
       }
       if (paint.length) publish({phase:'repaint', paint, epoch, anchorAction:{type:'restore', anchor:saved}});
@@ -335,6 +337,7 @@
       status = 'loading';
       try {
         publish({phase:'loading', mode, startedAt, navIntent});
+        if (!current()) return 0;
         const result = await reader.read({binding:expected, viewId, cursor:range ? null : cursor, range,
           purpose:mode, signal:controller.signal, limits});
         if (!current()) return 0;
@@ -454,7 +457,12 @@
         seen.add(mark);
         added += await whenIdle(cursor, mode, null, options);
         if (bindingRevision !== revision || lastError || (!drain && added)) break;
-        if (continuation() && seen.has(cursorKey(continuation()))) { options.onStalled?.(); break; }
+        if (continuation() && seen.has(cursorKey(continuation()))) {
+          status = 'partial';
+          publish({phase:'stalled', mode, navIntent:options.navIntent});
+          options.onStalled?.();
+          break;
+        }
         if (drain && (indexing || continuation())) await schedule(0);
       }
       return bindingRevision === revision ? added : 0;

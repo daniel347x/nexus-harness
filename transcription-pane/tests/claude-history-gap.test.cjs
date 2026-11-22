@@ -319,6 +319,20 @@ test('T5.3 · a held older read says older above, not newer, and clears after th
   assert.equal(f.el('history-edge').hidden,true);assert.equal(f.el('history-follow-label').textContent,'Following');
 });
 
+test('Q1 shipped host window retains 1,290 rows while Following and then rests in place on a slow read',async()=>{
+  const srv=u5Server(1290),f=fixture(srv,{limits:{}});
+  await f.api.browse(srv.row());await f.api.latest();
+  assert.deepEqual(Array.from(resident(f)),Array.from({length:1290},(_,i)=>i));
+  assert.equal(f.api.conversationSnapshot().limits.maxResidentRows,null);
+  f.api.setFollow(false,{byScroll:true});const viewport=f.el('history-viewport');viewport.scrollTop=1700;
+  const held=deferred(),handle=srv.handle;
+  srv.handle=url=>url.startsWith('/api/claude/events')?held.promise.then(()=>handle(url)):handle(url);
+  const pending=f.api.page(f.api.state.delta,'delta');await settle();
+  assert.equal(viewport.scrollTop,1700);assert.equal(f.api.state.order.length,1290);
+  held.resolve();await pending;
+  assert.equal(viewport.scrollTop,1700);assert.equal(f.api.state.order.length,1290);
+});
+
 test('T5.5 · first-page waits invite Send only for a writable Manager; indexing progress reuses sourceText in MB',async()=>{
   for(const writable of [true,false]) {
     const srv=u5Server(1),handle=srv.handle,held=deferred();

@@ -73,6 +73,17 @@ run('R3 short pages advance across the requested boundary without a fixed page c
   if(source==='history')assert.equal(f.model.snapshot().delta,null);
 });
 
+run('R3 earlier short pages reach the seam before extending the resident head', async source => {
+  const f=setup(source,{rows:230}); await f.open(120);
+  // The first read replays the head checkpoint. The next pages start farther
+  // above it and advance in small slices until the final slice can prepend.
+  for(let i=0;i<12;i++) f.server.plan({lane:'read',short:i===0?100:10});
+  assert.equal(await f.model.pageEarlier(),10);
+  assert.deepEqual(f.positions(),seqs(110,219));
+  assert.equal(f.server.requests.length,12);
+  assert.equal(f.model.snapshot().coverage.newerKnown,true);
+});
+
 run('R4 overlapping pages and duplicate aliases yield one contiguous run and one upsert', async source => {
   const f=setup(source); await f.open();
   const raw=f.latestPage(), overlap={...raw.events.at(-1),recordRef:'ref_overlap',aliases:[raw.events.at(-1).recordRef],text:'Exact revised text'};
@@ -135,7 +146,7 @@ run('R8 stale epoch and stale binding responses cannot publish rows', async sour
 });
 
 test('R9 host generation observation is published without repairing or clearing the run', async () => {
-  const f=setup('host-stored'); await f.open();
+  const f=setup('host-stored'); await f.open(0,{binding:{...f.binding,generation:1}});
   const raw=f.latestPage(), row=f.model.lookupRow(raw.events[0].rowId), revision=f.model.snapshot().bindingRevision;
   f.server.plan({lane:'read',reply:{...raw,generation:2,events:[],eventUpdates:[]}});
   await f.model.readPage(f.model.snapshot().delta,'delta');

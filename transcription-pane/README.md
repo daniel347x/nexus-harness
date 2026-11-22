@@ -5470,6 +5470,9 @@ The `conversation-baseline-SOURCE-ROWS` selections (four sources × 531/965/1290
 timings and known failing retention probes separately. `conversation-device` loads the real phone page at
 top level with isolated storage/IO for a privately hosted native-device session; its Fixture disclosure
 holds/releases an inert Refine and exports raw geometry/input evidence, never a paid provider request.
+`--suite conversation-window-scale` measures the desktop run with 5,700 and 8,700 fixture rows near 16 MiB.
+Its receipt records fixture hashes, resident rows and bytes, DOM nodes, available heap, and open, page and scroll
+costs. These are isolated Chrome measurements, not a latency threshold or native device evidence.
 `conversation-local-state` records total origin-local keys/serialized bytes after three settled note-save,
 view/Manager-choice, generation and inert-Send cycles per actual shell; it checks protected unsent words
 and rejects corrupted counts/word snapshots. Raw counts are not a claim of zero eligible resolved residue.

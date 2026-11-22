@@ -32,6 +32,7 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
            'refine-and-send', 'u08-chain-focus', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'captured-read-operations', 'rounds-list', 'rounds-messages', 'assistant-colors', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'phone-rounds-timing', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device', 'conversation-double-tap') + tuple(BASELINE_SUITES)
+MEASUREMENT_SUITES = ('conversation-window-scale',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -41,11 +42,12 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES)
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + MEASUREMENT_SUITES
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
 CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suite in BASELINE_SUITES}
+CDP_OBSERVER_MS['conversation-window-scale'] = 240000
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
@@ -146,8 +148,8 @@ def main():
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--real-time-markdown', action='store_true',
                         help='Run Markdown via Windows Node/Chrome CDP without virtual time for real timing receipts')
-    parser.add_argument('--suite', action='append', choices=SUITES,
-                        help='Run only this suite (repeatable); default: every suite')
+    parser.add_argument('--suite', action='append', choices=SUITES + MEASUREMENT_SUITES,
+                        help='Run only this suite (repeatable); default: regression suites, without opt-in measurements')
     args = parser.parse_args()
     suites = tuple(args.suite or SUITES)
     repo = Path(__file__).resolve().parents[2]
