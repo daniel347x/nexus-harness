@@ -1,0 +1,360 @@
+"""Fixtures for the daily sealed heads path: no live runtimes, Workflowy or Library."""
+from contextlib import asynccontextmanager
+from copy import deepcopy
+import asyncio
+import json
+from pathlib import PureWindowsPath
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import oc_archive_daily as daily
+import oc_archive_sealed as archive
+import oc_dev_artifacts
+from test_oc_seal import root_note
+
+
+CORE, JOB, SEAL, DOCK = "PRG001", "JOB001", "SEAL01", "DOCK00"
+ROOT = "[ap:PRG001]"
+
+
+def node(ident, name, parent=None, note="", *, modified=None):
+    return {"id": ident, "name": name, "parent_id": parent, "note": note,
+            "modifiedAt": modified if modified is not None else int(time.time()) - 3 * 86400}
+
+
+def sealed_entry(core):
+    return {"core": core, "sealed_at": 80, "at": 80, "seal": f"[ap:{SEAL}]", "outcome": "completed"}
+
+
+class Workflowy:
+    def __init__(self, folder):
+        self.folder = folder
+        self.nodes, self.entries, self.cards, self.stars = {}, {}, {}, {}
+        self.calls, self.locks, self.quiet_checks, self.archives = [], set(), [], []
+        self.after_export = lambda: None
+        self.refresh = {"success": True}
+        self.short = self.unverified = self.unconfirmed_delete = False
+        self.pending = []
+
+    def resolve(self, handle):
+        return handle if handle in self.nodes else next(
+            (key for key, n in self.nodes.items() if n["name"].startswith(handle + " ")), handle)
+
+    def tree(self, root):
+        frontier, rows = [root], []
+        while frontier:
+            key = frontier.pop()
+            if key in self.nodes:
+                rows.append(deepcopy(self.nodes[key]))
+                frontier.extend(n for n, r in self.nodes.items() if r["parent_id"] == key)
+        return rows
+
+    async def read_note(self, handle):
+        row = self.nodes[self.resolve(handle)]
+        return row["name"], row["note"]
+
+    async def read_note_text(self, handle):
+        name, note = await self.read_note(handle)
+        return f"[name: not editable] {name}\n{note}"
+
+    async def call(self, family, verb, params):
+        self.calls.append((family, verb, params))
+        if verb == "scry":
+            key = self.resolve(params["root_handle"])
+            if key in self.nodes:
+                return json.dumps({"success": True, "root": self.nodes[key], "children": [
+                    row for row in self.nodes.values() if row["parent_id"] == key and params["depth"] == 1]})
+            return json.dumps({"success": False, "error": {"message": "did not resolve"}})
+        if verb == "read":
+            assert params["as_raw_node"] is False
+            return json.dumps(self.nodes[self.resolve(params["node_handle"])])
+        if verb == "point.capture":
+            assert CORE in self.locks
+            root = self.resolve(params["parent_handle"])
+            assert root == "root"
+            self.nodes["seal"] = node("seal", f"[ap:{SEAL}] " + params["name"], root, params["content"])
+            return json.dumps({"success": True, "ap_id": f"[ap:{SEAL}]"})
+        if verb == "edit":
+            root = self.nodes[self.resolve(params["node_handle"])]
+            root["note"] = root["note"].replace(params["note_search"], params["note_replace"], 1)
+            return '{"success":true}'
+        if verb == "export":
+            key = self.resolve(params["node_handle"])
+            rows = self.tree(key)
+            if "output_file" not in params:
+                return json.dumps({"nodes": rows})
+            target = PureWindowsPath(params["output_file"])
+            parts = target.parts[target.parts.index("workflowy") + 1:]
+            path = self.folder.joinpath(*parts)
+            if key == "root":
+                assert CORE in self.locks
+                if self.short:
+                    rows = rows[:1]
+            path.write_text(json.dumps({"nodes": rows}), encoding="utf-8")
+            return json.dumps({"success": True, "verified": not self.unverified, "node_id": key,
+                               "node_count": len(rows), "bytes_written": path.stat().st_size, "nodes_sha256": "hash"})
+        if verb == "cache.refresh":
+            assert CORE in self.locks
+            self.after_export()
+            return json.dumps(self.refresh)
+        if verb == "delete":
+            key = params["node_handle"]
+            if key == "root":
+                assert CORE in self.locks
+                assert list(self.folder.glob("program-*.json"))
+                if self.unconfirmed_delete:
+                    return '{"success":false,"error":"reply not confirmed"}'
+            for row in self.tree(key):
+                del self.nodes[row["id"]]
+            return json.dumps({"success": True, "deleted_id": key})
+        if verb == "archives.list":
+            return "\n".join(f"{f.name} · active" for f in self.folder.glob("*.json"))
+        raise AssertionError((family, verb))
+
+
+@pytest.fixture
+def wf(tmp_path, monkeypatch):
+    folder = tmp_path / "workflowy"
+    folder.mkdir()
+    wf = Workflowy(folder)
+    monkeypatch.setattr(archive.cut.oc_history_settings, "load",
+                        lambda: SimpleNamespace(library_dir=str(tmp_path), seals_dock=DOCK, seal_board=None))
+    monkeypatch.setattr(archive.cut, "workflowy_folder", lambda: PureWindowsPath("E:/library/workflowy"))
+    monkeypatch.setattr(archive.cut, "ledger_read", lambda: wf.pending)
+    monkeypatch.setattr(archive.cut, "ledger_append", wf.pending.append)
+    monkeypatch.setattr(archive.ledger, "read", lambda: {k: v for k, v in wf.entries.items()
+                                                         if v.get("state") != "reopened"})
+    monkeypatch.setattr(archive.ledger, "latest", lambda: wf.entries.copy())
+    monkeypatch.setattr(archive.ledger, "append", lambda core, *args, **kwargs:
+                        wf.entries.update({core: sealed_entry(core)}))
+    monkeypatch.setattr(archive.status, "known_cores", lambda: {CORE})
+    monkeypatch.setattr(archive, "SessionPins", lambda: SimpleNamespace(all=wf.stars.copy))
+    monkeypatch.setattr(archive.ProgramCards, "__init__", lambda *a, **k: None)
+    monkeypatch.setattr(archive.ProgramCards, "all", lambda self, cores: {k: wf.cards[k] for k in cores if k in wf.cards})
+    monkeypatch.setattr(archive.ProgramCards, "load", lambda self, core: wf.cards.get(core))
+
+    @asynccontextmanager
+    async def lock(core):
+        assert core not in wf.locks
+        wf.locks.add(core)
+        try:
+            yield
+        finally:
+            wf.locks.remove(core)
+
+    async def registry(_wf, _note):
+        return [{"number": 1}, {"number": 2, "state": "closed"}]
+
+    async def no_work(*args, **kw):
+        pass
+
+    def quiescence(rows, handle):
+        assert [r["number"] for r in rows] == [1, 2]
+        wf.quiet_checks.append(handle)
+        return True, [], []
+
+    monkeypatch.setattr(archive.seal, "program_lock", lock)
+    monkeypatch.setattr(archive.seal, "registry_history", registry)
+    monkeypatch.setattr(archive.seal, "quiescence", quiescence)
+    monkeypatch.setattr(archive.seal, "archive_registry", no_work)
+    monkeypatch.setattr(archive.seal, "start_archive_child", wf.archives.append)
+    monkeypatch.setattr(archive.seal, "clear_star", lambda *a: pytest.fail("star must stay untouched"))
+    monkeypatch.setattr(oc_dev_artifacts, "cleanup_program", no_work)
+    wf.nodes.update(root=node("root", f"{ROOT} Quick program #prog-root", "session", root_note()),
+                    job=node("job", f"[ap:{JOB}] Job", "root", "Result bytes"))
+    return wf
+
+
+def run(wf, *, apply=True, sealed_only=True, limit=None, program=None):
+    args = SimpleNamespace(apply=apply, sealed_only=sealed_only, limit=limit, program=program, export_only=False)
+    return asyncio.run(archive.archive_batch(wf, args, daily.export_pending))
+
+
+def install_seal(wf):
+    wf.entries[CORE] = sealed_entry(CORE)
+    wf.nodes["root"]["note"] = root_note(seal=f"[ap:{SEAL}]")
+    wf.nodes["seal"] = node("seal", f"[ap:{SEAL}] Program Seal", "root",
+                            f"```yaml\nprogram_seal:\n  program: \"{ROOT}\"\n  state: sealed\n```\n")
+
+
+def ops(wf):
+    return [verb for _, verb, _ in wf.calls]
+
+
+def test_sealed_and_unsealed_full_roots_with_pending_piece_share_one_refresh(wf):
+    install_seal(wf)
+    wf.nodes["root"]["note"] = root_note(seal=f"[ap:{SEAL}]", quick=None)
+    wf.nodes["open"] = node("open", "[ap:OPEN00] Live full program #prog-root", "session", root_note(quick=None))
+    wf.nodes["piece"] = node("piece", "Earlier record", "session")
+    wf.pending.append({"event": "cut", "dock": "piece", "program": ROOT, "name": "Earlier record",
+                       "nodes": 0, "moved": 1, "bytes": 40, "file": "E:\\library\\workflowy\\piece.json"})
+    report = run(wf, sealed_only=False)
+    assert ops(wf).count("cache.refresh") == ops(wf).count("archives.list") == 1
+    assert [p["node_handle"] for _, v, p in wf.calls if v == "delete"] == ["piece", "root"]
+    assert "open" in wf.nodes
+    assert report["sealed_programs"][0]["outcome"] == report["archives"][0]["outcome"] == "archived"
+    assert wf.quiet_checks == [ROOT] and wf.locks == set()
+
+
+def test_dry_run_previews_existing_seal_without_archive_file_or_refresh(wf):
+    install_seal(wf)
+    report = run(wf, apply=False)
+    assert report["sealed_programs"][0]["outcome"] == "would_archive"
+    assert report["sealed_programs"][0]["nodes"] == 3
+    assert "cache.refresh" not in ops(wf) and "delete" not in ops(wf)
+    assert list(wf.folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("name,ident", [
+    ("[ap:LIVE00] Nested live program #prog-root", "nested"),
+    ("Manager-Session-320 #wfy-ns--local", "manager"),
+    ("🔒 Seals of archived programs", DOCK),
+])
+def test_nested_live_program_or_protected_dock_does_not_export(wf, name, ident):
+    install_seal(wf)
+    wf.nodes[ident] = node(ident, name, "job")
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "held"
+    assert "Nested live program" in row["why"] or "protected Dock" in row["why"]
+    assert not any("output_file" in p for _, _, p in wf.calls)
+    assert "delete" not in ops(wf)
+
+
+@pytest.mark.parametrize("short,verified", [(True, True), (False, False)])
+def test_short_or_unverified_export_never_installs_or_deletes(wf, short, verified):
+    install_seal(wf)
+    wf.short, wf.unverified = short, not verified
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "held"
+    assert "delete" not in ops(wf) and list(wf.folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["clock", "note", "child"])
+def test_intervening_edit_holds_and_removes_only_its_export(wf, change):
+    install_seal(wf)
+    existing = wf.folder / "older.json"
+    existing.write_text("older archive")
+
+    def edit():
+        assert list(wf.folder.glob("program-*.json")) and CORE in wf.locks
+        if change == "clock":
+            wf.nodes["job"]["modifiedAt"] += 1
+        elif change == "note":
+            wf.nodes["job"]["note"] += " changed in the same second"
+        else:
+            wf.nodes["new"] = node("new", "A new child", "job")
+
+    wf.after_export = edit
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "held" and "differs" in row["why"]
+    assert "delete" not in ops(wf) and list(wf.folder.iterdir()) == [existing]
+
+
+def test_refresh_drops_nonsemantic_cache_patch_aliases_without_holding_the_root(wf):
+    install_seal(wf)
+    wf.nodes["job"].update(nm=wf.nodes["job"]["name"], no=wf.nodes["job"]["note"],
+                           cp=False, ch=None, completed_flag=None, completedAt=None, parentId="root")
+
+    def replace_patch():
+        for key in ("nm", "no", "cp", "ch", "completed_flag", "completedAt", "parentId"):
+            wf.nodes["job"].pop(key)
+        wf.nodes["job"]["completed"] = False
+
+    wf.after_export = replace_patch
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "archived"
+
+
+@pytest.mark.parametrize("refresh", [{"success": False, "error": "unavailable"},
+                                     {"success": True, "deduplicated": True}])
+def test_no_delete_without_a_post_export_refresh(wf, refresh):
+    install_seal(wf)
+    wf.refresh = refresh
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "held" and "refresh" in row["why"]
+    assert ops(wf).count("cache.refresh") == 1 and "delete" not in ops(wf)
+    assert list(wf.folder.iterdir()) == [] and wf.locks == set()
+
+
+def test_uncertain_delete_keeps_verified_file_and_the_next_attempt_never_reuses_it(wf):
+    install_seal(wf)
+    wf.unconfirmed_delete = True
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "exported_not_deleted"
+    prior, = wf.folder.glob("program-*.json")
+    before = prior.read_bytes()
+    wf.unconfirmed_delete = False
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "archived" and prior.read_bytes() == before
+    assert len(list(wf.folder.glob("program-*.json"))) == 2
+
+
+def test_destination_created_after_staging_is_not_overwritten_or_removed(wf, monkeypatch):
+    install_seal(wf)
+    link = archive.os.link
+
+    def collide(source, target):
+        target.write_text("Somebody else's file")
+        link(source, target)
+
+    monkeypatch.setattr(archive.os, "link", collide)
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "export_failed" and "delete" not in ops(wf)
+    prior, = wf.folder.iterdir()
+    assert prior.read_text() == "Somebody else's file"
+
+
+def test_reopened_seal_note_vetoes_an_older_index_line(wf):
+    install_seal(wf)
+    wf.nodes["seal"]["note"] = wf.nodes["seal"]["note"].replace("state: sealed", "state: reopened")
+    row, = run(wf)["sealed_programs"]
+    assert row["outcome"] == "held" and "says reopened" in row["why"]
+    assert "cache.refresh" not in ops(wf) and list(wf.folder.iterdir()) == []
+
+
+def test_done_two_days_seals_via_real_seal_route_then_archives_without_clearing_star(wf):
+    wf.nodes["root"]["modifiedAt"] = int(time.time()) - 2 * 86400
+    wf.cards[CORE] = {"result": {"state": "done", "text": "Landed"}, "owed": {"items": ["Dan: try it."]}}
+    wf.stars[f"program:{CORE}"] = {"pinned_at": 1}
+    report = run(wf, limit=1)
+    row, = report["quick_seals"]
+    assert row["outcome"] == "sealed" and row["seal_outcome"] == "stopped"
+    assert wf.archives == [CORE] and wf.stars == {f"program:{CORE}": {"pinned_at": 1}}
+    assert report["sealed_programs"][0]["outcome"] == "archived"
+    assert ops(wf).count("cache.refresh") == ops(wf).count("archives.list") == 1
+    path, = wf.folder.glob("program-*.json")
+    seal_note = next(r["note"] for r in json.loads(path.read_bytes())["nodes"] if r["id"] == "seal")
+    assert "human_present: false" in seal_note and archive.AUTHORITY in seal_note
+    assert "daily archive sealed" in seal_note and "Dan: try it." in seal_note
+
+
+def test_one_day_old_and_kept_quick_programs_are_not_sealed(wf):
+    wf.nodes["root"]["modifiedAt"] = int(time.time()) - 86400
+    row, = run(wf)["quick_seals"]
+    assert row["outcome"] == "held" and "two days" in row["why"]
+    wf.stars[f"program:{CORE}"] = {"mark": "keep"}
+    row, = run(wf)["quick_seals"]
+    assert row["outcome"] == "held" and "Keep" in row["why"]
+    assert "point.capture" not in ops(wf) and "cache.refresh" not in ops(wf)
+
+
+def test_follow_up_needs_the_reference_in_a_decision_before_automatic_seal(wf):
+    wf.nodes["followup"] = node("followup", "[ap:FOLLOW] ↪ Follow-up · More work", "job")
+    wf.nodes["stray"] = node("stray", "An ordinary mention", "root", "[ap:FOLLOW]")
+    row, = run(wf)["quick_seals"]
+    assert row["outcome"] == "held" and "follow-up still owed" in row["why"]
+    assert "point.capture" not in ops(wf)
+    wf.nodes["decision"] = node("decision", "⚖️ DECISION · follow-up · on [ap:FOLLOW] #prog-decision--expand", "root")
+    report = run(wf, apply=False)
+    assert report["quick_seals"][0]["outcome"] == "would_seal"
+    assert report["sealed_programs"][0]["outcome"] == "would_archive"
+    assert "cache.refresh" not in ops(wf)
+
+
+def test_promoted_quick_program_is_never_automatically_sealed(wf):
+    wf.nodes["root"]["note"] = "Promoted to the full procedure. INIT [ap:QE4RXD] governs.\n" + root_note()
+    report = run(wf)
+    assert not report["quick_seals"] and not report["sealed_programs"]
+    assert "point.capture" not in ops(wf) and "cache.refresh" not in ops(wf)

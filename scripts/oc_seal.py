@@ -625,6 +625,8 @@ def transition_edit(note: str, *, to: str, outcome: str | None, actor: str, auth
 
 def actor_of(args) -> tuple[str, str, str]:
     """(actor, origin, authority) for the seal note."""
+    if args.via == "daily":
+        return "Daily archive", "Manager-Session-320 [ap:XEDMKE]", args.authority
     if args.via.startswith("app:"):
         device = args.via.split(":", 1)[1]
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -634,16 +636,20 @@ def actor_of(args) -> tuple[str, str, str]:
 
 
 def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, root_archived: bool,
-                ledger: tuple[int, list[str]] = (0, [])) -> str:
-    """The account the Manager App composes: the card, else the record's own words; says nobody reviewed it."""
-    out = ["*Composed by the Manager App at the moment of the press; nobody reviewed the program for this seal.*", ""]
+                ledger: tuple[int, list[str]] = (0, []), *, daily: bool = False) -> str:
+    """Compose the App or daily seal's account from the card and the record, without claiming a review."""
+    opening = ("*The daily archive sealed this quiet, done quick program on Dan's word [ap:XEDMKE]; "
+               "nobody reviewed the program for this seal.*" if daily else
+               "*Composed by the Manager App at the moment of the press; nobody reviewed the program for this seal.*")
+    out = [opening, ""]
     if card and card.get("purpose"):
         for key in ("purpose", "result"):
             part = card.get(key)
             if part:
                 state = f" · {part.get('state')}" if key == "result" else ""
                 out.append(f"**Card {key.title()}**{state}: {part.get('text', '').strip()}")
-        owed = (card.get("owed") or {}).get("items") or []
+    if daily or (card and card.get("purpose")):
+        owed = ((card or {}).get("owed") or {}).get("items") or []
         out.append("**Card Owed:** " + ("; ".join(owed) if owed else "none"))
     if parsed.get("kind") == "quick":
         qs = parsed.get("quick_state") or {}
@@ -667,7 +673,7 @@ def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, r
         out.append("**Outcome:** the program's record says done; closed without review; no verdict.")
     elif outcome == "stopped" and not finished:
         out.append("**Outcome:** stopped. The record does not say finished, so this is a stop, never a verdict.")
-    out.append("Worktrees were not assessed by this press.")
+    out.append("Worktrees were not assessed in this account." if daily else "Worktrees were not assessed by this press.")
     if root_archived:
         out.append("The program's root is Workflowy-archived (read-only): this seal lives in 🔒 Seals of archived "
                    "programs, the seal index line is the link, and the program can never run again.")
@@ -679,18 +685,20 @@ def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, r
 #   role=compose_seal,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Program Seal note: the program_seal YAML (Manager-direct or Dan via the Manager App; outcome as resolved), the guidance section, the account and the lifecycle history.,
+#   comment=The Program Seal note: the Manager-direct App or daily actor and authority, resolved outcome, guidance, account and lifecycle history.,
 # ]
 def compose_seal(program: str, args: argparse.Namespace, rows: list[dict], account: str, outcome: str) -> str:
-    """The Program Seal note: the established YAML block, the guidance section, the account, history."""
+    """The seal YAML, guidance, account and history, including the unattended daily actor."""
     actor, origin, authority = actor_of(args)
     authority = authority.replace('"', "'")
     app = args.via.startswith("app:")
+    daily = args.via == "daily"
     evidence = ", ".join(f'"{e}"' for e in (args.evidence or []))
     newest = sorted(rows, key=lambda r: int(r.get("number") or 0), reverse=True)
     planned = sum(1 for r in newest if r.get("state") in ("planned", "reserved"))
-    finalized_actor = actor if app else f"oc_seal.py {args.nnn}"
+    finalized_actor = actor if app or daily else f"oc_seal.py {args.nnn}"
     reason = ("Dan's press in the Manager App; quiescence verified live immediately before." if app else
+              "Daily archive on Dan's standing word; quiescence verified live immediately before." if daily else
               "Manager-direct seal of a finished program; quiescence verified live immediately before.")
     yaml_block = f"""```yaml
 program_seal:
@@ -701,7 +709,7 @@ program_seal:
     by_role: human
     origin: "{origin}"
     authority: "{authority}"
-    human_present: true
+    human_present: {"false" if daily else "true"}
   finalized:
     by_role: program_manager
     actor: "{finalized_actor}"
@@ -718,6 +726,7 @@ program_seal:
 ```"""
 
     who = ("by **Dan's own press in the Manager App** (`oc_seal.py --via " + args.via + "`)" if app else
+           "by the **daily archive** under Dan's standing word [ap:XEDMKE]" if daily else
            "**Manager-direct** by `oc_seal.py` on the human's word")
     guidance = f"""## Manager / human guidance
 
@@ -864,11 +873,13 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Seal under the per-program lock: read the root and existing seals; finish or seal again without duplicates; read the whole registry (archived rows included) through the open client, then check quiescence live; capture under the root or archived-program seals Dock; then pointer index the registry archive History Board and star. The shared finalizer accounts for released development roots including repeat seals; a repeat press finishes an interrupted registry move; --dry-run previews writes and cleanup without changing anything.,
+#   comment=With the caller's program lock held, read the whole registry and verify live quiescence before sealing. The daily route uses the same open client and account path for live roots only, without touching stars. CLI routes still finish or retry existing seals and run the shared finalizer.,
 # ]
-async def run_seal(args, reply: Reply) -> int:
+async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> int:
+    """Seal using the caller's program lock and optional open client and eligibility check."""
     core, program = args.core, f"[ap:{args.core}]"
-    async with connected() as wf:
+    daily = args.via == "daily"
+    async with (contextlib.nullcontext(workflowy) if workflowy is not None else connected()) as wf:
         root = await read_node(wf, program)
         reply.data["root_archived"] = root["archived"]
         if root["error"] == "transient":
@@ -880,6 +891,10 @@ async def run_seal(args, reply: Reply) -> int:
             return await seal_root_missing(wf, args, reply)
         if args.root_missing:
             raise Refusal("usage", "--root-missing is for a root in no store; this root reads. Seal it normally.")
+        if daily and root["archived"]:
+            raise Refusal("archived", "The daily archive seals live quick programs only.")
+        if check_root is not None:
+            await check_root(root)
         parsed = oc_seal_status.parse_root(root["note"])
         if not parsed["program"]:
             raise Refusal("conflict", f"{program}: the root note carries no `program_interface` block, so it is "
@@ -947,7 +962,10 @@ async def run_seal(args, reply: Reply) -> int:
                                           "written.")
             node = await read_node(wf, seal["handle"])
             old, new = transition_edit(node["note"], to="sealed", outcome=outcome, actor=actor, authority=authority,
-                                       reason="Sealed again" + (" from the Manager App." if args.via.startswith("app:") else "."))
+                                        reason="Sealed again" + (" from the Manager App." if args.via.startswith("app:") else "."))
+            if daily:
+                new += "\n\n### Daily sealing account\n\n" + app_account(
+                    parsed, card, outcome, finished, False, daily=True)
             if args.dry_run:
                 reply.say("-" * 96 + "\n" + new + "\n" + "-" * 96)
                 reply.say(f"DRY RUN — would seal {seal['handle']} again (the block above), then append an index line; "
@@ -964,15 +982,15 @@ async def run_seal(args, reply: Reply) -> int:
             result = "resealed"
         else:
             account = (read_text_source(args.account) if args.account else
-                       app_account(parsed, card, outcome, finished, root["archived"], ledger_open(children))
-                       if args.via.startswith("app:")
+                       app_account(parsed, card, outcome, finished, root["archived"], ledger_open(children), daily=daily)
+                       if daily or args.via.startswith("app:")
                        else "*(no account supplied — `--account FILE` carries the sealing account)*")
             note = compose_seal(program, args, parsed["rows"], account, outcome)
             if args.dry_run:
                 reply.say("-" * 96 + "\n" + note + "\n" + "-" * 96)
                 reply.say("DRY RUN — nothing written. The root's seal: line and the Board row are untouched.")
                 return await after_writes(wf, args, reply, core, None, outcome, parsed, "sealed")
-            handle, placement = await capture_where(wf, reply, core, title, note, root)
+            handle, placement = await capture_where(wf, reply, core, title, note, root, allow_dock=not daily)
             result = "sealed"
             if lost:
                 reply.warn(f"the earlier seal record {lost} was lost from Workflowy; this is a new one")
@@ -985,8 +1003,8 @@ async def run_seal(args, reply: Reply) -> int:
         return await after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=blockers)
 
 
-async def capture_where(wf, reply: Reply, core: str, title: str, note: str, root: dict) -> tuple[str, str]:
-    """Capture under the root; on archived_node_read_only switch to the seals Dock. → (handle, placement)."""
+async def capture_where(wf, reply: Reply, core: str, title: str, note: str, root: dict, *, allow_dock=True) -> tuple[str, str]:
+    """Capture under the root; fall back to the seals Dock only for the ordinary seal routes."""
     if not root["archived"]:
         handle, error = await capture(wf, f"[ap:{core}]", seal_name(title, core), note)
         if handle:
@@ -994,6 +1012,8 @@ async def capture_where(wf, reply: Reply, core: str, title: str, note: str, root
             return handle, "root"
         if write_class(error) != "archived":
             raise Refusal(write_class(error), f"The seal capture was refused ({error[:160]}). Nothing written.")
+        if not allow_dock:
+            raise Refusal("archived", "The program was archived before the daily seal capture.")
         reply.note("the root refused the capture as archived: the seal goes into 🔒 Seals of archived programs")
         reply.data["root_archived"] = True
     return await capture_dock(wf, reply, core, title, note), "dock"
@@ -1014,8 +1034,10 @@ async def capture_dock(wf, reply: Reply, core: str, title: str, note: str) -> st
 
 
 async def set_pointer(wf, reply: Reply, core, title, root, handle, args, parsed, outcome, card, finished):
-    """Live roots: point program_interface.seal at the seal. On archived_node_read_only (the root was archived
-    after the capture) keep the AP if it reads back, else capture one in the seals Dock. Never retry the pointer."""
+    """Point program_interface.seal at the seal; after an archive keep a readable seal in place.
+
+    Only ordinary seals can fall back to the seals Dock. Never retry the pointer.
+    """
     old = pointer_line(root["note"])
     if old is None:
         reply.warn("no `seal: null` line in the root's program_interface: the pointer needs a hand")
@@ -1034,6 +1056,8 @@ async def set_pointer(wf, reply: Reply, core, title, root, handle, args, parsed,
     if not back["error"]:
         reply.note(f"the root was archived after the capture; its seal {handle} reads back, so it stays (no pointer)")
         return handle, "root"
+    if args.via == "daily":
+        raise Refusal("archived", f"The program was archived after capture, and its seal {handle} does not read back.")
     reply.note("the root was archived after the capture and the seal did not survive: a new one goes into the seals Dock")
     account = app_account(parsed, card, outcome, finished, True) if args.via.startswith("app:") else \
         (read_text_source(args.account) if args.account else "*(no account supplied)*")

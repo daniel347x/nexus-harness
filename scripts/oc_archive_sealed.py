@@ -1,0 +1,504 @@
+"""The interim whole-program step of archive_daily, under Dan's word [ap:XEDMKE].
+
+Stage from the existing cache, then use the batch's one refresh as the
+post-export witness. The seal lock excludes Seal and Unseal, not GUI edits
+after the refresh or writes that do not take that lock.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from contextlib import AsyncExitStack, redirect_stdout
+from dataclasses import dataclass
+import html
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+
+import oc_archive_cut as cut
+from oc_archive_inventory import subtree_ids, unix_time
+from oc_common import MANAGER_SESSIONS_DOCK, quick_policy
+import oc_seal as seal
+import oc_seal_ledger as ledger
+import oc_seal_status as status
+from oc_pins import SessionPins
+from program_cards import ProgramCards
+from workflowy_invocation import ReplyTooLarge
+
+AUTHORITY = ("Dan, Manager-Session-320, 2026-11-22 [ap:XEDMKE] — "
+             "Yes, please GO on all four. We need to be archiving constantly where possible.")
+QUIET_SECONDS = 2 * 24 * 60 * 60
+AP = re.compile(r"\[ap:([A-Z0-9]{6})\]")
+ROOT_TAG = re.compile(r"(?<!\S)#prog-root(?=\s|$)")
+MANAGER_DOCK = re.compile(r"Manager-Session-\d+(?:-[a-z])?(?:\s+#\S+)*\s*$")
+
+
+class Hold(RuntimeError):
+    """A named candidate stays live; no evidence for the requested action."""
+
+
+def program_handle(core):
+    return f"[ap:{core}]"
+
+
+def name_of(node):
+    return html.unescape(node.get("name") or "").strip()
+
+
+def core_of(node):
+    match = AP.match(name_of(node))
+    return match[1] if match else None
+
+
+def title_of(node):
+    return " ".join(cut.title({"name": name_of(node)}).split())
+
+
+def parent_id(node):
+    return node.get("parent_id", node.get("parentId"))
+
+
+def protected_dock(node, seals_dock):
+    title = title_of(node)
+    core = core_of(node)
+    return (node["id"] in (MANAGER_SESSIONS_DOCK, seals_dock) or (core and program_handle(core) == seals_dock)
+            or MANAGER_DOCK.fullmatch(title) or title == "🔒 Seals of archived programs")
+
+
+def identity(node, core, seals_dock):
+    """Resolve only actual program roots, never the containing Docks."""
+    if protected_dock(node, seals_dock):
+        raise Hold(f"protected Dock: {title_of(node)}")
+    if core_of(node) != core or not ROOT_TAG.search(name_of(node)):
+        raise Hold("the index handle does not identify a #prog-root node")
+
+
+def records_of(payload, root_id):
+    """The raw record dictionary; reject a short, duplicate or disconnected tree."""
+    rows = payload.get("nodes")
+    if payload.get("error") or payload.get("success") is False or not isinstance(rows, list):
+        raise Hold("no complete subtree records returned")
+    records = {row["id"]: row for row in rows}
+    children = defaultdict(list)
+    for key, row in records.items():
+        children[parent_id(row)].append(key)
+    if (root_id not in records or parent_id(records[root_id]) in records or len(records) != len(rows)
+            or len(set(subtree_ids(root_id, children))) != len(records)):
+        raise Hold("subtree records are missing, duplicated or disconnected")
+    return records
+
+
+async def cached_records(wf, root_id):
+    """Read the same raw representation that node.export writes, with no refresh."""
+    try:
+        data = json.loads(await wf.call("node", "export", {"node_handle": root_id}))
+    except ReplyTooLarge:
+        # Large roots need not fit inside an MCP response. Keep this temporary
+        # file in a subdirectory, outside the archive catalog's file scan.
+        library = Path(cut.oc_history_settings.load().library_dir) / "workflowy"
+        with tempfile.TemporaryDirectory(dir=library, prefix=".sealed-witness-") as folder:
+            local = Path(folder) / "witness.json"
+            target = cut.workflowy_folder() / local.parent.name / local.name
+            ack = await write_export(wf, root_id, target, local)
+            data = json.loads(local.read_bytes())
+            if len(data.get("nodes", ())) != ack["node_count"]:
+                raise Hold("the subtree witness file and its receipt disagree")
+    return records_of(data, root_id)
+
+
+def newest_modified(records):
+    clocks = [unix_time(row.get("modifiedAt") or row.get("modified_at") or row.get("modified"))
+              for row in records.values()]
+    newest = max((value for value in clocks if value is not None), default=None)
+    if newest is None:
+        raise Hold("the subtree has no modification clock")
+    return newest
+
+
+def record_bytes(records):
+    return sum(len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+               for row in records.values())
+
+
+def comparable(records):
+    """Compare API fields, not the aliases added by local Workflowy cache patches."""
+    aliases = {"nm", "no", "ch", "children", "cp", "completed_flag", "created", "modified", "parentId"}
+    return {ident: {**{key: value for key, value in row.items() if key not in aliases},
+                    "parent_id": parent_id(row), "name": row.get("name", row.get("nm")) or "",
+                    "note": row.get("note", row.get("no")) or "",
+                    "completed": bool(row.get("completed") or row.get("completedAt") or row.get("cp")),
+                    "completedAt": row.get("completedAt")}
+            for ident, row in records.items()}
+
+
+def nested_roots(records, root_id, seals_dock):
+    """Find program roots by their actual tags, at every depth, including completed nodes."""
+    nested = {}
+    for ident, row in records.items():
+        if ident == root_id:
+            continue
+        if protected_dock(row, seals_dock):
+            raise Hold(f"contains a protected Dock: {title_of(row)}")
+        if ROOT_TAG.search(name_of(row)):
+            core = core_of(row)
+            if not core or core in nested:
+                raise Hold(f"cannot identify nested program: {title_of(row)}")
+            nested[core] = row
+    return nested
+
+
+async def quiet(wf, core, note):
+    rows = await seal.registry_history(wf, status.unescape(note))
+    clear, _, blockers = await asyncio.to_thread(seal.quiescence, rows, program_handle(core))
+    if not clear:
+        raise Hold("; ".join(blockers))
+
+
+async def check_sealed(wf, core, root, records):
+    state, why = await status.sealed_now(core, root.get("note"), wf.read_note)
+    if state != "sealed":
+        raise Hold(f"not sealed now: {why}")
+    parsed = status.parse_root(root.get("note"))
+    if not parsed["program"]:
+        raise Hold("the program registry is not readable")
+    # Unseal edits the note before appending the index line. A failed append
+    # must not let an older index entry override a visible reopened seal.
+    for row in records.values():
+        if parent_id(row) == root["id"]:
+            block = seal.seal_block(row.get("note") or "")
+            if block and block.get("program") == program_handle(core) and block.get("state") != "sealed":
+                raise Hold(f"the seal note says {block.get('state')}, not sealed")
+
+
+def done_quick(note):
+    text = status.unescape(note)
+    first = text.lstrip().partition("\n")[0].casefold()
+    if ("promot" in first and "full procedure" in first) or ("[ap:qe4rxd]" in first and "governs" in first):
+        return None
+    quick = quick_policy(text)
+    return quick[0] if quick and quick[1].get("state") == "done" else None
+
+
+def owed_followups(records, root_id, job):
+    job_id = next((ident for ident, row in records.items()
+                   if job == ident or (core_of(row) and job == program_handle(core_of(row)))), None)
+    if job_id is None or job_id == root_id:
+        raise Hold("the quick job is not readable in this subtree; cannot check its follow-ups")
+
+    cited = {core for row in records.values()
+             if parent_id(row) == root_id and re.match(r"^(?:⚖️?\s*)?DECISION\b", title_of(row))
+             for core in AP.findall(name_of(row) + "\n" + status.unescape(row.get("note")))}
+    return [name_of(row) for row in records.values() if parent_id(row) == job_id
+            and title_of(row).startswith("↪ Follow-up") and core_of(row) not in cited]
+
+
+async def quick_evidence(wf, core, root_id, seals_dock, now):
+    """One live root clock and state, then the job's cached follow-ups and root decisions."""
+    live = json.loads(await wf.call("node", "read", {"node_handle": root_id, "as_raw_node": False}))
+    if live.get("id") != root_id or live.get("archived") or live.get("archive_warning"):
+        raise Hold("the live quick root could not be read")
+    identity(live, core, seals_dock)
+    policy = done_quick(live.get("note"))
+    if not policy or not status.parse_root(live.get("note"))["program"]:
+        raise Hold("the live root is no longer a done quick program")
+    changed = unix_time(live.get("modifiedAt") or live.get("createdAt"))
+    line = ledger.latest().get(core)
+    if line and line.get("state") == "reopened" and changed is not None:
+        changed = max(changed, line["at"] / 1000)
+    if changed is None or now - changed < QUIET_SECONDS:
+        raise Hold("the root has not been quiet for two days")
+    records = await cached_records(wf, root_id)
+    owed = owed_followups(records, root_id, policy.get("job"))
+    if owed:
+        raise Hold("follow-up still owed: " + "; ".join(owed))
+    for nested, row in nested_roots(records, root_id, seals_dock).items():
+        await check_sealed(wf, nested, row, records)
+    return live, records
+
+
+async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card):
+    if not apply:
+        live, records = await quick_evidence(wf, core, root["id"], seals_dock, now)
+        await quiet(wf, core, live["note"])
+        row.update(outcome="would_seal", bytes=record_bytes(records), nodes=len(records))
+        return
+
+    args = seal.parser().parse_args([core, "--authority", AUTHORITY, "--outcome", "auto"])
+    args.core, args.via = core, "daily"  # Internal route, never an App press or a clear-star request.
+    reply = seal.Reply("seal", core, args.via, False)
+
+    async def recheck(_root):
+        await quick_evidence(wf, core, root["id"], seals_dock, time.time())
+
+    try:
+        with redirect_stdout(io.StringIO()):
+            await seal.run_seal(args, reply, workflowy=wf, check_root=recheck)
+    finally:
+        row["seal_reply"] = reply.data
+    if reply.data["placement"] != "root" or not reply.data["ok"]:
+        raise Hold("the seal was not confirmed under the live root")
+    row.update(outcome="sealed", seal_outcome=reply.data["outcome"],
+               owed=((card or {}).get("owed") or {}).get("items") or [])
+
+
+async def write_export(wf, root_id, target, local, *, archive_name=None):
+    """The daemon owns archive format and verification; the expected file must be visible here."""
+    if os.path.lexists(local):
+        raise Hold(f"{local.name} already exists; never overwritten")
+    params = {"node_handle": root_id, "output_file": str(target)}
+    if archive_name is not None:
+        params["archive_name"] = archive_name
+    ack = await cut.jcall(wf, "node", "export", params)
+    if (ack.get("verified") is not True or type(ack.get("node_count")) is not int
+            or ack.get("node_id") != root_id or not local.is_file()
+            or ack.get("bytes_written") != local.stat().st_size):
+        raise Hold("the export was not verified for this root and file")
+    return ack
+
+
+@dataclass
+class Staged:
+    row: dict
+    path: Path | None
+    records: dict
+    locks: AsyncExitStack
+
+    def discard(self):
+        """Keep a verified file if deletion was attempted; its reply may have been lost."""
+        if self.path is not None and self.row["outcome"] not in ("archived", "exported_not_deleted"):
+            path, self.path = self.path, None
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                self.row["why"] = f"{self.row.get('why', '')}; could not remove own export: {error}"
+
+
+async def stage(wf, core, root, row, *, apply, locks, claimed, seals_dock):
+    root_id = root["id"]
+    identity(root, core, seals_dock)
+    records = await cached_records(wf, root_id)
+    root = records[root_id]
+    identity(root, core, seals_dock)
+    nested = nested_roots(records, root_id, seals_dock)
+    members = {core: root, **nested}
+    if set(members) & claimed:
+        raise Hold("an overlapping sealed subtree is already staged; retry next run")
+    for member, node in members.items():
+        if apply and member != core:
+            await locks.enter_async_context(seal.program_lock(member))
+        try:
+            await check_sealed(wf, member, node, records)
+            await quiet(wf, member, node.get("note"))
+        except (Hold, seal.Refusal) as error:
+            prefix = f"nested program {title_of(node)} {program_handle(member)}: " if member != core else ""
+            raise Hold(prefix + str(error)) from error
+    row.update(nodes=len(records), bytes=record_bytes(records), newest_modified=newest_modified(records))
+    if not apply:
+        row["outcome"] = "would_archive"
+        return None
+    name, target, local = cut.archive_target({"title": row["title"], "ap_id": row["program"], "uuid": root_id}, None)
+    row["file"] = str(target)
+    staged = Staged(row, local, records, locks)
+    installed = False
+    try:
+        # node.export can replace a file. Give it a private path in the
+        # archive folder and install by linking without replacing anything.
+        with tempfile.TemporaryDirectory(dir=local.parent, prefix=".sealed-export-") as folder:
+            temporary = Path(folder) / local.name
+            ack = await write_export(wf, root_id, target.parent / temporary.parent.name / local.name,
+                                     temporary, archive_name=name)
+            if ack["node_count"] != len(records):
+                raise Hold(f"exported {ack['node_count']} nodes; expected {len(records)}")
+            exported = records_of(json.loads(temporary.read_bytes()), root_id)
+            if exported != records:
+                raise Hold("the verified file differs from the pre-export read")
+            os.link(temporary, local)
+            installed = True
+        row.update(outcome="staged", bytes_written=ack["bytes_written"], nodes_sha256=ack.get("nodes_sha256"))
+        claimed.update(members)
+        return staged
+    except BaseException:
+        if installed:
+            local.unlink(missing_ok=True)
+        raise
+
+
+async def commit_staged(wf, staged, refresh):
+    refused = None
+    for item in staged:
+        row = item.row
+        try:
+            if refused:
+                raise Hold(f"account writes refused earlier in this batch: {refused}")
+            if refresh.get("deduplicated"):
+                raise Hold("cache refresh joined an earlier download; no post-export witness")
+            records = await cached_records(wf, row["id"])
+            if (len(records) != row["nodes"] or newest_modified(records) != row["newest_modified"]
+                    or comparable(records) != comparable(item.records)):
+                raise Hold("the refreshed subtree differs from the export; retry next run")
+            await check_sealed(wf, row["core"], records[row["id"]], records)
+            row["outcome"] = "exported_not_deleted"
+            ack = await cut.jcall(wf, "node", "delete", {"node_handle": row["id"]})
+            if ack.get("deleted_id") != row["id"]:
+                raise Hold("the delete receipt does not name this root")
+            row["outcome"] = "archived"
+        except Exception as error:
+            row["why"] = error_line(error)
+            if row["outcome"] == "staged":
+                row["outcome"] = "held" if isinstance(error, Hold) else "failed"
+            elif seal.write_class(str(error)) == "account":
+                refused = row["why"]
+        finally:
+            item.discard()
+            await item.locks.aclose()
+
+
+def error_line(error):
+    return " ".join(str(error).split())[:500] or type(error).__name__
+
+
+def print_rows(rows, *, states=None):
+    for row in rows:
+        out = row["outcome"].replace("_", " ")
+        detail = row.get("why")
+        if not detail and row.get("file") and row["outcome"] == "archived":
+            file = re.split(r"[/\\]", row["file"])[-1]
+            detail = f"{row['nodes']} nodes → {file} ({(states or {}).get(file, 'catalog state unknown')})"
+        elif not detail and row.get("nodes"):
+            detail = f"{row['nodes']} nodes, {row['bytes'] / 1e6:.3f} MB"
+        if row.get("seal_outcome") and row["outcome"] in ("sealed", "would_seal"):
+            out += f" ({row['seal_outcome']})"
+        if row.get("owed"):
+            detail = (detail + " · " if detail else "") + "Card Owed: " + "; ".join(row["owed"])
+        print(f"🗄️ {row['title']} {row['program']} · {out}" + (f": {detail}" if detail else ""), flush=True)
+
+
+def row_for(core, root):
+    return {"core": core, "program": program_handle(core), "title": title_of(root) or "Program",
+            "id": root.get("id")}
+
+
+async def selected_cores(wf, handles):
+    if not handles:
+        return None
+    cores = set()
+    for handle in handles:
+        match = AP.fullmatch(handle)
+        if match:
+            cores.add(match[1])
+        elif (root := await status.read_root(wf, handle)) and (core := core_of(root)):
+            cores.add(core)
+    return cores
+
+
+# @beacon[
+#   id=oc-archive-sealed@archive_batch,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=The daily batch self-seals quiet done quick programs without changing stars, stages verified sealed heads under their program locks, then uses the one shared refresh to compare the exported records before delete. Dry runs report candidates and holds without writing to Workflowy.,
+# ]
+async def archive_batch(wf, args, export_pending):
+    """Return the daily report additions; keep the existing pending-cut path and catalog pass."""
+    if args.export_only:
+        cuts, states = await export_pending(wf, args.apply)
+        return {"archives": cuts, "archive_states": states, "sealed_summary": ""}
+
+    settings = cut.oc_history_settings.load()
+    selected = await selected_cores(wf, args.program)
+    known = status.known_cores() if selected is None else selected
+    entries = ledger.read()
+    open_cores = sorted(known - entries.keys())
+    cards = ProgramCards().all(open_cores)
+    marks = SessionPins().all()
+    limit = args.limit
+    seals, heads, staged, previews, new, failed_seals = [], [], [], [], [], set()
+    account_refusal = False
+    for core in open_cores:
+        if limit is not None and len(new) + len(previews) >= limit:
+            break
+        root = await status.read_root(wf, program_handle(core))
+        if root["error"] or root["archived"] or not done_quick(root.get("note")):
+            continue
+        row = row_for(core, root)
+        seals.append(row)
+        card = cards.get(core)
+        owes = ((card or {}).get("owed") or {}).get("items") or []
+        row.update(owed=owes, seal_outcome="completed" if status.card_verdict(card) == "done" and not owes else "stopped")
+        try:
+            if (marks.get(f"program:{core}") or {}).get("mark") == "keep":
+                raise Hold("explicit Keep mark; no automatic seal")
+            async with AsyncExitStack() as locks:
+                if args.apply:
+                    await locks.enter_async_context(seal.program_lock(core))
+                await self_seal(wf, core, root, row, apply=args.apply, seals_dock=settings.seals_dock,
+                                now=time.time(), card=card)
+            if args.apply:
+                new.append(core)
+            else:
+                previews.append({**row, "outcome": "would_archive"})
+        except Exception as error:
+            row.update(outcome="held" if isinstance(error, Hold) else "seal_failed", why=error_line(error))
+            failed_seals.add(core)
+            if isinstance(error, seal.Refusal) and error.cls == "account":
+                account_refusal = True
+                break
+    print_rows(seals)
+
+    entries = ledger.read()  # Newly sealed programs join this very run.
+    candidates = [] if account_refusal else new + sorted(entries.keys() - set(new) - failed_seals,
+                                                         key=lambda core: (-entries[core]["sealed_at"], core))
+    claimed = set()
+    heads.extend(previews)
+    planned = len(previews)
+    async with AsyncExitStack() as cleanup:
+        for core in candidates:
+            if selected is not None and core not in selected:
+                continue
+            if limit is not None and planned >= limit:
+                break
+            # A successful seal changed the root; never stage its pre-seal read.
+            root = await status.read_root(wf, program_handle(core))
+            if root["archived"] or root["error"] == "unreadable":
+                continue
+            row = row_for(core, root)
+            heads.append(row)
+            try:
+                if root["error"]:
+                    raise Hold(root["detail"])
+                if core in claimed:
+                    row.update(outcome="included", why="inside another staged sealed program")
+                    continue
+                async with AsyncExitStack() as locks:
+                    if args.apply:
+                        await locks.enter_async_context(seal.program_lock(core))
+                    item = await stage(wf, core, root, row, apply=args.apply, locks=locks,
+                                       claimed=claimed, seals_dock=settings.seals_dock)
+                    if item:
+                        item.locks = locks.pop_all()
+                        cleanup.push_async_callback(item.locks.aclose)
+                        cleanup.callback(item.discard)
+                        staged.append(item)
+                planned += 1
+            except Exception as error:
+                row.update(outcome="held" if isinstance(error, Hold) else "export_failed", why=error_line(error))
+
+        async def after_refresh(refresh):
+            await commit_staged(wf, staged, refresh)
+
+        cuts, states = ([], {}) if account_refusal else await export_pending(
+            wf, args.apply, include_cuts=not args.sealed_only, after_refresh=after_refresh if staged else None)
+        if cuts and cuts[0]["outcome"] == "refresh_failed":
+            for item in staged:
+                item.row.update(outcome="held", why="cache refresh failed: " + cuts[0]["error"])
+    print_rows(heads, states=states)
+    targets = [r for r in heads if r["outcome"] == ("archived" if args.apply else "would_archive")]
+    sealed = sum(r["outcome"] == ("sealed" if args.apply else "would_seal") for r in seals)
+    summary = (f"{'sealed' if args.apply else 'would seal'} {sealed} done quick programs · "
+               f"{'archived' if args.apply else 'would archive'} {len(targets)} sealed programs "
+               f"({sum(r['bytes'] for r in targets) / 1e6:.3f} MB) · ")
+    return {"archives": cuts, "archive_states": states, "quick_seals": seals, "sealed_programs": heads,
+            "sealed_summary": summary}

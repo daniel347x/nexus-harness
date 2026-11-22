@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The daily archive run: plan every long program, cut what is clean, archive every pending cut, one line each.
+"""The daily archive run: cut clean full programs, seal quiet done quick programs, archive sealed heads and pending cuts.
 
-    oc.sh archive_daily                         dry run: plans every unsealed full program, writes nothing
-    oc.sh archive_daily --apply                 cuts each clean plan, then archives every pending cut
+    oc.sh archive_daily                         dry run: show cuts, quick seals and sealed archives
+    oc.sh archive_daily --apply                 apply those plans in one archive batch
     oc.sh archive_daily --program "[ap:X]" …    only these programs (repeatable)
+    oc.sh archive_daily --sealed-only           skip cuts and pending pieces; use --limit N for a smaller batch
     oc.sh archive_daily --export-only [--apply] only the archive step, e.g. after attended
                                                 `oc.sh archive_cut --apply` runs with keep overrides
 
@@ -38,6 +39,7 @@ import tempfile
 
 import oc_archive_cut as cut
 from oc_archive_inventory import InventoryIncomplete
+from oc_archive_sealed import archive_batch
 from oc_view import Workflowy
 
 MIB = 1024 * 1024
@@ -206,19 +208,19 @@ def expected_nodes(p):
 #   id=oc-archive-daily@export_pending,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The batch archive step: one cache.refresh only when cuts are pending (a failure stops it), then per earlier-record Dock node.export to its ledger file (never overwriting), node.delete only on verified true with the expected node count, a stale-cache short count removes its own file for a retry; one archives.list gives each file's state.,
+#   comment=The shared archive batch refreshes once for staged heads or pending cuts, runs verified earlier-record exports and the sealed heads' post-refresh check, then lists archive states once. With no heads the cut export behavior is unchanged.,
 # ]
-async def export_pending(wf, apply):
-    """Archive every pending cut; returns its report rows and the archives.list states."""
-    pending = pending_cuts(cut.ledger_read())
+async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
+    """Archive pending cuts and run an optional staged-head pass before the single archive listing."""
+    pending = pending_cuts(cut.ledger_read()) if include_cuts else []
     rows = []
-    if not pending:
+    if not pending and after_refresh is None:
         return rows, {}
     if not apply:
         return [{"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
                  "outcome": "pending", "bytes": p["bytes"]} for p in pending], {}
     try:
-        await cut.jcall(wf, "system", "cache.refresh", {})
+        refresh = await cut.jcall(wf, "system", "cache.refresh", {})
     except (RuntimeError, ValueError) as error:
         return [{"outcome": "refresh_failed", "error": str(error)[:300], "pending": len(pending)}], {}
     for p in pending:
@@ -263,6 +265,8 @@ async def export_pending(wf, apply):
             continue
         cut.ledger_append({"event": "deleted", "dock": dock, "file": p["file"]})
         row.update(outcome="archived", nodes=count, bytes_written=ack.get("bytes_written"))
+    if after_refresh is not None:
+        await after_refresh(refresh)
     states = {}
     try:
         listing = await wf.call("system", "archives.list", {})
@@ -316,13 +320,13 @@ async def daily(args):
     started = datetime.now(timezone.utc)
     report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": []}
     async with Workflowy() as wf:
-        if not args.export_only:
+        if not (args.export_only or args.sealed_only):
             programs = args.program or await discover(wf)
             for program in programs:
                 row = await one_program(wf, program, args)
                 report["programs"].append(row)
                 print(line_for(row), flush=True)
-        report["archives"], report["archive_states"] = await export_pending(wf, args.apply)
+        report.update(await archive_batch(wf, args, export_pending))
         for row in report["archives"]:
             print(export_line(row), flush=True)
     cut_bytes = sum(r.get("moved_bytes") or 0 for r in report["programs"])
@@ -333,7 +337,7 @@ async def daily(args):
     path.write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
     mode = "" if args.apply else "DRY RUN · "
     print(f"📦 {mode}{len(report['programs'])} programs planned · {mib(cut_bytes)} cut · {archived} pieces archived · "
-          f"report {path}", flush=True)
+          f"{report['sealed_summary']}report {path}", flush=True)
     return 0
 
 
@@ -341,15 +345,21 @@ async def daily(args):
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one daily archive command for a Manager or a timer: dry run by default; --apply cuts the clean plans and archives every pending cut in one batch under the cut lock; never overrides a keep list; one line per program and per archived piece plus a report file.,
+#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads. The sealed-only and limit flags also allow a focused run.,
 # ]
 def main(argv=None):
+    """Run the archive preview or apply it under the existing cut lock."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--apply", action="store_true", help="cut the clean plans and archive every pending cut (default: dry run)")
+    parser.add_argument("--apply", action="store_true", help="apply cuts, quick seals and archives (default: dry run)")
     parser.add_argument("--program", action="append", metavar="HANDLE", help="only this program (repeatable)")
-    parser.add_argument("--export-only", action="store_true", help="only the archive step for pending cuts")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export-only", action="store_true", help="only the archive step for pending cuts")
+    mode.add_argument("--sealed-only", action="store_true", help="only quick seals and sealed program archives")
+    parser.add_argument("--limit", type=int, metavar="N", help="at most N quick seals and N sealed head exports")
     parser.add_argument("--min-mib", type=float, default=1.0, help="smallest cut worth a piece, in MiB (default 1)")
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
     try:
         if not args.apply:
             return asyncio.run(daily(args))

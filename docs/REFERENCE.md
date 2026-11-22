@@ -1187,22 +1187,23 @@ the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a liv
 
 ## Archive daily
 
-`bash scripts/oc.sh archive_daily` plans every unsealed full program (`oc_seal_status`'s scan; `--program "[ap:X]"`
-repeatable restricts it) and prints one 📦 line each; it writes nothing. `--apply` cuts each clean plan and then archives
-every pending cut. Clean: ConductorState parses, its own live keep list is used, every keep handle resolves, no override,
-and at least `--min-mib` (default 1) would move. A plan whose candidates all stay at recheck is held, not recorded
-or exported as a cut. Otherwise the line says why it is held; a keep list naming a whole
-folder adds a ⚠️ note. The daily run never overrides a keep list. The archive step runs once for the batch: one
-`system.cache.refresh` only when something is pending (a failure stops the step), then per earlier-record Dock
-`node.export` to its ledger file (never overwriting a file), `node.delete` only on `verified: true` with the node count
-the ledger expects (a short export from a stale cache removes its own file and retries next run), then one
-`system.archives.list`: a file is `dormant` until the daemon's next cache refresh has seen the Dock gone, then `active`.
-It adds no root-note link (one line a day would grow the root note): the Dock's machine note names the root. One 🗄️ line
-per piece, a summary line, and a report per run in `~/.local/state/opencode-companion/archive/daily/`. `--apply` holds
-the cut lock; a second run exits 2. `--export-only` runs only the archive step. The Manager runs it at the day's first
-check-in. It is interim: unified archiving (Workflowy [ap:ZN65YR]) replaces it with a catalog that loads only what is
-asked for, monthly files and its own daily run. Each run adds one archive file per piece; hundreds of files cost the
-daemon milliseconds to list, and what grows is the archive volume it holds in memory (Workflowy [ap:8AWIWO], *Scale*).
+`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing to Workflowy.
+With `--apply`, the daily cuts clean unsealed full programs and seals done quick programs after two quiet days with
+no pending follow-up or active seat. An explicit Keep mark skips automatic seal; the daily never clears a ★.
+Unsealed full programs still need Dan's seal. For cuts, the live keep list must parse and resolve without overrides,
+and at least `--min-mib` (default 1) must be movable. An all-kept recheck leaves no cut or pending export.
+
+After staging verified exports of sealed program roots, the batch refreshes the cache once, archives pending cuts,
+and deletes a sealed root only if the refreshed subtree still matches its verified file. The program's lock
+excludes Seal and Unseal from its export through deletion. GUI edits after the shared refresh are not covered.
+Changed or short exports leave the program in Workflowy for the next run. One `system.archives.list` reports the
+files' states; a file is `dormant` until the cache sees the root gone, then `active`. Archived program handles still
+read, but a seal archived with its program cannot be undone.
+
+`--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`
+to select roots, or pass `--limit N` to bound seals and head exports. `--apply` holds the existing cut lock; a second
+run exits 2. Each run names its holds and writes a report to `~/.local/state/opencode-companion/archive/daily/`.
+The Manager runs it at the day's first check-in. The permanent version is Unified archiving [ap:ZN65YR].
 
 ## Archive measure
 

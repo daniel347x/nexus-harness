@@ -1320,24 +1320,25 @@ def record_cut(root, plan, dock, name, path, moved, stopped=False, dock_nodes=No
 
 
 def archive_target(root, number, now=None):
-    """(Dock name, Windows archive path, local path) for a cut at -NNN.
+    """(Archive name, Windows path, local path) for a cut at -NNN or a sealed head (number=None).
 
     The frozen name and file come first; a repeat cut under the same Conductor
     number (daily cuts) gains the UTC date, then the time, so no archive file is
     ever overwritten and each piece keeps its own name.
     """
     now = now or datetime.now(timezone.utc)
-    base = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{number:03d}"
+    base = title(root) if number is None else f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{number:03d}"
     slug = re.sub(r"[^a-z0-9]+", "-", title(root).split(" — ", 1)[0].lower()).strip("-")
     if len(slug) > 60:  # a whole program title would push the Windows path past 260 characters
         slug = slug[:60].rsplit("-", 1)[0]
     ap = re.search(r"\[ap:([^\]]+)\]", root.get("ap_id") or "")
-    stem = f"{slug}-{ap[1] if ap else root['uuid'][:8]}-earlier-record-{number:03d}"
+    ident = ap[1] if ap else root["uuid"][:8]
+    stem = f"program-{slug or 'untitled'}-{ident}" if number is None else f"{slug}-{ident}-earlier-record-{number:03d}"
     local = Path(oc_history_settings.load().library_dir) / "workflowy"
     for name_suffix, file_suffix in (("", ""), (f" · {now:%Y-%m-%d}", f"-{now:%Y%m%d}"),
                                      (f" · {now:%Y-%m-%d %H%M%S}Z", f"-{now:%Y%m%dT%H%M%S}Z")):
         file = stem + file_suffix + ".json"
-        if not (local / file).exists():
+        if not os.path.lexists(local / file):
             return base + name_suffix, workflowy_folder() / file, local / file
     raise RuntimeError(f"archive file names for {base} are all taken in {local}")
 
