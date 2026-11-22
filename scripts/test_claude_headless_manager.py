@@ -153,7 +153,9 @@ def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_ov
 def test_a_pending_relay_is_not_closed_by_the_one_line_relay():
     text = ' '.join(manager.NATIVE_RUNTIME.split())
     for words in ('permission ask is the third', 'silence is not a launch',
-                  'not closed by the one-line relay', 'never names the fork'):
+                  'not closed by the one-line relay', 'never names the fork', 'moves no launch to you',
+                  "an ordinary handover stays its Conductor's even late",
+                  'only after telling that Conductor by steer', "when the doorbell's 📥 line says"):
         assert words in text
 
 

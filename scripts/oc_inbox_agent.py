@@ -623,7 +623,7 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
 #   id=oc-inbox-agent@pending_relay,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A forklift that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay reaches the Manager without a Field Note. Deduped by receipt. Not covering, or no inbox: nothing filed. Does not arm the tick; the caller starts one when the result says none is running.,
+#   comment=A forklift that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay comes back to the Manager in a batch. Deduped by receipt. Not covering, or no inbox: nothing filed. Does not arm the tick; when the result says none runs, the caller wakes the inbox to arm its own.,
 # ]
 def pending_relay(receipt: str, text: str, *, program: str | None = None, recommends: str | None = None,
                   now: float | None = None, state_dir=None, band_reader=None) -> dict:

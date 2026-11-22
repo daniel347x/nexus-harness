@@ -688,7 +688,13 @@ They may relay this request once and recorded to the Conductor of a running prog
 its subject, instead of launching, and wait a few minutes for its answer. The clause distinguishes an
 ordinary handover (that Conductor owns any declined request's fresh quick launch, even late) from a
 piggyback offer (the fork retains decline/timeout fallback, so the Conductor does not also launch).
-A permission ask is the third, when the owner must say whether a beside-it launch interferes: a timely go the fork has read is its launch; silence is not a launch; after the deadline a late answer never names the fork, and the Manager decides. A reported STEERED pending is not closed by the one-line relay: an inbox item answers it while one covers; otherwise launch from the receipt or say no in that wake.
+A permission ask is the third, when the owner must say whether a beside-it launch interferes: a timely
+go the fork has read is its launch; silence is not a launch; after the deadline a late answer never names
+the fork, and the Manager decides. A reported STEERED pending is not closed by the one-line relay and
+moves no launch to the Manager: an ordinary handover stays its Conductor's even late (the Manager
+launches it only after telling that Conductor by steer that it is taking it); after a permission ask the
+Manager launches from its ready line or says no, when the doorbell's 📥 line says (the inbox's batch, or
+that wake).
 That is the only steering exception; no other management or HALT/restart authority. Residue, curation,
 other steering and the rest of the Board stay the primary Manager's. The final message puts ROUTE and
 one sentence of comparison after its first line; a reported STEERED, WAITING or ASK DAN route

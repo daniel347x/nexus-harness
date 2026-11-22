@@ -142,48 +142,89 @@ def add(world, *conductors):
         world["host"].states[row["execution_id"]] = st
 
 
-def test_a_pending_steer_files_an_inbox_item_and_arms_the_tick_when_none_runs(world, monkeypatch, capsys):
+def steered(monkeypatch, route, result, *, wake_error=None):
+    """forklift_wait on a final report ending STEERED `route`, with the inbox filing and the inbox wake faked →
+    (exit code, what was filed, the wakes)."""
     import oc_inbox_agent
-    filed = {}
+    filed, wakes = {}, []
 
     def pending_relay(receipt, text, *, program=None, recommends=None):
-        filed.update(receipt=receipt, program=program, text=text, recommends=recommends)
-        return {"filed": True, "n": 7, "ticking": False}
+        filed.update(receipt=receipt, program=program, text=text)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-    monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
-    armed = []
-    monkeypatch.setattr(oc_seat, "_arm_inbox_tick", lambda: armed.append(True))
+    def wake(held):
+        wakes.append(held)
+        if wake_error:
+            raise wake_error
 
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
-        result_text.append("[ap:RECEIPT] Forklift report.\nROUTE: STEERED → [ap:PROG1] (pending)\n")
+        result_text.append(f"[ap:RECEIPT] Forklift report.\nROUTE: STEERED → [ap:PROG1] {route}\n"
+                           "Conductor -212 still owns its disposition and any declined launch.\n")
         return 0
 
+    monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
+    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", wake)
     monkeypatch.setattr(oc_seat, "wait_any", wait)
-    code = oc_seat.forklift_wait(FORK, doorbell="launch", max_s=60, caller=CALLER)
+    return oc_seat.forklift_wait(FORK, doorbell="launch", max_s=60, caller=CALLER), filed, wakes
+
+
+def test_a_pending_steer_is_held_for_the_batch_and_the_inbox_is_woken_to_arm_its_own_tick(world, monkeypatch, capsys):
+    code, filed, wakes = steered(monkeypatch, "(pending)", {"filed": True, "n": 7, "ticking": False})
     out = capsys.readouterr().out
-    assert code == 0
+    assert code == 0 and wakes == ["📥7"]
     assert filed["receipt"] == "[ap:RECEIPT]" and filed["program"] == "[ap:PROG1]"
-    assert "Nobody has launched" in filed["text"] and armed == [True]
-    assert "pending relay held" in out and "tick armed" in out
+    assert "nobody has launched" in filed["text"] and oc_seat.PENDING_OWNER in filed["text"]
+    assert "Its route: Conductor -212 still owns its disposition" in filed["text"]
+    assert "pending relay held as 📥7 for the inbox's batch" in out
 
 
-def test_a_pending_steer_with_a_live_tick_does_not_arm_another(world, monkeypatch, capsys):
-    import oc_inbox_agent
+def test_a_pending_steer_with_a_live_tick_wakes_no_one(world, monkeypatch, capsys):
+    code, filed, wakes = steered(monkeypatch, "(queued, pending)", {"filed": True, "n": 8, "ticking": True})
+    assert code == 0 and filed and wakes == [] and "held as 📥8" in capsys.readouterr().out
 
-    def pending_relay(receipt, text, *, program=None, recommends=None):
-        return {"filed": True, "n": 8, "ticking": True}
 
-    monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
-    armed = []
-    monkeypatch.setattr(oc_seat, "_arm_inbox_tick", lambda: armed.append(True))
+def test_a_delivered_pending_route_is_filed_and_an_absorbed_one_is_not(world, monkeypatch, capsys):
+    assert steered(monkeypatch, "(delivered, pending)", {"filed": True, "n": 9, "ticking": True})[1]
+    capsys.readouterr()
+    code, filed, wakes = steered(monkeypatch, "(absorbed)", {"filed": True, "n": 10, "ticking": False})
+    assert code == 0 and filed == {} and wakes == [] and "📥" not in capsys.readouterr().out
 
-    def wait(sid, maximum, superseded=None, tail=None, result_text=None):
-        result_text.append("[ap:RECEIPT]\nROUTE: STEERED → [ap:PROG1] (queued, pending)\n")
-        return 0
 
-    monkeypatch.setattr(oc_seat, "wait_any", wait)
-    assert oc_seat.forklift_wait(FORK, doorbell="launch", max_s=60, caller=CALLER) == 0
-    assert armed == [] and "tick already armed" in capsys.readouterr().out
+@pytest.mark.parametrize("result, wake_error, why", [
+    ({"filed": False, "why": "stopped"}, None, "no inbox covers"),
+    (RuntimeError("unreadable state"), None, "pending relay not filed"),
+    ({"filed": True, "n": 11, "ticking": False}, RuntimeError("refused"), "held as 📥11, but the inbox was not woken"),
+])
+def test_without_a_covering_inbox_the_pending_line_is_the_managers_now_and_moves_no_launch(
+        world, monkeypatch, capsys, result, wake_error, why):
+    code, _, _ = steered(monkeypatch, "(pending)", result, wake_error=wake_error)
+    out = capsys.readouterr().out
+    assert code == 0 and why in out and "this pending line is yours in this wake" in out
+    assert oc_seat.PENDING_OWNER in out
+    assert "stays its Conductor's even late" in out and "only after telling that Conductor by steer" in out
+
+
+def test_the_inbox_wake_is_this_managers_word_to_the_inbox(monkeypatch):
+    import subprocess
+    calls = []
+
+    class Done:
+        def __init__(self, code):
+            self.returncode, self.stdout, self.stderr = code, "", "REFUSED: no inbox agent covers"
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs.get("input"), kwargs.get("timeout")))
+        return Done(0 if len(calls) == 1 else 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    oc_seat._wake_inbox_tick("📥7")
+    argv, text, timeout = calls[0]
+    assert argv[-6:] == ["steer", "--manager", "inbox", "--asks", "--file", "-"] and timeout
+    assert "📥7" in text and "arm `inbox_agent tick` in the background" in text
+    with pytest.raises(RuntimeError, match="no inbox agent covers"):
+        oc_seat._wake_inbox_tick("📥8")
 
 
 def test_a_forklift_that_ends_without_a_conductor_is_4(world, monkeypatch, capsys):

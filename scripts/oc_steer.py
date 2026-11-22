@@ -249,12 +249,6 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
     return nnn, source
 
 
-# @beacon[
-#   id=oc_steer@compose,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. `via` keeps the primary's own head and names the inbox in the tail. A worker reminder sits just before the suffix.,
-# ]
 def close_relayed_ask(text: str) -> str:
     """A relay ('Routed here by') carries the close line the Conductor reads.
 
@@ -265,6 +259,12 @@ def close_relayed_ask(text: str) -> str:
     return text.rstrip() + "\n\n" + RELAY_CLOSE
 
 
+# @beacon[
+#   id=oc_steer@compose,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. `via` keeps the primary's own head and names the inbox in the tail. A worker reminder sits just before the suffix.,
+# ]
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
             under: str | None = None, reply: str | None = None, reminder: str | None = None,
             via: str | None = None) -> str:

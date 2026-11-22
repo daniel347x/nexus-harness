@@ -3923,53 +3923,59 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     return found, claude_unknown
 
 
-def note_pending_relay(report: str, rest: str) -> str | None:
-    """File a STEERED pending relay with the covering inbox, and arm its tick when none runs.
+PENDING_OWNER = ("Pending moves no launch to you: an ordinary handover stays its Conductor's even late, and you launch "
+                 "it only after telling that Conductor by steer that you are taking it; after a permission ask, "
+                 "launch from its ready line or say no.")
 
-    Not a pending route: None. Not covering, already filed, or a filing failure: one line that the
-    pending headline is the Manager's to act on in this wake. Silence is never turned into a launch."""
-    if not re.search(r"\((?:queued,\s*)?pending\)", rest or "", re.IGNORECASE):
+
+def note_pending_relay(report: str, rest: str) -> str | None:
+    """File a STEERED pending relay for the covering inbox's batch, waking the inbox to arm its own tick when none runs.
+
+    Not a pending route: None. Otherwise one line for the Manager: held for the batch, or (no inbox covers, or the
+    filing or the wake failed) the pending line is the Manager's in this wake. Either way PENDING_OWNER reaches the
+    Manager: the notice moves no launch, and silence is never turned into one."""
+    if not re.search(r"\([^()]*\bpending\b[^()]*\)", rest or "", re.IGNORECASE):
         return None
-    first = (report or "").splitlines()[0] if report else ""
-    found_receipt = re.search(r"\[ap:[A-Z0-9]+\]", first, re.IGNORECASE)
-    receipt = found_receipt.group(0) if found_receipt else first.strip()
+    lines = [line.strip() for line in (report or "").splitlines()]
+    found_receipt = re.search(r"\[ap:[A-Z0-9]+\]", lines[0] if lines else "", re.IGNORECASE)
+    receipt = found_receipt.group(0) if found_receipt else (lines[0] if lines else "")
     found = re.search(r"\[ap:[A-Z0-9]+\]", rest or "", re.IGNORECASE)
     program = found.group(0) if found else None
-    text = (f"Forklift ended STEERED pending → {program or '?'}. Nobody has launched. "
-            f"Receipt {receipt}. It names who closes it. If that close has not happened, "
-            f"launch from its ready line or say no. Do not launch a second program.")
+    at = next((i for i, line in enumerate(lines) if line.startswith("ROUTE:")), None)
+    why = next((line for line in lines[at + 1:] if line), "")[:300] if at is not None else ""
+    text = (f"Forklift ended STEERED pending → {program or '?'}, receipt {receipt}; nobody has launched."
+            + (f" Its route: {why}" if why else "") + f" {PENDING_OWNER}")
+    yours = "📥 {}: this pending line is yours in this wake, not closed by the relay. " + PENDING_OWNER
     try:
         import oc_inbox_agent
-        filed = oc_inbox_agent.pending_relay(
-            receipt, text, program=program,
-            recommends="Launch from the receipt's ready line only if its named owner will not; otherwise say no.")
-    except Exception:  # noqa: BLE001 — the headline still reaches the Manager; do not launch from here
-        return ("📥 pending relay not filed: this pending line is not closed by the relay — "
-                "launch from the receipt or say no.")
+        filed = oc_inbox_agent.pending_relay(receipt, text, program=program)
+    except Exception:  # noqa: BLE001 — the headline still reaches the Manager; nothing launches from here
+        return yours.format("pending relay not filed")
     if not filed.get("filed"):
         if filed.get("why") == "already":
-            return f"📥 pending relay already filed ({receipt})."
-        return ("📥 no inbox covering: this pending line is not closed by the relay — "
-                "launch from the receipt or say no.")
+            return f"📥 pending relay already held for the inbox's batch ({receipt})."
+        return yours.format("no inbox covers")
+    held = f"{oc_inbox_agent.TOKEN}{filed['n']}"
     if not filed.get("ticking"):
-        _arm_inbox_tick()
-        armed = "tick armed"
-    else:
-        armed = "tick already armed"
-    return f"📥 pending relay held as {oc_inbox_agent.TOKEN}{filed['n']}; {armed}."
+        try:
+            _wake_inbox_tick(held)
+        except Exception:  # noqa: BLE001 — held without a tick: the Manager acts now
+            return yours.format(f"held as {held}, but the inbox was not woken to arm its tick")
+    return f"📥 pending relay held as {held} for the inbox's batch: act on it there."
 
 
-def _arm_inbox_tick() -> None:
-    """Start the inbox batch tick when a pending relay opened a window and none is running."""
+def _wake_inbox_tick(held: str) -> None:
+    """Ask the covering inbox (`steer --manager inbox`, this Manager's word) to arm its own tick for a held pending
+    relay: the tick is its background command, so the tick's end (collect again, the next batch) wakes it."""
     import subprocess
     import oc_inbox_agent
-    subprocess.Popen(
-        ["bash", str(oc_inbox_agent.OC_SH), "inbox_agent", "tick"],
-        start_new_session=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    done = subprocess.run(
+        ["bash", str(oc_inbox_agent.OC_SH), "steer", "--manager", "inbox", "--asks", "--file", "-"],
+        input=(f"The forklift doorbell held {held}, a pending relay, for your batch, and no tick runs: "
+               "arm `inbox_agent tick` in the background."),
+        capture_output=True, text=True, timeout=180, check=False)
+    if done.returncode:
+        raise RuntimeError((done.stderr or done.stdout or "").strip()[-300:])
 
 
 def inbox_watching(cid: str) -> str | None:
@@ -3991,7 +3997,7 @@ def inbox_watching(cid: str) -> str | None:
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; a STEERED pending report files one inbox item while the inbox covers or is starting, and arms its tick when none runs. Missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result, unless the inbox agent watches the program (its launch registered it while the inbox covers): it then returns at the launch, naming the inbox. Manager CLI notification normalization is outside this owner.,
+#   comment=Either runtime's two-phase forklift bell keeps raw wait codes exact re-arms remaining budget and handover checks. A successful own final report with STEERED WAITING or ASK DAN is a clean routing outcome; a STEERED pending report files one inbox item while the inbox covers or is starting, waking the inbox to arm its own tick when none runs, else tells the Manager the line is its own in this wake; neither moves an ordinary handover's launch off its Conductor. Missing results failed waits unignited or multiple Conductors remain attention. Program mode watches only its own quick Conductor and prints its result, unless the inbox agent watches the program (its launch registered it while the inbox covers): it then returns at the launch, naming the inbox. Manager CLI notification normalization is outside this owner.,
 # ]
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
@@ -4000,8 +4006,8 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     its re-arm); None waits unregistered, as `wait` does. Whichever Bell is armed is disarmed in the end. Exit codes:
     0 · 2 · 4 · 5 · 9 as `wait`'s; a successful STEERED, WAITING or ASK DAN final report is 0 even without a launch.
     Missing results and unconfirmed launches stay 4. A STEERED pending report files one inbox item while the
-    inbox covers or is starting, and arms its tick when none runs; it never launches. Program alone watches a
-    quick Conductor's first stop.
+    inbox covers or is starting (note_pending_relay), else the line is the Manager's in this wake; it never
+    launches. Program alone watches a quick Conductor's first stop.
     Both waits print FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
     t0 = clock()
     doorbell = doorbell or "launch"
