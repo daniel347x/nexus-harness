@@ -6,7 +6,6 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
                 [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
-                [--continuations 10] \
                 [--session NNN] [--dry-run]
 
 GPT speed has no default. At each launch and steer, choose Fast (priority tier, about 2.5 times
@@ -136,7 +135,7 @@ def yq(value) -> str:
 #   comment=Creates the quick root with one live reservation and an unbound registry-archive pointer; oc_launch binds model and variant and registry close moves stopped rows. The seed carries the job's SkyView as seed.skyview ({handle, revision: 1}, the Program Interface's field, which the boom's frame reads) only when the job names one; without one the note is unchanged. Policy maps, the job row and quick_state retain their existing meanings.,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles: list[str], worker: str,
-                   fork_from: str | None, before: str | None, continuations: int, authority: str, state: str,
+                   fork_from: str | None, before: str | None, authority: str, state: str,
                    worker_sid: str | None, record: str | None, now: str, day: str, row: str | None = None,
                    skyview: str | None = None) -> str:
     """The initial live-only root; the archive pointer is bound on its first close.
@@ -186,7 +185,6 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
         f"  worker: {worker}\n"
         + (f"  row: {yq(row)}\n" if row else "")
         + f"  fork_from: {fork}\n"
-        f"  continuations: {int(continuations)}\n"
         f"  authority: {yq(authority)}\n"
         "\n"
         "quick_state:\n"
@@ -455,7 +453,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; the job's SkyView, resolved with the other handles before any write, reaches the root note's seed. Preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line, which is the inbox agent's watch line while it covers (oc_launch registered the program with its bell).,
+#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; the job's SkyView, resolved with the other handles before any write, reaches the root note's seed. Preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line, which is the inbox agent's watch line while it covers (oc_launch registered the program with its bell). Quick programs have no worker-start cap: an old --continuations is accepted and ignored with one line.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -498,7 +496,7 @@ def main() -> int:
                     help=f"the Conductor's thinking level (default {DEFAULT_VARIANT} for Claude, "
                          f"{SOL_CONDUCTOR_VARIANT} for a Sol Conductor)")
     thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
-    ap.add_argument("--continuations", type=int, default=10, help="workers allowed after the first (default 10); a backstop against a runaway program, not a work limit")
+    ap.add_argument("--continuations", help="accepted for older callers and ignored; quick programs have no worker-start cap")
     ap.add_argument("--board", help="accepted for older callers; quick programs no longer have Board rows")
     ap.add_argument("--session", help="the Manager session number for the workers' labels "
                                       "(default scripts/.oc_config.json)")
@@ -524,8 +522,8 @@ def main() -> int:
         raise SystemExit("❌ the fork route needs --fork-from ‹your session id› (the first line of context_status)")
     if a.route != "fork" and (a.fork_from or a.before):
         raise SystemExit(f"❌ --fork-from / --before belong to the fork route, not '{a.route}'")
-    if a.continuations < 0:
-        raise SystemExit("❌ --continuations must be 0 or more")
+    if a.continuations is not None:
+        print(f"ℹ️  --continuations {a.continuations} ignored: quick programs have no worker-start cap", flush=True)
     if a.session:
         try:
             a.session = normalize_session_id(a.session)
@@ -583,7 +581,7 @@ def main() -> int:
     print(RULE)
     print(f"QUICK PROGRAM · {a.title}")
     print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
-          f"row {a.row} · maps {', '.join(map_handles) or 'null'} · continuations {a.continuations}")
+          f"row {a.row} · maps {', '.join(map_handles) or 'null'}")
     if a.route == "fork":
         print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
     print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
@@ -599,8 +597,7 @@ def main() -> int:
         print('📇 Card · ' + a.title + '\n' + render_note(card_plan))
         print("-" * 96)
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,
-                             worker=a.worker, fork_from=fork_from, before=before, continuations=a.continuations,
-                             authority=a.authority, state="running" if a.route != "scouted" else "seeded",
+                             worker=a.worker, fork_from=fork_from, before=before, authority=a.authority, state="running" if a.route != "scouted" else "seeded",
                              worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day,
                              row=a.row, skyview=skyview))
         print("DRY RUN — nothing written, no session created.")
@@ -633,7 +630,7 @@ def main() -> int:
 
     # ---- 4. the root note (the card tracks the program; no Board row)
     note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handles=map_handles, worker=a.worker,
-                          fork_from=fork_from, before=before, continuations=a.continuations, authority=a.authority,
+                          fork_from=fork_from, before=before, authority=a.authority,
                           state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row,
                           skyview=skyview)
     asyncio.run(write_root(root, note))

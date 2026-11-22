@@ -1103,7 +1103,7 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
             qs = qb.get("quick_state") if isinstance(qb.get("quick_state"), dict) else {}
             info["state_lines"].append(
                 f"QUICK PROGRAM: route={qpol.get('route')} · job={qpol.get('job')} · worker={qpol.get('worker')} · "
-                f"maps={policy_maps(qpol)} · continuations={qpol.get('continuations')}"
+                f"maps={policy_maps(qpol)}"
                 + (f" · fork_from={qpol.get('fork_from')}" if qpol.get("fork_from") else ""))
             width = 400 if compact else 200
             for k in ("state", "worker_sessions", "result", "question", "record", "updated"):

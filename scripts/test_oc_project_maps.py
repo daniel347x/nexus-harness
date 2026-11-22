@@ -313,5 +313,5 @@ def test_quick_program_dry_run_shows_inferred_maps_without_writes(repos, tmp_pat
     assert oc_quick.main() == 0
     out = capsys.readouterr().out
     assert oc_common.quick_policy(out)[0]["maps"] == [A]
-    assert f"maps {A} · continuations" in out and "DRY RUN — nothing written" in out
+    assert f"maps {A}\n" in out and "DRY RUN — nothing written" in out
     assert not any(call[:2] in (("node", "edit"), ("anchor", "dock.create")) for call in wf.calls)

@@ -57,7 +57,7 @@ def isolated_pins(tmp_path, monkeypatch):
 
 def note(**over) -> str:
     kw = dict(root="[ap:ROOT01]", job="[ap:JOB001]", parent="a4601724-2b0f-4806-b976-e36e3580b081", route="fresh",
-              map_handles=["[ap:K8FSEV]"], worker="quick-sol61-high", fork_from=None, before=None, continuations=2,
+              map_handles=["[ap:K8FSEV]"], worker="quick-sol61-high", fork_from=None, before=None,
               authority=AUTH, state="running", worker_sid="ses_abc123", record=None, now="2026-10-10 17:02",
               day="2026-10-10")
     kw.update(over)
@@ -432,7 +432,13 @@ class ProjectMaps(unittest.TestCase):
         out, _, _ = self.quick(["--map", self.A])
         policy, _ = oc_common.quick_policy(out)
         self.assertEqual((policy["map"], policy["maps"]), (self.A, [self.A]))
-        self.assertIn(f"maps {self.A} · continuations", out)
+        self.assertIn(f"maps {self.A}\n", out)
+        self.assertIn("DRY RUN — nothing written", out)
+
+    def test_old_continuations_flag_is_accepted_ignored_and_never_recorded(self):
+        out, _, _ = self.quick(["--map", self.A, "--continuations", "2"])
+        self.assertIn("--continuations 2 ignored: quick programs have no worker-start cap", out)
+        self.assertNotIn("continuations", oc_common.quick_policy(out)[0])
         self.assertIn("DRY RUN — nothing written", out)
 
     def test_all_accepted_forms_resolve_record_and_print_every_map(self):
@@ -442,7 +448,7 @@ class ProjectMaps(unittest.TestCase):
                 policy, _ = oc_common.quick_policy(out)
                 self.assertEqual(policy["map"], self.A)
                 self.assertEqual(policy["maps"], [self.A, self.B])
-                self.assertIn(f"maps {self.A}, {self.B} · continuations", out)
+                self.assertIn(f"maps {self.A}, {self.B}\n", out)
 
     def test_alias_duplicates_collapse_by_node_identity(self):
         out, _, _ = self.quick(["--map", self.A, "aaaaaaaa", self.UUID_A, self.B])

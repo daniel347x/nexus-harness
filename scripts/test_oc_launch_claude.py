@@ -398,7 +398,7 @@ def test_forklift_launch_provenance_uses_its_own_runtime_when_both_ids_were_inhe
 def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(env):
     env.wf.note = oc_quick.root_note_text(
         root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",
-        fork_from=None, before=None, continuations=2, authority=AUTH, state="running", worker_sid=eid_of(7),
+        fork_from=None, before=None, authority=AUTH, state="running", worker_sid=eid_of(7),
         record=None, now="2026-10-15 12:00", day="2026-10-15")
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
@@ -552,7 +552,7 @@ def test_a_title_already_on_the_host_is_out_of_sync(env):
 def quick_root(env):
     env.wf.note = oc_quick.root_note_text(
         root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",
-        fork_from=None, before=None, continuations=2, authority=AUTH, state="running", worker_sid=eid_of(7),
+        fork_from=None, before=None, authority=AUTH, state="running", worker_sid=eid_of(7),
         record=None, now="2026-10-15 12:00", day="2026-10-15")
 
 
