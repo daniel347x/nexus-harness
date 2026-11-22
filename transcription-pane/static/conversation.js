@@ -16,21 +16,31 @@
   //   id=opc-conversation@createConversation,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=Owns one contiguous resident run with row and item lookup, accounted payloads, page checkpoints, read fences and versioned patches. Geometry and wire decoding stay outside.,
+  //   comment=Owns one contiguous resident run with exact row and item lookup, accounted payloads, page checkpoints, one publishing job and model-scoped navigation intents. First, Latest and Show extend the same run. Geometry and wire decoding stay outside.,
   // ]
   function createConversation({reader, limits:overrides, clock = {now}, schedule = yieldTurn, anchorHost = {}}) {
     const limits = Object.freeze({...DEFAULT_LIMITS, ...overrides});
     const modelId = ++nextModelId;
     const rowsById = new Map(), aliases = new Map(), identities = new Map(), items = new Map(), order = [], pages = [];
     const listeners = new Set();
-    let version = 0, bindingRevision = 0, binding = null, viewId = null, epoch = null, job = null;
+    let version = 0, bindingRevision = 0, navSeq = 0, binding = null, viewId = null, epoch = null, job = null;
     let used = 0, heldBytes = 0, pageAt = -1, next = null, delta = null, indexingContinuation = null;
     let rowsAhead = null, dropped = false, tailEvicted = false, startKnown = false, earlierEvicted = false, newestKnown = null;
     let follow = Object.freeze({on:true, paused:false, selection:false});
     let observation = null, lastError = null, status = 'closed', reading = null;
 
     const lookupRow = id => rowsById.get(id) || rowsById.get(aliases.get(id));
-    const lookupItem = key => rowsById.get(items.get(key));
+    function lookupItem(key) {
+      let first;
+      for (const id of items.get(key) || []) {
+        const row = rowsById.get(id);
+        if (!first || (row.seq ?? Infinity) < (first.seq ?? Infinity)) first = row;
+      }
+      return first;
+    }
+    const navigationWitness = () => Object.freeze({modelId, navSeq});
+    const beginNavigation = () => { navSeq++; return navigationWitness(); };
+    const isCurrentNavigation = intent => intent?.modelId === modelId && intent.navSeq === navSeq;
     const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener); };
     function coverage() {
       const lo = rowsById.get(order[0])?.seq ?? null, hi = rowsById.get(order.at(-1))?.seq ?? null;
@@ -56,9 +66,11 @@
     function rememberReading(point) { reading = point; }
     function invalidate() {
       bindingRevision++;
+      navSeq++;
       const previous = job;
       job = null;
       previous?.controller.abort();
+      previous?.finish();
     }
     function clearContinuations() {
       epoch = next = delta = indexingContinuation = null;
@@ -115,7 +127,12 @@
     }
     function unindex(row) {
       for (const id of row.aliases) if (aliases.get(id) === row.key) aliases.delete(id);
-      for (const key of row.items) if (items.get(key) === row.key) items.delete(key);
+      for (const key of row.items) {
+        const carriers = items.get(key);
+        if (!carriers) continue;
+        carriers.delete(row.key);
+        if (!carriers.size) items.delete(key);
+      }
       if (row.identity && identities.get(row.identity) === row.key) identities.delete(row.identity);
     }
     function index(row) {
@@ -124,7 +141,10 @@
         if (id !== row.key && (row.ownNames.includes(id) || !lookupRow(id)?.ownNames.includes(id)))
           aliases.set(id, row.key);
       }
-      for (const key of row.items) items.set(key, row.key);
+      for (const key of row.items) {
+        if (!items.has(key)) items.set(key, new Set());
+        items.get(key).add(row.key);
+      }
       if (row.identity) identities.set(row.identity, row.key);
     }
     function validate(event) {
@@ -156,11 +176,12 @@
         if (row.key === (destination?.rowId ?? destination?.key)) return true;
         if (follow.on && !paused)
           return side === 'head' ? !!anchorHost.selected?.(row.key) : grew !== 'older' || !!anchorHost.protected?.(row.key);
-        return row.key === (saved?.rowId ?? saved?.key) || !!anchorHost.protected?.(row.key);
+        return (!destination && row.key === (saved?.rowId ?? saved?.key)) || !!anchorHost.protected?.(row.key);
       };
       while (total > limits.maxWindowBytes || (limits.maxResidentRows !== null && hi - lo + 1 > limits.maxResidentRows)) {
         const first = rowAt(lo), last = rowAt(hi);
-        const sides = grew === 'older' ? ['tail','head'] : ['head','tail'];
+        const sides = destination?.edge === 'head' || (destination?.edge !== 'tail' && grew === 'older') ?
+          ['tail','head'] : ['head','tail'];
         let side = sides.find(end => !protects(end === 'head' ? first : last, end));
         if (!side && follow.on && anchorHost.selected?.(first.key)) {
           paused = true;
@@ -179,9 +200,9 @@
     //   id=opc-conversation@reconcileRun,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. An exact name or scoped UUID can identify a row; an alternate name can link to an established exact name but a shared alternate alone cannot merge split History turns. Native tasks keep generation-qualified identity without indexing a reused UUID stamp. Deferred paint stays charged; replacements cannot insert off-window rows.,
+    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. Alternate names cannot merge split History turns and reused native task stamps stay generation qualified. A current navigation can anchor eviction toward its destination; otherwise a remembered reading point backs up missing geometry. Deferred paint stays charged; replacements cannot insert off-window rows.,
     // ]
-    function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], adoption = null, navIntent, readingAnchor, beforePublish, result, startedAt} = {}) {
+    function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], adoption = null, navIntent, readingAnchor, destination, beforePublish, result, startedAt} = {}) {
       const saved = readingAnchor ?? anchorHost.capture?.();
       const planned = new Map(), stagedOwnNames = new Map(), stagedIdentities = new Map(), fresh = new Map();
       const adopted = new Map((adoption?.matches || []).map(({row, event}) => [event.recordRef, row]));
@@ -247,7 +268,8 @@
       const {head, tail, missed} = placeNew([...fresh.values()], mode);
       const total = used + [...head, ...tail].reduce((sum, row) => sum + row.size, 0) +
         [...planned.values()].reduce((sum, row) => sum + row.size - rowsById.get(row.key).size, 0);
-      const {remove, removed, paused} = trim({head, tail, planned, saved, destination:readingAnchor,
+      const {remove, removed, paused} = trim({head, tail, planned, saved:saved ?? reading,
+        destination:destination?.([...head, ...tail]) ?? readingAnchor,
         bytes:total, grew:head.length && !tail.length ? 'older' : 'newer'});
       const entering = [...head, ...tail].filter(row => !removed.has(row.key));
       const keptHead = head.filter(row => !removed.has(row.key)), keptTail = tail.filter(row => !removed.has(row.key));
@@ -292,8 +314,7 @@
     }
     function reachUnloadedTail(cursor) {
       const end = rowsById.get(order.at(-1));
-      const resume = end?.from ?? cursor ?? next;
-      next = resume ?? (epoch && end?.seq != null ? {fromSeq:end.seq + 1} : null);
+      next = end?.from ?? (epoch && end?.seq != null ? {fromSeq:end.seq + 1} : cursor ?? next);
       rowsAhead = true;
       indexingContinuation = null;
     }
@@ -344,13 +365,14 @@
     //   id=opc-conversation@readRunPage,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Reads one normalized page on the captured binding and epoch; stale jobs never publish. The accepted page updates one run and its continuations, or leaves the last good rows and coverage readable.,
+    //   comment=Reads one normalized page on the captured binding and epoch, then settles its waiters. An old intent may extend the same run without publishing its destination. Errors belong to this read, and leave last good rows and coverage readable.,
     // ]
-    async function readPage(cursor = null, mode = 'forward', bookmark = null, {navIntent, readingAnchor} = {}) {
+    async function readPage(cursor = null, mode = 'forward', bookmark = null, {navIntent, readingAnchor, destination, onError} = {}) {
       if (!binding) return 0;
       if (job) return null;
       const controller = new AbortController();
       const token = {controller, revision:bindingRevision, mode};
+      token.done = new Promise(resolve => { token.finish = resolve; });
       // A new generation is an observation, not by itself a different view or epoch.
       const expected = {...binding, generation:undefined, fileEpoch:epoch};
       const range = typeof cursor === 'object' && cursor ? cursor : null;
@@ -378,11 +400,12 @@
         if (raw?.indexingContinuation != null && (binding.projection !== 'host' || !ref(raw.indexingContinuation) ||
           raw.status !== 'indexing' || !raw.hasMore || raw.indexingContinuation !== raw.nextCursor)) throw new Error('invalid indexing continuation schema');
         const nextCursor = result.coverage.atEnd ? null : result.forwardCursor;
-        const checkpoint = {cursor, next:nextCursor, epoch:observedEpoch};
+        const checkpoint = {cursor, next:nextCursor, epoch:observedEpoch, lo:position(result.rows[0] || {})};
         const tag = mode === 'delta' ? null : typeof bookmark === 'number' ? pages[bookmark] || checkpoint : checkpoint;
         const adoption = resyncing ? adopt(result.rows, cursor) : null;
         return reconcile(result.rows, resyncing ? 'forward' : mode, observedEpoch, {
-          checkpoint:tag, cursor, replacements:result.residentReplacements, summaries:result.summaryUpdates, adoption, readingAnchor, navIntent, result, startedAt,
+          checkpoint:tag, cursor, replacements:result.residentReplacements, summaries:result.summaryUpdates, adoption, readingAnchor,
+          destination:isCurrentNavigation(navIntent) ? destination : undefined, navIntent, result, startedAt,
           beforePublish() {
             epoch = observedEpoch;
             if (mode !== 'delta') checkpointAt(checkpoint, bookmark);
@@ -402,96 +425,201 @@
         });
       } catch (error) {
         if (current()) {
+          onError?.(error);
           lastError = error; status = 'unavailable';
           publish({phase:'error', mode, startedAt, error, navIntent});
         }
         return 0;
       } finally {
-        if (current()) {
-          job = null;
-          publish({phase:'idle', mode, navIntent});
+        try {
+          if (current()) {
+            job = null;
+            publish({phase:'idle', mode, navIntent});
+          }
+        } finally {
+          token.finish();
         }
       }
     }
-    async function whenIdle(cursor, mode, bookmark, options) {
+    function readPermission(options) {
       const revision = bindingRevision;
-      // Keep the desktop's existing wait on a competing read. No second publishing job.
-      for (let i = 0; i < 400 && revision === bindingRevision; i++) {
-        const added = await readPage(cursor, mode, bookmark, options);
-        if (added !== null) return revision === bindingRevision ? added : 0;
-        await schedule(i < 20 ? 0 : 25);
-      }
-      return 0;
+      return () => bindingRevision === revision && (options.active?.() ?? true);
+    }
+    async function readStep(cursor, mode, bookmark, options) {
+      if (!options.current()) return {count:0};
+      let error;
+      const count = await readPage(cursor, mode, bookmark, {...options, onError:e => { error = e; }});
+      return {count, error};
+    }
+    function stalled(mode, options) {
+      status = 'partial';
+      publish({phase:'stalled', mode, navIntent:options.navIntent});
+      options.onStalled?.();
+      return {outcome:'unavailable'};
     }
     // @beacon[
     //   id=opc-conversation@pageEarlier,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Extends the earlier edge through its checkpoints or an epoch-qualified position, following short pages until they reach the run.,
+    //   comment=Extends the earlier edge on the shared lane. It follows byte-short continuations to the seam and can keep extending until an existing ribbon search finds its destination.,
     // ]
     async function pageEarlier(options = {}) {
-      if (!binding || coverage().atStart) return 0;
-      const revision = bindingRevision;
-      const current = () => bindingRevision === revision && (options.active?.() ?? true);
-      let oldest = pageAt;
-      for (const key of order) {
-        const at = pages.indexOf(rowsById.get(key)?.page);
-        if (at >= 0) { oldest = at; break; }
-      }
-      for (let at = oldest; at >= 0 && current(); at--) {
-        const added = await whenIdle(pages[at].cursor, 'older', at, options);
-        if (!current()) return 0;
-        if (added || coverage().atStart || lastError) return added;
-      }
-      const lo = coverage().lo;
-      if (lo > 0 && epoch) {
-        // Qualified positions reach where the checkpoints do not. If a short page
-        // stops before the seam, drive its continuation without changing the live tail.
-        for (const step of [limits.pageRows, 25, 1]) {
-          const added = await whenIdle({fromSeq:Math.max(0, lo - step)}, 'older', 'prepend', options);
-          if (!current()) return 0;
-          if (added || lastError) return added;
-          const seen = new Set();
-          let cursor = pages[0]?.next;
-          while (cursor && !seen.has(cursor) && current()) {
-            seen.add(cursor);
-            const bridged = await whenIdle(cursor, 'older', 'prepend', options);
-            if (!current()) return 0;
-            if (bridged || lastError) return bridged;
-            cursor = pages[0]?.next;
-          }
-        }
-      }
-      return 0;
+      return (await walk('head', {...options, current:readPermission(options)})).count;
     }
     // @beacon[
     //   id=opc-conversation@pageLater,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Extends the later edge and drains metadata through the same publishing job, until the requested edge or a continuation that cannot advance.,
+    //   comment=Extends the later edge or drains forward metadata on the same publishing lane. Metadata exhaustion follows its own continuation, not the separate fact that the newest row is resident.,
     // ]
-    async function pageLater({drain = false, indexing = false, mode = 'forward', active, ...options} = {}) {
-      const revision = bindingRevision, continuation = () => indexing ? indexingContinuation : next;
-      const seen = new Set();
-      let added = 0;
-      while (bindingRevision === revision && (active?.() ?? true)) {
-        const cursor = continuation(), mark = cursorKey(cursor);
-        if (!cursor || seen.has(mark)) break;
-        seen.add(mark);
-        added += await whenIdle(cursor, mode, null, options);
-        if (bindingRevision !== revision || lastError || (!drain && added)) break;
-        if (continuation() && seen.has(cursorKey(continuation()))) {
-          status = 'partial';
-          publish({phase:'stalled', mode, navIntent:options.navIntent});
-          options.onStalled?.();
-          break;
-        }
-        if (drain && (indexing || continuation())) await schedule(0);
-      }
-      return bindingRevision === revision ? added : 0;
+    async function pageLater(options = {}) {
+      return (await walk('tail', {...options, current:readPermission(options)})).count;
     }
-    return {open, close, pageEarlier, pageLater, lookupRow, lookupItem, snapshot, subscribe,
-      readPage, whenIdle, reconcile, flushRepaints, replaceBinding, setFollow, rememberReading};
+    async function extendEarlier(lo, options) {
+      const first = rowsById.get(order[0]), at = pages.indexOf(first?.page);
+      // Reuse a checkpoint only if it can actually contain rows before the seam.
+      if (at >= 0 && first.page.lo < lo) {
+        const step = await readStep(first.page.cursor, 'older', at, options);
+        if (!options.current() || step.error || coverage().lo < lo) return step;
+      }
+      if (!(lo > 0 && epoch)) return {};
+      const seen = new Set();
+      let cursor = {fromSeq:Math.max(0, lo - limits.pageRows)};
+      while (cursor && options.current() && !seen.has(cursorKey(cursor))) {
+        seen.add(cursorKey(cursor));
+        const step = await readStep(cursor, 'older', 'prepend', options);
+        if (!options.current() || step.error || coverage().lo < lo) return step;
+        cursor = pages[0]?.next;
+      }
+      return {};
+    }
+    async function walk(edge, options) {
+      const {current, until, drain, indexing, mode = edge === 'head' ? 'older' : 'forward'} = options;
+      const seen = new Set();
+      let count = 0;
+      while (binding && current()) {
+        // Probe before parking: a resident destination is free even during another read.
+        const row = until?.();
+        if (row) return {outcome:'landed', row, count};
+        const before = coverage();
+        if ((edge === 'head' && before.atStart) || (options.toEnd && before.atEnd))
+          return {outcome:'exhausted', count};
+        if (job) { await job.done; continue; }
+        let step;
+        if (edge === 'head') {
+          step = await extendEarlier(before.lo, options);
+        } else {
+          let cursor = indexing ? indexingContinuation : next;
+          if (!cursor && !indexing && (tailEvicted || dropped) && epoch && before.hi != null)
+            cursor = {fromSeq:before.hi + 1};
+          if (!cursor) {
+            const exhausted = indexing || before.atEnd;
+            return {...(exhausted ? {outcome:'exhausted'} : stalled(mode, options)), count};
+          }
+          const mark = cursorKey(cursor);
+          if (seen.has(mark)) return {...stalled(mode, options), count};
+          seen.add(mark);
+          step = await readStep(cursor, mode, null, options);
+        }
+        if (!current()) break;
+        if (step.error) return {outcome:'unavailable', count, error:step.error};
+        const after = coverage();
+        const progress = edge === 'head' ? after.lo != null && (before.lo == null || after.lo < before.lo) :
+          after.hi != null && (before.hi == null || after.hi > before.hi);
+        if (progress) count += step.count || 0;
+        const found = until?.();
+        if (found) return {outcome:'landed', row:found, count};
+        if (progress && !drain && !until) return {outcome:'advanced', count};
+        if (edge === 'head' && !progress) return {...stalled(mode, options), count};
+        if (drain || until) await schedule(0);
+      }
+      return {outcome:'superseded', count:0};
+    }
+
+    function navigation(intent, options) {
+      const allowed = readPermission(options);
+      const current = () => isCurrentNavigation(intent) && allowed();
+      return {...options, current, navIntent:intent};
+    }
+    function atPosition(seq) {
+      const lo = coverage().lo;
+      const row = lo == null ? undefined : rowsById.get(order[seq - lo]);
+      return row?.seq === seq ? row : undefined;
+    }
+    function toward(edge, matches) {
+      return rows => ({edge, rowId:rows.find(matches)?.key});
+    }
+
+    // @beacon[
+    //   id=opc-conversation@first,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Pauses for the exact first row and extends the earlier edge if row zero is not already resident. The host places the viewport only for the current intent.,
+    // ]
+    async function first(intent = beginNavigation(), options = {}) {
+      const nav = navigation(intent, options);
+      if (!nav.current()) return {outcome:'superseded'};
+      setFollow(false, true);
+      const result = await walk('head', {...nav, until:() => atPosition(0), destination:toward('head', row => row.seq === 0)});
+      if (!nav.current()) return {outcome:'superseded'};
+      return result.outcome === 'exhausted' ? {...result, outcome:'landed', row:null} : result;
+    }
+
+    // @beacon[
+    //   id=opc-conversation@latest,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Extends the resident run to the actual newest row, then follows. A resident end is free, including History without delta. Only this drain can fail or stall this landing.,
+    // ]
+    async function latest(intent, options = {}) {
+      intent ??= options.automatic ? navigationWitness() : beginNavigation();
+      const nav = navigation(intent, options);
+      const result = await walk('tail', {...nav, drain:true, toEnd:true, mode:'latest', destination:toward('tail', () => false)});
+      if (!nav.current()) return {outcome:'superseded'};
+      if (result.outcome !== 'exhausted') return result;
+      setFollow(true);
+      return {...result, outcome:'landed', row:rowsById.get(order.at(-1)), navIntent:intent};
+    }
+
+    // @beacon[
+    //   id=opc-conversation@ensureRow,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Finds the exact row or earliest resident part of an item for a model-scoped intent. A sequence hint chooses where to extend, never which row can land. A position-only turn names a position explicitly within its own reader and epoch.,
+    // ]
+    async function ensureRow({rowId, itemKey, seqHint, epoch:wantedEpoch}, intent = beginNavigation(), options = {}) {
+      const nav = navigation(intent, options);
+      const exactPosition = typeof rowId === 'object' && rowId !== null ? rowId.seq : null;
+      const atEpoch = wantedEpoch ?? epoch;
+      const current = () => nav.current() && (atEpoch == null || epoch === atEpoch);
+      const matches = row => itemKey ? row.items.includes(itemKey) : exactPosition !== null ?
+        row.seq === exactPosition : row.key === rowId || row.ownNames.includes(rowId) || row.event.uuid === rowId;
+      const until = () => {
+        if (itemKey) return lookupItem(itemKey);
+        if (exactPosition !== null) return atPosition(exactPosition);
+        const row = lookupRow(rowId);
+        if (row && matches(row)) return row;
+        const hinted = atPosition(seqHint);
+        return hinted && matches(hinted) ? hinted : undefined;
+      };
+      if (!nav.current()) return {outcome:'superseded'};
+      if (!current()) return {outcome:'unavailable'};
+      if (!itemKey && !rowId) return {outcome:'missing'};
+      setFollow(false, true);
+      const {lo, hi} = coverage(), hint = exactPosition ?? seqHint;
+      const firstEdge = hint < lo || (hint <= hi && hint - lo < hi - hint) ? 'head' : 'tail';
+      const edges = exactPosition !== null ? [firstEdge] : [firstEdge, firstEdge === 'head' ? 'tail' : 'head'];
+      for (const edge of edges) {
+        const result = await walk(edge, {...nav, current, until, drain:true, toEnd:true, destination:toward(edge, matches)});
+        if (!nav.current()) return {outcome:'superseded'};
+        if (!current()) return {outcome:'unavailable'};
+        if (result.outcome !== 'exhausted') return result;
+      }
+      return {outcome:'missing'};
+    }
+
+    return {open, close, pageEarlier, pageLater, first, latest, ensureRow, lookupRow, lookupItem, snapshot, subscribe,
+      readPage, reconcile, flushRepaints, replaceBinding, setFollow, rememberReading, beginNavigation, isCurrentNavigation};
   }
 
   const api = {createConversation, DEFAULT_LIMITS};
