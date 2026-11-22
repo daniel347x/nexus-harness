@@ -2107,6 +2107,16 @@ deleted. Press and hold (or right-click) the label for its menu: preview, **↶ 
 words, including its original or waiting Refine result). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
 
+**↩ Reply pills are pills of the same strip (2026-11-22).** A reply left open in ↩ Reply waits after ＋ as a dashed violet ↩ pill
+(`reply.js` hands its replies to the strip: `mount`'s `others`, the same `makePill` and press rule), with the same **✕** and the same hold
+or right-click menu: **Open reply**, **Delete reply**, **Restore deleted draft**. A tap still opens the Reply view, whose top row now has
+**🗑 Delete** beside ✕. Each deletes the whole reply in one tap, without a question; its words go to the same one restore slot
+(`keepDeleted`; `restoreDeleted` hands a reply back to `reply.js`), so **Restore deleted draft** brings back whatever was deleted last,
+a ↩ reply on its pill or a draft in the box. The phone's labelled **Delete draft** stays the box's draft only (its border wears that
+draft's colour). A reply finished on this page (sent, emptied or deleted) also removes the stored copies it took in from earlier loads of
+the page (`forget`), which used to bring it back at the next sync with its sent pills. 📝 Add note puts nothing in the strip: the Edit
+Note window keeps unsaved words in its own store.
+
 **＋ during background work (2026-11-12).** ＋ and dictation never touch a running job: each Refine, RA&S and reply Send
 keeps its own draft by id (`drafts.stage` makes a reply's message a draft of its own and leaves the box as it is; `sent`
 clears only that id), and a note's RA&S or ✍️ → Save writes only its note. When a reply's automatic Send stages its chip,
@@ -2154,8 +2164,9 @@ Send stays on its chip and is not described as cleared. A version another tab wr
 edited, sent or deleted is taken over or cleared exactly, including that version's own earlier line, after the originals hand-off. The saved version remembers that line, so a later Send or Delete still clears it after a reload. A colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. A version written independently, beside or after the displayed one,
 is left alone and shown. Two documents that share a tab's session do not republish each other's drafts.
 Checks:
-`tests/drafts.test.cjs`, `tests/u07-exact.test.cjs` and browser suite `reply-send-activity`
-(the chip controls, hold gesture, Delete and Restore on both pages). Activation: a page reload (desktop and `/m`).
+`tests/drafts.test.cjs` (with the one restore slot for every pill kind), `tests/u07-exact.test.cjs` and browser suite `reply-send-activity`
+(the chip controls, hold gesture, Delete and Restore on both pages; the ↩ reply pill's ✕, menu, the view's Delete and Restore, through
+a reload and a Send after one). Activation: a page reload (desktop and `/m`).
 
 ### The banner on an older Manager (desktop and phone)
 
@@ -3400,8 +3411,12 @@ step close it too. The holding box is a step of its own: where its words go, the
 **The store** is per device: each page writes its own verified immutable version of a turn's words under the prefix
 (`pane_replies_v1:`, phone `pane_m_v1:replies:`), one current version per target (instruction, holding box, each pill), so an iOS tab
 reload loses nothing, with no server store. `collect` runs on every load, save and return to the tab: an entry untouched for 36 hours goes, and only the 12 newest
-stay. A turn with a reply shows its ↩ gold, and a dashed ↩ chip at the end of the draft row brings it back (`shelf`). One reply per turn: ↩ on a turn
-with pills reopens them, otherwise it starts empty. An emptied reply leaves nothing.
+stay. A turn with a reply shows its ↩ gold, and a dashed ↩ pill at the end of the draft row brings it back (`shelf`; a pill of the draft
+strip, see *Several drafts*). One reply per turn: ↩ on a turn with pills reopens them, otherwise it starts empty. An emptied or sent reply
+leaves nothing, not even a copy an earlier load of the page wrote. **Deleting a reply** (its pill's ✕ or hold menu, or **🗑 Delete** in the
+view: `discard`) stops its Refines and writer, closes the view and removes every stored version this page has taken in, in one tap; its
+words wait in the strip's restore slot, and **Restore deleted draft** puts the reply back (`restore`, merged with anything since begun on
+that turn).
 
 **Tabs share the store** with no lock and no prompt. Each page takes in every other owner's newest version (`sync`/`reconcile`), at once on a `storage` event, on returning to a page that slept, and before every write
 and Send, so a stale tab never publishes over newer words; a version it has already taken in is not re-merged over its own newer words, and a page republishes its own
@@ -5260,7 +5275,10 @@ as `press-start` (its control, pointer type, whether the action row's lift owns 
 change it held back, `action-lift` / `action-lift-declined` or `press-lift` (waiting for its click), and
 `press-release:‹what ended it›` (after how long, whether a blur was applied); a press with no release row never ended,
 and every later row's `press` and `frame` say so. Capture/bubble rows distinguish
-what arrived from what app handlers did. No dictated text, input data or clipboard content is recorded.
+what arrived from what app handlers did. A row on a draft-strip pill names it (`pill`: `draft` or `reply`, `pick` or `delete`),
+`contextmenu` is recorded too, and the strip's chip menu adds `chip-menu-open` (its box, items, whether its first item is on screen and
+can be hit) and `chip-menu-closed`, so a hold that seems to do nothing says whether no menu opened or one opened out of sight.
+No dictated text, input data or clipboard content is recorded.
 The log is also shown under *Strip diagnostics* below the setup; it sends and stores nothing.
 For the first Programs tap after Wispr Flow, reload `/m?thumbdebug=1`, dictate into the focused box,
 use Wispr's checkmark, hide the keyboard, tap Programs once without a slide or second attempt, and copy

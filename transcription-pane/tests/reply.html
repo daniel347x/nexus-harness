@@ -363,7 +363,7 @@
     touch($('.opc-reply-help'));
     check('a tap shows this step\'s help, the box keeping its focus and its place',!!helpOpen()&&document.activeElement===box()&&box().getBoundingClientRect().height===boxBefore&&helpOpen().dataset.step==='instruction');
     const dts=()=>[...helpOpen().querySelectorAll('dt')].map(n=>n.textContent),dd=n=>[...helpOpen().querySelectorAll('dd')][dts().indexOf(n)]?.textContent;
-    check('it lists the buttons on screen, the main action first, word for word their tips',JSON.stringify(dts())===JSON.stringify(['✍️ Short','✍️ Full','RA&B','Refine','After ---','⤢','✕'])&&dd('Refine')===tip('.opc-note-refine')&&dd('✍️ Short')===tip('.opc-note-save')&&dd('✍️ Full')===tip('.opc-reply-full'));
+    check('it lists the buttons on screen, the main action first, word for word their tips',JSON.stringify(dts())===JSON.stringify(['✍️ Short','✍️ Full','RA&B','Refine','After ---','⤢','🗑 Delete','✕'])&&dd('Refine')===tip('.opc-note-refine')&&dd('🗑 Delete')===tip('.opc-reply-delete')&&dd('✍️ Short')===tip('.opc-note-save')&&dd('✍️ Full')===tip('.opc-reply-full'));
     check('the phone ? explains all four RA&B choices and that only the chosen passage is replaced',dd('RA&B')===tip('.opc-note-ras')&&['Refine → Short blocks','Refine → Full blocks','After --- → Short blocks','After --- → Full blocks','selection','complete instruction with only that passage replaced'].every(t=>dd('RA&B').includes(t)));
     $('.opc-reply-help').click();
     check('the click that follows is swallowed: one tap, one opening',!!helpOpen());
@@ -628,7 +628,7 @@
       n=await startRab('phone instruction');type('phone words');
       check('phone: the stub sits right above the box, below the message, the box keeping its focus',$('.opc-reply-hold').nextElementSibling===$('.opc-note-entry')&&$('.opc-msg').compareDocumentPosition($('.opc-reply-hold'))===Node.DOCUMENT_POSITION_FOLLOWING&&document.activeElement===box());
       touch($('.opc-reply-help'));
-      check('phone ?: the holding step’s help says where the words go and lists only the stub’s Cancel, ⤢ and ✕',helpOpen().dataset.step==='holding'&&JSON.stringify(dts())===JSON.stringify(['Cancel','⤢','✕'])&&dd('Cancel')===stop().title&&/one block takes your words at once/.test(helpOpen().textContent)&&document.activeElement===box());
+      check('phone ?: the holding step’s help says where the words go and lists only the stub’s Cancel, ⤢, 🗑 Delete and ✕',helpOpen().dataset.step==='holding'&&JSON.stringify(dts())===JSON.stringify(['Cancel','⤢','🗑 Delete','✕'])&&dd('Cancel')===stop().title&&/one block takes your words at once/.test(helpOpen().textContent)&&document.activeElement===box());
       touch(helpOpen());touch(stop());$('.opc-reply-hold-stop').click();await sleep(10);
       check('phone: the stub’s Cancel acts on the lift, once, the box keeping its focus; his words follow the instruction',/Refine cancelled/.test(status())&&box().value==='phone instruction\n\n---\n\nphone words'&&document.activeElement===box()&&!held());
       type('phone instruction');n=models.length;chooseRab('whole','short');await reach(models,n+1);type('said on the phone');w=await toWriter(n,'Phone instruction.');
