@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Workflowy archive (opencode-companion)
+
+[Service]
+Type=exec
+# An automatic seal can start a detached conversation archive; let it finish in this unit.
+ExitType=cgroup
+# The schedule wrapper runs oc.sh archive_daily --apply under its existing cut lock.
+ExecStart=/bin/bash "@OC_SH@" archive_schedule --apply
+Environment=PYTHONDONTWRITEBYTECODE=1

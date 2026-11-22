@@ -41,6 +41,10 @@ class Hold(RuntimeError):
     """A named candidate stays live; no evidence for the requested action."""
 
 
+class AgeHold(Hold):
+    """The quick program is done but has not been quiet for two days yet."""
+
+
 def program_handle(core):
     return f"[ap:{core}]"
 
@@ -197,7 +201,7 @@ def owed_followups(records, root_id, job):
 
 
 async def quick_evidence(wf, core, root_id, seals_dock, now):
-    """One live root clock and state, then the job's cached follow-ups and root decisions."""
+    """Check the live root clock and then cached follow-ups; only a known young clock is an ordinary age hold."""
     live = json.loads(await wf.call("node", "read", {"node_handle": root_id, "as_raw_node": False}))
     if live.get("id") != root_id or live.get("archived") or live.get("archive_warning"):
         raise Hold("the live quick root could not be read")
@@ -209,8 +213,10 @@ async def quick_evidence(wf, core, root_id, seals_dock, now):
     line = ledger.latest().get(core)
     if line and line.get("state") == "reopened" and changed is not None:
         changed = max(changed, line["at"] / 1000)
-    if changed is None or now - changed < QUIET_SECONDS:
-        raise Hold("the root has not been quiet for two days")
+    if changed is None:
+        raise Hold("the live quick root has no readable modification clock")
+    if now - changed < QUIET_SECONDS:
+        raise AgeHold("the root has not been quiet for two days")
     records = await cached_records(wf, root_id)
     owed = owed_followups(records, root_id, policy.get("job"))
     if owed:
@@ -400,10 +406,10 @@ async def selected_cores(wf, handles):
 #   id=oc-archive-sealed@archive_batch,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=The daily batch self-seals quiet done quick programs without changing stars, stages verified sealed heads under their program locks, then uses the one shared refresh to compare the exported records before delete. Dry runs report candidates and holds without writing to Workflowy.,
+#   comment=Self-seal quiet done quick programs without changing stars and mark ordinary age holds separately from transient discovery failures. Stage verified sealed heads under their program locks and compare the exported records after the single shared refresh before deletion. Dry runs report candidates without writing to Workflowy.,
 # ]
 async def archive_batch(wf, args, export_pending):
-    """Return the daily report additions; keep the existing pending-cut path and catalog pass."""
+    """Report seal and archive outcomes, including transient discovery failures and ordinary quiet-age holds."""
     if args.export_only:
         cuts, states = await export_pending(wf, args.apply)
         return {"archives": cuts, "archive_states": states, "sealed_summary": ""}
@@ -422,6 +428,8 @@ async def archive_batch(wf, args, export_pending):
         if limit is not None and len(new) + len(previews) >= limit:
             break
         root = await status.read_root(wf, program_handle(core))
+        if root["error"] == "transient":
+            seals.append({**row_for(core, root), "outcome": "root_read_failed", "why": root["detail"]})
         if root["error"] or root["archived"] or not done_quick(root.get("note")):
             continue
         row = row_for(core, root)
@@ -443,6 +451,8 @@ async def archive_batch(wf, args, export_pending):
                 previews.append({**row, "outcome": "would_archive"})
         except Exception as error:
             row.update(outcome="held" if isinstance(error, Hold) else "seal_failed", why=error_line(error))
+            if isinstance(error, AgeHold):
+                row["hold_kind"] = "age"
             failed_seals.add(core)
             if isinstance(error, seal.Refusal) and error.cls == "account":
                 account_refusal = True

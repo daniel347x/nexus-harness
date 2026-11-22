@@ -1,0 +1,248 @@
+"""Fixture tests for the daily timer. No live archive writes or Manager sends."""
+import asyncio
+from datetime import datetime, timezone
+import fcntl
+import json
+from pathlib import Path
+import tempfile
+import time
+
+import pytest
+
+import oc_archive_daily as daily
+import oc_archive_schedule as schedule
+import oc_archive_sealed as sealed
+import oc_common
+import oc_inbox_agent
+import oc_managers
+import oc_steer
+from test_oc_archive_sealed import run as seal_fixture_run, wf as seal_fixture  # noqa: F401
+
+
+def clock(day=23, hour=19):
+    return datetime(2026, 11, day, hour, 0, 1, tzinfo=timezone.utc)
+
+
+def batch(**fields):
+    return {"apply": True, "programs": [], "archives": [], **fields}
+
+
+def fixture_receipt(folder, **fields):
+    receipt = folder / "archive receipt folder" / "daily-20261123T190001Z.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps(batch(**fields)))
+    return receipt
+
+
+def test_installer_uses_repo_units_and_never_resets_slot_on_reinstall(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
+    state, units = tmp_path / "schedule", tmp_path / "units"
+    assert schedule.install(state, units, clock(22, 20)) == 0
+    installed = {f.name: (f.read_text(), f.stat().st_mtime_ns) for f in units.iterdir()}
+    initial = schedule.read_json(state / "slot.json")
+    assert schedule.install(state, units, clock(25)) == 0
+    assert {f.name: (f.read_text(), f.stat().st_mtime_ns) for f in units.iterdir()} == installed
+    assert schedule.read_json(state / "slot.json") == initial == {"next_due": "2026-11-23"}
+    service = installed["oc-archive-daily.service"][0]
+    assert f'ExecStart=/bin/bash "{schedule.LAUNCHER}" archive_schedule --apply\n' in service
+    assert "Type=exec\n" in service and "ExitType=cgroup\n" in service
+    assert "PrivateTmp=" not in service and "Restart=" not in service
+    timer = installed["oc-archive-daily.timer"][0]
+    assert [line for line in timer.splitlines() if line.startswith("On")] == [
+        f"OnCalendar=*-*-* {schedule.SLOT_UTC:%H:%M:%S} UTC"]
+    assert "Persistent=false\n" in timer and "WantedBy=timers.target\n" in timer
+    assert [argv for argv, _ in calls] == [
+        ["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "oc-archive-daily.timer"],
+    ] * 2
+
+
+def test_clean_run_is_silent_even_with_normal_age_holds(tmp_path, monkeypatch):
+    receipt = fixture_receipt(tmp_path,
+                              quick_seals=[{"program": "[ap:QUIET1]", "outcome": "held", "hold_kind": "age"}],
+                              sealed_programs=[{"outcome": "archived", "file": "E:\\library\\sealed.json"}],
+                              archive_states={"sealed.json": "dormant"})
+    runs = []
+    monkeypatch.setattr(schedule, "run_archive", lambda *, apply: (runs.append(apply) or 0, receipt, ""))
+    monkeypatch.setattr(schedule.subprocess, "run", lambda *a, **kw: pytest.fail("clean run sent a notice"))
+    folder = tmp_path / "schedule"
+    assert schedule.scheduled_run(folder, clock(hour=6)) == 0  # resume after yesterday's slot
+    assert schedule.scheduled_run(folder, clock()) == 0
+    assert schedule.scheduled_run(folder, clock(hour=22)) == 0
+    assert runs == [True] and not (folder / "notices").exists()
+
+
+def test_missed_and_interrupted_slots_are_reported_without_replaying(tmp_path, monkeypatch):
+    receipt = fixture_receipt(tmp_path)
+    folder = tmp_path / "schedule"
+    schedule.write_json(folder / "slot.json", {"next_due": "2026-11-21", "running": "2026-11-20"})
+    runs, notices = [], []
+    monkeypatch.setattr(schedule, "run_archive", lambda *, apply: (runs.append(apply) or 0, receipt, ""))
+    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: notices.append(argv))
+    assert schedule.scheduled_run(folder, clock()) == 0
+    assert runs == [True] and len(notices) == 1
+    record = schedule.read_json(schedule.notice_path(folder, clock().date()))
+    assert "2026-11-20 UTC ended without a recorded result" in record["issues"][0]
+    assert "2026-11-21 through 2026-11-22 UTC" in record["issues"][1]
+    assert schedule.read_json(folder / "slot.json") == {"next_due": "2026-11-24"}
+
+
+def test_failure_of_exact_archive_child_is_retained_and_shown_at_manager_start(tmp_path, monkeypatch, capsys):
+    launcher = tmp_path / "launcher fixture.sh"
+    launched = tmp_path / "calls"
+    launcher.write_text('printf "%s\\n" "$*" >> "$ARCHIVE_FIXTURE_CALLS"\n'
+                        'if [ "$1" = archive_daily ]; then\n'
+                        '  echo "archive_daily: Workflowy daemon is unreachable" >&2\n'
+                        '  exit 23\n'
+                        'fi\n'
+                        'exit 1\n')  # no duty recipient for the notice
+    monkeypatch.setenv("ARCHIVE_FIXTURE_CALLS", str(launched))
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "cuts.jsonl"))
+    monkeypatch.setattr(schedule, "LAUNCHER", launcher)
+    folder = schedule.schedule_dir()
+    assert schedule.scheduled_run(folder, clock()) == 23
+    assert schedule.scheduled_run(folder, clock(hour=21)) == 0
+    assert launched.read_text().splitlines() == ["archive_daily --apply", "archive_schedule --deliver 2026-11-23"]
+    notice = schedule.notice_path(folder, clock().date())
+    assert schedule.pending(notice)
+    capsys.readouterr()
+    assert schedule.main(["--pending"]) == 0
+    text = capsys.readouterr().out
+    assert "Workflowy daemon is unreachable" in text and "journalctl --user -u oc-archive-daily.service" in text
+    assert schedule.main(["--ack", "2026-11-23"]) == 0
+    assert schedule.main(["--pending"]) == 0
+    assert not capsys.readouterr().out and notice.is_file()
+
+
+def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_path, monkeypatch):
+    receipt = fixture_receipt(
+        tmp_path,
+        programs=[{"program": "[ap:HOLD01]", "outcome": "held", "holds": ["ConductorState does not parse"]},
+                  {"program": "[ap:PART01]", "outcome": "cut", "moved": 1, "planned": 2},
+                  {"program": "[ap:READ01]", "outcome": "error", "error": "root read failed"}],
+        archives=[{"outcome": "refresh_failed", "error": "cache unavailable"},
+                  {"dock": "[ap:EXPORT]", "outcome": "export_failed", "why": "write failed"}],
+        quick_seals=[{"program": "[ap:SEAL01]", "outcome": "sealed", "seal_reply": {
+            "warnings": ["Development artifact cleanup has failures"], "notes": ["no development artifacts list"]}},
+                     {"program": "[ap:QUIET1]", "outcome": "held", "hold_kind": "age", "why": "too young"},
+                     {"program": "[ap:KEEP01]", "outcome": "held", "why": "explicit Keep mark"}],
+        sealed_programs=[{"program": "[ap:DELETE]", "outcome": "exported_not_deleted", "why": "delete not confirmed"}],
+        archive_states={"_error": "archive catalog unavailable"},
+    )
+    attempts = []
+    launcher = tmp_path / "launcher.sh"
+    launcher.write_text('test "$*" = "archive_daily --apply" || exit 2\n'
+                        'printf "📦 Finished the fixture batch · report %s\\n" "$FIXTURE_RECEIPT"\n',
+                        encoding="utf-8")
+    monkeypatch.setenv("FIXTURE_RECEIPT", str(receipt))
+    monkeypatch.setattr(schedule, "LAUNCHER", launcher)
+    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: attempts.append(argv))
+    folder = tmp_path / "schedule"
+    assert schedule.scheduled_run(folder, clock()) == 0
+    path, = (folder / "notices").glob("*.json")
+    record = schedule.read_json(path)
+    issues = "\n".join(record["issues"])
+    for text in ("does not parse", "cut 1 of 2", "root read failed", "cache unavailable", "write failed",
+                 "cleanup has failures", "explicit Keep mark", "delete not confirmed", "archive catalog unavailable"):
+        assert text in issues
+    assert "too young" not in issues and "no development artifacts list" not in issues
+    assert len(attempts) == 1
+    text = schedule.notice_text(record, path)
+    assert str(receipt) in text and str(path) in text and len(text) < oc_steer.MANAGER_CAP
+
+
+def test_preview_does_not_claim_a_slot_or_notify(tmp_path, monkeypatch):
+    launcher = tmp_path / "launcher.sh"
+    launcher.write_text('test "$#" = 1 && test "$1" = archive_daily\n')
+    monkeypatch.setattr(schedule, "LAUNCHER", launcher)
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "cuts.jsonl"))
+    assert schedule.main([]) == 0
+    assert not schedule.schedule_dir().exists()
+
+
+@pytest.mark.parametrize("route", ["online", "inbox", "offline primary", "no Manager"])
+def test_notice_uses_existing_manager_transport_or_stays_pending(tmp_path, monkeypatch, route):
+    path = schedule.notice_path(tmp_path, clock().date())
+    schedule.write_json(path, {"day": "2026-11-23", "receipt": None, "issues": ["Test: daemon unreachable."]})
+    calls, manager = [], "ses_primary"
+    convs = {manager: {"id": manager, "numbers": ["320"], "backend": "opencode",
+                       "title": "Manager-Session-320", "active_at": 1}}
+    inbox = {"status": "covering", "session": "ses_inbox", "title": "Inbox fixture", "page": "[ap:INBOX1]"}
+
+    async def directory(*, who, env):
+        assert who == {"kind": "session", "label": "Daily archive"} and env == {}
+        newest = (320, {"uuid": "primary-dock"}) if route == "online" else None
+        return oc_managers.assemble(newest, [], convs, {"opencode": True}, who,
+                                    notes=["Workflowy UNKNOWN (fixture outage)"] if newest is None else [],
+                                    inbox=inbox if route == "inbox" else None)
+
+    def send(sid, message, *, delivery, metadata):
+        calls.append((sid, message))
+        assert delivery == "steer" and "Daily archive writes:" in message and "Dan writes:" not in message
+        return 200, {"id": "msg_fixture"}
+
+    async def failed_workflowy_record(*a, **kwargs):
+        raise RuntimeError("Workflowy record unavailable after admission")
+
+    monkeypatch.setattr(oc_managers, "manager_state", directory)
+    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "319" if route == "no Manager" else "320"})
+    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": sid, "title": sid} for sid in (manager, "ses_inbox")])
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_steer, "oc_prompt", send)
+    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"exact {mid}"))
+    monkeypatch.setattr(oc_steer, "record_steer", failed_workflowy_record)
+    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox")
+    assert asyncio.run(schedule.deliver_notice(path)) == (1 if route == "no Manager" else 0)
+    if route == "no Manager":
+        assert calls == [] and schedule.pending(path)
+    else:
+        receipt = schedule.read_json(path.with_suffix(".admitted"))
+        assert payload_recipient(calls) == receipt["conversation"] == ("ses_inbox" if route == "inbox" else manager)
+        assert receipt["message_id"] == "msg_fixture"
+        assert asyncio.run(schedule.deliver_notice(path)) == 0  # never send an admitted notice twice
+        assert len(calls) == 1 and not schedule.pending(path)
+
+
+def payload_recipient(calls):
+    assert len(calls) == 1
+    sid, message = calls[0]
+    assert "Test: daemon unreachable." in message
+    return sid
+
+
+def test_contending_apply_uses_the_existing_cut_lock(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(daily, "daily", lambda _: pytest.fail("the lock holder already owns this cut"))
+    with (tmp_path / "oc_archive_cut.lock").open("w") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        assert daily.main(["--apply"]) == 2
+    assert "another archive run holds the lock; nothing done" in capsys.readouterr().err
+
+
+def test_failed_root_discovery_is_evidence_not_a_silent_skip(seal_fixture, monkeypatch):
+    async def list_roots(wf):
+        return {"programs": [{"root": "[ap:FULL01]", "kind": "full", "archived": False},
+                             {"root": "[ap:DOWN01]", "error": "transient", "detail": "connection lost"},
+                             {"root": "[ap:GONE01]", "error": "unreadable"}]}
+
+    async def read_root(wf, root):
+        return {"error": "transient", "detail": "connection lost", "archived": None}
+
+    monkeypatch.setattr(sealed.status, "unsealed", list_roots)
+    monkeypatch.setattr(sealed.status, "read_root", read_root)
+    failures = []
+    assert asyncio.run(daily.discover(seal_fixture, failures)) == ["[ap:FULL01]"]
+    assert [r["program"] for r in failures] == ["[ap:DOWN01]"]
+    report = seal_fixture_run(seal_fixture, apply=False)
+    assert report["quick_seals"][0]["outcome"] == "root_read_failed"
+
+
+def test_only_a_known_young_clock_makes_an_age_hold(seal_fixture):
+    root = seal_fixture.nodes["root"]
+    root["modifiedAt"] = int(time.time()) - 86400
+    age, = seal_fixture_run(seal_fixture)["quick_seals"]
+    assert age["hold_kind"] == "age" and schedule.report_issues(batch(quick_seals=[age])) == []
+    root["modifiedAt"] = root["createdAt"] = None
+    unknown, = seal_fixture_run(seal_fixture)["quick_seals"]
+    assert "hold_kind" not in unknown and "modification clock" in unknown["why"]
+    assert "modification clock" in schedule.report_issues(batch(quick_seals=[unknown]))[0]

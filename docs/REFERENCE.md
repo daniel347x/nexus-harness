@@ -1200,10 +1200,23 @@ Changed or short exports leave the program in Workflowy for the next run. One `s
 files' states; a file is `dormant` until the cache sees the root gone, then `active`. Archived program handles still
 read, but a seal archived with its program cannot be undone.
 
+`oc-archive-daily.timer` is the only scheduled owner. It runs `oc.sh archive_daily --apply` at **19:00 UTC**
+(2 PM Eastern standard time, 3 PM daylight time), once a day with no catch-up runs. Install or refresh the user
+units from the primary checkout with `bash scripts/oc.sh archive_schedule --install`; stop future runs with
+`systemctl --user disable --now oc-archive-daily.timer`. The service needs the Windows Workflowy daemon and may
+need a connected tab. It writes the usual `~/.local/state/opencode-companion/archive/daily/daily-‹UTC›Z.json`
+receipt and logs to `journalctl --user -u oc-archive-daily.service`.
+
+A missed slot, failure, actionable hold or seal warning sends one notice through the Manager-on-duty route.
+Ordinary quick-program age holds do not alert. If delivery cannot be confirmed, the notice waits in
+`daily/schedule/notices/`: the next Manager runs `oc.sh archive_schedule --pending` at startup and uses
+`--ack YYYY-MM-DD` after reading it. Read the receipt or journal, fix a missing dependency or relay a program
+hold to its Conductor, then let the next daily slot retry. Do not reintroduce a check-in run.
+
+Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
 `--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`
-to select roots, or pass `--limit N` to bound seals and head exports. `--apply` holds the existing cut lock; a second
-run exits 2. Each run names its holds and writes a report to `~/.local/state/opencode-companion/archive/daily/`.
-The Manager runs it at the day's first check-in. The permanent version is Unified archiving [ap:ZN65YR].
+to select roots, or pass `--limit N` to bound seals and head exports. The permanent version is Unified archiving
+[ap:ZN65YR].
 
 ## Archive measure
 

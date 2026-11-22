@@ -142,10 +142,13 @@ def outside_notes(placed):
     return [f"{handle} {short(p['title'], 40)}".strip() for handle, p in placed.items() if p["where"] == "outside"]
 
 
-async def discover(wf):
-    """Unsealed full programs whose root is live, from the seal-status scan."""
+async def discover(wf, failures):
+    """Find live unsealed full programs and retain transient read failures in the daily receipt."""
     import oc_seal_status
     listing = await oc_seal_status.unsealed(wf)
+    failures.extend({"program": row["root"], "title": row.get("title"), "outcome": "error",
+                     "error": f"root read failed: {row['detail']}"}
+                    for row in listing["programs"] if row.get("error") == "transient")
     return [row["root"] for row in listing["programs"]
             if row.get("kind") == "full" and not row.get("archived") and not row.get("error")]
 
@@ -321,7 +324,9 @@ async def daily(args):
     report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": []}
     async with Workflowy() as wf:
         if not (args.export_only or args.sealed_only):
-            programs = args.program or await discover(wf)
+            programs = args.program or await discover(wf, report["programs"])
+            for row in report["programs"]:
+                print(line_for(row), flush=True)
             for program in programs:
                 row = await one_program(wf, program, args)
                 report["programs"].append(row)

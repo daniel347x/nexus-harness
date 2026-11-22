@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Install the daily archive timer, run its one slot, or read retained Manager notices."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import date, datetime, time, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+LAUNCHER = HERE / "oc.sh"
+UNIT = "oc-archive-daily"
+SLOT_UTC = time(19, tzinfo=timezone.utc)
+DAY = timedelta(days=1)
+RECEIPT_LINE = re.compile(r" report (.+/daily-\d{8}T\d{6}Z\.json)$")
+MANAGER_ACTION = ("Read the receipt or journal, fix any unavailable dependency, and relay program holds to their "
+                  "Conductors. The next daily slot retries the archive work; no check-in run is needed.")
+
+
+def schedule_dir():
+    ledger = Path(os.environ.get("OC_ARCHIVE_LEDGER") or
+                  Path.home() / ".local/state/opencode-companion/archive/cuts.jsonl")
+    return ledger.parent / "daily" / "schedule"
+
+
+def write_json(path, value):
+    """Publish a local receipt atomically, so an interrupted writer leaves no half-written notice."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def install(folder, unit_dir, now):
+    """Install repository-owned unit text and keep the first installation's clock on a repeat install."""
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    launcher = str(LAUNCHER).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    for suffix in ("service", "timer"):
+        name = f"{UNIT}.{suffix}"
+        content = (HERE / "systemd" / name).read_text(encoding="utf-8").replace("@OC_SH@", launcher)
+        target = unit_dir / name
+        if not target.exists() or target.read_text(encoding="utf-8") != content:
+            target.write_text(content, encoding="utf-8")
+    state = folder / "slot.json"
+    if not state.exists():
+        first_due = now.date() + (DAY if now.timetz() >= SLOT_UTC else timedelta(0))
+        write_json(state, {"next_due": first_due.isoformat()})
+    for command in (["daemon-reload"], ["enable", "--now", f"{UNIT}.timer"]):
+        subprocess.run(["systemctl", "--user", *command], check=True, timeout=60)
+    return 0
+
+
+def run_archive(apply):
+    """Invoke the unmodified archive CLI and take the receipt pointer from this child, not the newest file."""
+    command = ["/bin/bash", str(LAUNCHER), "archive_daily"]
+    if apply:
+        command.append("--apply")
+    receipt, last = None, ""
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace") as child:
+        for raw in child.stdout:
+            print(raw, end="", flush=True)
+            line = raw.rstrip()
+            if line:
+                last = line
+            match = RECEIPT_LINE.search(line) if line.startswith("📦 ") else None
+            if match:
+                receipt = Path(match[1]).resolve()
+        return child.wait(), receipt, last
+
+
+def report_issues(report):
+    """Read the existing batch outcomes, not logs or exit status alone; only the ordinary quiet-age hold is silent."""
+    if report.get("apply") is not True or any(not isinstance(report.get(key), list) for key in ("programs", "archives")):
+        raise ValueError("not an apply receipt from archive_daily")
+    clean = {"archives": {"archived", "gone"}, "sealed_programs": {"archived", "included"},
+             "quick_seals": {"sealed"}, "programs": {"cut", "nothing_to_cut"}}
+    states = report.get("archive_states") or {}
+    issues = []
+    if states.get("_error"):
+        issues.append(f"Archive catalog: {states['_error']}")
+    for section, expected in clean.items():
+        for row in report.get(section) or []:
+            outcome = row["outcome"]
+            name = " ".join(filter(None, (row.get("title"), row.get("program"), row.get("dock")))) or "Archive batch"
+            age_hold = section == "quick_seals" and outcome == "held" and row.get("hold_kind") == "age"
+            if outcome not in expected and not age_hold:
+                detail = row.get("why") or row.get("error") or "; ".join(row.get("holds") or [])
+                issues.append(f"{name}: {outcome.replace('_', ' ')}" + (f" — {detail}" if detail else ""))
+            if outcome == "cut" and row["moved"] < row["planned"]:
+                issues.append(f"{name}: cut {row['moved']} of {row['planned']} planned subtrees; see the recheck log")
+            if outcome == "archived" and row.get("file") and not states.get("_error"):
+                file = re.split(r"[/\\]", row["file"])[-1]
+                if states.get(file) not in ("active", "dormant"):
+                    issues.append(f"{name}: {file} is {states.get(file) or 'missing from the archive catalog'}")
+            for warning in (row.get("seal_reply") or {}).get("warnings") or []:
+                issues.append(f"{name}: seal warning — {warning}")
+            for line in row.get("log", "").splitlines():
+                if line.startswith(("WARN: scry cleanup failed:", "WARN: keystone cleanup failed:")):
+                    issues.append(f"{name}: {line}")
+    return list(dict.fromkeys(issues))
+
+
+def notice_path(folder, day):
+    return folder / "notices" / f"{day}.json"
+
+
+def pending(path):
+    return not (path.with_suffix(".admitted").exists() or path.with_suffix(".seen").exists())
+
+
+def show_pending(folder):
+    for path in sorted((folder / "notices").glob("*.json")):
+        if pending(path):
+            notice = read_json(path)
+            print(notice_text(notice, path))
+            print(f"After reading this report: oc.sh archive_schedule --ack {notice['day']}\n")
+    return 0
+
+
+def notice_text(notice, path):
+    from claude_headless.manager_notice import notice_value
+
+    issues = notice["issues"]
+    bullets = "\n".join(f"- {notice_value(line, 200)}" for line in issues[:3])
+    extra = f"\n- {len(issues) - 3} more in the local notice." if len(issues) > 3 else ""
+    evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl --user -u {UNIT}.service"
+    return (f"Daily archive needs attention · {notice['day']} UTC\n{bullets}{extra}\n\n"
+            f"{MANAGER_ACTION}\n{evidence}\nNotice: {path}")
+
+
+def local_duty(state):
+    """When Workflowy is unreadable, use the primary's existing startup stamp only if runtime labels agree."""
+    import oc_managers
+    from oc_common import load_config
+
+    if state["current"] is not None or state["programs_ask"]["id"] is not None:
+        return state
+    if not any(line.startswith("Workflowy UNKNOWN") for line in state["notes"]):
+        return state
+    number = oc_managers.norm(load_config().get("manager_session"))
+    primary_labels = {label for conv in state["conversations"].values() for label in conv["numbers"] if label.isdigit()}
+    if not primary_labels or number != max(primary_labels, key=int):
+        return state
+    print(f"Workflowy directory unavailable; using the local primary stamp and matching Manager conversation: {number}.")
+    return oc_managers.assemble((int(number), {}), [], state["conversations"], state["reads"], state["caller"],
+                                notes=state["notes"], inbox=state["inbox_agent"])
+
+
+async def deliver_notice(path):
+    """Reuse the side channel's duty resolver, send and exact admission hook. Do not replay a possibly sent notice."""
+    import oc_managers
+    import oc_steer
+
+    if not pending(path):
+        return 0
+    notice = read_json(path)
+    who = {"kind": "session", "label": "Daily archive"}
+    state = local_duty(await oc_managers.manager_state(who=who, env={}))
+    args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
+    args.live_recipient_only = True
+
+    def admitted(receipt):
+        # The live send can succeed even when recording the steer in Workflowy fails.
+        write_json(path.with_suffix(".admitted"), receipt)
+
+    args.on_delivered = admitted
+    await oc_steer.run_manager(args, notice_text(notice, path), args.manager, who=who, state=state)
+    return 1 if pending(path) else 0
+
+
+# @beacon[
+#   id=oc-archive-schedule@scheduled_run,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Claims one UTC slot for the systemd service and runs the existing locked archive command. Records missed slots or actionable batch issues and attempts one Manager notice; no archive retries or notice on an ordinary clean run.,
+# ]
+def scheduled_run(folder, now):
+    """Run the current slot only; a killed process leaves its attempted date for the next slot to report."""
+    state_path = folder / "slot.json"
+    today = now.date()
+    state = read_json(state_path) if state_path.exists() else {"next_due": today.isoformat()}
+    due = date.fromisoformat(state["next_due"])
+    if now.timetz() < SLOT_UTC or today < due:
+        return 0
+    issues = []
+    if state.get("running"):
+        issues.append(f"The archive slot on {state['running']} UTC ended without a recorded result.")
+    if due < today:
+        end = today - DAY
+        dates = f"{due} through {end}" if due != end else str(due)
+        issues.append(f"Missed archive slot{'s' if due != end else ''}: {dates} UTC; no catch-up apply was run.")
+    state = {"next_due": (today + DAY).isoformat(), "running": today.isoformat()}
+    write_json(state_path, state)
+    receipt = None
+    try:
+        code, receipt, last = run_archive(apply=True)
+        if code:
+            status = f"exit {code}" if code > 0 else f"signal {-code}"
+            issues.append(f"archive_daily stopped with {status}" + (f": {last}" if last else "."))
+        if receipt:
+            issues.extend(report_issues(read_json(receipt)))
+        elif not code:
+            raise ValueError("archive_daily returned no batch receipt")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        code = 1
+        issues.append(f"Archive command or receipt failed: {error}")
+    path = notice_path(folder, today)
+    if issues:
+        write_json(path, {"day": today.isoformat(), "receipt": str(receipt) if receipt else None, "issues": issues})
+    write_json(state_path, {"next_due": state["next_due"]})
+    if issues:
+        print(f"Archive notice: {path}", flush=True)
+        try:
+            subprocess.run(["/bin/bash", str(LAUNCHER), "archive_schedule", "--deliver", str(today)], timeout=240)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"Archive notice delivery did not finish: {error}", file=sys.stderr)
+        if pending(path):
+            print(f"Archive notice is waiting for the next Manager: {path}", file=sys.stderr)
+    return code if code >= 0 else 128 - code
+
+
+# @beacon[
+#   id=oc-archive-schedule@main,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Install the systemd user units through oc.sh, run the timer's archive slot or preview without writes, and let the next Manager read and acknowledge notices that were not admitted.,
+# ]
+def main(argv=None):
+    """Dispatch installation, a dry run, the systemd service's apply or local Manager notice operations."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", action="store_true", help="install and enable the systemd user timer")
+    mode.add_argument("--apply", action="store_true", help="run the current scheduled UTC slot (systemd service)")
+    mode.add_argument("--pending", action="store_true", help="show undelivered and unacknowledged notices")
+    mode.add_argument("--ack", type=date.fromisoformat, metavar="YYYY-MM-DD", help="mark a retained notice read")
+    mode.add_argument("--deliver", type=date.fromisoformat, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    folder, now = schedule_dir(), datetime.now(timezone.utc)
+    try:
+        if args.install:
+            config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            return install(folder, config / "systemd/user", now)
+        if args.apply:
+            return scheduled_run(folder, now)
+        if args.pending:
+            return show_pending(folder)
+        if args.ack:
+            path = notice_path(folder, args.ack)
+            if not path.is_file():
+                raise ValueError(f"no archive notice for {args.ack}")
+            path.with_suffix(".seen").touch()
+            return 0
+        if args.deliver:
+            return asyncio.run(deliver_notice(notice_path(folder, args.deliver)))
+        code, _, _ = run_archive(apply=False)
+        return code if code >= 0 else 128 - code
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"archive_schedule: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

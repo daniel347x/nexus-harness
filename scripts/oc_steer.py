@@ -1238,18 +1238,20 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs, Manager-to-Manager steers, and the inbox and allocator's own routes are unchanged. The inbox's primary batches carry no reply route and may run to INBOX_CAP. Preserve the true caller through Claude queue watches and report the delivered message ID to any on_delivered hook.,
+#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by an automated caller. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. Inbox batches carry no reply route and may run to INBOX_CAP. Report exact admission to any on_delivered hook.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
-                      stamp: tuple[str, str] | None = None) -> int:
+                      stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
     """One session steering a Manager: shared policy, target status note, then run_claude / run_opencode.
     `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
+    `state`: reuse an automated caller's duty directory instead of reading it again.
     --allocator is automation, not the calling Manager: use the existing
     non-Manager target rights without a Manager sender stamp. Keep the actual
     caller for record placement. Manager sessions may message older or closed targets; non-Manager rights stay unchanged.
     For a non-Manager, naming the current primary by number does not bypass the inbox.
     """
-    state = await oc_managers.manager_state(who=who)
+    if state is None:
+        state = await oc_managers.manager_state(who=who)
     who = state["caller"]
     allocator = getattr(args, "allocator", False)
     kind = oc_managers.kind_of(who)

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Workflowy archive (opencode-companion)
+
+[Timer]
+# Keep in sync with SLOT_UTC in oc_archive_schedule.py.
+OnCalendar=*-*-* 19:00:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target
