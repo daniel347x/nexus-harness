@@ -12,7 +12,8 @@
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
     oc.sh usage_db phases                      # stamp phase and activity on every loaded call
-    oc.sh usage_db backfill                    # once: turns and tool calls of past sessions (minutes; run it in the background)
+    oc.sh usage_db lines [--program '[ap:X]']  # relabel every session's program shape, line, kind and component
+    oc.sh usage_db backfill                  # once: turns and tool calls of past sessions (minutes; run it in the background)
     oc.sh usage_db reclass                     # re-class every stored tool call under the current tool-time rules
     oc.sh usage_db import_rows --from PATH     # once: the taxonomy's read rows (session_rows_t3) beside the stamps
     oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
@@ -56,13 +57,14 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Loads telemetry over a shared interval including gaps, with Claude launch evidence for that interval. Commits passive ChatGPT login observations and their cutoff beside calls, refusals, prices and quota samples.,
+#   comment=Loads telemetry over a shared interval including gaps, with Claude launch evidence for that interval. Commits passive ChatGPT login observations and their cutoff beside calls, refusals, prices and quota samples, and relabels every session's program shape, line, kind and component (usage_db_lines, never fatal).,
 # ]
 def build(db, args, since, until):
     """Build telemetry and publish the passive login evidence cutoff in the same commit."""
     from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
+    from usage_db_lines import label_lines
     from usage_db_phases import stamp_phases
     from usage_db_quota import import_history, sample
     from usage_db_turns import ingest_turns, reclass
@@ -101,6 +103,11 @@ def build(db, args, since, until):
     db.execute("UPDATE calls SET billing_evidence=? WHERE source='opencode' AND billing_account IS NULL AND billing_evidence IS NULL",
                (NOT_PERSISTED,))
     update_session_bounds(db)
+    # Each session's program shape, line, kind and component, derived from the rows above; the next build relabels.
+    try:
+        receipt["lines"] = label_lines(db)
+    except Exception as error:  # noqa: BLE001 - derived labels never fail the ledger's own load
+        receipt["lines"] = {"failure": f"{type(error).__name__}: {error}"[:300]}
     seed_prices(db)
     price_calls(db)
     receipt["history"] = import_history(db)
@@ -273,7 +280,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build backfill taxonomy import sample report pace speed rates phases query backup and timers surface; pace defaults to the same data-owned landing aim as the allocator and rates retain their solver list and detailed seat-hour forms without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build backfill taxonomy import sample report pace speed rates phases lines query backup and timers surface; lines relabels every session (or --dry-run computes only) and prints what each rule placed, one program's lines with --program; pace defaults to the same data-owned landing aim as the allocator and rates retain their solver list and detailed seat-hour forms without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -284,10 +291,13 @@ def main(argv=None):
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
     for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill",
-                 "reclass", "import_rows"):
+                 "reclass", "import_rows", "lines"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
+        if name == "lines":
+            command.add_argument("--program", help="program AP handle: its lines, kinds and components")
+            command.add_argument("--dry-run", action="store_true", help="compute the labels without storing them")
         if name in ("build", "report", "rates"):
             command.add_argument("--since", default="14d" if name == "rates" else "48h",
                                  help="duration or inclusive ISO timestamp with timezone")
@@ -369,6 +379,17 @@ def main(argv=None):
                 result = stamp_phases(db, since, until)
                 if args.json:
                     print(json.dumps(result, indent=2))
+                return 0
+            if args.command == "lines":
+                from usage_db_lines import coverage, label_lines, render_coverage
+                program = args.program
+                if program and re.fullmatch(r"[A-Za-z0-9]{6}", program):
+                    program = "[ap:" + program.upper() + "]"
+                receipt = label_lines(db, dry_run=args.dry_run)
+                db.commit()
+                result = coverage(db, program)
+                print(json.dumps({"receipt": receipt, "coverage": result}, indent=2, ensure_ascii=False)
+                      if args.json else render_coverage(result, receipt), end="" if not args.json else "\n")
                 return 0
             if args.command == "import_rows":
                 from usage_db_turns import import_read_rows

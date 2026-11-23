@@ -87,13 +87,21 @@ TURN_TABLE_SQL = (
     """CREATE TABLE IF NOT EXISTS turns_ingest_state (session_id TEXT PRIMARY KEY, source TEXT NOT NULL,
         signature TEXT, built_at REAL, turns INTEGER, tool_calls INTEGER)""",
 )
+# Every session's program shape, line, kind and component (usage_db_lines): derived from the rows above, relabelled by
+# each build and by `usage_db lines`; each label keeps its basis, and an unplaced line stays NULL.
+LINES_TABLE_SQL = (
+    """CREATE TABLE IF NOT EXISTS session_lines (session_id TEXT PRIMARY KEY, program_root TEXT, program_shape TEXT,
+        launched_quick INTEGER, line TEXT, line_basis TEXT, serves TEXT, kind TEXT, kind_basis TEXT, component TEXT,
+        component_basis TEXT, rules TEXT, labelled_at REAL)""",
+    "CREATE INDEX IF NOT EXISTS session_lines_program ON session_lines(program_root, line)",
+)
 
 
 # @beacon[
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opens and maintains only the independent ledger. Adds missing columns and tables for calls, launch stamps, turns, refusal and ChatGPT login observations and rebuilds the query views without touching source databases.,
+#   comment=Opens and maintains only the independent ledger. Adds missing columns and tables for calls, launch stamps, turns, session lines, refusal and ChatGPT login observations and rebuilds the query views without touching source databases.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -134,7 +142,7 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp);
         CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp);
     """)
-    for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,) + CHATGPT_LOGIN_SCHEMA:
+    for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,) + LINES_TABLE_SQL + CHATGPT_LOGIN_SCHEMA:
         db.execute(statement)
     have = {row[1] for row in db.execute("PRAGMA table_info(tool_calls)")}
     for name in ("waits_on_kind", "waits_on"):   # added after the table (launch-stamp Leg 2)

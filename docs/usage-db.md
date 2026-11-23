@@ -625,3 +625,33 @@ outside the window.
 | Growth after loading | What later calls hold beyond the loaded context. Not loading. A call with no recorded context is omitted here and still counted in the carry. |
 | Loading, both aspects, above the base | Load above the base, plus the loaded-above-base carry. Its share of Conductor, fleet and subscription-only input is the figure. |
 | Re-reads per loaded token | Those two parts, each divided by the loaded tokens counted once per session. How many times one loaded token is sent before the session ends. |
+
+## Lines and components
+
+Each build relabels every session into `session_lines` (`scripts/usage_db_lines.py`, rules `l1`), from the ledger
+alone, so the same ledger gives the same labels. `usage_db lines` does it by hand and prints what each rule placed
+(`--program '[ap:X]'`: that program's lines and components with their first and last round trip; `--dry-run`
+computes without storing; `--json`):
+
+```bash
+bash scripts/oc.sh usage_db lines
+bash scripts/oc.sh usage_db lines --program '[ap:6MU3WV]'
+```
+
+- `program_shape`: `quick` (launched as a quick program and still small: at most 6 non-helper workers, or first to
+  last call within 12 hours), `full` (a quick program past both bounds too, with `launched_quick` 1), `job`,
+  `manager`, `session`, `unattributed`, `none`.
+- `line`: a quick program, a job or a conversation is one line, the program itself. In a full program the Conductor
+  and a pre-pass base serve the whole program (`*`); a helper takes its parent's line; any other session takes the
+  unit its launch title names (`U18`, `W2-U03`) when some non-helper session of the program names that unit alone;
+  several such units give `+`, listed in `serves`; otherwise NULL (unplaced).
+- `kind`: conductor · spec · implementation · audit · remediation · consolidation · authoring · research · prose ·
+  sidecar · experiment · manager · helper · other · unknown, from the row (stamp, else read row), else the seat role,
+  else a role-less title's Toolkit words; the launcher's `REMEDIATION` marker makes building and auditing remediation.
+  A helper takes its parent's kind.
+- `component`: the piece its title names, leftmost first (`Chain 1 · r1`, `Fidelity audit 1`, `Audit 2`,
+  `Readiness 2`, `FINAL`, `PREFIX`), else for building and support work `Leg 3` or `stage 0`; NULL when none.
+
+Each label keeps its basis (`line_basis`, `kind_basis`, `component_basis`). Units and components are socket-naming
+conventions, not structure: a program that names its lines otherwise (`G1`, `line A`, `Step 3`) stays unplaced, and
+its basis says so. Coverage on real programs and the token telemetry pane's data contract: [ap:DX7RTO].
