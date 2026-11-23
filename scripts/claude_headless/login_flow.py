@@ -17,6 +17,8 @@ _SETUP_PARTS = re.compile(_ANSI.pattern.decode('ascii') + r'|[\r\n]|[^\x1b\r\n]+
 # Native CLI output can hyperlink the URL with OSC 8. BEL or ESC may terminate
 # the target before any whitespace, including when the displayed label is not the URL.
 _URL = re.compile(rb'https://[^\s<>"\x00-\x1f\x7f]+(?=[\s<>"\x00-\x1f\x7f])')
+# Claude Code 2.1.330 prints the manual link as one opaque id (`/oauth/authorize?<id>`), without parameters.
+_SHORT_QUERY = re.compile(r'[A-Za-z0-9_-]{16,}')
 # The native failure view waits for a key; finish this one-code exchange without retrying it.
 _SETUP_FAILURE = (b'Press Enter to retry, or any other key to cancel.', b'Press any key to close.')
 _SETUP_TOKEN = re.compile(
@@ -36,8 +38,9 @@ def _authorization_url(output):
             params = parse_qs(url.query)
             if (url.netloc in ('claude.com', 'claude.ai', 'platform.claude.com')
                     and url.path in ('/cai/oauth/authorize', '/oauth/authorize')
-                    and params.get('code') == ['true']
-                    and params.get('redirect_uri') == ['https://platform.claude.com/oauth/code/callback']):
+                    and ((params.get('code') == ['true']
+                          and params.get('redirect_uri') == ['https://platform.claude.com/oauth/code/callback'])
+                         or (not params and _SHORT_QUERY.fullmatch(url.query)))):
                 return value
         except (ValueError, UnicodeError):
             pass
