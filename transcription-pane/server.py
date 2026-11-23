@@ -59,7 +59,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/note-writer           {schemaVersion 1, system, user, model, effort}: Claude writes the note, one sealed
                                   one-shot Claude Code call on the Max login selected for new work (note_writer.py: no
                                   session saved, no tools/MCP, never an API key), answering its text; same origin policy as /m
-  POST /api/boom                  💥 Boom (U56-Boom-v1): {schemaVersion 1, mode list, since?, all?, refresh?} or
+  GET  /api/dictation             🎙: whether the phone's own-microphone dictation is set up (provider, model; never the key)
+  POST /api/dictation             🎙: one audio/wav recording → its words from ElevenLabs Scribe with the key in
+                                  dictation.json (dictation.py; the recording kept under the state folder); same origin as /m
+  POST /api/boom                 💥 Boom (U56-Boom-v1): {schemaVersion 1, mode list, since?, all?, refresh?} or
                                   {schemaVersion 1, mode program, handle, refresh?} → `oc.sh view --json` run as a child off
                                   the request thread (boom_bridge.py), its envelope unchanged plus servedAt and cacheHit; a
                                   program's payload is reused for 600 s unless refresh; same origin policy as /m
@@ -178,6 +181,7 @@ from session_notes import SessionNotes  # noqa: E402  (session notes, independen
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
 from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
 import note_context  # noqa: E402  (a starred item's note context for the Edit Note window's Refine)
+import dictation  # noqa: E402  (🎙: the phone's own recording turned into text by the provider dictation.json names)
 import note_saves  # noqa: E402  (C8 field-only saves and exact recovery queries; stores own locks/publication)
 import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot Claude Code call on the subscription)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
@@ -278,6 +282,7 @@ MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/
                   "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager",
                   "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/cue", "/api/read-aloud/settings",
                   "/api/note-writer")  # a note being written holds start.sh restart until its call ends
+MUTATION_PATHS += ("/api/dictation",)  # 🎙: a recording being transcribed holds it too
 
 
 # @beacon[
@@ -3304,6 +3309,41 @@ class Handler(BaseHTTPRequestHandler):
                                            'error': str(error)})
 
     # @beacon[
+    #   id=opc-pane@Handler._dictation_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=🎙 behind the /m origin guard. GET /api/dictation answers whether dictation is set up (provider and model, never the key). POST takes one same-origin audio/wav recording within dictation.BODY_LIMIT (a strict Content-Length, no chunked body, no query) and answers {schemaVersion 1, text, provider, model, seconds, audioSeconds, saved} or {status, error, saved} in plain words (503 not set up, 400 not a usable WAV, 413 too long, 502 ElevenLabs, 504 its time). Counted in MUTATION_PATHS, so start.sh restart waits for it. Tests inject server.dictation.,
+    # ]
+    def _dictation_route(self, query):
+        """🎙: the page's recording in, its words out; ElevenLabs and its key belong to dictation.py."""
+        engine = getattr(self.server, 'dictation', None) or dictation
+        try:
+            self._claude_origin()
+            if query:
+                raise ReaderError(400, 'schema', '/api/dictation takes no query')
+            if self.command == 'GET':
+                return self._json(200, {'schemaVersion': 1, **engine.status()})
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'dictation is GET or POST only')
+            if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'audio/wav':
+                raise ReaderError(403, 'origin', 'same-origin audio/wav dictation only')
+            length = self.headers.get('Content-Length', '')
+            if (self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1
+                    or not re.fullmatch(r'[0-9]{1,10}', length)):
+                raise ReaderError(400, 'schema', 'a bounded Content-Length audio body is required')
+            if int(length) > engine.BODY_LIMIT:
+                raise ReaderError(413, 'body-limit', 'the recording is too large to transcribe in one go')
+            data = self.rfile.read(int(length))
+            if len(data) != int(length):
+                raise ReaderError(400, 'schema', 'incomplete audio body')
+            return self._json(200, {'schemaVersion': 1, **engine.transcribe(data)})
+        except dictation.DictationError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error),
+                                           'saved': error.saved})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error), 'saved': None})
+
+    # @beacon[
     #   id=opc-pane@Handler._boom_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -4931,6 +4971,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._marks_route(parsed.path[len("/api/marks/"):], parsed.query)
         if parsed.path == "/api/note-writer":
             return self._note_writer_route(parsed.query)
+        if parsed.path == "/api/dictation":
+            return self._dictation_route(parsed.query)
         if parsed.path == "/api/boom":
             return self._boom_route(parsed.query)
         if parsed.path == "/api/standing-agents" or parsed.path.startswith("/api/standing-agents/"):
@@ -5075,6 +5117,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/note-writer":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "the note writer grants no cross-origin preflight"})
+        if path == "/api/dictation":
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "dictation grants no cross-origin preflight"})
         if path == "/api/boom":
             return self._json(403, {"schemaVersion": 1, "status": "error",
                                     "error": "Boom grants no cross-origin preflight"})

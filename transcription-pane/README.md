@@ -2057,7 +2057,7 @@ Dan's dictation pane, beside CodeNomad in a Chrome **split view** (right-click t
 view → open `http://127.0.0.1:9911` on the other side). He works only in this pane:
 
 1. **Dictate** into the box. Wispr Flow does the listening and types into whatever box has focus, so the pane
-   needs no microphone.
+   needs no microphone; on the phone, **🎙** records through the page's own microphone instead (*Phone Manager page*).
 2. **✨ Refine** (Alt+R) cleans the selection, or everything, with a frontier model, using the open
    conversation as context.
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
@@ -5172,13 +5172,26 @@ at its own tap.) Once the box is home with the keyboard (⌨'s opening, or a tap
 resizes), it stays home through the keyboard's settling until his own press, wheel or touch: a scroll of the shell he did
 not make (iOS's own, as Wispr's keyboard rises or grows) no longer leaves the box below the keyboard, so every later
 resize brings it home, as the reply sheet follows the visual viewport (`homePin`). A finger tap in the box still places
-the caret where it lands. **Keyboard-free dictation:** tap ⌨ (or the box) and start Wispr's mic; hide the keyboard
-(the strip in Chat, ⌄ elsewhere) and read or scroll any view while you talk, since Wispr's recording lives in the
-Wispr app, not in its keyboard; tap ⌨ and Wispr's ✓ types the transcript at the end. The page never opens the
-microphone and shows no recording indicator: whether Wispr is still listening is whatever iOS and Wispr themselves
-show. Wispr's own limits apply (a single dictation stops at five minutes; a phone call or a Bluetooth change stops
-it). The real-phone check: `/m?thumbdebug=1`, the box in View (tap, keyboard up, ⌄, keyboard down, ⌨, keyboard up
-with the caret at the end), then ⋯ → Copy strip diagnostics.
+the caret where it lands. **Keyboard-free dictation: 🎙** (2026-11-23), above ⌨ in the same column (idle, where ⌨
+shows; recording, sending or failed, in every state). Since that day Wispr Flow's keyboard records inside itself, so it
+hears nothing while it is hidden; 🎙 records through the page's own microphone instead, and the keyboard can stay down
+the whole time. Tap 🎙, read and scroll any view while you talk, tap it again: the words go at the very end of the
+draft the recording began on (a space before them; `addDictated` in `m.js`), then Refine and Send as ever. The button
+is the recording's only sign: red with the time, amber (…) while the words come back, ↻ when they did not (the
+recording is kept: tap to send it again, press and hold to discard it). The microphone is open only between the two
+taps (`tests/phone-no-microphone.test.cjs`), so the page never competes with Wispr otherwise; the screen stays awake
+while it records. It stops by itself, its words still coming, when the page is hidden (the phone locked, another
+app), the microphone or audio is interrupted (a call) or 20 minutes pass; with no sound at all it sends nothing and
+says so. Code: `static/dictation.js` (`opcDictation.create`: getUserMedia, an AudioContext started inside the tap,
+`static/dictation-worklet.js` bringing it to 16 kHz mono 16-bit PCM off the main thread, one WAV per recording) and
+`POST /api/dictation` (`Handler._dictation_route`, `dictation.py` `transcribe`): ElevenLabs Scribe (`scribe_v3`,
+`no_verbatim`, raw PCM) with the key in WSL `~/.config/opencode-companion/dictation.json` (mode 600; never in the
+browser, a reply or a log); every recording is kept first under `~/.local/state/opencode-companion/dictation/` with
+its outcome (the newest 40), so a failed transcription loses nothing. What it lacks against Wispr: Wispr's own
+corrections, dictionary and styles (Refine does the cleanup), and the words arrive after the stop, not as you talk
+(about a second for a minute of speech). Activation: the guarded pane restart (the route), then a `/m` reload. Wispr's
+own keyboard still works as before with the keyboard up. The real-phone check for ⌨: `/m?thumbdebug=1`, the box in
+View (tap, keyboard up, ⌄, keyboard down, ⌨, keyboard up with the caret at the end), then ⋯ → Copy strip diagnostics.
 
 The combined view has the same way out over the whole screen. A fresh draft tap starts the keyboard
 shell without moving the text under that tap; while the keyboard is up, the page stops scrolling as a document: it becomes a frame over exactly the
@@ -6089,7 +6102,12 @@ Programs, View and Context (the same node and draft, the target chip, Send from 
 reaching the selected Manager with the exact request, no note popping up over that view, Interrupt following that Manager's
 state outside Chat); `phone-viewer` the box staying writable while a session is viewed, its Send going to the
 selected Manager; `phone-no-microphone.test.cjs` that no script the page or its frames load references
-`getUserMedia` or `MediaRecorder`. Normal and maximized draft checks also model a stale inner
+`getUserMedia` or `MediaRecorder` except 🎙's `dictation.js`, which stops its tracks; `dictation.test.cjs` (Node, fake
+browser audio) 🎙's taps and states, the exact WAV it posts, the words landing in the draft the recording began on, the
+recording kept and resent after a failure, the stops by themselves and the worklet's 16 kHz mono capture;
+`test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
+failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
+them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
 scroll offset during focus: keyboard resizes restore the previously visible end without a focus-time scroll,
 while an already scrolled-up draft, a deliberate inner scroll, range selection or mid-text edit releases/avoids
 the pin. A compact box's opening tap may land short of the final character; a tall box's earlier caret is left native.

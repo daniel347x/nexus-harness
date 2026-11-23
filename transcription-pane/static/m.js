@@ -180,6 +180,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try { drafts?.setText(drafts.activeId(),$('draft').value); saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
     fitDraft(); renderOlder();
   }
+  // 🎙's words (dictation.js): at the very end of the draft the recording began on (the box's draft if that one is gone),
+  // after a space unless the draft already ends in whitespace, as Wispr's ✓ typed them at the end; the box shows its end.
+  function addDictated(text, id) {
+    const words=String(text || '').trim(); if (!words) return;
+    const join=before=>!before ? words : before+(/\s$/.test(before) ? '' : ' ')+words;
+    if (drafts && id && id !== drafts.activeId() && drafts.get(id)) { drafts.setText(id,join(drafts.get(id).text)); return; }
+    const box=$('draft'); box.value=join(box.value); changedDraft(); markBreakButton();
+    if (document.activeElement === box) { const end=box.value.length; box.setSelectionRange(end,end); }
+    box.scrollTop=box.scrollHeight;
+  }
   // ---- The draft a Refine or Send was started on, wherever the box is now (drafts.js); without drafts, the one box.
   function draftText(id) { return !drafts || id === drafts.activeId() ? $('draft').value : drafts.get(id)?.text ?? null; }
   function draftRev(id) { return drafts ? drafts.get(id)?.rev ?? -1 : state.draftRevision; }
@@ -6125,6 +6135,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('kbd').addEventListener('pointerup',event=>{ if (event.pointerType !== 'mouse') thumbStrip?.resume(event); });
     $('kbd').addEventListener('click',event=>thumbStrip?.resume(event));
     $('kbd-hide').addEventListener('click',()=>$('draft').blur());
+    // 🎙 above ⌨ (dictation.js): this page's own microphone between two taps, no keyboard needed; the words go at the end
+    // of the draft the recording began on (addDictated). Its press, like ⌨'s, never takes the draft's focus.
+    if (globalThis.opcDictation && $('mic')) opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
+      insert:addDictated,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake});
+    else if ($('mic')) $('mic').hidden=true;
     // The target chip (renderTarget): Chat, or, in Chat while another session is viewed, the selected Manager's own conversation.
     $('target').addEventListener('click',()=>{ if (state.view !== 'chat') showPhoneView('chat'); else if (state.viewing) void leaveViewer(); });
     thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus

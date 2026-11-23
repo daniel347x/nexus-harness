@@ -208,6 +208,9 @@
               <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
               <!-- The box's reserved right column (the room it always keeps for the thumb strip): ⌨ with the keyboard down (the
                    caret at the end, then the keyboard), ⌄ with the keyboard up outside Chat (hide it). m.js wireThumbStrip. -->
+              <!-- 🎙 at the top of the same column (dictation.js, mounted by m.js): this page's own microphone between two taps, no
+                   keyboard needed; the words go at the very end of the draft the recording began on. -->
+              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-label="Dictate" title="Dictate">🎙</button>
               <button id="m-kbd" type="button" aria-label="Keyboard at the end" title="Keyboard at the end: the caret at the very end of this draft, then the keyboard">⌨</button>
               <button id="m-kbd-hide" type="button" aria-label="Hide keyboard" title="Hide the keyboard (dictation carries on)">⌄</button>
               <!-- The maximized text box's rounds pill (m.css shows it there only; m.js offerLatest paints it): its tap opens the rounds sheet. -->
@@ -364,6 +367,7 @@
   <script src="/model-picker.js"></script>
   <script src="/drafts.js"></script>
   <script src="/conversation-reader.js"></script>
+  <script src="/dictation.js"></script>
   <script src="/m.js"></script>
   <script src="/rounds-timing.js"></script>
   <script src="/claude-renewal.js"></script>

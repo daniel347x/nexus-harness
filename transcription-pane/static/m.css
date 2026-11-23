@@ -409,6 +409,18 @@ body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky
   font-size: 21px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 #m-kbd-hide { display: none; }
 body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-hide) { display: none; }
+/* 🎙 (dictation.js) at the top of the same column, above ⌨: this page's own microphone between two taps. Idle, it shows
+   where ⌨ does (keyboard down); recording, sending or holding a failed recording it shows everywhere, so it can always be
+   stopped or retried. Its face is the recording's only sign: red with the time, amber while the words come back, ↻. */
+#m-mic { position: absolute; z-index: 1; right: 6px; top: 3px; width: 40px; height: 33px; padding: 0; display: grid; place-items: center;
+  font-size: 18px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+  font-variant-numeric: tabular-nums; }
+body[data-thumb="on"] #m-mic[data-state="idle"], #m-composer.m-maximized-panel #m-mic[data-state="idle"] { display: none; }
+#m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; font-size: 13px; font-weight: 700; }
+#m-mic:is([data-state="starting"], [data-state="sending"]) { color: #ffd54f; border-color: #ffd54f; animation: m-mic-pulse .9s ease-in-out infinite alternate; }
+#m-mic[data-state="failed"] { color: #ff8a80; border-color: #ff8a80; font-size: 20px; }
+@keyframes m-mic-pulse { to { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { #m-mic { animation: none; } }
 /* Its text column is the same with the keyboard shell on or off: outside the shell its right padding holds the room
    the shell's strip takes (--m-shell-right less --m-page-right), so a tap that opens the keyboard never rewraps the
    text under the finger, whenever the browser places the caret. The maximized editor has its own margin instead. */
