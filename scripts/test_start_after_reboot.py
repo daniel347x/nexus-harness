@@ -62,11 +62,17 @@ elif name == 'bash':
     else: sys.exit(75)
 elif name == 'grep':
     sys.exit(0 if '"host_pid"' in sys.stdin.read() else 1)
+elif name == 'mkdir':
+    pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True)
+elif name == 'install':
+    assert args[:2] == ['-m', '600'], args
+    src, dst = pathlib.Path(args[2]), pathlib.Path(args[3])
+    dst.write_bytes(src.read_bytes()); dst.chmod(0o600)
 elif name not in ('sleep', 'rm'): sys.exit(76)
 '''
 
 
-def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None):
+def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None, pane_remote=None, live_remote=None):
     # Spaces, both quote characters and Unicode must remain one Windows -File argv.
     root = tmp_path / 'repos spaced \'single\' "double" α'
     scripts = root / 'opencode-companion/scripts'
@@ -83,11 +89,16 @@ def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None):
     leaf.parent.mkdir(parents=True)
     if legacy is not None:
         leaf.write_text(legacy)
+    if pane_remote is not None:  # the repository's canonical copy
+        (root / 'opencode-companion/config').mkdir(parents=True)
+        (root / 'opencode-companion/config/pane-remote.json').write_text(pane_remote)
+    if live_remote is not None:  # an existing live file, possibly edited
+        (leaf.parent / 'pane-remote.json').write_text(live_remote)
     stub = bin_dir / 'stub'
     stub.write_text(STUB.replace('PYTHON', sys.executable, 1))
     stub.chmod(0o700)
     for name in ('dirname', 'ip', 'awk', 'curl', 'seq', 'sleep', 'rm', 'bash', 'grep', 'wslpath',
-                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head', 'python3'):
+                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head', 'python3', 'mkdir', 'install'):
         if name != unavailable:
             (bin_dir / name).symlink_to(stub)
     unrelated = tmp_path / 'unrelated'
@@ -128,6 +139,26 @@ def test_already_listening_is_no_launch_not_selected_identity_proof(tmp_path):
     run, wire, _ = boot_fixture(tmp_path, 'INERT-DECOY', 'up')
     assert not any(name in ('pwsh.exe', 'cmd.exe', 'powershell.exe', 'wslpath', 'head') for name, args in wire)
     assert 'reachable' in run.stdout and 'selected commit' not in run.stdout
+    assert_later_components(wire)
+
+
+def test_phone_file_installed_from_the_repository_only_when_missing(tmp_path):
+    canonical = '{"origin": "https://example.invalid", "login": "someone@example.invalid"}\n'
+    run, wire, _ = boot_fixture(tmp_path, None, 'up', pane_remote=canonical)
+    live = tmp_path / 'home/.config/opencode-companion/pane-remote.json'
+    assert live.read_text() == canonical and (live.stat().st_mode & 0o777) == 0o600
+    assert 'installed pane-remote.json' in run.stdout
+    installs = [i for i, (name, _) in enumerate(wire) if name == 'install']
+    pane = next(i for i, (name, args) in enumerate(wire) if name == 'bash' and args[0].endswith('start.sh'))
+    assert len(installs) == 1 and installs[0] < pane  # before the App starts: it reads the file at start
+    assert_later_components(wire)
+
+
+def test_phone_file_never_overwrites_an_existing_one(tmp_path):
+    run, wire, _ = boot_fixture(tmp_path, None, 'up', pane_remote='{"repo": true}\n', live_remote='{"edited": true}\n')
+    live = tmp_path / 'home/.config/opencode-companion/pane-remote.json'
+    assert live.read_text() == '{"edited": true}\n'
+    assert not any(name in ('install', 'mkdir') for name, _ in wire) and 'installed pane-remote.json' not in run.stdout
     assert_later_components(wire)
 
 

@@ -1,0 +1,10 @@
+{
+  "origin": "https://workstation1.tailnet42a.ts.net",
+  "login": "user@example.invalid",
+  "cloudflare": {
+    "origin": "https://mgr.example-app.test",
+    "team_domain": "sample-access-b4192.cloudflareaccess.com",
+    "aud": "4a9e7c2d81f0b365e4c2a19d7b80f634c5e1a2b9d0f47816c3e2b5a9f0d41862",
+    "email": "user@example.invalid"
+  }
+}

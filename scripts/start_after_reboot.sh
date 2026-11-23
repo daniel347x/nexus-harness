@@ -6,6 +6,7 @@
 # The Windows Workflowy daemon uses the selected installation's maintained Start under pwsh when dark. Runs from any folder.
 # From PowerShell:
 #   wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/start_after_reboot.sh"
+# At Windows sign-in, by itself: the logon task scripts/windows/start_after_reboot_task.ps1 (-Install, -Enable).
 # Judges each server by its port, not its pid file: after a reboot a stale pid can belong to another process.
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,6 +48,15 @@ elif [ -n "$OPENCODE_BIN" ]; then
   if up 4096; then echo "OpenCode service: started (4096)"
   else echo "OpenCode service: still DOWN (4096) after '$OPENCODE_BIN service start'"; fi
 else echo "OpenCode service: DOWN (4096) and no opencode binary at ~/.opencode/bin or on PATH"; fi
+
+# The Manager App's remote-access policy (the phone's Tailscale and Cloudflare doors). Its canonical copy is this
+# repository's config/pane-remote.json; a lost WSL home deletes the live one. Install it only when missing, never
+# over an existing (possibly edited) file. The App reads it at start, so this runs before the App starts.
+PANE_REMOTE="$HOME/.config/opencode-companion/pane-remote.json"
+if [ ! -e "$PANE_REMOTE" ] && [ -f "$HERE/../config/pane-remote.json" ]; then
+  mkdir -p "$HOME/.config/opencode-companion" && install -m 600 "$HERE/../config/pane-remote.json" "$PANE_REMOTE" &&
+    echo "Phone access: installed pane-remote.json from the repository"
+fi
 
 if up 9911; then echo "Transcription pane: already up (9911)"
 else rm -f "$HOME/.local/state/opencode-companion/transcription-pane.pid"; bash "$HERE/../transcription-pane/start.sh"; fi
