@@ -22,7 +22,7 @@ _SHORT_QUERY = re.compile(r'[A-Za-z0-9_-]{16,}')
 # The native failure view waits for a key; finish this one-code exchange without retrying it.
 _SETUP_FAILURE = (b'Press Enter to retry, or any other key to cancel.', b'Press any key to close.')
 _SETUP_TOKEN = re.compile(
-    rb'Long-lived authentication token created successfully![ \t\r]*\n'
+    rb'Long-lived authentication token created(?: successfully!)?[ \t\r]*\n'  # 2.1.330 drops "successfully!"
     rb'\s*Your OAuth token \(valid for [^)\r\n]+\):[ \t\r]*\n'
     rb'\s*(sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]+)[ \t\r]*\n'
     rb'\s*Store this token securely\.'
