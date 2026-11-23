@@ -128,6 +128,19 @@ that never produced a transcript; a conversation archived from its transcript
 keeps its archived body when that transcript is gone. OpenCode history uses only
 `oc_client` GETs, unfiltered and paged oldest first; parked warm forks are archived too.
 
+### What History does not hold yet: `oc.sh uncaptured`
+
+A conversation exists only in its live store until the sweep archives it (24 hours
+idle), so losing that store loses it. `bash scripts/oc.sh uncaptured` lists those
+conversations, read-only, grouped by program: the usage ledger's sessions with no
+History row (`never`) or whose History copy is older than their last call by more
+than a minute (`stale`). `--scan PATH` (repeatable, with `--skip TEXT` and
+`--scan-newer WHEN`) adds OpenCode ids written in those files that neither database
+knows (`named`), dated by the creation time the id itself carries; after a loss this
+reaches past the ledger's last build. `--backend opencode|claude|all` (default
+`opencode`), `--since` / `--until`, `--json`. It opens both databases `mode=ro` and
+writes nothing. First used for the 2026-11-23 deletion of the WSL home.
+
 ## Trimming: archive first, Dan's switch
 
 `history prune --dry-run` prints a grouped account for Dan: the programs and
