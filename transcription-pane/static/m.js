@@ -6144,12 +6144,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('kbd').addEventListener('pointerup',event=>{ if (event.pointerType !== 'mouse') thumbStrip?.resume(event); });
     $('kbd').addEventListener('click',event=>thumbStrip?.resume(event));
     $('kbd-hide').addEventListener('click',()=>$('draft').blur());
-    // 🎙 above ⌨ (dictation.js): this page's own microphone, no keyboard needed; each tap while recording sends a chunk
-    // that lands, in order, at the end of the draft the recording began on and goes on to Refine (deliverDictated); a press
-    // and hold opens its finish menu (Finish · Finish and send: sendDictated). Its press, like ⌨'s, never takes the focus.
+    // 🎙, the big square beside the pills (dictation.js): this page's own microphone, no keyboard needed; each tap while
+    // recording sends a chunk that lands, in order, at the end of the draft the recording began on and goes on to Refine
+    // (deliverDictated); a press and hold opens its finish menu (Finish · Finish and send: sendDictated); ⏸ at the box's
+    // top right pauses. Its press, like ⌨'s, never takes the focus.
     if (globalThis.opcDictation && $('mic')) opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
       deliver:deliverDictated,send:sendDictated,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
-      ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),keep:$('mic-keep')}});
+      ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),keep:$('mic-keep')},
+      pauseButton:$('mic-pause')});
     else if ($('mic')) $('mic').hidden=true;
     // The target chip (renderTarget): Chat, or, in Chat while another session is viewed, the selected Manager's own conversation.
     $('target').addEventListener('click',()=>{ if (state.view !== 'chat') showPhoneView('chat'); else if (state.viewing) void leaveViewer(); });

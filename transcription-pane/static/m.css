@@ -413,11 +413,19 @@ body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-h
    a press and hold its finish menu (#m-mic-menu, RA&S's kind, above the box). Idle, it shows where ⌨ does (keyboard down);
    recording, finishing or holding a failed chunk it shows everywhere, so it can always be stopped or retried. Its face is
    the recording's only sign: red with the time since the last chunk, amber (…) while a finish waits, ↻. */
-#m-mic { position: absolute; z-index: 1; right: 6px; top: 3px; width: 40px; height: 33px; padding: 0; display: grid; place-items: center;
-  font-size: 18px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
-  font-variant-numeric: tabular-nums; }
-body[data-thumb="on"] #m-mic[data-state="idle"], #m-composer.m-maximized-panel #m-mic[data-state="idle"] { display: none; }
-#m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; font-size: 13px; font-weight: 700; }
+/* Leg 3: 🎙 is a big square beside the two rows above the box (the pills row and drafts.js's Delete / Restore row, which
+   give up their right side; the pills scroll sideways), as tall as both, so a thumb finds it without looking. */
+#m-pills-block { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; row-gap: 6px; align-items: center; }
+#m-pills-block > :not(#m-mic) { grid-column: 1; min-width: 0; }
+#m-mic { grid-column: 2; grid-row: 1 / span 2; align-self: start; position: relative; width: var(--m-mic-side, 86px); height: var(--m-mic-side, 86px);
+  padding: 0; display: grid; place-items: center; font-size: 34px; line-height: 1; border-radius: 14px; color: var(--dim);
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; font-variant-numeric: tabular-nums; }
+#m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; font-size: 22px; font-weight: 700; }
+#m-mic[data-state="paused"] { color: #fff; background: #455a64; border-color: #b0bec5; font-size: 30px; }
+/* ⏸ / ▶ where 🎙 sat, at the top of the box's reserved column, only while a recording is on (dictation.js sets hidden). */
+#m-mic-pause { position: absolute; z-index: 1; right: 6px; top: 3px; width: 40px; height: 33px; padding: 0; display: grid; place-items: center;
+  font-size: 18px; line-height: 1; border-radius: 9px; color: #fff; border-color: #b0bec5; background: #37474f;
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 #m-mic:is([data-state="starting"], [data-state="finishing"]) { color: #ffd54f; border-color: #ffd54f; animation: m-mic-pulse .9s ease-in-out infinite alternate; }
 /* Chunks still on their way (transcribing or waiting their turn for the draft and Refine): a small count on the button. */
 #m-mic[data-pending]::after { content: attr(data-pending); position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 3px;

@@ -5186,8 +5186,10 @@ resize brings it home, as the reply sheet follows the visual viewport (`homePin`
 the caret where it lands. **Keyboard-free dictation: 🎙** (2026-11-23), above ⌨ in the same column (idle, where ⌨
 shows; recording, sending or failed, in every state). Since that day Wispr Flow's keyboard records inside itself, so it
 hears nothing while it is hidden; 🎙 records through the page's own microphone instead, and the keyboard can stay down
-the whole time. Tap 🎙 and talk while you read and scroll any view; **each tap while it records sends a chunk** (all
-since the last tap) and keeps recording, the timer starting again. Chunks are transcribed side by side but reach the
+the whole time. 🎙 is a big square beside the two rows above the box (the pills and Delete / Restore, as tall as both).
+Tap it and talk while you read and scroll any view; **each tap while it records sends a chunk** (all since the last tap)
+and keeps recording, the timer starting again. **⏸** at the box's top right, while a recording is on, sends the chunk so
+far exactly as a tap does and pauses (the microphone stays held); ▶ or a tap on 🎙 resumes, and a hold still finishes. Chunks are transcribed side by side but reach the
 draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of the draft the
 recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine as a
 highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until that

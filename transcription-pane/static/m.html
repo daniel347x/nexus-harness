@@ -200,17 +200,22 @@
             <div id="m-older" class="older-manager" role="status" hidden><div class="older-words"><span class="older-line"></span><span class="older-note" hidden></span></div><button id="m-older-move" class="older-move" type="button" hidden></button></div>
             <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; m.js switches the box). At the row's right end
                  the selected Manager's chip (m.js renderTarget), outside Chat or while Chat shows another session: a tap goes to Chat. -->
-            <div id="m-chips-row">
-              <div id="m-drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
-              <button id="m-target" type="button" class="m-manager" hidden></button>
+            <!-- The pills row and drafts.js's Delete / Restore row (inserted right after #m-chips-row), with 🎙 beside them: one
+                 square as tall as both (dictation.js, mounted by m.js). Each tap while recording sends a chunk; a press and hold
+                 opens the finish menu (#m-mic-menu, over the box); ⏸ at the box's top right pauses. -->
+            <div id="m-pills-block">
+              <div id="m-chips-row">
+                <div id="m-drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
+                <button id="m-target" type="button" class="m-manager" hidden></button>
+              </div>
+              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" aria-controls="m-mic-menu" aria-label="Dictate" title="Dictate">🎙</button>
             </div>
             <div id="m-draft-row">
               <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
               <!-- The box's reserved right column (the room it always keeps for the thumb strip): ⌨ with the keyboard down (the
                    caret at the end, then the keyboard), ⌄ with the keyboard up outside Chat (hide it). m.js wireThumbStrip. -->
-              <!-- 🎙 at the top of the same column (dictation.js, mounted by m.js): this page's own microphone, no keyboard needed.
-                   Each tap while recording sends a chunk to the end of the draft, then to Refine; a press and hold opens the menu below. -->
-              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" aria-controls="m-mic-menu" aria-label="Dictate" title="Dictate">🎙</button>
+              <!-- ⏸ / ▶ at the top of the same column while a 🎙 recording is on (dictation.js): the chunk so far goes, recording waits. -->
+              <button id="m-mic-pause" type="button" hidden aria-label="Pause" title="Pause">⏸</button>
               <div id="m-mic-menu" role="menu" aria-label="Finish dictating" hidden>
                 <button id="m-mic-finish" type="button" role="menuitem">Finish<small>The last chunk goes in like the others; nothing is sent</small></button>
                 <button id="m-mic-finish-send" type="button" role="menuitem">Finish and send<small>The same, then Send once every chunk is in and refined</small></button>

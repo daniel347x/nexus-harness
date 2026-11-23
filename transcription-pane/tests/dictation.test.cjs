@@ -71,9 +71,9 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
   const ctx = vm.createContext({ performance: { now: () => clock }, document: doc, confirm: () => true, queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView,
     addEventListener() {} });
   vm.runInContext(src, ctx);
-  const b = element(), root = element('DIV'), finish = element(), send = element(), keep = element();
+  const b = element(), root = element('DIV'), finish = element(), send = element(), keep = element(), pause = element();
   root.kids = [finish, send, keep];
-  const recorder = ctx.opcDictation.create({ button: b, menu: { root, finish, send, keep },
+  const recorder = ctx.opcDictation.create({ button: b, menu: { root, finish, send, keep }, pauseButton: pause,
     notice: (text, error) => log.notes.push({ text, error }), draftId: () => r.draft,
     deliver: (text, id) => { log.delivers.push({ text, id, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
       return new Promise(done => timerApi.setTimeout(() => { log.inFlight--; done(typeof outcome === 'function' ? outcome(text) : outcome); }, deliverMs)); },
@@ -87,7 +87,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
         : Promise.resolve({ ok: reply.status < 400, status: reply.status, json: async () => reply.body });
       return reply.delay ? new Promise((res, rej) => timerApi.setTimeout(() => answer().then(res, rej), reply.delay)) : answer();
     } });
-  const r = { b, recorder, log, advance, doc, fire, menu: { root, finish, send, keep }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
+  const r = { b, pause, recorder, log, advance, doc, fire, menu: { root, finish, send, keep }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
     tap: async () => { b.fire('pointerdown'); b.fire('pointerup'); b.fire('click'); await settle(); },
     hold: async () => { b.fire('pointerdown'); await advance(600); b.fire('pointerup'); b.fire('click'); await settle(); },
     talk: n => r.node().say(Int16Array.from({ length: n }, (_, i) => i % 100)) };
@@ -245,6 +245,44 @@ test('a refused microphone says how to allow it; no sound at all records nothing
   m.b.fire('pointerdown', { pointerType: 'mouse' }); m.b.fire('pointerup', { pointerType: 'mouse' });
   assert.equal(m.recorder.state(), 'idle'); m.b.fire('click'); await settle();
   assert.equal(m.recorder.state(), 'recording');
+});
+
+test('⏸ sends the chunk so far as a tap does and rests the microphone; ▶ or a tap on the big button resumes; a hold while paused finishes', async () => {
+  const r = rig();
+  assert.equal(r.pause.hidden, true, 'no ⏸ until a recording is on');
+  await r.tap(); r.node().say({ rate: 16000 });
+  assert.equal(r.pause.hidden, false);
+  r.talk(16000);
+  r.pause.fire('pointerdown'); r.pause.fire('pointerup'); r.pause.fire('click'); await settle();
+  assert.equal(r.recorder.state(), 'paused');
+  assert.equal(r.log.fetches.length, 1, 'the chunk so far goes at the pause, exactly once');
+  assert.equal(r.node().sent.at(-1), 'pause');
+  assert.equal(r.b.textContent, '⏸'); assert.equal(r.pause.textContent, '▶');
+  assert.equal(r.log.tracks[0].stopped, false, 'the microphone stays held');
+  r.pause.fire('pointerdown'); r.pause.fire('pointerup'); r.pause.fire('click'); await settle();
+  assert.equal(r.recorder.state(), 'recording'); assert.equal(r.node().sent.at(-1), 'resume');
+  r.talk(16000); r.pause.fire('click'); await settle();
+  assert.equal(r.recorder.state(), 'paused'); assert.equal(r.log.fetches.length, 2);
+  await r.tap(); assert.equal(r.recorder.state(), 'recording', 'a tap on the big button resumes too');
+  await r.advance(1000); r.pause.fire('click'); await settle();
+  await r.hold(); assert.equal(r.menu.root.hidden, false, 'the finish menu opens while paused');
+  r.menu.finish.fire('click'); await r.advance(1000);
+  assert.equal(r.recorder.state(), 'idle'); assert.equal(r.pause.hidden, true);
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2']);
+});
+
+test('after Finish (nothing sent), a new recording takes only its new chunks: nothing earlier is sent or refined again', async () => {
+  const r = rig();
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.tap();
+  r.talk(16000); await r.hold(); r.menu.finish.fire('click'); await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2']);
+  await r.tap();  // record again, on the same held microphone
+  r.talk(16000); await r.hold(); r.menu.finish.fire('click'); await r.advance(1000);
+  assert.equal(r.log.fetches.length, 3, 'one new upload: the earlier chunks are not sent again');
+  assert.equal(header(r.log.fetches[2].init.body).size, 32000, 'only what the new recording heard');
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2', 'words 3'], 'one new delivery (append, then Refine of that chunk alone)');
+  assert.equal(r.log.sends.length, 0);
 });
 
 test('the worklet: 48 kHz stereo to 16 kHz mono PCM in quarter-second chunks, only between resume and pause, flushing at the cut', () => {
