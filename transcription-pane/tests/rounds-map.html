@@ -800,9 +800,28 @@
       JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow})===dhplace&&!badge.dataset.unseen&&rgb(dw,badge,'backgroundColor')===GREY);
     check('desktop 📦 previews: full History text has its true end, including exactly 2000 characters',
       dclip(dli('H01'))==='split'&&dend(dli('H01')).endsWith('H01 closing words.')&&dclip(dmine('H02'))==='split'&&dend(dmine('H02')).endsWith('H02 closing words.'));
-    dli('H01').querySelector('.round-jump').click();await until(()=>drow('H01 answer')&&!dapi.state.loading,'desktop History round jump');await sleep(80);
+    const h01Host=de('history-events'),h01Mounted=[...h01Host.children],h01Marks=RR.posts.length;
+    let h01Flash;
+    const h01Observer=new dw.MutationObserver(()=>{
+      const node=drow('H01 answer');
+      if(!h01Flash&&node?.classList.contains('reveal-flash')){
+        const box=v.getBoundingClientRect(),row=node.getBoundingClientRect();
+        h01Flash={node,top:row.top-box.top,visible:row.bottom>box.top&&row.top<box.bottom};
+      }
+    });
+    h01Observer.observe(h01Host,{subtree:true,attributes:true,attributeFilter:['class']});
+    try{dli('H01').querySelector('.round-jump').click();await until(()=>drow('H01 answer')&&!dapi.state.loading,'desktop History round jump');await sleep(80);}
+    finally{h01Observer.disconnect();}
     check('desktop 📦 jump: an outline round extends the same History run and flashes its own row',dpanel.hidden&&drow('H01 answer').classList.contains('reveal-flash')&&
       drow('Recovery answer')===historyTail&&dapi.state.rows.get(dapi.state.order[0]).seq<=h01.seq);
+    const h01Node=drow('H01 answer'),h01Box=h01Node.getBoundingClientRect(),h01Viewport=v.getBoundingClientRect(),
+      h01Model=dapi.conversationSnapshot(),h01Order=[...h01Host.children],h01Indices=h01Mounted.map(n=>h01Order.indexOf(n));
+    check('desktop 📦 H01: the exact reply stays at its first flash placement, paused, with the mounted run and no new marks',
+      h01Flash?.node===h01Node&&h01Flash.visible&&h01Box.bottom>h01Viewport.top&&h01Box.top<h01Viewport.bottom&&
+      Math.abs(h01Flash.top-(h01Box.top-h01Viewport.top))<=2&&
+      h01Model.rowsById.get('r-5')?.event.uuid==='u-5'&&dapi.state.rows.get('r-5')?.node===h01Node&&
+      !h01Model.follow.on&&h01Model.reading?.rowId==='r-5'&&h01Model.reading.edgeAffinity!=='end'&&
+      h01Mounted.every(n=>n.isConnected)&&h01Indices.every((at,i)=>at>=0&&(!i||at>h01Indices[i-1]))&&RR.posts.length===h01Marks);
     await dapi.browse({storeRef:'history',backend:'history',key:ockey,archivedBackend:'opencode',id:'ses_archived00001',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived OpenCode',source:'opencode',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
     await until(()=>dapi.state.session?.key===ockey&&!dapi.state.loading&&drow('OClast answer'),'desktop OpenCode History');await sleep(40);

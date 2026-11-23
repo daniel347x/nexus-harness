@@ -73,7 +73,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Viewer and Programs adapter: injects desktop transport and geometry into the shared model and paints its patches. Programs and Rounds stay in the shell; the model owns the reads and exact destination of deliberate jumps.,
+    //   comment=Viewer and Programs adapter: injects desktop transport and geometry into the shared model and paints its patches. Programs, Rounds and owned scroll writes stay in the shell; the model owns the reads and exact destination of deliberate jumps.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -122,6 +122,7 @@
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     const views=new Map(), rowIdsByNode=new WeakMap(), readingGeometry=new WeakMap();
+    let pendingReadingWrite=null;
     const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
     const model=createConversation({reader:pageReader,limits,clock:{now:()=>Date.now()},
       schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
@@ -2422,9 +2423,9 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history. A miss can ask the model for earlier room to centre the exact painted row or call under the same intent. Only a current landing scrolls and flashes; read-only opens keep Send and drafts untouched.,
+    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history. A miss can ask the model for earlier room to centre the exact painted row or call under the same intent. Only a current landing owns the scroll and flashes; read-only opens keep Send and drafts untouched.,
     // ]
-    async function showTurn(turn, intent=model.beginNavigation()) {
+    async function showTurn(turn, intent=beginReadingNavigation()) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
       const key=typeof turn.key==='string'?turn.key:null,readOnly=!!turn.readOnly;
       const current=()=>model.isCurrentNavigation(intent);
@@ -2461,7 +2462,7 @@
         }
         // browse installs the binding synchronously. Its close invalidates the old
         // binding's intent; continue on the one we just opened, not a later choice.
-        intent=model.beginNavigation();
+        intent=beginReadingNavigation();
         await opening;
         if(!current() || !sameView())return false;
       }
@@ -2500,8 +2501,9 @@
         else notice('That turn is not in this conversation any more.',true);
         return false;
       }
-      viewport.scrollTop=placement(target).top;
-      rememberReading({landed:true});
+      const requested=placement(target).top;
+      viewport.scrollTop=requested;
+      rememberReading({landed:true,requested,intent});
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
       return true;
@@ -2558,10 +2560,10 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show a resident starred item without a history read. Otherwise discover live and History copies and resolve its position in the chosen reader before delegating to showTurn. A forget tombstone never opens live. Only the current intent opens or lands; Send and drafts stay untouched.,
+    //   comment=Show a resident starred item without a history read. Retire the prior scroll witness at a new Show intent, then resolve the exact position in the chosen reader if needed and delegate to showTurn. A forget tombstone never opens live; Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
-      let intent=model.beginNavigation();
+      let intent=beginReadingNavigation();
       const current=()=>model.isCurrentNavigation(intent),resident=model.lookupItem(key);
       if(resident && state.session) {
         showPane('conversation');
@@ -2589,7 +2591,7 @@
         // A host and its native transcript have the same conversation key but different addresses and row numbers.
         if(JSON.stringify(readerOf(state.session || {},state.scope))!==address){
           const opening=browse(session,scope,null,{readOnly:true});
-          intent=model.beginNavigation();
+          intent=beginReadingNavigation();
           await opening;
         }
         if(!current())return false;
@@ -4777,7 +4779,7 @@
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
-      state.readingWidth=0;state.readingOwnTop=null; // model.close already discarded the old reading point
+      state.readingWidth=0;state.readingOwnTop=null;pendingReadingWrite=null; // model.close already discarded the old reading point
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     // @beacon[
@@ -5227,14 +5229,24 @@
       for(const key of snapshot().order){const row=rowView(key);if(row && !row.node.hidden && row.node.getBoundingClientRect().bottom>top)return {key,y:row.node.getBoundingClientRect().top};}
       return null;
     }
-    function restoreAnchor(saved) {
+    function beginReadingNavigation() {
+      pendingReadingWrite=null;
+      return model.beginNavigation();
+    }
+    function recordReadingWrite(viewport,requested,intent) {
+      const {viewId,modelId,bindingRevision,epoch}=snapshot();
+      const top=viewport.scrollTop, maximum=Math.max(0,viewport.scrollHeight-viewport.clientHeight);
+      state.readingOwnTop=top;
+      pendingReadingWrite={viewId,modelId,bindingRevision,epoch,intent,requested,top,maximum};
+    }
+    function restoreAnchor(saved,intent) {
       const row=saved&&rowView(saved.key);
       if(!row)return;
       const viewport=$('history-viewport'), before=viewport.scrollTop;
-      viewport.scrollTop=before+(row.node.getBoundingClientRect().top-saved.y);
-      const after=viewport.scrollTop;
+      const requested=before+(row.node.getBoundingClientRect().top-saved.y);
+      viewport.scrollTop=requested;
       // Keeping a row in place is our scroll, not a request to resume Following.
-      if(after!==before)state.readingOwnTop=after;
+      if(viewport.scrollTop!==before)recordReadingWrite(viewport,requested,intent);
     }
     // @beacon[
     //   id=opc-pane@readingPoint,
@@ -5262,9 +5274,9 @@
     // Remembered while the conversation is on screen (a hidden one keeps the last for when it shows again).
     // A deliberate landing owns the current layout now, before a queued scroll event or resize callback can restore
     // the previous place. As with restoreReading, its scroll is ours, not an invitation to follow or load an edge page.
-    function rememberReading({landed=false}={}) {
+    function rememberReading({landed=false,requested,intent}={}) {
       const v=$('history-viewport');
-      if(landed){model.rememberReading(null);state.readingWidth=v.clientHeight?v.clientWidth:0;state.readingOwnTop=v.scrollTop;}
+      if(landed){model.rememberReading(null);state.readingWidth=v.clientHeight?v.clientWidth:0;recordReadingWrite(v,requested,intent);}
       if(v.clientHeight) {
         const sample=readingPoint();
         if(sample)readingGeometry.set(sample.point,sample.geometry);
@@ -5276,14 +5288,16 @@
     function restoreReading() {
       const v=$('history-viewport'),point=snapshot().reading,saved=readingGeometry.get(point);
       if(!saved)return false;
-      if(saved.end)v.scrollTop=v.scrollHeight;
+      let requested;
+      if(saved.end)v.scrollTop=requested=v.scrollHeight;
       else {
         const hold=saved.holds.find(h=>h.node.isConnected && h.node.getBoundingClientRect().height);
         if(!hold)return false;
         const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height-viewMiddle(v));
-        if(move)v.scrollTop+=move;
+        requested=v.scrollTop+move;
+        if(move)v.scrollTop=requested;
       }
-      state.readingOwnTop=v.scrollTop;  // also unmoved: the browser's clamp may have got there first, its scroll event still to come
+      recordReadingWrite(v,requested); // also unmoved: the browser's clamp may have got there first
       return true;
     }
     // The ResizeObserver's half: a new width puts the place back, anything else (rows growing, a new height) only remembers it.
@@ -5293,25 +5307,33 @@
       state.readingWidth=width;
       if(width && !(moved && !state.follow && restoreReading()))rememberReading();
     }
-    // The scroll listener's half: false for a scroll that says nothing about Dan's reading, the restore's own write or a layout
-    // the observer has not seen yet (the browser clamping a shrunken scroller), which must not replace the memory the observer
-    // is about to use, resume Following or load a page.
+    // Keep the numeric marker's tolerance. A mismatch needs a current write whose resulting top
+    // was clipped by a lower maximum, not merely a recent input or a position near the end.
     function readingScrolled() {
-      const v=$('history-viewport'),own=state.readingOwnTop!==null && Math.abs(v.scrollTop-state.readingOwnTop)<1;
-      state.readingOwnTop=null;
-      if(own || v.clientWidth!==state.readingWidth)return false;
+      const v=$('history-viewport'),top=v.scrollTop,markerMatch=state.readingOwnTop!==null && Math.abs(top-state.readingOwnTop)<1;
+      const pending=pendingReadingWrite;
+      state.readingOwnTop=null;pendingReadingWrite=null;
+      if(markerMatch || v.clientWidth!==state.readingWidth)return false;
+      if(pending){
+        const {viewId,modelId,bindingRevision,epoch}=snapshot(), maximum=Math.max(0,v.scrollHeight-v.clientHeight);
+        if(pending.viewId===viewId && pending.modelId===modelId && pending.bindingRevision===bindingRevision &&
+          pending.epoch===epoch && (!pending.intent || model.isCurrentNavigation(pending.intent)) &&
+          top===maximum && maximum<pending.maximum && maximum<pending.top && maximum<pending.requested)return false;
+      }
       rememberReading();return true;
     }
     // @beacon[
     //   id=opc-pane@desktopJumpToProse,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=Aligns the resident message prose on a double tap or the assistant card on a third tap to the visible top. Uses the ordinary Following check and replaces the width anchor without reading a page or toggling the message.,
+    //   comment=Aligns the resident message prose on a double tap or the assistant card on a third tap to the visible top. Uses the ordinary Following check and records the resulting own scroll and width anchor without reading a page or toggling the message.,
     // ]
     function jumpToProse(target) {
       const v=$('history-viewport'),from=v.scrollTop;
-      v.scrollTop=Math.round(from+target.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientTop);
-      if(v.scrollTop!==from){followReadingScroll();rememberReading({landed:true});}
+      const requested=Math.round(from+target.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientTop);
+      v.scrollTop=requested;
+      const placed=v.scrollTop;
+      if(placed!==from){followReadingScroll();rememberReading({landed:true,requested:v.scrollTop===placed?requested:v.scrollHeight});}
     }
     // The Following policy of an ordinary reading scroll, shared with the message-start landing.
     function followReadingScroll() {
@@ -5321,7 +5343,7 @@
       else if(!state.follow && state.followPaused && at && snapshot().coverage.atEnd)setFollow(true,{byScroll:true});
     }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
-    function stickToLatest() {const v=$('history-viewport');v.scrollTop=v.scrollHeight;}
+    function stickToLatest() {const v=$('history-viewport'),requested=v.scrollHeight;v.scrollTop=requested;return requested;}
     // The one follow invariant: "Following" lit means pinned to the last pixel. Every path that
     // grows the view pins directly; this check also runs on a clock and after every poll, so
     // a growth path nobody thought of can lag by at most a second, never stay unpinned.
@@ -5354,11 +5376,11 @@
     //   id=opc-pane@setClaudeFollow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Follow on delegates to Latest; only reaching that end switches it on. Off keeps the reading place. Scroll and selection retain their existing pause and resume behavior. Following never writes round reads.,
+    //   comment=Follow on delegates to Latest; only reaching that end switches it on. Deliberate Off retires the previous navigation and scroll witness but keeps the reading place. Scroll and selection retain their pause and resume behavior; Following never writes round reads.,
     // ]
     function setFollow(on,{byScroll=false}={}) {
       if(on && !byScroll && state.session)return latest();
-      if(!byScroll)model.beginNavigation();
+      if(!byScroll)beginReadingNavigation();
       model.setFollow(on,!on && byScroll);
       if(on){state.newCount=0;stickToLatest();}
       ribbon();
@@ -5708,9 +5730,10 @@
         else if(direction>0 && y>LAND+4 && !stuck){target=row;break;}}
       if(!target)return false;
       if(state.follow)setFollow(false,{byScroll:true});
-      viewport.scrollTop+=target.node.getBoundingClientRect().top-top-LAND;
+      const requested=viewport.scrollTop+(target.node.getBoundingClientRect().top-top-LAND);
+      viewport.scrollTop=requested;
       state.lastJump={kind,direction,key:target.key,y:target.node.getBoundingClientRect().top-top};
-      rememberReading({landed:true});
+      rememberReading({landed:true,requested});
       return true;
     }
     function contains(node,child) { for(let at=child;at;at=at.parentNode)if(at===node)return true;return false; }
@@ -6433,7 +6456,7 @@
         if(!flat)ingestActivity(data);
         state.indexLimit=data.indexLimit && typeof data.indexLimit==='object'?data.indexLimit:null;
     }
-    function presentRun({mode,epoch,head=[],tail=[],paint,rebound=[],remove,anchorAction,phase}) {
+    function presentRun({mode,epoch,head=[],tail=[],paint,rebound=[],remove,anchorAction,navIntent,phase}) {
       for(const {rowId} of remove) {views.get(rowId)?.node.remove();views.delete(rowId);}
       if(phase==='close')return;
       const host=$('history-events');
@@ -6449,7 +6472,7 @@
       for(const key of tail){const row=mount(key);host.append(row.node);touched.push(row);}
       classify();if(phase==='rows')renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=tail.length;
-      if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor);
+      if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor,navIntent);
       trackRows(above,false);
       const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
       mark();controls();
@@ -6509,14 +6532,15 @@
     //   id=opc-pane@desktopLatest,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=Latest and Following delegate the drain and follow decision to the model. The host pins only a current successful landing and keeps the reading place when that drain fails.,
+    //   comment=Latest and Following delegate the drain and follow decision to the model. A deliberate Latest retires the previous scroll witness. The host records its own pin only on a current successful landing and keeps the reading place when the drain fails.,
     // ]
     async function latest({automatic=false}={}) {
       if(state.resync)return; // the resync brings the window back first; Following then pages on
+      if(!automatic)pendingReadingWrite=null;
       const result=await model.latest(undefined,{automatic,active:()=>!state.blocked && (!automatic || state.follow),onStalled:navigationStalled});
       if(result.outcome!=='landed' || !model.isCurrentNavigation(result.navIntent))return result;
       state.newCount=0;
-      stickToLatest();rememberReading({landed:true});ribbon();
+      rememberReading({landed:true,requested:stickToLatest(),intent:result.navIntent});ribbon();
       $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');
       return result;
     }
@@ -6542,11 +6566,11 @@
     //   id=opc-pane@navigateHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ribbon keeps its ordered click queue. A view or a deliberate non-queued jump cancels the departed queue; the model owns all page traversal.,
+    //   comment=The ribbon keeps its ordered click queue and retires the old scroll witness when the queue starts a new intent. A view or a deliberate non-queued jump cancels the departed queue; the model owns all page traversal.,
     // ]
     function navigate(task) {
       if(!state.session || state.navPending>=NAV_QUEUE)return state.navQueue;
-      if(!model.isCurrentNavigation(ribbonIntent))ribbonIntent=model.beginNavigation();
+      if(!model.isCurrentNavigation(ribbonIntent))ribbonIntent=beginReadingNavigation();
       const intent=ribbonIntent;state.navPending++;
       state.navQueue=state.navQueue.then(async()=>{if(model.isCurrentNavigation(intent))await task(intent);})
         .catch(e=>globalThis.console?.warn?.('History navigation: '+e.message)).finally(()=>{state.navPending--;});
@@ -6556,13 +6580,16 @@
     //   id=opc-pane@ribbonJump,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=Supplies the ribbon's existing visible-message geometry to the shared edge walk. One queued move stops at the next matching message or when its edge cannot advance.,
+    //   comment=Supplies the ribbon's existing visible-message geometry to the shared edge walk. One queued move stops at the next matching message and uses its own scroll under that intent, or stops when its edge cannot advance.,
     // ]
-    async function jumpLoading(kind,direction,intent=model.beginNavigation()) {
+    async function jumpLoading(kind,direction,intent=beginReadingNavigation()) {
       let landed=false;
       const options={navIntent:intent,active:()=>model.isCurrentNavigation(intent) && !state.blocked,
         onStalled:navigationStalled,until:()=>{
-          if(jump(kind,direction))return landed=true;
+          if(jump(kind,direction)){
+            pendingReadingWrite.intent=intent; // jump just recorded this landing synchronously
+            return landed=true;
+          }
           if(direction<0 && state.follow)setFollow(false,{byScroll:true});
           return false;
         }};
@@ -6573,17 +6600,18 @@
     //   id=opc-pane@toFirst,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=First delegates the bridge to row zero to the model. It places the viewport at the first prompt and replaces the resize anchor only on a current landing; it never reopens the loaded conversation.,
+    //   comment=First delegates the bridge to row zero to the model. Only a current landing places the viewport at the first prompt with its own scroll and replaces the resize anchor; it never reopens the loaded conversation.,
     // ]
-    async function toFirst(intent=model.beginNavigation()) {
+    async function toFirst(intent=beginReadingNavigation()) {
       const result=await model.first(intent,{active:()=>!state.blocked,onStalled:navigationStalled});
       if(result.outcome!=='landed' || !model.isCurrentNavigation(intent))return result;
       // Land on the conversation's first message (Dan's, or a subagent's prompt), else the very top.
       const first=snapshot().order.map(rowView).find(row=>row?.node.classList.contains('turn-user'));
       const viewport=$('history-viewport');
-      viewport.scrollTop=first?viewport.scrollTop+first.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-LAND:0;
+      const requested=first?viewport.scrollTop+first.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-LAND:0;
+      viewport.scrollTop=requested;
       state.lastJump=first?{kind:'turn-user',direction:-1,key:first.key,y:LAND}:null;
-      rememberReading({landed:true});ribbon();
+      rememberReading({landed:true,requested,intent});ribbon();
       return result;
     }
     // Scrolling near either end loads the next batch that way (one at a time).
@@ -6857,7 +6885,7 @@
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. The two floating pills share Rounds and differ only in the chosen filter and initial placement; assistant message taps share the reading scroll.,
+    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
     // ]
     function wire() {
       programsShown();
@@ -7018,7 +7046,7 @@
       if($('nav-start'))$('nav-start').onclick=()=>void navigate(toFirst);
       // Only a deliberate user scroll (wheel, touch, keys, scrollbar drag) pauses or resumes
       // following; the viewer's own scroll writes never do.
-      const viewport=$('history-viewport'),intent=()=>{state.scrollIntent=Date.now();};
+      const viewport=$('history-viewport'),intent=()=>{pendingReadingWrite=null;state.scrollIntent=Date.now();};
       viewport.addEventListener?.('wheel',intent,{passive:true});viewport.addEventListener?.('touchmove',intent,{passive:true});
       viewport.addEventListener?.('pointerdown',intent);viewport.addEventListener?.('keydown',e=>{if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))intent();});
       globalThis.opcSeenLatest?.wireMessageDoubleTap?.(viewport,'.history-event','.event-prose',jumpToProse,
