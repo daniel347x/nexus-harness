@@ -33,11 +33,13 @@
     // Thirty starred messages of this conversation, tall enough that the pane's list scrolls.
     for(let n=0;n<30;n++)inert.stars[starKey(n)]={session:SK,seq:n,pinned_at:1761869000-n,time:1761860000+n,kind:'message',role:'assistant',excerpt:('Saved entry '+n+'. ').repeat(20),label:{title:'Fixture Manager',role:'Manager',program:'ABC123'}};
     const page=env({...t,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready',owner:'live'}});
+    let missingPage=null; // used only by the failed Show arm
     inert.transport=async(url,opts)=>{
       inert.requests.push([url,opts?.body]);let d;
       if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
       else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
-      else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=page;
+      else if(url.startsWith('/api/claude/events'))d=missingPage??page;
+      else if(url.startsWith('/api/claude/target'))d=page;
       else if(url==='/api/tool-selection')d={epoch:'mail',revision:0,selection:null};
       else if(url==='/api/claude/launch-defaults')d=env({name:'Manager-Session-185',model:'claude-opus-5-5',effort:'xhigh'});
       else if(url==='/api/claude/first-messages')d=env({manager:'Hello, Manager-Session-{N}.',subSession:'Sub-session {N}-{letter}.'});
@@ -325,12 +327,65 @@
     check('Show in conversation with ★ Starred in front lands in the conversation pane (pressed, remembered), the exact row flashed, ★ Starred still on screen with its entry open',visible().conversation&&visible().stars&&
       pressed().join()==='conversation,stars'&&!JSON.parse(inert.stores.editor.get('pane_hidden_panes_v1')).includes('conversation')&&
       /fixture prose 5/.test(he('history-events').querySelector('.reveal-flash').textContent)&&entry(5)?.dataset.open==='true');
+    const flashNodes=()=>[...he('history-events').querySelectorAll('.reveal-flash')];
+    const exact=fxApi.conversationSnapshot().rowsById.get('r5'),flashed=flashNodes();
+    check('successful Show flashes only the exact saved row',
+      exact?.event.uuid==='uuid-5'&&exact.event.star?.key===starKey(5)&&flashed.length===1&&flashed[0]===fxApi.state.rows.get('r5')?.node);
     // A failed Show with Programs hidden is still said, where it is seen.
+    const replacement={seq:6,recordRef:'replacement-r6',uuid:'replacement-uuid-6',kind:'assistant',status:'stored',text:'A different fixture row at position six.',calls:[]};
+    missingPage={...page,events:events.map(e=>e.seq===6?replacement:e)};
     inert.gone.add(starKey(6));
-    entry(6).querySelector('.opc-stars-head').click();await until(()=>entry(6)?.querySelector('.opc-stars-show'),'the entry that is gone');
-    entry(6).querySelector('.opc-stars-show').click();await until(()=>/not in this conversation any more/.test(he('sessions-notice')?.textContent||''),'the failed Show\'s line');
-    check('a Show that cannot land says so on the frame\'s own line under the list (no floating toast; Dan, 2026-11-21), with Programs hidden',shown(he('sessions-notice'))&&!hd.querySelector('.opc-star-note'));
-    inert.gone.clear();
+    try{
+      // browse closes the old run before loading the variant: a resident stamped row would bypass the miss.
+      await fxApi.browse(session,null,null,{readOnly:true});
+      await until(()=>{
+        const m=fxApi.conversationSnapshot();
+        return m.rowsById.get(replacement.recordRef)?.event.uuid===replacement.uuid&&!m.rowsById.has('r6');
+      },'the reopened missing-item view');
+      viewport.scrollTop=120;await sleep(40);
+      entry(6).querySelector('.opc-stars-head').click();await until(()=>entry(6)?.querySelector('.opc-stars-show'),'the entry that is gone');
+      const showState=()=>{
+        const m=fxApi.conversationSnapshot(),editor=w.fixture.api.state;
+        return {nodes:[...he('history-events').children],flashes:flashNodes(),
+          panes:JSON.stringify([visible(),pressed(),inert.stores.editor.get('pane_hidden_panes_v1'),
+            inert.stores.editor.get('pane_stars_pane_v1'),inert.stores.editor.get('pane_view_pane_v1'),inert.viewSrcs]),
+          frame:inner.contentWindow,run:JSON.stringify([m.order,m.coverage]),
+          binding:JSON.stringify([m.modelId,m.viewId,m.bindingRevision,m.binding,m.epoch]),
+          reading:JSON.stringify([m.follow,m.reading,viewport.scrollTop]),
+          draft:box.value,target:JSON.stringify([editor.backend,editor.targetRevision,editor.claudeTarget,el('send-btn').disabled]),
+          saved:JSON.stringify(inert.stars[starKey(6)])};
+      };
+      const text='That starred item is not in this conversation any more; its saved copy stays in the ★ list.';
+      const line=he('star-notice'),before=showState(),newFlashes=[];
+      const observer=new hw.MutationObserver(records=>{
+        for(const r of records)if(r.target.classList.contains('reveal-flash')||
+          r.oldValue?.split(/\s+/).includes('reveal-flash'))newFlashes.push(r.target);
+      });
+      observer.observe(he('history-events'),{subtree:true,attributes:true,attributeFilter:['class'],attributeOldValue:true});
+      try{
+        entry(6).querySelector('.opc-stars-show').click();
+        await until(()=>line?.textContent===text,'the failed Show\'s line');
+      }finally{observer.disconnect();}
+      const after=showState(),panel=he('stars-pane'),rect=line.getBoundingClientRect(),clip=panel.getBoundingClientRect();
+      let visibleAncestors=true;
+      for(let n=line;n;n=n.parentElement){
+        const style=hw.getComputedStyle(n);
+        if(n.hidden||style.display==='none'||style.visibility!=='visible'||Number(style.opacity)===0)visibleAncestors=false;
+      }
+      check('a Show that cannot land says so on the frame\'s own line under the list (no floating toast; Dan, 2026-11-21), with Programs hidden',
+        !visible().sidebar&&line.textContent===text&&line.parentElement===panel&&line.previousElementSibling===he('stars-list')&&
+        line.getAttribute('role')==='status'&&shown(line)&&visibleAncestors&&rect.height>0&&
+        rect.top>=Math.max(0,clip.top)&&rect.left>=Math.max(0,clip.left)&&rect.right<=Math.min(hw.innerWidth,clip.right)&&
+        rect.bottom<=Math.min(hw.innerHeight,clip.bottom)&&line.scrollWidth<=line.clientWidth&&line.scrollHeight<=line.clientHeight&&
+        !hd.querySelector('.opc-star-note'));
+      check('failed Show keeps the pane choices, exact run, binding, reading point, draft and Send target without a new flash',
+        !newFlashes.length&&before.flashes.length===after.flashes.length&&before.flashes.every((n,i)=>n===after.flashes[i])&&
+        before.nodes.length===after.nodes.length&&before.nodes.every((n,i)=>n.isConnected&&n===after.nodes[i])&&
+        ['panes','frame','run','binding','reading','draft','target','saved'].every(k=>before[k]===after[k])&&
+        !!before.saved&&entry(6)?.dataset.open==='true');
+    }finally{missingPage=null;inert.gone.delete(starKey(6));}
+    await fxApi.browse(session,null,null,{readOnly:true});
+    await until(()=>fxApi.conversationSnapshot().rowsById.get('r6')?.event.star?.key===starKey(6),'the original fixture view restored');
 
     // The large reader sits over the whole sessions page, not squeezed into the column.
     await setHidden(['dictation','tool','view'],true);

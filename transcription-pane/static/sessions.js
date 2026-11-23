@@ -2423,7 +2423,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history. A miss can ask the model for earlier room to centre the exact painted row or call under the same intent. Only a current landing owns the scroll and flashes; read-only opens keep Send and drafts untouched.,
+    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history; a cold exact target can ask for earlier room under the same intent. Only a current landing scrolls and flashes. A keyed miss reports under the Starred list and a keyed landing clears that line; read-only opens keep Send and drafts untouched.,
     // ]
     async function showTurn(turn, intent=beginReadingNavigation()) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -2506,6 +2506,7 @@
       rememberReading({landed:true,requested,intent});
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
+      if(key)starNotice('');
       return true;
     }
     // ---- ★ Starred (item-stars.js): the conversation's canonical session key (starKey's grammar without 'session:', an
@@ -2554,13 +2555,16 @@
       starsChanged();
       return opcItemStars.aimList({scope,kind});
     }
-    // What a ★ list jump could not do, said under the list's controls (with Programs hidden, the status line sees it too).
-    function starNotice(text) { notice(text,true); }
+    // Show feedback belongs to the Starred list even while Programs is hidden.
+    function starNotice(text) {
+      const line=$('star-notice');if(!line)return;
+      line.textContent=text;line.hidden=!text;
+    }
     // @beacon[
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show a resident starred item without a history read. Retire the prior scroll witness at a new Show intent, then resolve the exact position in the chosen reader if needed and delegate to showTurn. A forget tombstone never opens live; Send and drafts stay untouched.,
+    //   comment=Show a resident starred item without a history read. Retire the prior scroll witness at a new intent, resolve the exact position if needed and delegate to showTurn. Failure reports under the Starred list; a forget tombstone never opens live and Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
       let intent=beginReadingNavigation();
