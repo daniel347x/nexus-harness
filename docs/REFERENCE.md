@@ -841,7 +841,9 @@ including this turn's reading. It retains the native agent, model, thinking leve
 `--variant V` changes only the fork's level. A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
 Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
 refuses it. A Claude self-fork also takes `--login parent|default|LABEL`: parent (default) keeps the
-Manager's recorded login for the same model with a recorded weekly meter below 90% and at most 2 hours
+Manager's recorded login (matched by identity) and its credential route, monthly sign-in or annual token (the
+two render different request bytes, so the other route starts cold), for the same model with a recorded weekly
+meter below 90% and at most 2 hours
 old; otherwise it takes the new-work default, printing one reason line. default or an enrolled,
 logged-in label overrides this fork only. Ended Manager forks keep their own login under the same room
 rule; fresh seats, helpers, Conductors, non-fork resumes and programs a forklift launches still use the

@@ -1017,12 +1017,19 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
 # ------------------------------------------------------------------------------------ wait / info
 
 def fork_login_line(record: dict) -> str | None:
-    """The fork-only, generation-owned choice; never infer a process account from today's selector."""
+    """The fork-only, generation-owned choice; never infer a process account from today's selector.
+
+    A kept parent login also names the parent's credential route the fork took (its monthly sign-in or its
+    annual token: the two start each other cold) and any relabel since the parent's launch."""
     decision = record.get('fork_login')
     if not isinstance(decision, dict):
         return None
+    route = {'stored_oauth': ' · on its monthly sign-in, as the parent runs',
+             'annual_oauth': ' · on its annual token, as the parent runs'}.get(decision.get('route'), '')
+    relabel = (f" · the parent's login, labelled {decision['relabelled_from']} at its launch"
+               if decision.get('relabelled_from') else '')
     return (f"🔑 fork login: {(record.get('account') or {}).get('label') or decision.get('label') or 'unknown'} · "
-            f"{decision.get('source') or 'default'}: {decision.get('reason') or 'recorded fork choice'}")
+            f"{decision.get('source') or 'default'}: {decision.get('reason') or 'recorded fork choice'}{route}{relabel}")
 
 
 def fork_notice_line(record: dict) -> str | None:

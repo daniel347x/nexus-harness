@@ -610,10 +610,19 @@ def _weekly_reading(account, now):
 #   id=opc@capture_fork_account,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture a Manager fork or its resume on its recorded account for the same model with fresh weekly room; otherwise use the captured default. Annual routing needs no monthly sign-in. Explicit overrides still use the enrolled resolver and never change selection.,
+#   comment=Capture a Manager fork or its resume on its parent's login, matched by identity so a relabel keeps it, and on the parent's own credential route (monthly sign-in or annual token: the two render different request bytes, so the other route starts cold), for the same model with fresh weekly room and a monthly sign-in that still admits new work; otherwise use the captured default. Explicit overrides still use the enrolled resolver and never change selection.,
 # ]
 def capture_fork_account(record, model, *, login='parent', root=None, for_launch=False):
-    """One fork-only account decision; explicit labels retain ordinary quota admission."""
+    """One fork-only account decision; explicit labels retain ordinary quota admission.
+
+    A kept parent login is recognised by its identity: a label renamed since the parent's launch
+    (``default`` → ``personal`` on enrollment) still matches, provided the new label is enrolled.
+    The decision also carries ``route``, the parent generation's own credential mode, which the
+    launch uses instead of the label's usual route: Claude Code renders one login's monthly sign-in
+    and its annual token as different request bytes, so a fork on the other route reads none of the
+    parent's prompt cache. A parent without a recorded route keeps the label's usual route. A monthly
+    sign-in the launch would refuse (inside its end window, or ended) is not kept: a cold fork on the
+    default beats a refused one."""
     from .controls import compare_model
     default = capture_selection(root=root, for_launch=for_launch)
     decision = {'requested': login, 'source': 'default', 'reason': 'explicit default'}
@@ -628,20 +637,37 @@ def capture_fork_account(record, model, *, login='parent', root=None, for_launch
             decision['reason'] = 'model differs or is unknown; no same-model cache benefit'
         else:
             previous = record.get('account') or {}
+            route = (record.get('credential_binding') or {}).get('mode')
+            route = route if route in (STORED_OAUTH, ANNUAL_OAUTH) else None
             try:
                 registry = _read(registry_path())
-                annual = for_launch and previous.get('label') in registry.get('emails', {})
+                labels = registry.get('emails', {})
+                annual = for_launch and (route == ANNUAL_OAUTH or (route is None and previous.get('label') in labels))
                 directory = previous.get('config_dir')
                 current = (_launch_folder_identity(directory, registry, previous) if annual
                            else _folder_identity(directory, registry))
+                relabelled = current['label'] != previous.get('label')
                 if (not previous.get('identity') or current['identity'] != previous['identity']
-                        or current['label'] != previous.get('label') or (not annual and not current['login_at'])):
+                        or (relabelled and current['label'] not in labels)
+                        or (not annual and not current['login_at'])):
                     raise ValueError('recorded login changed or is not logged in')
-                room, reason = fork_login_room(current)
-                decision['reason'] = reason
-                if room:
-                    account = {**current, 'epoch': previous.get('epoch')}
-                    decision['source'] = 'parent'
+                if route == STORED_OAUTH and login_health(
+                        current, {'loggedIn': True, 'authMethod': 'claude.ai'},
+                        expiry_lookup=lambda binding: known_login_expiry(binding, root=root),
+                )['usable_for_new_work'] is False:
+                    # The launch would refuse this sign-in; a cold fork on the default beats no fork.
+                    decision['reason'] = ("the parent's monthly sign-in is ending or ended, so the fork cannot "
+                                          'keep its route (another route starts cold)')
+                else:
+                    room, reason = fork_login_room(current)
+                    decision['reason'] = reason
+                    if room:
+                        account = {**current, 'epoch': previous.get('epoch')}
+                        decision['source'] = 'parent'
+                        if route:
+                            decision['route'] = route
+                        if relabelled:
+                            decision['relabelled_from'] = previous.get('label')
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 decision['reason'] = 'recorded login is unavailable or its identity changed'
     decision['label'] = account.get('label')

@@ -3139,17 +3139,33 @@ class Host:
             account = capture_selection(root=self.root, for_launch=for_launch)
         return self.bind_account(sid, account, decision)
 
+    # @beacon[
+    #   id=opc@Host.bind_account,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=One-use launch ticket: captures the label's annual token, or the same-account monthly fallback with its warning. A Manager fork keeping its parent's monthly sign-in (decision route stored_oauth) launches on that verified monthly login instead, with no fallback warning, so its first call reads the parent's cache.,
+    # ]
     def bind_account(self, sid, account, decision=None, *, recovery_id=None):
-        """One-use admission. The private capture or stored recovery override is never accepted over IPC."""
+        """One-use admission. The private capture or stored recovery override is never accepted over IPC.
+
+        ``decision['route']`` (a Manager fork that keeps its parent's login) is the parent's own credential
+        route. A monthly-sign-in parent's fork stays on that verified monthly login rather than the label's
+        annual token: Claude Code renders the two routes as different request bytes, so the token would
+        start the fork cold. Only an annual capture that fails is a fallback, and only it warns."""
         from .accounts import ANNUAL_OAUTH, STORED_OAUTH
         from .annual_enrollment import AnnualCredentialUnavailable, capture_launch_credential
 
         credential, monthly_expected, monthly_binding = None, None, None
+        warned = False
         if recovery_id is None and not (self.auth_check or self.launch_builder):
-            try:
-                credential = capture_launch_credential(account['label'])
-            except AnnualCredentialUnavailable as unavailable:
-                monthly_expected = unavailable.expected_email
+            if (decision or {}).get('route') == STORED_OAUTH:
+                monthly_expected = account.get('email')  # The parent's own monthly sign-in, verified before spawn.
+            else:
+                try:
+                    credential = capture_launch_credential(account['label'])
+                except AnnualCredentialUnavailable as unavailable:
+                    monthly_expected = unavailable.expected_email
+                    warned = True
         elif recovery_id is not None:
             recovery = self.store.get('recoveries', sid, recovery_id)
             if ((recovery or {}).get('expiry', {}).get('binding') or {}).get('mode') == ANNUAL_OAUTH:
@@ -3157,13 +3173,12 @@ class Host:
                 monthly_binding, basis, _ = self.login_observer(account, STORED_OAUTH)
                 if not monthly_expected or not monthly_binding or basis:
                     raise RuntimeError('The chosen monthly recovery route no longer has its verified grant.')
-        warned = monthly_expected is not None and recovery_id is None
         public = ({'mode': ANNUAL_OAUTH, 'label': credential.label, 'revision': credential.revision}
                   if credential else {'mode': STORED_OAUTH, 'label': account['label'], 'revision': None}
                   if monthly_expected else None)
         admission_id = secrets.token_urlsafe(24)
         self.account_admissions[admission_id] = (sid, dict(account), decision, recovery_id,
-                                                 credential, monthly_expected, monthly_binding)
+                                                 credential, monthly_expected, monthly_binding, warned)
         return {'admission_id': admission_id, 'account': dict(account),
                 **({'credential_binding': public} if public else {}),
                 **({'admission_warning': _annual_fallback_warning(account['label'])} if warned else {}),
@@ -3247,8 +3262,7 @@ class Host:
         admitted = self.account_admissions.pop(admission_id, None)
         if admitted is None or admitted[0] != sid:
             raise ValueError('account admission must name this exact launch UUID')
-        account, fork_login, recovery_id, credential, monthly_expected, monthly_binding = admitted[1:]
-        warned = monthly_expected is not None and recovery_id is None
+        account, fork_login, recovery_id, credential, monthly_expected, monthly_binding, warned = admitted[1:]
         async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
             if recovery_id:

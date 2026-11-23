@@ -625,12 +625,16 @@ what it buys is the point: you are back with Dan at once while the fork works. *
 a fork, fork it; never weigh the size of this conversation against it.** A fresh, focused worker is
 still the better fit for long, self-contained work that needs little of this conversation, especially
 on a cheaper model. Only three things make a fork cold, and each is said at launch: a different model
-(`--model`), a different login, or a conversation idle for about an hour.
+(`--model`), a different login or credential route, or a conversation idle for about an hour.
 
 **Fork login:** `--login parent` is the default for a Claude self-fork, including a forklift. It keeps
 the Manager's recorded login only for the same model, with that identity's latest recorded weekly
-meter below 90% and at most 2 hours old, in a still-current window. Missing or unusable evidence and a
-model change take the new-work default. The call prints the chosen login and why. The meter read is
+meter below 90% and at most 2 hours old, in a still-current window. The login is matched by identity, so a
+label renamed since the Manager's launch (`default` → `personal` on enrollment) still matches. The fork also
+takes the Manager's own credential route, its monthly sign-in or its annual token: Claude Code 2.1.330 renders
+the same login's two routes as different request bytes (93 tokens apart in the tool definitions), so a fork on
+the other route reads none of the Manager's cache. Missing or unusable evidence and a
+model change take the new-work default. The call prints the chosen login, route and why. The meter read is
 offline from `quota_readings` in the usage database (`OC_USAGE_DB` supported), not a network call.
 `--login default` keeps ordinary default selection; `--login LABEL` deliberately chooses an enrolled,
 logged-in Max login under the existing quota guard, without the parent-room heuristic. Invalid or

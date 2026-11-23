@@ -14,6 +14,7 @@ import uuid
 
 import pytest
 
+import oc_claude
 from claude_headless import accounts, annual_enrollment as annual, host as host_module, launch, login_warnings
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host, witness
@@ -769,6 +770,9 @@ def test_annual_manager_fork_affinity_explicit_path_and_historical_resume(native
             fork = await ready(host, fork_sid)
             assert row['credential_binding'] == fork['credential_binding']
             assert fork['fork_login']['source'] == {'parent': 'parent', 'personal': 'explicit', 'default': 'default'}[login]
+            # An annual parent's kept login keeps its annual route; an override takes its label's usual route.
+            assert fork['fork_login'].get('route') == ('annual_oauth' if login == 'parent' else None)
+            assert fork['credential_binding']['mode'] == 'annual_oauth'
             assert observed(lane, 'spawn')[-1]['fork']
             assert (Path(base['run_dir']) / 'agents.json').read_bytes() == (
                 Path(fork['run_dir']) / 'agents.json').read_bytes()
@@ -786,4 +790,88 @@ def test_annual_manager_fork_affinity_explicit_path_and_historical_resume(native
             assert host.state(base_sid)['credential_binding'] == base['credential_binding']
             assert host.state(base_sid)['primary_turn_open'] is True
             assert accounts.selected_account()['label'] == 'work'
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('ending', [False, True], ids=['usable', 'sign-in ending'])
+def test_monthly_manager_fork_keeps_the_parent_route_through_a_relabel(native_lane, monkeypatch, ending):
+    """The 2026-11-23 cold forks, replayed: a Manager launched on the default folder's monthly sign-in before
+    enrollment (label ``default``), then the folder enrolled as ``personal`` with an annual token. Claude Code
+    renders the two routes as different request bytes, so the fork keeps the parent's login by identity and
+    launches on the same monthly sign-in, never the annual token; its resume stays there. Fresh work still
+    takes the label's annual token. A monthly sign-in inside its end window would refuse the fork's launch, so
+    that fork takes the default instead: cold, but launched."""
+    lane = native_lane
+    bindings = []
+    generate = host_module.secrets.token_urlsafe
+
+    def instrumented(n):
+        value = generate(n)
+        if n == 32:
+            bindings.append(value)  # Fixture-only context binding; never output it.
+        return value
+
+    monkeypatch.setattr(host_module.secrets, 'token_urlsafe', instrumented)
+    monkeypatch.setattr(accounts, 'fork_login_room', lambda account: (True, 'fixture has matching weekly room'))
+    grant(lane, 'personal')  # The default folder's monthly sign-in.
+    enrolled = accounts._read(accounts.registry_path())
+    accounts._write(accounts.registry_path(), {**enrolled, 'emails': {'work': enrolled['emails']['work']}})
+
+    async def scenario():
+        async with running(lane) as (host, client):
+            base_sid = str(uuid.uuid4())
+            base = await client.acall('launch', **request(base_sid, lane, role='Manager'))
+            await ready(host, base_sid)
+            assert base['account']['label'] == 'default' and base['credential_binding']['mode'] == 'stored_oauth'
+            transcript = Path(base['native_transcript_path_expected'])
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            transcript.write_text('{}\n')  # Inert transcript existence witness for the real fork owner.
+            await send(client, base, 'hold')
+            await until(lambda: host.state(base_sid).get('primary_turn_open'))
+            accounts._write(accounts.registry_path(), enrolled)  # Enrollment relabels the folder 'personal'.
+            fork_sid = str(uuid.uuid4())
+            if ending:
+                oauth = accounts._read(lane.home / '.claude/.credentials.json')['claudeAiOauth']
+                oauth['refreshTokenExpiresAt'] = int((time.time() + 2 * 86400) * 1000)
+                accounts._write(lane.home / '.claude/.credentials.json', {'claudeAiOauth': oauth})
+            admission = await client.acall('admit_account', execution_id=fork_sid, fork_from=base_sid,
+                                           fork_self_binding=bindings[0], model='haiku')
+            decision = admission['fork_login']
+            if ending:
+                assert decision['source'] == 'default' and 'route' not in decision
+                assert 'monthly sign-in is ending or ended' in decision['reason']
+                row = await client.acall('launch', **request(fork_sid, lane, fork_from=base_sid,
+                    fork_self_binding=bindings[0], admission_id=admission['admission_id']))
+                fork = await ready(host, fork_sid)
+                assert fork['credential_binding']['mode'] == 'annual_oauth' == row['credential_binding']['mode']
+                assert [fact['source'] for fact in observed(lane, 'spawn') if fact['sid'] == fork_sid] == ['original']
+                return
+            assert decision['source'] == 'parent' and decision['route'] == 'stored_oauth'
+            assert decision['relabelled_from'] == 'default' and admission['account']['label'] == 'personal'
+            assert admission['credential_binding'] == {'mode': 'stored_oauth', 'label': 'personal', 'revision': None}
+            assert 'admission_warning' not in admission
+            row = await client.acall('launch', **request(fork_sid, lane, fork_from=base_sid,
+                fork_self_binding=bindings[0], admission_id=admission['admission_id']))
+            fork = await ready(host, fork_sid)
+            assert fork['credential_binding']['mode'] == 'stored_oauth' == row['credential_binding']['mode']
+            assert fork['credential_binding']['label'] == 'personal' and 'admission_warning' not in fork
+            assert [(fact['source'], fact['fork']) for fact in observed(lane, 'spawn')] == [
+                ('stored', False), ('stored', True)]
+            line = oc_claude.fork_login_line(fork)
+            assert 'on its monthly sign-in, as the parent runs' in line and 'labelled default' in line
+            mid, _ = await send(client, row, 'fork turn')
+            await settled_result(host, row, mid)
+            host.sessions[fork_sid].close_input()
+            await until(lambda: fork_sid not in host.sessions)
+            resumed = await client.acall('resume', execution_id=fork_sid)
+            await ready(host, fork_sid)
+            assert resumed['credential_binding']['mode'] == 'stored_oauth'
+            assert resumed['fork_login']['route'] == 'stored_oauth' and 'relabelled_from' not in resumed['fork_login']
+            assert [fact['source'] for fact in observed(lane, 'spawn') if fact['sid'] == fork_sid] == ['stored', 'stored']
+            fresh_sid = str(uuid.uuid4())
+            fresh = await client.acall('launch', **request(fresh_sid, lane, role='worker'))
+            await ready(host, fresh_sid)
+            assert fresh['credential_binding']['mode'] == 'annual_oauth'
+            assert [fact['source'] for fact in observed(lane, 'spawn') if fact['sid'] == fresh_sid] == ['original']
+            assert host.state(base_sid)['credential_binding'] == base['credential_binding']
     asyncio.run(scenario())

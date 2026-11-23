@@ -210,7 +210,9 @@ and agent definitions. `--model anthropic/M[#V]` (Claude only; an OpenCode Manag
 another Claude model, Opus → Fable 5.2 say, through the same native fork, the Manager's level unless #V or --variant:
 the cache is per model, so its first call writes the whole conversation again, said in one line at launch.
 --login parent (default, Claude only) keeps the Manager's recorded login for the same model with a weekly reading
-below 90% and at most 2 hours old; otherwise the default, with a reason line. --login default or an enrolled label
+below 90% and at most 2 hours old (matched by identity, so a relabel keeps it), on the Manager's own credential route:
+its monthly sign-in or its annual token, which Claude Code renders differently, so the other route starts cold;
+otherwise the default, with a reason line. --login default or an enrolled label
 overrides this fork only. Its fresh seats and programs still use the new-work default; OpenCode refuses --login.
 The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own
 host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
@@ -4978,7 +4980,8 @@ def main() -> int:
                    f"fork even past the {MANAGER_FORK_ROOM * 100:.0f}%% context limit, with one line naming the "
                    "Manager's context")
     q.add_argument("--login", metavar="parent|default|LABEL", help="with a Claude --fork-self only: parent (default) "
-                   "keeps the Manager's login for the same model with a recorded weekly reading below 90%% and at "
+                   "keeps the Manager's login and its credential route (monthly sign-in or annual token) for the same "
+                   "model with a recorded weekly reading below 90%% and at "
                    "most 2 hours old; otherwise the new-work default. default or an enrolled LABEL overrides this "
                    "fork only; fresh work and programs it launches keep the default")
     q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
