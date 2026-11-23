@@ -112,7 +112,7 @@
     const editor=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,reader,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     const viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
-      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,refineSettings,editRecords,note,marks,stars,seen,reader,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,core,refineSettings,editRecords,note,marks,stars,seen,reader,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     const frame=document.getElementById('pane');let w,d,inner,hw,hd,api;
     const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),button=p=>d.querySelector(`[data-pane-toggle="${p}"]`);
     const loadViewer=async()=>{inner=el('claude-sessions-frame');inner.srcdoc=viewer;await new Promise(r=>inner.onload=r);hw=inner.contentWindow;hd=hw.document;api=hw.fixture.api;await frames();};
@@ -192,7 +192,7 @@
     check('docked Expand all opens the note without replacing the list',panel.parentElement===he('rounds-pane')&&noteFold().open);
     show(li(54));await frames();li(54).querySelector('.round-star').click();await until(()=>inert.starPosts.length===starPosts+1,'star');
     check('☆ writes only that item and remains in the pane',inert.starPosts.at(-1).key===C.R[54].reply.star.key&&li(54).querySelector('.round-star').textContent==='★'&&shown(panel));
-    own.querySelector('.round-note-add').click();await until(()=>hd.querySelector('.opc-note-editor'),'note editor');
+    mine(55).querySelector('.round-note-add').click();await until(()=>hd.querySelector('.opc-note-editor'),'note editor');
     const editorBox=hd.querySelector('.opc-note-editor textarea');editorBox.value='Pane **note**';editorBox.dispatchEvent(new hw.Event('input',{bubbles:true}));hd.querySelector('.opc-note-save').click();
     await until(()=>!hd.querySelector('.opc-note-editor'),'saved note');
     const notePost=inert.starPosts.at(-1);

@@ -79,12 +79,12 @@ run('R3 short pages advance across the requested boundary without a fixed page c
 
 run('R3 earlier short pages reach the seam before extending the resident head', async source => {
   const f=setup(source,{rows:230}); await f.open(120);
-  // The first read replays the head checkpoint. The next pages start farther
-  // above it and advance in small slices until the final slice can prepend.
-  for(let i=0;i<12;i++) f.server.plan({lane:'read',short:i===0?100:10});
+  // A checkpoint starting at the seam cannot extend backwards. The position
+  // read and its byte-short continuations walk up to the seam instead.
+  for(let i=0;i<10;i++) f.server.plan({lane:'read',short:10});
   assert.equal(await f.model.pageEarlier(),10);
   assert.deepEqual(f.positions(),seqs(110,219));
-  assert.equal(f.server.requests.length,12);
+  assert.equal(f.server.requests.length,11);
   assert.equal(f.model.snapshot().coverage.newerKnown,true);
 });
 
@@ -232,6 +232,129 @@ test('CV-148 host newest row is resident while the metadata-only cursor is still
   assert.equal(f.model.snapshot().coverage.newerKnown,false);
   assert.equal(f.model.snapshot().next,'metadata_tail');
   assert.deepEqual(f.positions(),seqs(0,5));
+});
+
+run('U21 First bridges back, then Latest extends forward without replacing resident rows', async source => {
+  const f=setup(source,{rows:305}); await f.open(110);
+  const resident=f.model.lookupRow(f.sample.events[160].rowId);
+  const first=await f.model.first();
+  assert.equal(first.outcome,'landed');
+  assert.equal(first.row.seq,0);
+  assert.deepEqual(f.positions(),seqs(0,209));
+  assert.equal(f.model.snapshot().follow.on,false);
+  assert.equal((await f.model.latest()).outcome,'landed');
+  assert.deepEqual(f.positions(),seqs(0,304));
+  assert.equal(f.model.lookupRow(resident.key),resident);
+  assert.equal(f.model.snapshot().follow.on,true);
+  const reads=f.server.requests.length;
+  assert.equal((await f.model.latest()).outcome,'landed');
+  assert.equal((await f.model.first()).outcome,'landed');
+  assert.equal(f.server.requests.length,reads);
+});
+
+test('U21 an exact miss never lands by sequence; a far key crosses several byte-short pages', async () => {
+  const f=setup('history',{rows:135}); await f.open(0);
+  const rows=f.sample.events, key=rows[125].star?.key || rows.slice(125).find(row=>row.star).star.key;
+  for(let i=0;i<8;i++)f.server.plan({lane:'read',short:5});
+  const r=await f.model.ensureRow({itemKey:key,seqHint:101});
+  assert.equal(r.outcome,'landed');
+  assert.equal(r.row,f.model.lookupItem(key));
+  assert.ok(f.server.requests.length>5);
+  assert.deepEqual(f.positions(),seqs(0,Math.min(134,104+5*Math.floor((r.row.seq-100)/5))));
+  assert.equal((await f.model.ensureRow({rowId:'missing_uuid',seqHint:121})).outcome,'missing');
+  assert.equal((await f.model.ensureRow({rowId:rows[121].rowId,seqHint:0})).row.seq,121);
+});
+
+test('CV-208 an item lookup keeps the oldest resident carrier through prepend and eviction', async () => {
+  const key='shared message key';
+  const f=setup('history',{rows:5,limits:{maxResidentRows:3},prepare:({events})=>{
+    for(const row of events.slice(0,4))row.star={...row.star,key};
+  }});
+  await f.open(1);
+  assert.equal(f.model.lookupItem(key).seq,2);
+  await f.model.first();
+  assert.equal(f.model.lookupItem(key).seq,0);
+  await f.model.latest();
+  assert.equal(f.model.lookupItem(key).seq,2);
+  const reads=f.server.requests.length;
+  assert.equal((await f.model.ensureRow({itemKey:key,seqHint:3})).row.seq,2);
+  assert.equal(f.server.requests.length,reads);
+});
+
+test('U21 newer resident intent lands before the held older jump; the old read may still extend', async () => {
+  const f=setup('history',{rows:240}); await f.open(0);
+  const hold=f.server.plan({lane:'read',hold:true});
+  const old=f.model.ensureRow({rowId:f.sample.events[224].rowId,seqHint:224});
+  const fresh=await f.model.ensureRow({rowId:f.sample.events[41].rowId,seqHint:41});
+  assert.equal(fresh.outcome,'landed');
+  assert.equal(fresh.row.seq,41);
+  f.server.release(hold);
+  assert.equal((await old).outcome,'superseded');
+  assert.deepEqual(f.positions(),seqs(0,199));
+});
+
+test('CV-219 an unrelated Earlier failure does not poison resident Latest; own failure or stall does', async () => {
+  const point={rowId:'reading',part:'row',offset:9};
+  const atEnd=setup('history',{rows:135}); await atEnd.open(100);
+  atEnd.model.setFollow(false,true); atEnd.model.rememberReading(point);
+  atEnd.server.plan({lane:'read',status:502,error:'Earlier failed'});
+  await atEnd.model.pageEarlier();
+  assert.ok(atEnd.model.snapshot().lastError);
+  const reads=atEnd.server.requests.length;
+  assert.equal((await atEnd.model.latest()).outcome,'landed');
+  assert.equal(atEnd.server.requests.length,reads);
+  assert.equal(atEnd.model.snapshot().follow.on,true);
+
+  const f=setup('history',{rows:135}); await f.open(0);
+  const page=f.latestPage();
+  f.model.setFollow(false,true); f.model.rememberReading(point);
+  f.server.plan({lane:'read',status:502,error:'Latest failed'});
+  assert.equal((await f.model.latest()).outcome,'unavailable');
+  assert.equal(f.model.snapshot().reading,point);
+  f.server.plan({lane:'read',reply:{...page,events:[],hasMore:true,nextCursor:f.model.snapshot().next}});
+  assert.equal((await f.model.latest()).outcome,'unavailable');
+  assert.equal(f.model.snapshot().status,'partial');
+  assert.equal(f.model.snapshot().reading,point);
+  assert.equal(f.model.snapshot().follow.on,false);
+  assert.deepEqual(f.positions(),seqs(0,99));
+});
+
+test('CV-211 an Earlier parked behind a read cannot start after its permission is withdrawn', async () => {
+  const f=setup('history',{rows:240}); await f.open(100);
+  const hold=f.server.plan({lane:'read',hold:true}), later=f.model.pageLater();
+  let allowed=true;
+  const earlier=f.model.pageEarlier({active:()=>allowed});
+  allowed=false;
+  f.server.release(hold);
+  assert.equal(await later,40);
+  assert.equal(await earlier,0);
+  assert.equal(f.server.requests.length,2);
+  assert.deepEqual(f.positions(),seqs(100,239));
+});
+
+test('CV-213 bound eviction uses the remembered point without geometry, then the deliberate destination', async () => {
+  const f=setup('history',{rows:8,limits:{maxResidentRows:3},anchorHost:{capture:()=>null}});
+  f.server.plan({lane:'read',short:3});await f.open(0);
+  const row=f.model.lookupRow(f.sample.events[0].rowId);
+  f.model.setFollow(false,true);
+  f.model.rememberReading({rowId:row.key,offset:10});
+  await f.model.pageLater();
+  assert.equal(f.model.lookupRow(row.key),row,'without fresh geometry the reading row is retained');
+  assert.deepEqual(f.positions(),seqs(0,2));
+  assert.equal(f.model.snapshot().coverage.newerKnown,true);
+  const landing=await f.model.ensureRow({rowId:f.sample.events[7].rowId,seqHint:7});
+  assert.equal(landing.row?.seq,7);
+  assert.deepEqual(f.positions(),seqs(5,7));
+  assert.equal(f.model.snapshot().coverage.earlierKnown,true);
+});
+
+test('U21 a position-only turn is exact in its captured epoch, not a row in a replacement epoch', async () => {
+  const f=setup('history',{rows:210});await f.open(0);
+  const result=await f.model.ensureRow({rowId:{seq:143},seqHint:143,epoch:f.model.snapshot().epoch});
+  assert.equal(result.outcome,'landed');assert.equal(result.row.seq,143);
+  const before=f.server.requests.length;
+  assert.equal((await f.model.ensureRow({rowId:{seq:143},seqHint:143,epoch:'retired_epoch'})).outcome,'unavailable');
+  assert.equal(f.server.requests.length,before);
 });
 
 test('Chain 2 W1 split History turns stay distinct and reachable in both directions', async t => {

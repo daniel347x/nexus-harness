@@ -4,6 +4,7 @@
 <script>
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const waitFor=async predicate=>{for(let i=0;i<400;i++){const result=predicate();if(result)return result;await sleep(10);}return null;};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html, inspector, reading, historyHTML, conversationReader, model, viewer, historyCSS, marksJs, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js'].map(read));
@@ -41,6 +42,7 @@
         if(q.reader){const reader=JSON.parse(q.reader),E=reader.backend==='history'?inert.archives[reader.address[0]]?.events:reader.backend==='opencode'?inert.ocEvents[reader.address[0]]:inert.claudePages[reader.address[0]]?.events || inert.page.events;
           const row=E?.find(e=>e.star?.key===key || e.calls?.some(c=>c.star?.key===key));
           d={schemaVersion:1,key,session:sk,reader,seq:row?.seq??null,available:!!E,complete:!!E};
+          inert.observeResolution?.(d);
         }else{
           const recorded=name=>typeof a?.row?.[name]==='string' && a.row[name] ? a.row[name] : null;
           const core=v=>/^[A-Z0-9]{6}$/.test(v || '') ? v : null;
@@ -55,6 +57,7 @@
       else if(url.startsWith('/api/history/programs'))d={schemaVersion:1,backend:'history',status:'complete',units:[],claude:Object.values(inert.archives).map(a=>a.row),opencode:[],hasMore:false};
       else if(url.startsWith('/api/history/sessions'))d={schemaVersion:1,backend:'history',status:'complete',claude:[inert.archives[q.keys].row],opencode:[]};
       else if(url.startsWith('/api/history/events')){
+        inert.observeHistoryPage?.(q.key);
         const a=inert.archives[q.key],E=a.events,start=q.cursor?Number(q.cursor):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(E.length,start+100),more=end<E.length;
         d={schemaVersion:1,backend:'history',source:'history',status:'complete',sessionRef:a.row.sessionRef,scopeRef:a.row.scopes[0].scopeRef,fileEpoch:'history-epoch',
           events:E.slice(start,end),eventUpdates:[],branches:[],traces:[],diagnostics:[],hasMore:more,rowsAhead:more,nextCursor:more?String(end):null,deltaCursor:null};
@@ -229,13 +232,42 @@
     inert.stars[hkey]={session:hs,backend:'claude',seq:443,pinned_at:1761869000,kind:'message',role:'user',excerpt:'Annual report',label:{title:hr.title}};
     inert.stars[hcall]={session:hs,backend:'claude',seq:455,pinned_at:1761869001,kind:'call',tool:'Read',excerpt:'Annual tool',label:{title:hr.title}};
     inert.revision++;await hw.opcItemStars.refresh();await api.setView('history');
-    const writes=inert.posts.length,jumpStart=inert.requests.length;api.openStars('all');await sleep(30);
-    he('stars-pane').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-head').click();await sleep(60);  // its buttons show once it is opened
-    he('stars-pane').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-show').click();await sleep(200);
-    record('desktop: from ★ in History, live 443 lands on History 230, outside the newest page '+JSON.stringify({backend:api.state.session?.backend,key:api.state.session?.key,notice:he('sessions-notice')?.textContent,status:he('history-status')?.textContent,requests:inert.requests.slice(jumpStart),errors:hw.fixture.errors}),!!api.state.archive&&api.state.session?.backend==='history'&&
-      api.state.session?.key===hs&&he('history-events').querySelector('.reveal-flash .event-prose')?.textContent.trim()==='Annual report: the exact saved item'&&
-      inert.requests.slice(jumpStart).some(([url])=>url.startsWith('/api/history/events?')&&new URL(url,'http://x').searchParams.get('fromSeq')==='210')&&
-      inert.stars[hkey].seq===443&&inert.posts.length===writes&&!inert.requests.slice(jumpStart).some(([url])=>/send|inspect|claude\/events/.test(url)));
+    const starEntry=selector=>he('stars-pane').querySelector('.opc-stars-item[data-key="'+hkey+'"] '+selector);
+    api.openStars('all');
+    (await waitFor(()=>starEntry('.opc-stars-head'))).click();
+    const showButton=await waitFor(()=>{const b=starEntry('.opc-stars-show');return b?.getClientRects().length&&b;});
+    const writes=inert.posts.length,jumpStart=inert.requests.length;
+    const positions=nodes=>{const seqs=new Map([...api.state.rows.values()].map(r=>[r.node,r.seq]));return nodes.map(n=>seqs.get(n));};
+    let historyPages=0,tail=[],tailSeqs=[],resolved=[];
+    inert.observeResolution=d=>resolved.push({key:d.key,reader:d.reader,seq:d.seq});
+    inert.observeHistoryPage=key=>{
+      // Observe the first page's actual nodes before serving any bridge data; do not pin the next offset.
+      if(key===hs&&++historyPages===2){tail=articles();tailSeqs=positions(tail);}
+    };
+    showButton.click();
+    const flash=await waitFor(()=>!api.state.loading&&he('history-events').querySelector('.reveal-flash'));
+    inert.observeHistoryPage=inert.observeResolution=null;
+    const after=articles(),afterSeqs=positions(after),target=[...api.state.rows.values()].find(r=>r.node===flash);
+    const r=flash?.getBoundingClientRect(),v=viewport.getBoundingClientRect(),viewTop=v.top+viewport.clientTop;
+    const centerDelta=r?(r.top+r.bottom)/2-(viewTop+viewport.clientHeight/2):null;
+    const requests=inert.requests.slice(jumpStart),markWrites=requests.filter(([url,method])=>method!=='GET'&&/^\/api\/(marks|item-stars)(\/|\?|$)/.test(url));
+    const substitutions=requests.filter(([url])=>/send|inspect|\/api\/claude\/(?:events|target)|\/api\/opencode\/events|^\/oc\/api/.test(url));
+    const landing={backend:api.state.session?.backend,key:api.state.session?.key,viewOnly:api.state.viewOnly,
+      seq:target?.seq,itemKey:target?.speakEvent?.star?.key,text:flash?.querySelector('.event-prose')?.textContent.trim(),
+      onlyFlash:!!flash&&he('history-events').querySelectorAll('.reveal-flash').length===1,centerDelta,
+      inView:!!r&&r.top>=viewTop-1&&r.bottom<=viewTop+viewport.clientHeight+1,
+      initial:[tailSeqs[0],tailSeqs.at(-1),tailSeqs.length],initialTail:tailSeqs.length===100&&tailSeqs.every((seq,i)=>seq===450+i),
+      retained:tail.length>0&&tail.every((node,i)=>node.isConnected&&node===after[after.length-tail.length+i]),
+      coverage:[afterSeqs[0],afterSeqs.at(-1),afterSeqs.length],contiguous:afterSeqs.every((seq,i)=>seq===afterSeqs[0]+i),
+      following:api.state.follow,resolved,requests,markWrites,starWriteDelta:inert.posts.length-writes,substitutions,errors:hw.fixture.errors};
+    record('desktop: from ★ in History, live 443 lands centered on exact History 230, retaining the newest page '+JSON.stringify(landing),
+      !!api.state.archive&&landing.backend==='history'&&landing.key===hs&&landing.viewOnly==='history:'+hs&&
+      resolved.length===1&&resolved[0].reader.backend==='history'&&resolved[0].reader.address.join()===hs&&resolved[0].key===hkey&&resolved[0].seq===230&&
+      landing.seq===230&&landing.itemKey===hkey&&landing.text==='Annual report: the exact saved item'&&landing.onlyFlash&&landing.inView&&Math.abs(centerDelta)<=2&&
+      landing.initialTail&&landing.retained&&landing.contiguous&&!landing.following&&
+      inert.stars[hkey].seq===443&&!landing.starWriteDelta&&!markWrites.length&&!substitutions.length);
+    record('desktop: the earlier failed-save notice is retained independently of the History Show',
+      notice.textContent.trim()==='Star not saved: disk full');
     const callJump=await api.showStar(hcall,inert.stars[hcall]);await sleep(80);
     const targetRow=[...api.state.rows.values()].find(r=>r.speakEvent?.calls?.some(c=>c.star?.key===hcall)),targetCall=targetRow?.calls.find(c=>c.star?.key===hcall);
     record('desktop: already on screen in the other reader, a starred call flashes its exact History bar '+JSON.stringify({callJump,key:api.state.session?.key,flash:targetCall?.node.className,notice:he('sessions-notice')?.textContent}),callJump&&api.state.session?.key===hs&&
