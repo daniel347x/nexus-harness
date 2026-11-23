@@ -10,7 +10,8 @@
 //              {note, mark?}                        a plain line, not expandable. `mark` puts a badge on it and sets it apart:
 //                                                   'Today' (true only for now), 'Not yet' (not built), 'Not settled' (still to rule)
 //              {table: {columns, rows}} · {text: [...]} · {list: [[name, text] ...]}
-//              {code: [...]}                        a worked example, one line a string, shown as written ("# " a remark)
+//              {code: [...]}                        a worked example or a small flow sketch, one line a string, shown as
+//                                                   written ("# " a remark)
 //              an entry: {id, cat, name, toc?, cmd?, tag?, small?, in, lives, back, brief?, run?, runLabel?, fields?, fine?}
 //            An entry's `brief` is [{title, lines}] (why, the trade-off), `run` the command lines ("# " starts a remark;
 //            `runLabel` names the block when it is an example and not a command), `fields` [[label, text] ...], `fine` the
@@ -23,7 +24,14 @@
 //   tabs[2]  the inbox: a third tab of sections, the same shape, with its own `glance` (five steps from a program's
 //            message to its answer) and its own three `columns` (in plain words · exactly · who does it). Its section
 //            and entry ids start `ib-`; its `jump: true` works as the allocator's.
-//   tabs[3]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
+//   tabs[3]  the program shapes: a fourth tab of sections, the same shape, with its own `glance` (four shapes, each by its
+//            front end · its legs · its back end) and its own three `columns` (what it does · its default seat · where
+//            that is set). One section a shape, each with a flow sketch (a `code` item), then an aside on where each seat
+//            is set. Its section and entry ids start `ps-`; its `jump: true` works as the allocator's. Its categories
+//            borrow the inbox's colour names (help.css has none of its own yet): `ib-in` the front end, `ib-answer` the
+//            legs, `ib-sort` the back end, `ib-record` support, `ib-relay` the DeepSeek and relay notes, `ib-batch` a
+//            script, `ib-you` a page.
+//   tabs[4]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
 // `code` and `run` lines are shown raw: no `code`, **bold** or [[term]] markup inside them.
 // Lists of lines are paragraphs, a line starting "- " a bullet. Text takes `code`, **bold**, *italic*, [[term]] (or
 // [[term|shown]]): a Glossary term, defined on hover or tap; and {{id|words}} (or {{id/entry|words}}): a link to that
@@ -47,7 +55,11 @@ window.opcHelpContent = {
     + 'its bell (`oc_inbox_agent.bell`, `watch`, `ring_facts`, `oc_launch.inbox_watch`, `oc_seat.forklift_wait`, `oc.sh doorbells`), its halt bar and `rule N` '
     + '(its job page\'s *The halt bar*), its hourly check-in while no `#mgr-watch` page is open (`finding`, `oc_managers.current_watch`), '
     + 'Inbox-001\'s start-up [ap:P4IUX5] and the Standing agents history (`standing-agents.js`); '
-    + '2026-11-22 · quick program legs and forklift stop delivery against companion commits `e72f0491`, `441b4a20` and `9790e5d1`.',
+    + '2026-11-22 · quick program legs and forklift stop delivery against companion commits `e72f0491`, `441b4a20` and `9790e5d1`; '
+    + '2026-11-23 · the program shapes tab (🧭 Program shapes) written against the live pages: the Universal Brief Template [ap:CDRDBM], '
+    + 'its DeepSeek variant [ap:64LSA4], PRE-PASS AND FORKS, SEATS §4c, PROMPT AUTHOR, SPEC AUTHOR, UNIT SPEC, SPEC AUDITOR, READINESS READING, '
+    + 'FINDINGS AUDITOR and ADJUDICATOR §2a, RELAY SERIES [ap:L3WEGW] with its guidance and LEG IN A SERIES, CAST and the seat ladders; '
+    + 'and against `scripts/oc_relay.py` and `scripts/oc_seat.py` on `main` at `6614fce6`.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -3164,6 +3176,596 @@ window.opcHelpContent = {
       },
     ],
   }, {
+    id: 'shapes',
+    title: '🧭 Program shapes',
+    columns: ['What it does', 'Its default seat', 'Where that is set'],
+    jump: true,
+    glance: {
+      title: 'At a glance',
+      sub: 'four program shapes, end to end',
+      columns: ['Shape', 'Front end', 'The legs', 'Back end'],
+      rows: [
+        {section: 'ps-full', kind: '1 · The full program', sub: 'with pre-passes · frontier implementers', cells: [
+          'A [[pre-pass]] reads once; a [[pre-pass fork|fork]] of it writes each worker\'s prompt. A [[spec author]] only when a contract must be agreed before code.',
+          'Frontier [[implementer|implementers]] (GPT-6.2 Sol, by the seat ladders), each in its own [[worktree]], on the prompt a fork wrote. Stopping partway is a good outcome.',
+          'An audit only when you allowed one, its prompts from a [[clean pre-pass]]. A [[consolidator]] once results multiply.',
+        ]},
+        {section: 'ps-deepseek', kind: '2 · The same, with DeepSeek', sub: 'every DeepSeek guardrail, with nothing said', cells: [
+          'A [[zero-decision]] contract; GPT [[acceptance tests]] first; every leg\'s prompt by an author fork, then a [[readiness reading]] on DeepSeek before the leg starts.',
+          '[[DeepSeek]] legs of two or three small [[piece|pieces]]. The Conductor checks every [[landing]]; a GPT [[piece check]] after a doubted piece; the Sol [[step-up]], never back down.',
+          'Always a [[split audit]], [[blind-first]]: GPT finds, Claude rules, before anything merges.',
+        ]},
+        {section: 'ps-relay', kind: '3 · The relay series', sub: 'cheap legs, DeepSeek first, a script between them', cells: [
+          'A Claude pre-pass; its fork, the [[series author]], writes the zero-decision spec and every prompt. GPT tests, one reading on the legs\' own seat, the [[spec audit]], then [[LOCK]].',
+          'Up to four legs a [[relay series|series]], step-up legs included, on one [[standing prompt]]: cheap step-down legs (DeepSeek first), GPT for a step-up or a frontier piece. The relay, a script, starts and checks each leg, with no Conductor between.',
+          'A free scripted [[pre-screen]], then the split series audit: GPT finds blind-first, Claude rules. The series author amends the prompt for the next series.',
+        ]},
+        {section: 'ps-heavy', kind: '4 · Without pre-passes', sub: 'the older full program · not used now', cells: [
+          'Every [[prompt author]] a full seat started from scratch, reading everything itself; or none, each worker reading its own material (the [[heavy path]]).',
+          'As in the full program.',
+          'As in the full program.',
+        ]},
+      ],
+      whyTitle: 'Why the shapes differ',
+      why: [
+        '**A pre-pass reads once.** Every fork inherits its whole reading, so each prompt author, the consolidator and every later planner starts warm instead of reading it all again. {{ps-full|The full program}}',
+        '**A cheap implementer builds exactly what it reads.** With DeepSeek the decisions move into the plan, the tests come first, a reader checks each prompt, and the work is checked from outside. {{ps-deepseek|With DeepSeek}}',
+        '**The relay runs many cheap legs on one prompt.** A script makes the checks a Conductor would make by hand, so the Conductor wakes once a series, or at the first real trouble. {{ps-relay|The relay series}}',
+        '**Every seat here names its page.** Seats move on CAST and the seat ladders, so each row says where its seat is set: read that page for today\'s seat. {{ps-where|Where each seat is set}}',
+      ],
+    },
+    sections: [
+      {
+        id: 'ps-full',
+        title: 'The full program',
+        sub: 'with pre-passes · frontier implementers',
+        lead: [
+          '**The full program as it runs today: the Universal Brief Template [ap:CDRDBM].** You give the spine, the work you are thinking about (usually its implementers, sometimes a spec author or an auditor). The [[Conductor]] completes the support from the template\'s defaults without being asked: a [[pre-pass]], [[prompt author|prompt authors]], helpers almost always, a [[consolidator]] once results multiply, the [[test analyst]] above two implementers. An audit runs only when you allowed one.',
+          '**Read once, fork for each job.** The pre-pass reads the heavy background and stops. Each prompt author, the consolidator and every planner after the first is a new [[pre-pass fork|fork]] of that finished reading, so it starts warm. The workers run light: each is a fresh quick worker on the prompt a fork wrote for it.',
+        ],
+        cards: [
+          {cat: 'ib-in', title: 'Forks of a pre-pass', lines: [
+            'Every prompt author (a new fork for each job; one fork writes both halves of a [[split audit]]), the consolidator, and every planner after the first. A fork keeps its pre-pass\'s model and may change its [[thinking level]]. Auditors\' prompt authors fork a [[clean pre-pass]].',
+          ]},
+          {cat: 'ib-answer', title: 'Fresh sessions, each on a written prompt', lines: [
+            'The workers: the implementers, a spec author run light, the auditors, a [[readiness reading|readiness reader]], the test analyst and the helpers. Each starts with nothing but its prompt. The Conductor and the [[Navigator]] are seats of their own.',
+          ]},
+        ],
+        items: [
+          {group: 'Who reads, who writes', sub: 'the pre-pass and its forks', cat: 'ib-in'},
+          {code: [
+            '# who reads once, and who writes',
+            'pre-pass: reads once, then stops',
+            ' ├ fork → prompt author',
+            ' │   writes one worker\'s prompt',
+            ' ├ fork → consolidator (many results)',
+            ' └ fork → planner (a planning job)',
+            'clean pre-pass: holds no results',
+            ' └ fork → the audit\'s prompt author',
+            'each worker: a fresh quick worker,',
+            '  on the prompt a fork wrote for it',
+          ]},
+          {group: 'Front end', sub: 'before any code', cat: 'ib-in'},
+          {
+            id: 'ps-f-prepass', cat: 'ib-in', name: 'Pre-pass', cmd: 'oc.sh seat dispatch --lead --pre-pass',
+            in: 'Reads the heavy background once (the purpose, the contracts, the manuals its forks will play, the Project Map, the code) and stops. It writes no prompt itself.',
+            lives: 'Claude Opus 5.5 · max, then xhigh.',
+            back: 'The seat ladders [ap:UM3CSW], `spec_authors` (role `pre-pass / base`); how it runs: SEATS [ap:H7FOFB] §4c.',
+            brief: [
+              {title: 'Why', lines: [
+                'Reading is the expensive part of every author\'s job. Done once, every fork inherits the whole reading conversation and starts its job warm, instead of each author paying for the same reading again.',
+              ]},
+            ],
+            fields: [
+              ['Started by', 'The Conductor, as a lead seat marked pre-pass. It waits until the reading has finished before it forks it.'],
+              ['Its record', 'A `Pre-pass · ‹unit or group›` socket in the [[Working notes]] of the smallest scope it serves. Its `## Result` says what it read and left out, the contract revisions and the repository pin.'],
+              ['Which one', 'The Conductor\'s judgment, every fork. One pre-pass may serve every job; a new one is made for more room, other reading, material a target may not see, or another model. Each choice is a line in its [[ConductorState]].'],
+            ],
+            fine: [
+              '- A pre-pass serves the roles that share its model: a fork keeps that model and may change only its thinking level. A role whose seat is another model gets its own pre-pass.',
+              '- More reading, on purpose: `oc.sh seat resume ‹id› --extend --socket "[ap:…]"`, on an extension job. Later forks inherit it; earlier forks do not change.',
+            ],
+          },
+          {
+            id: 'ps-f-author', cat: 'ib-in', name: 'Prompt author', cmd: 'oc.sh seat fork --base ‹pre-pass id›', tag: 'a fork of the pre-pass',
+            in: 'Reads what the worker would have read and writes the worker\'s whole prompt: its purpose, its gotchas, a checked starting map, the contract by handle. A new fork for each job.',
+            lives: 'Its pre-pass\'s model: Claude Opus 5.5 · max, then xhigh.',
+            back: 'The seat ladders [ap:UM3CSW], `prompt_authors`; the role: PROMPT AUTHOR [ap:IULRU4].',
+            brief: [
+              {title: 'Why', lines: [
+                'It carries the two things a light worker loses first: the purpose and the gotchas. The worker then runs light, with the most room to work.',
+              ]},
+            ],
+            fields: [
+              ['Forks from', 'The pre-pass whose reading fits the job; for an auditor\'s prompt, a [[clean pre-pass]].'],
+              ['Writes for', 'A worker on any model: one Opus fork can write one prompt for workers on Opus, Fable and Astra alike.'],
+              ['When there is none', 'Only when the prompt plainly needs no reconnaissance: the Conductor writes it, or passes on a worker prompt the Manager wrote. Never for a DeepSeek leg.'],
+            ],
+            fine: [
+              '- The [[heavy path]], a worker dispatched to read its manual and material itself, stays available for a job that needs it; the Brief or a [[DECISION]] says why. {{ps-heavy|Without pre-passes}}',
+              '- Every implementer\'s prompt says plainly that stopping at its context target with work left is a good outcome.',
+            ],
+          },
+          {
+            id: 'ps-f-spec', cat: 'ib-in', name: 'Spec author', tag: 'only when a contract must come first',
+            in: 'Writes the contract (a [[spec]]) when several files or behaviour choices must be agreed before code. Many programs have none: the prompt is the contract.',
+            lives: 'Claude Opus 5.5 · max, then xhigh; GPT-6.2 Sol · max acceptable.',
+            back: 'The seat ladders [ap:UM3CSW], `spec_authors`; the role: SPEC AUTHOR [ap:COQHBV]; when: the Universal template [ap:CDRDBM] §3.',
+            fields: [
+              ['How it runs', 'Light, on a prompt an author fork wrote, or as a seat of its own: the program\'s `prompt_author` selection names the light roles.'],
+              ['The rows', 'On by default when it writes a new spec ([[RTM]]): your words as rows first, their questions to the Manager before the draft. Off only with a reason in the Brief. An option in every shape.'],
+              ['Then', 'Its review and [[LOCK]], under the program\'s own settings.'],
+            ],
+          },
+          {
+            id: 'ps-f-reading', cat: 'ib-in', name: 'Readiness reading', small: true, tag: 'by default before a cheaper implementer',
+            in: 'A fresh session on the implementer\'s own model reads the written prompt as the worker will and says what it would have to guess; the author fork answers by amending the prompt.',
+            lives: 'The leg\'s own implementer agent.',
+            back: 'READINESS READING [ap:31ZMEB] §2; the Universal template [ap:CDRDBM] §2.',
+            fields: [
+              ['Which legs', 'By default only an implementer cheaper than its prompt\'s author (GLM Flash and the like): frontier implementers get none unless the Conductor judges one worth it. Before DeepSeek, always. {{ps-deepseek/ps-d-reading|With DeepSeek}}'],
+            ],
+          },
+          {group: 'The legs', sub: 'the implementation', cat: 'ib-answer'},
+          {
+            id: 'ps-f-impl', cat: 'ib-answer', name: 'Implementer', tag: 'one or many; partials are fine',
+            in: 'Builds the work in its own [[worktree]] and branch from current `main`, on the prompt a fork wrote. A [[leg]] that stops at its context target with work left is a good outcome: the next leg continues.',
+            lives: 'GPT-6.2 Sol · max first.',
+            back: 'The seat ladders [ap:UM3CSW], `implementers`; the program\'s cast names its seat.',
+            fields: [
+              ['Between legs', 'The same worker resumed, a fresh author fork given every earlier result, a fresh pre-pass, a full seat, or a consolidator first: the Conductor chooses each time and records it in a line.'],
+              ['Many', 'One expected that comes back with work left becomes a sequence of legs; several known up front get a [[piece plan]] from the prompt author\'s first job.'],
+              ['DeepSeek', 'On no implementer ladder: the allocator never picks it here. Whenever it implements anyway, the DeepSeek shape binds (in a relay series, the relay\'s own shape), as the ladder\'s own note and CAST *Fallbacks* both say. {{ps-deepseek|With DeepSeek}}'],
+            ],
+            fine: [
+              '- The Conductor merges each implementer\'s branch and removes its worktree once nothing reads it.',
+            ],
+          },
+          {group: 'Back end', sub: 'the audit and the record', cat: 'ib-sort'},
+          {
+            id: 'ps-f-audit', cat: 'ib-sort', name: 'Audit', tag: 'last, by judgment · its prompts from a fork of a clean pre-pass',
+            in: 'Checks the work against the contract, at the bar chosen for the program: one auditor, or a [[split audit]] (a finder, then an adjudicator who rules). None unless you allowed one.',
+            lives: 'Split: the finder GPT-6.2 Sol · max, the adjudicator Claude Opus 5.5 · max. One auditor: Claude Opus 5.5 · max.',
+            back: 'The seat ladders [ap:UM3CSW], `findings` and `deciding`; when: the Universal template [ap:CDRDBM] §8.',
+            fields: [
+              ['Forks from', 'Its prompt author forks a [[clean pre-pass]], one that never held what the auditor may not see. One fork writes both halves of a split audit.'],
+              ['Single or split', 'Part of the spine, weighed carefully: the template calls the choice of major importance.'],
+              ['After it', 'An AMEND [[verdict]] opens a [[remediation chain]], at its soft targets of five chains and six rounds a chain.'],
+            ],
+          },
+          {
+            id: 'ps-f-consol', cat: 'ib-sort', name: 'Consolidator', tag: 'once results multiply · a fork of the pre-pass, or a full seat',
+            in: 'Once about three or more results pile up, keeps a running record (a [[PREFIX]]) so the next prompt author reads one record instead of every result. A [[FINAL]] closes each scope.',
+            lives: 'Claude Opus 5.5 · max, then xhigh; GPT-6.2 Sol acceptable.',
+            back: 'The seat ladders [ap:UM3CSW], `consolidators`; when: the Universal template [ap:CDRDBM] §6.',
+            fields: [
+              ['Forks from', 'The pre-pass, like a prompt author; or it runs as a full seat.'],
+              ['Without one', 'Every earlier result reaches the next prompt author, or the next worker when it has none.'],
+            ],
+          },
+          {group: 'Support', sub: 'beside the work', cat: 'ib-record'},
+          {
+            id: 'ps-f-conductor', cat: 'ib-record', name: 'Conductor',
+            in: 'Owns the program: starts every seat, reads every result, decides what happens next and records each decision. It reshapes the program as it runs, within your fixed decisions.',
+            lives: 'Kimi K3.1 Pro · max first, then Claude Opus 5.5 · xhigh; a quick program takes Opus first.',
+            back: 'The seat ladders [ap:UM3CSW], `conductor`.',
+          },
+          {
+            id: 'ps-f-test', cat: 'ib-record', name: 'Test analyst', small: true, tag: 'above two implementers',
+            in: 'Reads where the program\'s test time went and rewrites its hot list for the prompt authors\' test plans; started beside long waits, never holding up the next worker.',
+            lives: 'DeepSeek V4.1 Flash · max, on Go, first.',
+            back: 'The seat ladders [ap:UM3CSW], `test_sidecars`; when: the Universal template [ap:CDRDBM] §7.',
+          },
+          {
+            id: 'ps-f-planner', cat: 'ib-record', name: 'Planners', small: true, tag: 'only for a planning job',
+            in: 'The spine planner proposes or checks the primary pieces; the support planner, the assistance around them. Most programs need neither at the start.',
+            lives: 'Claude Opus 5.5 · max, then xhigh.',
+            back: 'The seat ladders [ap:UM3CSW], `planners`; when: the Universal template [ap:CDRDBM] §9.',
+            fields: [
+              ['Forks from', 'The first planner a program uses starts quick; later planning jobs fork a suitable pre-pass, or start quick.'],
+            ],
+          },
+          {
+            id: 'ps-f-nav', cat: 'ib-record', name: 'Navigator', small: true,
+            in: 'Reads the technical record and writes your plain-words account of the program.',
+            lives: 'GPT-6.2 Sol · xhigh first.',
+            back: 'The seat ladders [ap:UM3CSW], `navigators`.',
+          },
+          {
+            id: 'ps-f-helpers', cat: 'ib-record', name: 'Helpers', small: true,
+            in: 'Legwork for a worker: a sweep, a batch of reads, a test run. The worker keeps the thinking and owns what they change.',
+            lives: 'DeepSeek V4.1 Flash · max, on Go (`quick-ds41go-flash`), then its [[outage order]]; in a [[company-facing]] program, Claude Haiku 5.5 · max.',
+            back: 'CAST [ap:DDXU5A], its helper paragraph: the one place that names them.',
+          },
+        ],
+      },
+      {
+        id: 'ps-deepseek',
+        title: 'With DeepSeek implementers',
+        sub: 'the same program, plus every DeepSeek guardrail',
+        lead: [
+          '**The full program exactly as it stands, with DeepSeek building, and every guardrail the relay series built for DeepSeek that fits a program where each leg has its own prompt.** It is the Brief Template DEEPSEEK IMPLEMENTERS [ap:64LSA4]. It restates nothing of the Universal template: each of its lines says only what DeepSeek adds, in program order.',
+          '**It binds by itself, whenever any implementer leg runs on [[DeepSeek]]:** any `ds41` agent, however it came to be chosen (the Brief, a ruling, the Manager, an outage fallback, a re-seat). Nobody has to name it. The Universal template sends the Conductor there in its opening lines, and the pages every author, reader and auditor follows say the same.',
+          '**Why so many guardrails.** DeepSeek\'s code and tests hold up; its measured failures are judgment: silent departures from an explicit instruction, wrong logic at a seam its own tests hide, and poor calls on when to escalate. So each guardrail takes a decision away from the leg, tests the leg\'s work against the contract before anything is built on it, or checks the work from outside after it lands.',
+        ],
+        cards: [
+          {cat: 'ib-relay', title: 'Where DeepSeek may implement', lines: [
+            'On no implementer ladder: the allocator never picks it. It implements in a relay series\' legs, and outside one only in a program you name for it (Conversation view, today). Never in a [[company-facing]] program. CAST [ap:DDXU5A] *Fallbacks* and the seat ladders\' `implementers` note say so, and both put its legs outside a relay under this template\'s guardrails.',
+          ]},
+          {cat: 'ib-relay', title: 'What it adds in cost', lines: [
+            'The Claude seats stay the full program\'s. The additions are GPT (the test author, piece checks, the finder\'s blind phase), DeepSeek (a reading costs cents on Go) and one warm author answer per reading (about 0.05–0.15 Claude point). The prompts grow by the design they now prescribe, and each reading puts up to about 45 minutes before its leg. These are the template\'s estimates.',
+          ]},
+        ],
+        items: [
+          {group: 'One unit, front to back', sub: 'what the template adds, in order', cat: 'ib-relay'},
+          {code: [
+            '# one DeepSeek unit, front to back',
+            'contract: no design left to the leg',
+            'GPT test author → acceptance tests T',
+            'author fork → the leg\'s prompt',
+            'DeepSeek reader → the author amends',
+            'DeepSeek leg: two or three pieces',
+            'the Conductor checks every landing',
+            ' ├ doubted piece → GPT piece check',
+            ' └ handed up → Sol step-up, for good',
+            'split audit, blind-first → merge',
+          ]},
+          {group: 'Front end', sub: 'before the first DeepSeek leg', cat: 'ib-in'},
+          {
+            id: 'ps-d-prepass', cat: 'ib-in', name: 'Pre-pass', small: true, tag: 'as in the full program, with three more reads',
+            in: 'As in the full program. When a fork will write a spec or a piece plan for a DeepSeek unit, the pre-pass also reads SPEC AUTHOR\'s *Series units* and *DeepSeek units outside a relay*, and READINESS READING §5.',
+            lives: 'Claude Opus 5.5 · max, then xhigh.',
+            back: 'The template [ap:64LSA4], item 1; the seat ladders [ap:UM3CSW].',
+          },
+          {
+            id: 'ps-d-contract', cat: 'ib-in', name: 'A contract that leaves the leg no design decision', toc: 'Zero-decision contract', tag: 'zero-decision',
+            in: 'The design the leg would otherwise choose is written down first: the exact files, every symbol with its signature, every data shape with one example, the call sites, how each edge case is handled. Where two reasonable builds would differ, the author chooses.',
+            lives: 'The [[spec author]] when there is a new spec, otherwise the prompt-author fork: Claude Opus 5.5 · max.',
+            back: 'The template [ap:64LSA4], item 2; SPEC AUTHOR [ap:COQHBV] *DeepSeek units outside a relay*; PROMPT AUTHOR [ap:IULRU4] §0.',
+            fields: [
+              ['A new spec', 'Its spec author\'s dispatch says `implementer: deepseek`. That brings in SPEC AUTHOR\'s *DeepSeek units outside a relay*, UNIT SPEC [ap:CITJB7] *Series units* (a piece plan of small, zero-decision pieces; §9 naming every acceptance test) and, for its spec audit, SPEC AUDITOR [ap:6F5EW9]\'s *Series units* lens: the spec read as the cheap implementer will read it.'],
+              ['A spec already locked', 'Each leg\'s prompt author prescribes whatever the spec leaves open.'],
+              ['No spec', 'The prompt author\'s first job writes the piece plan as a Working note, cut and written the same way.'],
+              ['Which', 'A spec-audited UnitSpec for an important or critical program\'s unit; a Working-note plan only for a small, low-stakes one. The rows ([[RTM]]) as for any new spec.'],
+            ],
+          },
+          {
+            id: 'ps-d-tests', cat: 'ib-in', name: 'Acceptance tests, first', toc: 'Acceptance tests', cmd: '--row IMPL.acceptance_tests',
+            in: 'Once a unit, before its first DeepSeek leg, a GPT session writes the tests from the contract, never the reverse: a test plan first, its questions answered by the contract\'s author, then the tests, each failing at the base for its stated reason (a test of preserved behaviour: passing), committed as T.',
+            lives: 'GPT-6.2 Sol · max.',
+            back: 'The seat ladders [ap:UM3CSW], `test_authors`; the template [ap:64LSA4], item 3; its prompt: PROMPT AUTHOR [ap:IULRU4] §5.',
+            fields: [
+              ['Then', 'The contract\'s author reads each file at T against the contract, one line a file: matches, or differs and how. A difference goes back to the test author.'],
+              ['Read-only', 'Legs start from T or later and never edit these files.'],
+              ['How far', 'Every behavioural piece. A small, low-stakes unit may narrow them to its high-risk pieces; never important or critical work.'],
+              ['Its prompt', 'From the author fork that writes the unit\'s first leg prompt; while a new spec is being written, from its spec author, before the spec\'s audit.'],
+            ],
+            fine: [
+              '- That ladder holds no Astra, and Claude only under [[care]] `open`: with ChatGPT closed, the front end waits.',
+            ],
+          },
+          {
+            id: 'ps-d-author', cat: 'ib-in', name: 'Every DeepSeek leg\'s prompt', tag: 'by a Claude fork of the pre-pass',
+            in: 'The first leg\'s, every continuation\'s, every repair\'s and every remediation round\'s. Beside the usual prompt: the design verbatim, a range of two or three small pieces, the acceptance files read-only, per-piece confidence and every [[departure]] in its Result, and when to land early.',
+            lives: 'Claude Opus 5.5 · max, then xhigh. Never a prompt the Conductor writes itself, never the [[heavy path]].',
+            back: 'The template [ap:64LSA4], item 4; PROMPT AUTHOR [ap:IULRU4] §0.',
+            fields: [
+              ['Forks from', 'The unit\'s pre-pass. Its socket says a reading will follow and that it will be resumed to answer it, so it keeps room.'],
+              ['Its pieces', 'Each about 100–150K of context and 30–50 calls, with a checkpoint commit at each, opening with the piece\'s id. The leg lands at the end of its range or at its landing target, never to fill its window.'],
+              ['Land early', 'Right after a high-risk piece that a later piece depends on, finished with an item unsure, a departure or low confidence, before starting the dependant; `blocked` with `step_up` naming the piece when it needs judgment the prompt does not give, or has beaten the leg once; `blocked` with a flag for a decision only the Conductor can make; on a high-risk piece, before touching code, when an item cannot be checked as written.'],
+              ['Never', 'A limitation or safety the piece did not ask for: one it believes is needed goes in its Result as a proposal.'],
+            ],
+            fine: [
+              '- These are LEG IN A SERIES [ap:J2F2IV]\'s rules in a prompt\'s own words, with none of the relay\'s mechanics.',
+            ],
+          },
+          {
+            id: 'ps-d-reading', cat: 'ib-in', name: 'A readiness reading before every DeepSeek leg', toc: 'Readiness reading', cmd: '--row AUDIT_SPEC.readiness', tag: 'always',
+            in: 'After the Conductor checks the prompt, one fresh DeepSeek reader reads it as the leg will, at the leg\'s base, runs and reads the acceptance tests, and says what it would have to guess. The author fork answers by amending the prompt; then the leg starts.',
+            lives: 'The leg\'s own DeepSeek agent: the reader sits on the seat it reads for.',
+            back: 'READINESS READING [ap:31ZMEB] §2–§5; the template [ap:64LSA4], item 5.',
+            fields: [
+              ['Every leg', 'Every DeepSeek leg on a prompt it has not read: the first, every continuation, every repair and every remediation round. The one exception: a session resumed to fix one named check on a prompt it has already read. Never skipped as too narrow.'],
+              ['At most two', 'A second reading only of named pieces; never a third. A piece still not rated *yes* goes to the step-up seat, is re-cut, or stays with a check after it.'],
+              ['Why every leg', 'A relay\'s legs share one standing prompt, read once a series. Here each leg starts from a newly written prompt, and new text is what a leg misreads.'],
+            ],
+          },
+          {group: 'The legs', sub: 'DeepSeek building', cat: 'ib-answer'},
+          {
+            id: 'ps-d-leg', cat: 'ib-answer', name: 'DeepSeek implementer',
+            in: 'Builds two or three [[piece|pieces]] a leg in its own worktree, from T, keeping every acceptance test passing, and reports per piece what it checked, how sure it is and every departure.',
+            lives: 'DeepSeek V4.1 Flash · max: the agent you named for the program, then its outage order, then the step-up seat.',
+            back: 'CAST [ap:DDXU5A] *Fallbacks* and its DeepSeek rows; the template [ap:64LSA4], item 6.',
+            fields: [
+              ['Its outage order', 'DeepSeek on Go, then Ollama Cloud, Command Code, Open Design, then OpenRouter: CAST\'s order for DeepSeek.'],
+              ['Bound by', 'Every guardrail of this template, on whichever DeepSeek seat it runs: CAST *Fallbacks* and the seat ladders\' `implementers` note both say so.'],
+              ['Never', 'In a company-facing program.'],
+            ],
+          },
+          {
+            id: 'ps-d-landing', cat: 'ib-answer', name: 'The Conductor\'s checks at every landing', toc: 'Landing checks', tag: 'by hand: no script runs between legs',
+            in: 'Before accepting a DeepSeek [[landing]]: the acceptance files unchanged since T, then run on the clean landed tree; the leg\'s named checks run again there; its departures, doubts and confidence read.',
+            lives: 'The Conductor itself: no new seat.',
+            back: 'The template [ap:64LSA4], item 7.',
+            fields: [
+              ['A changed acceptance file', 'One resume of the same session to restore it; a second change stops the unit. A test found wrong is corrected only by the test author, on the Conductor\'s [[DECISION]] recording the new T.'],
+              ['Stop at once', 'On a destructive command or a write outside the grant: the Conductor stops and tells the Manager in one line.'],
+            ],
+          },
+          {
+            id: 'ps-d-check', cat: 'ib-answer', name: 'A check after a doubted piece', toc: 'Piece check', cmd: '--row AUDIT_IMPL.piece_check',
+            in: 'When a landing finishes a high-risk piece that later work depends on, with an item unsure, a departure or low confidence (or a reading said "check after"), one GPT session checks that piece before anything builds on it.',
+            lives: 'GPT-6.2 Sol · max, never in the finder\'s session.',
+            back: 'The seat ladders [ap:UM3CSW], `findings` (role `piece checker`); the template [ap:64LSA4], item 8; its fixed prompt: the relay guidance [ap:24ZVP5], *The piece check*.',
+            fields: [
+              ['Its one line', '`accept`: the next leg. `repair: cheap`: a DeepSeek repair leg. `repair: frontier`: the step-up seat repairs it. `contract`: the author answers by amending. A repaired piece is checked once more.'],
+              ['Cost', 'About 0.05–0.2 ChatGPT point and 15–40 minutes, only when it fires.'],
+            ],
+          },
+          {
+            id: 'ps-d-stepup', cat: 'ib-answer', name: 'The step-up seat', toc: 'Step-up',
+            in: 'Takes over a piece DeepSeek hands up or cannot finish, on the same worktree, from the leg\'s Result and commits, on a prompt by the same author. A stepped-up piece never goes back to DeepSeek.',
+            lives: 'GPT-6.2 Sol · high (`quick-sol62-high`), in a cast row of its own.',
+            back: 'CAST [ap:DDXU5A] *Fallbacks*; the template [ap:64LSA4], items 6 and 9.',
+            fields: [
+              ['When', 'A leg lands `blocked` with `step_up`; a reading or the plan sends a piece to a stronger implementer; the DeepSeek outage order is used up; a check fails again after one fix; a piece spills twice; no checkpoint commit for 90 minutes; the author\'s amendment cannot settle a block; a piece check or the adjudicator says `repair: frontier`.'],
+              ['When DeepSeek is not working', 'After two step-ups in one unit, that unit finishes on the step-up seat. One bad unit: it finishes on the step-up seat, and the next one is cut smaller. Two DeepSeek units in a row that each need a third remediation chain or two step-ups: the rest run on the step-up seat, and the Manager is told.'],
+            ],
+            fine: [
+              '- Not the relay\'s step-up: a relay series arms its own list, from `quick-sol62-xhigh`. Each shape follows its own page. {{ps-relay/ps-r-up|The relay\'s step-up}}',
+            ],
+          },
+          {group: 'Back end', sub: 'before anything merges', cat: 'ib-sort'},
+          {
+            id: 'ps-d-audit', cat: 'ib-sort', name: 'Split audit, blind-first', tag: 'always · its prompts from a fork of a clean pre-pass',
+            in: 'Every unit DeepSeek built is audited before its commits merge, even when the Brief names no audit. The finder first writes and runs its own tests of the contract with the legs\' test changes undone, then reads theirs; the adjudicator rules on every finding and every declared departure.',
+            lives: 'Finder: GPT-6.2 Sol · max. Adjudicator: Claude Opus 5.5 · max.',
+            back: 'The seat ladders [ap:UM3CSW], `findings` and `deciding`; the template [ap:64LSA4], item 12; FINDINGS AUDITOR [ap:0D68PV] and ADJUDICATOR [ap:7NE7MN], §2a.',
+            fields: [
+              ['Forks from', 'One fork of a [[clean pre-pass]] writes both prompts, before any finding exists.'],
+              ['What the prompts carry', 'The relay template\'s *What counts as evidence* paragraph word for word, in both; in the finder\'s, also its checklist and its *Where to look first* order. The next unit\'s finder gets the last verdict\'s root causes and the pieces that drew findings, as where to look first.'],
+              ['Ruled out', 'Only by your explicit word in the Brief, and the Conductor\'s report says so. Its bar is the program\'s own; units may share one audit where the program\'s audit level allows, never in a critical program.'],
+            ],
+          },
+          {
+            id: 'ps-d-remed', cat: 'ib-sort', name: 'Remediation', small: true,
+            in: 'As in any program; its implementer rounds are DeepSeek legs like any other: an author\'s prompt, a reading first, the landing checks.',
+            lives: 'DeepSeek for `repair: cheap` items; the step-up seat for `repair: frontier`.',
+            back: 'The template [ap:64LSA4], item 13; REMEDIATION CHAIN [ap:TRNPMZ].',
+          },
+          {note: '**Unchanged from the full program:** the consolidator, the test analyst, the Navigator, the planners and the helpers. The rows ([[RTM]]) stay an option, on by default for a new spec. {{ps-full|The full program}}'},
+          {group: 'Left out, and why', sub: 'relay pieces that do not fit a prompt per leg', cat: 'ib-batch'},
+          {list: [
+            ['The relay script', 'No script runs between legs: the Conductor is woken at every landing, so the landing checks are its own, by hand.'],
+            ['The pre-screen', 'It reads an armed series\' saved state and cannot run outside one; the landing checks and the finder\'s blind phase gather the same facts.'],
+            ['One standing prompt', 'Each leg here has its own prompt, read before it runs.'],
+            ['A series\' rhythm', 'The four-leg cap, lumping after two clean series, the off-by-one start: the program\'s own audit placement stands in for it.'],
+          ]},
+        ],
+      },
+      {
+        id: 'ps-relay',
+        title: 'The relay series',
+        sub: 'cheap legs, DeepSeek first, a script between them',
+        lead: [
+          '**For a unit that needs several cheap legs: the Brief Template RELAY SERIES [ap:L3WEGW], cited beside the Universal template.** Cheap legs, DeepSeek first, take the unit\'s [[piece|pieces]] in order, on one frontier-written [[standing prompt]] per [[relay series|series]]. The relay, a script, starts each leg and checks every landing with no Conductor between, then closes the series with a free [[pre-screen]] and a split audit. The Conductor wakes once a series, or at the first real trouble.',
+          '**Doubt goes up to a frontier model, never down.** Unsure finished work goes to the audit; a piece a leg hands up goes to the GPT step-up seat; a doubted high-risk piece that later pieces build on stops the series for one [[piece check]].',
+        ],
+        cards: [
+          {cat: 'ib-relay', title: 'Seats, until the ladders have their rows', lines: [
+            'The step-down and step-up seats have no ladder rows yet (`step_down`, `step_up`), so a series is armed with the template\'s interim lists. `series_authors` and `test_authors` are on the ladders now, each starting at the template\'s interim seat: Claude Opus 5.5 · max for the series author, GPT-6.2 Sol · max for the test author.',
+          ]},
+          {cat: 'ib-batch', title: 'What the script holds', lines: [
+            'No seat of its own: `oc.sh relay start` runs the lists it is armed with, each tried in order when one fails to start. A used-up step-up list never falls back to the step-down list: the series finishes what does not depend on that piece, then waits.',
+          ]},
+        ],
+        items: [
+          {group: 'One unit, front to back', sub: 'the guidance\'s F0–F9, then each series', cat: 'ib-relay'},
+          {code: [
+            '# one unit in a relay series',
+            'Claude pre-pass, then one fork:',
+            ' the series author, for the whole unit',
+            ' ├ spec and piece plan, no decisions',
+            ' ├ the GPT test author\'s prompt',
+            ' └ standing prompt, audit prompts',
+            'GPT test author → acceptance tests',
+            'DeepSeek reader → the author answers',
+            'spec audit → LOCK → arm the relay',
+            'relay: legs 1 to 4, one prompt',
+            ' ├ doubted piece → GPT piece check',
+            ' └ handed up → GPT step-up leg',
+            'pre-screen (script) → split audit',
+            'series author amends → next series',
+          ]},
+          {group: 'Front end', sub: 'before the first leg', cat: 'ib-in'},
+          {
+            id: 'ps-r-prepass', cat: 'ib-in', name: 'Pre-pass', tag: 'F0',
+            in: 'Reads the series\' background once (the purpose, the contract, the documentation and gotchas, the code, the manuals its fork will play) and stops under about 0.35 of its window, leaving its fork room for a spec and the loops.',
+            lives: 'Claude Opus 5.5 · max, then xhigh: Claude only.',
+            back: 'The seat ladders [ap:UM3CSW], `series_authors`; the relay guidance [ap:24ZVP5], F0; SEATS [ap:H7FOFB] §4c.',
+          },
+          {
+            id: 'ps-r-author', cat: 'ib-in', name: 'Series author', cmd: '--row SPEC_AUTHOR.write', tag: 'a fork of the pre-pass, holding the whole unit',
+            in: 'One seat for the unit\'s whole design: writes the [[zero-decision]] spec and its piece plan, the test author\'s prompt, the standing prompt and both audit prompts; answers every report in its own session; amends the prompt after each series.',
+            lives: 'Its pre-pass\'s model: Claude Opus 5.5 · max.',
+            back: 'The seat ladders [ap:UM3CSW], `series_authors`; SPEC AUTHOR [ap:COQHBV] *Series units*; the relay template [ap:L3WEGW].',
+            fields: [
+              ['Forks from', 'The unit\'s pre-pass (F0). It keeps that one job for the whole unit: resumed while it has room, then a new fork of the same pre-pass.'],
+              ['Why Claude only', 'The test author is GPT, so a spec and its tests come from two families.'],
+              ['The rows', 'With `rtm` on ([[RTM]]: `full` by default for a UnitSpec unit, `light` for a Working-note plan), your words become rows first, and their questions go to the Manager before the draft.'],
+              ['Every acceptance file', 'It reads each one at the test author\'s commit against its plan, one line a file: your ruling.'],
+            ],
+          },
+          {
+            id: 'ps-r-tests', cat: 'ib-in', name: 'Test author', cmd: '--row IMPL.acceptance_tests', tag: 'F2–F5',
+            in: 'Writes the [[acceptance tests]] of every behavioural piece of the whole unit, from the plan, before the spec audit: a test plan and its questions first, the series author\'s answers, then the tests, each failing at the base, committed.',
+            lives: 'GPT-6.2 Sol · max; never Astra.',
+            back: 'The seat ladders [ap:UM3CSW], `test_authors`; the relay guidance [ap:24ZVP5], F2–F5.',
+          },
+          {
+            id: 'ps-r-reader', cat: 'ib-in', name: 'Readiness reader', cmd: '--row AUDIT_SPEC.readiness', tag: 'F6–F7, once a series',
+            in: 'Before arming, one fresh session reads exactly what a leg will read and says, piece by piece, what it would build, how it would prove it and what it would have to guess. The series author answers.',
+            lives: 'The series\' first step-down agent: DeepSeek V4.1 Flash · max, on Go.',
+            back: 'The relay template [ap:L3WEGW], *The cast, by ladder row*; READINESS READING [ap:31ZMEB] §1.',
+            fields: [
+              ['At most two', 'A second reading only of named pieces; never a third: a piece still misread is re-cut or routed to a frontier implementer.'],
+              ['Company-facing', '`quick-grok47sub-high`, like the legs.'],
+            ],
+          },
+          {
+            id: 'ps-r-specaudit', cat: 'ib-in', name: 'Spec audit', tag: 'F8, then LOCK',
+            in: 'Reviews the spec and every acceptance test together, with the cheap-implementer lens: would a DeepSeek leg build this without a guess? GO leads to [[LOCK]], by the Conductor\'s [[DECISION]]; AMEND to a revision first.',
+            lives: 'As the Brief names it: split, the finder GPT-6.2 Sol · max and the adjudicator Claude Opus 5.5 · max.',
+            back: 'The relay template [ap:L3WEGW], *Where the audits run*; SPEC AUDITOR [ap:6F5EW9] *Series units*.',
+          },
+          {
+            id: 'ps-r-arm', cat: 'ib-in', name: 'Arming helper', small: true, tag: 'F9',
+            in: 'Compares each piece of the standing prompt with the spec, word for word and field for field, and each acceptance file\'s bytes, before the relay starts.',
+            lives: 'CAST\'s helper default: DeepSeek V4.1 Flash · max, on Go.',
+            back: 'The relay guidance [ap:24ZVP5], *Arming*; CAST [ap:DDXU5A].',
+          },
+          {group: 'The legs', sub: 'the relay runs them', cat: 'ib-answer'},
+          {
+            id: 'ps-r-relay', cat: 'ib-batch', name: 'The relay', cmd: 'oc.sh relay start', tag: 'a script, no model',
+            in: 'Starts each leg on its seat, runs fixed checks on every landing (each with one action: flag, back, step up or stop), and at the series\' end runs the pre-screen and the audit pair. One background wait is the Conductor\'s only wake.',
+            lives: 'No model: the seats are the lists it is armed with.',
+            back: 'Its code: `scripts/oc_relay.py` (`cast_from_args`, `start_with_fallback`, `next_seat`); the relay guidance [ap:24ZVP5].',
+          },
+          {
+            id: 'ps-r-down', cat: 'ib-answer', name: 'Step-down legs', tag: 'the legs\' default seat',
+            in: 'Up to four legs a series, step-up legs included, each taking the pieces its header lists in order, two or three to a leg, on the one standing prompt, and landing with a capped report the relay checks.',
+            lives: 'DeepSeek V4.1 Flash · max: `quick-ds41go-flash`, then Ollama, Command Code, Open Design and OpenRouter, then `quick-glm53sub-flash-max`.',
+            back: 'The relay template [ap:L3WEGW], *The cast, by ladder row* (an interim list: no `step_down` row yet); armed with `relay start --agent`.',
+            fields: [
+              ['Their rules', 'LEG IN A SERIES [ap:J2F2IV]: read back each piece before editing it, a checkpoint commit per piece, every departure declared, an honest confidence, never an acceptance file edited, `blocked` rather than a workaround.'],
+              ['Company-facing', '`quick-grok47sub-high`.'],
+            ],
+          },
+          {
+            id: 'ps-r-up', cat: 'ib-answer', name: 'Step-up legs', tag: 'GPT only',
+            in: 'Take a piece a leg hands up, or one a ruling steps up, and finish it. Never a fallback to the step-down list.',
+            lives: 'GPT-6.2 Sol · xhigh (`quick-sol62-xhigh`), then `quick-sol62-max`, `quick-sol61-xhigh`, `quick-sol61-max`.',
+            back: 'The relay template [ap:L3WEGW], *The cast, by ladder row* (an interim list: no `step_up` row yet); armed with `--step-up-agent`.',
+            fine: [
+              '- Not the full program\'s DeepSeek step-up, which is `quick-sol62-high` (CAST *Fallbacks*). Each shape follows its own page. {{ps-deepseek/ps-d-stepup|With DeepSeek, the step-up}}',
+            ],
+          },
+          {
+            id: 'ps-r-frontier', cat: 'ib-answer', name: 'Frontier pieces', small: true, tag: '`route: frontier`',
+            in: 'A piece the plan routes to a stronger implementer runs as its own leg on that seat.',
+            lives: 'GPT-6.2 Sol · max first.',
+            back: 'The seat ladders [ap:UM3CSW], `implementers`; armed with `--implementer-agent`.',
+          },
+          {
+            id: 'ps-r-check', cat: 'ib-answer', name: 'Piece check', cmd: '--row AUDIT_IMPL.piece_check', tag: 'when the relay stops `check_due`',
+            in: 'A planned or doubted high-risk piece with pieces still to build on it stops the series; one GPT session checks that piece and ends with one line: accept, repair (cheap or frontier), or contract.',
+            lives: 'GPT-6.2 Sol · max, never the series\' finder\'s session.',
+            back: 'The seat ladders [ap:UM3CSW], `findings` (role `piece checker`); the relay guidance [ap:24ZVP5], *The piece check*.',
+          },
+          {group: 'Back end', sub: 'closing each series', cat: 'ib-sort'},
+          {
+            id: 'ps-r-prescreen', cat: 'ib-batch', name: 'Pre-screen', cmd: 'oc.sh relay prescreen', tag: 'a script, no model',
+            in: 'The facts at the series\' end, before any auditor reads: the done-when trace, the base tests run blind, test integrity, every departure and unsure item, a process scan. Evidence, never a verdict.',
+            lives: 'No model, no cost.',
+            back: 'Its code: `scripts/oc_relay.py` (`build_prescreen`); the relay template [ap:L3WEGW], *The series audit*.',
+          },
+          {
+            id: 'ps-r-finder', cat: 'ib-sort', name: 'Finder, blind-first',
+            in: 'Starts in the blind worktree (the head with the series\' test changes undone), writes and runs its own tests of the contract, and only then reads the legs\' tests and story.',
+            lives: 'GPT-6.2 Sol · max; the same in a company-facing program.',
+            back: 'The seat ladders [ap:UM3CSW], `findings`; FINDINGS AUDITOR [ap:0D68PV] §2a; armed with `--finder-agent`.',
+          },
+          {
+            id: 'ps-r-adj', cat: 'ib-sort', name: 'Adjudicator',
+            in: 'Rules on every finding and every departure and marks each repair cheap or frontier. GO: the next series. AMEND: a remediation chain, whose rounds may run as short series of their own.',
+            lives: 'Claude Opus 5.5 · max.',
+            back: 'The seat ladders [ap:UM3CSW], `deciding`; ADJUDICATOR [ap:7NE7MN] §2a; armed with `--adjudicator-agent`.',
+            fields: [
+              ['Placement', 'Every series at first; after two clean series the next two may share one audit; never in a critical program; no series is left out of every audit.'],
+              ['Its prompts', 'Written by the series author before the series\' first leg lands (F5); the relay fills in the base, the head and the pre-screen.'],
+            ],
+          },
+          {
+            id: 'ps-r-again', cat: 'ib-sort', name: 'The series author, again', small: true,
+            in: 'After every series it reads the report, the legs\' reports and the verdict, and amends the standing prompt for the next series, never rewriting it; each later series gets one reading before it is armed.',
+            lives: 'The same series author, resumed; or a new fork of the pre-pass when it has no room.',
+            back: 'The relay template [ap:L3WEGW], *The series author goes again*.',
+          },
+          {group: 'Support', sub: 'beside the series', cat: 'ib-record'},
+          {
+            id: 'ps-r-conductor', cat: 'ib-record', name: 'Conductor',
+            in: 'Arms each series with one command and one background wait, rules on every stop by [[DECISION]], and calibrates each verdict. Nothing per leg.',
+            lives: 'Kimi K3.1 Pro · max first; a critical program keeps it on Claude Opus 5.5 · xhigh.',
+            back: 'The seat ladders [ap:UM3CSW], `conductor`; the relay template [ap:L3WEGW], *Care*.',
+            fine: [
+              '- A critical program runs at [[care]] `careful` and holds its Conductor on Claude with an exception in its settings, `conductor: {only: [opus55-xhigh]}`: under `careful` the ladder\'s preferred Conductor is Kimi alone.',
+            ],
+          },
+          {note: '**As in the full program:** the helpers (CAST [ap:DDXU5A]), the test analyst (by time and test volume, never per leg), the Navigator, and the consolidator: at most one [[PREFIX]] a series, none when every unit runs in series, and the [[FINAL]] at the unit\'s close.'},
+        ],
+      },
+      {
+        id: 'ps-heavy',
+        title: 'Without pre-passes',
+        sub: 'the older full program · not used now',
+        lead: [
+          '**Before pre-passes, every prompt author was a full lead seat started from scratch.** Each read the whole background itself, for every prompt it wrote. Or there was no prompt author, and each worker was dispatched to read its own manual, clauses and material: the [[heavy path]].',
+          '**What is left of it.** The heavy path stays available for a job that needs it; the Brief\'s Pieces block or a [[DECISION]] says why. An author used once is now a fresh pre-pass with one fork. Never for a DeepSeek leg. Everything else (the spec author, the implementers, the audits, the support) is as in {{ps-full|the full program}}.',
+        ],
+        items: [
+          {table: {
+            columns: ['', 'Without pre-passes', 'With pre-passes, today'],
+            rows: [
+              ['A prompt author', 'A full seat, started fresh for each prompt, reading everything itself.', 'A fork of a finished pre-pass, warm from its first call.'],
+              ['The reading', 'Paid by every author, every time.', 'Paid once; every fork inherits it.'],
+              ['A worker with no author', 'Dispatched to read its manual, clauses and material itself.', 'The same: the heavy path, an exception with its reason written down.'],
+            ],
+          }},
+          {group: 'Its two seats', sub: 'one still in use, as an exception', cat: 'ib-in'},
+          {
+            id: 'ps-h-author', cat: 'ib-in', name: 'Prompt author, as a full seat', toc: 'Full-seat prompt author',
+            in: 'Read everything the worker would need, from scratch, then wrote its prompt; the next prompt started another fresh seat.',
+            lives: 'Claude Opus 5.5 · max, then xhigh, as today.',
+            back: 'The seat ladders [ap:UM3CSW], `prompt_authors`; today: the Universal template [ap:CDRDBM] §2 and PRE-PASS AND FORKS [ap:EVN89Y] (a one-use author is a fresh pre-pass with one fork).',
+          },
+          {
+            id: 'ps-h-heavy', cat: 'ib-in', name: 'The heavy path',
+            in: 'A worker dispatched with its role manual, clauses and material, reading them all itself, with no prompt author.',
+            lives: 'The worker\'s own seat, from its ladder.',
+            back: 'The Universal template [ap:CDRDBM] §2: kept as an exception.',
+          },
+        ],
+      },
+      {
+        id: 'ps-where',
+        aside: true,
+        title: 'Where each seat is set',
+        sub: 'the pages and the code, for today\'s seat',
+        lead: [
+          '**This tab names the row and the page; the page holds today\'s seat.** Seats move when a ladder line moves or CAST changes, so read the page before relying on a seat named here.',
+        ],
+        items: [
+          {group: 'The pages', cat: 'ib-you'},
+          {list: [
+            ['🪜 SEAT LADDERS [ap:UM3CSW]', 'Your page. Every role\'s seats in three rungs (preferred, acceptable, last resort), and `roles:`, which role uses which ladder. The rows this tab names: `conductor`, `implementers`, `prompt_authors`, `consolidators`, `spec_authors`, `series_authors`, `test_authors`, `planners`, `findings`, `deciding`, `navigators`, `test_sidecars`. The `implementers` note: DeepSeek is on no implementer ladder; it implements through the relay\'s step-down row, and outside a relay only in a program you name, under the DeepSeek template.'],
+            ['✅ CAST [ap:DDXU5A]', 'Every agent and its model; its helper paragraph, the one place that names the helpers and their order; *Fallbacks*: where DeepSeek may implement, its step-up `quick-sol62-high`, and its seats under every guardrail of the DeepSeek template.'],
+            ['🧱 UNIVERSAL BRIEF TEMPLATE [ap:CDRDBM]', 'The full program\'s pieces, when each runs, and the line that sends a Conductor to the DeepSeek template.'],
+            ['🐋 … DEEPSEEK IMPLEMENTERS [ap:64LSA4]', 'What DeepSeek adds, item by item, and its knobs, its cast by ladder row among them.'],
+            ['🔁 RELAY SERIES [ap:L3WEGW]', 'The relay\'s shape, its cast (the interim step-down and step-up lists among them) and *The series audit*; its guidance [ap:24ZVP5] for the front end, the piece check and the stops.'],
+            ['PRE-PASS AND FORKS [ap:EVN89Y] · SEATS [ap:H7FOFB] §4c', 'What forks from a pre-pass, and how one is started, forked and extended.'],
+            ['READINESS READING [ap:31ZMEB]', 'Which legs get a reading, on which seat, and how its author answers.'],
+          ]},
+          {group: 'The code', cat: 'ib-batch'},
+          {list: [
+            ['`scripts/oc_seat.py`', '`dispatch --lead --pre-pass` starts a pre-pass; `fork --base` forks it (`fork_claude` on Claude Code); `resume --extend` adds reading on purpose.'],
+            ['`scripts/oc_relay.py`', 'The relay. `cast_from_args` and `leg_agents` take the armed lists; `start_with_fallback` tries each in order; `defer_step_up` makes the series wait rather than step down; `next_seat` picks each leg\'s pieces; `build_prescreen` and `run_audit_pair` close the series. No seat is written into it.'],
+          ]},
+          {group: 'The step-up, shape by shape', cat: 'ib-relay'},
+          {note: '**Two shapes, two step-ups, each from its own page.** With DeepSeek in the full program: `quick-sol62-high`, from CAST *Fallbacks*. In a relay series: `quick-sol62-xhigh`, then `quick-sol62-max`, `quick-sol61-xhigh`, `quick-sol61-max`, the relay template\'s interim list until a `step_up` ladder row exists.'},
+        ],
+      },
+    ],
+  }, {
     id: 'glossary',
     title: 'Glossary',
     intro: 'Every internal word the entries use. A dotted underline anywhere in Help is one of these: point at it, or tap it.',
@@ -3325,6 +3927,47 @@ window.opcHelpContent = {
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the tick sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the tick, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
         {term: 'Urgent', also: ['straight through'], text: 'A message the inbox sends on at once instead of in the batch: a HALT or a question from a critical program, a message addressed to you, the allocator\'s runaway spike. No other exceptions.'},
+      ]},
+      {title: 'Program shapes', terms: [
+        {term: 'Pre-pass', also: ['pre-passes'], text: 'A session that does a program\'s heavy reading once and then stops, writing no prompt or consolidation itself (only its own `## Result`, saying what it read). Each prompt-author, consolidator or later planner job runs in a new fork of its finished reading. `oc.sh seat dispatch --lead --pre-pass`.'},
+        {term: 'Pre-pass fork', also: ['author fork', 'author forks', 'forks of a pre-pass'], text: 'A new session holding a finished pre-pass\'s whole reading, given one job by its own socket. It keeps the pre-pass\'s model and may change its thinking level. Not the Manager\'s fork, which copies the Manager\'s own conversation. `oc.sh seat fork --base ‹id›`.'},
+        {term: 'Clean pre-pass', text: 'A pre-pass made before any results exist and never extended with them, so the auditors\' prompt authors forked from it hold nothing an auditor may not see.'},
+        {term: 'Prompt author', also: ['prompt authors'], text: 'The agent that reads what a worker would read and writes that worker\'s whole prompt: its purpose, its gotchas, a checked starting map, the contract by handle. Usually a pre-pass fork. It never does the worker\'s job.'},
+        {term: 'Spec author', also: ['spec authors'], text: 'The agent that writes a spec when a contract must be agreed before code. Optional in a full program; in a relay series, the series author.'},
+        {term: 'Spec', also: ['specs', 'UnitSpec', 'specification'], text: 'A written contract for one unit (a UnitSpec), a wave or a whole program, agreed before code. Many programs have none: the prompt is the contract.'},
+        {term: 'Spec audit', also: ['LOCK', 'locked'], text: 'The review of a spec before code. Its GO leads to LOCK, the Conductor\'s DECISION that freezes the spec; after that only a revision (REVISE) changes it.'},
+        {term: 'RTM', also: ['rows', 'the rows'], text: 'Your words as rows: written down when written for you, set against each other, their questions sent to the Manager before the draft, and traced to the spec. On by default for a new spec; an option in every shape. Worker clause RTM [ap:FHHTZB].'},
+        {term: 'Implementer', also: ['implementers'], text: 'The worker that builds the code, one leg at a time, in its own worktree.'},
+        {term: 'Worktree', also: ['worktrees'], text: 'A separate checkout of the repository on its own branch, so each worker builds without touching `main` or anyone else\'s work. The Conductor merges it.'},
+        {term: 'Frontier', also: ['frontier model', 'frontier implementer', 'route: frontier'], text: 'The strongest models, Claude Opus and GPT Sol, as against a cheap implementer such as DeepSeek. `route: frontier` gives one piece to a stronger implementer.'},
+        {term: 'DeepSeek', also: ['ds41'], text: 'DeepSeek V4.1 Flash, a cheap Chinese model, at max: every `ds41` agent, `quick-ds41go-flash` on your OpenCode Go plan first. The default helper; an implementer only in a relay series or in a program you name for it; never in a company-facing program.'},
+        {term: 'Company-facing', also: ['company-facing program'], text: 'A program configured with `rule:no_chinese` where no model made in China may run. DeepSeek, GLM and Kimi are left out there; CAST and the seat ladders name its seats.'},
+        {term: 'Readiness reading', also: ['readiness reader', 'readiness readings'], text: 'Before anyone builds, one fresh session on the implementer\'s own model reads the plan as the implementer will and says what it would have to guess. The plan\'s author answers by amending it. READINESS READING [ap:31ZMEB].'},
+        {term: 'Acceptance tests', also: ['acceptance test', 'acceptance files'], text: 'Tests a GPT test author writes from the contract before any leg builds, each failing at the base for its stated reason, committed (that commit is called T). No leg may edit them.'},
+        {term: 'Test author', text: 'A GPT session, Sol 6.2 at max, that writes a unit\'s acceptance tests from its contract, in two passes, before the legs. It decides no behaviour.'},
+        {term: 'Piece', also: ['pieces', 'piece plan'], text: 'One planned step of a unit, with its own done-when, small enough that two or three fit one leg. The piece plan is the unit\'s work as ordered pieces.'},
+        {term: 'Zero-decision', also: ['zero-decision spec'], text: 'A spec or prompt that leaves the leg no design decision: the exact files, every symbol with its signature, every data shape with an example, the call sites and each edge case, chosen in advance.'},
+        {term: 'Landing', also: ['land', 'lands'], text: 'A leg finishing: its work committed, its Result written. A relay series checks every landing by script; with DeepSeek outside a relay, the Conductor checks it by hand.'},
+        {term: 'Departure', also: ['departures'], text: 'Anything a leg did not do exactly as its prompt said, and any decision its prompt did not make, declared one line each in its Result. The adjudicator rules on each.'},
+        {term: 'Piece check', also: ['piece checker', 'check_due'], text: 'One GPT session that checks one finished, doubted piece before later pieces build on it, and ends with one line: accept, repair (cheap or frontier), or contract.'},
+        {term: 'Step-up', also: ['step-up seat', 'step up', 'stepped up'], text: 'A stronger GPT seat that takes over a piece a cheap leg hands up or cannot finish. A stepped-up piece never goes back to the cheap seat.'},
+        {term: 'Step-down', also: ['step-down legs', 'step-down seat'], text: 'In a relay series, the legs\' default seat: an ordered list of cheap agents, DeepSeek first, the next tried when one fails to start.'},
+        {term: 'Split audit', also: ['finder', 'adjudicator', 'audit pair'], text: 'An audit in two halves: a finder (GPT) lists everything that might matter and passes no verdict; an adjudicator (Claude) judges each finding against the program\'s bar and writes the one verdict.'},
+        {term: 'Verdict', also: ['GO', 'AMEND'], text: 'An audit\'s one ruling: GO (the work stands) or AMEND (repairs first, through a remediation chain).'},
+        {term: 'Blind-first', text: 'The finder\'s mode for a cheap implementer\'s work: it writes and runs its own tests of the contract, with the legs\' test changes undone, before it reads their tests or story.'},
+        {term: 'Remediation chain', also: ['remediation', 'chain'], text: 'The repairs after an AMEND: rounds of fixes, each closed by a focused recheck, at soft targets of five chains and six rounds a chain.'},
+        {term: 'Relay series', also: ['series', 'oc.sh relay'], text: 'A unit\'s pieces built by cheap legs on one standing prompt, up to four legs a series, with a script, `oc.sh relay`, starting and checking each leg and no Conductor between. Not the inbox\'s relay of an answer line.'},
+        {term: 'Standing prompt', text: 'A relay series\' one prompt, written by the series author and free of state, read by every leg of the series. No leg edits it; the relay checks its hash.'},
+        {term: 'Series author', text: 'In a relay series, the one Claude seat that holds the unit\'s design from the first draft to the last series: a fork of the pre-pass that writes the spec, the standing prompt and every test and audit prompt, and answers every report.'},
+        {term: 'Pre-screen', text: '`oc.sh relay prescreen`: the facts at a series\' end, gathered by script before any auditor reads, with no model. Evidence, never a verdict.'},
+        {term: 'Consolidator', also: ['consolidators'], text: 'Once results multiply, the agent that keeps the program\'s running record (a PREFIX), so the next prompt author reads one record instead of every result, and writes the FINAL when a scope closes.'},
+        {term: 'Test analyst', also: ['test sidecar'], text: 'A cheap quick worker that reads where a program\'s test time went and rewrites its hot list for the prompt authors\' test plans. On by default above two implementers.'},
+        {term: 'Planner', also: ['planners', 'spine planner', 'support planner'], text: 'An agent for a planning job: the spine planner proposes or checks the primary pieces, the support planner the assistance around them. Most programs need neither at the start.'},
+        {term: 'Heavy path', text: 'A worker dispatched to read its own manual, clauses and material, with no prompt author. Kept as an exception, its reason written down; never for a DeepSeek leg.'},
+        {term: 'Brief Template', also: ['Brief Templates', 'Universal Brief Template'], text: 'Reusable Brief wording for a program\'s shape, cited by handle in a Brief and followed by its Conductor: the Universal Brief Template [ap:CDRDBM], its DeepSeek variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW].'},
+        {term: 'CAST', text: 'The page of every registered agent and its model, [ap:DDXU5A]: the helper default and its outage order, the DeepSeek routes, and where DeepSeek may implement: a relay series\' step-down legs (under RELAY SERIES), or a program you name for it (under the DeepSeek template\'s guardrails).'},
+        {term: 'Outage order', also: ['fallback', 'fallbacks'], text: 'The seats tried next, in order, when one fails to start or is refused (an outage, a quota, a 402). CAST names them, for helpers and for DeepSeek.'},
+        {term: 'Thinking level', also: ['level', 'levels'], text: 'How hard a model thinks: low, medium, high, xhigh or max. The agent name carries it: `quick-sol62-high` is GPT-6.2 Sol at high.'},
       ]},
     ],
   }],

@@ -9,8 +9,9 @@
 // rows and what opens in them, the allocator tab (its own organizing table, contents and sections, links that walk down
 // to a section or an entry, a worked example shown as written and recomputed), the inbox tab (its own organizing table,
 // contents and sections, the reply grammar and relay labels, its bell, halt bar, hourly check-in and App history route
-// as landed), the Glossary and its terms' definitions, on
-// the desktop (wide) and at phone width. Each tab's
+// as landed), the program shapes tab (its own organizing table, contents and sections: each shape's agents with their
+// seats and the page or code that sets each, its flow sketches kept to one line a line on the phone), the Glossary and
+// its terms' definitions, on the desktop (wide) and at phone width. Each tab's
 // At a glance choice survives close/reopen and actual document reloads, independently even when tabs share a table.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
@@ -58,8 +59,8 @@
       JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
       content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
       content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: four tabs, the kinds, the allocator, the inbox, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
+    check('content: five tabs, the kinds, the allocator, the inbox, the program shapes, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
       kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
       kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
@@ -337,6 +338,59 @@
       ['inbox agent','primary','item','disposition','batch','batch window','tick','answer line','relay','urgent','halt bar','bell','watch'].every(t=>terms.has(t))&&
       !/receipt/i.test(JSON.stringify(inbox))&&/the inbox tab/.test(content.checked)&&/f896f7da/.test(content.checked)&&/1850b0ce/.test(content.checked)&&/Standing agents/.test(content.checked)&&
       has(said('steer-manager'),/\[\[inbox agent\]\]/,/\{\{ib-reaches\|/)&&has(aent('al-notice'),/\[\[inbox agent\]\]/,/\{\{ib-reaches\/ib-r-allocator\|/));
+    // ---- The program shapes tab: the Toolkit's program shapes as installed (the Universal Brief Template [ap:CDRDBM], its DeepSeek
+    // variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW] with its guidance), each agent with its default seat and the page or code that sets it
+    const shapes=content.tabs.find(t=>t.id==='shapes')||{sections:[],glance:{rows:[],columns:[],why:[]},columns:[]};
+    const ssec=id=>shapes.sections.find(s=>s.id===id)||{items:[],lead:[]},sall=shapes.sections.flatMap(entriesOf),sent=id=>JSON.stringify(sall.find(e=>e.id===id)||{});
+    const sgroups=id=>ssec(id).items.filter(i=>i.group).map(i=>i.group);
+    check('shapes: a tab of its own after the inbox, before the Glossary, titled 🧭 Program shapes, its rows answering what it does · its default seat · where that is set; its own organizing table: the four shapes in your order, each by its front end, its legs and its back end, each opening its section, and four reasons; its ids are its own',
+      shapes.title==='🧭 Program shapes'&&shapes.columns.join('|')==='What it does|Its default seat|Where that is set'&&shapes.jump===true&&
+      shapes.glance.columns.join('|')==='Shape|Front end|The legs|Back end'&&
+      shapes.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='1 · The full program>ps-full|2 · The same, with DeepSeek>ps-deepseek|3 · The relay series>ps-relay|4 · Without pre-passes>ps-heavy'&&
+      shapes.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&shapes.glance.why.length===4&&
+      shapes.sections.every(s=>s.id.startsWith('ps-'))&&sall.every(e=>e.id.startsWith('ps-'))&&
+      new Set([...ids,...aall.map(e=>e.id),...iall.map(e=>e.id),...sall.map(e=>e.id)]).size===ids.length+aall.length+iall.length+sall.length);
+    check('shapes: one section a shape (the full program, then with DeepSeek, the relay series, without pre-passes), then one aside on where each seat is set; each shape names every agent at its front end, its legs and its back end, the support too ('+sall.length+' entries)',
+      shapes.sections.map(s=>s.id).join(' ')==='ps-full ps-deepseek ps-relay ps-heavy ps-where'&&shapes.sections.slice(0,4).every(s=>!s.aside)&&shapes.sections[4].aside===true&&
+      ['ps-full','ps-deepseek','ps-relay'].every(id=>['Front end','The legs','Back end'].every(g=>sgroups(id).includes(g)))&&
+      ['ps-full','ps-relay'].every(id=>sgroups(id).includes('Support'))&&sall.length>=35&&
+      entriesOf(ssec('ps-full')).map(e=>e.id).join(' ')==='ps-f-prepass ps-f-author ps-f-spec ps-f-reading ps-f-impl ps-f-audit ps-f-consol ps-f-conductor ps-f-test ps-f-planner ps-f-nav ps-f-helpers'&&
+      entriesOf(ssec('ps-relay')).map(e=>e.id).join(' ')==='ps-r-prepass ps-r-author ps-r-tests ps-r-reader ps-r-specaudit ps-r-arm ps-r-relay ps-r-down ps-r-up ps-r-frontier ps-r-check ps-r-prescreen ps-r-finder ps-r-adj ps-r-again ps-r-conductor');
+    check('shapes: every entry has a category, a name and the three cells, its seat as model · level and its third naming the page or the code that sets it; every fork names the pre-pass it forks from; no bare internal name in a closed row; never a receipt',
+      sall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
+      sall.every(e=>/\[ap:[A-Z0-9]{6}\]|`scripts\//.test(e.back))&&sall.filter(e=>/ · (max|xhigh|high)\b/.test(e.lives)).length>=25&&
+      (()=>{const forks=sall.filter(e=>/fork/i.test(e.tag||''));return forks.length>=6&&forks.every(e=>entryFields(e).includes('Forks from'));})()&&
+      !/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(sall.flatMap(e=>[e.name,e.tag||'',e.in,e.lives,e.back]).join('\n').replace(/\[\[[^\]]*\]\]/g,''))&&
+      !/receipt/i.test(JSON.stringify(shapes)));
+    check('shapes: the DeepSeek shape binds by itself whenever any implementer leg runs on DeepSeek, however chosen, from its template; its guardrails in order (zero-decision contract, GPT acceptance tests first, an author fork for every leg\'s prompt, a reading before every DeepSeek leg, the landing checks, a check after a doubted piece, the Sol step-up, a split blind-first audit always), and what it leaves out',
+      has(ssec('ps-deepseek').lead.join(' '),/\[ap:64LSA4\]/,/It binds by itself, whenever any implementer leg runs on \[\[DeepSeek\]\]/,/however it came to be chosen/,/Nobody has to name it/)&&
+      entriesOf(ssec('ps-deepseek')).map(e=>e.id).join(' ')==='ps-d-prepass ps-d-contract ps-d-tests ps-d-author ps-d-reading ps-d-leg ps-d-landing ps-d-check ps-d-stepup ps-d-audit ps-d-remed'&&
+      has(sent('ps-d-contract'),/implementer: deepseek/,/PROMPT AUTHOR \[ap:IULRU4\] §0/)&&has(sent('ps-d-tests'),/GPT-6\.2 Sol · max/,/`test_authors`/,/IMPL\.acceptance_tests/)&&
+      has(sent('ps-d-reading'),/Never skipped as too narrow/,/never a third/,/The one exception: a session resumed to fix one named check/)&&
+      has(sent('ps-d-stepup'),/`quick-sol62-high`/,/CAST \[ap:DDXU5A\] \*Fallbacks\*/,/never goes back to DeepSeek/)&&
+      has(sent('ps-d-audit'),/even when the Brief names no audit/,/Only by your explicit word in the Brief/,/FINDINGS AUDITOR \[ap:0D68PV\]/,/ADJUDICATOR \[ap:7NE7MN\]/)&&
+      has(JSON.stringify(ssec('ps-deepseek').cards),/On no implementer ladder: the allocator never picks it/,/both put its legs outside a relay under this template's guardrails/)&&
+      has(sent('ps-d-leg'),/Bound by/,/CAST \*Fallbacks\* and the seat ladders' `implementers` note both say so/)&&
+      (ssec('ps-deepseek').items.find(i=>i.list)||{list:[]}).list.map(x=>x[0]).join('|')==='The relay script|The pre-screen|One standing prompt|A series\' rhythm');
+    check('shapes: the relay series as its own pages say: the series author a fork of the pre-pass on series_authors, the GPT test author, one reading a series on the first step-down agent, the interim step-down list from quick-ds41go-flash and the GPT-only step-up list from quick-sol62-xhigh, never a fallback to the step-down list; the relay a script holding no seat; the pre-screen; the split series audit',
+      has(sent('ps-r-author'),/`series_authors`/,/Forks from/,/two families/)&&has(sent('ps-r-reader'),/first step-down agent/,/`quick-grok47sub-high`/)&&
+      has(sent('ps-r-down'),/`quick-ds41go-flash`/,/`quick-glm53sub-flash-max`/,/no `step_down` row yet/,/LEG IN A SERIES \[ap:J2F2IV\]/)&&
+      has(sent('ps-r-up'),/`quick-sol62-xhigh`/,/`quick-sol61-max`/,/Never a fallback to the step-down list/,/no `step_up` row yet/,/`quick-sol62-high`/)&&
+      has(sent('ps-r-relay'),/No model/,/`scripts\/oc_relay\.py`/)&&has(sent('ps-r-prescreen'),/Evidence, never a verdict/,/`build_prescreen`/)&&
+      has(sent('ps-r-finder'),/blind worktree/,/GPT-6\.2 Sol · max/)&&has(sent('ps-r-adj'),/Claude Opus 5\.5 · max/,/no series is left out of every audit/));
+    check('shapes: the full program as installed (a pre-pass and its forks, the spec author by judgment, frontier implementers, an audit only when allowed, its prompts from a clean pre-pass); the rows an option in both shapes; without pre-passes, the older shape and what is left of it; where each seat is set, by page and code, the two step-ups each from its own page',
+      has(ssec('ps-full').lead.join(' '),/\[ap:CDRDBM\]/,/An audit runs only when you allowed one/)&&has(sent('ps-f-author'),/Forks from/,/Never for a DeepSeek leg/)&&
+      has(sent('ps-f-audit'),/\[\[clean pre-pass\]\]/,/None unless you allowed one/)&&has(sent('ps-f-impl'),/GPT-6\.2 Sol · max/,/On no implementer ladder/)&&
+      /\[\[RTM\]\]/.test(sent('ps-f-spec'))&&/\[\[RTM\]\]/.test(sent('ps-r-author'))&&/\[\[RTM\]\]/.test(JSON.stringify(ssec('ps-deepseek')))&&
+      has(ssec('ps-heavy').lead.join(' '),/full lead seat started from scratch/,/heavy path/,/Never for a DeepSeek leg/)&&(ssec('ps-heavy').items.find(i=>i.table)||{table:{rows:[]}}).table.rows.length===3&&
+      has(JSON.stringify(ssec('ps-where')),/SEAT LADDERS \[ap:UM3CSW\]/,/CAST \[ap:DDXU5A\]/,/`scripts\/oc_relay\.py`/,/`scripts\/oc_seat\.py`/,/Two shapes, two step-ups/));
+    check('shapes: each shape\'s flow sketch is shown as written, short enough for the phone (40 characters a line), with no markup in it; its Glossary terms; checked names the tab and its pages',
+      ['ps-full','ps-deepseek','ps-relay'].every(id=>{const c=ssec(id).items.filter(i=>i.code);return c.length===1&&c[0].code.length>=8&&c[0].code.every(l=>[...l].length<=40&&!/`|\*\*|\[\[|\]\]/.test(l));})&&
+      ['pre-pass','pre-pass fork','clean pre-pass','prompt author','spec author','spec','spec audit','lock','rtm','implementer','worktree','deepseek','company-facing','readiness reading','acceptance tests',
+        'test author','piece','zero-decision','landing','departure','piece check','step-up','step-down','split audit','verdict','blind-first','remediation chain','relay series','standing prompt',
+        'series author','pre-screen','consolidator','test analyst','planner','heavy path','brief template','cast','outage order','thinking level'].every(t=>terms.has(t))&&
+      /Not the Manager's fork/.test(terms.get('pre-pass fork').text)&&/Not the inbox's relay/.test(terms.get('relay series').text)&&
+      /the program shapes tab/.test(content.checked)&&/64LSA4/.test(content.checked)&&/6614fce6/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -371,10 +425,10 @@
     check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
       rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
       /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
-    check('desktop: four tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line',tabs().length===4&&tabs()[0].getAttribute('aria-selected')==='true'&&
-      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='Glossary'&&
+    check('desktop: five tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line, the last inside the bar',tabs().length===5&&tabs()[0].getAttribute('aria-selected')==='true'&&
+      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='🧭 Program shapes'&&tabs()[4].textContent==='Glossary'&&
       tabs().slice(1).every(t=>t.getAttribute('aria-selected')==='false')&&new Set(tabs().map(t=>Math.round(rect(t).top))).size===1&&
-      rect(tabs()[3]).right<=rect(q('.opc-help-tabs')).right);
+      rect(tabs().at(-1)).right<=rect(q('.opc-help-tabs')).right);
     const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec',pane());
     const pageOf=id=>q('.opc-help-page[data-section="'+id+'"]'),current=()=>secs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join();
     check('desktop: below, a table of contents on the left and one section on the right, most of the width ('+Math.round(rect(main()).width/box().width*100)+'%)',
@@ -554,11 +608,46 @@
       (dw.managerHelp.show('ib-start','ib-c-start'),shown(ip())&&icurrent()==='ib-start'&&entry('ib-c-start').open&&shown(iglance())&&tabs()[2].getAttribute('aria-selected')==='true')&&
       (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(iglance())&&tabs()[0].getAttribute('aria-selected')==='true'));
 
-    // ---- the Glossary
+    // ---- the program shapes tab: its own organizing table, contents and sections; a link across shapes; the other tabs left as they were
     tabs()[3].click();await sleep(10);
+    const shp=()=>q('.opc-help-kinds-pane[data-tab="shapes"]'),sglance=()=>q('.opc-help-glance[data-tab="shapes"]'),ssecs=()=>qa('.opc-help-toc-sec',shp());
+    const scurrent=()=>ssecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),smain=()=>q('.opc-help-main',shp());
+    check('desktop: the program shapes tab shows its own organizing table in place of the others (the four shapes, a row each, the bar naming it, four reasons), its own contents ('+ssecs().length+' sections, the aside under a rule), The full program on show first with its groups as chips and its row of the table marked',
+      tabs()[3].getAttribute('aria-selected')==='true'&&shown(shp())&&!shown(ip())&&!shown(ap())&&!shown(pane())&&shown(sglance())&&!shown(iglance())&&!shown(glance())&&
+      rect(sglance()).bottom<=rect(q('.opc-help-tabs')).top+1&&
+      qa('tbody tr',sglance()).map(r=>r.querySelector('th button').textContent).join('|')==='1 · The full program|2 · The same, with DeepSeek|3 · The relay series|4 · Without pre-passes'&&
+      qa('thead th',sglance()).map(t=>t.textContent).join('|')===shapes.glance.columns.join('|')&&/four program shapes/.test(q('.opc-help-glance-toggle').textContent)&&
+      qa('li',q('.opc-help-why',sglance())).length===4&&ssecs().length===shapes.sections.length&&qa('.opc-help-toc-rule',shp()).length===1&&scurrent()==='ps-full'&&
+      qa('.opc-help-page',shp()).filter(shown).length===1&&shown(pageOf('ps-full'))&&qa('tbody tr',sglance()).map(r=>r.classList.contains('opc-help-here')).join()==='true,false,false,false'&&
+      qa('.opc-help-jump button',pageOf('ps-full')).map(b=>b.textContent).join('|')==='Who reads, who writes|Front end|The legs|Back end|Support'&&
+      qa('.opc-help-card',pageOf('ps-full')).length===2&&!!q('.opc-help-run',pageOf('ps-full')));
+    q('th button',qa('tbody tr',sglance())[2]).click();await sleep(10);
+    check('desktop: a row of its table (the relay series) opens its section, marks only its row and lists its entries in the contents; its rows line up under the tab\'s own three columns; its flow sketch is one block, a line each, above them',
+      scurrent()==='ps-relay'&&shown(pageOf('ps-relay'))&&!shown(pageOf('ps-full'))&&qa('tbody tr',sglance()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,true,false'&&
+      qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',shp()).length===entriesOf(ssec('ps-relay')).length&&
+      qa('.opc-help-cols span',pageOf('ps-relay')).slice(1).map(c=>c.textContent).join('|')===shapes.columns.join('|')&&smain().scrollTop===0&&
+      (()=>{const run=q('.opc-help-run',pageOf('ps-relay'));return !!run&&run.tagName==='PRE'&&qa('span',run).length===(ssec('ps-relay').items.find(i=>i.code)||{code:[]}).code.length&&
+        !!(run.compareDocumentPosition(q('.opc-help-cols',pageOf('ps-relay')))&4);})());
+    const sup=entry('ps-r-up');q('summary',sup).click();await sleep(10);
+    check('desktop: a shapes entry opens with its fine print folded, a link in it to the other shape\'s step-up; a colour to each of its categories',
+      sup.open&&/quick-sol62-xhigh/.test(q('summary',sup).textContent)&&!q('.opc-help-fine',sup).open&&!!q('.opc-help-fine .opc-help-go[data-go="ps-deepseek"][data-entry="ps-d-stepup"]',sup)&&
+      new Set(['ps-r-prepass','ps-r-down','ps-r-finder','ps-r-conductor','ps-r-relay'].map(colour)).size===5&&colour('ps-r-prepass')===colour('ps-f-prepass'));
+    q('.opc-help-fine',sup).open=true;q('.opc-help-fine .opc-help-go',sup).click();await sleep(10);
+    check('desktop: that link opens the DeepSeek section at its step-up entry, open and brought up, its row of the table marked; nothing in the shapes tab is left as a raw asterisk or a raw link; the page never widens',
+      scurrent()==='ps-deepseek'&&entry('ps-d-stepup').open&&Math.abs(rect(entry('ps-d-stepup')).top-rect(smain()).top)<80&&qa('tbody tr',sglance())[1].classList.contains('opc-help-here')&&
+      (()=>{const text=[shp(),sglance()].map(n=>{const c=n.cloneNode(true);c.querySelectorAll('code, pre').forEach(x=>x.remove());return c.textContent;}).join('\n');
+        return !/\*/.test(text)&&!/\{\{|\}\}/.test(text);})()&&
+      smain().scrollWidth<=smain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    check('desktop: show() with a shapes section or entry switches to its tab and opens it; show() with a kinds section switches back, its place kept',
+      (dw.managerHelp.show('ps-where'),shown(shp())&&scurrent()==='ps-where'&&shown(sglance())&&tabs()[3].getAttribute('aria-selected')==='true')&&
+      (dw.managerHelp.show('ps-full','ps-f-author'),scurrent()==='ps-full'&&entry('ps-f-author').open)&&
+      (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(sglance())&&tabs()[0].getAttribute('aria-selected')==='true'));
+
+    // ---- the Glossary
+    tabs()[4].click();await sleep(10);
     const gp=()=>q('.opc-help-glossary'),gterms=()=>qa('.opc-help-gloss-term',gp()).filter(shown);
     const count=gloss.glossary.reduce((n,g)=>n+g.terms.length,0);
-    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[3].getAttribute('aria-selected')==='true'&&shown(gp())&&
+    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[4].getAttribute('aria-selected')==='true'&&shown(gp())&&
       !shown(pane())&&shown(glance())&&gterms().length===count&&count>=40&&qa('.opc-help-gloss-group h3',gp()).length===gloss.glossary.length&&
       new Set(gterms().map(t=>Math.round(rect(t).left))).size>=2&&gterms().some(t=>q('dt',t).textContent==='Job'));
     const find=q('.opc-help-find',gp()),type=async v=>{find.value=v;find.dispatchEvent(new dw.Event('input',{bubbles:true}));await sleep(10);};
@@ -606,7 +695,7 @@
     check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
       pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
       pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===3);
-    check('phone: then the four tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===4&&
+    check('phone: then the five tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===5&&
       pq('.opc-help-tabs').scrollWidth>pq('.opc-help-tabs').clientWidth&&new Set(pqa('[role="tab"]').map(t=>Math.round(rect(t).top))).size===1&&pbody.scrollWidth<=pbody.clientWidth+1&&
       rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set([...pq('.opc-help-toc').querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&
       !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
@@ -667,6 +756,27 @@
       piacells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"In plain words"|"Exactly"|"Who does it"'&&
       [...pians.querySelectorAll('details.opc-help-entry')].every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[3].click();await sleep(10);
+    const psh=pq('.opc-help-kinds-pane[data-tab="shapes"]'),psg=pq('.opc-help-glance[data-tab="shapes"]'),psrow=psg.querySelector('tbody tr'),psfull=psh.querySelector('.opc-help-page[data-section="ps-full"]');
+    // what shows: a closed entry's folded body has no box to measure
+    const psfits=page=>[...page.querySelectorAll('.opc-help-text, .opc-help-card, .opc-help-table td, .opc-help-note, .opc-help-more, .opc-help-run, details.opc-help-entry, .opc-help-cases dd')]
+      .filter(n=>shown(n)&&!(n.closest('.opc-help-ebody')&&!n.closest('details.opc-help-entry').open)).every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&pbody.scrollWidth<=pbody.clientWidth+1;
+    const psunwrapped=page=>{const run=page.querySelector('.opc-help-run');if(!run)return true;const lines=[...run.querySelectorAll('span')],line=parseFloat(pw.getComputedStyle(lines[0]).lineHeight);
+      return lines.length>0&&lines.every(s=>rect(s).height<line*1.5);};
+    check('phone: the program shapes tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, The full program under them with its groups as a second row of chips kept in view, its flow sketch inside the screen with no line wrapped, nothing wider than the screen',
+      shown(psh)&&shown(psg)&&!shown(pin)&&!shown(pig)&&pw.getComputedStyle(psrow).display==='block'&&pw.getComputedStyle(psrow.cells[3],'::before').content==='"Back end"'&&[...psrow.cells].every(inside)&&
+      new Set([...psh.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(psfull)&&pw.getComputedStyle(psfull.querySelector('.opc-help-jump')).position==='sticky'&&
+      psunwrapped(psfull)&&psfits(psfull));
+    for(const px of [390,375]){
+      await width(px);
+      let ok=true;
+      for(const sec of [...psh.querySelectorAll('.opc-help-toc-sec')]){
+        sec.click();await sleep(10);const page=psh.querySelector('.opc-help-page[data-section="'+sec.dataset.section+'"]');
+        ok=ok&&shown(page)&&psunwrapped(page)&&psfits(page);
+      }
+      check('phone: at '+px+' px every program shapes section fits: each flow sketch one line a line, every card, table cell, note, list and row inside the screen',ok);
+    }
+    await width(390);
+    pqa('[role="tab"]')[4].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     const soft=()=>pw.getComputedStyle(pq('.opc-help-gloss-term dd')).color,dim=soft();

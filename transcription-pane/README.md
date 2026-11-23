@@ -37,7 +37,7 @@ At its top, always, the organizing table (*At a glance*): the selected tab's own
 `window.opcHelpContent.glance` when it has none. It folds into the bar; each tab remembers its own open or folded
 choice in this browser across closes and page reloads (`pane_help_glance_v1`), on desktop and `/m`.
 Untouched tabs start unfolded; separate browsers keep separate choices.
-Four tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
+Five tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
 - **Jobs · Questions · Messages** (`id: 'kinds'`, `sections`): a table of contents beside one section (Jobs, Questions or
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
@@ -55,6 +55,12 @@ Four tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js
   relay labels), when it is not covering, starting and checking it (its history in Programs → Standing agents too), and
   where it stands; then commands, pages and code. Its own `glance` sets out five steps from a program's message to its
   answer; its row `columns` are *In plain words · Exactly · Who does it*.
+- **🧭 Program shapes** (`id: 'shapes'`, `sections`): the program shapes as the Toolkit runs them: the full program with
+  pre-passes and frontier implementers, the same with DeepSeek implementers and every DeepSeek guardrail, the relay
+  series, and the older full program without pre-passes; then where each seat is set. Each shape has a plain-text flow
+  sketch (a `code` item) and names every agent at its front end, its legs and its back end, support included. Its own
+  `glance` sets out the four shapes by front end · legs · back end; its row `columns` are *What it does · Its default
+  seat · Where that is set*. Its categories borrow the inbox's colour names.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for every tab, with a box that narrows them. A `[[term]]`
   anywhere in the content is dotted and shows its definition on hover or tap.
 
@@ -73,7 +79,10 @@ The allocator tab describes the allocator agent and `oc.sh posture` as built (re
 went live; the old solver's build, [ap:MDQ6N8], is closed). A change to the allocator's code or its pages keeps that tab,
 its Glossary terms and `checked` current too. The inbox tab describes the inbox agent (`oc_inbox_agent.py`, its routing in
 `oc_steer.py` and `oc_managers.py`, its doorbell registration in `oc_launch.py` and `oc_seat.py`, its job page [ap:Z08PJ3],
-its Standing agents history) the same way. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+its Standing agents history) the same way. The program shapes tab describes the shapes as installed: a change to the
+Universal Brief Template [ap:CDRDBM], its DeepSeek variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW] and its guidance,
+PRE-PASS AND FORKS, READINESS READING, CAST, the seat ladders or the relay's code (`oc_relay.py`) updates that tab, its
+Glossary terms and `checked` too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
