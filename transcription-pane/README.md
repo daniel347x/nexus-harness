@@ -229,9 +229,9 @@ takes, never ⚠. It keeps retrying by itself and clears on success. "Load earli
 position once the old checkpoints are gone.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view
-silently behind a lit Following). Opening a different conversation lands Following. Hovering
+silently behind a lit Following). While a selection holds a row, that row's facts still update at once: its kind, receipt and availability, its turn label, and the item and call stars the inspector and the rounds list read. The row's own painting (its words, ☆ and tool bars) waits, and the latest version paints when the selection is released. Opening a different conversation lands Following. Hovering
 a chat block shows a small **⧉** left of its date that copies only that message's own
-Markdown source (no thinking or tools); rendered code blocks have their own ⧉. **☆ item stars
+Markdown source (no thinking or tools); rendered code blocks have their own ⧉. A recorded metadata row is shown as labelled plain text, without Markdown and without the message ⧉ Copy. **☆ item stars
 (desktop):** after the date, at the far right of every settled user and assistant message (both
 backends, Managers and viewed sessions), and beside every tool bar whose input is final (a sibling of
 the bar, never inside its Inspect target), so the stars stand in one column at the right. One click

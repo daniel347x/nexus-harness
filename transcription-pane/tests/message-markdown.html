@@ -6,7 +6,7 @@
   const checks=[],timings={},check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try {
-    const base=new URL('../static/',location.href),read=async path=>(await fetch(new URL(path,base))).text();
+    const base=new URL('../static/',location.href),read=async path=>(path==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(path,base))).text();
     const [html, css, conversationReader, conversation, viewer, marked, purify, renderer, fixture, shared, core]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', '../tests/fixtures/message-markdown.md', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
     const js=conversation+'\n'+viewer;
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -111,6 +111,55 @@
     check('no additional tool/body/send/control requests or script errors',f.errors.length===0&&f.requests.every(allowed)&&
       f.requests.filter(u=>u==='/api/program-cards').length===1&&!f.requests.some(u=>/send|control|inspect|tool-record|artifact/.test(u))&&!w.bad);
   } catch(e){checks.push({name:e.stack||e.message,passed:false});}
+  // These cases observe independent pages and continue after an expected baseline red.
+  const w24=document.getElementById('viewer').contentWindow, f24=w24.fixture;
+  async function u24(name, body) {
+    const check=(detail, passed, failureKind='behavioral red')=>checks.push({
+      name:'U24: '+name+' · '+detail, passed:!!passed, ...(passed?{}:{failureKind})
+    });
+    if (!f24?.api) {check('viewer did not initialize',false,'unperformed');return;}
+    check('projection export',typeof w24.opcConversationRow?.projectEvent==='function','interface absent');
+    try {await body(check,f24.api);} catch(error) {check(String(error.stack || error),false,'unperformed');}
+    finally {w24.getSelection().removeAllRanges();f24.api.flushRepaints();}
+  }
+  const row24=(seq, text, fields={})=>({seq, uuid:'u24md'+seq, recordRef:'u24md'+seq, rowId:'u24md'+seq,
+    kind:'assistant', scope:'main', status:'stored', partial:false, text, textBytes:new TextEncoder().encode(text).length,
+    calls:[], semanticKind:'assistant', prose:{availability:'stored',hasProse:true}, ...fields});
+  await u24('canonical non-prose never takes the desktop message renderer',async (check,api)=>{
+    const answer=row24(0,'# Same heading',{star:{key:'item:claude:cc-native@msg24',ref:'u24-answer'}});
+    const meta={semanticKind:'meta',isMeta:true,originKind:'replay',prose:{availability:'stored',hasProse:false}};
+    f24.queue=[];f24.data=f24.page([answer,row24(1,'# Same heading',meta),row24(2,'# Same heading',{...meta,kind:'user'}),
+      row24(3,'**Future detail**',{kind:'future-message',originKind:'future-message',semanticKind:'unknown',
+        prose:{availability:'stored',hasProse:false},isMeta:true}),row24(4,'A subsequent real reply')]);
+    await api.browse({...f24.session,source:'linux-history'},null,null,{readOnly:true});
+    const [a,m,u,x,next]=[0,1,2,3,4].map(n=>api.state.rows.get('u24md'+n));
+    if(!a || !m || !u || !x || !next)throw Error('metadata input page not mounted');
+    check('genuine text renders Markdown with its exact copy source',a.prose.querySelector('h1')?.textContent==='Same heading'&&a.copySource===answer.text);
+    check('role-shaped metadata is not parsed or copied as prose',[m,u].every(r=>!r.prose.querySelector('h1')&&r.copy.hidden));
+    check('user metadata is not a user turn and both keep a label',!u.node.classList.contains('turn-user')&&/meta/i.test(u.role.textContent)&&/replay/i.test(m.role.textContent));
+    check('typed unknown remains labelled plain detail',x.node.textContent.includes('Future detail')&&/future-message/i.test(x.role.textContent)&&
+      !x.prose.querySelector('strong')&&x.copy.hidden);
+    check('typed unknown does not block later genuine prose',next.prose.textContent.trim()==='A subsequent real reply');
+    const keyed=api.state.roundItems.filter(item=>item.star);
+    check('only the genuine answer carries the read witness',keyed.length===1&&keyed[0].star.key===answer.star.key);
+  });
+  await u24('selected partial settles facts and receipt before the prose repaints',async (check,api)=>{
+    const partial=row24(0,'**Selected prefix**',{partial:true});
+    const text='**Settled reply**';
+    const final=row24(0,text,{star:{key:'item:claude:cc-native@settled24',ref:'u24-settled'}});
+    const receipt=row24(1,text,{kind:'result',semanticKind:'receipt',prose:{availability:'stored',hasProse:false},receipt:{subtype:'success'}});
+    f24.data=f24.page([partial]);await api.browse(f24.session,null,null,{readOnly:true});
+    const row=api.state.rows.get(partial.rowId), selection=w24.getSelection(), range=w24.document.createRange();
+    range.selectNodeContents(row.prose);selection.removeAllRanges();selection.addRange(range);
+    f24.data=f24.page([receipt],{eventUpdates:[final],change:'append'});await api.page(api.state.delta,'delta');
+    const end=api.state.rows.get(receipt.rowId);
+    check('held desktop facts are final with the stamped item',row.facts.partial===false&&row.facts.star?.key===final.star.key);
+    check('actual result is visible while selected Markdown is still literal',end?.result?.textContent.includes('End of turn')&&
+      !end.node.querySelector('.event-prose')&&selection.toString()===partial.text&&row.prose.textContent===partial.text&&!row.prose.querySelector('strong'));
+    selection.removeAllRanges();api.flushRepaints();
+    check('release renders the final Markdown in the same row',api.state.rows.get(partial.rowId)===row&&
+      row.prose.querySelector('strong')?.textContent==='Settled reply'&&!row.deferred&&api.state.rows.size===2);
+  });
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,timings},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));
 })();

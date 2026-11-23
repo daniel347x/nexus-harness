@@ -9,7 +9,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms)),frames=async(n=2)=>{for(let i=0;i<n;i++)await new Promise(requestAnimationFrame);};
   const until=async(fn,what)=>{for(const end=Date.now()+5000;Date.now()<end;await sleep(5))if(fn())return;throw Error(what+' did not settle');};
   try{
-    const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const base=new URL('../static/',location.href),read=async n=>(n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const reader=await read('conversation-reader.js');
     const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',

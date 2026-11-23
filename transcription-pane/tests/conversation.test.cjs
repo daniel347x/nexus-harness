@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {createConversation, DEFAULT_LIMITS} = require('../static/conversation.js');
+const optionalRowAsset = path.join(__dirname, '../static/conversation-row.js'); if (fs.existsSync(optionalRowAsset)) require(optionalRowAsset);
 const {createConversationReader} = require('../static/conversation-reader.js');
 const {SOURCES, makeScaleFixture, makeReader, makeClock, bytes} = require('./conversation-harness.cjs');
 
