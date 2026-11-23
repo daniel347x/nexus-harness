@@ -48,7 +48,8 @@ elif name == 'curl':
     sys.exit(0 if (root / ('port-' + port)).exists() or port == '4096' else 7)
 elif name == 'bash':
     script = pathlib.Path(args[0]).name
-    ports = {'oc_payload_proxy.sh': '4097', 'start.sh': '9899' if 'codenomad' in args[0] else '9911'}
+    if 'codenomad' in args[0]: sys.exit(77)  # CodeNomad is retired: never started.
+    ports = {'oc_payload_proxy.sh': '4097', 'start.sh': '9911'}
     if script in ports: (root / ('port-' + ports[script])).touch()
     elif script == 'claude_host.sh':
         if args[1:] == ['call', 'health']:
@@ -104,13 +105,14 @@ def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None):
 def assert_later_components(wire):
     nested = [args for name, args in wire if name == 'bash']
     assert [Path(args[0]).name for args in nested] == [
-        'oc_payload_proxy.sh', 'start.sh', 'start.sh', 'claude_host.sh', 'claude_host.sh', 'claude_host.sh', 'oc.sh']
-    assert 'codenomad' in nested[1][0] and 'transcription-pane' in nested[2][0]
-    assert nested[3][1:] == ['call', 'health'] and nested[4][1:] == ['start']
-    assert nested[5][1:] == ['call', 'health']
-    assert nested[6][1:] == ['standing', 'ensure', '--wait-ready']
+        'oc_payload_proxy.sh', 'start.sh', 'claude_host.sh', 'claude_host.sh', 'claude_host.sh', 'oc.sh']
+    assert 'transcription-pane' in nested[1][0]
+    assert not any('codenomad' in arg for args in nested for arg in args)
+    assert nested[2][1:] == ['call', 'health'] and nested[3][1:] == ['start']
+    assert nested[4][1:] == ['call', 'health']
+    assert nested[5][1:] == ['standing', 'ensure', '--wait-ready']
     curls = [args[-1] for name, args in wire if name == 'curl' and ':8766/' not in args[-1]]
-    assert curls == [f'http://127.0.0.1:{p}/' for p in (4097, 4096, 9899, 9911, 4097, 4096, 9899, 9911)]
+    assert curls == [f'http://127.0.0.1:{p}/' for p in (4097, 4096, 9911, 4097, 4096, 9911)]
 
 
 @pytest.mark.parametrize('legacy', [None, '', 'INERT-FIRST-LINE-DECOY\nNEVER-EXECUTE-SECOND\n'])
