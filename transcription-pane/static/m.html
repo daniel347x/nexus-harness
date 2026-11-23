@@ -208,9 +208,14 @@
               <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
               <!-- The box's reserved right column (the room it always keeps for the thumb strip): ⌨ with the keyboard down (the
                    caret at the end, then the keyboard), ⌄ with the keyboard up outside Chat (hide it). m.js wireThumbStrip. -->
-              <!-- 🎙 at the top of the same column (dictation.js, mounted by m.js): this page's own microphone between two taps, no
-                   keyboard needed; the words go at the very end of the draft the recording began on. -->
-              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-label="Dictate" title="Dictate">🎙</button>
+              <!-- 🎙 at the top of the same column (dictation.js, mounted by m.js): this page's own microphone, no keyboard needed.
+                   Each tap while recording sends a chunk to the end of the draft, then to Refine; a press and hold opens the menu below. -->
+              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" aria-controls="m-mic-menu" aria-label="Dictate" title="Dictate">🎙</button>
+              <div id="m-mic-menu" role="menu" aria-label="Finish dictating" hidden>
+                <button id="m-mic-finish" type="button" role="menuitem">Finish<small>The last chunk goes in like the others; nothing is sent</small></button>
+                <button id="m-mic-finish-send" type="button" role="menuitem">Finish and send<small>The same, then Send once every chunk is in and refined</small></button>
+                <button id="m-mic-keep" type="button" role="menuitem">Keep recording<small>Close this menu</small></button>
+              </div>
               <button id="m-kbd" type="button" aria-label="Keyboard at the end" title="Keyboard at the end: the caret at the very end of this draft, then the keyboard">⌨</button>
               <button id="m-kbd-hide" type="button" aria-label="Hide keyboard" title="Hide the keyboard (dictation carries on)">⌄</button>
               <!-- The maximized text box's rounds pill (m.css shows it there only; m.js offerLatest paints it): its tap opens the rounds sheet. -->

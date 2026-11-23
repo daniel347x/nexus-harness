@@ -180,16 +180,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try { drafts?.setText(drafts.activeId(),$('draft').value); saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
     fitDraft(); renderOlder();
   }
-  // 🎙's words (dictation.js): at the very end of the draft the recording began on (the box's draft if that one is gone),
-  // after a space unless the draft already ends in whitespace, as Wispr's ✓ typed them at the end; the box shows its end.
-  function addDictated(text, id) {
-    const words=String(text || '').trim(); if (!words) return;
-    const join=before=>!before ? words : before+(/\s$/.test(before) ? '' : ' ')+words;
-    if (drafts && id && id !== drafts.activeId() && drafts.get(id)) { drafts.setText(id,join(drafts.get(id).text)); return; }
-    const box=$('draft'); box.value=join(box.value); changedDraft(); markBreakButton();
-    if (document.activeElement === box) { const end=box.value.length; box.setSelectionRange(end,end); }
-    box.scrollTop=box.scrollHeight;
+  // @beacon[
+  //   id=opc-pane@deliverDictated,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on (the box's draft if that one is gone), after a blank line (none in an empty draft), then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it, the chunks already refined, going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. A draft not shown in the box takes the words alone, unrefined ('appended'; Refine works on the box).,
+  // ]
+  async function deliverDictated(text, id) {
+    const words=String(text || '').trim(); if (!words) return 'empty';
+    const key=drafts ? (id && drafts.get(id) ? id : drafts.activeId()) : null;
+    while (jobs.has(key)) await new Promise(done=>setTimeout(done,300));
+    const join=before=>(before=before.replace(/\s+$/,'')) ? before+'\n\n'+words : words;
+    if (drafts && key !== drafts.activeId()) { drafts.setText(key,join(drafts.get(key)?.text || '')); return 'appended'; }
+    const box=$('draft'), before=box.value.replace(/\s+$/,''), start=before ? before.length+2 : 0;
+    box.value=join(box.value); changedDraft(); markBreakButton();
+    box.setSelectionRange(start,box.value.length); box.scrollTop=box.scrollHeight;  // no focus(): no keyboard
+    return paneActivity('refine',()=>phoneRefine('refine'))();
   }
+  // 🎙's Finish and send, once every chunk is in and refined: the ordinary Send of that draft.
+  function sendDictated(id) { return paneActivity('send',()=>phoneSend(false,id))(); }
   // ---- The draft a Refine or Send was started on, wherever the box is now (drafts.js); without drafts, the one box.
   function draftText(id) { return !drafts || id === drafts.activeId() ? $('draft').value : drafts.get(id)?.text ?? null; }
   function draftRev(id) { return drafts ? drafts.get(id)?.rev ?? -1 : state.draftRevision; }
@@ -6135,10 +6144,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('kbd').addEventListener('pointerup',event=>{ if (event.pointerType !== 'mouse') thumbStrip?.resume(event); });
     $('kbd').addEventListener('click',event=>thumbStrip?.resume(event));
     $('kbd-hide').addEventListener('click',()=>$('draft').blur());
-    // 🎙 above ⌨ (dictation.js): this page's own microphone between two taps, no keyboard needed; the words go at the end
-    // of the draft the recording began on (addDictated). Its press, like ⌨'s, never takes the draft's focus.
+    // 🎙 above ⌨ (dictation.js): this page's own microphone, no keyboard needed; each tap while recording sends a chunk
+    // that lands, in order, at the end of the draft the recording began on and goes on to Refine (deliverDictated); a press
+    // and hold opens its finish menu (Finish · Finish and send: sendDictated). Its press, like ⌨'s, never takes the focus.
     if (globalThis.opcDictation && $('mic')) opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
-      insert:addDictated,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake});
+      deliver:deliverDictated,send:sendDictated,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
+      ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),keep:$('mic-keep')}});
     else if ($('mic')) $('mic').hidden=true;
     // The target chip (renderTarget): Chat, or, in Chat while another session is viewed, the selected Manager's own conversation.
     $('target').addEventListener('click',()=>{ if (state.view !== 'chat') showPhoneView('chat'); else if (state.viewing) void leaveViewer(); });

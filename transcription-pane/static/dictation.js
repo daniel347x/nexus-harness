@@ -1,22 +1,33 @@
 // 🎙 Dictation through this page's own microphone (the phone's /m; m.js mounts it on #m-mic).
 //
-// Since 2026-11-23 Wispr Flow's iPhone keyboard records inside itself, so it hears nothing while it is hidden, and Dan
-// cannot read the conversation he is answering. Here the page records instead: one tap on 🎙 opens the microphone and
-// starts, the next stops it and releases the microphone, and the pane server (POST /api/dictation, dictation.py) turns
-// the recording into text, added at the very end of the draft the recording began on, as Wispr's ✓ added it at the
-// end. The keyboard plays no part, so it can stay down the whole time: read and scroll any view while talking. The
-// microphone is open only between those two taps, never otherwise (tests/phone-no-microphone.test.cjs), so the page
-// never competes with Wispr when it is not recording.
+// Since 2026-11-23 Wispr Flow's iPhone keyboard records inside itself, so it hears nothing while it is hidden. Here the
+// page records instead, and the keyboard can stay down the whole time: read and scroll any view while talking.
 //
-// The button is the recording's only sign: red with the time while it records, amber while the words come back, ↻ when
-// they did not (the recording is kept: a tap sends it again; a long press offers to discard it). A recording stops by
-// itself, and its words still come, when the page is hidden (the phone locked, another app), the microphone ends
-// (a call), the limit is reached, or no sound arrives at all (then nothing is sent and it says so).
+// One tap starts a recording. While it records, each tap ends a CHUNK and keeps recording (the timer starts again):
+// the chunk goes to the pane server (POST /api/dictation, dictation.py) at once, so chunks are transcribed side by side,
+// but they reach the draft strictly in the order recorded, one at a time: options.deliver(text, draftId) appends it at
+// the end of the draft the recording began on (after a blank line) and sends it to Refine as a highlighted passage, and
+// the next chunk waits until that Refine is through. Press and hold the red button for the finish menu: Finish (the last
+// chunk goes in like the others), Finish and send (then options.send, once every chunk is in and refined), or Keep
+// recording. Finishing waits for every chunk still out, in order.
+//
+// The microphone is opened on the first tap and HELD for the page session, each later recording reusing it (iOS
+// announces each new microphone use); it is released when the page is hidden or goes away, when another text box takes
+// the focus (Wispr's keyboard may want the microphone there), when its sound stops (a call), or after IDLE_MS without
+// a recording (tests/phone-no-microphone.test.cjs). Between recordings the capture node is paused: nothing is kept.
+//
+// The button is the recording's only sign: red with the time since the last chunk while it records, a small count of
+// chunks still on their way, amber (…) while a finish waits for them, ↻ when a chunk's words did not come back after
+// three tries (the chunk is kept and the ones after it wait: a tap sends it again; a long press offers to discard it).
 (function () {
   'use strict';
   const RATE = 16000;
-  const SILENT_MS = 2500;   // no samples at all by then: the microphone is not giving sound
-  const LONG_PRESS_MS = 650;
+  const SILENT_MS = 2500;           // no samples at all by then: the microphone is not giving sound
+  const HOLD_MS = 550;              // a press this long on the recording button opens the finish menu
+  const LONG_PRESS_MS = 650;        // ↻ held this long offers to discard
+  const MIN_CHUNK = 0.5;            // seconds: a shorter chunk (a tap with nothing said) is dropped
+  const IDLE_MS = 10 * 60 * 1000;   // the held microphone is released after this long without a recording
+  const RETRIES = [2000, 5000, 12000];
 
   // One canonical 16-bit PCM WAV around the recorded chunks (Int16Array each).
   function wav(chunks, rate) {
@@ -32,85 +43,96 @@
     return new Uint8Array(buffer);
   }
   const clock = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  const words = text => text.split(/\s+/).filter(Boolean).length;
 
   // @beacon[
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 on the phone's text box: a tap opens the page's own microphone (getUserMedia, an AudioContext started inside the tap, dictation-worklet.js bringing it to 16 kHz mono PCM off the main thread), the next tap stops it, releases the microphone and posts one WAV to /api/dictation; the words go at the very end of the draft the recording began on (options.insert(text, draftId)). The button alone shows the state (idle · starting · recording with its time · sending · failed ↻ with the recording kept for a retry, a long press discarding it). It stops by itself on a hidden page, an ended track, an interrupted context, the time limit, or no sound at all; it holds the screen awake while recording (options.awake). Its press never takes the draft's focus.,
+  //   comment=🎙 on the phone's text box, in chunks: the first tap opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings), each tap while recording ends a chunk at the worklet's flush with no gap and keeps recording, each chunk posts as one WAV to /api/dictation at once (three retries), and the chunks reach the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). A press and hold opens the finish menu (Finish · Finish and send through options.send once every chunk is in and refined · Keep recording). The button alone shows the state (idle · starting · recording with the time since the last chunk and a count of chunks on their way · finishing · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The microphone is released on a hidden page, another text box's focus, an ended track or IDLE_MS idle; the screen is held awake while recording (options.awake). Its press never takes the draft's focus.,
   // ]
   function create(options) {
-    const button = options.button, say = options.notice || (() => {}), insert = options.insert;
-    const draftId = options.draftId || (() => null);
+    const button = options.button, say = options.notice || (() => {});
+    const deliver = options.deliver || (async () => 'appended'), sendDraft = options.send || null, menu = options.menu || null;
+    const draftId = options.draftId || (() => null), ownBox = options.ownBox || (() => false);
     const timers = options.timers || globalThis, now = options.now || (() => performance.now());
     const post = options.fetch || ((url, init) => fetch(url, init));
     const media = () => options.mediaDevices || globalThis.navigator?.mediaDevices;
     const Context = options.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
     const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
-    const worklet = options.workletUrl || '/dictation-worklet.js', limit = (options.maxSeconds || 1200) * 1000;
-    let state = 'idle', rec = null, held = null, press = null, swallowUntil = 0;
+    const worklet = options.workletUrl || '/dictation-worklet.js', limit = options.maxSeconds || 1200;
+    let state = 'idle', mic = null, rec = null, press = null, swallowUntil = 0, seq = 0, pumping = false, finishing = null;
+    const queue = [];  // chunks in recorded order: {seq, id, recording, body, seconds, state sending|ready|failed|delivering, text, tries}
 
     function paint() {
       button.dataset.state = state;
-      const seconds = rec ? (now() - rec.started) / 1000 : 0;
+      if (queue.length) button.dataset.pending = String(queue.length); else delete button.dataset.pending;
+      const seconds = rec ? (now() - rec.started) / 1000 : 0, out = queue.length ? ' · ' + queue.length + ' on the way' : '';
       const [face, label] = {
-        idle: ['🎙', 'Dictate: tap to record with this page\'s microphone, tap again to add the words at the end'],
+        idle: ['🎙', 'Dictate: tap to record with this page\'s microphone'],
         starting: ['🎙', 'Opening the microphone…'],
-        recording: [clock(seconds), 'Recording ' + clock(seconds) + ': tap to stop and add the words at the end'],
-        sending: ['…', 'Turning the recording into words…'],
-        failed: ['↻', 'The words did not come back; the recording is kept: tap to try again, press and hold to discard it'],
+        recording: [clock(seconds), 'Recording ' + clock(seconds) + out + ': tap to send this chunk and keep talking; press and hold to finish'],
+        finishing: ['…', 'Finishing: the last chunks are coming in' + out],
+        failed: ['↻', 'A chunk\'s words did not come back; it is kept: tap to try again, press and hold to discard it'],
       }[state];
       button.textContent = face; button.title = label; button.setAttribute('aria-label', label);
       button.setAttribute('aria-pressed', String(state === 'recording'));
     }
 
-    function release(r) {
-      if (!r) return;
-      timers.clearInterval(r.ticker); timers.clearTimeout(r.silent);
-      try { r.node && (r.node.port.onmessage = null); } catch (_) {}
-      for (const track of r.stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} }
-      try { r.source?.disconnect(); r.node?.disconnect(); r.mute?.disconnect(); } catch (_) {}
-      try { r.ctx?.close?.()?.catch?.(() => {}); } catch (_) {}
-      try { r.awake?.(); } catch (_) {}
-      r.awake = null;
+    // ---- The held microphone
+    function closeMic(m) {
+      timers.clearTimeout(m.idle);
+      try { m.node && (m.node.port.onmessage = null); } catch (_) {}
+      for (const track of m.stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} }
+      try { m.source?.disconnect(); m.node?.disconnect(); m.mute?.disconnect(); } catch (_) {}
+      try { m.ctx?.close?.()?.catch?.(() => {}); } catch (_) {}
+    }
+    function releaseMic() { const m = mic; if (!m || rec) return; mic = null; closeMic(m); }
+    function idleLater() { if (!mic || rec) return; timers.clearTimeout(mic.idle); mic.idle = timers.setTimeout(releaseMic, IDLE_MS); }
+    function heard(m, data) {
+      if (data && typeof data === 'object' && !(data instanceof Int16Array) && 'rate' in data) { m.rate = data.rate; return; }
+      if (data === 'done') { const done = m.flushed; m.flushed = null; done?.(); return; }
+      const r = rec;
+      if (!r || mic !== m || !(data instanceof Int16Array) || !data.length) return;
+      r.chunks.push(data); r.samples += data.length; r.heard = true;
+      if (r.samples >= limit * m.rate) void cut();  // a very long chunk ends by itself; the recording goes on
     }
 
     async function start() {
       state = 'starting'; paint();
-      const r = { id: draftId(), chunks: [], samples: 0, rate: RATE, started: now(), stopping: false };
+      const r = { id: draftId(), chunks: [], samples: 0, started: now(), outcomes: [], heard: false };
       rec = r;
+      let m = mic;
       try {
-        if (!media()?.getUserMedia || !Context || !Worklet) throw Object.assign(new Error('this browser gives the page no microphone recorder'), { kind: 'unsupported' });
-        // The audio context first, inside the tap: iOS starts audio only from a user gesture.
-        r.ctx = new Context();
-        const resumed = r.ctx.resume?.();
-        r.stream = await media().getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-        if (rec !== r) return release(r);  // stopped while the permission prompt was up
-        await resumed;
-        await r.ctx.audioWorklet.addModule(worklet);
-        if (rec !== r) return release(r);
-        r.source = r.ctx.createMediaStreamSource(r.stream);
-        r.node = new Worklet(r.ctx, 'opc-dictation-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: RATE } });
-        r.mute = r.ctx.createGain(); r.mute.gain.value = 0;  // pulled by the destination, heard by nobody
-        r.node.port.onmessage = event => {
-          const data = event.data;
-          if (data && typeof data === 'object' && 'rate' in data && !(data instanceof Int16Array)) { r.rate = data.rate; return; }
-          if (data === 'done') { r.flushed?.(); return; }
-          if (!(data instanceof Int16Array) || !data.length) return;
-          r.chunks.push(data); r.samples += data.length;
-          if (r.samples >= (limit / 1000) * r.rate) void stop('limit');
-        };
-        r.source.connect(r.node); r.node.connect(r.mute); r.mute.connect(r.ctx.destination);
-        for (const track of r.stream.getAudioTracks?.() || []) track.addEventListener?.('ended', () => void stop('ended'));
-        r.ctx.onstatechange = () => { if (rec === r && state === 'recording' && r.ctx.state !== 'running') void stop('interrupted'); };
+        if (!media()?.getUserMedia || !Context || !Worklet) throw new Error('this browser gives the page no microphone recorder');
+        if (m) { timers.clearTimeout(m.idle); m.ctx.resume?.()?.catch?.(() => {}); }  // inside the tap, as iOS wants
+        else {
+          m = { ctx: new Context(), rate: RATE };  // inside the tap: iOS starts audio only from a user gesture
+          const resumed = m.ctx.resume?.();
+          m.stream = await media().getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+          await resumed;
+          await m.ctx.audioWorklet.addModule(worklet);
+          m.source = m.ctx.createMediaStreamSource(m.stream);
+          m.node = new Worklet(m.ctx, 'opc-dictation-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: RATE } });
+          m.mute = m.ctx.createGain(); m.mute.gain.value = 0;  // pulled by the destination, heard by nobody
+          m.node.port.onmessage = event => heard(m, event.data);
+          m.source.connect(m.node); m.node.connect(m.mute); m.mute.connect(m.ctx.destination);
+          for (const track of m.stream.getAudioTracks?.() || [])
+            track.addEventListener?.('ended', () => { if (mic !== m) return; if (rec) void finish(false, 'ended'); else releaseMic(); });
+          m.ctx.onstatechange = () => { if (mic === m && rec && state === 'recording' && m.ctx.state !== 'running' && m.ctx.state !== 'suspended') void finish(false, 'interrupted'); };
+          if (rec !== r) { closeMic(m); return; }  // cancelled while the permission prompt was up
+          mic = m;
+        }
+        if (rec !== r) return;
+        m.node.port.postMessage('resume');
         r.awake = options.awake ? options.awake() : null;
         r.started = now(); state = 'recording'; paint();
         r.ticker = timers.setInterval(paint, 500);
-        r.silent = timers.setTimeout(() => { if (rec === r && !r.samples) void stop('silent'); }, SILENT_MS);
-        say('🎙 Recording: tap 🎙 again to stop and add the words at the end.', false);
+        r.silent = timers.setTimeout(() => { if (rec === r && !r.heard) void finish(false, 'silent'); }, SILENT_MS);
+        say('🎙 Recording: tap 🎙 to send each chunk and keep talking; press and hold it to finish.', false);
       } catch (error) {
-        release(r);
-        if (rec !== r) return;  // cancelled meanwhile (a tap while it opened): the button is someone else's now
+        if (m && m !== mic) closeMic(m);
+        if (rec !== r) return;  // cancelled meanwhile
         rec = null; state = 'idle'; paint();
         const name = error?.name || '';
         say(name === 'NotAllowedError' || name === 'SecurityError'
@@ -120,77 +142,149 @@
       }
     }
 
-    // Stop capture (the tail flushed from the worklet first), release the microphone, then send the recording.
-    async function stop(why) {
-      const r = rec;
-      if (!r || r.stopping || state !== 'recording') return;
-      r.stopping = true;
+    // One chunk: everything heard since the last cut (or the start), up to the worklet's flush, where the next chunk
+    // begins with no gap. The timer starts again at the tap.
+    async function cut() {
+      const r = rec, m = mic;
+      if (!r || !m || r.cutting) return;
+      r.cutting = true; r.started = now(); paint();
       await new Promise(done => {
-        r.flushed = done;
-        try { r.node.port.postMessage('flush'); } catch (_) { done(); }
+        m.flushed = done;
+        try { m.node.port.postMessage('flush'); } catch (_) { done(); }
         timers.setTimeout(done, 400);
       });
-      rec = null; release(r);
-      if (!r.samples) {
-        state = 'idle'; paint();
-        say(why === 'silent' ? '🎙 The microphone gave no sound, so nothing was recorded. Check that no other app holds it, then try again.'
-          : '🎙 Nothing was recorded.', true);
-        return;
-      }
-      const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)', interrupted: ' (the audio was interrupted)',
-        limit: ' (the time limit)' }[why] || '';
-      if (reason) say('🎙 Recording stopped' + reason + '; its words are on their way.', false);
-      await send({ id: r.id, body: wav(r.chunks, r.rate), seconds: r.samples / r.rate });
+      const chunks = r.chunks, samples = r.samples;
+      r.chunks = []; r.samples = 0; r.cutting = false;
+      if (samples / m.rate < MIN_CHUNK) return;  // a tap with (almost) nothing said
+      const item = { seq: ++seq, id: r.id, recording: r, body: wav(chunks, m.rate), seconds: samples / m.rate, state: 'sending', tries: 0 };
+      queue.push(item); paint();
+      void transcribe(item);
     }
 
-    async function send(item) {
-      state = 'sending'; held = null; paint();
+    async function transcribe(item) {
+      item.state = 'sending'; item.sentAt = now(); paint();
       try {
         let response;
-        try {
-          response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: item.body });
-        } catch (error) { throw new Error('could not reach the pane server (' + (error?.message || 'network') + ')'); }
+        try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: item.body }); }
+        catch (error) { throw Object.assign(new Error('could not reach the pane server (' + (error?.message || 'network') + ')'), { retry: true }); }
         const reply = await response.json().catch(() => null);
         if (!response.ok) {
           if (response.status === 404) throw new Error('the pane server needs restarting once for 🎙 (its route is new)');
-          throw new Error(reply?.error || ('the pane server answered ' + response.status));
+          throw Object.assign(new Error(reply?.error || ('the pane server answered ' + response.status)),
+            { retry: response.status >= 500 || response.status === 429 });
         }
-        const text = String(reply?.text || '').trim();
-        state = 'idle'; paint();
-        if (!text) { say('🎙 No words were heard in that recording.', false); return; }
-        insert(text, item.id);
-        const count = text.split(/\s+/).length;
-        say('🎙 Added ' + count + ' word' + (count === 1 ? '' : 's') + ' (' + clock(item.seconds) + ' of audio, ' +
-          (reply?.provider || 'provider') + ' ' + (reply?.seconds ?? '?') + ' s).', false);
+        item.text = String(reply?.text || '').trim(); item.state = 'ready';
+        item.timing = { back: (now() - item.sentAt) / 1000, provider: reply?.seconds };
+        paint(); void pump();
       } catch (error) {
-        held = item; state = 'failed'; paint();
-        say('🎙 The words did not come back: ' + error.message + '. The recording is kept: tap ↻ to try again.', true);
+        item.tries++;
+        if (error.retry && item.tries <= RETRIES.length) {
+          timers.setTimeout(() => { if (queue.includes(item) && item.state === 'sending') void transcribe(item); }, RETRIES[item.tries - 1]);
+          return;
+        }
+        item.state = 'failed'; item.error = error.message; paint();
+        say('🎙 Chunk ' + item.seq + '\'s words did not come back: ' + error.message + '. It is kept, and the chunks after it wait: ' +
+          (rec ? 'finish, then ' : '') + 'tap ↻ to send it again.', true);
+        settle();
       }
     }
 
+    // Strictly in recorded order, one at a time: the next chunk reaches the draft only once deliver (its append and its
+    // Refine) is through for the one before it, whatever order their words came back in.
+    async function pump() {
+      if (pumping) return;
+      pumping = true;
+      try {
+        while (queue.length && queue[0].state === 'ready') {
+          const item = queue[0]; item.state = 'delivering'; paint();
+          let outcome = 'empty';
+          if (item.text) {
+            try { outcome = await deliver(item.text, item.id); }
+            catch (error) { outcome = 'failed'; say('🎙 Chunk ' + item.seq + ': ' + (error?.message || error), true); }
+            say('🎙 Chunk ' + item.seq + ': ' + words(item.text) + ' words (' + clock(item.seconds) + ' of audio, back in ' +
+              item.timing.back.toFixed(1) + ' s of which ElevenLabs ' + (item.timing.provider ?? '?') + ' s; Refine ' + outcome + ').', false);
+          }
+          item.recording.outcomes.push(outcome);
+          queue.shift(); paint();
+        }
+      } finally { pumping = false; }
+      settle();
+    }
+
+    // Not recording: the button follows the queue; an emptied queue completes a finish (and its Send).
+    function settle() {
+      if (rec) { paint(); return; }
+      if (queue.some(item => item.state === 'failed')) { state = 'failed'; paint(); return; }
+      if (queue.length) { state = 'finishing'; paint(); return; }
+      const f = finishing; finishing = null;
+      state = 'idle'; paint(); idleLater();
+      if (!f) return;
+      const outcomes = f.recording.outcomes, bad = outcomes.findIndex(o => o !== 'applied' && o !== 'empty');
+      if (!f.send) { if (outcomes.length) say('🎙 Finished: every chunk is in the draft.', false); return; }
+      if (!outcomes.some(o => o !== 'empty')) { say('🎙 Finished; nothing was sent: no chunk had words.', false); return; }
+      if (bad >= 0) { say('🎙 Finished; nothing was sent: chunk ' + (bad + 1) + '\'s Refine ' + outcomes[bad] + '. Check the draft, then tap Send.', true); return; }
+      void Promise.resolve().then(() => sendDraft?.(f.recording.id)).catch(error => say('🎙 Finished, but Send failed: ' + (error?.message || error), true));
+    }
+
+    async function finish(send, why) {
+      const r = rec;
+      if (!r || r.finishing) return;
+      r.finishing = true; setMenu(false);
+      await cut();  // the last chunk, as the others
+      rec = null;
+      timers.clearInterval(r.ticker); timers.clearTimeout(r.silent);
+      try { mic?.node.port.postMessage('pause'); } catch (_) {}
+      try { r.awake?.(); } catch (_) {}
+      finishing = { send, recording: r };
+      if (why === 'silent') {
+        say('🎙 The microphone gave no sound, so nothing was recorded. Check that no other app holds it, then try again.', true);
+        releaseMic();
+      } else {
+        const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)',
+          interrupted: ' (the audio was interrupted)' }[why];
+        if (reason) say('🎙 Recording finished' + reason + '; its last chunk is on its way.', false);
+        if (why === 'ended') releaseMic();
+      }
+      settle();
+    }
+
+    function setMenu(open) {
+      if (!menu?.root) return;
+      menu.root.hidden = !open; button.setAttribute('aria-expanded', String(!!open));
+    }
     function act(long) {
       if (state === 'idle') return void start();
-      if (state === 'recording') return void stop('tap');
-      if (state === 'starting') { const r = rec; rec = null; if (r) release(r); state = 'idle'; paint(); return; }
+      if (state === 'recording') return void (long ? setMenu(true) : cut());
+      if (state === 'starting') { const r = rec; rec = null; if (r) { state = 'idle'; paint(); } return; }
+      if (state === 'finishing') { say('🎙 Still finishing: ' + queue.length + ' chunk' + (queue.length === 1 ? '' : 's') + ' on the way.', false); return; }
       if (state === 'failed') {
-        if (!long) return void send(held);
-        const sure = typeof globalThis.confirm !== 'function' || globalThis.confirm('Discard this recording? Its words will not be added.');
-        if (sure) { held = null; state = 'idle'; paint(); say('🎙 Recording discarded.', false); }
+        const failed = queue.filter(item => item.state === 'failed');
+        if (!long) { for (const item of failed) { item.tries = 0; void transcribe(item); } settle(); return; }
+        const sure = typeof globalThis.confirm !== 'function' ||
+          globalThis.confirm('Discard ' + (failed.length === 1 ? 'this chunk' : 'these ' + failed.length + ' chunks') + '? Their words will not be added.');
+        if (!sure) return;
+        for (const item of failed) queue.splice(queue.indexOf(item), 1);
+        say('🎙 Discarded ' + failed.length + ' chunk' + (failed.length === 1 ? '' : 's') + '.', false);
+        paint(); void pump();
       }
     }
 
     // The tap rule ⌨ uses: the press is cancelled so it never takes the draft's focus (on iOS a press on a button blurs
-    // the focused field, and the keyboard would go); a touch acts on its lift within 12 px, and the click after it is
-    // swallowed once; a click alone (mouse, keyboard, VoiceOver) acts too.
+    // the focused field, and the keyboard would go); a touch acts on its lift within 12 px and the click after it is
+    // swallowed once; a click alone (mouse, keyboard, VoiceOver) acts too. While recording, a press held HOLD_MS opens the
+    // finish menu instead, at once, under the finger; its lift then does nothing.
     button.addEventListener('pointerdown', event => {
       event.preventDefault();
-      press = { id: event.pointerId, x: event.clientX, y: event.clientY, at: now() };
+      press = { id: event.pointerId, x: event.clientX, y: event.clientY, at: now(), held: false };
+      if (state === 'recording') press.timer = timers.setTimeout(() => { if (press && state === 'recording') { press.held = true; setMenu(true); } }, HOLD_MS);
     });
-    button.addEventListener('pointercancel', () => { press = null; });
+    const drop = () => { if (press) timers.clearTimeout(press.timer); press = null; };
+    button.addEventListener('pointercancel', drop);
     button.addEventListener('pointerup', event => {
-      const p = press; press = null;
-      if (!p || p.id !== event.pointerId || event.pointerType === 'mouse') return;
-      if (Math.hypot(event.clientX - p.x, event.clientY - p.y) > 12) return;
+      const p = press; drop();
+      if (!p || p.id !== event.pointerId) return;
+      if (p.held) { swallowUntil = now() + 1000; return; }
+      if (event.pointerType === 'mouse' || Math.hypot(event.clientX - p.x, event.clientY - p.y) > 12) return;
       swallowUntil = now() + 1000;
       act(now() - p.at >= LONG_PRESS_MS);
     });
@@ -198,11 +292,26 @@
       if (swallowUntil && now() < swallowUntil) { swallowUntil = 0; event.preventDefault(); return; }
       swallowUntil = 0; act(false);
     });
-    button.addEventListener('contextmenu', event => event.preventDefault());
-    const hidden = () => { if (globalThis.document?.hidden && state === 'recording') void stop('hidden'); };
-    globalThis.document?.addEventListener?.('visibilitychange', hidden);
+    button.addEventListener('contextmenu', event => { event.preventDefault(); if (state === 'recording') setMenu(true); });
+    if (menu?.root) {
+      menu.root.addEventListener('pointerdown', event => event.preventDefault());  // the draft keeps its focus
+      menu.finish?.addEventListener('click', () => void finish(false, 'menu'));
+      menu.send?.addEventListener('click', () => void finish(true, 'menu'));
+      menu.keep?.addEventListener('click', () => setMenu(false));
+      globalThis.document?.addEventListener?.('pointerdown', event => {
+        if (!menu.root.hidden && !menu.root.contains?.(event.target) && event.target !== button) setMenu(false);
+      }, true);
+      globalThis.document?.addEventListener?.('keydown', event => { if (event.key === 'Escape') setMenu(false); });
+    }
+    const away = () => { if (rec) void finish(false, 'hidden').then(releaseMic); else releaseMic(); };
+    globalThis.document?.addEventListener?.('visibilitychange', () => { if (globalThis.document.hidden) away(); });
+    globalThis.addEventListener?.('pagehide', away);
+    globalThis.document?.addEventListener?.('focusin', event => {
+      const node = event.target;
+      if (!rec && mic && node && /^(TEXTAREA|INPUT)$/.test(node.tagName || '') && !ownBox(node)) releaseMic();
+    });
     paint();
-    return { state: () => state, act, stop: () => stop('tap'), held: () => held };
+    return { state: () => state, act, cut, finish, pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }
 
   globalThis.opcDictation = { create, wav };

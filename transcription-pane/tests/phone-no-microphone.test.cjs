@@ -1,8 +1,9 @@
-// [ap:BT7Y7E] non-regression 6, as Dan changed it on 2026-11-23 ([ap:09LL5Y]): the phone page opens the microphone only
-// through 🎙 (dictation.js), between his two taps, and releases it at the stop. Otherwise it would compete with Wispr
-// Flow for the microphone and could cut off Wispr's recording. A static check of every script the phone page and its two
-// frames (Programs, View) load: no other script references getUserMedia or MediaRecorder, and dictation.js stops its
-// tracks. (Its behaviour, taps to release, is tests/dictation.test.cjs.)
+// [ap:BT7Y7E] non-regression 6, as Dan changed it on 2026-11-23 ([ap:09LL5Y], Leg 2 [ap:NBTD5Y]): the phone page opens
+// the microphone only through 🎙 (dictation.js), from his tap, and holds it for the page session so iOS does not announce
+// every recording; it releases it when the page is hidden or goes away, when another text box takes the focus (where
+// Wispr Flow may want it), when its sound ends, or after ten idle minutes. A static check of every script the phone page
+// and its two frames (Programs, View) load: no other script references getUserMedia or MediaRecorder, and dictation.js
+// stops its tracks. (Its behaviour, from the tap to each release, is tests/dictation.test.cjs.)
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const statics=path.join(__dirname,'../static'),extension=path.join(__dirname,'../../chrome-extension/codenomad-session-watcher');
 const MICROPHONE=new Set(['dictation.js']);  // the one script allowed to open it, and only on 🎙's tap

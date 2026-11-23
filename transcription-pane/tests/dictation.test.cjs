@@ -1,7 +1,8 @@
-// 🎙 (static/dictation.js, static/dictation-worklet.js) offline: the recorder's taps and states over fake browser audio,
-// the WAV it posts to /api/dictation, where the words go, failures kept for a retry; and the worklet's 16 kHz capture.
-// Fakes stand in for getUserMedia, AudioContext, AudioWorkletNode, fetch and the timers: this proves the module's own
-// logic, not Chrome on iOS (a real-phone check is Dan's).
+// 🎙 (static/dictation.js, static/dictation-worklet.js) offline, over fake browser audio, fetch and timers: chunks on each
+// tap while recording, transcribed side by side but delivered strictly in recorded order one at a time (a slow first
+// transcription still lands first), the finish menu (Finish, Finish and send, Keep recording), failures kept in their
+// place, the microphone held across recordings and released when hidden, idle or another box takes the focus; and the
+// worklet's 16 kHz capture with pause/resume/flush. This proves the module's own logic, not Chrome on iOS.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -11,216 +12,264 @@ const src = fs.readFileSync(path.join(__dirname, '../static/dictation.js'), 'utf
 const workletSrc = fs.readFileSync(path.join(__dirname, '../static/dictation-worklet.js'), 'utf8');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
-async function settle(n = 6) { for (let i = 0; i < n; i++) await flush(); }
+async function settle(n = 8) { for (let i = 0; i < n; i++) await flush(); }
 
-function button() {
+function element(tag = 'BUTTON') {
   const handlers = {};
-  return { dataset: {}, attrs: {}, textContent: '', title: '', hidden: false, handlers,
+  return { tagName: tag, dataset: {}, attrs: {}, textContent: '', title: '', hidden: tag === 'DIV', handlers,
     setAttribute(name, value) { this.attrs[name] = value; },
+    contains(node) { return node === this || (this.kids || []).includes(node); },
     addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
-    fire(type, event = {}) { const e = { type, pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 10, defaultPrevented: false,
+    fire(type, event = {}) { const e = { type, target: this, pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 10, defaultPrevented: false,
       preventDefault() { this.defaultPrevented = true; }, ...event }; for (const fn of handlers[type] || []) fn(e); return e; } };
 }
 
-function rig({ deny = null, replies = [] } = {}) {
+function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' } = {}) {
   let clock = 1000;
-  const timers = [], log = { notes: [], inserted: [], fetches: [], tracks: [], contexts: [], nodes: [], awake: 0, released: 0, modules: [] };
+  const timers = [], log = { notes: [], delivers: [], fetches: [], tracks: [], contexts: [], nodes: [], awake: 0, released: 0, sends: [], gum: 0, inFlight: 0, maxInFlight: 0 };
   const timerApi = {
     setTimeout: (fn, ms) => { const t = { fn, at: clock + ms, once: true }; timers.push(t); return t; },
     clearTimeout: t => { if (t) t.cleared = true; },
     setInterval: (fn, ms) => { const t = { fn, at: clock + ms, every: ms }; timers.push(t); return t; },
     clearInterval: t => { if (t) t.cleared = true; },
   };
-  const advance = ms => {
-    clock += ms;
-    for (const t of [...timers]) if (!t.cleared && t.at <= clock) { if (t.once) t.cleared = true; else t.at += t.every; t.fn(); }
+  const advance = async ms => {
+    const end = clock + ms;
+    for (;;) {
+      const due = timers.filter(t => !t.cleared && t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      clock = Math.max(clock, due.at);
+      if (due.once) due.cleared = true; else due.at += due.every;
+      due.fn(); await settle();
+    }
+    clock = end; await settle();
   };
   class Context {
     constructor() { this.state = 'suspended'; this.destination = { id: 'destination' }; log.contexts.push(this);
-      this.audioWorklet = { addModule: async url => { log.modules.push(url); } }; }
+      this.audioWorklet = { addModule: async () => {} }; }
     resume() { this.state = 'running'; return Promise.resolve(); }
-    createMediaStreamSource(stream) { return { stream, connect: to => { this.sourceTo = to; }, disconnect() {} }; }
+    createMediaStreamSource(stream) { return { stream, connect: () => {}, disconnect() {} }; }
     createGain() { return { gain: { value: 1 }, connect: to => { this.gainTo = to; }, disconnect() {} }; }
     close() { this.state = 'closed'; return Promise.resolve(); }
   }
   class Node {
-    constructor(ctx, name, options) { this.ctx = ctx; this.name = name; this.options = options; this.sent = []; log.nodes.push(this);
+    constructor(ctx, name, options) { this.name = name; this.options = options; this.sent = []; log.nodes.push(this);
       this.port = { postMessage: msg => { this.sent.push(msg); if (msg === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: 'done' })); }, onmessage: null }; }
-    connect(to) { this.to = to; } disconnect() {}
+    connect() {} disconnect() {}
     say(data) { this.port.onmessage?.({ data }); }
   }
-  const media = { getUserMedia: async constraints => {
-    log.constraints = constraints;
+  const media = { getUserMedia: async () => {
+    log.gum++;
     if (deny) throw Object.assign(new Error('denied'), { name: deny });
-    const track = { stopped: false, stop() { this.stopped = true; }, listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; } };
+    const track = { stopped: false, stop() { this.stopped = true; }, addEventListener() {} };
     log.tracks.push(track);
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
   const queue = [...replies];
-  const doc = { hidden: false, listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; } };
-  const ctx = vm.createContext({ performance: { now: () => clock }, document: doc, confirm: () => true, queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView });
+  const listeners = {}, doc = { hidden: false, addEventListener(type, fn) { (listeners[type] ||= []).push(fn); } };
+  const fire = (type, event) => { for (const fn of listeners[type] || []) fn(event); };
+  const ctx = vm.createContext({ performance: { now: () => clock }, document: doc, confirm: () => true, queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView,
+    addEventListener() {} });
   vm.runInContext(src, ctx);
-  const b = button();
-  let draft = 'd1';
-  const recorder = ctx.opcDictation.create({ button: b, notice: (text, error) => log.notes.push({ text, error }),
-    insert: (text, id) => log.inserted.push({ text, id }), draftId: () => draft,
-    awake: () => { log.awake++; return () => { log.released++; }; },
+  const b = element(), root = element('DIV'), finish = element(), send = element(), keep = element();
+  root.kids = [finish, send, keep];
+  const recorder = ctx.opcDictation.create({ button: b, menu: { root, finish, send, keep },
+    notice: (text, error) => log.notes.push({ text, error }), draftId: () => r.draft,
+    deliver: (text, id) => { log.delivers.push({ text, id, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
+      return new Promise(done => timerApi.setTimeout(() => { log.inFlight--; done(typeof outcome === 'function' ? outcome(text) : outcome); }, deliverMs)); },
+    send: id => { log.sends.push({ id, at: clock }); },
+    awake: () => { log.awake++; return () => { log.released++; }; }, ownBox: node => node === r.box,
     timers: timerApi, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
-    fetch: async (url, init) => {
-      log.fetches.push({ url, init });
-      const reply = queue.shift() || { status: 200, body: { text: 'hello world', provider: 'elevenlabs', seconds: 0.8 } };
-      if (reply.throws) throw new Error(reply.throws);
-      return { ok: reply.status < 400, status: reply.status, json: async () => reply.body };
+    fetch: (url, init) => {
+      log.fetches.push({ url, init, at: clock });
+      const reply = queue.shift() || { status: 200, body: { text: 'words ' + log.fetches.length, seconds: 0.5 } };
+      const answer = () => reply.throws ? Promise.reject(new Error(reply.throws))
+        : Promise.resolve({ ok: reply.status < 400, status: reply.status, json: async () => reply.body });
+      return reply.delay ? new Promise((res, rej) => timerApi.setTimeout(() => answer().then(res, rej), reply.delay)) : answer();
     } });
-  const tap = (held = 0) => { b.fire('pointerdown'); clock += held; b.fire('pointerup'); b.fire('click'); };
-  return { b, recorder, log, tap, advance, doc, setDraft: id => { draft = id; }, node: () => log.nodes.at(-1), ctx };
+  const r = { b, recorder, log, advance, doc, fire, menu: { root, finish, send, keep }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
+    tap: async () => { b.fire('pointerdown'); b.fire('pointerup'); b.fire('click'); await settle(); },
+    hold: async () => { b.fire('pointerdown'); await advance(600); b.fire('pointerup'); b.fire('click'); await settle(); },
+    talk: n => r.node().say(Int16Array.from({ length: n }, (_, i) => i % 100)) };
+  return r;
 }
 
 function header(bytes) {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const text = (at, n) => String.fromCharCode(...bytes.slice(at, at + n));
-  return { riff: text(0, 4), wave: text(8, 4), fmt: text(12, 4), format: v.getUint16(20, true), channels: v.getUint16(22, true),
-    rate: v.getUint32(24, true), bits: v.getUint16(34, true), data: text(36, 4), size: v.getUint32(40, true),
-    samples: Array.from(new Int16Array(bytes.buffer.slice(bytes.byteOffset + 44, bytes.byteOffset + bytes.byteLength))) };
+  return { rate: v.getUint32(24, true), bits: v.getUint16(34, true), size: v.getUint32(40, true) };
 }
 
-test('a tap records, the next stops, releases the microphone and adds the words at the end of the draft it began on', async () => {
+test('each tap while recording sends a chunk and keeps recording; the timer starts again; the microphone is opened once', async () => {
   const r = rig();
-  assert.equal(r.b.dataset.state, 'idle');
-  r.tap();
-  assert.equal(r.b.dataset.state, 'starting');
-  await settle();
+  await r.tap();
   assert.equal(r.recorder.state(), 'recording');
-  assert.equal(r.b.attrs['aria-pressed'], 'true');
-  assert.equal(r.log.constraints.audio.echoCancellation, true);
-  assert.deepEqual(r.log.modules, ['/dictation-worklet.js']);
-  assert.equal(r.node().name, 'opc-dictation-capture');
-  assert.equal(r.node().options.processorOptions.rate, 16000);
-  assert.equal(r.log.contexts[0].gainTo, r.log.contexts[0].destination, 'pulled by the destination through a muted gain');
-  assert.equal(r.log.awake, 1, 'the screen is held awake while it records');
-  assert.equal(r.log.notes.at(-1).error, false);
+  assert.deepEqual(r.node().sent, ['resume']);
   r.node().say({ rate: 16000 });
-  r.node().say(Int16Array.from([1, 2, 3]));
-  r.advance(1500);
-  r.node().say(Int16Array.from([4, 5]));
-  assert.match(r.b.textContent, /^0:0[12]$/, 'the button shows the time');
-  r.setDraft('d2');  // another draft took the box meanwhile
-  r.tap();
-  await settle();
-  assert.equal(r.log.fetches.length, 1, 'the click after a handled lift is swallowed: one stop, one send');
-  const sent = r.log.fetches[0];
-  assert.equal(sent.url, '/api/dictation');
-  assert.equal(sent.init.method, 'POST');
-  assert.equal(sent.init.headers['Content-Type'], 'audio/wav');
-  assert.deepEqual(header(sent.init.body), { riff: 'RIFF', wave: 'WAVE', fmt: 'fmt ', format: 1, channels: 1, rate: 16000, bits: 16,
-    data: 'data', size: 10, samples: [1, 2, 3, 4, 5] });
-  assert.ok(r.node().sent.includes('flush'), 'the tail is flushed before the context closes');
-  assert.deepEqual(r.log.inserted, [{ text: 'hello world', id: 'd1' }]);
-  assert.equal(r.log.tracks[0].stopped, true, 'the microphone is released at the stop');
-  assert.equal(r.log.contexts[0].state, 'closed');
-  assert.equal(r.log.released, 1);
+  r.talk(16000);           // one second
+  await r.advance(3000);
+  assert.equal(r.b.textContent, '0:03');
+  await r.tap();           // chunk 1
+  assert.equal(r.recorder.state(), 'recording', 'still recording');
+  assert.equal(r.b.textContent, '0:00', 'the timer starts again');
+  assert.equal(r.log.fetches.length, 1);
+  assert.deepEqual(header(r.log.fetches[0].init.body), { rate: 16000, bits: 16, size: 32000 });
+  r.talk(24000);
+  await r.tap();           // chunk 2
+  assert.equal(r.log.fetches.length, 2);
+  assert.equal(header(r.log.fetches[1].init.body).size, 48000, 'the second chunk holds only what came after the first tap');
+  await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => [d.text, d.id]), [['words 1', 'd1'], ['words 2', 'd1']]);
+  r.talk(100);             // a tap with nothing said is no chunk
+  await r.tap();
+  assert.equal(r.log.fetches.length, 2);
+  await r.hold();
+  r.menu.finish.fire('click'); await r.advance(500);
   assert.equal(r.recorder.state(), 'idle');
-  assert.match(r.log.notes.at(-1).text, /Added 2 words/);
+  assert.equal(r.log.tracks[0].stopped, false, 'the microphone stays held after a recording');
+  await r.tap();
+  assert.equal(r.log.gum, 1, 'a second recording reuses the held microphone: no new prompt or announcement');
+  assert.equal(r.recorder.state(), 'recording');
 });
 
-test('a refused microphone says how to allow it and sends nothing', async () => {
-  const r = rig({ deny: 'NotAllowedError' });
-  r.tap();
-  await settle();
-  assert.equal(r.recorder.state(), 'idle');
-  assert.equal(r.log.notes.at(-1).error, true);
-  assert.match(r.log.notes.at(-1).text, /not allowed/);
-  assert.equal(r.log.contexts[0].state, 'closed');
-  assert.equal(r.log.fetches.length, 0);
+test('strict order: a slow first transcription and a fast second land first then second, and Refines run one at a time', async () => {
+  const r = rig({ replies: [{ status: 200, body: { text: 'first, slow', seconds: 9 }, delay: 3000 }, { status: 200, body: { text: 'second, fast', seconds: 0.2 } }], deliverMs: 400 });
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(32000); await r.tap();
+  r.talk(16000); await r.tap();
+  await r.advance(100);
+  assert.equal(r.log.delivers.length, 0, 'the fast second waits for the slow first');
+  await r.advance(5000);
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['first, slow', 'second, fast']);
+  assert.equal(r.log.maxInFlight, 1, 'one Refine at a time');
+  assert.ok(r.log.delivers[1].at >= r.log.delivers[0].at + 400, 'the second starts only once the first is through');
+  assert.match(r.log.notes.find(n => /Chunk 1:/.test(n.text)).text, /back in 3\.0 s of which ElevenLabs 9 s; Refine applied/);
 });
 
-test('words that do not come back keep the recording: ↻ sends the very same WAV again; a long press can discard it', async () => {
-  const r = rig({ replies: [{ status: 502, body: { error: 'ElevenLabs answered 500' } }, { throws: 'offline' },
-    { status: 404, body: null }, { status: 200, body: { text: 'second try' } }] });
-  r.tap(); await settle();
-  r.node().say(Int16Array.from([7, 8, 9]));
-  r.tap(); await settle();
+test('press and hold opens the finish menu: Keep closes it, Finish adds the last chunk and sends nothing, Finish and send sends once all are in', async () => {
+  const r = rig();
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000);
+  await r.hold();
+  assert.equal(r.menu.root.hidden, false, 'the menu opens while the finger is still down');
+  assert.equal(r.log.fetches.length, 0, 'a hold is not a chunk');
+  r.menu.keep.fire('click');
+  assert.equal(r.menu.root.hidden, true);
+  assert.equal(r.recorder.state(), 'recording', 'Keep recording backs out without stopping');
+  await r.hold();
+  r.menu.finish.fire('click'); await settle();
+  assert.equal(r.recorder.state(), 'finishing');
+  assert.ok(r.node().sent.includes('pause'), 'the capture rests between recordings');
+  await r.advance(1000);
+  assert.equal(r.recorder.state(), 'idle');
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1']);
+  assert.equal(r.log.sends.length, 0, 'Finish sends nothing');
+  assert.equal(r.log.released, 1, 'the screen is let go');
+  const s = rig({ deliverMs: 300 });
+  await s.tap(); s.node().say({ rate: 16000 });
+  s.talk(16000); await s.tap();
+  s.talk(16000); await s.hold();
+  s.menu.send.fire('click'); await settle();
+  await s.advance(200);
+  assert.equal(s.log.sends.length, 0, 'not before every chunk is in');
+  await s.advance(2000);
+  assert.deepEqual(s.log.delivers.map(d => d.text), ['words 1', 'words 2']);
+  assert.deepEqual(s.log.sends.map(x => x.id), ['d1']);
+  assert.ok(s.log.sends[0].at >= s.log.delivers[1].at + 300, 'Send follows the last chunk\'s Refine');
+  const t = rig({ outcome: 'failed' });
+  await t.tap(); t.node().say({ rate: 16000 });
+  t.talk(16000); await t.hold();
+  t.menu.send.fire('click'); await t.advance(1000);
+  assert.equal(t.log.sends.length, 0, 'a Refine that did not apply sends nothing');
+  assert.match(t.log.notes.at(-1).text, /nothing was sent: chunk 1's Refine failed/);
+});
+
+test('a chunk that does not come back after its retries is kept in its place: the next waits, ↻ sends it again, then both land in order', async () => {
+  const fail = { status: 502, body: { error: 'ElevenLabs answered 500' } };
+  const r = rig({ replies: [fail, { status: 200, body: { text: 'second' } }, fail, fail, fail] });
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.tap();
+  r.talk(16000); await r.tap();
+  await r.advance(30000);
+  assert.equal(r.log.fetches.length, 5, 'the first chunk: one call and three retries; the second: one call');
+  assert.equal(r.log.delivers.length, 0, 'the second waits behind the failed first');
+  assert.match(r.log.notes.at(-1).text, /Chunk 1's words did not come back: ElevenLabs answered 500.*kept/);
+  await r.hold(); r.menu.finish.fire('click'); await r.advance(1000);
   assert.equal(r.recorder.state(), 'failed');
   assert.equal(r.b.textContent, '↻');
-  assert.match(r.log.notes.at(-1).text, /ElevenLabs answered 500.*kept/);
-  assert.equal(r.log.notes.at(-1).error, true);
-  r.tap(); await settle();
-  assert.match(r.log.notes.at(-1).text, /could not reach the pane server/);
-  r.tap(); await settle();
-  assert.match(r.log.notes.at(-1).text, /needs restarting once/);
-  r.tap(); await settle();
-  assert.equal(r.log.fetches.length, 4);
-  for (const f of r.log.fetches) assert.equal(f.init.body, r.log.fetches[0].init.body, 'the same recording each time');
-  assert.deepEqual(r.log.inserted, [{ text: 'second try', id: 'd1' }]);
+  await r.tap(); await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 6', 'second']);
+  assert.equal(r.log.fetches[5].init.body, r.log.fetches[0].init.body, 'the very same chunk is sent again');
   assert.equal(r.recorder.state(), 'idle');
-  const d = rig({ replies: [{ status: 502, body: { error: 'down' } }] });
-  d.tap(); await settle();
-  d.node().say(Int16Array.from([1]));
-  d.tap(); await settle();
-  d.tap(700);  // press and hold
-  await settle();
-  assert.equal(d.recorder.state(), 'idle');
-  assert.equal(d.recorder.held(), null);
-  assert.equal(d.log.fetches.length, 1, 'a discard sends nothing');
+  const d = rig({ replies: [{ status: 400, body: { error: 'bad' } }] });
+  await d.tap(); d.node().say({ rate: 16000 });
+  d.talk(16000); await d.hold(); d.menu.finish.fire('click'); await d.advance(1000);
+  assert.equal(d.recorder.state(), 'failed', 'a refusal is not retried');
+  d.b.fire('pointerdown'); await d.advance(700); d.b.fire('pointerup'); await settle();
+  assert.equal(d.recorder.state(), 'idle', 'a long press on ↻ discards');
+  assert.equal(d.log.delivers.length, 0);
 });
 
-test('it stops by itself, words still coming, when the page is hidden; with no sound at all it sends nothing', async () => {
+test('the held microphone is released when the page is hidden (finishing a recording), when another box takes the focus, and after an idle while', async () => {
   const r = rig();
-  r.tap(); await settle();
-  r.node().say(Int16Array.from([3, 3]));
-  r.doc.hidden = true; r.doc.listeners.visibilitychange();
-  await settle();
-  assert.equal(r.log.fetches.length, 1);
-  assert.match(r.log.notes.find(n => /background/.test(n.text)).text, /stopped/);
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000);
+  r.doc.hidden = true; r.fire('visibilitychange'); await r.advance(1000);
+  assert.equal(r.log.fetches.length, 1, 'its last chunk still goes');
+  assert.equal(r.log.tracks[0].stopped, true);
+  assert.equal(r.log.contexts[0].state, 'closed');
+  r.doc.hidden = false;
+  await r.tap(); assert.equal(r.log.gum, 2, 'opened again after a release');
+  await r.hold(); r.menu.finish.fire('click'); await r.advance(500);
+  r.fire('focusin', { target: r.box }); assert.equal(r.log.tracks[1].stopped, false, 'the main box keeps it');
+  r.fire('focusin', { target: element('TEXTAREA') }); assert.equal(r.log.tracks[1].stopped, true, 'a Reply or note box lets it go (Wispr may want it)');
+  await r.tap(); await r.hold(); r.menu.finish.fire('click'); await r.advance(500);
+  await r.advance(9 * 60 * 1000); assert.equal(r.log.tracks[2].stopped, false);
+  await r.advance(2 * 60 * 1000); assert.equal(r.log.tracks[2].stopped, true, 'released after ten idle minutes');
+});
+
+test('a refused microphone says how to allow it; no sound at all records nothing; a mouse acts on its click; a moving finger does nothing', async () => {
+  const r = rig({ deny: 'NotAllowedError' });
+  await r.tap();
+  assert.equal(r.recorder.state(), 'idle');
+  assert.match(r.log.notes.at(-1).text, /not allowed/);
+  assert.equal(r.log.fetches.length, 0);
   const s = rig();
-  s.tap(); await settle();
-  s.advance(3000);
-  await settle();
+  await s.tap(); await s.advance(3000);
   assert.equal(s.recorder.state(), 'idle');
-  assert.equal(s.log.fetches.length, 0);
-  assert.match(s.log.notes.at(-1).text, /no sound/);
+  assert.match(s.log.notes.find(n => /no sound/.test(n.text)).text, /nothing was recorded/);
   assert.equal(s.log.tracks[0].stopped, true);
+  const m = rig();
+  assert.equal(m.b.fire('pointerdown').defaultPrevented, true, 'the press never takes the draft\'s focus');
+  m.b.fire('pointerup', { clientX: 60 }); await settle();
+  assert.equal(m.recorder.state(), 'idle');
+  m.b.fire('pointerdown', { pointerType: 'mouse' }); m.b.fire('pointerup', { pointerType: 'mouse' });
+  assert.equal(m.recorder.state(), 'idle'); m.b.fire('click'); await settle();
+  assert.equal(m.recorder.state(), 'recording');
 });
 
-test('a press never takes the focus, a finger that moves does nothing, a mouse acts on its click', async () => {
-  const r = rig();
-  const down = r.b.fire('pointerdown');
-  assert.equal(down.defaultPrevented, true, 'the press is cancelled so the draft keeps its focus');
-  r.b.fire('pointerup', { clientX: 60 });
-  await settle();
-  assert.equal(r.recorder.state(), 'idle');
-  r.b.fire('pointerdown', { pointerType: 'mouse' }); r.b.fire('pointerup', { pointerType: 'mouse' });
-  assert.equal(r.recorder.state(), 'idle', 'a mouse waits for its click');
-  r.b.fire('click');
-  await settle();
-  assert.equal(r.recorder.state(), 'recording');
-});
-
-test('the worklet brings 48 kHz stereo to 16 kHz mono 16-bit PCM in quarter-second chunks, flushing the tail', () => {
+test('the worklet: 48 kHz stereo to 16 kHz mono PCM in quarter-second chunks, only between resume and pause, flushing at the cut', () => {
   const posted = [];
   let Processor = null;
   const ctx = vm.createContext({ sampleRate: 48000, Int16Array, Math,
-    AudioWorkletProcessor: class { constructor() { this.port = { postMessage: (m) => posted.push(m), onmessage: null }; } },
+    AudioWorkletProcessor: class { constructor() { this.port = { postMessage: m => posted.push(m), onmessage: null }; } },
     registerProcessor: (name, cls) => { assert.equal(name, 'opc-dictation-capture'); Processor = cls; } });
   vm.runInContext(workletSrc, ctx);
   const p = new Processor({ processorOptions: { rate: 16000 } });
   assert.equal(posted.shift().rate, 16000);
-  const frames = 128, blocks = 120;  // 15360 input frames = 5120 output samples
-  for (let b = 0; b < blocks; b++) {
-    const left = new Float32Array(frames).fill(0.5), right = new Float32Array(frames).fill(-0.25);
-    assert.equal(p.process([[left, right]]), true);
-  }
+  const block = () => p.process([[new Float32Array(128).fill(0.5), new Float32Array(128).fill(-0.25)]]);
+  for (let b = 0; b < 30; b++) block();
+  assert.equal(posted.length, 0, 'paused until resumed: nothing is kept between recordings');
+  p.port.onmessage({ data: 'resume' });
+  for (let b = 0; b < 120; b++) assert.equal(block(), true);
   p.port.onmessage({ data: 'flush' });
   assert.equal(posted.at(-1), 'done');
-  const chunks = posted.slice(0, -1);
-  assert.equal(chunks[0].length, 4000, 'a quarter of a second at 16 kHz');
-  const all = chunks.flatMap(c => Array.from(c));
+  const all = posted.slice(0, -1).flatMap(c => Array.from(c));
+  assert.equal(posted[0].length, 4000);
   assert.equal(all.length, 5120);
   assert.ok(all.every(v => v === Math.round(0.125 * 0x7fff) || v === Math.floor(0.125 * 0x7fff)), 'the mono mean of both channels');
-  const slow = []; let Slow = null;
-  vm.runInContext(workletSrc, vm.createContext({ sampleRate: 8000, Int16Array, Math,
-    AudioWorkletProcessor: class { constructor() { this.port = { postMessage: (m) => slow.push(m) }; } },
-    registerProcessor: (n, cls) => { Slow = cls; } }));
-  new Slow({ processorOptions: { rate: 16000 } });
-  assert.equal(slow[0].rate, 8000, 'never upsampled: the input rate is named instead');
+  posted.length = 0;
+  p.port.onmessage({ data: 'pause' });
+  for (let b = 0; b < 60; b++) block();
+  p.port.onmessage({ data: 'flush' });
+  assert.deepEqual(posted, ['done'], 'nothing after a pause');
 });

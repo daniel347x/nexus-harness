@@ -409,15 +409,19 @@ body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky
   font-size: 21px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 #m-kbd-hide { display: none; }
 body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-hide) { display: none; }
-/* 🎙 (dictation.js) at the top of the same column, above ⌨: this page's own microphone between two taps. Idle, it shows
-   where ⌨ does (keyboard down); recording, sending or holding a failed recording it shows everywhere, so it can always be
-   stopped or retried. Its face is the recording's only sign: red with the time, amber while the words come back, ↻. */
+/* 🎙 (dictation.js) at the top of the same column, above ⌨: this page's own microphone, each tap while recording a chunk,
+   a press and hold its finish menu (#m-mic-menu, RA&S's kind, above the box). Idle, it shows where ⌨ does (keyboard down);
+   recording, finishing or holding a failed chunk it shows everywhere, so it can always be stopped or retried. Its face is
+   the recording's only sign: red with the time since the last chunk, amber (…) while a finish waits, ↻. */
 #m-mic { position: absolute; z-index: 1; right: 6px; top: 3px; width: 40px; height: 33px; padding: 0; display: grid; place-items: center;
   font-size: 18px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
   font-variant-numeric: tabular-nums; }
 body[data-thumb="on"] #m-mic[data-state="idle"], #m-composer.m-maximized-panel #m-mic[data-state="idle"] { display: none; }
 #m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; font-size: 13px; font-weight: 700; }
-#m-mic:is([data-state="starting"], [data-state="sending"]) { color: #ffd54f; border-color: #ffd54f; animation: m-mic-pulse .9s ease-in-out infinite alternate; }
+#m-mic:is([data-state="starting"], [data-state="finishing"]) { color: #ffd54f; border-color: #ffd54f; animation: m-mic-pulse .9s ease-in-out infinite alternate; }
+/* Chunks still on their way (transcribing or waiting their turn for the draft and Refine): a small count on the button. */
+#m-mic[data-pending]::after { content: attr(data-pending); position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 3px;
+  border-radius: 8px; background: #ffd54f; color: #111; font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center; }
 #m-mic[data-state="failed"] { color: #ff8a80; border-color: #ff8a80; font-size: 20px; }
 @keyframes m-mic-pulse { to { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { #m-mic { animation: none; } }
@@ -456,11 +460,11 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel 
 #m-more svg { width: 20px; height: 20px; }
 #m-more[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 /* RA&S's two choices are the same kind of menu, in the same place: over the text box, moving nothing. */
-:is(#m-more-menu, #m-ras-menu) { position: absolute; z-index: 15; right: 0; bottom: calc(100% + 6px); width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
+:is(#m-more-menu, #m-ras-menu, #m-mic-menu) { position: absolute; z-index: 15; right: 0; bottom: calc(100% + 6px); width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
   border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
-:is(#m-more-menu, #m-ras-menu) button { display: block; width: 100%; padding: 9px 12px; text-align: left; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: transparent; }
-:is(#m-more-menu, #m-ras-menu) button:active { background: #283d5b; }
-:is(#m-more-menu, #m-ras-menu) small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
+:is(#m-more-menu, #m-ras-menu, #m-mic-menu) button { display: block; width: 100%; padding: 9px 12px; text-align: left; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: transparent; }
+:is(#m-more-menu, #m-ras-menu, #m-mic-menu) button:active { background: #283d5b; }
+:is(#m-more-menu, #m-ras-menu, #m-mic-menu) small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 #m-status, #m-release { font-size: 13.5px; line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); }
 #m-status:empty, #m-release:empty { display: none; }
 /* Beneath a Refine completed at xhigh or max: the red reminder (refine-core thinkingReminder), gone with its line. */

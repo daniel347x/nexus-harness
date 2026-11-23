@@ -5186,15 +5186,23 @@ resize brings it home, as the reply sheet follows the visual viewport (`homePin`
 the caret where it lands. **Keyboard-free dictation: 🎙** (2026-11-23), above ⌨ in the same column (idle, where ⌨
 shows; recording, sending or failed, in every state). Since that day Wispr Flow's keyboard records inside itself, so it
 hears nothing while it is hidden; 🎙 records through the page's own microphone instead, and the keyboard can stay down
-the whole time. Tap 🎙, read and scroll any view while you talk, tap it again: the words go at the very end of the
-draft the recording began on (a space before them; `addDictated` in `m.js`), then Refine and Send as ever. The button
-is the recording's only sign: red with the time, amber (…) while the words come back, ↻ when they did not (the
-recording is kept: tap to send it again, press and hold to discard it). The microphone is open only between the two
-taps (`tests/phone-no-microphone.test.cjs`), so the page never competes with Wispr otherwise; the screen stays awake
-while it records. It stops by itself, its words still coming, when the page is hidden (the phone locked, another
-app), the microphone or audio is interrupted (a call) or 20 minutes pass; with no sound at all it sends nothing and
-says so. Code: `static/dictation.js` (`opcDictation.create`: getUserMedia, an AudioContext started inside the tap,
-`static/dictation-worklet.js` bringing it to 16 kHz mono 16-bit PCM off the main thread, one WAV per recording) and
+the whole time. Tap 🎙 and talk while you read and scroll any view; **each tap while it records sends a chunk** (all
+since the last tap) and keeps recording, the timer starting again. Chunks are transcribed side by side but reach the
+draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of the draft the
+recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine as a
+highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until that
+Refine is through. **Press and hold** the red button for its menu: **Finish** (the last chunk goes in like the others,
+nothing sent), **Finish and send** (then Send, once every chunk is in and refined) or **Keep recording**. The button is
+the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
+while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
+send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,
+so iOS does not announce every recording; it is released when the page is hidden (a recording then finishes, its last
+chunk still going), when another text box takes the focus (Wispr may want it there), when its sound ends (a call), or
+after ten idle minutes (`tests/phone-no-microphone.test.cjs`). The screen stays awake while it records; with no sound
+at all it records nothing and says so. Each chunk's note in Status messages gives its round trip and ElevenLabs' share.
+Code: `static/dictation.js` (`opcDictation.create`: getUserMedia, an AudioContext started inside the tap,
+`static/dictation-worklet.js` bringing it to 16 kHz mono 16-bit PCM off the main thread, paused between recordings, one
+WAV per chunk) and
 `POST /api/dictation` (`Handler._dictation_route`, `dictation.py` `transcribe`): ElevenLabs Scribe (`scribe_v3`,
 `no_verbatim`, raw PCM) with the key in WSL `~/.config/opencode-companion/dictation.json` (mode 600; never in the
 browser, a reply or a log); every recording is kept first under `~/.local/state/opencode-companion/dictation/` with
@@ -6114,8 +6122,9 @@ reaching the selected Manager with the exact request, no note popping up over th
 state outside Chat); `phone-viewer` the box staying writable while a session is viewed, its Send going to the
 selected Manager; `phone-no-microphone.test.cjs` that no script the page or its frames load references
 `getUserMedia` or `MediaRecorder` except 🎙's `dictation.js`, which stops its tracks; `dictation.test.cjs` (Node, fake
-browser audio) 🎙's taps and states, the exact WAV it posts, the words landing in the draft the recording began on, the
-recording kept and resent after a failure, the stops by themselves and the worklet's 16 kHz mono capture;
+browser audio and timers) 🎙's chunks on each tap, strict order (a slow first transcription still lands first, one
+Refine at a time), the hold menu (Keep, Finish, Finish and send only once all are in and refined), a failed chunk kept
+in its place and resent, the held microphone and each release, and the worklet's 16 kHz capture with pause and flush;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
 failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
