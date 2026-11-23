@@ -336,7 +336,7 @@ COVERAGE_SQL = """
 #   id=usage-db-lines@coverage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=What the stored labels place, in tokens: by program shape and, for full programs, by line basis (how much a rule placed, how much is unplaced); with a program, its lines and each line's kinds and components with sessions, tokens and first and last round trip. Read-only.,
+#   comment=What the stored labels place, in tokens: by program shape and, for full programs, by line basis (how much a rule placed, how much is unplaced); with a program, its lines and each line's components (one per kind and name, whichever rule placed each session) with sessions, tokens and first and last round trip. Read-only.,
 # ]
 def coverage(db, program: str | None = None) -> dict:
     """Token shares by program shape and line basis (all programs), or one program's lines and components."""
@@ -365,10 +365,16 @@ def coverage(db, program: str | None = None) -> dict:
             entry["tokens"] += r["tokens"] or 0
             entry["first_at"] = min(x for x in (entry["first_at"], r["first_at"]) if x is not None)
             entry["last_at"] = max(x for x in (entry["last_at"], r["last_at"]) if x is not None)
-            entry["components"].append({k: r[k] for k in ("kind", "component", "sessions", "tokens", "first_at",
-                                                          "last_at")})
+            # One component per kind and name, whichever rule placed each of its sessions (a helper and its parent).
+            part = entry.setdefault("parts", {}).setdefault((r["kind"], r["component"]), {
+                "kind": r["kind"], "component": r["component"], "sessions": 0, "tokens": 0, "first_at": r["first_at"],
+                "last_at": r["last_at"]})
+            part["sessions"] += r["sessions"]
+            part["tokens"] += r["tokens"] or 0
+            part["first_at"] = min(part["first_at"], r["first_at"])
+            part["last_at"] = max(part["last_at"], r["last_at"])
         for entry in lines.values():
-            entry["components"].sort(key=lambda c: c["first_at"] or 0)
+            entry["components"] = sorted(entry.pop("parts").values(), key=lambda c: c["first_at"] or 0)
         result["lines"] = sorted(lines.values(), key=lambda e: e["first_at"] or 0)
     return result
 

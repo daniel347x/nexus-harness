@@ -164,3 +164,17 @@ def test_coverage_reads_tokens_by_shape_basis_and_line(tmp_path):
     assert line["components"][0]["component"] == "Leg 1"
     text = L.render_coverage(result, {"rules": "l1", "sessions": 2, "changed": 0})
     assert "**U21**" in text and "title: one declared unit" in text
+
+
+def test_coverage_merges_a_component_placed_by_two_rules(tmp_path):
+    db = connect(tmp_path / "usage.sqlite")
+    _seed(db)
+    db.execute("INSERT INTO sessions(id, program_root, seat_role, stamp_row, parent_session, title, first_call, last_call) "
+               "VALUES ('help', ?, 'helper', 'HELPER.Implementer', 'impl', '▸ ⚡ quick helper · [ap:RAZEIA] · helper · rig', "
+               "160.0, 170.0)", (FULL,))
+    db.execute("INSERT INTO calls(id, session_id, timestamp, input_uncached, cache_read, cache_write, output, model_start, "
+               "model_end) VALUES ('c-help', 'help', 170.0, 1, 100, 10, 5, 160.0, 170.0)")
+    L.label_lines(db)
+    line = next(e for e in L.coverage(db, FULL)["lines"] if e["line"] == "U21")
+    assert [(c["kind"], c["component"], c["sessions"], c["tokens"], c["first_at"], c["last_at"])
+            for c in line["components"]] == [("implementation", "Leg 1", 2, 232, 140.0, 170.0)]
