@@ -5,9 +5,26 @@ import asyncio
 import getpass
 import json
 import sys
+import time
 import warnings
 from claude_headless import accounts
-from oc_backend import connect, SeatError
+from oc_backend import connect, host_socket, SeatError
+
+# The live-owner part of `status` is an observation: a host that is restarting or busy and answers
+# slower than this reports the running accounts as unavailable instead of stalling the whole read
+# (the Manager App's account status gives the command 20 s before every login reads as unknown).
+HOST_STATUS_BUDGET = 5.0
+
+
+class _HostObservation:
+    """One read-only host lap with a single shared reply deadline; an unanswered call becomes a SeatError."""
+
+    def __init__(self, budget):
+        from claude_headless.client import Client
+        self.client, self.deadline = Client(host_socket()), time.monotonic() + budget
+
+    def call(self, method, **params):
+        return self.client.request(method, deadline=self.deadline, **params)
 
 
 # @beacon[
@@ -28,14 +45,16 @@ def use(label):
 
 def status():
     """Enrolled identities plus default and live-account observations; no absent host is auto-started. A status read:
-    one fast attempt, so it reports UNKNOWN instead of waiting out a restart. Annual enrollment is a separate local
-    metadata read, not an auth or account-identity verdict."""
+    one fast attempt, so it reports UNKNOWN instead of waiting out a restart, and a host that does not answer
+    within HOST_STATUS_BUDGET is unavailable, not a stall. Annual enrollment is a separate local metadata read,
+    not an auth or account-identity verdict."""
     from claude_headless.annual_enrollment import status as annual_status
 
     result = accounts.status()
     result.update(default_for_new_work=result['active'], running_accounts=[], running_accounts_available=False)
     try:
-        host = connect(require_seats=False, wait=False)   # status: one fast attempt, never a wait
+        # status: one fast attempt, never a wait, and one bounded reply deadline for health and account_status
+        host = connect(require_seats=False, wait=False, client=_HostObservation(HOST_STATUS_BUDGET))
         if host.health.get('default_account_switch'):
             result.update(host.call('account_status', wait=False))
             result['active'] = result['default_for_new_work']  # retained CLI compatibility alias

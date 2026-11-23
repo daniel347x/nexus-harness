@@ -240,6 +240,21 @@ const warningFor = (page, label, mode = 'monthly') =>
   page.ui.header.children[0]?.children.find(row => row.getAttribute('data-login-label') === label &&
     (row.getAttribute('data-login-mode') || 'monthly') === mode);
 
+// claude-renewal.js GRACE_MS: a warning box shows only once its condition has held five minutes.
+const GRACE = 5 * 60 * 1000;
+const warningClock = page => {
+  const pending = page.timers.filter(entry => entry?.fn.name === 'paintWarnings');
+  assert.equal(pending.length, 1, 'one existing clock owns the next warning change');
+  return pending[0];
+};
+async function afterGrace(page, clock) {
+  const entry = warningClock(page);
+  assert.equal(entry.ms, GRACE, 'the waiting box is due exactly five minutes after its condition began');
+  clock.now += entry.ms;
+  entry.fn();
+  await tick();
+}
+
 test('login warning crosses the exact early cutoff minus three days and only newer named health can clear it', async () => {
   const clock = { now: EARLY - LEAD - 1 };
   let reply = healthReply(clock.now, { state: 'ready' }), hold;
@@ -250,6 +265,8 @@ test('login warning crosses the exact early cutoff minus three days and only new
   assert.equal(warningFor(page, 'third'), undefined);
   clock.now += 1;
   await page.fire(1);
+  assert.equal(warningFor(page, 'third'), undefined, 'the crossing waits five minutes before its box shows');
+  await afterGrace(page, clock);
   assert.equal(warningFor(page, 'third')?.getAttribute('data-flashing'), 'true');
   assert.match(warningFor(page, 'third').outerHTML, /Claude third.*2027-06-01 12:30:00 UTC.*2027-06-04 12:30:00 UTC/);
   assert.equal(warningFor(page, 'third').children[1].children[1].href, RUNBOOK);
@@ -280,6 +297,8 @@ test('login warning crosses the exact early cutoff minus three days and only new
   reply = healthReply(++clock.now, { available: false });
   const reload = boot({ clock, body: reply.body, storage: page.storage, renewalRoute: () => {} });
   await tick();
+  assert.equal(reload.ui.header.hidden, true, 'a reload that cannot read status starts its own five minutes');
+  await afterGrace(reload, clock);
   assert.match(warningFor(reload, 'third').outerHTML, /unknown.*Last known.*2027-06-01/);
   assert.equal(warningFor(reload, 'third').getAttribute('data-flashing'), 'true');
   assert.equal(warningFor(reload, 'personal')?.getAttribute('data-flashing'), 'false');
@@ -287,6 +306,62 @@ test('login warning crosses the exact early cutoff minus three days and only new
   await control.refresh(false);
   assert.equal(warningFor(page, 'third'), undefined);
   assert.equal(page.ui.header.hidden, true);
+});
+
+test('a status read that fails or answers late shows no box until the problem has held five minutes', async () => {
+  const clock = { now: EARLY - 10 * DAY };
+  let reply = healthReply(clock.now, { state: 'ready' });
+  const page = boot({ clock, renewalRoute: () => { throw new Error('Unexpected renewal'); },
+    statusRoute: () => typeof reply === 'function' ? reply() : reply });
+  await tick();
+  const control = page.api.get(page.ui.root);
+  const labels = () => (page.ui.header.children[0]?.children || []).map(row => row.getAttribute('data-login-label'));
+  async function read(next, ms = 60000) {
+    clock.now += ms;
+    reply = typeof next === 'function' ? next : healthReply(clock.now, next);
+    await control.refresh(false);
+  }
+  assert.equal(page.ui.header.hidden, true);
+
+  // A pane restart (the read itself fails), then a good read: nothing ever shows.
+  await read(() => new Error('fixture: the pane is restarting'));
+  assert.equal(page.ui.header.hidden, true, 'one failed read shows no box');
+  assert.equal(warningClock(page).ms, GRACE);
+  await read({ state: 'ready' });
+  assert.equal(page.ui.header.hidden, true);
+
+  // Unavailable or stale status for four minutes, then good: still nothing, and the wait starts again.
+  for (const next of [{ available: false }, { age: 120, state: 'ready' }, { available: false }, { available: false }]) {
+    await read(next);
+    assert.equal(page.ui.header.hidden, true, 'under five minutes of unknown status shows nothing');
+  }
+  await read({ state: 'ready' });
+  await read({ available: false });
+  assert.equal(warningClock(page).ms, GRACE, 'a cleared condition begins its five minutes again');
+
+  // Unknown for the whole five minutes: every label's box appears on the clock, without another read.
+  await read({ available: false }, 4 * 60000);
+  assert.equal(page.ui.header.hidden, true);
+  const reads = page.requests.filter(row => row.url === '/api/claude/accounts').length;
+  const due = warningClock(page);
+  assert.equal(due.ms, 60000);
+  clock.now += due.ms;
+  due.fn();
+  assert.deepEqual(labels(), ['personal', 'work', 'third']);
+  assert.ok(page.ui.header.children[0].children.every(row => /sign-in health unknown/.test(row.outerHTML) &&
+    row.getAttribute('data-flashing') === 'false'));
+  assert.equal(page.requests.filter(row => row.url === '/api/claude/accounts').length, reads);
+  await read({ state: 'ready' }, 1000);
+  assert.equal(page.ui.header.hidden, true, 'a good read clears every box at once');
+  assert.deepEqual(labels(), []);
+
+  // A fresh reading of a signed-out login is certain: its box shows at once, and stays through a failed read.
+  await read({ state: 'signed_out', verified: false });
+  assert.deepEqual(labels(), ['third']);
+  assert.match(warningFor(page, 'third').outerHTML, /Claude third · signed out/);
+  await read({ available: false });
+  assert.deepEqual(labels(), ['third'], 'the shown box stays; the other labels wait their five minutes');
+  assert.match(warningFor(page, 'third').outerHTML, /sign-in health unknown.*Last known/);
 });
 
 test('annual warning grows on the existing clock and clears only for a newer named annual revision', async () => {
@@ -303,19 +378,25 @@ test('annual warning grows on the existing clock and clears only for a newer nam
   assert.equal(page.ui.header.hidden, true);
   clock.now++;
   await page.fire(1);
-  assert.equal(named()?.getAttribute('data-flashing'), 'false', 'annual glow starts exactly fourteen days early without flashing');
+  assert.equal(named(), undefined, 'the fourteen-day crossing waits five minutes before its box shows');
+  await afterGrace(page, clock);
+  assert.equal(named()?.getAttribute('data-flashing'), 'false', 'annual glow starts fourteen days early without flashing');
   assert.match(named().outerHTML, /Claude third.*renew annual token.*Estimated deadline 2027-06-02 12:30:00 UTC/);
   assert.equal(named('work')?.getAttribute('data-flashing'), 'false');
   assert.equal(warningFor(page, 'third'), undefined, 'an early annual warning does not start the monthly alert');
   const glow = () => Number(named().style.getPropertyValue('--claude-annual-glow'));
   let previous = glow();
   assert.ok(previous > 0 && previous < 0.25, 'the first glow is faint');
+  const glowStart = deadline - 14 * DAY;
   function nextWarningDay() {
-    const pending = page.timers.filter(entry => entry?.fn.name === 'paintWarnings');
-    assert.equal(pending.length, 1, 'one existing clock owns the next warning change');
-    assert.equal(pending[0].ms, DAY);
-    clock.now += DAY;
-    pending[0].fn();
+    for (;;) {
+      const pending = warningClock(page);
+      clock.now += pending.ms;
+      pending.fn();
+      if ((clock.now - glowStart) % DAY === 0) return;
+      // Only a newly waiting box (the monthly crossing on day 10) adds a step between warning days.
+      assert.equal(pending.ms, GRACE);
+    }
   }
   const firstRow = named();
   for (let day = 1; day < 12; day++) {
@@ -360,6 +441,8 @@ test('annual warning grows on the existing clock and clears only for a newer nam
   }
   const reload = boot({ clock, body: reply.body, storage: page.storage, renewalRoute: () => {} });
   await tick();
+  assert.equal(warningFor(reload, 'third', 'annual'), undefined, 'an unread reload waits its own five minutes');
+  await afterGrace(reload, clock);
   assert.equal(warningFor(reload, 'third', 'annual')?.getAttribute('data-flashing'), 'true');
   assert.equal(warningFor(reload, 'work', 'annual'), undefined);
 
@@ -398,6 +481,7 @@ test('one labelled private surface handles monthly and annual pastes without tre
   } });
   await tick();
   const warning = () => warningFor(page, 'third');
+  await afterGrace(page, clock);
   assert.ok(warning(), 'the named header must be mounted');
   const panel = page.ui.header.children[1], [top, message, authorize, form] = panel.children;
   const [field] = form.children;

@@ -18,7 +18,10 @@
   const healthyEarly = '2027-07-01T15:30:00Z', healthyFinal = '2027-07-04T15:30:00Z';
   const emails = { personal: 'personal@example.test', work: 'work@example.test',
     third: 'selected-third-with-a-long-address@example.test' };
-  const dayMs = 86400000, annualEnd = '2027-06-12T12:35:00Z', laterAnnualEnd = '2028-05-29T12:30:00Z';
+  // A box shows once its condition has held five minutes (claude-renewal.js GRACE_MS); the fixture's server
+  // clock steps past it, and the annual window opens an hour after the monthly one so each has room to wait.
+  const graceMs = 5 * 60 * 1000;
+  const dayMs = 86400000, annualEnd = '2027-06-12T13:35:00Z', laterAnnualEnd = '2028-05-29T12:30:00Z';
   const meterWire = await (await fetch(new URL('fixtures/claude-annual-meter.json', location.href))).json();
   const meterNow = meterWire.claude.observed_at + meterWire.claude.age_seconds;
   function enrollment(deadline, digit) {
@@ -145,6 +148,12 @@
         return r.x >= 0 && r.right <= w.innerWidth && r.y >= 0 && r.bottom <= w.innerHeight &&
           r.width > 0 && r.height > 0 && (element === hit || element.contains(hit));
       }
+      // At 375 px the fresh first read says third is signed out: certain, so it shows at once.
+      check(width === 375 ? 'a fresh signed-out reading shows its warning at once' :
+        'the first read of a due warning waits five minutes before its box shows',
+        width === 375 ? flashing() && warning().textContent.includes('signed out') : header.hidden && !warning());
+      observed += graceMs / 1000 + 1;
+      await controller.refresh(false);
       check('non-default sign-in warning is visible three days early with Usage or Context closed',
         header && containingBar.contains(header) && !folded.contains(header) && folded.hidden &&
         (kind === 'desktop' || d.body.dataset.view === 'chat') && flashing());
@@ -155,8 +164,8 @@
         warning().textContent.includes('2027-06-04 12:30:00 UTC') && warning().querySelector('a').href === steps &&
         reachable(warning().querySelector('button')) && reachable(warning().querySelector('a')) &&
         d.documentElement.scrollWidth <= w.innerWidth + 1);
-      check('one existing account read feeds the header, with no passive renewal',
-        requests.filter(r => r.url === '/api/claude/accounts').length === 1 &&
+      check('the existing account reads feed the header, with no passive renewal',
+        requests.filter(r => r.url === '/api/claude/accounts').length === 2 &&
         requests.every(r => r.verb === 'GET' && !r.url.includes('renew=1')));
 
       const draft = d.getElementById(kind === 'desktop' ? 'transcript' : 'm-draft');
@@ -316,16 +325,21 @@
             return row.querySelector('strong').textContent.includes('Claude third') && link.href === steps && reachable(link);
           }) && d.documentElement.scrollWidth <= w.innerWidth + 1);
       }
+      await at(edge - 1000 - graceMs - 2000);
+      check(width === 375 ? 'the returning signed-out warning shows at once' : 'the returning monthly warning waits five minutes',
+        width === 375 ? flashing() : !warning());
       await at(edge - 1000);
       check('one second before the fourteen-day annual window only the monthly warning shows', flashing() && !yearly());
       await at(edge);
+      check('the annual warning waits five minutes beside the shown monthly one', flashing() && !yearly());
+      await at(edge + graceMs + 1000);
       let previous = glow();
       check('at fourteen days the named annual row has a faint static glow, separate from sign-in',
         !header.hidden && folded.hidden && flashing() && urgentStyle(warning()) &&
         yearly().dataset.flashing === 'false' && annualWarning('work')?.dataset.flashing === 'false' &&
         previous.strength > 0 && previous.strength < 0.25 && previous.shadow !== 'none' && previous.animation === 'none' &&
         yearly().textContent.includes('Claude third') &&
-        yearly().textContent.includes('Estimated deadline 2027-06-12 12:35:00 UTC'));
+        yearly().textContent.includes('Estimated deadline 2027-06-12 13:35:00 UTC'));
       checkPalette('annual warning entry');
       for (const day of [1, 2]) {
         await at(edge + day * dayMs);

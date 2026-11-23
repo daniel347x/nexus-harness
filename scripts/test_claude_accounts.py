@@ -475,3 +475,28 @@ def test_the_account_status_read_is_one_fast_attempt_and_use_waits_out_a_restart
     assert cli.use("personal") == {"changed": True}
     assert seen == [("connect", None, False), ("call", "account_status", False),
                     ("connect", None, True), ("call", "use_account", None)]
+
+
+def test_a_host_that_accepts_but_never_answers_cannot_stall_the_status_read(monkeypatch):
+    """A restarting or busy host answers within the status budget or reads as unavailable: never a stalled read
+    that the Manager App's 20 s cap turns into every login reading unknown."""
+    import socket
+    import tempfile
+    import time
+    import oc_claude_accounts as cli
+    folder = Path(tempfile.mkdtemp(prefix='oc-status-'))
+    path = folder / 'host.sock'
+    silent = socket.socket(socket.AF_UNIX)
+    silent.bind(str(path))
+    silent.listen(4)  # the kernel completes the connect; nothing ever reads the request or replies
+    try:
+        monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(path))
+        monkeypatch.setattr(cli, 'HOST_STATUS_BUDGET', 0.4)
+        monkeypatch.setattr(cli.accounts, 'status', lambda: {'active': 'personal', 'accounts': []})
+        started = time.monotonic()
+        result = cli.status()
+        assert time.monotonic() - started < 3
+        assert result['running_accounts_available'] is False and result['running_accounts'] == []
+        assert result['default_for_new_work'] == 'personal'
+    finally:
+        silent.close()

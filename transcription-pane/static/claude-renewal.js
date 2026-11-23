@@ -9,6 +9,9 @@
   const DAY_MS = 24 * 60 * 60 * 1000;
   const MONTHLY_LEAD_MS = 3 * DAY_MS;
   const ANNUAL_FLASH_MS = 2 * DAY_MS;
+  // Dan (Manager-Session-322): "Don't pop it up the moment there's a problem. Wait five minutes." A box
+  // appears once its condition has held this long; a fresh reading of an unusable credential shows at once.
+  const GRACE_MS = 5 * 60 * 1000;
   const URGENT = ['expiring', 'end_window', 'expired', 'signed_out'];
   const labelOK = label => typeof label === 'string' && /^[a-z0-9-]+$/.test(label);
   const stamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
@@ -73,7 +76,7 @@
   //   id=opc-pane@mountLoginRenewal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paint amber monthly warnings three days before the unchanged cutoff and violet annual warnings with a daily glow and a final 48-hour flash. One clock and ordered reads preserve separate date and revision clearance. The private action remains bound to the named account.,
+  //   comment=Paint amber monthly warnings three days before the unchanged cutoff and violet annual warnings with a daily glow and a final 48-hour flash. Each box waits until its condition has held five minutes (a fresh reading of a signed-out or ended credential shows at once) and goes as soon as it clears. One clock and ordered reads preserve separate date and revision clearance. The private action remains bound to the named account.,
   // ]
   function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs, caption = label => label }) {
     const header = document.querySelector('[data-claude-login-header]');
@@ -85,6 +88,7 @@
     let annualRead = new Set();
     let labels = [], readings = new Map(), fresh = false, observed = -Infinity, offset = 0;
     let clockTimer, paintKey, active = null, shown = null, stepsURL = RUNBOOK_URL;
+    let held = new Map(); // box key -> { since, shown } while that box's condition holds, on this page only
     const warnings = element('div', 'claude-login-warnings');
     warnings.setAttribute('aria-live', 'polite');
     const panel = element('section', 'claude-renewal-panel');
@@ -220,9 +224,8 @@
         const headline = 'Claude ' + label + (unknown ? ' · annual token status unknown' :
           now >= row.deadline ? ' · annual token past its estimated deadline' : ' · renew annual token');
         const dates = (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
-        annualDisplay.push({ label, mode: 'annual', flashing, headline, dates });
+        annualDisplay.push({ label, mode: 'annual', flashing, headline, dates, certain: !unknown && now >= row.deadline });
       }
-      if (Number.isFinite(next)) clockTimer = setTimeout(paintWarnings, Math.min(0x7fffffff, Math.ceil(next - now)));
       try {
         for (const [key, rows] of [[ALERT_KEY, [...alerts.values()]], [ANNUAL_ALERT_KEY,
           [...annualAlerts].map(([label, row]) => ({ label, ...row }))]]) {
@@ -243,16 +246,31 @@
         const early = alert?.early ?? row?.early, final = alert?.final ?? row?.final;
         const dates = Number.isFinite(early) || Number.isFinite(final) ?
           (unknown && alert ? 'Last known · ' : '') + 'Early cutoff ' + utc(early) + ' · Final ' + utc(final) : 'Deadline unknown';
-        display.push({ label, flashing: !!alert, headline, dates });
+        display.push({ label, flashing: !!alert, headline, dates,
+          certain: !unknown && (row.state === 'signed_out' || row.state === 'expired') });
       }
       display.push(...annualDisplay);
       if (!fresh && !display.length && !labels.length) {
         display.push({ headline: 'Claude sign-in health unknown', dates: 'Deadline unknown', flashing: false });
       }
-      const key = JSON.stringify(display);
+      // Grace: a box shows once its condition (any warning for that label and credential) has held
+      // GRACE_MS without a break, and stays while it holds; one unread or late status read never shows one.
+      // A fresh reading that the credential is already signed out, ended or past its deadline shows at once.
+      const holding = new Map(), visible = [];
+      for (const { certain, ...item } of display) {
+        const key = (item.label || '') + '|' + (item.mode || 'monthly');
+        const prior = held.get(key), since = prior ? prior.since : now;
+        const show = prior?.shown || certain === true || now - since >= GRACE_MS;
+        holding.set(key, { since, shown: show });
+        if (show) visible.push(item);
+        else next = Math.min(next, since + GRACE_MS);
+      }
+      held = holding; // a condition that cleared starts its five minutes again next time
+      if (Number.isFinite(next)) clockTimer = setTimeout(paintWarnings, Math.min(0x7fffffff, Math.max(0, Math.ceil(next - now))));
+      const key = JSON.stringify(visible);
       if (key !== paintKey) {
         paintKey = key;
-        warnings.replaceChildren(...display.map(({ label, mode = 'monthly', flashing, headline, dates }) => {
+        warnings.replaceChildren(...visible.map(({ label, mode = 'monthly', flashing, headline, dates }) => {
           const row = element('div', 'claude-login-warning');
           if (label) row.setAttribute('data-login-label', label);
           row.setAttribute('data-login-mode', mode);
@@ -271,7 +289,7 @@
         }));
       }
       // Daily glow changes only style, leaving the action and live-region text in place.
-      display.forEach(({ label, mode, flashing }, i) => {
+      visible.forEach(({ label, mode, flashing }, i) => {
         if (mode === 'annual' && !flashing) {
           warnings.children[i].style.setProperty('--claude-annual-glow', annualGlow.get(label));
         }

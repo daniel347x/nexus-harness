@@ -2258,6 +2258,17 @@ revision for that label, outside the warning window, clears it. Closing the form
 monthly sign-in cannot clear it. With no warning, choose the label in desktop **Usage** or phone
 **Context → Claude Max** and tap **Renew sign-in** or **Set up annual token**. **Stored locally**
 confirms capture, not account identity or working model access, and does not renew the monthly sign-in.
+
+**Five minutes first (Dan, 2026-11-23).** Every one of these boxes, monthly and annual, desktop and phone,
+including **sign-in health unknown** and **annual token status unknown**, appears only once its condition
+has held for five minutes without a break, and goes as soon as it clears. One failed, slow or stale
+account read (a pane or Claude host restart, a phone network gap) shows nothing. A fresh reading that a
+login is already signed out or ended, or that an annual token is past its estimated deadline, shows at
+once. The wait belongs to the page, so a reload starts it again. `oc.sh claude_accounts status` gives
+the Claude host 5 s for its running-account counts; a slower host reads as *Running accounts unavailable*,
+never as unknown sign-ins. Code: `GRACE_MS` in `static/claude-renewal.js`, `HOST_STATUS_BUDGET` in
+`scripts/oc_claude_accounts.py`.
+
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
 (`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
 the server in memory. The browser does not store or redisplay the paste or receive the annual token.
