@@ -5196,7 +5196,19 @@ the others, nothing sent); **press and hold** it for **Finish and send** (then S
 but reach the draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of
 the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
 as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
-that Refine is through. The button is
+that Refine is through. **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
+`phoneStructure`): about 9 s after a chunk lands, with no chunk, Refine or Send running on that draft and at least 250
+new characters since the last pass (10 passes a draft at most, one at a time, never restarted), one call reviews the
+whole draft and answers a JSON list of anchored edits (headings, paragraph merges and breaks, formatting, emoji, a
+short term fix). Each is applied only where its passage is still found exactly once, and only if a word check in code
+finds his words unchanged (heading and emoji-only lines, line breaks, list and Markdown marks, punctuation and case
+aside; a fix may change at most 4 words, 3 a pass); a pass that comes back while a chunk is on its way waits for that
+chunk's Refine, so neither parks the other. 🎙 Finish runs a final pass; Finish and send, or Send pressed meanwhile,
+waits for it ("Structuring the draft … ~N s", **Send now**). A pass that changed the draft flashes the box violet and
+leaves "🧱 what changed · ↶" above it (↶: the text from before the pass, chunks added since kept). Its prompt is the
+normal Refine's system prompt (a saved override too), the conversation, then the fixed `REFINE_STRUCTURE_*` of
+`refine-defaults.js`, so its prefix is cached as Refine's is; the standard Refine request is unchanged
+(`tests/structure-pass.test.cjs`, a golden recorded from main). Browser-only: a `/m` reload. The button is
 the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
 while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
 send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,
@@ -6130,7 +6142,9 @@ browser audio and timers) 🎙's chunks on each tap, strict order (a slow first 
 Refine at a time), the one button beside the box by state (⌨ · ⏸ · ▶), no hold while recording, paused a tap on ⏹
 finishing and its hold menu (Finish and send only once all are in and refined, Finish, Cancel; the hold's own lift
 choosing nothing), a failed chunk kept in its place and resent, the held microphone and each release, and the worklet's
-16 kHz capture with pause and flush;
+16 kHz capture with pause and flush; `structure-pass.test.cjs` the structure pass's word check, anchors and skips, edits
+on a draft that changed after the pass read it, ↶, its triggers and cap, the final pass with Send's wait and Send now,
+a pass never applying while a chunk's Refine runs, and the standard Refine request byte for byte as before;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
 failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
