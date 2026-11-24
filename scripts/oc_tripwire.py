@@ -1391,7 +1391,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -I {install}/oc_tripwire.py watch --config {config}
+ExecStart=/usr/bin/python3 -I {install}/oc_tripwire.py --config {config} watch
 Restart=always
 RestartSec=2
 Nice=-5
