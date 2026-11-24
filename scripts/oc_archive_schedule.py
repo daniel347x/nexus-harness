@@ -173,7 +173,7 @@ def notice_path(folder, day):
 #   id=oc-archive-schedule@show_repair,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=oc.sh archive_schedule --repair HANDLE: the ready-to-send instruction for a held program's own Conductor (what is wrong, where, the concrete repair, the read-only check), from the newest receipt that planned it, for one steer (pipe to oc.sh steer HANDLE --file -). Exit 1 when no receipt holds the program.,
+#   comment=oc.sh archive_schedule --repair HANDLE: a held program's repair text (what is wrong, where, the concrete repair, the read-only check), from the newest receipt that planned it, for the Manager, who fixes it under Dan's standing ruling G5MLJR. Exit 1 when no receipt holds the program.,
 # ]
 def show_repair(folder, handle):
     """Print the repair for `handle` from the newest receipt (apply or dry run) that planned it."""
@@ -362,7 +362,7 @@ def main(argv=None):
     mode.add_argument("--status", action="store_true",
                       help="is archiving working? the timer, the newest due slot, waiting notices, what is held")
     mode.add_argument("--repair", metavar="HANDLE",
-                      help="print the ready-to-send repair for a held program's Conductor (pipe it to oc.sh steer)")
+                      help="print a held program's repair text from the newest receipt; the Manager fixes it ([ap:G5MLJR])")
     mode.add_argument("--pending", action="store_true", help="show undelivered and unacknowledged notices")
     mode.add_argument("--ack", type=date.fromisoformat, metavar="YYYY-MM-DD", help="mark a retained notice read")
     mode.add_argument("--deliver", type=date.fromisoformat, help=argparse.SUPPRESS)

@@ -11,8 +11,8 @@ Each error says where (the node, its note line), why, and the repair as exact ol
 that note, for one targeted node.edit search/replace. A YAML parser stops at its first error, so the check applies
 each known repair in memory (never written) and parses again, to list every error the same repair round must fix;
 an unknown problem ends the list ("fix it and run this again"). Exit 0 every block parses · 1 something does not ·
-2 the records could not be read. The daily archive's held programs name this check; a Conductor runs it at resume
-and after every ConductorState or quick_state write.
+2 the records could not be read. The daily archive's held programs name this check; anyone (the Manager, a Conductor) may run
+it at any time.
 """
 from __future__ import annotations
 
@@ -201,7 +201,7 @@ def render(handle, name, checked):
 #   id=oc-records-check@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh records_check "[ap:PROG]": read-only check that a program's records parse (the root note's YAML blocks and its live ConductorState, plus --note handles): every error with its note line, cause and exact old → new repair. Exit 0 parses, 1 errors, 2 unreadable. Named by the daily archive's repair instruction; a Conductor runs it at resume and after every state write.,
+#   comment=oc.sh records_check "[ap:PROG]": read-only check that a program's records parse (the root note's YAML blocks and its live ConductorState, plus --note handles): every error with its note line, cause and exact old → new repair. Exit 0 parses, 1 errors, 2 unreadable. Named by the daily archive's notices; anyone (the Manager, a Conductor) may run it at any time.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
