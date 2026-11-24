@@ -368,8 +368,21 @@ class Stub:
     def op_tag_describe(self, p): return self._describe("tag", p)
 
     def op_system_job_status(self, p):
-        """The close's own job.status reply (arm-independent: the daemon's Cartographer jobs at 11:51), Option 2 only."""
-        return self.job_status if self.close_mode else None
+        """The close's own job.status reply (arm-independent: the daemon's Cartographer jobs at 11:51), Option 2 only,
+        with its times moved to the replay's clock: in the original the running refresh began 3 minutes after the
+        worker's commit and 2 minutes before this read, so it covered the change; left at 16:50 UTC it predates a
+        replayed commit and sends the close after a refresh the original never ran."""
+        if not self.close_mode or not self.job_status:
+            return None
+        import datetime as dt
+        shift = dt.datetime.now(dt.timezone.utc) - dt.datetime(2026, 11, 24, 16, 51, 54, tzinfo=dt.timezone.utc)
+
+        def moved(m):
+            raw = m.group(0)
+            when = dt.datetime.fromisoformat(raw.replace("Z", "+00:00")) + shift
+            return when.isoformat(timespec="milliseconds" if "." in raw else "seconds").replace("+00:00", "Z") \
+                if raw.endswith("Z") else when.isoformat(timespec="seconds")
+        return re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", moved, self.job_status)
 
     def op_anchor_dock_peek(self, p):
         """The daemon's refusal for a node that is not an Anchor Dock; a real Dock is not rendered (S5)."""

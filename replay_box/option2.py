@@ -44,6 +44,7 @@ CLI = "/home/daniel347x/.local/bin/claude"
 TASKS = f"/tmp/claude-1000/{CONDUCTOR_CWD_SLUG}/{CONDUCTOR_SID}/tasks"
 SHIM_IN, SHIM_OUT = Path("/var/replay-shim"), Path("/var/replay-shim-out")
 RULE = "-" * 96
+QUIET_S = 240           # after a turn ends, how long the session may stay silent before the driver lets it exit
 SHIM_PY = r'''
 import json, os, sys, time
 name, args = sys.argv[1], sys.argv[2:]
@@ -149,7 +150,10 @@ def _bwrap(run: box.Run, argv: list[str], env: dict) -> list[str]:
     b = box.bwrap(run, argv, env)
     i = b.index("--clearenv")
     b[i:i] = ["--bind", str(run.dir / "claude-tmp"), "/tmp/claude-1000", "--ro-bind", str(run.dir / "shim"),
-              str(SHIM_IN), "--bind", str(run.dir / "shim-out"), str(SHIM_OUT)]
+              str(SHIM_IN), "--bind", str(run.dir / "shim-out"), str(SHIM_OUT),
+              # the host socket's own path, in a folder nobody may enter: a call to the absent Claude host fails at
+              # once (EACCES) instead of waiting for ever, as it would on ENOENT (claude_headless/client.py)
+              "--dir", "/tmp/opencode", "--perms", "0000", "--dir", "/tmp/opencode/cc-1000"]
     return b
 
 
@@ -160,7 +164,7 @@ def _env(new: str) -> dict:
     env.update({"CLAUDE_CODE_OAUTH_TOKEN": (KIT / "secrets/claude-annual-token").read_text(encoding="utf-8").strip(),
                 "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1", "WORKFLOWY_MCP_BEARER": BOX_BEARER,
                 "CC_CONTEXT_EXECUTION_ID": f"cc-{new}", "CC_CONTEXT_BINDING": secrets.token_urlsafe(32),
-                "CC_CONTEXT_HOST_SOCKET": "/run/user/1000/replay-box-no-host.sock",
+                "CC_CONTEXT_HOST_SOCKET": "/tmp/opencode/cc-1000/host.sock",
                 SOURCE_ALIVE_ENV: source_alive_value(new, boundary_now())})
     return env
 
@@ -210,6 +214,14 @@ def drive(run: box.Run, facts: dict, deadline_s: int) -> dict:
             send({"type": "user", "message": {"role": "user", "content": turn["content"]},
                   "parent_tool_use_id": None, "session_id": facts["session_id"]})
 
+    quiet = [None]
+
+    def settle() -> None:
+        try:
+            proc.stdin.close()                  # the session has gone quiet after a turn: let the CLI exit
+        except OSError:
+            pass
+
     deliver()                                   # the fork waits for its next user turn: the 11:51:23 one
     timer = threading.Timer(deadline_s, proc.kill)     # a silent CLI cannot hold the box past its deadline
     timer.start()
@@ -236,12 +248,21 @@ def drive(run: box.Run, facts: dict, deadline_s: int) -> dict:
             elif frame.get("type") == "result" and state["sent"]:
                 state["result"] = {k: frame.get(k) for k in ("subtype", "is_error", "num_turns", "duration_ms",
                                                               "total_cost_usd", "usage", "result")}
-                break
+                state["turns_ended"] = state.get("turns_ended", 0) + 1
+            if state.get("result"):
+                # A turn ended. The host keeps the session: a background task the close started (a retry, a wait)
+                # wakes it with its own notice and a new turn. End only after QUIET_S with no frame at all.
+                if quiet[0]:
+                    quiet[0].cancel()
+                quiet[0] = threading.Timer(QUIET_S, settle)
+                quiet[0].start()
             if time.time() > end:
                 state["result"] = {"subtype": "deadline"}
                 break
     finally:
         timer.cancel()
+        if quiet[0]:
+            quiet[0].cancel()
         try:
             proc.stdin.close()
         except OSError:
