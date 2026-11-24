@@ -1350,3 +1350,24 @@ def test_h_and_i_restore_into_a_side_folder(lenv):
     ob.restore_group(lenv.cfg, "I", "20261124T1015Z-daily", str(side_i))
     assert json.loads((side_i / "index.json").read_text())["group"] == "I"
     assert (side_i / "manifests/echo-version.txt").read_bytes().endswith(b"v1.2.3\n")
+
+
+def test_the_scrub_is_best_effort_a_finding_or_a_failed_scrub_never_stops_the_library_copy(lenv, monkeypatch):
+    prepare(lenv)
+    run(lenv, "15m", 7)
+    monkeypatch.setattr(ob, "_scrub", lambda data, needles, mask=True: (data, {}))  # a scrub that masks nothing
+
+    def cannot_scrub(*args, **kwargs):
+        raise ob.NoRoomError("VACUUM INTO needs more room")
+
+    monkeypatch.setattr(ob, "library_scrub_sqlite", cannot_scrub)
+    entry = library_run(lenv, 10)
+    assert entry["outcome"] == "ok" and entry["failures"] == [], entry["failures"]
+    assert "20261124T1025Z-library" in entry["moved"] and "20261124T1025Z-weekly-host" in entry["moved"]
+    items = json.loads((lenv.lib / "daily/20261124T1025Z-library/receipt.json").read_text())["items"]
+    assert all(i["status"] == "ok" for i in items.values()) and items["A"]["found"] > 0
+    assert "carried as it is" in items["B"]["note"] and any("still found" in n for n in entry["notes"])
+    report = ob.status_report(lenv.cfg, now=ob.utc_now())
+    assert not any("Library" in p for p in report["problems"]), report["problems"]
+    checked = verify(lenv, 20)
+    assert checked["outcome"] == "ok" and checked["checks"]["Library daily B"]["status"] == "ok", checked["failures"]

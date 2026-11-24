@@ -74,9 +74,9 @@ logins, `~/.ssh`, `~/.databucket`, `~/.amr`, `broker_token`, the tunnel credenti
 `account`, `control_account` and `account_state` tables are emptied (schema kept) on a staged copy with
 `secure_delete`, then `VACUUM INTO` a fresh file; every known secret value (gathered into memory only, never written)
 is masked wherever else it appears (a run folder's `mcp.json` header, a transcript that printed one); then every byte
-of every file is searched for each value, and the host database only goes in when every value read through SQLite
-and every raw byte of it is clean. Any value found fails that item and nothing of it moves in. With `clear` the same
-items go in as they are.
+of every file is searched for each value (the host database's too, through SQLite and byte by byte). **The scrub is best
+effort:** a value it still finds, or a scrub that cannot run, is noted in the set's receipt and the copy goes in anyway;
+it never fails a run, turns `status` red or shows the App's box. With `clear` the same items go in as they are.
 
 
 ## Verify (weekly): the copies read back
@@ -86,8 +86,8 @@ packed file's checksum in every local snapshot and Library set, and that every C
 proves each group's newest copy reads back: the tars streamed, never unpacked to disk (every file read through, every
 `.json` and transcript line parsed, counts and sizes against the receipt and C's manifest); each database unpacked
 into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_check`ed, then removed through the
-guard; G parsed. The Library's newest daily set, weekly transcripts and host copy and every export get the same, and
-B's credential tables must be empty. `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
+guard; G parsed. The Library's newest daily set, weekly transcripts and host copy and every export get the same (a
+secret in a copy is never a finding). `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
 thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
 and fails the second time. Receipt: `receipts\verify-last-run.json`; `status` shows the last verify and turns red when
 it failed or none has passed for 8 days.

@@ -2029,7 +2029,11 @@ def collect_library_secrets(cfg, sources, zl):
             problems.append(f"C: {path}: {error}")
     if "B" in sources:
         snap, result = sources["B"]
-        staged = _stage_packed_db(cfg, snap, "B", zl["stage"])
+        try:  # best effort: without a staged B its values go unsearched (noted) and B is carried as it is
+            staged = _stage_packed_db(cfg, snap, "B", zl["stage"])
+        except (OSError, SnapshotError) as error:
+            problems.append(f"B: could not be staged to read its credential tables: {error}"[:300])
+            return secrets, None, problems
         con = sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)
         try:
             names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -2086,7 +2090,7 @@ def _drop_staged(paths, cfg, zone):
 #   id=backup@library_scrub_sqlite,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=B (and F when its check finds a value) for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, OpenCode's four credential tables emptied (schema kept, so a restored database opens and asks for logins again), every known value found by the SQLite-level search masked by UPDATE in exactly the rows that hold it, then VACUUM INTO a fresh file (no free pages, no residue; the disk must hold it), quick_check, and both checks again: every value read through SQLite and every raw byte searched, each count zero, before it is compressed; with library_credentials clear the packed copy goes in as it is.,
+#   comment=B (and F when its check finds a value) for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, OpenCode's four credential tables emptied (schema kept, so a restored database opens and asks for logins again), every known value found by the SQLite-level search masked by UPDATE in exactly the rows that hold it, then VACUUM INTO a fresh file (no free pages, no residue; the disk must hold it), quick_check, and both checks again (every value read through SQLite, every raw byte), their counts recorded; best effort: a value left is noted, never a failure, and a scrub that cannot run leaves the caller to carry the copy as it is; with library_credentials clear the packed copy goes in as it is.,
 # ]
 def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
     """Scrub the staged copy of a database into out_dir/GROUP.sqlite3.gz; return the item record."""
@@ -2109,8 +2113,9 @@ def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
                 for key, rowids in places.items():
                     column, index = key.split("\0")
                     needle, label = needles[int(index)]
-                    if None in rowids:
-                        raise SnapshotError(f"{group}: a known secret sits in {table}, which has no rowid to mask it by")
+                    if None in rowids:  # best effort: a table without rowid keeps its value, noted
+                        item.setdefault("unmasked", []).append(f"{table}.{column}:{label}")
+                        continue
                     mask = (REDACTED + b"#" * len(needle))[:len(needle)].decode()
                     con.executemany(f'UPDATE "{table}" SET "{column}" = replace("{column}", ?, ?) WHERE rowid = ?',
                                     [(needle.decode("utf-8"), mask, r) for r in sorted(set(rowids))])
@@ -2131,10 +2136,9 @@ def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
             raise SnapshotError(f"{group}: quick_check on the scrubbed copy says {item['quick_check']!r}")
         item["check_sql"] = sqlite_secret_counts(vacuumed, needles, workers)
         item["check_raw"] = scan_files([vacuumed], needles, workers, gz=False)[vacuumed.name]
-        if item["check_sql"] or item["check_raw"]:
-            raise SnapshotError(f"{group}: known secret values remain after the scrub: "
-                                f"{sum(sum(c.values()) for c in item['check_sql'].values()) + sum(item['check_raw'].values())}")
-        item.update(clean=True, found=0)  # every value and every raw byte of the file compressed below
+        # Best effort (Dan, decision 3): a value still found is noted, never a failure; every byte was just searched.
+        found = sum(sum(c.values()) for c in item["check_sql"].values()) + sum(item["check_raw"].values())
+        item.update(clean=not found, found=found, checked=True)
         item["bytes"] = os.path.getsize(vacuumed)
         item["packed"] = [gzip_file(vacuumed, out_dir / f"{group}.sqlite3.gz", cfg["groups"][group].get("level", 6), cfg)]
         item["seconds_to_pack"] = round(time.monotonic() - started, 1)
@@ -2159,7 +2163,7 @@ def _check_item(item, out_dir, needles, workers):
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library folder in E:\WSL-Backup\.staging-library from the newest good local snapshots: the daily set (A whole, B scrubbed, C the files changed since the Library's newest C state, G, H's settings, I), the new pre-delete exports (each once, never rotated), or a weekly item (the full transcripts re-packed shard by shard; the host database copied as it is when every value and every byte of it is clean, else scrubbed like B and re-checked). Under library_credentials none each file leaves out its group's credential files and masks every known value, then is searched again whole: any value found fails the item.,
+#   comment=Builds one Library folder in E:\WSL-Backup\.staging-library from the newest good local snapshots: the daily set (A whole, B scrubbed, C the files changed since the Library's newest C state, G, H's settings, I), the new pre-delete exports (each once, never rotated), or a weekly item (the full transcripts re-packed shard by shard; the host database copied as it is when every value and every byte of it is clean, else scrubbed like B and re-checked). Under library_credentials none each file leaves out its group's credential files and masks every known value, then is searched again whole; the scrub is best effort: a value found, or a scrub that cannot run, is noted and the item still goes in (never a failure).,
 # ]
 def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
     """Fill tmpdir for one Library folder; returns its items and failures (each item records what it carries)."""
@@ -2172,11 +2176,10 @@ def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
         started = time.monotonic()
         try:
             item = build()
-            if none and item.get("packed") and not item.get("clean"):
+            if none and item.get("packed") and not item.get("clean") and not item.get("checked"):
                 _check_item(item, tmpdir, needles, workers)
-                if item["found"]:
-                    item["status"] = "failed"
-                    item["error"] = f"{item['found']} known secret value(s) found after the scrub: not moved in"
+            if item.get("found"):  # the scrub is best effort: noted, never a failure, and the item still goes in
+                item["note"] = f"{item['found']} known value(s) still found after the best-effort scrub: moved in"
             if item.get("status") == "ok" and not none:
                 item["credentials"] = "clear: carried as they are"
         except (OSError, SnapshotError, sqlite3.Error, tarfile.TarError, GuardError, EOFError) as error:
@@ -2211,11 +2214,19 @@ def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
             elif group == "B":
                 def build_b():
                     snap, result = sources["B"]
+                    packed = result["packed"][0]
+                    as_is = lambda why=None: dict({"status": "ok", "from": snap["name"], "packed": [_copy_file(
+                        snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]},
+                        **({"note": why, "checked": True} if why else {}))
                     if not none:
-                        packed = result["packed"][0]
-                        return {"status": "ok", "from": snap["name"], "packed": [_copy_file(
-                            snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]}
-                    item = library_scrub_sqlite(cfg, "B", ctx["b_staged"], secrets, tmpdir, zl, workers)
+                        return as_is()
+                    try:  # best effort: a scrub that cannot run never stops the copy, which goes in as it is
+                        if ctx["b_staged"] is None:
+                            raise SnapshotError("no staged copy of B to scrub")
+                        item = library_scrub_sqlite(cfg, "B", ctx["b_staged"], secrets, tmpdir, zl, workers)
+                    except (OSError, SnapshotError, sqlite3.Error) as error:
+                        return as_is(f"the scrub could not run ({type(error).__name__}: {error})"[:300] +
+                                     ": carried as it is")
                     item["from"] = snap["name"]
                     return item
                 run_item("B", build_b)
@@ -2374,20 +2385,24 @@ def _library_host(cfg, source, tmpdir, secrets, zl, workers):
     none = cfg.get("library_credentials", "none") == "none"
     item = {"status": "ok", "from": snap["name"]}
     if none:
-        staged = _stage_packed_db(cfg, snap, "F", zl["stage"])
-        try:
-            started = time.monotonic()
-            found_raw = scan_files([staged], secrets.needles(), workers, gz=False)[staged.name]
-            found_sql = sqlite_secret_counts(staged, secrets.needles(), workers)
-            item["check_seconds"] = round(time.monotonic() - started, 1)
-            dirty = sum(found_raw.values()) + sum(sum(c.values()) for c in found_sql.values())
-            if dirty:
-                item.update(found_before_scrub={"raw": found_raw, "sql": found_sql}, scrubbed=True)
-                item.update(library_scrub_sqlite(cfg, "F", staged, secrets, tmpdir, zl, workers))
-                return item
-        finally:
-            _drop_staged([staged], cfg, zl["stage"])
-        item.update(clean=True, found=0, check_raw=found_raw, check_sql=found_sql)  # the copy below is identical
+        try:  # best effort: a check or scrub that cannot run never stops the copy, which goes in as it is
+            staged = _stage_packed_db(cfg, snap, "F", zl["stage"])
+            try:
+                started = time.monotonic()
+                found_raw = scan_files([staged], secrets.needles(), workers, gz=False)[staged.name]
+                found_sql = sqlite_secret_counts(staged, secrets.needles(), workers)
+                item["check_seconds"] = round(time.monotonic() - started, 1)
+                dirty = sum(found_raw.values()) + sum(sum(c.values()) for c in found_sql.values())
+                if dirty:
+                    item.update(found_before_scrub={"raw": found_raw, "sql": found_sql}, scrubbed=True)
+                    item.update(library_scrub_sqlite(cfg, "F", staged, secrets, tmpdir, zl, workers))
+                    return item
+            finally:
+                _drop_staged([staged], cfg, zl["stage"])
+            item.update(clean=True, found=0, check_raw=found_raw, check_sql=found_sql)  # the copy below is identical
+        except (OSError, SnapshotError, sqlite3.Error) as error:
+            item.update(note=f"the scrub could not run ({type(error).__name__}: {error})"[:300] + ": carried as it is",
+                        checked=True, scrubbed=False)
     item["packed"] = [_copy_file(snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]
     item["bytes"] = result.get("bytes")
     return item
@@ -2577,12 +2592,12 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
                                                          ("exports", f"{stamp}-exports", None, "H")] + \
         [p for p in plan if p[0] == "host"]
     ctx = {"lib": lib, "b_staged": None}
-    entry.update(sets={}, items={}, failures=[], problems=[], moved=[])
+    entry.update(sets={}, items={}, failures=[], problems=[], moved=[], notes=[])
     refused = None
     try:
         secrets_, ctx["b_staged"], secret_problems = collect_library_secrets(cfg, sources, zl)
         entry["secrets"] = {"known": len(secrets_.values), "by_source": secrets_.by_source()}
-        entry["failures"] += secret_problems  # a source that could not be read leaves its values unsearched
+        entry["notes"] = list(secret_problems)  # best effort: a source not read for its values is noted, never a failure
         for kind, name, zone_key, needs in plan:
             if needs and needs not in sources:
                 entry["failures"].append(f"{kind}: no good local copy of {needs} to build from")
@@ -2595,7 +2610,6 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
                 guarded_delete(tmpdir, zl["library-stage"], cfg)  # no new export today: no folder
                 entry["sets"][name] = {"new": 0}
                 continue
-            leaked = [g for g, i in items.items() if i.get("found")]
             receipt = {"tool": "oc-backup", "version": 1, "set": name, "kind": kind, "started_at": iso(started),
                        "finished_at": iso(utc_now()), "credentials": entry["credentials"], "commit": _tool_commit(),
                        "host": socket.gethostname(), "secrets_known": len(secrets_.values), "items": items}
@@ -2604,7 +2618,8 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
             entry["items"][name] = items  # counts and names only; printed with --json, kept in the set's receipt
             final = (lib / LIBRARY_FOLDERS[0] if kind == "daily" else
                      lib / "exports" if kind == "exports" else lib / "weekly") / name
-            if dry_run or leaked or not any(i.get("status") == "ok" for i in items.values()):
+            entry["notes"] += [f"{name} {g}: {i['note']}" for g, i in items.items() if i.get("note")]
+            if dry_run or not any(i.get("status") == "ok" for i in items.values()):
                 guarded_delete(tmpdir, zl["library-stage"], cfg)
                 continue
             try:
@@ -2642,7 +2657,8 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
           f" · rotated {len(entry['thinning']['removed'])}" +
           (f" · refused: {refused}" if refused else "") +
           (f" · FAILURES: {'; '.join(entry['failures'])}" if entry["failures"] else "") +
-          (f" · problems: {'; '.join(entry['problems'])}" if entry["problems"] else ""))
+          (f" · problems: {'; '.join(entry['problems'])}" if entry["problems"] else "") +
+          (f" · scrub notes {len(entry['notes'])}" if entry.get("notes") else ""))
     return (EXIT_FAILED if entry["failures"] else 0), entry
 
 
@@ -3401,7 +3417,7 @@ def _verify_plan_local(cfg, snaps, snapshot):
 #   id=backup@verify_backup,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup verify [SNAPSHOT] (weekly, Sunday 05:45): proves every kind of copy reads back, under the run lock (waits like the daily base; 15-minute runs it displaces are expected skips; thinning cannot remove what it reads): every packed file's checksum in every local snapshot and Library set; every C delta finds its base; each group's newest copy (or every group in SNAPSHOT) streamed (tars read through, never unpacked to disk: every .json and complete .jsonl line parsed, file counts and sizes against the receipt and C's manifest) or unpacked into the staging zone (a database: room checked, quick_check, size; removed through the guard) or parsed (G); the Library's newest daily set, weekly transcripts and host copy and every export likewise (B's credential tables empty). A bad check fails at once; a file another program holds open is skipped once, failed twice. Writes receipts/verify-last-run.json (-success, -failure), one journal line; exits 0 ok, 1 failed.,
+#   comment=oc.sh backup verify [SNAPSHOT] (weekly, Sunday 05:45): proves every kind of copy reads back, under the run lock (waits like the daily base; 15-minute runs it displaces are expected skips; thinning cannot remove what it reads): every packed file's checksum in every local snapshot and Library set; every C delta finds its base; each group's newest copy (or every group in SNAPSHOT) streamed (tars read through, never unpacked to disk: every .json and complete .jsonl line parsed, file counts and sizes against the receipt and C's manifest) or unpacked into the staging zone (a database: room checked, quick_check, size; removed through the guard) or parsed (G); the Library's newest daily set, weekly transcripts and host copy and every export likewise (a secret in a copy is never a finding). A bad check fails at once; a file another program holds open is skipped once, failed twice. Writes receipts/verify-last-run.json (-success, -failure), one journal line; exits 0 ok, 1 failed.,
 # ]
 def verify_backup(cfg, snapshot=None, now=None):
     """oc.sh backup verify: takes the run lock; returns (exit code, record)."""
@@ -3519,9 +3535,7 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
                 key = f"Library daily {g}"
                 checks[key] = {"status": "ok", "snapshot": s["name"]}
                 if g in ("B", "F"):
-                    empty = tuple(cfg["groups"].get(g, {}).get("library", {}).get("empty_tables", [])) \
-                        if s["receipt"].get("credentials", "none") == "none" else ()
-                    db_jobs.append((key, s["path"], g, item, empty))
+                    db_jobs.append((key, s["path"], g, item, ()))  # secrets never fail a verify (decision 3)
                 elif g == "G":
                     json_jobs.append((key, s["path"] / item["packed"][0]["file"], item))
                 else:
