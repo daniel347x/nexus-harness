@@ -6,11 +6,31 @@
   "library_root": "/mnt/e/__daniel347x/__Files/ManagerLibrary/system-backup",
   "library_credentials": "none",
   "state_dir": "/var/lib/wsl-backup",
-  "ladder": {"15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": 8, "monthly": 12},
+  "ladder": {
+    "15m": 8,
+    "hourly": 12,
+    "6h": 8,
+    "daily": 14,
+    "weekly": 8,
+    "monthly": 12
+  },
   "max_removals_per_run": 4,
-  "shrink": {"limit": 0.3, "min_files": 20, "tree_min_bytes": 268435456, "db_min_bytes": 1048576},
-  "stale_minutes": {"15m": 45, "daily": 1560},
-  "busy_fail_minutes": 40,
+  "shrink": {
+    "limit": 0.3,
+    "min_files": 20,
+    "tree_min_bytes": 268435456,
+    "db_min_bytes": 1048576
+  },
+  "stale_minutes": {
+    "15m": 45,
+    "6h": 420,
+    "daily": 1560
+  },
+  "busy_fail_minutes": {
+    "default": 40,
+    "6h": 120,
+    "daily": 60
+  },
   "daily_lock_wait_seconds": 900,
   "inline_sqlite_max_bytes": 268435456,
   "groups": {
@@ -18,26 +38,68 @@
       "title": "small and critical: registries, logins, account homes, dotfiles, timers, small state, proxy",
       "kind": "tree",
       "level": 6,
-      "sources": [".config", ".local/state/opencode-companion", ".local/state/opencode-payload-proxy",
-                  ".claude.json", ".claude", ".claude-third", ".claude-work", ".codex", ".codex-2", ".ssh",
-                  ".databucket", ".amr", ".bashrc", ".profile", ".bash_logout", ".gitconfig", ".tmux.conf",
-                  ".bash_history", "AGENTS.md"],
-      "required": [".config/opencode-companion", ".config/opencode", ".local/state/opencode-companion",
-                   ".claude.json", ".claude"],
-      "exclude": [".claude/projects", ".local/state/opencode-companion/claude-headless",
-                  ".local/state/opencode-companion/history/archive.sqlite3*",
-                  ".local/state/opencode-companion/usage.sqlite*",
-                  ".local/state/opencode-companion/claude-code-known-good"],
-      "parse_check": [".claude.json", ".claude/.claude.json", ".claude-third/.claude.json", ".claude-work/.claude.json",
-                      ".claude/.credentials.json", ".claude-third/.credentials.json", ".claude-work/.credentials.json",
-                      ".config/opencode-companion/*.json", ".codex/auth.json", ".codex-2/auth.json"]
+      "sources": [
+        ".config",
+        ".local/state/opencode-companion",
+        ".local/state/opencode-payload-proxy",
+        ".claude.json",
+        ".claude",
+        ".claude-third",
+        ".claude-work",
+        ".codex",
+        ".codex-2",
+        ".ssh",
+        ".databucket",
+        ".amr",
+        ".bashrc",
+        ".profile",
+        ".bash_logout",
+        ".gitconfig",
+        ".tmux.conf",
+        ".bash_history",
+        "AGENTS.md"
+      ],
+      "required": [
+        ".config/opencode-companion",
+        ".config/opencode",
+        ".local/state/opencode-companion",
+        ".claude.json",
+        ".claude"
+      ],
+      "exclude": [
+        ".claude/projects",
+        ".local/state/opencode-companion/claude-headless",
+        ".local/state/opencode-companion/history/archive.sqlite3*",
+        ".local/state/opencode-companion/usage.sqlite*",
+        ".local/state/opencode-companion/claude-code-known-good"
+      ],
+      "parse_check": [
+        ".claude.json",
+        ".claude/.claude.json",
+        ".claude-third/.claude.json",
+        ".claude-work/.claude.json",
+        ".claude/.credentials.json",
+        ".claude-third/.credentials.json",
+        ".claude-work/.credentials.json",
+        ".config/opencode-companion/*.json",
+        ".codex/auth.json",
+        ".codex-2/auth.json"
+      ],
+      "tiers": [
+        "15m",
+        "daily"
+      ]
     },
     "B": {
       "title": "OpenCode database",
       "kind": "sqlite",
       "source": ".local/share/opencode/opencode.db",
       "level": 6,
-      "required": true
+      "required": true,
+      "tiers": [
+        "15m",
+        "daily"
+      ]
     },
     "C": {
       "title": "Claude transcripts and the host's run folders",
@@ -45,9 +107,21 @@
       "delta": true,
       "level": 1,
       "full_shards": 8,
-      "sources": [".claude/projects", ".local/state/opencode-companion/claude-headless"],
-      "required": [".claude/projects", ".local/state/opencode-companion/claude-headless"],
-      "exclude": [".local/state/opencode-companion/claude-headless/host.sqlite3*"]
+      "sources": [
+        ".claude/projects",
+        ".local/state/opencode-companion/claude-headless"
+      ],
+      "required": [
+        ".claude/projects",
+        ".local/state/opencode-companion/claude-headless"
+      ],
+      "exclude": [
+        ".local/state/opencode-companion/claude-headless/host.sqlite3*"
+      ],
+      "tiers": [
+        "15m",
+        "daily"
+      ]
     },
     "D": {
       "title": "History database",
@@ -55,7 +129,45 @@
       "source": ".local/state/opencode-companion/history/archive.sqlite3",
       "level": 1,
       "only_when_changed": true,
-      "required": true
+      "required": true,
+      "tiers": [
+        "15m",
+        "daily"
+      ]
+    },
+    "E": {
+      "title": "usage database (every model call, every meter reading)",
+      "kind": "sqlite",
+      "source": ".local/state/opencode-companion/usage.sqlite",
+      "tiers": [
+        "6h"
+      ],
+      "folder": "usage",
+      "level": 1,
+      "required": true,
+      "retention": {
+        "6h": 4,
+        "daily": 7
+      }
+    },
+    "F": {
+      "title": "Claude host database (every host session, the views, receipts)",
+      "kind": "sqlite",
+      "source": ".local/state/opencode-companion/claude-headless/host.sqlite3",
+      "tiers": [
+        "6h"
+      ],
+      "folder": "host",
+      "level": 1,
+      "required": true,
+      "retention": {
+        "6h": 4,
+        "daily": 7,
+        "weekly": 4
+      }
     }
-  }
+  },
+  "gzip_workers": 8,
+  "parallel_gzip_min_bytes": 268435456,
+  "stage_reserve_bytes": 8589934592
 }

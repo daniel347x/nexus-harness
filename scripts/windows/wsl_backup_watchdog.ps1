@@ -31,7 +31,27 @@ function Get-Problems {
                     [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
             }
             $age = [int]([datetime]::UtcNow - $finished).TotalMinutes
-            if ($age -gt $StaleMinutes) { $problems += "the newest good snapshot is $age minutes old ($($data.snapshot))" }
+            # A 6-hour (or daily) run holds the lock for minutes and displaces 15-minute runs: inside its limit
+            # (120 / 60 minutes, config busy_fail_minutes) the backup is busy, not stale.
+            $busy = $false
+            $current = Join-Path $receipts 'current-run.json'
+            if (Test-Path -LiteralPath $current) {
+                $run = Get-Content -LiteralPath $current -Raw | ConvertFrom-Json
+                $limits = @{ '6h' = 120; 'daily' = 60 }
+                if ($run.state -eq 'running' -and $limits.ContainsKey([string]$run.tier)) {
+                    $since = $run.started_at
+                    if ($since -isnot [datetime]) {
+                        $since = [datetime]::Parse([string]$since, [Globalization.CultureInfo]::InvariantCulture,
+                            [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+                    } else { $since = $since.ToUniversalTime() }
+                    $held = [int]([datetime]::UtcNow - $since).TotalMinutes
+                    if ($held -le $limits[[string]$run.tier]) { $busy = $true }
+                    else { $problems += "a $($run.tier) run has been running for $held minutes" }
+                }
+            }
+            if ($age -gt $StaleMinutes -and -not $busy) {
+                $problems += "the newest good snapshot is $age minutes old ($($data.snapshot))"
+            }
         } catch { $problems += "last-success.json is unreadable: $($_.Exception.Message)" }
     } else { $problems += 'no good snapshot has ever been recorded' }
     if (Test-Path -LiteralPath (Join-Path $receipts 'ALARM.json')) {

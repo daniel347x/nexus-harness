@@ -2,7 +2,7 @@
 """The WSL backup: snapshots of the home's irreplaceable files into E:\\WSL-Backup (plan [ap:UT4IK9]).
 
     oc.sh backup init                        # once per machine: the local root and its marker, the staging folder
-    oc.sh backup run --tier 15m|daily        # one snapshot, then thinning (the systemd units run these)
+    oc.sh backup run --tier 15m|6h|daily     # one snapshot, then thinning (the systemd units run these)
     oc.sh backup status [--json]             # how fresh each group is, the last failure, alarms, disk use
     oc.sh backup prune --dry-run|--apply     # what thinning keeps and removes, and why
     oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # into a new side folder, never in place
@@ -11,7 +11,8 @@
 
 Groups (config/backup.json): A small and critical files, whole every run; B OpenCode's database; C Claude
 transcripts and the host's run folders, whole in the daily base and only the files changed since that base every
-15 minutes; D History's database, only when it changed. A SQLite database is copied only by a one-step online
+15 minutes; D History's database, only when it changed; every 6 hours E the usage database and F the Claude host
+database, each in its own folder with its own retention. A SQLite database is copied only by a one-step online
 backup into the staging folder on the Linux disk, checked with quick_check, then compressed into the snapshot.
 
 Deletes: thinning and the tool's own leftovers only, each through guarded_delete: inside a marked root,
@@ -46,17 +47,20 @@ HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE.parent / "config" / "backup.json"
 UNIT_SOURCE_DIR = HERE / "systemd"
 UNIT_DIR = Path("/etc/systemd/system")
-UNITS = ("wsl-backup-15m.service", "wsl-backup-15m.timer", "wsl-backup-daily.service", "wsl-backup-daily.timer")
-TIMERS = ("wsl-backup-15m.timer", "wsl-backup-daily.timer")
+UNITS = ("wsl-backup-15m.service", "wsl-backup-15m.timer", "wsl-backup-6h.service", "wsl-backup-6h.timer",
+         "wsl-backup-daily.service", "wsl-backup-daily.timer")
+TIMERS = ("wsl-backup-15m.timer", "wsl-backup-6h.timer", "wsl-backup-daily.timer")
 
 MARKER = ".oc-backup-root.json"
 LOCAL_ID = "oc-backup:local"
 LIBRARY_ID = "oc-backup:library"
 STAGE_ID = "oc-backup:stage"
-TIERS = ("15m", "daily")  # the run kinds thinning knows; a snapshot of any other kind is kept
+TIERS = ("15m", "6h", "daily")  # the run kinds; thinning keeps any snapshot of another kind
+LADDER_TIERS = ("15m", "daily")  # A-D's folders, thinned by the ladder; 6h folders by their group's retention
 STAMP = "%Y%m%dT%H%MZ"
-SNAPSHOT_RE = re.compile(r"(\d{8}T\d{4}Z)-(15m|6h|daily|weekly)")
-TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|6h|daily|weekly)-(\d+)")
+# A 6-hour run writes one folder per group (…-6h-usage, …-6h-host), so each group keeps its own versions.
+SNAPSHOT_RE = re.compile(r"(\d{8}T\d{4}Z)-(15m|6h|daily|weekly)(?:-([a-z]+))?")
+TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|6h|daily|weekly)(?:-[a-z]+)?-(\d+)")
 SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-J](-\d{1,2})?\.tar\.gz|[A-J]\.sqlite3\.gz|[A-J]-manifest\.json\.gz")
 STAGE_FILE_RE = re.compile(r"[A-J]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
 SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -72,6 +76,10 @@ class GuardError(RuntimeError):
 
 class SnapshotError(RuntimeError):
     """One database or file could not be copied safely."""
+
+
+class NoRoomError(SnapshotError):
+    """The Linux disk cannot hold a staging copy: a failure at once, since it will not fix itself by the next run."""
 
 
 # ---------------------------------------------------------------- configuration and the marked roots
@@ -97,6 +105,19 @@ def load_config(path=None):
 
 def stage_dir(cfg):
     return Path(cfg["state_dir"]) / "stage"
+
+
+def group_tiers(gcfg):
+    """The run kinds that copy a group: A-D every 15 minutes and in the daily base, E and F every 6 hours."""
+    return gcfg.get("tiers") or ["15m", "daily"]
+
+
+def _busy_limit(cfg, holder_tier):
+    """Minutes another run may hold the lock before a run it displaces counts as failed (a 6-hour run is long)."""
+    value = cfg.get("busy_fail_minutes", 40)
+    if isinstance(value, dict):
+        return float(value.get(holder_tier, value.get("default", 40)))
+    return float(value)
 
 
 def _forbidden(cfg):
@@ -298,17 +319,57 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def gzip_file(source, target, level):
-    """Compress source into target (created new, never overwritten), fsynced; returns its size and checksum."""
+def _gzip_chunk(job):
+    path, offset, length, level = job
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        return gzip.compress(handle.read(length), compresslevel=level, mtime=0)
+
+
+def gzip_file(source, target, level, cfg=None):
+    """Compress source into target (created new, never overwritten), fsynced; returns its size and checksum.
+
+    A big file (the host database, 32 GB) is compressed in 64 MB pieces by parallel workers and written in order
+    as one multi-member gzip file, which gunzip and Python's gzip read as one stream (what pigz does)."""
+    cfg = cfg or {}
+    size = os.path.getsize(source)
+    workers = int(cfg.get("gzip_workers", 8))
     with open(target, "xb") as raw:
         writer = _HashWriter(raw)
-        with gzip.GzipFile(fileobj=writer, mode="wb", compresslevel=level, mtime=0) as packed, \
-                open(source, "rb") as handle:
-            for block in iter(lambda: handle.read(1 << 20), b""):
-                packed.write(block)
+        if workers > 1 and size >= int(cfg.get("parallel_gzip_min_bytes", 256 << 20)):
+            import collections
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            chunk = int(cfg.get("gzip_chunk_bytes", 64 << 20))
+            jobs = iter([(str(source), offset, min(chunk, size - offset), level) for offset in range(0, size, chunk)])
+            with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as pool:
+                pending = collections.deque(pool.submit(_gzip_chunk, job) for job in
+                                            [j for _, j in zip(range(workers * 3), jobs)])
+                while pending:  # in order, with a bounded number of pieces in memory
+                    writer.write(pending.popleft().result())
+                    following = next(jobs, None)
+                    if following:
+                        pending.append(pool.submit(_gzip_chunk, following))
+        else:
+            with gzip.GzipFile(fileobj=writer, mode="wb", compresslevel=level, mtime=0) as packed, \
+                    open(source, "rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    packed.write(block)
         raw.flush()
         os.fsync(raw.fileno())
     return {"file": Path(target).name, "bytes": writer.bytes, "sha256": writer.sha.hexdigest()}
+
+
+def _stage_room(source, stage, cfg):
+    """Refuse a staging copy the Linux disk cannot hold: the database and its WAL plus a reserve must fit."""
+    need = sum(os.path.getsize(f"{source}{s}") for s in ("", "-wal") if os.path.exists(f"{source}{s}"))
+    need += int(cfg.get("stage_reserve_bytes", 8 << 30))
+    usage = os.statvfs(stage)
+    free = usage.f_bavail * usage.f_frsize
+    if free < need:
+        raise NoRoomError(f"staging {source.name} needs {need / 1e9:.1f} GB free in {stage}, only {free / 1e9:.1f} GB:"
+                            " nothing copied")
+    return free
 
 
 # ---------------------------------------------------------------- SQLite: one-step online backup into staging
@@ -317,7 +378,7 @@ def gzip_file(source, target, level):
 #   id=backup@sqlite_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The only way a database is copied: opened read-only, backed up in one step (one read transaction, so it never restarts on a busy writer) into a new file in the Linux-disk staging folder, then PRAGMA quick_check on the copy; a failed check raises and leaves nothing behind.,
+#   comment=The only way a database is copied: checks the Linux disk has room for the copy (database + WAL + a reserve, else refuses), opens the source read-only, backs it up in one step (one read transaction, so it never restarts on a busy writer) into a new file in the staging folder, then PRAGMA quick_check on the copy; a failed check raises and leaves nothing behind.,
 # ]
 def sqlite_snapshot(source, group, cfg, stage_zone):
     """Copy one live SQLite database consistently into the staging folder; return the staged copy's facts."""
@@ -325,31 +386,35 @@ def sqlite_snapshot(source, group, cfg, stage_zone):
     st = os.lstat(source)
     if not stat.S_ISREG(st.st_mode):
         raise SnapshotError(f"{source} is not a regular file")
+    stage_free = _stage_room(source, stage_zone.container, cfg)
     started = time.monotonic()
     target = stage_zone.container / f"{group}-{os.getpid()}-{secrets.token_hex(4)}.sqlite3"
     last_error = None
     for attempt in range(2):
         try:
-            src = sqlite3.connect(f"file:{urllib.parse.quote(str(source))}?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(target)
             try:
-                dst = sqlite3.connect(target)
+                dst.execute("PRAGMA synchronous=OFF")
+                src = sqlite3.connect(f"file:{urllib.parse.quote(str(source))}?mode=ro", uri=True, timeout=30)
                 try:
-                    dst.execute("PRAGMA synchronous=OFF")
                     src.backup(dst)  # pages=-1: every page in one step, under one read transaction
-                    # The copy carries the source's WAL flag: make it a plain file, so no -wal or -shm is
-                    # ever made beside it here, and a restored copy opens without one.
-                    dst.execute("PRAGMA journal_mode=DELETE")
-                    check = dst.execute("PRAGMA quick_check").fetchone()[0]
-                    page_size = dst.execute("PRAGMA page_size").fetchone()[0]
-                    page_count = dst.execute("PRAGMA page_count").fetchone()[0]
                 finally:
-                    dst.close()
+                    src.close()  # the source is released before the copy is checked
+                backed_up = time.monotonic()
+                # The copy carries the source's WAL flag: make it a plain file, so no -wal or -shm is
+                # ever made beside it here, and a restored copy opens without one.
+                dst.execute("PRAGMA journal_mode=DELETE")
+                check = dst.execute("PRAGMA quick_check").fetchone()[0]
+                page_size = dst.execute("PRAGMA page_size").fetchone()[0]
+                page_count = dst.execute("PRAGMA page_count").fetchone()[0]
             finally:
-                src.close()
+                dst.close()
             if check != "ok":
                 raise SnapshotError(f"quick_check on the copy of {source} says {check!r}")
             return {"staged": target, "bytes": page_size * page_count, "quick_check": check,
-                    "seconds": round(time.monotonic() - started, 2)}
+                    "seconds": round(time.monotonic() - started, 2),
+                    "backup_step_seconds": round(backed_up - started, 2),
+                    "quick_check_seconds": round(time.monotonic() - backed_up, 2), "stage_free_before": stage_free}
         except (sqlite3.Error, SnapshotError) as error:
             last_error = error
             for leftover in (target, *(target.with_name(target.name + s) for s in SQLITE_SIDECARS)):
@@ -759,14 +824,19 @@ def pack_sqlite_group(cfg, name, gcfg, tmpdir, zones_, prev, tier, snapshot, sna
         return result
     copy = sqlite_snapshot(source, name, cfg, zones_["stage"])
     try:
-        raw_sha = sha256_file(copy["staged"])
+        # The raw checksum is only for "only when it changed" (D); E and F are packed every run.
+        raw_sha = sha256_file(copy["staged"]) if gcfg.get("only_when_changed") else None
         result.update(bytes=copy["bytes"], quick_check=copy["quick_check"], raw_sha256=raw_sha,
-                      backup_seconds=copy["seconds"], measure={"bytes": copy["bytes"]})
-        if reusable and earlier.get("raw_sha256") == raw_sha:
+                      backup_seconds=copy["seconds"], backup_step_seconds=copy["backup_step_seconds"],
+                      quick_check_seconds=copy["quick_check_seconds"], stage_free_before=copy["stage_free_before"],
+                      measure={"bytes": copy["bytes"]})
+        if reusable and raw_sha and earlier.get("raw_sha256") == raw_sha:
             result.update(mode="unchanged", held_in=holder)
         else:
+            packing = time.monotonic()
             result.update(mode="packed", held_in=snapshot,
-                          packed=[gzip_file(copy["staged"], tmpdir / f"{name}.sqlite3.gz", gcfg.get("level", 6))])
+                          packed=[gzip_file(copy["staged"], tmpdir / f"{name}.sqlite3.gz", gcfg.get("level", 6), cfg)])
+            result["compress_seconds"] = round(time.monotonic() - packing, 2)
     finally:
         guarded_delete(copy["staged"], zones_["stage"], cfg)
     result["seconds"] = round(time.monotonic() - started, 2)
@@ -788,16 +858,33 @@ def list_snapshots(root):
         if not match or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
             continue
         out.append({"name": entry.name, "path": Path(entry.path), "at": parse_stamp(match[1]), "tier": match[2],
-                    "receipt": read_json(Path(entry.path) / "receipt.json")})
+                    "label": match[3], "receipt": read_json(Path(entry.path) / "receipt.json")})
     out.sort(key=lambda s: (s["at"], s["tier"] != "daily", s["name"]))
     return out
+
+
+def previous_by_group(snaps):
+    """For every group, its entry in the newest snapshot holding it, and that snapshot's items for it.
+
+    A run compares each group with that group's own last copy, so a 6-hour folder (E, F) never stands in for
+    A-D's previous run, nor a 15-minute one for E and F's."""
+    groups, items = {}, {}
+    for snap in reversed(snaps):
+        receipt = snap["receipt"] or {}
+        for name, group in (receipt.get("groups") or {}).items():
+            if name in groups:
+                continue
+            groups[name] = group
+            items.update({key: value for key, value in (receipt.get("items") or {}).items()
+                          if key == name or key.startswith(f"{name}:")})
+    return {"groups": groups, "items": items}
 
 
 # @beacon[
 #   id=backup@shrink_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Guard 5: compares this snapshot with the previous one; a tree with more than 30 % fewer files (or much smaller), a database more than 30 % smaller, a whole source folder emptied, or a required source missing raises an alarm that latches and stops thinning until oc.sh backup ack.,
+#   comment=Guard 5: compares each group with its own previous copy (previous_by_group); a tree with more than 30 % fewer files (or much smaller), a database more than 30 % smaller, a whole source folder emptied, or a required source missing raises an alarm that latches and stops thinning until oc.sh backup ack.,
 # ]
 def shrink_alarms(current, previous, cfg):
     """The alarms this snapshot raises against the previous one (empty when nothing shrank)."""
@@ -842,24 +929,47 @@ def _bucket_firsts(snaps, key):
 #   id=backup@plan_thinning,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Guard 4 and the ladder (8 · 12 · 8 · 14 · 8 · 12): keeps the newest 15-minute runs, the first run of each hour and each six-hour block, and the first daily base of each day, week (from Sunday) and month, plus every snapshot a kept one depends on; never removes from a tier that holds no more than its count, never an unknown kind, never more than a set number per run.,
+#   comment=Guard 4, the ladder (8 · 12 · 8 · 14 · 8 · 12) for A-D's folders, and each 6-hour group's own retention (E 4 six-hourly + 7 daily; F 4 + 7 + 4 weekly): keeps the newest runs, the first run of each hour, six-hour block, day, week (from Sunday) and month, plus every snapshot a kept one depends on; never removes from a tier that holds no more than its count, never an unknown kind or folder, never more than a set number per run.,
 # ]
 def plan_thinning(snaps, cfg, tz=None):
     """Decide which snapshots stay (with every reason) and which go, oldest first, capped per run."""
     tz = tz or datetime.now().astimezone().tzinfo
     ladder = cfg.get("ladder", {})
     keep = {}
+    retained = {g["folder"]: (name, g["retention"]) for name, g in (cfg.get("groups") or {}).items()
+                if g.get("retention") and g.get("folder")}
 
     def mark(snap, why):
         keep.setdefault(snap["name"], []).append(why)
 
     for snap in snaps:
-        if snap["tier"] not in TIERS:
+        if snap.get("label") is not None and (snap["tier"] != "6h" or snap.get("label") not in retained):
+            mark(snap, f"folder {snap['name']} has no retention here: kept")
+        elif snap.get("label") is None and snap["tier"] not in LADDER_TIERS:
             mark(snap, f"kind {snap['tier']} is not thinned here")
         elif not snap["receipt"]:
             mark(snap, "its receipt is unreadable: kept")
-    pool = [s for s in snaps if s["tier"] in TIERS and s["receipt"]]
     local = lambda s: s["at"].astimezone(tz)
+    week = lambda s: local(s).date() - timedelta(days=(local(s).weekday() + 1) % 7)
+    for label, (group, rules) in retained.items():
+        # Only folders holding a good copy count toward the retention; a failed run's folder can go.
+        own = [s for s in snaps if s.get("label") == label and s["tier"] == "6h" and
+               (((s["receipt"] or {}).get("groups") or {}).get(group) or {}).get("status") == "ok"]
+        newest = int(rules.get("6h", 4))
+        for snap in own[-newest:]:
+            mark(snap, f"{group} 6-hourly: among the newest {newest}")
+        if rules.get("daily"):
+            for snap in _bucket_firsts(own, lambda s: local(s).date())[-int(rules["daily"]):]:
+                mark(snap, f"{group} daily: first of {local(snap):%a %d %b}")
+        if rules.get("weekly"):
+            for snap in _bucket_firsts(own, week)[-int(rules["weekly"]):]:
+                mark(snap, f"{group} weekly: first of the week from Sunday {week(snap):%d %b}")
+        if own:
+            mark(own[-1], f"the newest copy of {group}")
+        if len(own) <= newest:
+            for snap in own:
+                mark(snap, f"floor: only {len(own)} copies of {group}, none is removed")
+    pool = [s for s in snaps if s.get("label") is None and s["tier"] in LADDER_TIERS and s["receipt"]]
     for snap in pool[-int(ladder.get("15m", 8)):]:
         mark(snap, "15-minute: among the newest")
     for snap in _bucket_firsts(pool, lambda s: local(s).strftime("%Y%m%d%H"))[-int(ladder.get("hourly", 12)):]:
@@ -869,13 +979,12 @@ def plan_thinning(snaps, cfg, tz=None):
     dailies = [s for s in pool if s["tier"] == "daily"]
     for snap in _bucket_firsts(dailies, lambda s: local(s).date())[-int(ladder.get("daily", 14)):]:
         mark(snap, f"daily: {local(snap):%a %d %b}")
-    week = lambda s: local(s).date() - timedelta(days=(local(s).weekday() + 1) % 7)
     for snap in _bucket_firsts(dailies, week)[-int(ladder.get("weekly", 8)):]:
         mark(snap, f"weekly: week from Sunday {week(snap):%d %b}")
     for snap in _bucket_firsts(dailies, lambda s: local(s).strftime("%Y%m"))[-int(ladder.get("monthly", 12)):]:
         mark(snap, f"monthly: {local(snap):%b %Y}")
-    if snaps:
-        mark(snaps[-1], "the newest snapshot")
+    if pool:
+        mark(pool[-1], "the newest snapshot")
     for tier, count in (("15m", ladder.get("15m", 8)), ("daily", ladder.get("daily", 14))):
         same = [s for s in pool if s["tier"] == tier]
         if len(same) <= int(count):
@@ -893,7 +1002,8 @@ def plan_thinning(snaps, cfg, tz=None):
                 keep[dep].append(f"needed by {name}")
     candidates = [s for s in snaps if s["name"] not in keep]
     cap = int(cfg.get("max_removals_per_run", 4))
-    remove = [{"name": s["name"], "why": "outside every tier of the ladder"} for s in candidates[:cap]]
+    remove = [{"name": s["name"], "why": "outside every tier of its retention" if s.get("label")
+               else "outside every tier of the ladder"} for s in candidates[:cap]]
     deferred = [s["name"] for s in candidates[cap:]]
     return {"keep": keep, "remove": remove, "deferred": deferred}
 
@@ -1008,10 +1118,10 @@ def _cleanup_leftovers(cfg, zones_):
 #   id=backup@run_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (15m skips when busy; daily waits), packs every group into a temporary folder, writes the receipt, renames the folder into snapshots/, latches shrink alarms, and thins only after a clean run; prints one journal line and exits 0 ok, 1 failed, 3 alarm.,
+#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (a 15-minute run displaced by a 6-hour or daily run is an expected, recorded skip, failed only past that holder's limit; 6h and daily wait), marks the run in receipts/current-run.json, packs this tier's groups into one folder (a 6-hour run: one folder per group), writes each receipt, renames it into snapshots/, latches shrink alarms, and thins only after a clean run; one journal line; exits 0 ok or skipped, 1 failed, 3 alarm.,
 # ]
 def run_snapshot(cfg, tier, now=None):
-    """One snapshot of every group for this tier, then thinning; returns (exit code, run record)."""
+    """One snapshot of this tier's groups, then thinning; returns (exit code, run record)."""
     started = now or utc_now()
     clock = time.monotonic()
     name = f"{started.strftime(STAMP)}-{tier}"
@@ -1023,7 +1133,7 @@ def run_snapshot(cfg, tier, now=None):
         print(f"wsl-backup {tier} {name} FAILED: {error}")
         return EXIT_FAILED, entry
     root = zones_["snapshots"].root
-    wait = cfg.get("daily_lock_wait_seconds", 900) if tier == "daily" else 0
+    wait = cfg.get("daily_lock_wait_seconds", 900) if tier in ("daily", "6h") else 0
     with run_lock(cfg, wait, tier) as lock:
         if lock["busy"]:
             holder = lock.get("holder") or {}
@@ -1031,13 +1141,21 @@ def run_snapshot(cfg, tier, now=None):
             with contextlib.suppress(ValueError, TypeError, KeyError):
                 held = (utc_now() - datetime.strptime(holder["started_at"], "%Y-%m-%dT%H:%M:%SZ")
                         .replace(tzinfo=timezone.utc)).total_seconds() / 60
-            too_long = held is not None and held > cfg.get("busy_fail_minutes", 40)
-            entry.update(outcome="failed" if too_long else "skipped", finished_at=iso(utc_now()), holder=holder,
-                         error=f"another run (pid {holder.get('pid')}, {holder.get('tier')}) has held the lock for "
-                               f"{held or 0:.0f} min" if too_long else None)
+            limit = _busy_limit(cfg, holder.get("tier"))
+            too_long = held is not None and held > limit
+            # A 15-minute run that lands inside a 6-hour (or daily) run is the plan's skipped slot, not a fault.
+            expected = not too_long and holder.get("tier") in ("6h", "daily")
+            reason = (f"another run (pid {holder.get('pid')}, {holder.get('tier')}) has held the lock for "
+                      f"{held or 0:.0f} min (limit {limit:.0f})" if too_long else
+                      f"expected: the {holder.get('tier')} run (started {holder.get('started_at')}) holds the lock"
+                      if expected else f"another run ({holder.get('tier')}) is in progress")
+            entry.update(outcome="failed" if too_long else "skipped", expected=expected, reason=reason,
+                         finished_at=iso(utc_now()), holder=holder, error=reason if too_long else None)
             record_run(root, entry)
-            print(f"wsl-backup {tier} {name} {'FAILED: ' + entry['error'] if too_long else 'skipped: another run (' + str(holder.get('tier')) + ') is in progress'}")
+            print(f"wsl-backup {tier} {name} {'FAILED' if too_long else 'skipped'}: {reason}")
             return (EXIT_FAILED if too_long else 0), entry
+        write_json_atomic(root / "receipts" / "current-run.json",
+                          {"state": "running", "tier": tier, "started_at": iso(started), "pid": os.getpid()})
         try:
             return _run_locked(cfg, tier, name, started, clock, entry, zones_, root)
         except Exception as error:  # noqa: BLE001 - a crashed run still leaves its receipt and a journal line
@@ -1046,74 +1164,49 @@ def run_snapshot(cfg, tier, now=None):
                 record_run(root, entry)
             print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
             return EXIT_FAILED, entry
+        finally:
+            with contextlib.suppress(OSError):
+                write_json_atomic(root / "receipts" / "current-run.json",
+                                  {"state": "finished", "tier": tier, "started_at": iso(started),
+                                   "finished_at": iso(utc_now()), "pid": os.getpid()})
 
 
 def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
     cleaned, problems = _cleanup_leftovers(cfg, zones_)
     snaps = list_snapshots(root)
-    final = zones_["snapshots"].container / name
-    if final.exists():
-        entry.update(outcome="failed", error=f"snapshot {name} already exists (two runs in one minute)",
-                     finished_at=iso(utc_now()))
+    previous = previous_by_group(snaps)  # each group against its own last copy
+    selected = [(g, gcfg) for g, gcfg in cfg["groups"].items() if tier in group_tiers(gcfg)]
+    if tier == "6h":  # one folder per group, so each keeps its own retention
+        units = [(f"{name}-{gcfg['folder']}", [(g, gcfg)]) for g, gcfg in selected]
+    else:
+        units = [(name, selected)] if selected else []
+    taken = [unit for unit, _ in units if (zones_["snapshots"].container / unit).exists()]
+    if not units or taken:
+        entry.update(outcome="failed", finished_at=iso(utc_now()),
+                     error=f"snapshot {', '.join(taken)} already exists (two runs in one minute)" if taken
+                     else f"no group is copied at tier {tier}")
         record_run(root, entry)
         print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
         return EXIT_FAILED, entry
-    prev = next((s for s in reversed(snaps) if s["receipt"]), None)
     base = None
     if tier != "daily":
         base = next((s for s in reversed(snaps) if s["receipt"] and
                      ((s["receipt"].get("groups") or {}).get("C") or {}).get("mode") == "full"), None)
-    tmpdir = zones_["tmp"].container / f".tmp-{name}-{os.getpid()}"
-    tmpdir.parent.mkdir(exist_ok=True)
-    final.parent.mkdir(exist_ok=True)
-    tmpdir.mkdir()
-    receipt = {"tool": "oc-backup", "version": 1, "snapshot": name, "tier": tier, "started_at": iso(started),
-               "host": socket.gethostname(), "home": cfg["home"], "commit": _tool_commit(), "groups": {}}
-    prev_receipt = prev["receipt"] if prev else None
-    for group_name, gcfg in cfg["groups"].items():
-        try:
-            if gcfg["kind"] == "tree":
-                result = pack_tree_group(cfg, group_name, gcfg, tmpdir, zones_, prev_receipt, base, name)
-            else:
-                result = pack_sqlite_group(cfg, group_name, gcfg, tmpdir, zones_, prev_receipt, tier, name,
-                                           zones_["snapshots"].container)
-        except (OSError, SnapshotError, sqlite3.Error, tarfile.TarError, GuardError) as error:
-            result = {"status": "failed", "error": f"{type(error).__name__}: {error}"[:400]}
-        receipt["groups"][group_name] = result
-    depends = sorted({g.get("base") for g in receipt["groups"].values() if g.get("base") and g["base"] != name} |
-                     {g.get("held_in") for g in receipt["groups"].values() if g.get("held_in") and g["held_in"] != name})
-    receipt["depends_on"] = depends
-    items = {}
-    for group_name, group in receipt["groups"].items():
-        items[group_name] = "ok" if group.get("status") == "ok" else "failed"
-        items.update(group.get("items") or {})
-    receipt["items"] = items
-    # Once is a warning (thinning waits); the same item not ok twice in a row is a failure (§5.3).
-    prev_items = (prev_receipt or {}).get("items") or {}
-    errors = {g: r.get("error") for g, r in receipt["groups"].items() if r.get("status") != "ok"}
-    failures, warnings = [], []
-    for key, value in items.items():
-        if value == "ok":
-            continue
-        why = f"{key}: {errors[key]}" if key in errors else f"{key}: {value}"
-        (failures if prev_items.get(key, "ok") != "ok" else warnings).append(
-            why + (" (twice in a row)" if prev_items.get(key, "ok") != "ok" else ""))
-    alarms = shrink_alarms(receipt, prev_receipt, cfg)
-    receipt["alarms"] = alarms
-    receipt["finished_at"] = iso(utc_now())
-    receipt["seconds"] = round(time.monotonic() - clock, 1)
-    write_json_new(tmpdir / "receipt.json", receipt)
-    for attempt in range(6):  # Windows may hold a just-written file open for a moment (a virus scan)
-        try:
-            os.rename(tmpdir, final)
-            break
-        except OSError:
-            if attempt == 5:
-                raise
-            time.sleep(0.5 * 2 ** attempt)
-    latched = read_json(root / "receipts" / "ALARM.json")
-    if alarms:
-        latched = latch_alarms(root, alarms, name)
+    zones_["tmp"].container.mkdir(exist_ok=True)
+    zones_["snapshots"].container.mkdir(exist_ok=True)
+    failures, warnings, alarms, lines, names, latched = [], [], [], {}, [], None
+    for unit, groups in units:
+        receipt, unit_failures, unit_warnings = _pack_unit(cfg, tier, unit, groups, started, clock, zones_,
+                                                           previous, base)
+        failures += unit_failures
+        warnings += unit_warnings
+        alarms += receipt["alarms"]
+        lines.update({g: _group_line(r) for g, r in receipt["groups"].items()})
+        names.append(unit)
+        if receipt["alarms"]:
+            latched = latch_alarms(root, receipt["alarms"], unit)
+    latched = latched or read_json(root / "receipts" / "ALARM.json")
+    finished = iso(utc_now())
     thinning = {"removed": [], "skipped": None}
     if latched:
         thinning["skipped"] = "an alarm is latched (oc.sh backup status; oc.sh backup ack after checking)"
@@ -1125,9 +1218,10 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
         thinning["deferred"] = len(plan["deferred"])
         problems += thin_problems
     outcome = "alarm" if latched else "failed" if failures else "ok"
-    entry.update(outcome=outcome, finished_at=receipt["finished_at"], seconds=round(time.monotonic() - clock, 1),
+    entry.update(outcome=outcome, finished_at=finished, seconds=round(time.monotonic() - clock, 1),
+                 snapshot=names[0] if len(names) == 1 else name, snapshots=names,
                  failures=failures, warnings=warnings, alarms=alarms, thinning=thinning, problems=problems,
-                 cleaned=cleaned, groups={g: _group_line(r) for g, r in receipt["groups"].items()})
+                 cleaned=cleaned, groups=lines)
     record_run(root, entry)
     print(f"wsl-backup {tier} {name} {outcome} {entry['seconds']}s · " +
           " · ".join(f"{g} {line}" for g, line in entry["groups"].items()) +
@@ -1136,6 +1230,64 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
           (f" · warnings: {'; '.join(warnings)}" if warnings else "") +
           (f" · ALARM: {'; '.join(a['detail'] for a in alarms)}" if alarms else ""))
     return (EXIT_ALARM if latched else EXIT_FAILED if failures else 0), entry
+
+
+def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base):
+    """Pack one snapshot folder's groups into a temporary folder, write its receipt, rename it into snapshots/.
+
+    Returns the receipt, the failures (an item not ok twice in a row, §5.3) and the warnings (not ok once)."""
+    tmpdir = zones_["tmp"].container / f".tmp-{unit}-{os.getpid()}"
+    final = zones_["snapshots"].container / unit
+    tmpdir.mkdir()
+    receipt = {"tool": "oc-backup", "version": 1, "snapshot": unit, "tier": tier, "started_at": iso(started),
+               "host": socket.gethostname(), "home": cfg["home"], "commit": _tool_commit(), "groups": {}}
+    for group_name, gcfg in groups:
+        try:
+            if gcfg["kind"] == "tree":
+                result = pack_tree_group(cfg, group_name, gcfg, tmpdir, zones_, previous, base, unit)
+            else:
+                result = pack_sqlite_group(cfg, group_name, gcfg, tmpdir, zones_, previous, tier, unit,
+                                           zones_["snapshots"].container)
+        except (OSError, SnapshotError, sqlite3.Error, tarfile.TarError, GuardError) as error:
+            result = {"status": "failed", "title": gcfg.get("title", ""),
+                      "error": f"{type(error).__name__}: {error}"[:400]}
+            if isinstance(error, NoRoomError):
+                result["no_room"] = True
+        receipt["groups"][group_name] = result
+    receipt["depends_on"] = sorted(
+        {g.get("base") for g in receipt["groups"].values() if g.get("base") and g["base"] != unit} |
+        {g.get("held_in") for g in receipt["groups"].values() if g.get("held_in") and g["held_in"] != unit})
+    items = {}
+    for group_name, group in receipt["groups"].items():
+        items[group_name] = "ok" if group.get("status") == "ok" else "failed"
+        items.update(group.get("items") or {})
+    receipt["items"] = items
+    prev_items = previous.get("items") or {}
+    errors = {g: r.get("error") for g, r in receipt["groups"].items() if r.get("status") != "ok"}
+    failures, warnings = [], []
+    nothing = all(r.get("status") != "ok" for r in receipt["groups"].values())
+    for key, value in items.items():
+        if value == "ok":
+            continue
+        twice = prev_items.get(key, "ok") != "ok"
+        # At once, not only the second time: no room to stage (it will not fix itself), or a folder with no
+        # good copy at all (nothing was backed up by this run).
+        now = twice or nothing or (receipt["groups"].get(key) or {}).get("no_room")
+        why = f"{key}: {errors[key]}" if key in errors else f"{key}: {value}"
+        (failures if now else warnings).append(why + (" (twice in a row)" if twice else ""))
+    receipt["alarms"] = shrink_alarms(receipt, previous, cfg)
+    receipt["finished_at"] = iso(utc_now())
+    receipt["seconds"] = round(time.monotonic() - clock, 1)
+    write_json_new(tmpdir / "receipt.json", receipt)
+    for attempt in range(6):  # Windows may hold a just-written file open for a moment (a virus scan)
+        try:
+            os.rename(tmpdir, final)
+            break
+        except OSError:
+            if attempt == 5:
+                raise
+            time.sleep(0.5 * 2 ** attempt)
+    return receipt, failures, warnings
 
 
 def _group_line(result):
@@ -1163,7 +1315,7 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, the last daily base over 26 hours, or an alarm is latched; per group the newest good copy and its age, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
+#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, a group's newest good copy is older than its tier allows (A-D 45 minutes, E and F 7 hours), the last daily base over 26 hours, or an alarm is latched; a 6-hour or daily run still inside its lock limit suspends the 15-minute staleness (current-run.json). Per group the newest good copy and its age, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
 # ]
 def status_report(cfg, now=None):
     """The backup's health as one dictionary (the App's warning box reads it)."""
@@ -1185,9 +1337,22 @@ def status_report(cfg, now=None):
     out["last_failure"] = last_failure
     out["alarm"] = alarm
     stale = cfg.get("stale_minutes", {})
+    # A 6-hour or daily run holds the lock for minutes and displaces 15-minute runs: while it is inside its
+    # limit, 15-minute staleness waits; past the limit it is a problem of its own.
+    current = read_json(receipts / "current-run.json") or {}
+    in_progress = False
+    if current.get("state") == "running" and current.get("tier") in ("6h", "daily"):
+        held = _age_minutes(current.get("started_at"), now)
+        limit = _busy_limit(cfg, current["tier"])
+        out["in_progress"] = {"tier": current["tier"], "started_at": current.get("started_at"), "minutes": held}
+        if held is not None and held <= limit:
+            in_progress = True
+        else:
+            out["problems"].append(f"a {current['tier']} run started {current.get('started_at')} has not finished "
+                                   f"({held or 0:.0f} min, limit {limit:.0f})")
     age = _age_minutes((last_success or {}).get("finished_at"), now)
     out["last_success_age_minutes"] = age
-    if age is None or age > stale.get("15m", 45):
+    if (age is None or age > stale.get("15m", 45)) and not in_progress:
         out["problems"].append(f"no good run for {'ever' if age is None else f'{age:.0f} min'} "
                                f"(limit {stale.get('15m', 45)} min)")
     dailies = [s for s in snaps if s["tier"] == "daily" and s["receipt"]]
@@ -1213,15 +1378,21 @@ def status_report(cfg, now=None):
                             "files": group.get("tree_files", group.get("files")), "bytes": group.get("tree_bytes", group.get("bytes")),
                             "title": group.get("title")}
     out["groups"] = groups
-    for name in cfg["groups"]:
+    for name, gcfg in cfg["groups"].items():
+        tiers = group_tiers(gcfg)
+        limit = min(stale.get(t, 45) for t in tiers)
+        if name in groups:
+            groups[name]["stale_limit_minutes"] = limit
         if name not in groups:
             out["problems"].append(f"group {name} has no good copy")
-        elif (groups[name]["age_minutes"] or 0) > stale.get("15m", 45):
-            out["problems"].append(f"group {name}: the newest good copy is {groups[name]['age_minutes']:.0f} min old")
+        elif (groups[name]["age_minutes"] or 0) > limit and not (in_progress and "15m" in tiers):
+            out["problems"].append(f"group {name}: the newest good copy is {groups[name]['age_minutes']:.0f} min old"
+                                   f" (limit {limit} min)")
     counts = {}
     total = 0
     for snap in snaps:
-        counts[snap["tier"]] = counts.get(snap["tier"], 0) + 1
+        kind = snap["tier"] + (f"-{snap['label']}" if snap.get("label") else "")
+        counts[kind] = counts.get(kind, 0) + 1
         with contextlib.suppress(OSError):
             total += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
     out["snapshots"] = {"count": len(snaps), "by_tier": counts, "bytes": total,
@@ -1238,6 +1409,10 @@ def render_status(report):
     lines = [f"WSL backup · {report.get('root')} · {report['state'].upper()}"]
     for problem in report.get("problems", []):
         lines.append(f"  ! {problem}")
+    running = report.get("in_progress")
+    if running:
+        lines.append(f"  in progress     a {running['tier']} run since {running['started_at']} "
+                     f"({running.get('minutes') or 0:.0f} min)")
     success = report.get("last_success") or {}
     if success:
         lines.append(f"  last good run   {success.get('snapshot')}, {report.get('last_success_age_minutes') or 0:.0f} "
@@ -1418,7 +1593,7 @@ def units(cfg, install):
         _sudo("systemctl", "enable", "--now", *TIMERS)
     done = subprocess.run(["systemctl", "list-timers", "--all", *TIMERS], capture_output=True, text=True, timeout=60)
     print((done.stdout or done.stderr).strip())
-    for service in ("wsl-backup-15m.service", "wsl-backup-daily.service"):
+    for service in ("wsl-backup-15m.service", "wsl-backup-6h.service", "wsl-backup-daily.service"):
         shown = subprocess.run(["systemctl", "show", service, "-p", "Result", "-p", "ExecMainStatus",
                                 "-p", "ExecMainExitTimestamp"], capture_output=True, text=True, timeout=60)
         print(f"{service}: " + " ".join(shown.stdout.split()))
@@ -1465,7 +1640,7 @@ def init(cfg):
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The oc.sh backup surface: init, run --tier 15m|daily, status [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER, ack, units [--install].,
+#   comment=The oc.sh backup surface: init, run --tier 15m|6h|daily, status [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER, ack, units [--install].,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

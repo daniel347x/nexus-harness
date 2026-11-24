@@ -48,10 +48,12 @@ def env(tmp_path):
     for i in range(30):
         write(home / f".claude/projects/p{i % 3}/s{i}.jsonl", "".join(f'{{"n": {n}}}\n' for n in range(20)))
     write(home / ".local/state/opencode-companion/claude-headless/1111/g000001/stdout.bin", "stream\n")
-    write(home / ".local/state/opencode-companion/claude-headless/host.sqlite3", "not copied by group C")
+    write(home / ".local/state/opencode-companion/claude-headless/1111/owner.lock", "")
     dbs = [make_db(home / ".local/share/opencode/opencode.db"),
            make_db(home / ".local/state/opencode-companion/history/archive.sqlite3"),
-           make_db(home / ".local/state/opencode-companion/chatgpt-switch.sqlite3", rows=5)]
+           make_db(home / ".local/state/opencode-companion/chatgpt-switch.sqlite3", rows=5),
+           make_db(home / ".local/state/opencode-companion/usage.sqlite", rows=80),
+           make_db(home / ".local/state/opencode-companion/claude-headless/host.sqlite3", rows=120)]
     cfg = {key: value for key, value in REAL_CONFIG.items()}
     cfg.update(home=str(home), local_root=str(root), state_dir=str(state), groups=json.loads(json.dumps(REAL_CONFIG["groups"])))
     cfg["groups"]["C"]["full_shards"] = 2
@@ -161,7 +163,7 @@ def test_daily_base_then_15m_delta_and_restore(env):
     got = receipt(env, base)
     assert {g: got["groups"][g]["status"] for g in "ABCD"} == dict.fromkeys("ABCD", "ok")
     assert got["groups"]["C"]["mode"] == "full" and len(got["groups"]["C"]["packed"]) == 2
-    assert got["groups"]["C"]["tree_files"] == 31 and got["groups"]["D"]["mode"] == "packed"
+    assert got["groups"]["C"]["tree_files"] == 32 and got["groups"]["D"]["mode"] == "packed"
     names = tar_names(env.root / "snapshots" / base / "A.tar.gz")
     assert ".claude.json" in names and ".local/state/opencode-companion/chatgpt-switch.sqlite3" in names
     assert not any(n.endswith(("-wal", "-shm")) for n in names), "a database's WAL is never copied raw"
@@ -174,12 +176,12 @@ def test_daily_base_then_15m_delta_and_restore(env):
     later = run(env, "15m", 15)["snapshot"]
     got = receipt(env, later)
     c = got["groups"]["C"]
-    assert c["mode"] == "delta" and c["base"] == base and c["files"] == 2 and c["tree_files"] == 32
+    assert c["mode"] == "delta" and c["base"] == base and c["files"] == 2 and c["tree_files"] == 33
     assert got["groups"]["D"]["mode"] == "unchanged" and got["groups"]["D"]["held_in"] == base
     assert set(got["depends_on"]) == {base}
     side = env.tmp / "restore-c"
     done = ob.restore_group(env.cfg, "C", later, str(side))
-    assert done["files"] == 32
+    assert done["files"] == 33
     assert (side / ".claude/projects/p0/s0.jsonl").read_text().endswith('{"n": "appended"}\n')
     assert (side / ".claude/projects/p1/new.jsonl").read_text() == '{"whole": 1}\n'
     assert done["torn_lines_dropped"] == [[".claude/projects/p1/new.jsonl", len('{"torn": ')]]
@@ -273,7 +275,7 @@ def test_shrink_guard_latches_keeps_everything_until_ack(env):
         run(env, "15m", 15 * step)
     aside = env.tmp / "aside"
     aside.mkdir()
-    for i in range(18):  # 18 of 31 files of group C vanish (moved aside, not deleted)
+    for i in range(18):  # 18 of 32 files of group C vanish (moved aside, not deleted)
         os.rename(env.home / f".claude/projects/p{i % 3}/s{i}.jsonl", aside / f"s{i}.jsonl")
     entry = run(env, "15m", 15 * 13, expect=ob.EXIT_ALARM)
     assert entry["alarms"] and entry["thinning"]["removed"] == [] and (env.root / "receipts/ALARM.json").exists()
@@ -414,12 +416,14 @@ def test_the_library_job_refuses_the_syncback_window():
 
 def test_status_is_ok_after_runs_and_red_when_stale(env):
     run(env, "daily", 0)
+    run(env, "6h", 5)
     run(env, "15m", 15)
     finished = json.loads((env.root / "receipts/last-success.json").read_text())["finished_at"]
     now = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     report = ob.status_report(env.cfg, now=now + timedelta(minutes=5))
     assert report["state"] == "ok", report["problems"]
-    assert set(report["groups"]) == set("ABCD") and report["snapshots"]["count"] == 2
+    assert set(report["groups"]) == set("ABCDEF") and report["snapshots"]["count"] == 4
+    assert report["groups"]["F"]["stale_limit_minutes"] == 420 and report["groups"]["A"]["stale_limit_minutes"] == 45
     assert "OK" in ob.render_status(report)
     late = ob.status_report(env.cfg, now=now + timedelta(minutes=50))
     assert late["state"] == "red" and any("no good run" in p for p in late["problems"])
@@ -432,6 +436,8 @@ def test_units_render_with_no_placeholder_left(env):
     assert f"User={env.cfg['user']}" in service and "backup run --tier 15m" in service and "@" not in service
     assert "IOSchedulingClass=idle" in service
     assert "OnCalendar=*:0/15" in rendered["wsl-backup-15m.timer"]
+    assert "OnCalendar=*-*-* 00/6:20:00" in rendered["wsl-backup-6h.timer"]
+    assert "backup run --tier 6h" in rendered["wsl-backup-6h.service"] and "TimeoutStartSec=5400" in rendered["wsl-backup-6h.service"]
     assert "Persistent=true" in rendered["wsl-backup-daily.timer"]
 
 
@@ -439,4 +445,158 @@ def test_the_real_config_loads_and_names_both_roots():
     cfg = ob.load_config()
     assert cfg["local_root"] == "/mnt/e/WSL-Backup" and cfg["library_credentials"] == "none"
     assert cfg["library_root"].endswith("ManagerLibrary/system-backup")
-    assert list(cfg["groups"]) == ["A", "B", "C", "D"]
+    assert list(cfg["groups"]) == ["A", "B", "C", "D", "E", "F"]
+    assert [ob.group_tiers(cfg["groups"][g]) for g in "AEF"] == [["15m", "daily"], ["6h"], ["6h"]]
+    assert cfg["groups"]["E"]["retention"] == {"6h": 4, "daily": 7}
+    assert cfg["groups"]["F"]["retention"] == {"6h": 4, "daily": 7, "weekly": 4}
+    assert cfg["groups"]["F"]["source"].endswith("claude-headless/host.sqlite3")
+
+
+# ---------------------------------------------------------------- leg 3: E and F every 6 hours
+
+def test_a_6h_run_copies_e_and_f_each_into_its_own_folder(env):
+    entry = run(env, "6h", 5)
+    assert entry["snapshots"] == ["20261124T1020Z-6h-usage", "20261124T1020Z-6h-host"]
+    usage, host = (receipt(env, name) for name in entry["snapshots"])
+    assert set(usage["groups"]) == {"E"} and set(host["groups"]) == {"F"}
+    assert host["groups"]["F"]["quick_check"] == "ok" and host["groups"]["F"]["mode"] == "packed"
+    assert host["groups"]["F"]["raw_sha256"] is None, "only D needs the raw checksum"
+    files = sorted(p.name for p in (env.root / "snapshots" / entry["snapshots"][1]).iterdir())
+    assert files == ["F.sqlite3.gz", "receipt.json"]
+    side = env.tmp / "restore-f"
+    done = ob.restore_group(env.cfg, "F", entry["snapshots"][1], str(side))
+    assert done["quick_check"] == "ok"
+    with sqlite3.connect(done["path"]) as copy:
+        assert copy.execute("SELECT count(*) FROM t").fetchone()[0] == 120
+    assert not any((env.root / "snapshots" / n / "A.tar.gz").exists() for n in entry["snapshots"])
+    daily = run(env, "daily", 60)
+    assert set(receipt(env, daily["snapshot"])["groups"]) == set("ABCD"), "E and F are 6-hourly only"
+
+
+def test_a_15m_run_compares_each_group_with_its_own_last_copy_across_6h_folders(env):
+    base = run(env, "daily", 0)["snapshot"]
+    run(env, "6h", 5)
+    after = receipt(env, run(env, "15m", 15)["snapshot"])
+    assert after["groups"]["D"]["mode"] == "unchanged" and after["groups"]["D"]["held_in"] == base
+    assert after["groups"]["C"]["mode"] == "delta" and after["groups"]["C"]["base"] == base
+    write(env.home / ".claude.json", '{"half": ')
+    assert run(env, "15m", 30)["warnings"]
+    run(env, "6h", 35)  # a 6-hour folder in between does not reset A's "twice in a row"
+    entry = run(env, "15m", 45, expect=ob.EXIT_FAILED)
+    assert any("A:.claude.json" in f for f in entry["failures"])
+    write(env.home / ".claude.json", '{"fixed": true}')
+    run(env, "15m", 60)
+    run(env, "6h", 65)
+    aside = env.tmp / "aside"
+    aside.mkdir()
+    for i in range(18):
+        os.rename(env.home / f".claude/projects/p{i % 3}/s{i}.jsonl", aside / f"s{i}.jsonl")
+    entry = run(env, "15m", 75, expect=ob.EXIT_ALARM)  # the shrink guard still sees C's previous copy
+    assert any(a["group"] == "C" for a in entry["alarms"])
+
+
+def six_hourly(days, labels=("usage", "host"), start=datetime(2026, 10, 1, 0, 20, tzinfo=timezone.utc)):
+    out, moment = [], start
+    groups = {"usage": "E", "host": "F"}
+    while moment < start + timedelta(days=days):
+        for label in labels:
+            out.append({"name": f"{moment:%Y%m%dT%H%MZ}-6h-{label}", "at": moment, "tier": "6h", "label": label,
+                        "receipt": {"groups": {groups[label]: {"status": "ok"}}, "depends_on": []}, "path": None})
+        moment += timedelta(hours=6)
+    return out
+
+
+def test_6h_retention_is_per_group_e_4_and_7_f_4_7_and_4():
+    cfg = {"ladder": REAL_CONFIG["ladder"], "max_removals_per_run": 10_000, "groups": REAL_CONFIG["groups"]}
+    snaps = six_hourly(40)
+    plan = ob.plan_thinning(snaps, cfg, tz=timezone.utc)
+    reasons = {label: [r for s in snaps if s["label"] == label for r in plan["keep"].get(s["name"], [])]
+               for label in ("usage", "host")}
+    count = lambda label, prefix: sum(r.startswith(prefix) for r in reasons[label])
+    assert (count("usage", "E 6-hourly"), count("usage", "E daily"), count("usage", "E weekly")) == (4, 7, 0)
+    assert (count("host", "F 6-hourly"), count("host", "F daily"), count("host", "F weekly")) == (4, 7, 4)
+    kept = {label: sum(1 for s in snaps if s["label"] == label and s["name"] in plan["keep"]) for label in reasons}
+    assert kept["usage"] == 10 and kept["host"] == 13  # today's 4 + 6 earlier days; F also 3 earlier weeks
+    assert all(s["at"].hour == 0 for s in snaps if any(r.startswith(("E daily", "F daily", "F weekly"))
+                                                         for r in plan["keep"].get(s["name"], [])))
+    assert len(plan["remove"]) == len(snaps) - sum(kept.values())
+    few = six_hourly(1)  # 4 copies each: the floor keeps them all
+    assert ob.plan_thinning(few, cfg, tz=timezone.utc)["remove"] == []
+    failed = six_hourly(3, labels=("host",))
+    for snap in failed[-2:]:
+        snap["receipt"]["groups"]["F"]["status"] = "failed"
+    plan = ob.plan_thinning(failed, cfg, tz=timezone.utc)
+    newest_good = [s["name"] for s in failed[:-2]][-4:]
+    assert all(any(r.startswith("F 6-hourly") for r in plan["keep"][n]) for n in newest_good), \
+        "a failed run's folder never pushes a good copy out of the newest four"
+    stray = six_hourly(1, labels=("usage",))
+    stray[0]["label"] = "elsewhere"
+    assert stray[0]["name"] in ob.plan_thinning(stray, cfg, tz=timezone.utc)["keep"]
+
+
+def test_a_15m_run_inside_a_6h_run_is_an_expected_skip_and_status_stays_green(env):
+    run(env, "daily", 0)
+    run(env, "6h", 5)
+    run(env, "15m", 15)
+    lock_file = env.state / "run.lock"
+    now = ob.utc_now()
+    with ob.run_lock(env.cfg, 0, "6h") as lock:
+        assert lock["busy"] is False
+        started = (now - timedelta(minutes=50)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fd = os.open(lock_file, os.O_RDWR)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"pid": 1, "tier": "6h", "started_at": started}).encode(), 0)
+        os.close(fd)
+        code, entry = ob.run_snapshot(env.cfg, "15m", now=now)
+        assert code == 0 and entry["outcome"] == "skipped" and entry["expected"] and "expected" in entry["reason"]
+        stuck = (now - timedelta(minutes=130)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fd = os.open(lock_file, os.O_RDWR)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"pid": 1, "tier": "6h", "started_at": stuck}).encode(), 0)
+        os.close(fd)
+        code, entry = ob.run_snapshot(env.cfg, "15m", now=now)
+        assert code == ob.EXIT_FAILED and "limit 120" in entry["error"]
+    receipts = env.root / "receipts"
+    ob.write_json_atomic(receipts / "last-run.json", {"outcome": "skipped"})
+    finished = json.loads((receipts / "last-success.json").read_text())["finished_at"]
+    done = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    ob.write_json_atomic(receipts / "current-run.json",
+                         {"state": "running", "tier": "6h", "started_at": (done + timedelta(minutes=5))
+                          .strftime("%Y-%m-%dT%H:%M:%SZ")})
+    busy = ob.status_report(env.cfg, now=done + timedelta(minutes=60))  # 60 min since the last good run
+    assert busy["state"] == "ok", busy["problems"]
+    assert busy["in_progress"]["tier"] == "6h" and "in progress" in ob.render_status(busy)
+    late = ob.status_report(env.cfg, now=done + timedelta(minutes=130))
+    assert late["state"] == "red" and any("has not finished" in p for p in late["problems"])
+    ob.write_json_atomic(receipts / "current-run.json", {"state": "finished", "tier": "6h"})
+    idle = ob.status_report(env.cfg, now=done + timedelta(minutes=60))
+    assert idle["state"] == "red" and any("no good run" in p for p in idle["problems"])
+
+
+def test_a_run_writes_the_current_run_mark_and_clears_it(env):
+    run(env, "6h", 5)
+    current = json.loads((env.root / "receipts/current-run.json").read_text())
+    assert current["state"] == "finished" and current["tier"] == "6h"
+
+
+def test_staging_refuses_a_copy_the_linux_disk_cannot_hold(env):
+    cfg = dict(env.cfg, stage_reserve_bytes=10 ** 18)
+    code, entry = ob.run_snapshot(cfg, "6h", now=T0)
+    assert code == ob.EXIT_FAILED and len(entry["failures"]) == 2, "no room is a failure at once"
+    assert all("GB free" in f for f in entry["failures"])
+    assert [p.name for p in (env.state / "stage").iterdir()] == [ob.MARKER], "nothing was staged"
+    report = ob.status_report(cfg)
+    assert report["state"] == "red" and any("group F has no good copy" in p for p in report["problems"])
+
+
+def test_a_big_file_is_compressed_in_parallel_into_one_readable_gzip(tmp_path):
+    source = tmp_path / "big.bin"
+    source.write_bytes(b"".join(os.urandom(256) + b"text " * 400 for _ in range(2500)))  # ~5.6 MB
+    cfg = {"gzip_workers": 3, "parallel_gzip_min_bytes": 1 << 20, "gzip_chunk_bytes": 1 << 20}
+    out = ob.gzip_file(source, tmp_path / "big.bin.gz", 1, cfg)
+    raw = (tmp_path / "big.bin.gz").read_bytes()
+    assert raw.count(b"\x1f\x8b\x08") >= 6, "one gzip member per piece"
+    assert gzip.decompress(raw) == source.read_bytes()
+    assert out["sha256"] == hashlib.sha256(raw).hexdigest() and out["bytes"] == len(raw)
+    with pytest.raises(FileExistsError):
+        ob.gzip_file(source, tmp_path / "big.bin.gz", 1, cfg)  # never overwrites

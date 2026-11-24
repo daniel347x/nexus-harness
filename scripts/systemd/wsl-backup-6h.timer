@@ -1,0 +1,10 @@
+[Unit]
+Description=WSL backup: every 6 hours at 00:20, 06:20, 12:20 and 18:20 (opencode-companion oc.sh backup)
+
+[Timer]
+OnCalendar=*-*-* 00/6:20:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
