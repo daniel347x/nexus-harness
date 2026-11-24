@@ -81,9 +81,23 @@ class Module(unittest.TestCase):
         for field, value in (('model_id', 'scribe_v3'), ('language_code', 'en'), ('no_verbatim', 'true'),
                              ('file_format', 'pcm_s16le_16'), ('tag_audio_events', 'false')):
             self.assertIn(f'name="{field}"\r\n\r\n{value}\r\n'.encode(), body)
+        self.assertNotIn(b'name="keyterms"', body)
         self.assertIn(b'filename="dictation.pcm"', body)
         self.assertNotIn(b'RIFF', body, 'raw PCM, not the WAV, goes for 16 kHz mono')
         self.assertLessEqual(timeout, 300)
+
+    def test_configured_keyterms_are_separate_form_fields_and_can_be_cleared(self):
+        self.configure(keyterms=['live resume', 'Workflowy'])
+        opener = Opener()
+        self.run_one(wav(), opener)
+        body = opener.requests[0][0].data
+        self.assertEqual(body.count(b'name="keyterms"'), 2)
+        for term in ('live resume', 'Workflowy'):
+            self.assertIn(f'name="keyterms"\r\n\r\n{term}\r\n'.encode(), body)
+
+        self.configure(keyterms=[])
+        self.run_one(wav(), opener)
+        self.assertNotIn(b'name="keyterms"', opener.requests[1][0].data)
 
     def test_another_rate_goes_as_the_wav_itself_and_settings_override_the_defaults(self):
         self.configure(model_id='scribe_v2', no_verbatim=False, language_code='')

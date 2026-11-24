@@ -6,9 +6,12 @@ as 16 kHz mono 16-bit WAV. ElevenLabs Scribe turns it into text with the key in
 ~/.config/opencode-companion/dictation.json (mode 600); the key never reaches the browser, a response or a log.
 
     {"provider": "elevenlabs", "elevenlabs": {"api_key": "sk_…", "model_id": "scribe_v3", "language_code": "en",
-                                              "no_verbatim": true}}
+                                              "no_verbatim": true, "keyterms": ["live resume"]}}
 
-Everything but the key is optional (the defaults below); the file is read on every request, so no restart. Every
+Everything but the key is optional (the defaults below); the file is read on every request, so config edits need no
+restart. Keyterms are billed by ElevenLabs and bias recognition toward those words or phrases, not a replacement rule.
+Use a short list of terms relevant to the current dictation; omit it or set it to [] for unprompted transcription.
+The batch API takes keyterms but no free-text chat history. Every
 recording is written under ~/.local/state/opencode-companion/dictation/ before ElevenLabs is called, with its outcome
 beside it, so a failed transcription loses nothing; the newest KEEP recordings stay.
 """
@@ -99,25 +102,32 @@ def parse_wav(data: bytes) -> dict:
     return {"rate": rate, "channels": channels, "pcm": pcm, "seconds": seconds}
 
 
-def _multipart(fields: dict, file_name: str, file_type: str, file_bytes: bytes) -> tuple[bytes, str]:
+def _multipart(fields: list[tuple[str, str]], file_name: str, file_type: str, file_bytes: bytes) -> tuple[bytes, str]:
+    """Encode ordered form fields, allowing one name to occur more than once."""
     boundary = uuid.uuid4().hex
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
-             for name, value in fields.items()]
+             for name, value in fields]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{file_name}"\r\n'
                  f'Content-Type: {file_type}\r\n\r\n'.encode() + file_bytes + b"\r\n")
     return b"".join(parts) + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
 
 
 def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.urlopen) -> dict:
-    """ElevenLabs Scribe, one multipart call: 16 kHz mono goes as raw PCM (its lower-latency input), anything else as
-    the WAV itself. Its failures come back as DictationError in plain words; the key is never in them."""
-    fields = {"model_id": settings["model_id"], "tag_audio_events": "false", "timestamps_granularity": "none"}
+    """Send one Scribe batch request with configured keyterms and raw 16 kHz mono PCM where possible.
+
+    Other audio goes as the WAV itself. Failures come back as DictationError in plain words, without the key.
+    """
+    fields = [("model_id", settings["model_id"]), ("tag_audio_events", "false"),
+              ("timestamps_granularity", "none")]
     if settings.get("language_code"):
-        fields["language_code"] = settings["language_code"]
+        fields.append(("language_code", settings["language_code"]))
     if settings.get("no_verbatim"):
-        fields["no_verbatim"] = "true"
+        fields.append(("no_verbatim", "true"))
+    keyterms = settings.get("keyterms")
+    if isinstance(keyterms, list):
+        fields.extend(("keyterms", term) for term in keyterms if isinstance(term, str) and term.strip())
     if wav["rate"] == 16000 and wav["channels"] == 1:
-        fields["file_format"] = "pcm_s16le_16"
+        fields.append(("file_format", "pcm_s16le_16"))
         body, ctype = _multipart(fields, "dictation.pcm", "application/octet-stream", wav["pcm"])
     else:
         body, ctype = _multipart(fields, "dictation.wav", "audio/wav", data)
@@ -167,11 +177,11 @@ def _prune(state_dir: Path, keep: int | None = None):
 #   id=opc-pane@dictation.transcribe,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=🎙's server half: one recording (16-bit PCM WAV, checked by its chunks) saved under the state folder first, then ElevenLabs Scribe turns it into text (scribe_v3 with no_verbatim by default, raw 16 kHz PCM, the key from dictation.json); its outcome is written beside the audio and the newest KEEP recordings stay. Refusals and provider failures come back as DictationError in plain words, carrying the saved recording's id; the key never leaves the config file.,
+#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, optional keyterms from dictation.json). Write the outcome beside the audio and keep the newest KEEP recordings. DictationError carries the saved recording's id, not the key.,
 # ]
 def transcribe(data: bytes, *, config_path: Path | None = None, state_dir: Path | None = None,
                opener=urllib.request.urlopen, clock=time.time) -> dict:
-    """One recording in, its words out: {text, provider, model, seconds, audioSeconds, saved}."""
+    """Save one recording and return its Scribe transcript, using any configured vocabulary hints."""
     wav = parse_wav(data)
     settings = load_config(config_path)
     state_dir = Path(state_dir or STATE_DIR)
