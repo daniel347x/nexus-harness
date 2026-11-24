@@ -399,7 +399,7 @@ const REFINE_STRUCTURE_MODE_PREAMBLE = [
   '- "emoji": generally leave emoji alone; they were almost certainly written by you in normal mode. Best effort, not a',
   '  hard rule: you may fix one that is clearly wrong, or add the emoji line he asked for if it is missing.',
   '- "fix": correct a short term an earlier cleanup clearly got wrong, now that the whole draft gives context (a misheard',
-  '  name, an Anchor Point ID or a symbol or file name written wrong): a few words at most, and only when you are confident.',
+  '  name, an Anchor Point ID or a symbol or file name written wrong), only when you are confident.',
   '  An Anchor Point ID still spelled out, or a symbol name still spoken out loud, is never a "fix": that is text that was',
   '  never refined, so it goes as a "refine" (below).',
   '- "refine": ONLY for text that, in your best judgment, clearly never got refined at all (typed by hand, or put in by',
@@ -412,8 +412,8 @@ const REFINE_STRUCTURE_MODE_PREAMBLE = [
   '  the sentence that holds it, refined, with the ID or the name written as it should be (unless he is quoting the',
   '  spelling itself as an example: leave that as it is).',
   'Outside "refine" and "fix", NEVER change his wording: no rephrasing, no added, removed or reordered words or sentences',
-  'outside headings. Every edit but a "refine" is checked in code, word for word (a "fix" for a few words), and dropped if',
-  'it fails. A few well-chosen edits are better than many; if the structure is already right, propose nothing.',
+  'outside headings. Every edit other than a "fix" or a "refine" is checked in code, word for word, and dropped if it',
+  'fails. A few well-chosen edits are better than many; if the structure is already right, propose nothing.',
 ].join('\n');
 
 const REFINE_STRUCTURE_DRAFT_PREAMBLE = [

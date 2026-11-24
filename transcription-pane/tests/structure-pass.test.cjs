@@ -41,7 +41,7 @@ const DRAFT = [
   'And the third thing is the menu under my thumb, which must never pick an item by itself.',
 ].join('\n');
 
-test('the wording guard: headings, splits, merges, formatting and emoji-only lines pass; capped fixes are fixes; any other change of words is refused', () => {
+test('the wording guard (structure edits only): headings, splits, merges, formatting and emoji-only lines pass; any change of words is "changed"', () => {
   const same = (a, b) => S.compare(a, b);
   assert.equal(same('The cache is read.', '## Caching\n\nThe cache is read.'), 'same', 'a heading added');
   assert.equal(same('# Old title\n\nThe cache is read.', 'The cache is read.'), 'same', 'a heading removed');
@@ -52,23 +52,23 @@ test('the wording guard: headings, splits, merges, formatting and emoji-only lin
   assert.equal(same('first thing\nsecond thing', '1. first thing\n2. second thing'), 'same', 'a numbered list');
   assert.equal(same('All done here.', 'All done here.\n\n🎉🚀'), 'same', 'an emoji-only line added');
   assert.equal(same('All done here.\n\n👍', 'All done here.\n\n✅'), 'same', 'an emoji line changed');
-  assert.equal(same('see ap k8 fsev now', 'see [ap:K8FSEV] now'), 'fix', 'a short term');
-  assert.equal(same('call phone refine here', 'call `phoneRefine` here'), 'fix');
-  assert.equal(same('The cache is read.', 'The cache is always read.'), 'fix', 'one added word is a fix, never "same"');
+  assert.equal(same('see ap k8 fsev now', 'see [ap:K8FSEV] now'), 'changed', 'a term written (Leg 17: same or changed only)');
+  assert.equal(same('call phone refine here', 'call `phoneRefine` here'), 'changed');
+  assert.equal(same('The cache is read.', 'The cache is always read.'), 'changed', 'one added word is never "same"');
   assert.equal(same('a b c d e f g', 'a h i j k l g'), 'changed', 'more than four words');
   assert.equal(same('The cache is read on every call. More text here.', '# The cache is read on every call\n\nMore text here.'), 'changed', 'his words moved into a heading');
-  assert.equal(same('The cache is read. More text here.', '# The cache is read\n\nMore text here.'), 'fix', 'four words moved are at most a capped fix, which plan() refuses for any op but fix');
-  assert.equal(same('one two three four', 'two one three four'), 'fix', 'a swap is a two-word fix at most');
+  assert.equal(same('The cache is read. More text here.', '# The cache is read\n\nMore text here.'), 'changed', 'four words moved into a heading');
+  assert.equal(same('one two three four', 'two one three four'), 'changed', 'a swap');
   assert.ok(S.emojiOnly('🎉 🚀 👍🏽') && S.emojiOnly('👨‍👩‍👧') && !S.emojiOnly('123') && !S.emojiOnly('Done 🎉') && !S.emojiOnly(''));
 });
 
-test('anchors and skips: exact or whitespace-tolerant, unique, long enough, inside the guard, non-overlapping, fixes capped', () => {
+test('anchors and skips: exact or whitespace-tolerant, unique, long enough, inside the guard, non-overlapping', () => {
   const ops = [
     { op: 'heading', find: 'The second thing is the keyboard button', replace: '## The keyboard\n\nThe second thing is the keyboard button' },
     { op: 'paragraph', find: 'every call.\n\nIt is.', replace: 'every call. It is.' },
     { op: 'paragraph', find: 'every   call.\n\nIt is', replace: 'every call. It is' },  // overlaps the merge above
     { op: 'format', find: 'thing', replace: '**thing**' },                              // too short
-    { op: 'format', find: 'the menu under my thumb, which', replace: 'the menu under my thumb which never' },  // words change, not a fix
+    { op: 'format', find: 'the menu under my thumb, which', replace: 'the menu under my thumb which never' },  // a structure edit that changes words
     { op: 'fix', find: 'which must never pick an item by itself', replace: 'which must never pick one by itself' },
     { op: 'heading', find: 'not in the draft at all here', replace: '## X\n\nnot in the draft at all here' },
   ];
@@ -79,10 +79,6 @@ test('anchors and skips: exact or whitespace-tolerant, unique, long enough, insi
   assert.equal(loose.edits.length, 1, 'a whitespace difference still finds the passage');
   const twice = S.plan(DRAFT + '\n\nThe second thing is the keyboard button, again.', [ops[0]]);
   assert.deepEqual(plain(twice.skipped.map(s => s.why)), ['not unique']);
-  const fixes = S.plan('alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa',
-    ['alpha bravo charlie delta', 'echo foxtrot golf hotel', 'india juliet kilo lima', 'mike november oscar papa']
-      .map(find => ({ op: 'fix', find, replace: find.replace(/^\w+/, 'X') })));
-  assert.equal(fixes.edits.length, 3, 'at most three fixes a pass');
   assert.equal(S.parseOps('Here you go:\n[{"op":"heading","find":"a","replace":"b"}, {"find":1}, {"op":"x","find":"c","replace":"d"}]').length, 2);
   assert.equal(S.parseOps('no list at all'), null);
   assert.deepEqual(plain(S.parseOps('[]')), []);
@@ -113,7 +109,7 @@ test('the refine op: a clearly unrefined passage (an AP-ID spelled out, a symbol
   // it); a quoted spelling stays; the prompt no longer says a refine is checked in code.
   assert.match(mode, /still spelled out, or a symbol name still spoken out loud, is never a "fix"/);
   assert.match(mode, /is a "refine" even in otherwise clean text/); assert.match(mode, /quoting the\s+spelling itself as an example/);
-  assert.match(mode, /Every edit but a "refine" is checked in code/); assert.doesNotMatch(mode, /a "refine" for keeping nearly all/);
+  assert.match(mode, /Every edit other than a "fix" or a "refine" is checked in code/); assert.doesNotMatch(mode, /a "refine" for keeping nearly all/);
   assert.match(fence, /always a "refine", never a "fix"/);
 });
 
@@ -141,11 +137,43 @@ test('a long refine edit and a short whole-draft refine both land (Leg 16: no ha
   const both = S.plan(two, [{ op: 'refine', find: RAW, replace: CLEAN }, { op: 'refine', find: RAW.replace('so um', 'and uh'), replace: CLEAN },
     { op: 'heading', find: 'This part is refined.', replace: '## Refined\n\nThis part is refined.' }]);
   assert.deepEqual(plain(both.edits.map(e => e.op)), ['heading', 'refine', 'refine']);
-  // Every other op keeps the strict guard: the same spelled handle as a heading, format, fix or paragraph is refused.
-  for (const op of ['heading', 'format', 'fix', 'paragraph'])
+  // A structure op keeps the strict guard: the same spelled handle as a heading, format, paragraph or emoji edit is refused.
+  for (const op of ['heading', 'format', 'paragraph', 'emoji'])
     assert.deepEqual(plain(S.plan(draft, [{ op, find: SPOKEN, replace: WRITTEN }]).skipped.map(s => s.why)), ['would change words'], op);
   assert.equal(S.refineCheck, undefined, 'the refine check is gone');
   for (const name of ['REFINE_KEEP', 'REFINE_NEW', 'REFINE_SHARE', 'REFINE_MIN_WORDS']) assert.equal(S[name], undefined, name + ' is gone');
+});
+
+// Leg 17 (Dan's ruling [ap:JBTWWI]): no fix cap; the strict word check only on heading, paragraph, format and emoji edits;
+// heading words count toward the anchor minimum.
+test('Leg 17: several fixes and a long one land in one pass; structure edits (words locked) and fix or refine edits (words free, unchecked) side by side; a top-heading retitle lands', () => {
+  const text = 'We use open code for the agents. The open code service runs in WSL. Restart open code with its script. ' +
+    'Open code reads its config at start. Then anchor point uniform papa yankee november seven six documents the phone file.';
+  const fixes = [['We use open code for', 'We use OpenCode for'], ['The open code service runs', 'The OpenCode service runs'],
+    ['Restart open code with its', 'Restart OpenCode with its'], ['Open code reads its config', 'OpenCode reads its config'],
+    ['anchor point uniform papa yankee november seven six documents', '[ap:UPYN76] documents']].map(([find, replace]) => ({ op: 'fix', find, replace }));
+  const all = S.plan(text, fixes);
+  assert.equal(all.edits.length, 5, 'five fixes in one pass (the cap was three)'); assert.deepEqual(plain(all.skipped), []);
+  assert.equal(S.apply(text, all.edits).text, 'We use OpenCode for the agents. The OpenCode service runs in WSL. Restart OpenCode with its script. ' +
+    'OpenCode reads its config at start. Then [ap:UPYN76] documents the phone file.', 'the long one (8 words to 1) too');
+  // One pass, both kinds: a heading keeps his words (checked), a fix and a refine change them (unchecked); a structure edit
+  // that changes words is still refused.
+  const draft = DRAFT + '\n\n' + SPOKEN;
+  const mixed = S.plan(draft, [
+    { op: 'heading', find: 'The second thing is the keyboard button', replace: '## The keyboard\n\nThe second thing is the keyboard button' },
+    { op: 'fix', find: 'which must never pick an item by itself', replace: 'which must never, ever pick an item on its own' },
+    { op: 'refine', find: SPOKEN, replace: WRITTEN },
+    { op: 'format', find: 'whether it is read on every call', replace: 'whether it is **always** read' }]);
+  assert.deepEqual(plain(mixed.edits.map(e => e.op)), ['heading', 'fix', 'refine']);
+  assert.deepEqual(plain(mixed.skipped.map(s => s.op + ': ' + s.why)), ['format: would change words']);
+  assert.equal(S.plan(draft, [{ op: 'fix', find: SPOKEN, replace: WRITTEN }]).edits.length, 1, 'a spelled pair lands as a fix too');
+  // A retitle of the top heading, the heading line alone: its words count toward the anchor (it was "anchor too short").
+  const titled = '# Dictation by chunks and the cache\n\n' + DRAFT.split('\n').slice(2).join('\n');
+  const retitle = S.plan(titled, [{ op: 'heading', find: '# Dictation by chunks and the cache', replace: '# 🎙 The cache, the keyboard and the menu' }]);
+  assert.deepEqual(plain(retitle.edits.map(e => e.op)), ['heading']);
+  assert.ok(S.apply(titled, retitle.edits).text.startsWith('# 🎙 The cache, the keyboard and the menu\n\n'));
+  assert.equal(S.compare('a b c', 'a b d'), 'changed'); assert.equal(S.compare('a b c', '## T\n\na b c'), 'same');
+  for (const name of ['FIX_MAX_WORDS', 'MAX_FIXES']) assert.equal(S[name], undefined, name + ' is gone');
 });
 
 test('applied to a draft that grew and changed after the pass read it: untouched passages take their edits, the caret follows, his edit makes its op miss, new chunks are left alone', () => {

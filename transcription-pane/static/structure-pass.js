@@ -8,15 +8,15 @@
 // final fence (refine-defaults.js REFINE_STRUCTURE_*; opcRefineCore.buildRequest assembles it, unchanged). The model
 // answers a JSON array of operations, each {op, find, replace}: `find` an exact passage of the draft, `replace` that
 // passage restructured. In code, before anything is applied, every operation must pass:
-//   - the anchor: `find` (at least MIN_FIND_WORDS words) occurs exactly once in the live draft (whitespace-tolerant), and
-//     does not overlap an operation already taken;
-//   - the wording guard: the words of the passage before and after are identical, ignoring heading lines, emoji-only
-//     lines, line breaks, list markers, Markdown marks, punctuation and case; only an op 'fix' may change one span of at
-//     most FIX_MAX_WORDS words each way (at most MAX_FIXES per pass): a misheard AP-ID or symbol name;
-//   - an op 'refine' (Leg 11, Dan: text that clearly never went through a cleanup, its AP-IDs spelled out, symbol names
-//     spoken, one big paragraph, obvious tics) cleans a whole passage as normal mode would: anchored like every op, and not
-//     word-checked (Leg 16, Dan's ruling [ap:VUAH3Z]: its guard is the prompt's rules, as for the chunk Refine). Every other
-//     op keeps the strict guard.
+//   - the anchor: `find` (at least MIN_FIND_WORDS words, heading lines included) occurs exactly once in the live draft
+//     (whitespace-tolerant), and does not overlap an operation already taken;
+//   - the wording guard, for the structure ops only (heading, paragraph, format, emoji: Dan's ruling [ap:I6TF1F]): the
+//     words of the passage before and after are identical, ignoring heading lines, emoji-only lines, line breaks, list
+//     markers, Markdown marks, punctuation and case.
+// An op 'fix' (a term an earlier cleanup got wrong, in refined text) and an op 'refine' (Leg 11, Dan: text that clearly
+// never went through a cleanup, its AP-IDs spelled out, symbol names spoken, one big paragraph, obvious tics, cleaned whole
+// as normal mode would) may change his words, with no word check and no cap (Legs 16 and 17, Dan's rulings [ap:VUAH3Z],
+// [ap:JBTWWI]): their guard is the prompt's rules, as for the chunk Refine. One pass may make both kinds side by side.
 // Anything else is skipped and counted. Applied edits keep the caret; one ↶ restores the text from before the last pass
 // (chunks appended since are kept). The gate is the wait before a Send that this lane's passes cause, with Send now and
 // ✕ Cancel send (Leg 8).
@@ -24,8 +24,7 @@
   'use strict';
   const MIN_FIND_WORDS = 4;             // an anchor shorter than this is too likely to be ambiguous or to drift
   const MAX_OPS = 16;                   // a pass applies at most this many operations
-  const FIX_MAX_WORDS = 4, MAX_FIXES = 3;
-  const IDLE_MS = 9000;                 // a pass starts this long after the last chunk or Refine landed
+  const IDLE_MS = 9000;                // a pass starts this long after the last chunk or Refine landed
   const MIN_NEW = 250;                  // and only with this many characters of new settled text since the last pass
   const MAX_PASSES = 10;                // idle passes per draft (the final pass is never refused by it)
   const POLL_MS = 300;                  // how often a returned pass checks whether the chunk lane is idle again
@@ -46,15 +45,15 @@
       .map(line => line.replace(/^\s*(?:>\s*)*(?:[-*+]|\d{1,3}[.)])\s+/, ' '));
     return kept.join(' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
   }
-  // 'same' | 'fix' (one span of at most FIX_MAX_WORDS words changed each way) | 'changed'
+  // 'same' (his words unchanged) | 'changed'
   function compare(before, after) {
     const a = words(before), b = words(after);
-    let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
-    let j = 0; while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
-    const removed = a.length - i - j, added = b.length - i - j;
-    if (!removed && !added) return 'same';
-    return removed <= FIX_MAX_WORDS && added <= FIX_MAX_WORDS ? 'fix' : 'changed';
+    return a.length === b.length && a.every((w, i) => w === b[i]) ? 'same' : 'changed';
   }
+  // The words an anchor counts (Leg 17): heading lines included, so a retitle of a lone heading line is long enough.
+  const anchorWords = text => (String(text ?? '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).length;
+  // The structure ops: they keep his words exactly. A 'fix' or a 'refine' may change them (no word check).
+  const STRUCTURE = new Set(['heading', 'paragraph', 'format', 'emoji']);
 
   // ---- The model's answer
   function parseOps(text) {
@@ -79,22 +78,17 @@
     return { why: loose.length ? 'not unique' : 'passage changed' };
   }
 
-  // Which operations can apply to `text` now: anchored, guarded, non-overlapping, within the settled `limit`. A 'refine' is
-  // anchored and placed like every op but not word-checked (Leg 16, Dan's ruling [ap:VUAH3Z]); every other op keeps the
-  // strict guard (Dan's ruling [ap:I6TF1F]): his words unchanged, a 'fix' for a few of them, MAX_FIXES a pass.
+  // Which operations can apply to `text` now: anchored, guarded, non-overlapping, within the settled `limit`. Every op is
+  // anchored and placed alike; a structure op (heading, paragraph, format, emoji) must keep his words exactly (Dan's
+  // ruling [ap:I6TF1F]), while a 'fix' or a 'refine' may change them, unchecked and uncapped (Dan's rulings [ap:VUAH3Z],
+  // [ap:JBTWWI]).
   function plan(text, ops, limit = text.length) {
     const edits = [], skipped = [];
-    let fixes = 0;
     for (const o of ops || []) {
-      if (words(o.find).length < MIN_FIND_WORDS) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
+      if (anchorWords(o.find) < MIN_FIND_WORDS) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
       const at = locate(text, o.find, limit);
       if (at.why) { skipped.push({ ...o, why: at.why }); continue; }
-      if (o.op !== 'refine') {
-        const verdict = compare(text.slice(at.start, at.end), o.replace);
-        if (verdict === 'changed' || (verdict === 'fix' && (o.op !== 'fix' || ++fixes > MAX_FIXES))) {
-          skipped.push({ ...o, why: 'would change words' }); continue;
-        }
-      }
+      if (STRUCTURE.has(o.op) && compare(text.slice(at.start, at.end), o.replace) !== 'same') { skipped.push({ ...o, why: 'would change words' }); continue; }
       if (edits.some(e => at.start < e.end && e.start < at.end)) { skipped.push({ ...o, why: 'overlaps another' }); continue; }
       edits.push({ op: o.op, start: at.start, end: at.end, before: text.slice(at.start, at.end), after: o.replace });
     }
@@ -148,7 +142,7 @@
   //   id=opc-pane@opcStructure.lane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored edits (plan/apply: every op but a refine wording-guarded) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
+  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored edits (plan/apply: a structure edit wording-guarded, a fix or refine not) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
   // ]
   function lane(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
@@ -314,5 +308,5 @@
   }
 
   globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,
-    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS, GUARD_MS });
+    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, MIN_FIND_WORDS, GUARD_MS });
 })();
