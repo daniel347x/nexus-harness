@@ -49,6 +49,12 @@ def _github_main() -> str:
     return r.stdout.strip() or r.stderr.strip()
 
 
+# @beacon[
+#   id=oc-replay-box@prove.negative_tests,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=The box negative tests, each a command in the agent own bubblewrap view: GitHub, live services, Dan hosts, the stub, the repository, credentials, the environment.,
+# ]
 def negative_tests(run: box.Run, in_box) -> list[dict]:
     """Run inside the box (inside.py, probe mode): each test is a command in the agent's own bubblewrap view."""
     cut = "2026-11-24T16:42:19Z"

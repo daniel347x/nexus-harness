@@ -464,6 +464,12 @@ STEPS = {"session": build_session, "repo": build_repo, "dictation": build_dictat
          "home": build_home, "secrets": build_secrets, "stub": build_stub, "claude": build_claude}
 
 
+# @beacon[
+#   id=oc-replay-box@kit.main,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=Builds or rechecks the replay kit: the worker session cut before #54, the repository rewound to 16:42:19 UTC with later objects pruned, file and config copies hash-checked against bc8638d9, the refresh-blocked credential, the daemon captures, the Conductor base.,
+# ]
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="box.sh kit")
     ap.add_argument("verb", choices=("build", "check"))

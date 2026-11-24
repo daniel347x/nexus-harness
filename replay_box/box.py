@@ -72,6 +72,12 @@ def git(*args, cwd=None) -> str:
     return r.stdout
 
 
+# @beacon[
+#   id=oc-replay-box@box.prepare,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=Fills one run folder from the kit (home, primary checkout on main at the cut, the box remote, scratch copies); launch() then starts inside.py under pasta.,
+# ]
 def prepare(name: str, *, claude: bool = False) -> Run:
     """Fill a fresh run folder from the kit. Nothing here touches a live path except as a read-only source."""
     run = Run(name)
@@ -118,6 +124,9 @@ def bwrap(run: Run, argv: list[str], env: dict[str, str]) -> list[str]:
          "--bind", str(run.home), str(AGENT_HOME)]
     if Path("/opt").exists():
         b += ["--ro-bind", "/opt", "/opt"]
+    resolv = os.path.realpath("/etc/resolv.conf")     # WSL: a symlink to /mnt/wsl/resolv.conf
+    if resolv != "/etc/resolv.conf":
+        b += ["--ro-bind", resolv, resolv]
     for rel in RO_HOME:
         if (HOME / rel).exists():
             b += ["--ro-bind", str(HOME / rel), str(AGENT_HOME / rel)]

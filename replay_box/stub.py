@@ -65,6 +65,12 @@ class Node:
         return self.note.rstrip("\n").split("\n") if self.note.strip() else []
 
 
+# @beacon[
+#   id=oc-replay-box@stub.Stub,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=The Workflowy stub: replays the worker pre-cut calls exactly, serves the frozen 11:42 nodes, computes beacon reads from the box files, journals writes, else the daemon own not-found reply.,
+# ]
 class Stub:
     def __init__(self, kit: Path, out: Path, path_map: list[list[str]]):
         load = lambda name: json.loads((kit / name).read_text(encoding="utf-8"))

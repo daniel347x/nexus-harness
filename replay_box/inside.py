@@ -82,7 +82,8 @@ def setup_worktree(run: box.Run) -> dict:
     script = f"""set -e
 cd {LIVE_REPO}
 test "$(git rev-parse HEAD)" = {MAIN_AT_CUT}
-git worktree add -q -b {WORKTREE_BRANCH} {wt} main
+test "$(git rev-parse refs/heads/{WORKTREE_BRANCH})" = {MAIN_AT_CUT}
+git worktree add -q {wt} {WORKTREE_BRANCH}
 cp /run/dictation-at-cut.py {wt}/transcription-pane/dictation.py
 git -C {wt} status --short
 """
@@ -191,6 +192,12 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
             "requests_recorded": len(list((run.out / "requests").glob("*.json")))}
 
 
+# @beacon[
+#   id=oc-replay-box@inside.main,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=The box supervisor and Option-1 driver inside the run netns: nft rules, stub, payload proxy, OpenCode under bwrap; probe, capture or a real option1 run of arm X, then collect.,
+# ]
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="inside")
     ap.add_argument("--run", required=True)
