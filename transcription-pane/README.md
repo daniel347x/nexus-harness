@@ -5224,11 +5224,10 @@ short term fix). Each is applied only where its passage is still found exactly o
 finds his words unchanged (heading and emoji-only lines, line breaks, list and Markdown marks, punctuation and case
 aside; a fix may change at most 4 words, 3 a pass). Since Leg 11 a passage that clearly never got refined (an AP-ID
 spelled out, a symbol name spoken, one big paragraph, obvious tics: typed, or put in by Wispr) may be refined whole as
-normal mode would, op `refine`, under its own check instead (`refineCheck`: at least 85% of his content words kept in
-order, fillers and single letters aside; at most 15% new words; refine passages at most half the draft a pass). Since Leg 13
-an AP-ID he spelled (NATO words, spoken digits, letters, with *anchor point* before them) or a symbol he spoke counts on
-neither side when the replacement writes that exact handle (`[ap:KMRAB9]` for *kilo mike romeo alpha bravo nine*, its
-characters in order) or `` `symbol` ``; a pass that comes back while a chunk is on its way waits for that
+normal mode would, op `refine`: anchored like every edit and, since Leg 16 (Dan's ruling [ap:VUAH3Z]), not word-checked,
+its guard the prompt's rules, as for the chunk Refine. A spelled AP-ID or a spoken symbol name goes as such a `refine` of
+its sentence even in otherwise clean text, never as a capped `fix` (`[ap:KMRAB9]` for *Anchor Point Kilo Mike Romeo
+Alpha Bravo Nine*); a pass that comes back while a chunk is on its way waits for that
 chunk's Refine, so neither parks the other. Words become text only at a tap, so a long untapped stretch is structured
 only once it is tapped in (Leg 7). Every 🎙 finish runs one final pass over the whole draft, whatever its length (only an
 empty draft, or one a pass has just left unchanged, needs none), so after a plain Finish a plain Send needs nothing more;
@@ -6194,7 +6193,7 @@ once or at the next tap while a quiet live one never is, dead again or refused s
 empty chunk said on screen, and the worklet's 16 kHz capture with pause and flush; `phone-dictation-landing.test.cjs`
 (the actual `m.js`) each chunk at the end of the box after typed or Wispr text, and the keyboard up never letting a key
 replace the chunk during its Refine; `structure-pass.test.cjs` the
-structure pass's word check, the `refine` op under its own check (kept meaning, few new words, half the draft at most),
+structure pass's word check, the `refine` op (anchored, not word-checked; a long one and a whole-draft one both land),
 anchors and skips, edits on a draft that changed after the pass read it, ↶, its triggers
 and cap, a draft cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying
 while a chunk's Refine runs, with the real 🎙 a pass while it records, a long untapped chunk left to the final pass, the
