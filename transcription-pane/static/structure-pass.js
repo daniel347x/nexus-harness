@@ -347,7 +347,7 @@
       return true;
     }
     return { dictated, send: sendDraft, chunks, cancel, pending: () => { const w = entry(); return w ? { id: w.id, phase: w.phase } : null; },
-      waiting: () => [...waits.values()].some(w => w.phase === 'structure') };
+      waitingOn: id => waits.has(id), waiting: () => [...waits.values()].some(w => w.phase === 'structure') };
   }
 
   globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,

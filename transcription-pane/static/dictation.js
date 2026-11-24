@@ -42,7 +42,8 @@
 // and the big button's face, which follows the recording now in progress, else the most recent finish still draining.
 // So Dan may tap ＋ and start the next turn's recording while the previous turn's last chunks, final structure pass and
 // Send still run on the draft they began on. options.began(id)/options.ended(id) let the page hold that draft against a
-// sweep while its words are in flight (m.js: drafts.hold/unhold).
+// sweep while its words are in flight (m.js: drafts.hold/unhold). The busy pill itself stays frozen: options.busyDraft(id)
+// (m.js: its own drain, or its gate wait) makes a tap on 🎙 refuse with a word to say so — ＋ opens a fresh pill to record.
 //
 // The big button is the recording's sign: red (⏸) while it records, a small count of chunks still on their way, amber
 // (…) while a finish waits for them, ↻ when a chunk's words did not come back after three tries (the chunk is kept and
@@ -85,7 +86,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 on the phone's text box, in chunks: the first tap on the big button opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings). Since Leg 8 the big button starts, then pauses (⏸: the chunk so far goes and the held microphone rests) and resumes (▶), with no press and hold (a long press is a tap). The button beside the box (options.pauseButton) is ⏎ while recording (a tap ends a chunk at the worklet's flush with no gap and keeps recording; its face shows the time since the last chunk) and 📤 while paused (a tap is Finish and send through options.send once every chunk is in and refined; a press and hold opens the finish menu: Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item); ⌨ (options.keyboardButton) shows there otherwise. Each chunk posts as one WAV to /api/dictation at once (three retries) and reaches the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). A Finish and send waiting for its last chunks reports options.pending(id, on); cancelSend(id) turns THAT recording's finish into a plain Finish (nothing sent; the chunks still land; without an id, the oldest waiting finish). Every finish that sends nothing (Finish, a cancelled send, a Finish and send stopped by an unapplied chunk Refine or no words, an automatic stop) ends in options.finished (m.js: the final structure pass). Each finished recording owns its drain (its draft id, its queue share, its cancel) and completes it on its own when none of its chunks is on its way any more, so several turns may finish at once and each sends exactly once; the big button shows the state (idle · starting · recording red ⏸ with a count of this recording's chunks on their way · paused ▶ · finishing … (a tap starts the next turn's recording while the old turn drains) · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The held microphone is released on a hidden page, another text box's focus or IDLE_MS (an hour) idle. A dead stream (its track muted or ended: another app such as Wispr's keyboard took the microphone; or DEAD_MS of EXACT digital zeros, never a low level) is replaced, at once while recording (reconnect: a new getUserMedia into the same capture node, the recording carries on, Dan is told) and inside the next tap otherwise; a healthy one is never re-taken (iOS mutes or ends a live track on a second request); dead again before any sound, or refused, the recording stops deaf ("🎙 isn't hearing you: tap 🎙 to reconnect", the big button marked until the next tap). A chunk whose words come back empty says so in the status line, its recording kept on the pane server. The screen is held awake while recording (options.awake). No press takes the draft's focus.,
+  //   comment=🎙 on the phone's text box, in chunks: the first tap on the big button opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings). Since Leg 8 the big button starts, then pauses (⏸: the chunk so far goes and the held microphone rests) and resumes (▶), with no press and hold (a long press is a tap). The button beside the box (options.pauseButton) is ⏎ while recording (a tap ends a chunk at the worklet's flush with no gap and keeps recording; its face shows the time since the last chunk) and 📤 while paused (a tap is Finish and send through options.send once every chunk is in and refined; a press and hold opens the finish menu: Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item); ⌨ (options.keyboardButton) shows there otherwise. Each chunk posts as one WAV to /api/dictation at once (three retries) and reaches the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). A Finish and send waiting for its last chunks reports options.pending(id, on); cancelSend(id) turns THAT recording's finish into a plain Finish (nothing sent; the chunks still land; without an id, the oldest waiting finish). Every finish that sends nothing (Finish, a cancelled send, a Finish and send stopped by an unapplied chunk Refine or no words, an automatic stop) ends in options.finished (m.js: the final structure pass). Each finished recording owns its drain (its draft id, its queue share, its cancel) and completes it on its own when none of its chunks is on its way any more, so several turns may finish at once and each sends exactly once; a tap on 🎙 while the SHOWN draft's turn is still finishing (its own drain, or its gate wait: options.busyDraft) refuses with a status word — the busy pill stays frozen, ＋ opens a fresh pill — and the big button shows the state (idle · starting · recording red ⏸ with a count of this recording's chunks on their way · paused ▶ · finishing … (a tap starts the next turn's recording while the old turn drains) · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The held microphone is released on a hidden page, another text box's focus or IDLE_MS (an hour) idle. A dead stream (its track muted or ended: another app such as Wispr's keyboard took the microphone; or DEAD_MS of EXACT digital zeros, never a low level) is replaced, at once while recording (reconnect: a new getUserMedia into the same capture node, the recording carries on, Dan is told) and inside the next tap otherwise; a healthy one is never re-taken (iOS mutes or ends a live track on a second request); dead again before any sound, or refused, the recording stops deaf ("🎙 isn't hearing you: tap 🎙 to reconnect", the big button marked until the next tap). A chunk whose words come back empty says so in the status line, its recording kept on the pane server. The screen is held awake while recording (options.awake). No press takes the draft's focus.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -254,8 +255,15 @@
     }
 
     async function start() {
+      // The busy pill stays frozen (Leg 18): a recording never begins on a draft whose turn is still finishing — its
+      // own drain (a finish, send or plain) or its gate wait. ＋ opens a fresh pill to record at once.
+      const target = draftId();
+      if (options.busyDraft?.(target)) {
+        say('🎙 This turn is still sending: tap ＋ for a fresh pill (✕ cancels the send).', false);
+        return;
+      }
       deafened = false; state = 'starting'; paint();
-      const r = { id: draftId(), chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
+      const r = { id: target, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
       rec = r;
       try { options.began?.(r.id); } catch (_) {}  // m.js: the draft this recording targets is not empty for a sweep
       let m = mic, retook = null;
@@ -534,6 +542,7 @@
     });
     paint();
     return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, sending: () => finishes.some(f => f.send),
+      draining: id => finishes.some(f => f.recording.id === id),
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }
 

@@ -5117,7 +5117,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       phoneApplyOcReceipt(result);
       notice('First message '+(ocApi.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · checking this operation only, never resent'));
     } catch (e) { if (state.sending === flight) openingNotSent(sid,text,e.message); }
-    finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
+    finally { if (state.sending === flight) { state.sending=false; wakeSendWaiters(); } renderState(); renderJournals(); }
     } finally { if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); }
   }
   function closeRefineView() {
@@ -6268,6 +6268,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
       deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
       began:id=>drafts?.hold(id),ended:id=>drafts?.unhold(id),
+      busyDraft:id=>!!(dictation && dictation.draining(id)) || !!sendGate?.waitingOn(id),
       ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       pauseButton:$('mic-pause'),keyboardButton:$('kbd')});
     else if ($('mic')) $('mic').hidden=true;

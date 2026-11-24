@@ -91,6 +91,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     send: id => { log.sends.push({ id, at: clock }); },
     pending: (id, on) => log.pending.push([id, on]), finished: id => log.finished.push(id),
     awake: () => { log.awake++; return () => { log.released++; }; }, ownBox: node => node === r.box,
+    busyDraft: id => !!(r.busy && r.busy(id)),
     timers: timerApi, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
     fetch: (url, init) => {
       log.fetches.push({ url, init, at: clock });
@@ -549,4 +550,35 @@ test('Leg 18 · cancelSend(id) cancels only that turn\'s finish while another re
   assert.ok(!pending || pending === '1', 'never A\'s draining chunks on B\'s face');
   await r.stop(); await r.advance(1500);
   assert.deepEqual(r.log.sends.map(s => s.id), ['b1']);
+});
+
+test('Leg 18 · 🎙 never records into the busy pill: a tap while its turn still finishing (its drain, or its gate wait) refuses with a word; ＋\'s fresh pill records at once', async () => {
+  const r = rig({ deliverMs: 300 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.side(); r.talk(16000); await r.stop(); await settle();
+  assert.equal(r.recorder.state(), 'finishing');
+  assert.equal(r.recorder.draining('a1'), true, 'the module reports the drain by draft id');
+  assert.equal(r.recorder.draining('b1'), false);
+  r.busy = id => r.recorder.draining(id);                 // as m.js wires it: its own drain, or its gate wait
+  const gums=r.log.gum;
+  await r.tap();                                          // 🎙 on the busy pill, no ＋ first
+  assert.equal(r.recorder.state(), 'finishing', 'the busy pill stays frozen');
+  assert.equal(r.log.gum, gums, 'no microphone was opened');
+  assert.match(r.log.notes.at(-1).text, /This turn is still sending: tap ＋ for a fresh pill/, 'the refusal says what to do');
+  r.draft = 'b1';                                         // ＋: the fresh pill
+  await r.tap();
+  assert.equal(r.recorder.state(), 'recording', 'the fresh pill records at once');
+  await r.advance(2000);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['a1'], 'the old turn still sent itself, once');
+  // The gate-wait phase (the recorder idle, the Send waiting on its final pass) refuses on the same pill.
+  const q = rig({ deliverMs: 100 });
+  q.draft = 'a1'; await q.tap(); q.node().say({ rate: 16000 });
+  q.talk(16000); await q.stop(); await q.advance(600);    // its Send is away
+  q.busy = id => id === 'a1';                             // m.js: draining(id) || sendGate.waitingOn(id)
+  await q.tap();
+  assert.notEqual(q.recorder.state(), 'recording', 'a waiting Send freezes 🎙 on that pill too');
+  assert.match(q.log.notes.at(-1).text, /This turn is still sending/);
+  q.busy = null;                                          // the wait is over (sent, or ✕ cancelled)
+  await q.tap();
+  assert.equal(q.recorder.state(), 'recording', 'once done, 🎙 works on that pill again');
 });

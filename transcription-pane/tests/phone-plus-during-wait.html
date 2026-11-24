@@ -201,6 +201,33 @@
       check('3 · no page errors',fixture.errors.length===0,fixture.errors.join('; '));
       steps.push({stage:'3 done',sends:fixture.sends.map(s=>s.submitted)});
     }
+    { // 4 · 🎙 never records into the busy pill (both phases), and ＋'s fresh pill records at once
+      const p=await boot(),{w,d,el,api}=p;
+      const A=api.drafts().activeId();
+      const box=el('draft');box.value=openText;box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);
+      fixture.holdChunk=2;                                   // A's last chunk stays out: a long chunks phase
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A recording');
+      say(w,9000); await sleep(60);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);
+      say(w,9000); await sleep(60);
+      el('mic-pause').click(); await until(()=>el('mic').dataset.state==='finishing','A finishing');
+      el('mic').click(); await sleep(150);                   // 🎙 on the busy pill, no ＋ first
+      check('4 · the chunks phase: 🎙 on the busy pill refuses and says what to do',
+        el('mic').dataset.state==='finishing'&&/This turn is still sending: tap ＋ for a fresh pill/.test(el('status').textContent),el('status').textContent);
+      fixture.releaseChunk();                                // the drain ends; its Send waits on the final pass
+      await until(()=>fixture.refine.some(r=>r.structure),'A\'s final pass runs');
+      await sleep(100);
+      el('mic').click(); await sleep(150);                   // 🎙 on the same pill during the pass wait
+      check('4 · the pass wait: 🎙 on the busy pill still refuses',
+        el('mic').dataset.state!=='recording'&&/This turn is still sending/.test(el('status').textContent),el('mic').dataset.state+' | '+el('status').textContent);
+      d.querySelector('#m-drafts .dr-add').click(); await sleep(80);   // ＋: the fresh pill
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','the fresh pill records at once');
+      check('4 · ＋\'s fresh pill records at once while the old turn still waits',api.drafts().activeId()!==A);
+      await until(()=>fixture.sends.length===1,'the old turn sent itself once');
+      check('4 · the old turn sent exactly its own text once',fixture.sends[0].submitted===openText+'\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',
+        JSON.stringify(fixture.sends[0].submitted));
+      check('4 · no page errors',fixture.errors.length===0,fixture.errors.join('; '));
+    }
   }catch(e){checks.push({name:String(e.stack||e.message),passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,steps},null,1);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
