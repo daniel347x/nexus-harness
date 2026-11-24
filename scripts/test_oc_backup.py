@@ -662,6 +662,9 @@ def lenv(env, tmp_path, monkeypatch):
     db.execute("INSERT INTO kv VALUES ('printed', ?)", (f"an agent printed {s['credential']} here",))
     db.execute("INSERT INTO t(body) VALUES (?)", (f"and {s['service']} in a message",))
     db.commit()
+    host = env.dbs[4]  # a launch snapshot that copied the daemon's bearer token, long enough to overflow a page
+    host.execute("INSERT INTO t(body) VALUES (?)", ("x" * 4070 + f'"Authorization": "Bearer {s["broker"]}"' + "y" * 9000,))
+    host.commit()
     daemon = tmp_path / "winlocal" / "workflowy-mcp"
     write(daemon / "archive_folder.json", '{"archive_folder": "E:\\\\x"}')
     write(daemon / "broker_token", s["broker"] + "\n")
@@ -789,7 +792,13 @@ def test_the_library_set_carries_no_credential_and_lands_whole_under_new_names(l
                 ("credential", "account", "control_account", "account_state")] == [0, 0, 0, 0]
         assert copy.execute("SELECT count(*) FROM t").fetchone()[0] == 51, "only secrets were masked, no row lost"
     host = lenv.lib / "weekly/20261124T1025Z-weekly-host"
-    assert json.loads((host / "receipt.json").read_text())["items"]["F"]["clean"] is True
+    f = json.loads((host / "receipt.json").read_text())["items"]["F"]
+    assert f["scrubbed"] and f["clean"] and f["found"] == 0 and sum(f["found_before_scrub"]["sql"]["t"].values()) == 1
+    side_f = lenv.tmp / "f-from-library.sqlite3"
+    side_f.write_bytes(gzip.decompress((host / "F.sqlite3.gz").read_bytes()))
+    with sqlite3.connect(side_f) as copy:
+        assert copy.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert copy.execute("SELECT count(*) FROM t").fetchone()[0] == 121, "the scrub masked, it removed nothing"
     exports = json.loads((lenv.lib / "exports/20261124T1025Z-exports/receipt.json").read_text())["items"]["H"]
     assert exports["new"] == 2
     assert tree_fingerprint(*(lenv.library / n for n in ("history", "usage-db", "workflowy", "app-marks"))) == neighbours
@@ -1021,3 +1030,11 @@ def test_new_tier_and_set_names_are_only_the_tool_s_own():
     assert ob.LIBRARY_WEEKLY_RE.fullmatch("20261124T1025Z-weekly-host")
     for bad in ("history", "usage-db", "20261124T1025Z-library-x", "workflowy", "20261124T1025Z-weekly-other"):
         assert not ob.LIBRARY_DAILY_RE.fullmatch(bad) and not ob.LIBRARY_WEEKLY_RE.fullmatch(bad)
+
+
+def test_a_reference_an_example_or_an_e_mail_address_is_no_secret():
+    found = ob.SecretSet()
+    found.mine(json.dumps({"headers": {"Authorization": "Bearer {file:/mnt/c/x/broker_token}"},
+                           "api_key": "${API_KEY_FROM_ENV}", "token": "your-token-goes-here-please",
+                           "login": "someone@example.invalid", "password": "a-real-looking-secret-0012"}).encode(), "t")
+    assert list(found.values) == [b"a-real-looking-secret-0012"]

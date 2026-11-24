@@ -1609,6 +1609,9 @@ SECRET_KEY_RE = re.compile(r"(?i)(token|secret|password|passwd|api_?key|apikey|p
 TEXT_SECRET_RE = re.compile(rb"(?im)^[ \t]*[\w.-]*(?:token|secret|password|api_?key)[ \t]*[:=][ \t]*['\"]?"
                             rb"([^\s'\"]{16,})")
 PEM_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(.*?)-----END", re.S)
+# A reference or an example is no secret: OpenCode's "Bearer {file:…}" header, a plugin's "${API_KEY}".
+PLACEHOLDER_RE = re.compile(rb"\$\{|\{env:|\{file:|(?i:your[-_ ]|example|placeholder|changeme)|<[A-Za-z_ -]{3,}>"
+                            rb"|^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")  # an e-mail address is a name, not a secret
 MIN_SECRET = 16
 REDACTED = b"<redacted:oc-backup>"
 MINE_JSON_MAX = 4 << 20
@@ -1641,7 +1644,7 @@ class SecretSet:
         if not isinstance(value, bytes):
             return
         value = value.strip()
-        if len(value) < MIN_SECRET:
+        if len(value) < MIN_SECRET or PLACEHOLDER_RE.search(value):
             return
         self.values.setdefault(value, label)
         for scheme in (b"Bearer ", b"Basic ", b"bearer "):
@@ -1771,33 +1774,46 @@ def scan_files(paths, needles, workers=8, gz=True):
 
 
 def _sqlite_scan_job(job):
-    path, table, columns, lo, hi, needles = job
+    path, table, columns, lo, hi, needles, want_rows = job
     con = sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
     con.text_factory = bytes
-    counts, batch, size = {}, [], 0
+    counts, hits, rows, size = {}, {}, [], 0
     cols = ", ".join(f'"{c}"' for c in columns)
-    sql = f'SELECT {cols} FROM "{table}"' + (" WHERE rowid BETWEEN ? AND ?" if lo is not None else "")
+    rowid = "rowid, " if lo is not None else "NULL, "
+    sql = f'SELECT {rowid}{cols} FROM "{table}"' + (" WHERE rowid BETWEEN ? AND ?" if lo is not None else "")
+
+    def flush():
+        found = _count_chunk(b"\0".join(v for r in rows for v in r[1:] if isinstance(v, bytes)), b"", needles)
+        _add_counts(counts, found)
+        if found and want_rows:  # a rare batch with a hit: which rows and columns, for the scrub's UPDATE
+            present = [(i, n) for i, (n, label) in enumerate(needles) if label in found]
+            for row in rows:
+                for column, value in zip(columns, row[1:]):
+                    if isinstance(value, bytes):
+                        for index, needle in present:
+                            if needle in value:
+                                hits.setdefault(f"{column}\0{index}", []).append(row[0])
+
     try:
         for row in con.execute(sql, (lo, hi) if lo is not None else ()):
-            for value in row:
-                if isinstance(value, bytes):
-                    batch.append(value)
-                    size += len(value)
+            rows.append(row)
+            size += sum(len(v) for v in row[1:] if isinstance(v, bytes))
             if size >= 32 << 20:
-                _add_counts(counts, _count_chunk(b"\0".join(batch), b"", needles))
-                batch, size = [], 0
-        if batch:
-            _add_counts(counts, _count_chunk(b"\0".join(batch), b"", needles))
+                flush()
+                rows, size = [], 0
+        if rows:
+            flush()
     finally:
         con.close()
-    return table, counts
+    return table, counts, hits
 
 
-def sqlite_secret_counts(path, needles, workers=8):
+def sqlite_secret_counts(path, needles, workers=8, rows=False):
     """Every TEXT and BLOB value of every table read through SQLite (a value split across overflow pages is whole
-    here) and searched for every known value: {table: {label: n}}; tables are split by rowid across workers."""
+    here) and searched for every known value: {table: {label: n}}; tables are split by rowid across workers.
+    rows=True also returns where: {table: {"column\\0needle index": [rowid, …]}}."""
     if not needles:
-        return {}
+        return ({}, {}) if rows else {}
     con = sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
     jobs = []
     try:
@@ -1806,23 +1822,25 @@ def sqlite_secret_counts(path, needles, workers=8):
             if not columns:
                 continue
             if "without rowid" in (sql or "").lower():
-                jobs.append((str(path), table, columns, None, None, needles))
+                jobs.append((str(path), table, columns, None, None, needles, rows))
                 continue
             lo, hi = con.execute(f'SELECT min(rowid), max(rowid) FROM "{table}"').fetchone()
             if lo is None:
                 continue
             parts = max(1, min(workers, (hi - lo) // 20000 + 1))
             step = (hi - lo) // parts + 1
-            jobs += [(str(path), table, columns, lo + i * step, min(hi, lo + (i + 1) * step - 1), needles)
+            jobs += [(str(path), table, columns, lo + i * step, min(hi, lo + (i + 1) * step - 1), needles, rows)
                      for i in range(parts)]
     finally:
         con.close()
-    out = {}
+    out, where = {}, {}
     with _pool(workers) as pool:
-        for table, counts in pool.map(_sqlite_scan_job, jobs):
+        for table, counts, hits in pool.map(_sqlite_scan_job, jobs):
             if counts:
                 _add_counts(out.setdefault(table, {}), counts)
-    return out
+            for key, rowids in hits.items():
+                where.setdefault(table, {}).setdefault(key, []).extend(rowids)
+    return (out, where) if rows else out
 
 
 def _omitted(name, patterns):
@@ -2056,13 +2074,15 @@ def _drop_staged(paths, cfg, zone):
 #   id=backup@library_scrub_sqlite,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=B for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, OpenCode's four credential tables emptied (schema kept, so a restored database opens and asks for logins again), every known value left in any TEXT column masked by UPDATE, then VACUUM INTO a fresh file (no free pages, no residue), quick_check, and both checks: every value read through SQLite and every raw byte searched, each count zero, before it is compressed; with library_credentials clear the packed copy goes in as it is.,
+#   comment=B (and F when its check finds a value) for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, OpenCode's four credential tables emptied (schema kept, so a restored database opens and asks for logins again), every known value found by the SQLite-level search masked by UPDATE in exactly the rows that hold it, then VACUUM INTO a fresh file (no free pages, no residue; the disk must hold it), quick_check, and both checks again: every value read through SQLite and every raw byte searched, each count zero, before it is compressed; with library_credentials clear the packed copy goes in as it is.,
 # ]
 def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
-    """Scrub the staged copy of B into out_dir/B.sqlite3.gz; return the item record."""
+    """Scrub the staged copy of a database into out_dir/GROUP.sqlite3.gz; return the item record."""
     lib = cfg["groups"][group].get("library") or {}
     item = {"status": "ok", "emptied": {}, "masked": {}}
     vacuumed = zl["stage"].container / f"{group}-{os.getpid()}-{secrets_token()}.sqlite3"
+    needles = secrets.needles()
+    started = time.monotonic()
     try:
         con = sqlite3.connect(staged)
         try:
@@ -2072,36 +2092,40 @@ def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
                 if table in names:
                     item["emptied"][table] = con.execute(f'DELETE FROM "{table}"').rowcount
             con.commit()
-            hits = sqlite_secret_counts(staged, secrets.needles(), workers)
-            for table in hits:
-                columns = [(r[1], (r[2] or "").upper()) for r in con.execute(f'PRAGMA table_info("{table}")')]
-                for needle, label in secrets.needles():
-                    for column, kind in columns:
-                        where = f'instr(CAST("{column}" AS BLOB), ?) > 0'
-                        if not con.execute(f'SELECT count(*) FROM "{table}" WHERE {where}', (needle,)).fetchone()[0]:
-                            continue
-                        if "BLOB" in kind:
-                            raise SnapshotError(f"{group}: a known secret sits in BLOB column {table}.{column}")
-                        text = needle.decode("utf-8")
-                        mask = (REDACTED + b"#" * len(needle))[:len(needle)].decode()
-                        changed = con.execute(f'UPDATE "{table}" SET "{column}" = replace("{column}", ?, ?) '
-                                              f'WHERE {where}', (text, mask, needle)).rowcount
-                        item["masked"][f"{table}.{column}:{label}"] = changed
+            _, where = sqlite_secret_counts(staged, needles, workers, rows=True)
+            for table, places in where.items():
+                for key, rowids in places.items():
+                    column, index = key.split("\0")
+                    needle, label = needles[int(index)]
+                    if None in rowids:
+                        raise SnapshotError(f"{group}: a known secret sits in {table}, which has no rowid to mask it by")
+                    mask = (REDACTED + b"#" * len(needle))[:len(needle)].decode()
+                    con.executemany(f'UPDATE "{table}" SET "{column}" = replace("{column}", ?, ?) WHERE rowid = ?',
+                                    [(needle.decode("utf-8"), mask, r) for r in sorted(set(rowids))])
+                    item["masked"][f"{table}.{column}:{label}"] = len(set(rowids))
             con.commit()
+            item["scrub_seconds"] = round(time.monotonic() - started, 1)
+            usage = os.statvfs(zl["stage"].container)
+            need = os.path.getsize(staged) + int(cfg.get("stage_reserve_bytes", 8 << 30))
+            if usage.f_bavail * usage.f_frsize < need:
+                raise NoRoomError(f"{group}: VACUUM INTO needs {need / 1e9:.1f} GB free in {zl['stage'].container}")
             con.execute("VACUUM INTO ?", (str(vacuumed),))
+            item["vacuum_seconds"] = round(time.monotonic() - started - item["scrub_seconds"], 1)
         finally:
             con.close()
         with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(vacuumed))}?mode=ro", uri=True)) as db:
             item["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
         if item["quick_check"] != "ok":
             raise SnapshotError(f"{group}: quick_check on the scrubbed copy says {item['quick_check']!r}")
-        item["check_sql"] = sqlite_secret_counts(vacuumed, secrets.needles(), workers)
-        item["check_raw"] = scan_files([vacuumed], secrets.needles(), workers, gz=False)[vacuumed.name]
+        item["check_sql"] = sqlite_secret_counts(vacuumed, needles, workers)
+        item["check_raw"] = scan_files([vacuumed], needles, workers, gz=False)[vacuumed.name]
         if item["check_sql"] or item["check_raw"]:
             raise SnapshotError(f"{group}: known secret values remain after the scrub: "
                                 f"{sum(sum(c.values()) for c in item['check_sql'].values()) + sum(item['check_raw'].values())}")
+        item.update(clean=True, found=0)  # every value and every raw byte of the file compressed below
         item["bytes"] = os.path.getsize(vacuumed)
         item["packed"] = [gzip_file(vacuumed, out_dir / f"{group}.sqlite3.gz", cfg["groups"][group].get("level", 6), cfg)]
+        item["seconds_to_pack"] = round(time.monotonic() - started, 1)
     finally:
         _drop_staged([vacuumed], cfg, zl["stage"])
     return item
@@ -2123,7 +2147,7 @@ def _check_item(item, out_dir, needles, workers):
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library folder in E:\WSL-Backup\.staging-library from the newest good local snapshots: the daily set (A whole, B scrubbed, C the files changed since the Library's newest C state, G, H's settings, I), the new pre-delete exports (each once, never rotated), or a weekly item (the full transcripts re-packed shard by shard; the host database copied only when every value and every byte of it is clean). Under library_credentials none each file leaves out its group's credential files and masks every known value, then is searched again whole: any value found fails the item.,
+#   comment=Builds one Library folder in E:\WSL-Backup\.staging-library from the newest good local snapshots: the daily set (A whole, B scrubbed, C the files changed since the Library's newest C state, G, H's settings, I), the new pre-delete exports (each once, never rotated), or a weekly item (the full transcripts re-packed shard by shard; the host database copied as it is when every value and every byte of it is clean, else scrubbed like B and re-checked). Under library_credentials none each file leaves out its group's credential files and masks every known value, then is searched again whole: any value found fails the item.,
 # ]
 def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
     """Fill tmpdir for one Library folder; returns its items and failures (each item records what it carries)."""
@@ -2330,8 +2354,9 @@ def _library_exports(cfg, source, tmpdir, secrets, ctx):
 
 
 def _library_host(cfg, source, tmpdir, secrets, zl, workers):
-    """F weekly: the newest 6-hourly host copy goes in as it is only when its unpacked database is clean: every
-    value read through SQLite and every raw byte searched for every known value. A dirty one is not copied."""
+    """F weekly: the newest 6-hourly host copy, unpacked and searched (every value read through SQLite, every raw
+    byte). Clean: the packed copy goes in as it is. Not clean (launch snapshots carry the daemon's bearer token):
+    the staged copy is scrubbed like B and re-checked, and that goes in."""
     snap, result = source
     packed = result["packed"][0]
     none = cfg.get("library_credentials", "none") == "none"
@@ -2340,17 +2365,17 @@ def _library_host(cfg, source, tmpdir, secrets, zl, workers):
         staged = _stage_packed_db(cfg, snap, "F", zl["stage"])
         try:
             started = time.monotonic()
-            item["check_raw"] = scan_files([staged], secrets.needles(), workers, gz=False)[staged.name]
-            item["check_sql"] = sqlite_secret_counts(staged, secrets.needles(), workers)
+            found_raw = scan_files([staged], secrets.needles(), workers, gz=False)[staged.name]
+            found_sql = sqlite_secret_counts(staged, secrets.needles(), workers)
             item["check_seconds"] = round(time.monotonic() - started, 1)
+            dirty = sum(found_raw.values()) + sum(sum(c.values()) for c in found_sql.values())
+            if dirty:
+                item.update(found_before_scrub={"raw": found_raw, "sql": found_sql}, scrubbed=True)
+                item.update(library_scrub_sqlite(cfg, "F", staged, secrets, tmpdir, zl, workers))
+                return item
         finally:
             _drop_staged([staged], cfg, zl["stage"])
-        dirty = sum(item["check_raw"].values()) + sum(sum(c.values()) for c in item["check_sql"].values())
-        if dirty:
-            item.update(status="failed", error=f"the host database holds {dirty} known secret value(s) "
-                        f"(tables: {', '.join(sorted(item['check_sql'])) or 'free pages only'}): not copied")
-            return item
-        item.update(clean=True, found=0)  # the copy below is checked identical to what was searched
+        item.update(clean=True, found=0, check_raw=found_raw, check_sql=found_sql)  # the copy below is identical
     item["packed"] = [_copy_file(snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]
     item["bytes"] = result.get("bytes")
     return item
@@ -2540,7 +2565,7 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
                                                          ("exports", f"{stamp}-exports", None, "H")] + \
         [p for p in plan if p[0] == "host"]
     ctx = {"lib": lib, "b_staged": None}
-    entry.update(sets={}, failures=[], problems=[], moved=[])
+    entry.update(sets={}, items={}, failures=[], problems=[], moved=[])
     refused = None
     try:
         secrets_, ctx["b_staged"], secret_problems = collect_library_secrets(cfg, sources, zl)
@@ -2564,6 +2589,7 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
                        "host": socket.gethostname(), "secrets_known": len(secrets_.values), "items": items}
             write_json_new(tmpdir / "receipt.json", receipt)
             entry["sets"][name] = {g: _library_line(i) for g, i in items.items()}
+            entry["items"][name] = items  # counts and names only; printed with --json, kept in the set's receipt
             final = (lib / LIBRARY_FOLDERS[0] if kind == "daily" else
                      lib / "exports" if kind == "exports" else lib / "weekly") / name
             if dry_run or leaked or not any(i.get("status") == "ok" for i in items.values()):
@@ -2596,7 +2622,7 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
     entry.update(outcome=outcome, finished_at=iso(utc_now()), seconds=round(time.monotonic() - clock, 1),
                  reason=refused, expected=bool(refused and not entry["failures"]))
     if not dry_run:
-        record_run(root, entry, "library-")
+        record_run(root, {k: v for k, v in entry.items() if k != "items"}, "library-")
     lines = [f"{n.rsplit('-', 1)[-1] if 'weekly' in n else n.split('-', 1)[1]}: " +
              " · ".join(f"{g} {line}" for g, line in s.items()) for n, s in entry["sets"].items()]
     print(f"{title} {outcome}{' (dry run)' if dry_run else ''} {entry['seconds']}s · secrets {len(secrets_.values) if 'secrets' in entry else '?'} "
@@ -2624,7 +2650,9 @@ def _library_line(item):
     masked = sum((item.get("masked") or {}).values())
     if masked:
         bits.append(f"masked {masked}")
-    if item.get("clean"):
+    if item.get("scrubbed"):
+        bits.append(f"scrubbed {sum((item.get('masked') or {}).values())} row(s)")
+    elif item.get("clean"):
         bits.append("clean")
     if "found" in item:
         bits.append(f"found {item['found']}")
