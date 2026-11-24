@@ -415,8 +415,8 @@ body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky
 #m-kbd, #m-kbd-hide { color: var(--dim); }
 #m-kbd-hide { display: none; }
 body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-hide) { display: none; }
-/* 🎙 (dictation.js): this page's own microphone, each tap while recording a chunk; paused, a stop (⏹: a tap finishes, a
-   press and hold opens its finish menu, #m-mic-menu, RA&S's kind, above the box). Its face is the recording's only sign:
+/* 🎙 (dictation.js): this page's own microphone, each tap while recording a chunk; paused, a stop (⏹: a tap finishes and
+   sends, a press and hold opens its finish menu, #m-mic-menu, RA&S's kind, above the box). Its face is the recording's only sign:
    red with the time since the last chunk, ⏹ on slate while paused, amber (…) while a finish waits, ↻.
    Leg 3: 🎙 is a big square beside the two rows above the box (the pills row and drafts.js's Delete / Restore row, which
    give up their right side; the pills scroll sideways), as tall as both, so a thumb finds it without looking. */

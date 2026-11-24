@@ -1,7 +1,7 @@
 // 🎙 (static/dictation.js, static/dictation-worklet.js) offline, over fake browser audio, fetch and timers: chunks on each
 // tap while recording (a long press there is a tap, never a menu), transcribed side by side but delivered strictly in
 // recorded order one at a time (a slow first transcription still lands first), the one button beside the box by state
-// (⌨ · ⏸ recording · ▶ paused), paused the big button a stop (⏹: a tap finishes, nothing sent; a press and hold opens
+// (⌨ · ⏸ recording · ▶ paused), paused the big button a stop (⏹: a tap is Finish and send; a press and hold opens
 // Finish and send · Finish · Cancel, the hold's own lift choosing nothing), failures kept in their place, the microphone
 // held across recordings and released when hidden, idle or another box takes the focus; and the worklet's 16 kHz capture
 // with pause/resume/flush. This proves the module's own logic, not Chrome on iOS.
@@ -93,10 +93,12 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     tap: async () => { b.fire('pointerdown'); b.fire('pointerup'); b.fire('click'); await settle(); },
     hold: async () => { b.fire('pointerdown'); await advance(600); b.fire('pointerup'); b.fire('click'); await settle(); },
     pauseTap: async () => { pause.fire('pointerdown'); pause.fire('pointerup'); pause.fire('click'); await settle(); },
-    // ⏸, then a tap on the big button, now ⏹: Finish (nothing sent).
+    // ⏸, then a tap on the big button, now ⏹: Finish and send.
     stop: async () => { await r.pauseTap(); await r.tap(); },
     // A menu item chosen by a tap of its own (its press lands on the menu first).
     choose: async item => { root.fire('pointerdown'); item.fire('click'); await settle(); },
+    // ⏸, then a hold on ⏹ and the menu's Finish: the one stop that sends nothing.
+    finishOnly: async () => { await r.pauseTap(); await r.hold(); await r.choose(finish); },
     talk: n => r.node().say(Int16Array.from({ length: n }, (_, i) => i % 100)) };
   return r;
 }
@@ -151,7 +153,7 @@ test('strict order: a slow first transcription and a fast second land first then
   assert.match(r.log.notes.find(n => /Chunk 1:/.test(n.text)).text, /back in 3\.0 s of which ElevenLabs 9 s; Refine applied/);
 });
 
-test('recording has no press and hold (a long press is a tap); paused, a tap on ⏹ finishes with nothing sent and a hold opens Finish and send · Finish · Cancel', async () => {
+test('recording has no press and hold (a long press is a tap); paused, a tap on ⏹ is Finish and send and a hold opens Finish and send · Finish · Cancel', async () => {
   const r = rig();
   await r.tap(); r.node().say({ rate: 16000 });
   r.talk(16000);
@@ -182,15 +184,25 @@ test('recording has no press and hold (a long press is a tap); paused, a tap on 
   assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2']);
   assert.equal(r.log.sends.length, 0, 'Finish sends nothing');
   assert.equal(r.log.released, 1, 'the screen is let go');
-  const q = rig();
+  const q = rig({ deliverMs: 500 });
   await q.tap(); q.node().say({ rate: 16000 });
+  q.talk(16000); await q.tap();
   q.talk(16000); await q.stop(); await settle();
   assert.equal(q.recorder.state(), 'finishing');
   assert.ok(q.node().sent.includes('pause'), 'the capture rests between recordings');
-  await q.advance(1000);
+  assert.equal(q.menu.root.hidden, true, 'a tap opens no menu');
+  await q.advance(200);
+  assert.equal(q.log.sends.length, 0, 'not before every chunk is in');
+  await q.advance(2000);
   assert.equal(q.recorder.state(), 'idle', 'paused, one tap on ⏹ finished it');
-  assert.deepEqual(q.log.delivers.map(d => d.text), ['words 1']);
-  assert.equal(q.log.sends.length, 0, 'the stop sends nothing');
+  assert.deepEqual(q.log.delivers.map(d => d.text), ['words 1', 'words 2']);
+  assert.deepEqual(q.log.sends.map(x => x.id), ['d1'], 'the tap is Finish and send: that draft is sent, once');
+  assert.ok(q.log.sends[0].at >= q.log.delivers[1].at + 500, 'Send follows the last chunk\'s Refine');
+  const u = rig({ outcome: 'failed' });
+  await u.tap(); u.node().say({ rate: 16000 });
+  u.talk(16000); await u.stop(); await u.advance(1000);
+  assert.equal(u.log.sends.length, 0, 'the tap sends nothing either when a Refine did not apply');
+  assert.match(u.log.notes.at(-1).text, /nothing was sent: chunk 1's Refine failed/);
   const s = rig({ deliverMs: 500 });
   await s.tap(); s.node().say({ rate: 16000 });
   s.talk(16000); await s.tap();
@@ -275,7 +287,7 @@ test('a refused microphone says how to allow it; no sound at all records nothing
   assert.equal(m.recorder.state(), 'recording');
 });
 
-test('one button beside the box by state: ⌨ idle, ⏸ recording (the chunk so far goes, the microphone rests), ▶ paused (resumes); ⏹ above stops', async () => {
+test('one button beside the box by state: ⌨ idle, ⏸ recording (the chunk so far goes, the microphone rests), ▶ paused (resumes); ⏹ above finishes and sends', async () => {
   const r = rig();
   assert.equal(r.pause.hidden, true, 'no ⏸ until a recording is on');
   assert.equal(r.keyboard.hidden, false, 'idle: ⌨');
@@ -300,22 +312,24 @@ test('one button beside the box by state: ⌨ idle, ⏸ recording (the chunk so 
   assert.equal(r.recorder.state(), 'idle'); assert.equal(r.pause.hidden, true); assert.equal(r.keyboard.hidden, false, '⌨ is back');
   assert.equal(r.b.textContent, '🎙');
   assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2']);
-  assert.equal(r.log.sends.length, 0);
+  assert.deepEqual(r.log.sends.map(x => x.id), ['d1'], 'the tap on ⏹ sent the draft');
   assert.equal(r.log.fetches.length, 2, 'the stop made no further chunk');
 });
 
-test('after Finish (nothing sent), a new recording takes only its new chunks: nothing earlier is sent or refined again', async () => {
+test('after Finish (the hold menu: nothing sent), a new recording takes only its new chunks, and its ⏹ tap sends once: nothing earlier is uploaded or refined again', async () => {
   const r = rig();
   await r.tap(); r.node().say({ rate: 16000 });
   r.talk(16000); await r.tap();
-  r.talk(16000); await r.stop(); await r.advance(1000);
+  r.talk(16000); await r.finishOnly(); await r.advance(1000);
+  assert.equal(r.recorder.state(), 'idle');
   assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2']);
+  assert.equal(r.log.sends.length, 0, 'the menu\'s Finish sends nothing');
   await r.tap();  // record again, on the same held microphone
   r.talk(16000); await r.stop(); await r.advance(1000);
   assert.equal(r.log.fetches.length, 3, 'one new upload: the earlier chunks are not sent again');
   assert.equal(header(r.log.fetches[2].init.body).size, 32000, 'only what the new recording heard');
   assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2', 'words 3'], 'one new delivery (append, then Refine of that chunk alone)');
-  assert.equal(r.log.sends.length, 0);
+  assert.deepEqual(r.log.sends.map(x => x.id), ['d1'], 'the tap on ⏹ sends once, for the new recording');
 });
 
 test('the worklet: 48 kHz stereo to 16 kHz mono PCM in quarter-second chunks, only between resume and pause, flushing at the cut', () => {

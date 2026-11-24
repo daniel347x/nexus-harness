@@ -201,8 +201,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       return await paneActivity('refine',()=>phoneRefine('refine'))();
     } finally { chunking--; structure?.landed(key); }
   }
-  // 🎙's Finish and send, once every chunk is in and refined: the final structure pass (Send waits for it; Send now ends
-  // the wait), then the ordinary Send of that draft.
+  // 🎙's Finish and send (paused, a tap on ⏹ or the hold menu's item), once every chunk is in and refined: the final
+  // structure pass (Send waits for it; Send now ends the wait), then the ordinary Send of that draft.
   async function sendDictated(id) { await structureWait(id,structure?.finalPass(id)); return paneActivity('send',()=>phoneSend(false,id))(); }
 
   // @beacon[
@@ -6214,8 +6214,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // 🎙, the big square beside the pills (dictation.js): this page's own microphone, no keyboard needed; each tap while
     // recording sends a chunk that lands, in order, at the end of the draft the recording began on and goes on to Refine
     // (deliverDictated). Beside the box one button by the state: ⌨, or ⏸ while recording (it pauses), ▶ while paused.
-    // Paused, 🎙 is a stop (⏹): a tap finishes; a press and hold opens its finish menu (Finish and send: sendDictated ·
-    // Finish · Cancel). Its press, like ⌨'s, never takes the focus.
+    // Paused, 🎙 is a stop (⏹): a tap is Finish and send (sendDictated); a press and hold opens its finish menu (Finish and
+    // send · Finish, nothing sent · Cancel). Its press, like ⌨'s, never takes the focus.
     // 🧱 The background structure pass on the main box (phoneStructure): idle passes after landed chunks, the final pass at
     // 🎙 Finish (Finish and send and Send wait for it in #m-structure, with Send now), ↶ for the last pass.
     structure=globalThis.opcStructure && globalThis.opcRefineCore ? phoneStructure() : null;

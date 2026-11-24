@@ -8,10 +8,10 @@
 // but they reach the draft strictly in the order recorded, one at a time: options.deliver(text, draftId) appends it at
 // the end of the draft the recording began on (after a blank line) and sends it to Refine as a highlighted passage, and
 // the next chunk waits until that Refine is through. Recording has no press and hold: a long press is a tap. ⏸ beside
-// the box (options.pauseButton) pauses; paused, the big button is a stop (⏹): a tap finishes (the last chunk goes in like
-// the others, nothing sent), and a press and hold there opens the finish menu: Finish and send (then options.send, once
-// every chunk is in and refined), Finish, or Cancel (still paused). ▶ beside the box resumes. Finishing waits for every
-// chunk still out, in order. Beside the box only one button shows, chosen by the state: ⌨ (options.keyboardButton,
+// the box (options.pauseButton) pauses; paused, the big button is a stop (⏹): a tap is Finish and send (the last chunk
+// goes in like the others, then options.send, once every chunk is in and refined), and a press and hold there opens the
+// finish menu: Finish and send, Finish (nothing sent: the only stop without a Send), or Cancel (still paused). ▶ beside
+// the box resumes. Finishing waits for every chunk still out, in order. Beside the box only one button shows, chosen by the state: ⌨ (options.keyboardButton,
 // hidden while a recording is on), ⏸ while recording, ▶ while paused.
 //
 // The microphone is opened on the first tap and HELD for the page session, each later recording reusing it (iOS
@@ -53,7 +53,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 on the phone's text box, in chunks: the first tap opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings), each tap while recording ends a chunk at the worklet's flush with no gap and keeps recording (no press and hold while recording: a long press is a tap), each chunk posts as one WAV to /api/dictation at once (three retries), and the chunks reach the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). Beside the box one button by state: ⌨ (options.keyboardButton, hidden while a recording is on), ⏸ (options.pauseButton) while recording: the chunk so far goes exactly as a tap sends it and the held microphone rests; ▶ while paused resumes. Paused, the big button is a stop (⏹): a tap finishes with nothing sent; a press and hold there opens the finish menu (Finish and send through options.send once every chunk is in and refined · Finish · Cancel, still paused; the hold's own lift never chooses an item). The button alone shows the state (idle · starting · recording with the time since the last chunk and a count of chunks on their way · paused ⏹ · finishing · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The microphone is released on a hidden page, another text box's focus, an ended track or IDLE_MS idle; the screen is held awake while recording (options.awake). Its press never takes the draft's focus.,
+  //   comment=🎙 on the phone's text box, in chunks: the first tap opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings), each tap while recording ends a chunk at the worklet's flush with no gap and keeps recording (no press and hold while recording: a long press is a tap), each chunk posts as one WAV to /api/dictation at once (three retries), and the chunks reach the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). Beside the box one button by state: ⌨ (options.keyboardButton, hidden while a recording is on), ⏸ (options.pauseButton) while recording: the chunk so far goes exactly as a tap sends it and the held microphone rests; ▶ while paused resumes. Paused, the big button is a stop (⏹): a tap is Finish and send (through options.send once every chunk is in and refined); a press and hold there opens the finish menu (Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item). The button alone shows the state (idle · starting · recording with the time since the last chunk and a count of chunks on their way · paused ⏹ · finishing · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The microphone is released on a hidden page, another text box's focus, an ended track or IDLE_MS idle; the screen is held awake while recording (options.awake). Its press never takes the draft's focus.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -78,7 +78,7 @@
         idle: ['🎙', 'Dictate: tap to record with this page\'s microphone'],
         starting: ['🎙', 'Opening the microphone…'],
         recording: [clock(seconds), 'Recording ' + clock(seconds) + out + ': tap to send this chunk and keep talking; ⏸ beside the box pauses'],
-        paused: ['⏹', 'Paused' + out + ': tap to stop (nothing is sent); press and hold for Finish and send · Finish · Cancel; ▶ beside the box resumes'],
+        paused: ['⏹', 'Paused' + out + ': tap to finish and send; press and hold for Finish and send · Finish (nothing sent) · Cancel; ▶ beside the box resumes'],
         finishing: ['…', 'Finishing: the last chunks are coming in' + out],
         failed: ['↻', 'A chunk\'s words did not come back; it is kept: tap to try again, press and hold to discard it'],
       }[state];
@@ -160,7 +160,7 @@
         r.started = now(); state = 'recording'; paint();
         r.ticker = timers.setInterval(paint, 500);
         r.silent = timers.setTimeout(() => { if (rec === r && !r.heard) void finish(false, 'silent'); }, SILENT_MS);
-        say('🎙 Recording: tap 🎙 to send each chunk and keep talking; ⏸ beside the box pauses, then ⏹ stops.', false);
+        say('🎙 Recording: tap 🎙 to send each chunk and keep talking; ⏸ beside the box pauses, then ⏹ finishes and sends.', false);
       } catch (error) {
         if (m && m !== mic) closeMic(m);
         if (rec !== r) return;  // cancelled meanwhile
@@ -288,11 +288,12 @@
       if (open && menu.root.hidden) menuPressed = false;
       menu.root.hidden = !open; button.setAttribute('aria-expanded', String(!!open));
     }
-    // A long press means something only paused (the finish menu) and on ↻ (discard); recording, it is a tap.
+    // A long press means something only paused (the finish menu) and on ↻ (discard); recording, it is a tap. Paused, a
+    // tap is the menu's Finish and send.
     function act(long) {
       if (state === 'idle') return void start();
       if (state === 'recording') return void cut();
-      if (state === 'paused') return void (long ? setMenu(true) : finish(false, 'stop'));
+      if (state === 'paused') return void (long ? setMenu(true) : finish(true, 'stop'));
       if (state === 'starting') { const r = rec; rec = null; if (r) { state = 'idle'; paint(); } return; }
       if (state === 'finishing') { say('🎙 Still finishing: ' + queue.length + ' chunk' + (queue.length === 1 ? '' : 's') + ' on the way.', false); return; }
       if (state === 'failed') {
