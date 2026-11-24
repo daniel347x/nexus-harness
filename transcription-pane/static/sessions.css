@@ -749,10 +749,13 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-activity { position:relative; padding:6px 10px 6px 26px; border:1px solid var(--activity-border); border-radius:5px; background:var(--activity-bg); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
 /* In the status row the banner takes the remaining width after the pie and the name. */
 #history-topbar > #history-activity { order:2; flex:1 1 240px; min-width:0; }
-/* With only the conversation in the frame, keep its activity text on one line.
-   The no-session button and the separate quota halt banner retain their layout. */
+/* Activity text never changes the ribbon's height; its hover text carries the full line.
+   The no-session button and the separate quota halt banner keep their layouts. */
+#history-topbar > #history-activity:not([data-offer=true]) {
+  block-size:calc(1lh + 14px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
 html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-activity:not([data-offer=true]) {
-  flex-basis:0; block-size:calc(1lh + 14px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  flex-basis:0;
 }
 #history-activity::before { content:""; position:absolute; left:10px; top:calc(50% - 4px); width:8px; height:8px; border-radius:50%; background:var(--activity-dot-unknown); }
 #history-activity[data-state=idle]::before { background:var(--activity-dot-idle); }

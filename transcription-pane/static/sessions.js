@@ -364,7 +364,7 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie; a Manager's name opens its Programs family through openManagerRow with no pane change. Event/read age and context/as-of omit activity words and background count. With nothing selected it offers newestManagerRow through the same deliberate open path; press/focus targets stay mounted through repaints. Selected warnings are unchanged; phone Chat stays separate.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie; a Manager's name opens its Programs family through openManagerRow with no pane change. The single activity line omits routine activity words and background count; hover adds its whole text without losing the existing evidence. With nothing selected it offers newestManagerRow through the same deliberate open path; press/focus targets stay mounted through repaints. Phone Chat stays separate.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
@@ -384,8 +384,9 @@
         contextGauge();return;
       }
       if(archived(row)) {
-        text(banner,'📦 Archived conversation · read-only');banner.dataset.state='archived';banner.dataset.context='none';
-        banner.title='Read from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
+        const label='📦 Archived conversation · read-only';
+        text(banner,label);banner.dataset.state='archived';banner.dataset.context='none';
+        banner.title=label+'\nRead from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
         contextGauge();return;
       }
       if(isOpenCode(row)) {
@@ -396,8 +397,8 @@
         text(banner,label);banner.dataset.state=busy===true?'busy':busy===false?'idle':'unknown';
         contextGauge();
         banner.dataset.context=manager?(Number.isSafeInteger(manager.context?.usedTokens)?'measured':'unknown'):'none';
-        banner.title=manager?'OpenCode Manager readback (server validated by its creation and folder witness): busy/idle is observed separately, and context is the newest measured assistant call of this Manager only — never a Claude figure or a global quota.':
-          'OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.';
+        banner.title=label+'\n'+(manager?'OpenCode Manager readback (server validated by its creation and folder witness): busy/idle is observed separately, and context is the newest measured assistant call of this Manager only — never a Claude figure or a global quota.':
+          'OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.');
         return;
       }
       let label='Choose a session';
@@ -414,10 +415,12 @@
         // The host could not confirm this session's model and thinking level; its Sends still go through.
         if(live?.settings_unverified===true && !live.settings_mismatch)label+=' · ⚠ settings unverified';
       }
-      text(banner,label+contextText());banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
+      const fullLabel=label+contextText();
+      text(banner,fullLabel);banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
       contextGauge();
       banner.dataset.context=state.contextReadout?.state || 'none';
-      banner.title=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
+      const evidence=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
+      banner.title=evidence?fullLabel+'\n'+evidence:fullLabel;
     }
     // A host session halted for a usage-limit lockout (quota-halt.js words it): {halt,line} from liveOf's newest
     // record of this generation, else null. A Manager's line says Send reconnects it; any other role's, its Conductor.

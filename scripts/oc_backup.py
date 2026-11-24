@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""The WSL backup: snapshots of the home's irreplaceable files into E:\\WSL-Backup (plan [ap:UT4IK9]).
+"""The WSL backup: versions of WSL, Windows and local Git data in E:\\WSL-Backup (plan [ap:UT4IK9]).
 
-    oc.sh backup init                        # once per machine: both roots and their markers, the staging folders
+    oc.sh backup init                        # mark the backup roots and create the staging folders
     oc.sh backup run --tier 15m|1h|6h|daily [--library|--library-catch-up]   # one snapshot, then thinning
     oc.sh backup library [--dry-run] [--weekly|--no-weekly]   # the day's credential-free set into the Library
     oc.sh backup status [--json]             # how fresh each group and the Library are, failures, alarms, disk use
     oc.sh backup verify [SNAPSHOT] [--json]  # prove the copies read back (weekly, Sunday 05:45)
     oc.sh backup prune --dry-run|--apply     # what thinning keeps and removes, and why
-    oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # into a new side folder
+    oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # for K, optional --repo NAME and --second-disk
     oc.sh backup restore B|D|E|F --from SNAPSHOT --in-place     # a database back in place: owner stopped, old aside
     oc.sh backup ack                         # clear a latched shrink or missing-source alarm, after checking
     oc.sh backup units [--install]           # the systemd system units in /etc/systemd/system (sudo)
@@ -17,7 +17,8 @@ transcripts and the host's run folders, whole in the daily base and only the fil
 15 minutes; D History's database, only when it changed; every 6 hours E the usage database and F the Claude host
 database; hourly G the Workflowy nodes cache; daily H the daemon's settings and pre-delete exports and I the
 rebuild facts (manifests, /etc pieces, repo-local files, uncommitted worktree patches); J the Claude Code binaries
-when their version changes. A group with a "folder" gets its own folder and retention. A SQLite database is copied
+when their version changes; K daily Git stores and working changes, with an optional second disk, never in the
+Library. A group with a "folder" gets its own folder and retention. A SQLite database is copied
 only by a one-step online backup into the staging folder on the Linux disk, checked with quick_check, then
 compressed into the snapshot.
 
@@ -28,7 +29,7 @@ and moves each folder into ManagerLibrary\\system-backup under a new name, never
 SyncBack's 08:45-09:15 window; weekly it adds the host database and the full transcripts.
 
 Deletes: thinning and the tool's own leftovers only, each through guarded_delete: inside a marked root,
-path-resolved, name-checked, and only flat folders of the tool's own files. Sources are only read.
+path-resolved, name-checked, with flat snapshot folders and private Git staging workspaces. Sources are only read.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import stat
@@ -54,6 +56,7 @@ import tarfile
 import time
 import urllib.parse
 import zlib
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -72,16 +75,19 @@ MARKER = ".oc-backup-root.json"
 LOCAL_ID = "oc-backup:local"
 LIBRARY_ID = "oc-backup:library"
 STAGE_ID = "oc-backup:stage"
+GIT_SECOND_ID = "oc-backup:git-second"
 TIERS = ("15m", "1h", "6h", "daily")  # the run kinds; thinning keeps any snapshot of another kind
 LADDER_TIERS = ("15m", "daily")  # A-D's (and H, I's) folders, thinned by the ladder; own folders by their retention
 LONG_TIERS = ("1h", "6h", "daily", "library", "verify")  # holders whose displaced 15-minute runs are expected skips
 STAMP = "%Y%m%dT%H%MZ"
-# A group with its own folder (…-6h-usage, …-6h-host, …-1h-nodes, …-daily-claude) keeps its own versions; the
+# A group with its own folder (…-6h-usage, …-6h-host, …-1h-nodes, …-daily-claude, …-daily-git) keeps its versions; the
 # Library holds …-library (the daily set), …-weekly-host, …-weekly-transcripts and …-exports folders.
 SNAPSHOT_RE = re.compile(r"(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|exports)(?:-([a-z]+))?")
 TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|exports)(?:-[a-z]+)?-(\d+)")
+GIT_PACK_RE = re.compile(r"K-\d+\.tar\.gz")
+GIT_STAGE_RE = re.compile(r"K-\d+-[0-9a-f]{8}\.git-check")
 SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-J](-\d{1,2})?\.tar\.gz|[A-J]\.sqlite3\.gz|[A-J]-manifest\.json\.gz"
-                              r"|[A-J]\.json\.gz")
+                              rf"|[A-J]\.json\.gz|{GIT_PACK_RE.pattern}")
 STAGE_FILE_RE = re.compile(r"[A-J]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
 LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
 LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
@@ -134,7 +140,7 @@ def stage_dir(cfg):
 
 
 def group_tiers(gcfg):
-    """The run kinds that copy a group: A-D every 15 minutes and in the daily base, E and F every 6 hours."""
+    """Read the group's cadence; the original default is every 15 minutes and in the daily base."""
     return gcfg.get("tiers") or ["15m", "daily"]
 
 
@@ -188,21 +194,28 @@ class Zone:
     marker_id: str
     container: Path
     entry_re: re.Pattern
-    kind: str  # "dir": a flat folder of file_re files · "file": one regular file
+    kind: str  # "dir": a flat folder of file_re files · "file": one regular file · "git-check": private scratch
     file_re: re.Pattern | None = None
+
+
+def _snapshot_zones(root, marker_id):
+    return {
+        "snapshots": Zone("snapshots", root, marker_id, (root / "snapshots").resolve(), SNAPSHOT_RE,
+                          "dir", SNAPSHOT_FILE_RE),
+        "tmp": Zone("tmp", root, marker_id, (root / ".tmp").resolve(), TMP_RE, "dir", SNAPSHOT_FILE_RE),
+    }
 
 
 def zones(cfg, library=False):
     """Where the tool deletes: thinned snapshots, crashed runs' temporary folders, staging copies, the Library's
-    staging folders; with library=True also the Library's daily and weekly sets (never its exports, never
-    anything outside system-backup's own daily and weekly folders)."""
+    staging folders and private Git workspaces; with library=True also the Library's daily and weekly sets
+    (never its exports)."""
     root = check_root(cfg["local_root"], LOCAL_ID, cfg)
     stage = check_root(stage_dir(cfg), STAGE_ID, cfg)
     out = {
-        "snapshots": Zone("snapshots", root, LOCAL_ID, Path(os.path.realpath(root / "snapshots")), SNAPSHOT_RE,
-                          "dir", SNAPSHOT_FILE_RE),
-        "tmp": Zone("tmp", root, LOCAL_ID, Path(os.path.realpath(root / ".tmp")), TMP_RE, "dir", SNAPSHOT_FILE_RE),
+        **_snapshot_zones(root, LOCAL_ID),
         "stage": Zone("stage", stage, STAGE_ID, stage, STAGE_FILE_RE, "file"),
+        "git-check": Zone("git-check", stage, STAGE_ID, stage, GIT_STAGE_RE, "git-check"),
         "library-stage": Zone("library-stage", root, LOCAL_ID, Path(os.path.realpath(root / LIBRARY_STAGE)), TMP_RE,
                               "dir", LIBRARY_STAGE_FILE_RE),
     }
@@ -219,10 +232,10 @@ def zones(cfg, library=False):
 #   id=backup@guarded_delete,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Guards 2 and 3: the tool's one delete. Refuses an empty or relative path, a symlink, anything not directly inside its zone's container inside a re-checked marked root, a name that is not the tool's own pattern, and a folder holding anything but the tool's own flat files; no recursive delete exists.,
+#   comment=Guards 2 and 3: the tool's one delete. Checks the marked root again and refuses empty or relative paths, symlinks, wrong containers and foreign names. Snapshot folders hold only the tool's own flat files; only its disposable Git staging workspaces on the Linux disk are removed as trees.,
 # ]
 def guarded_delete(path, zone, cfg):
-    """Delete one snapshot folder, temporary folder or staging file of this tool's own, or raise GuardError."""
+    """Delete a named backup artifact or private Git staging workspace inside its marked zone."""
     if path is None or not str(path).strip() or str(path).strip() in (".", "..", "/"):
         raise GuardError("refusing to delete an empty path")
     if not os.path.isabs(str(path)):
@@ -249,6 +262,11 @@ def guarded_delete(path, zone, cfg):
         return True
     if not stat.S_ISDIR(st.st_mode):
         raise GuardError(f"refusing to delete {real}: not a folder")
+    if zone.kind == "git-check":
+        if zone.marker_id != STAGE_ID or zone.container != root or not GIT_STAGE_RE.fullmatch(real.name):
+            raise GuardError(f"refusing to delete {real}: not a Git check workspace")
+        shutil.rmtree(real)
+        return True
     entries = list(os.scandir(real))
     for entry in entries:
         if entry.is_symlink() or not entry.is_file(follow_symlinks=False) or not zone.file_re.fullmatch(entry.name):
@@ -482,10 +500,11 @@ def _excluded(rel, patterns):
     return any(fnmatch.fnmatchcase(rel, pattern) for pattern in patterns)
 
 
-def walk_tree(home, sources, exclude):
-    """List every file, folder and symlink under the sources (relative to home), never following a symlink."""
+def walk_tree(home, sources, exclude, *, stable=False):
+    """List a tree without following links; stable reads also witness each regular file's identity and times."""
     files, dirs, links, absent, unreadable, special = {}, [], [], [], [], 0
     by_source = {}
+    skip = exclude if callable(exclude) else lambda rel: _excluded(rel, exclude)
     for source in sources:
         rel0 = source.strip("/")
         path0 = home / rel0
@@ -502,7 +521,7 @@ def walk_tree(home, sources, exclude):
         if stat.S_ISLNK(st0.st_mode):
             links.append(_link_member(rel0, path0, st0))
         elif stat.S_ISREG(st0.st_mode):
-            files[rel0] = _file_member(rel0, path0, st0)
+            files[rel0] = _file_member(rel0, path0, st0, stable=stable)
             counts["files"] += 1
             counts["bytes"] += st0.st_size
         elif stat.S_ISDIR(st0.st_mode):
@@ -517,7 +536,7 @@ def walk_tree(home, sources, exclude):
                 continue
             for entry in entries:
                 rel = f"{rel_dir}/{entry.name}"
-                if _excluded(rel, exclude) or rel in files:
+                if skip(rel) or rel in files:
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -530,7 +549,7 @@ def walk_tree(home, sources, exclude):
                     dirs.append(_dir_member(rel, st))
                     stack.append(rel)
                 elif stat.S_ISREG(st.st_mode):
-                    files[rel] = _file_member(rel, home / rel, st)
+                    files[rel] = _file_member(rel, home / rel, st, stable=stable)
                     counts["files"] += 1
                     counts["bytes"] += st.st_size
                 else:
@@ -539,10 +558,17 @@ def walk_tree(home, sources, exclude):
             "special": special, "by_source": by_source}
 
 
-def _file_member(rel, path, st):
-    return {"t": "file", "rel": rel, "path": str(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
-            "mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid,
-            "inode": [st.st_dev, st.st_ino] if st.st_nlink > 1 else None}
+def _file_stamp(st):
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _file_member(rel, path, st, *, stable=False):
+    member = {"t": "file", "rel": rel, "path": str(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+              "mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid,
+              "inode": [st.st_dev, st.st_ino] if st.st_nlink > 1 else None}
+    if stable:
+        member["stamp"] = _file_stamp(st)
+    return member
 
 
 def _hardlinks(members):
@@ -1104,6 +1130,305 @@ def pack_rebuild_group(cfg, name, gcfg, tmpdir):
     return result
 
 
+# ---------------------------------------------------------------- Git stores and working changes
+
+def _git_path(cfg, value):
+    path = Path(windows_to_wsl(value))
+    if path.parts and path.parts[0] == "~":
+        path = Path(cfg["home"]).joinpath(*path.parts[1:])
+    if not path.is_absolute():
+        raise GuardError(f"expected an absolute Git backup path: {value}")
+    return path.resolve()
+
+
+def _git_read(cfg, gcfg, cwd, *args, options=(), allowed=(0,)):
+    # A read must not refresh the index, run a monitor or hook, or fetch a missing object.
+    env = {"HOME": cfg["home"], "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0"}
+    code, out, err = _run_capture(
+        ["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+         "-c", "core.hooksPath=/dev/null", *options, *args], env, cwd, gcfg.get("command_timeout", 180))
+    if code not in allowed:
+        detail = err.decode("utf-8", "replace").strip().splitlines()
+        raise SnapshotError(f"{cwd.name}: git {args[0]} failed: {detail[0][:220] if detail else f'exit {code}'}")
+    return out
+
+
+def _git_excluded(rel, patterns):
+    """Match a basename anywhere or a slash-containing pattern against a checkout-relative path prefix."""
+    parts = Path(rel).parts
+    path_patterns = [p for p in patterns if "/" in p]
+    names = [p for p in patterns if "/" not in p]
+    return any(_excluded("/".join(parts[:i]), path_patterns) or _excluded(part, names)
+               for i, part in enumerate(parts, 1))
+
+
+def _git_admin_members(repo, *, objects=False):
+    """Read the object inventory separately from the small, mutable Git metadata."""
+    def skip(rel):
+        name = Path(rel).name
+        return (not objects and rel == ".git/objects") or name.endswith(".lock") \
+            or name in ("gc.pid", "OC-SENTINEL-DO-NOT-DELETE", "+OC-SENTINEL-DO-NOT-DELETE") \
+            or (rel.startswith(".git/objects/") and name.startswith("tmp_"))
+
+    tree = walk_tree(repo, [".git/objects" if objects else ".git"], skip, stable=True)
+    has_head = ".git/HEAD" in tree["files"] or any(m["rel"] == ".git/HEAD" for m in tree["links"])
+    if tree["unreadable"] or tree["absent"] or not tree["dirs"] or (not objects and not has_head):
+        raise SnapshotError(f"{repo.name}: the common Git directory moved or could not be fully read")
+    return sorted((dict(m, rel="git" + m["rel"][4:]) for m in
+                   tree["dirs"] + tree["links"] + list(tree["files"].values())), key=lambda m: m["rel"])
+
+
+@contextlib.contextmanager
+def _git_workspace(cfg, stage):
+    scratch = stage.container / f"K-{os.getpid()}-{secrets.token_hex(4)}.git-check"
+    scratch.mkdir(mode=0o700)
+    try:
+        yield scratch
+    finally:
+        guarded_delete(scratch, stage, cfg)
+
+
+def _git_external_object_pointer(rel):
+    return rel in ("git/objects/info/alternates", "git/objects/info/http-alternates") or (
+        rel.startswith("git/objects/pack/") and rel.endswith(".promisor"))
+
+
+def _stage_git_members(members, workspace):
+    """Capture stable file bytes locally; later working edits cannot invalidate a file already copied."""
+    out = []
+    for m in members:
+        rel, kind = m["rel"], m["t"]
+        # Preserve these files in the archive without letting a check borrow live or remote objects.
+        dest = workspace / ("object-pointers" if _git_external_object_pointer(rel) else "") / rel
+        if kind == "dir":
+            dest.mkdir(parents=True, exist_ok=True)
+        elif kind == "link":
+            if not rel.startswith("changes/"):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not (dest.parent / m["link"]).resolve().is_relative_to(workspace):
+                    raise SnapshotError(f"{rel}: Git admin link leaves the copied store")
+                dest.symlink_to(m["link"])
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(m["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as source, dest.open("xb") as target:
+                if _file_stamp(os.fstat(source.fileno())) != m["stamp"]:
+                    raise SnapshotError(f"{rel}: changed before it could be staged")
+                shutil.copyfileobj(source, target, length=1 << 20)
+                if target.tell() != m["size"] or _file_stamp(os.fstat(source.fileno())) != m["stamp"]:
+                    raise SnapshotError(f"{rel}: changed while being staged")
+            m = dict(m, path=str(dest), staged=True)
+        out.append(m)
+    return out
+
+
+def _git_worktree_changes(cfg, gcfg, repo, path, admin, workspace, roots, excluded_roots, allow_ignored, slot):
+    """Measure live files against the already captured index and HEAD, not an index that can move under the scan."""
+    rel = next((path.relative_to(root) for root in roots if path.is_relative_to(root)), Path(path.name))
+    patterns = gcfg.get("exclude", [])
+    record = {"path": str(path), "state": "missing"}
+    if _git_excluded(rel, patterns) or any(path.is_relative_to(root) for root in excluded_roots):
+        return dict(record, state="excluded"), []
+    dotgit = path / ".git"
+    if admin != ".":
+        try:
+            line = dotgit.read_bytes().rstrip(b"\r\n") if not dotgit.is_symlink() and dotgit.is_file() else b""
+        except FileNotFoundError:
+            return record, []
+        if not line.startswith(b"gitdir: "):
+            return record, []
+        target = (path / windows_to_wsl(os.fsdecode(line[8:]))).resolve()
+        if target != repo / ".git" / admin:
+            return record, []
+    elif not dotgit.is_dir() or dotgit.is_symlink():
+        return record, []
+
+    # A repository's clean filter can write (for example Git LFS). Read the working bytes, not its filtered output.
+    source_index = (f"--git-dir={workspace / 'git' / admin}", f"--work-tree={path}")
+    keys = _git_read(cfg, gcfg, path, "config", "--null", "--name-only", "--get-regexp",
+                     r"^filter\..*\.(process|clean)$", options=source_index, allowed=(0, 1))
+    filters = sorted({os.fsdecode(k).rsplit(".", 1)[0] for k in keys.split(b"\0") if k})
+    options = [v for base in filters for v in
+               ("-c", base + ".process=", "-c", base + ".clean=", "-c", base + ".required=false")]
+    status = _git_read(cfg, gcfg, path, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no",
+                       "--ignore-submodules=all", options=(*source_index, *options))
+    tracked = {os.fsdecode(row[3:]): row[:2].decode("ascii") for row in status.split(b"\0") if row}
+    tracked = {rel: xy for rel, xy in tracked.items() if not _git_excluded(rel, patterns)}
+    ignore_options = [f"--exclude={'/' if '/' in p else ''}{p}" for p in patterns]
+    others = _git_read(cfg, gcfg, path, "ls-files", "-z", "--others", "--exclude-standard", *ignore_options,
+                       options=source_index)
+    untracked = {os.fsdecode(rel) for rel in others.split(b"\0") if rel and not rel.endswith(b"/")}
+    ignored = {rel for rel in allow_ignored.get(path, [])
+               if Path(rel).parts and not Path(rel).is_absolute() and ".." not in Path(rel).parts
+               and not _git_excluded(rel, patterns)
+               and _git_read(cfg, gcfg, path, "check-ignore", "--", "./" + rel, options=source_index, allowed=(0, 1))}
+    overlay = f"changes/{slot}"
+    members, removed, captured = [], [], []
+    for rel in sorted({rel for rel, xy in tracked.items() if xy[1] != " "} | untracked | ignored):
+        p = Path(rel)
+        if p.is_absolute() or ".." in p.parts or not p.parts or ".git" in p.parts or _git_excluded(rel, patterns):
+            continue
+        source = path / p
+        try:
+            st = source.lstat() if source.parent == source.parent.resolve() else None
+        except (FileNotFoundError, NotADirectoryError):
+            st = None
+        member_path = f"{overlay}/{rel}"
+        if st and stat.S_ISREG(st.st_mode):
+            members.append(_file_member(member_path, source, st, stable=True))
+        elif st and stat.S_ISLNK(st.st_mode):
+            members.append(dict(_link_member(member_path, source, st), stamp=_file_stamp(st)))
+        else:
+            if rel in tracked and tracked[rel][1] != " ":
+                removed.append(rel)
+            continue  # not a working file: directories, nested repositories and runtime nodes
+        captured.append(rel)
+    record.update(admin=admin, state="changed" if tracked or members else "clean")
+    if record["state"] == "changed":
+        record.update(overlay=overlay if members else None, tracked=tracked, files=captured, removed=removed)
+    return record, members
+
+
+def _git_checkout_members(cfg, gcfg, repo, workspace, roots, excluded_roots, allow_ignored, pool):
+    # The staged registrations and indexes describe the same Git copy, even if another worktree is added later.
+    registrations = [(repo, ".")]
+    registry = workspace / "git/worktrees"
+    for entry in sorted(registry.iterdir()) if registry.is_dir() else []:
+        pointer = entry / "gitdir"
+        if pointer.is_file():
+            admin = f"worktrees/{entry.name}"
+            original = repo / ".git" / admin / windows_to_wsl(os.fsdecode(pointer.read_bytes().rstrip(b"\r\n")))
+            registrations.append((original.parent.resolve(), admin))
+
+    def capture(slot, path, admin):
+        for attempt in range(2):
+            try:
+                record, members = _git_worktree_changes(cfg, gcfg, repo, path, admin, workspace, roots,
+                                                         excluded_roots, allow_ignored, slot)
+                return record, _stage_git_members(members, workspace / f"work-{attempt}")
+            except (OSError, SnapshotError):
+                if attempt:
+                    raise
+
+    jobs = [pool.submit(capture, slot, path, admin) for slot, (path, admin) in enumerate(registrations)]
+    records, members = [], []
+    wait(jobs)  # every reader is finished before an error can close its workspace
+    for job in jobs:
+        record, files = job.result()
+        records.append(record)
+        members.extend(files)
+    return records, members
+
+
+def _unpack_git_archive(path, dest, *, check_only=False):
+    """Extract a Git recovery capsule (or its Git store for fsck), leaving user files byte for byte."""
+    def filter_member(member, target):
+        # Preserve a changed working symlink as a link. Do not let an admin link lead Git out of the copy.
+        return (tarfile.tar_filter if member.name.startswith("changes/") and member.issym()
+                else tarfile.data_filter)(member, target)
+
+    counts = {"files": 0, "raw_bytes": 0}
+    with gzip.open(path, "rb") as gz:
+        with tarfile.open(fileobj=gz, mode="r|") as tar:
+            def selected():
+                for member in tar:
+                    if member.isfile():
+                        counts["files"] += 1
+                        counts["raw_bytes"] += member.size
+                    if check_only and (member.name.startswith("changes/") or _git_external_object_pointer(member.name)):
+                        continue  # check the objects actually in this archive, without a source disk or remote
+                    yield member
+            tar.extractall(dest, members=selected(), filter=filter_member)
+        for _ in iter(lambda: gz.read(1 << 20), b""):
+            pass  # gzip validates its trailer even for a skipped member
+    manifest = read_json(dest / "index.json")
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("worktrees"), list) or not (dest / "git").is_dir():
+        raise SnapshotError(f"{path.name}: its Git store or worktree inventory is missing")
+    return manifest, counts
+
+
+def _git_fsck(cfg, gcfg, scratch, *, full):
+    _git_read(cfg, gcfg, scratch, "fsck", "--full" if full else "--connectivity-only", "--no-dangling", "--no-progress",
+              options=(f"--git-dir={scratch / 'git'}", f"--work-tree={scratch}"))
+
+
+def _check_git_archive(cfg, gcfg, path, stage, packed):
+    with _git_workspace(cfg, stage) as scratch:
+        manifest, counts = _unpack_git_archive(path, scratch, check_only=True)
+        if any(counts[key] != packed[key] for key in counts):
+            raise SnapshotError(f"{path.name}: its member sizes or counts differ from the receipt")
+        _git_fsck(cfg, gcfg, scratch, full=True)
+        return manifest
+
+
+# @beacon[
+#   id=backup@pack_git_group,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Group K: discovers ordinary clones, stages objects before the witnessed Git metadata and checks connectivity offline. Reads and stages each live worktree against that captured index, so a later commit does not invalidate the copy. Retries changed reads and packs one archive per repo; never a checkout copy or a source write.,
+# ]
+def pack_git_group(cfg, name, gcfg, tmpdir, zones_, earlier):
+    """Stage Git data and changes independently for each repository, then pack the captured files."""
+    started = time.monotonic()
+    roots = sorted({_git_path(cfg, path) for path in gcfg.get("roots", [])})
+    excluded_roots = [_git_path(cfg, path) for path in gcfg.get("exclude_worktree_roots", [])]
+    allow_ignored = {_git_path(cfg, path): values for path, values in gcfg.get("allow_ignored", {}).items()}
+    patterns = gcfg.get("exclude", [])
+    repos, missing = set(), []
+    for root in roots:
+        try:
+            repos.update(p for p in root.iterdir() if not p.is_symlink() and not _git_excluded(p.name, patterns)
+                         and (p / ".git").is_dir() and not (p / ".git").is_symlink())
+        except FileNotFoundError:
+            missing.append(str(root))
+    for source in earlier.get("repositories", {}):
+        path = Path(source)
+        if path.parent in roots and path not in repos and not _git_excluded(path.name, patterns):
+            missing.append(source)
+    result = {"status": "ok", "title": gcfg.get("title", ""), "mode": "full", "packed": [], "repositories": {},
+              "files": 0, "bytes": 0, "missing_required": missing, "measure": {"files": len(repos)}}
+    retry_zone = Zone("git-attempt", zones_["tmp"].root, LOCAL_ID, tmpdir, GIT_PACK_RE, "file")
+    errors = []
+    with ThreadPoolExecutor(max_workers=int(gcfg.get("scan_workers", 8))) as pool:
+        for slot, repo in enumerate(sorted(repos)):
+            target = tmpdir / f"{name}-{slot}.tar.gz"
+            for attempt in range(2):
+                try:
+                    with _git_workspace(cfg, zones_["git-check"]) as workspace:
+                        objects = _stage_git_members(_git_admin_members(repo, objects=True), workspace)
+                        admin = _git_admin_members(repo)
+                        metadata = _stage_git_members(admin, workspace)
+                        if admin != _git_admin_members(repo):
+                            raise SnapshotError("Git metadata moved while being staged")
+                        _git_fsck(cfg, gcfg, workspace, full=False)
+                        records, work = _git_checkout_members(cfg, gcfg, repo, workspace, roots, excluded_roots,
+                                                               allow_ignored, pool)
+                        index = _bytes_member("index.json", json.dumps({"repository": str(repo), "worktrees": records},
+                                                                      indent=1).encode())
+                        pack = _pack_members((target, gcfg.get("level", 1), [*objects, *metadata, *work, index]))
+                        if pack["errors"] or pack["short"]:
+                            raise SnapshotError(f"a staged member could not be read: {(pack['errors'] or pack['short'])[0]}")
+                    packed = {k: pack[k] for k in ("file", "bytes", "sha256", "files", "raw_bytes")}
+                    result["repositories"][str(repo)] = {
+                        "file": target.name, "worktrees": len(records),
+                        "dirty": sum(r["state"] == "changed" for r in records),
+                        "working_bytes": sum(m.get("size", 0) for m in work), "attempts": attempt + 1,
+                    }
+                    result["packed"].append(packed)
+                    result["files"] += packed["files"]
+                    result["bytes"] += packed["raw_bytes"]
+                    break
+                except (OSError, EOFError, ValueError, SnapshotError, tarfile.TarError, zlib.error) as error:
+                    guarded_delete(target, retry_zone, cfg)
+                    if attempt:
+                        errors.append(f"{repo.name}: {error}")
+    if errors:
+        result.update(status="failed", error="; ".join(errors)[:400], repository_errors=errors)
+    result["seconds"] = round(time.monotonic() - started, 2)
+    return result
+
+
 # ---------------------------------------------------------------- snapshots, alarms and thinning
 
 def list_snapshots(root):
@@ -1190,7 +1515,7 @@ def _bucket_firsts(snaps, key):
 #   id=backup@plan_thinning,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Guard 4, the ladder (8 · 12 · 8 · 14 · 8 · 12) for the shared folders (A-D every 15 minutes; H and I in the daily base), and each own-folder group's retention (E 4 six-hourly + 7 daily; F 4 + 7 + 4 weekly; G 24 hourly + 14 daily + 8 weekly; J the newest 2): keeps the newest runs, the first run of each hour, six-hour block, day, week (from Sunday) and month, plus every snapshot a kept one depends on; never removes from a tier that holds no more than its count, never an unknown kind or folder, never more than a set number per run.,
+#   comment=Guard 4: the shared ladder (8 · 12 · 8 · 14 · 8 · 12) and each own-folder group's retention, including K's 14 daily and four weekly copies on each enabled disk. Keeps the first copies in the selected periods, the newest copies and the dependencies of everything kept; preserves floors, unknown folders and unreadable receipts, and caps removals per run.,
 # ]
 def plan_thinning(snaps, cfg, tz=None):
     """Decide which snapshots stay (with every reason) and which go, oldest first, capped per run."""
@@ -1363,8 +1688,10 @@ def _tool_commit():
 def _cleanup_leftovers(cfg, zones_):
     """Under the lock no other run is working: remove crashed runs' temporary folders and staging copies."""
     removed, problems = [], []
-    for zone_name in ("tmp", "stage", "library-stage"):
-        zone = zones_[zone_name]
+    for zone_name in ("tmp", "stage", "git-check", "library-stage"):
+        zone = zones_.get(zone_name)
+        if not zone:
+            continue
         try:
             entries = list(os.scandir(zone.container))
         except FileNotFoundError:
@@ -1383,10 +1710,10 @@ def _cleanup_leftovers(cfg, zones_):
 #   id=backup@run_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (a 15-minute run displaced by an hourly, 6-hour, daily, Library or verify run is an expected, recorded skip, failed only past that holder's limit; 1h, 6h and daily wait), marks the run in receipts/current-run.json, packs this tier's groups into one shared folder plus one folder per own-folder group (E, F, G, and J only when its version changed), writes each receipt, renames it into snapshots/, latches shrink alarms, and thins only after a clean run; with --library (the daily unit) or --library-catch-up (the hourly unit, only when today's Library set is missing) the Library job follows under the same lock; one journal line each; exits 0 ok or skipped, 1 failed, 3 alarm.,
+#   comment=oc.sh backup run: checks the local and stage markers, takes the single-flight lock, marks the current run and publishes this tier's shared and own-folder copies with receipts. Daily includes K (and its optional second disk); Git data never goes to the Library. Latches shrink alarms and thins after a clean run. The daily Library job or hourly catch-up follows under the same lock. Exit 0 ok or skipped, 1 failed, 3 alarm.,
 # ]
 def run_snapshot(cfg, tier, now=None, library=None):
-    """One snapshot of this tier's groups, then thinning (then the Library job); returns (exit code, run record)."""
+    """Snapshot this tier, copy K to its configured second disk if enabled, thin, then run the Library job if due."""
     started = now or utc_now()
     clock = time.monotonic()
     name = f"{started.strftime(STAMP)}-{tier}"
@@ -1468,8 +1795,12 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
     snaps = list_snapshots(root)
     previous = previous_by_group(snaps)  # each group against its own last copy
     selected = [(g, gcfg) for g, gcfg in cfg["groups"].items() if tier in group_tiers(gcfg)]
-    # Groups without a folder share the tier's folder; a group with one gets its own, so it keeps its own
-    # retention (E, F every 6 hours; G hourly; J only when the Claude Code version changed).
+    # Groups with a folder have their own retention. The previous complete K identifies missing repositories.
+    git_cfg = dict(selected).get("K") or {}
+    if git_cfg:
+        previous["git"] = next((r for s in reversed(snaps)
+                                if (r := (((s["receipt"] or {}).get("groups") or {}).get("K") or {}))
+                                and r.get("status") == "ok"), {})
     shared = [(g, gcfg) for g, gcfg in selected if not gcfg.get("folder")]
     unchanged = {}
     own = []
@@ -1498,6 +1829,7 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
     zones_["tmp"].container.mkdir(exist_ok=True)
     zones_["snapshots"].container.mkdir(exist_ok=True)
     failures, warnings, alarms, lines, names, latched = [], [], [], {}, [], None
+    git_receipt = None
     for unit, groups in units:
         receipt, unit_failures, unit_warnings = _pack_unit(cfg, tier, unit, groups, started, clock, zones_,
                                                            previous, base, unchanged if unit == name else None)
@@ -1508,8 +1840,9 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
         names.append(unit)
         if receipt["alarms"]:
             latched = latch_alarms(root, receipt["alarms"], unit)
+        if receipt["groups"].get("K", {}).get("status") == "ok":
+            git_receipt = receipt
     latched = latched or read_json(root / "receipts" / "ALARM.json")
-    finished = iso(utc_now())
     thinning = {"removed": [], "skipped": None}
     if latched:
         thinning["skipped"] = "an alarm is latched (oc.sh backup status; oc.sh backup ack after checking)"
@@ -1520,8 +1853,14 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
         thinning["removed"], thin_problems = apply_thinning(cfg, plan, zones_)
         thinning["deferred"] = len(plan["deferred"])
         problems += thin_problems
+    if git_receipt and git_cfg.get("second_root"):
+        try:
+            entry["git_second_disk"] = copy_git_to_second_disk(cfg, root, git_receipt,
+                                                              thin=not thinning["skipped"])
+        except (OSError, GuardError, SnapshotError) as error:
+            failures.append(f"K second disk: {error}"[:400])
     outcome = "alarm" if latched else "failed" if failures else "ok"
-    entry.update(outcome=outcome, finished_at=finished, seconds=round(time.monotonic() - clock, 1),
+    entry.update(outcome=outcome, finished_at=iso(utc_now()), seconds=round(time.monotonic() - clock, 1),
                  snapshot=names[0] if len(names) == 1 else name, snapshots=names,
                  failures=failures, warnings=warnings, alarms=alarms, thinning=thinning, problems=problems,
                  cleaned=cleaned, groups=lines)
@@ -1554,6 +1893,8 @@ def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base, 
                 result = pack_nodes_group(cfg, group_name, gcfg, tmpdir)
             elif gcfg["kind"] == "rebuild":
                 result = pack_rebuild_group(cfg, group_name, gcfg, tmpdir)
+            elif gcfg["kind"] == "git":
+                result = pack_git_group(cfg, group_name, gcfg, tmpdir, zones_, previous.get("git") or {})
             else:
                 result = pack_sqlite_group(cfg, group_name, gcfg, tmpdir, zones_, previous, tier, unit,
                                            zones_["snapshots"].container)
@@ -1589,15 +1930,20 @@ def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base, 
     receipt["finished_at"] = iso(utc_now())
     receipt["seconds"] = round(time.monotonic() - clock, 1)
     write_json_new(tmpdir / "receipt.json", receipt)
+    _publish_snapshot(tmpdir, final)
+    return receipt, failures, warnings
+
+
+def _publish_snapshot(tmpdir, final):
+    """Publish one complete, dated directory by a same-volume rename."""
     for attempt in range(6):  # Windows may hold a just-written file open for a moment (a virus scan)
         try:
             os.rename(tmpdir, final)
-            break
+            return
         except OSError:
             if attempt == 5:
                 raise
             time.sleep(0.5 * 2 ** attempt)
-    return receipt, failures, warnings
 
 
 def _group_line(result):
@@ -1941,7 +2287,7 @@ def _write_tar(out, members, level):
 
 
 def _copy_file(source, target, expect_sha=None):
-    """Copy a packed local file into the Library's staging folder (new file, fsynced), checking its checksum."""
+    """Copy a packed file into a new staged file, fsyncing it and checking its checksum."""
     digest = hashlib.sha256()
     with open(source, "rb") as src, open(target, "xb") as dst:
         for block in iter(lambda: src.read(8 << 20), b""):
@@ -1953,6 +2299,39 @@ def _copy_file(source, target, expect_sha=None):
     if expect_sha and sha != expect_sha:
         raise SnapshotError(f"{Path(source).name}: checksum {sha[:12]} is not the receipt's {expect_sha[:12]}")
     return {"file": Path(target).name, "bytes": os.path.getsize(target), "sha256": sha}
+
+
+def _git_second_root(cfg):
+    value = cfg["groups"].get("K", {}).get("second_root")
+    return check_root(_git_path(cfg, value), GIT_SECOND_ID, cfg) if value else None
+
+
+# @beacon[
+#   id=backup@copy_git_to_second_disk,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=When K's second root is enabled, copies the finished dated Git archives and receipt with checksum checks, then atomically publishes on that disk and applies K's own retention. Never rereads a source or sends K to the Library.,
+# ]
+def copy_git_to_second_disk(cfg, local, receipt, *, thin):
+    """Copy one published K snapshot, not its sources, into the marked second disk."""
+    root = _git_second_root(cfg)
+    zones_ = _snapshot_zones(root, GIT_SECOND_ID)
+    _, problems = _cleanup_leftovers(cfg, zones_)
+    snapshot = receipt["snapshot"]
+    final = zones_["snapshots"].container / snapshot
+    tmpdir = zones_["tmp"].container / f".tmp-{snapshot}-{os.getpid()}"
+    if os.path.lexists(final):
+        raise GuardError(f"{final} already exists: dated copies are not overwritten")
+    tmpdir.mkdir()
+    try:
+        for item in receipt["groups"]["K"]["packed"]:
+            _copy_file(local / "snapshots" / snapshot / item["file"], tmpdir / item["file"], item["sha256"])
+        write_json_new(tmpdir / "receipt.json", receipt)
+        _publish_snapshot(tmpdir, final)
+    finally:
+        guarded_delete(tmpdir, zones_["tmp"], cfg)
+    removed, issues = apply_thinning(cfg, plan_thinning(list_snapshots(root), cfg), zones_) if thin else ([], [])
+    return {"snapshot": snapshot, "removed": removed, "problems": problems + issues}
 
 
 def _library_sources(snaps):
@@ -2748,10 +3127,10 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, a group's newest good copy is older than its tier allows (A-D 45 minutes, G 150 minutes, E and F 7 hours, H, I and J 26 hours), the last daily base over 26 hours, an alarm is latched, the Library fails (no marker, no daily set within 26 hours, no weekly item within 8 days, its last run failed; a SyncBack-window refusal is recorded, not red), or the verify fails (the last one failed, or none passed within 8 days); a long run (hourly, 6-hour, daily, Library, verify) still inside its lock limit suspends the 15-minute staleness (current-run.json). Per group the newest good copy and its age, the Library's sets, the last verify, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
+#   comment=oc.sh backup status: reports each group's newest good copy, K's repository and changed worktree counts, the optional second disk, the Library, verification and disk use. Missing, stale or failed copies and latched alarms turn it red; time inside a long run's lock limit does not count toward 15-minute staleness. The Manager App reads its JSON.,
 # ]
 def status_report(cfg, now=None):
-    """The backup's health as one dictionary (the App's warning box reads it)."""
+    """Report backup health, including Git worktree counts and the second disk when enabled."""
     now = now or utc_now()
     out = {"state": "ok", "problems": [], "root": cfg["local_root"], "checked_at": iso(now)}
     try:
@@ -2788,7 +3167,7 @@ def status_report(cfg, now=None):
     if (age is None or age > stale.get("15m", 45)) and not in_progress:
         out["problems"].append(f"no good run for {'ever' if age is None else f'{age:.0f} min'} "
                                f"(limit {stale.get('15m', 45)} min)")
-    dailies = [s for s in snaps if s["tier"] == "daily" and s["receipt"]]
+    dailies = [s for s in snaps if s["tier"] == "daily" and not s["label"] and s["receipt"]]
     daily_age = _age_minutes(dailies[-1]["receipt"].get("finished_at"), now) if dailies else None
     out["last_daily"] = dailies[-1]["name"] if dailies else None
     out["last_daily_age_minutes"] = daily_age
@@ -2810,6 +3189,10 @@ def status_report(cfg, now=None):
                             "packed_bytes": sum(p["bytes"] for p in group.get("packed") or []),
                             "files": group.get("tree_files", group.get("files")), "bytes": group.get("tree_bytes", group.get("bytes")),
                             "title": group.get("title")}
+            if name == "K":
+                repositories = group.get("repositories", {})
+                groups[name].update(repositories=len(repositories),
+                                    changed_worktrees=sum(r["dirty"] for r in repositories.values()))
     out["groups"] = groups
     for name, gcfg in cfg["groups"].items():
         tiers = group_tiers(gcfg)
@@ -2836,6 +3219,19 @@ def status_report(cfg, now=None):
     if cfg.get("library_root"):
         out["library"] = library_status(cfg, now)
         out["problems"] += out["library"]["problems"]
+    second = cfg["groups"].get("K", {}).get("second_root")
+    if second:
+        out["git_second_disk"] = row = {"root": second, "snapshot": None}
+        try:
+            copies = [s for s in list_snapshots(_git_second_root(cfg))
+                      if ((s["receipt"] or {}).get("groups") or {}).get("K", {}).get("status") == "ok"]
+            if copies:
+                row.update(snapshot=copies[-1]["name"],
+                           age_minutes=_age_minutes(copies[-1]["receipt"].get("finished_at"), now))
+            if not copies or row["age_minutes"] is None or row["age_minutes"] > stale.get("daily", 1560):
+                out["problems"].append("K second disk has no fresh copy")
+        except (OSError, GuardError) as error:
+            out["problems"].append(f"K second disk: {error}")
     out["verify"] = verify_status(cfg, root, snaps, now)
     out["problems"] += out["verify"]["problems"]
     if out["problems"]:
@@ -2844,6 +3240,7 @@ def status_report(cfg, now=None):
 
 
 def render_status(report):
+    """Format status for the terminal, including the size and coverage of the Git copies."""
     lines = [f"WSL backup · {report.get('root')} · {report['state'].upper()}"]
     for problem in report.get("problems", []):
         lines.append(f"  ! {problem}")
@@ -2860,8 +3257,13 @@ def render_status(report):
     for name, group in sorted((report.get("groups") or {}).items()):
         where = (f"unchanged since {group['held_in']}" if group.get("mode") == "unchanged"
                  else f"{group.get('mode') or ''} {_mb(group.get('packed_bytes'))} packed".strip())
+        if "repositories" in group:
+            where += f" · {group['repositories']} repositories, {group['changed_worktrees']} changed worktrees"
         lines.append(f"  {name} {(group.get('title') or '')[:42]:<42} {group.get('age_minutes') or 0:.0f} min ago"
                      f" · {where}")
+    second = report.get("git_second_disk")
+    if second:
+        lines.append(f"  K second disk    {second['root']} · {second['snapshot'] or 'no good copy'}")
     snaps = report.get("snapshots") or {}
     if snaps:
         tiers = ", ".join(f"{k} {v}" for k, v in sorted(snaps.get("by_tier", {}).items()))
@@ -2934,21 +3336,53 @@ def _verify_packed(snapshot_path, packed):
 
 
 # @beacon[
+#   id=backup@restore_git_group,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Restores K's checked archives into new recovery folders, all repositories or the selected source. Each holds its common Git directory, worktree inventory and changed working files byte for byte; it never repairs saved pointers or writes into an original checkout.,
+# ]
+def restore_git_group(folder, entry, dest, repository):
+    """Select and recover Git capsules, leaving the archived admin data and file overlays separate."""
+    repos = entry["repositories"]
+    selected = ([r for r in repos if r == repository or Path(r).name == repository] if repository else list(repos))
+    if repository and len(selected) != 1:
+        raise SnapshotError(f"{repository!r} is absent or ambiguous: use the original absolute repository path")
+    copies = {p["file"]: p for p in entry["packed"]}
+    restored = {}
+    for source in selected:
+        archive = repos[source]["file"]
+        if not GIT_PACK_RE.fullmatch(archive) or archive not in copies:
+            raise SnapshotError(f"{source}: its Git archive is missing from the receipt")
+        packed = copies[archive]
+        _verify_packed(folder, [packed])
+        target = dest if repository else dest / archive.removesuffix(".tar.gz")
+        manifest, counts = _unpack_git_archive(folder / archive, target)
+        if manifest.get("repository") != source or any(counts[key] != packed[key] for key in counts):
+            raise SnapshotError(f"{archive}: its repository or members differ from the receipt")
+        restored[source] = {"to": str(target), "worktrees": len(manifest["worktrees"]), **counts}
+    return restored
+
+
+# @beacon[
 #   id=backup@restore_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup restore --to: unpacks one group of one snapshot into a NEW side folder only (putting a database back at its own path is restore_in_place): checksums first; a C delta takes each file from wherever its manifest says (the base or the snapshot itself); a torn last line of a transcript is dropped; a database is unpacked and must pass quick_check; G's nodes-cache snapshot comes back under its own name and must parse; J unchanged in a daily folder is taken from its own folder.,
+#   comment=oc.sh backup restore --to: checks checksums and unpacks one group's copy into a new side folder. K can select a repository and read the second disk; its bytes and admin paths are preserved. C reads its base and drops a torn transcript line, databases get quick_check, G parses and J can point to its own folder.,
 # ]
-def restore_group(cfg, group, snapshot, to):
-    """Unpack one group of one snapshot into the new folder `to`; return what was written."""
-    root = check_root(cfg["local_root"], LOCAL_ID, cfg)
+def restore_group(cfg, group, snapshot, to, *, repository=None, second_disk=False):
+    """Unpack a group into a new side folder; for Git, optionally select a repository or the second disk."""
+    if group != "K" and (repository or second_disk):
+        raise GuardError("--repo and --second-disk apply only to group K")
+    root = _git_second_root(cfg) if second_disk else check_root(cfg["local_root"], LOCAL_ID, cfg)
+    if root is None:
+        raise GuardError("group K has no configured second disk")
     if not to or not os.path.isabs(str(to)):
         raise GuardError("--to must be an absolute path")
     dest = Path(to)
     if dest.exists() or dest.is_symlink():
         raise GuardError(f"{dest} already exists: a restore only writes into a new folder")
     real_parent = Path(os.path.realpath(dest.parent))
-    for forbidden in (root, Path(os.path.realpath(cfg["state_dir"]))):
+    for forbidden in (root, Path(cfg["local_root"]).resolve(), Path(cfg["state_dir"]).resolve()):
         if real_parent == forbidden or forbidden in real_parent.parents:
             raise GuardError(f"{dest} is inside the backup's own tree")
     snap_path = root / "snapshots" / snapshot
@@ -2963,6 +3397,9 @@ def restore_group(cfg, group, snapshot, to):
         return restore_group(cfg, group, result["copy_in"], to)
     dest.mkdir(parents=True)
     out = {"group": group, "snapshot": snapshot, "to": str(dest)}
+    if gcfg["kind"] == "git":
+        out["repositories"] = restore_git_group(snap_path, result, dest, repository)
+        return out
     if gcfg["kind"] == "nodes":  # G: the nodes-cache snapshot back under its own name, parsed
         _verify_packed(snap_path, result.get("packed"))
         target = dest / (result.get("source_name") or "nodes_export_snapshot.json")
@@ -3417,14 +3854,29 @@ def _verify_plan_local(cfg, snaps, snapshot):
     return picks, absent
 
 
+def _verify_git_group(cfg, gcfg, folder, entry, stage):
+    """Check each Git capsule without reading objects from the live stores or their remotes."""
+    by_file = {r["file"]: source for source, r in entry["repositories"].items()}
+    if sorted(by_file) != sorted(p["file"] for p in entry["packed"]):
+        raise SnapshotError(f"{folder.name}: its repository list and Git archives differ")
+    for item in entry["packed"]:
+        name = item["file"]
+        if not GIT_PACK_RE.fullmatch(name):
+            raise SnapshotError(f"{name}: not a Git archive name")
+        manifest = _check_git_archive(cfg, gcfg, folder / name, stage, item)
+        if manifest.get("repository") != by_file[name]:
+            raise SnapshotError(f"{name}: its repository differs from the receipt")
+    return {"repositories": len(by_file), "fsck": "ok"}
+
+
 # @beacon[
 #   id=backup@verify_backup,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup verify [SNAPSHOT] (weekly, Sunday 05:45): proves every kind of copy reads back, under the run lock (waits like the daily base; 15-minute runs it displaces are expected skips; thinning cannot remove what it reads): every packed file's checksum in every local snapshot and Library set; every C delta finds its base; each group's newest copy (or every group in SNAPSHOT) streamed (tars read through, never unpacked to disk: every .json and complete .jsonl line parsed, file counts and sizes against the receipt and C's manifest) or unpacked into the staging zone (a database: room checked, quick_check, size; removed through the guard) or parsed (G); the Library's newest daily set, weekly transcripts and host copy and every export likewise (a secret in a copy is never a finding). A bad check fails at once; a file another program holds open is skipped once, failed twice. Writes receipts/verify-last-run.json (-success, -failure), one journal line; exits 0 ok, 1 failed.,
+#   comment=oc.sh backup verify [SNAPSHOT] (Sunday 05:45): under the run lock checks retained checksums, C bases, the newest copy of each group and the Library. Streams ordinary tars, stages SQLite for quick_check and stages K's Git stores for offline git fsck; checks the optional second disk's archive checksums. Writes a verification receipt and journal verdict.,
 # ]
 def verify_backup(cfg, snapshot=None, now=None):
-    """oc.sh backup verify: takes the run lock; returns (exit code, record)."""
+    """Verify readable, restorable copies under the run lock, including offline checks of Git stores."""
     started = now or utc_now()
     name = f"{started.strftime(STAMP)}-verify"
     entry = {"verify": name, "scope": snapshot or "all", "started_at": iso(started)}
@@ -3495,12 +3947,25 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
             for g, item in (s["receipt"].get("items") or {}).items():
                 sha_jobs += [(f"Library {kind}/{s['name']}/{p['file']}", str(s["path"] / p["file"]), p["sha256"])
                              for p in item.get("packed") or []]
-    # 2. The deep checks: tars stream in the pool meanwhile; databases unpack here, one at a time.
+    if not snapshot and cfg["groups"].get("K", {}).get("second_root"):
+        try:
+            copies = list_snapshots(_git_second_root(cfg))
+            if not copies:
+                raise SnapshotError("no second-disk Git snapshot")
+            for snap in copies:
+                git_entry = ((snap["receipt"] or {}).get("groups") or {}).get("K") or {}
+                if git_entry.get("status") != "ok":
+                    raise SnapshotError(f"{snap['name']}: no readable K receipt on the second disk")
+                sha_jobs.extend((f"second disk/{snap['name']}/{p['file']}", str(snap["path"] / p["file"]), p["sha256"])
+                                for p in git_entry["packed"])
+        except (OSError, GuardError, SnapshotError) as error:
+            checks["K second disk"] = {"status": "failed", "error": str(error)}
+    # 2. The deep checks: ordinary tars stream in the pool; databases and Git stores unpack one at a time.
     picks, absent = _verify_plan_local(cfg, snaps, snapshot)
     for g in absent:
         checks[g] = {"status": "failed", "error": "no good copy to verify"}
     tar_jobs = {}  # check key -> [future]
-    db_jobs, json_jobs, post = [], [], []
+    db_jobs, json_jobs, git_jobs, post = [], [], [], []
     with _pool(workers) as pool:
         sha_futures = [pool.submit(_sha_job, job) for job in sha_jobs]
 
@@ -3518,6 +3983,8 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
                 db_jobs.append((g, snap["path"], g, gentry, ()))
             elif kind == "nodes":
                 json_jobs.append((g, snap["path"] / gentry["packed"][0]["file"], gentry))
+            elif kind == "git":
+                git_jobs.append((g, snap["path"], gentry))
             else:
                 tars(g, snap["path"], gentry.get("packed") or [], g)
                 post.append((g, g, gentry, snap))
@@ -3580,6 +4047,13 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
                 checks[g].update(status="failed", error=f"does not read back as JSON: {type(error).__name__}: {error}"[:300])
             except OSError as error:
                 checks[g].update(status="skipped", error=f"could not be read now: {error}"[:300])
+        for g, folder, gentry in git_jobs:
+            try:
+                if gentry.get("status") != "ok":
+                    raise SnapshotError(gentry.get("error") or "no good Git copy")
+                checks[g].update(_verify_git_group(cfg, cfg["groups"][g], folder, gentry, zones_["git-check"]))
+            except (OSError, SnapshotError, EOFError, tarfile.TarError, ValueError, zlib.error) as error:
+                checks[g].update(status="failed", error=f"{type(error).__name__}: {error}"[:300])
         exports = {"status": "ok", "files": 0}
         for s in newest.get("exports", []) if lib else []:
             for export, meta in (((s["receipt"].get("items") or {}).get("H") or {}).get("exports") or {}).items():
@@ -3647,7 +4121,8 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
     if deltas["errors"]:
         deltas.update(status="failed", error="; ".join(deltas["errors"][:3]))
     checks["C deltas"] = {k: v for k, v in deltas.items() if k != "errors"}
-    left = [p.name for p in stage.container.iterdir() if STAGE_FILE_RE.fullmatch(p.name)]  # under the lock: ours
+    left = [p.name for p in stage.container.iterdir()
+            if STAGE_FILE_RE.fullmatch(p.name) or GIT_STAGE_RE.fullmatch(p.name)]  # under the lock: ours
     if left:
         checks["staging"] = {"status": "failed", "error": f"left in staging: {left}"}
     # 4. The verdict: a bad check fails at once; a check that could not read a file now is skipped once, and fails
@@ -3671,6 +4146,8 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
             return f"{key} {c.get('status', 'failed').upper()}"
         if "quick_check" in c:
             return f"{key} quick_check {c['quick_check']} {c.get('bytes', 0) / 1e9:.1f} GB"
+        if "fsck" in c:
+            return f"{key} git fsck {c['fsck']} ({c['repositories']} repositories)"
         if "nodes" in c:
             return f"{key} {c['nodes']} nodes" if c.get("nodes") is not None else \
                 f"{key} parsed {c.get('bytes', 0) / 1e6:,.0f} MB"
@@ -3797,19 +4274,24 @@ def _init_library(cfg, root):
     return lib
 
 
-def init(cfg):
-    """Create the local root with its marker, the staging folders, and the Library root with its own marker
-    (idempotent; sudo for /var/lib)."""
-    root = Path(cfg["local_root"])
+def _init_snapshot_root(cfg, root, marker_id):
     if not root.is_dir():
         root.mkdir()
     marker = root / MARKER
     if not marker.exists():
         if any(root.iterdir()):
             raise GuardError(f"{root} is not empty and has no marker: is it the right folder? Nothing written.")
-        _write_marker(root, LOCAL_ID)
-    check_root(root, LOCAL_ID, cfg)
-    for sub in ("snapshots", ".tmp", "receipts", LIBRARY_STAGE):
+        _write_marker(root, marker_id)
+    root = check_root(root, marker_id, cfg)
+    for sub in ("snapshots", ".tmp"):
+        (root / sub).mkdir(exist_ok=True)
+    return root
+
+
+def init(cfg):
+    """Prepare the marked backup roots and staging folders (idempotent; sudo for /var/lib)."""
+    root = _init_snapshot_root(cfg, Path(cfg["local_root"]), LOCAL_ID)
+    for sub in ("receipts", LIBRARY_STAGE):
         (root / sub).mkdir(exist_ok=True)
     state = Path(cfg["state_dir"])
     for folder in (state, state / "stage", state / "last-good"):
@@ -3824,8 +4306,12 @@ def init(cfg):
         _write_marker(stage, STAGE_ID)
     check_root(stage, STAGE_ID, cfg)
     lib = _init_library(cfg, root) if cfg.get("library_root") else None
+    second = cfg["groups"].get("K", {}).get("second_root")
+    if second:
+        second = _init_snapshot_root(cfg, _git_path(cfg, second), GIT_SECOND_ID)
     print(f"ready: {root} (marker {LOCAL_ID}), {stage} (marker {STAGE_ID})"
-          + (f" and {lib} (marker {LIBRARY_ID})" if lib else ""))
+          + (f", {lib} (marker {LIBRARY_ID})" if lib else "")
+          + (f", {second} (marker {GIT_SECOND_ID})" if second else ""))
     return 0
 
 
@@ -3833,13 +4319,14 @@ def init(cfg):
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The oc.sh backup surface: init, run --tier 15m|1h|6h|daily [--library|--library-catch-up], library [--dry-run] [--weekly|--no-weekly], status [--json], verify [SNAPSHOT] [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER | --in-place (B, D, E, F), ack, units [--install].,
+#   comment=The oc.sh backup surface: init, tiered run, library, status, verify, prune, restore, ack and units. Restore goes into a new side folder; K can select a repo and the optional second disk. Only the named databases can be restored in place.,
 # ]
 def main(argv=None):
+    """Dispatch the backup commands and print their receipts or verdicts."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, help="default config/backup.json (or OC_BACKUP_CONFIG)")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init", help="both roots and their markers, the staging folders (idempotent)")
+    sub.add_parser("init", help="prepare the marked roots and staging folders (idempotent)")
     command = sub.add_parser("run", help="one snapshot, then thinning")
     command.add_argument("--tier", choices=TIERS, required=True)
     then = command.add_mutually_exclusive_group()
@@ -3855,7 +4342,7 @@ def main(argv=None):
     command.add_argument("--json", action="store_true")
     command = sub.add_parser("status", help="freshness, failures, alarms, disk use")
     command.add_argument("--json", action="store_true")
-    command = sub.add_parser("verify", help="prove the copies read back: checksums, quick_check, JSON, C bases")
+    command = sub.add_parser("verify", help="prove the copies read back: checksums, quick_check, JSON, C bases, git fsck")
     command.add_argument("snapshot", nargs="?", help="one local snapshot (default: every kind of copy)")
     command.add_argument("--json", action="store_true")
     command = sub.add_parser("prune", help="what thinning keeps and removes")
@@ -3866,6 +4353,8 @@ def main(argv=None):
     command = sub.add_parser("restore", help="one group of one snapshot into a new side folder, or a database in place")
     command.add_argument("group")
     command.add_argument("--from", dest="snapshot", required=True)
+    command.add_argument("--repo", help="for group K: one repository name or original absolute path")
+    command.add_argument("--second-disk", action="store_true", help="for group K: read from the configured second disk")
     where = command.add_mutually_exclusive_group(required=True)
     where.add_argument("--to", help="a new side folder")
     where.add_argument("--in-place", action="store_true",
@@ -3933,8 +4422,10 @@ def main(argv=None):
                 print("an alarm is latched: no run thins until oc.sh backup ack")
             return 0
         if args.command == "restore":
+            if args.in_place and (args.repo or args.second_disk):
+                raise GuardError("--repo and --second-disk are for a Git side restore")
             done = restore_in_place(cfg, args.group, args.snapshot) if args.in_place else \
-                restore_group(cfg, args.group, args.snapshot, args.to)
+                restore_group(cfg, args.group, args.snapshot, args.to, repository=args.repo, second_disk=args.second_disk)
             print(json.dumps(done, indent=1))
             return 0
         if args.command == "ack":

@@ -155,7 +155,9 @@ stays mounted through clock and list repaints and uses the summaries already loa
 last-event age (OpenCode: read age), context and as-of time, without activity words or
 background counts. Offline/observation failures, sleeping/ended states and settings-unverified
 warnings remain because they describe a real limitation, not routine activity. The phone's
-Chat ribbon is unchanged. **With no conversation selected**, this long top bar has a dashed blue
+Chat status has its own disclosure (see *Phone Manager page* below). The desktop ribbon's activity
+text stays on one line, with the full line and the existing evidence on hover.
+**With no conversation selected**, this long top bar has a dashed blue
 outline and offers **Click here to select Manager-Session-NNN**, naming the same newest Manager as
 the top of Programs, even with Programs hidden. Click (or focus it and press Enter/Space) takes the
 Manager row's existing conversation/validated Send and Refine selection path, with no confirmation.
@@ -4697,6 +4699,10 @@ conversation's title, and the line under it says *Live · idle*, *Working* or *S
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
 row of toggles; each opens its panel below the row.
+
+The Chat status under the Manager chips reserves one line, even when empty, in ordinary and
+maximized Chat. If a notice runs past the available width, tap the row (▾) for the full text;
+tap it again (▴) to shrink it. Changes to the text never change the height of the collapsed row.
 
 **Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,
