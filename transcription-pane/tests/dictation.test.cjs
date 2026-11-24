@@ -509,3 +509,44 @@ test('the worklet: 48 kHz stereo to 16 kHz mono PCM in quarter-second chunks, on
   p.port.onmessage({ data: 'flush' });
   assert.deepEqual(posted, ['done'], 'nothing after a pause');
 });
+
+test('Leg 18 · a new recording starts while an older finish drains: the old turn completes on its own — sends once on its own draft — and the new one is never disturbed', async () => {
+  const r = rig({ deliverMs: 300 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.side(); r.talk(16000); await r.stop(); await settle();
+  assert.equal(r.recorder.state(), 'finishing', 'A is finishing');
+  r.draft = 'b1';                                     // ＋ moved the box to the fresh pill
+  await r.tap();                                      // 🎙 starts the next recording at once
+  assert.equal(r.recorder.state(), 'recording');
+  assert.equal(r.recorder.state(), 'recording');
+  r.talk(16000); await r.side();                      // B submits a chunk while A still transcribes
+  await r.advance(2500);                              // A drains and sends — while B records on
+  assert.deepEqual(r.log.sends.map(s => s.id), ['a1'], 'A sent once, by its own draft id');
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'a1', 'b1'], 'A\'s chunks landed first, in order, then B\'s');
+  assert.equal(r.recorder.state(), 'recording', 'B was never disturbed');
+  r.talk(16000); await r.stop(); await r.advance(1500);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['a1', 'b1'], 'B then sent once, on its own draft');
+  assert.deepEqual(r.log.finished, [], 'a sending finish hands its final pass to the Send (the gate), as before');
+});
+
+test('Leg 18 · cancelSend(id) cancels only that turn\'s finish while another recording runs; the button\'s "on the way" counts only its own subject', async () => {
+  const r = rig({ deliverMs: 300 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.side(); r.talk(16000); await r.stop(); await settle();
+  assert.equal(r.recorder.state(), 'finishing');
+  r.draft = 'b1'; await r.tap();                      // B records while A drains
+  r.talk(16000);
+  assert.equal(r.recorder.cancelSend('a1'), true, '✕ on A (tapped back on its pill) cancels A alone');
+  assert.equal(r.recorder.cancelSend('a1'), false, 'nothing of A left to cancel');
+  assert.equal(r.recorder.sending(), false);
+  await r.advance(2000);
+  assert.deepEqual(r.log.sends, [], 'nothing was sent');
+  assert.deepEqual(r.log.finished, ['a1'], 'A\'s chunks still landed and its final pass ran');
+  assert.equal(r.recorder.state(), 'recording', 'B records on, undisturbed');
+  const pending = r.b.dataset.pending;                // the face counts only the recording in progress
+  r.talk(16000); await r.side();                      // B queues a chunk: the count is B\'s share alone
+  assert.equal(r.b.dataset.pending, '1');
+  assert.ok(!pending || pending === '1', 'never A\'s draining chunks on B\'s face');
+  await r.stop(); await r.advance(1500);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['b1']);
+});

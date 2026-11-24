@@ -5215,7 +5215,13 @@ second is ignored). Chunks are transcribed side by side
 but reach the draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of
 the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
 as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
-that Refine is through. **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
+that Refine is through. **Since Leg 18 the wait after 📤 is detached:** ＋ may open the next turn's pill and 🎙 may start
+it at once while the sent turn still finishes — each finished recording owns its drain (its draft id, its queue share,
+its cancel), its remaining chunks land and refine in its own draft by id (`phoneRefine`'s background passage), its final
+pass runs and it sends exactly once; the pill a recording began on is never swept while its words are in flight
+(`drafts.hold`), ✕ Cancel send follows the pill on screen (tap back on a busy pill to cancel that turn), several turns
+may wait at once, and a Send that finds another Send's POST still open waits for it and then goes, by its own draft
+(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`). **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
 `phoneStructure`): about 9 s after a chunk lands, with no chunk, Refine or Send running on that draft (a recording is
 none of these: passes run while 🎙 keeps recording) and at least 250 new characters since the last pass (10 passes a
 draft at most, one at a time, never restarted; a draft cleared or replaced by hand counts afresh), one call reviews the

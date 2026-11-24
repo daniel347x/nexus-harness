@@ -285,45 +285,69 @@
   //   id=opc-pane@opcStructure.gate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The wait before a Send or Save (m.js on /m; app.js on the desktop; reply.js's Send and RA&S; note-editor.js's Save), over one lane: 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send of that draft meanwhile is Send now, a Send of another draft goes at once) show their wait (o.bar 'Structuring the draft … ~N s' with Send now) and ✕ Cancel send (o.show(pending)), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes the finish a plain Finish). Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
+  //   comment=The wait before a Send or Save (m.js on /m; app.js on the desktop; reply.js's Send and RA&S; note-editor.js's Save), over one lane, ONE WAIT PER DRAFT (Leg 18): 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send of that draft meanwhile is Send now, a Send of another draft goes at once) each show their own wait (o.bar 'Structuring the draft … ~N s' with Send now), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes that finish a plain Finish). The bar and the ✕ (o.show) follow the pill on screen (o.boxId): the box's own draft's wait when it has one, else the oldest waiting; without o.boxId, always the oldest (one wait at a time, as before). Several turns may wait at once and each sends or is cancelled on its own. Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
   // ]
   function gate(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now());
-    let pending = null, sendNow = null;
-    function show(p) { pending = p ? { ...p, since: pending && pending.id === p.id ? pending.since : now() } : null; o.show?.(pending); }
+    const waits = new Map();  // draft id → its wait: {id, phase:'structure'|'chunks', since, cancel, skipNow?, painter?}
+    // The wait the composer shows: its own draft's when the box shows one, else the oldest waiting.
+    const entry = () => {
+      const box = o.boxId?.();
+      if (box != null && waits.has(box)) return waits.get(box);
+      return [...waits.values()].sort((a, b) => a.since - b.since)[0] || null;
+    };
+    function show() { const w = entry(); o.show?.(w ? { id: w.id, phase: w.phase } : null); }
+    function repaint() { const w = entry(); if (w?.painter) w.painter(); else if (!w) o.bar?.(''); show(); }
     // Resolves 'done' (the pass landed, or there was none to wait for), 'now' (Send now) or 'cancel' (✕ Cancel send).
     async function wait(id, pass = null) {
       const held = pass ? null : o.lane.hold(id), until = pass || held?.wait;
       if (!until) return 'done';
       const started = now(), left = () => Math.max(1, Math.round(((held?.left ?? o.lane.estimate()) - (now() - started)) / 1000));
       let skipNow, skipCancel; const skip = new Promise(done => { skipNow = () => done('now'); skipCancel = () => done('cancel'); });
-      const paint = () => o.bar?.('🧱 Structuring the draft … ~' + left() + ' s', { now: skipNow });
-      paint(); const ticker = timers.setInterval(paint, 1000); sendNow = skipNow;
-      show({ id, phase: 'structure', cancel: skipCancel });
+      const painter = () => o.bar?.('🧱 Structuring the draft … ~' + left() + ' s', { now: skipNow });
+      const mine = { id, phase: 'structure', since: waits.get(id)?.since ?? now(), cancel: skipCancel, skipNow, painter };
+      waits.set(id, mine);
+      const ticker = timers.setInterval(() => { if (waits.get(id) === mine && entry() === mine) painter(); }, 1000);
+      repaint();
       try {
         const how = await Promise.race([Promise.resolve(until).then(() => 'done'), skip]);
         if (how === 'now') o.lane.forget(id);
         if (how === 'cancel') o.say?.('📤 Send cancelled: nothing was sent; the draft stays, and its structure pass still lands.');
         return how;
-      } finally { timers.clearInterval(ticker); sendNow = null; o.bar?.(''); if (pending?.phase === 'structure') show(null); }
+      } finally { if (waits.get(id) === mine) waits.delete(id); timers.clearInterval(ticker); repaint(); }
     }
     // 🎙's Finish and send, once every chunk is in and refined: the final pass over the whole draft, then send().
     async function dictated(id, send) {
       const how = await wait(id, o.lane.finalPass(id));
-      if (pending?.phase === 'chunks') show(null);  // the last chunks' wait, when no pass needed waiting for
+      if (waits.get(id)?.phase === 'chunks') { waits.delete(id); repaint(); }  // the last chunks' wait, when no pass needed waiting for
       return how === 'cancel' ? 'cancelled' : send();
     }
     // The row's Send of draft `id`: after a pass running on it (a second Send of that draft meanwhile is Send now; a Send of
     // another draft goes its own way: no pass runs on it, so it sends at once).
     async function sendDraft(id, send) {
-      if (sendNow && pending?.id === id) { sendNow(); return 'now'; }
+      const w = waits.get(id);
+      if (w?.phase === 'structure') { w.skipNow(); return 'now'; }
       return await wait(id) === 'cancel' ? 'cancelled' : send();
     }
     // 🎙's Finish and send while its last chunks come in (dictation.js options.pending): ✕ calls `cancel` (its cancelSend).
-    function chunks(id, on, cancel) { if (on) show({ id, phase: 'chunks', cancel }); else if (pending?.phase === 'chunks') show(null); }
-    // ✕ pressed: cancel the waiting Send, unless it appeared only just now.
-    function cancel() { const p = pending; if (!p || now() - p.since < GUARD_MS) return false; p.cancel(); return true; }
-    return { dictated, send: sendDraft, chunks, cancel, pending: () => pending, waiting: () => !!sendNow };
+    // A Send of the same draft already waiting on its pass keeps its own wait.
+    function chunks(id, on, cancel) {
+      if (on) { if (waits.get(id)?.phase !== 'structure') waits.set(id, { id, phase: 'chunks', since: waits.get(id)?.since ?? now(), cancel }); }
+      else if (waits.get(id)?.phase === 'chunks') waits.delete(id);
+      repaint();
+    }
+    // ✕ pressed: cancel the wait the composer shows, unless it appeared only just now. A chunks-phase wait whose finish
+    // was already spent (the Send moved on to its final pass) falls through to that pass's wait (cancelSend reports false).
+    function cancel() {
+      const w = entry(); if (!w || now() - w.since < GUARD_MS) return false;
+      if (w.cancel() === false && w.phase === 'chunks') {
+        const s = waits.get(w.id);
+        if (s?.phase === 'structure') { s.cancel(); return true; }
+      }
+      return true;
+    }
+    return { dictated, send: sendDraft, chunks, cancel, pending: () => { const w = entry(); return w ? { id: w.id, phase: w.phase } : null; },
+      waiting: () => [...waits.values()].some(w => w.phase === 'structure') };
   }
 
   globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,

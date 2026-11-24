@@ -1630,6 +1630,7 @@ function startStructure(clock = {}) {
     text: draftText, busy: structureBusy, write: structureWrite, request: structureRequest, applied: structureApplied,
     say: (text, error) => status(text, error ? 'err' : 'info', null, !error), ...clock }) : null;
   sendGate = structure ? opcStructure.gate({ lane: structure, bar: structureBar, say: text => status(text, 'info', null, true),
+    boxId: () => drafts ? drafts.activeId() : null,
     show: pending => { const x = $('structure-cancel'); if (x) x.hidden = !pending; }, ...clock }) : null;
 }
 function structureBusy(id) {

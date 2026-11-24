@@ -120,6 +120,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   let shownDraft=null, legacyOriginal='';
   // Reply automatic Sends alone wait on the existing Send/receipt owners. A second tap on that draft joins its one Send.
   const replySends=new Set(), replySendWaiters=new Set();
+  // A plain Send that finds another Send's POST still in flight waits here (phoneSend), woken when it settles.
+  const sendWaiters=new Set();
+  // A Send's wait wakes when any in-flight Send settles: the waiters go one by one, oldest first.
+  function wakeSendWaiters() { const waiting=[...sendWaiters]; sendWaiters.clear(); for (const wake of waiting) wake(); }
   // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
   const jobs=new Map();
   let structure=null, chunking=0;  // the 🧱 structure lane (phoneStructure) and the chunks on their way in (deliverDictated)
@@ -186,7 +190,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@deliverDictated,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on as it stands now (typed or Wispr text anywhere in it simply stays where it is), after a blank line (none in an empty draft); the box's draft, with a status line saying so, if that one is gone. Then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. With the keyboard up (⌨, Wispr) the chunk is selected only while phoneRefine reads its passage: then Dan's own caret comes back (one at the old end moves past the chunk), so a key or Wispr's words never replace the chunk; an edit during its Refine parks the result, the chunk's words staying in the box. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. A draft not shown in the box takes the words alone, unrefined ('appended'; Refine works on the box).,
+  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on as it stands now (typed or Wispr text anywhere in it simply stays where it is), after a blank line (none in an empty draft); the box's draft, with a status line saying so, if that one is gone. Then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. With the keyboard up (⌨, Wispr) the chunk is selected only while phoneRefine reads its passage: then Dan's own caret comes back (one at the old end moves past the chunk), so a key or Wispr's words never replace the chunk; an edit during its Refine parks the result, the chunk's words staying in the box. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. Since Leg 18 a draft not shown in the box (＋ opened the next turn's pill while this one finishes) takes its chunk through the SAME Refine by id (phoneRefine's forDraft: the passage the appended words, the context the text above), so a detached turn's last chunk lands refined too.,
   // ]
   async function deliverDictated(text, id) {
     const words=String(text || '').trim(); if (!words) return 'empty';
@@ -196,7 +200,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try {
       while (jobs.has(key)) await new Promise(done=>setTimeout(done,300));
       const join=before=>(before=before.replace(/\s+$/,'')) ? before+'\n\n'+words : words;
-      if (drafts && key !== drafts.activeId()) { drafts.setText(key,join(drafts.get(key)?.text || '')); return 'appended'; }
+      if (drafts && key !== drafts.activeId()) {
+        // The draft left the box (＋ opened the next turn's pill): the chunk still lands and REFINES on its own draft,
+        // out of the box — its passage the appended words, its context the text above them (phoneRefine's forDraft).
+        const base=(drafts.get(key)?.text || '').replace(/\s+$/,''), whole=join(drafts.get(key)?.text || '');
+        drafts.setText(key,whole);
+        const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,
+          {id:key,value:whole,start:base ? base.length+2 : 0,end:whole.length}))();
+        return await refining;
+      }
       const box=$('draft'), before=box.value.replace(/\s+$/,''), start=before ? before.length+2 : 0;
       const typing=document.activeElement === box, a=box.selectionStart, b=box.selectionEnd;
       box.value=join(box.value); changedDraft(); markBreakButton();
@@ -215,11 +227,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // ordinary Send of that draft.
   function sendDictated(id) { const send=paneActivity('send',()=>phoneSend(false,id)); return sendGate ? sendGate.dictated(id,send) : send(); }
   // ✕ Cancel send (#m-send-cancel, in the box's column where 📤 or ⌨ sat; sendGate) while a Send waits: first 🎙's last
-  // chunks (dictation.js options.pending: its cancelSend makes the finish a plain Finish), then the final structure pass.
+  // chunks (dictation.js options.pending: its cancelSend makes that recording's finish a plain Finish), then the final
+  // structure pass. Several turns may drain at once: the bar names that one is sending while any does.
   const SENDING_TEXT='📤 Sends once the last chunk is in and refined …';
+  const pendingChunks=new Set();
   function dictationPending(id, on) {
-    sendGate?.chunks(id,on,()=>dictation?.cancelSend());
-    if (on) structureBar(SENDING_TEXT);
+    sendGate?.chunks(id,on,()=>dictation?.cancelSend(id));
+    if (on) pendingChunks.add(id); else pendingChunks.delete(id);
+    if (pendingChunks.size) structureBar(SENDING_TEXT);
     else if ($('structure')?.querySelector('.m-structure-text')?.textContent === SENDING_TEXT) structureBar('');
   }
 
@@ -3032,7 +3047,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         (rec.nativeId ? ' · message '+rec.nativeId : ''),reason:rec.error || rec.receipt?.detail || rec.receipt?.state || 'Delivery receipt unresolved.'})) return;
     try {
       ocApi.release(rec);
-      if (state.sending?.operationId === rec.operationId) state.sending=false;
+      if (state.sending?.operationId === rec.operationId) { state.sending=false; wakeSendWaiters(); }
       notice('Local hold released after checking; never resent. Original and receipts retained; host work is not cancelled.'); renderJournals();
     }
     catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
@@ -3236,11 +3251,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     // The selected Manager (state.target), or a bound Send's own: a viewed session never receives Send, and never stops one either.
     if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
-    // One Send at a time; R&S finishing on a draft in the background says why it sent nothing, its draft kept.
+    // One POST at a time, never a silent drop (Leg 18): a Send that finds another Send's POST still in flight waits for
+    // it to settle and then goes, on its own draft, to its own Manager.
     if (state.sending) {
-      const reason='another Send was in flight; wait for it to settle';
-      if (chained) { notice(draftWho(id)+'Not sent: '+reason,true); drafts?.mark(id,'failed',reason); }
-      return { reason };
+      notice(draftWho(id)+'Waiting for the earlier Send; this one goes by itself once it settles.',false,'status',true);
+      try {
+        while (state.sending) await new Promise(wake=>sendWaiters.add(wake));
+      } catch (e) { return sendStopped('Send wait failed: '+e.message); }
     }
     let t=home();
     if (backendOf(t) === 'opencode') return await openCodeSend(id,bound ? t : null,replyCurrent);
@@ -3292,7 +3309,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       notice(draftWho(id)+(op?.note || 'Not sent: '+e.message)+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
       return { reason: e.message, uncertain: posted && !REFUSED.has(e.status) };
-    } finally { state.sending=false; renderState(); }
+    } finally { state.sending=false; wakeSendWaiters(); renderState(); }
     } finally { if (waits) replySends.delete(id); }
   }
 
@@ -3366,7 +3383,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       notice(draftWho(id)+note+' · draft kept',true);
       return { reason: e.message, uncertain: posted };
       if (!posted && e.outcome === 'changedBinding') await resync(e.message);
-    } finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
+    } finally { if (state.sending === flight) state.sending=false; wakeSendWaiters(); renderState(); renderJournals(); }
   }
 
   // Thin delegates to the one resolver (refine-settings.js): the names and return shapes
@@ -3539,10 +3556,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   kind=ast,
   //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Settings are one activation snapshot taken before the first await (model, thinking, output cap, budget and parts); a later edit in this origin does not change this job. Genuine whole/budgeted Manager prose, or explicit no-context without target validation. With drafts it is bound to the Manager selected at its start (originHolds): selecting another Manager meanwhile neither discards nor retargets it, and RA&S sends to that Manager (chain.origin); its own conversation, still selected, must still be that generation. A host Claude target re-checks the server frozen pin (GET /api/claude/events with that read's targetRef, leafRef and fileEpoch (contextIdentity is compared from the reply, never sent; never leafUuid)) after the context read and again before apply: a replaced generation or targetRef (bindManager, even with no selection bump), a rewritten prefix, or a pin read that cannot finish never applies, while append-only growth and a streaming leaf taking its record UUID still do. At the second check the desktop's order holds: an edited draft (drafts present and its text changed) whose pin read fails for a non-stale reason parks the finished result (Use Refine result, outcome discarded) instead of failing; an unedited draft's outage still fails, parks nothing and applies nothing. The context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
   // ]
-  async function phoneRefine(mode, chained=false, resolved=null, chain=null) {
-    $('draft').classList.remove('m-refined');
+  async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null) {
+    // forDraft (Leg 18): a Refine of a draft the box does not show — a detached turn's chunk (deliverDictated). Its id,
+    // its whole text and the passage's span come in already; every read, guard and apply below is by that id, and the
+    // box is touched only if it happens to show that draft again unchanged when the result lands.
+    if (!forDraft) $('draft').classList.remove('m-refined');
     // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
-    const id=drafts ? drafts.activeId() : null;
+    const id=forDraft ? forDraft.id : (drafts ? drafts.activeId() : null);
     if (jobs.has(id)) { jobs.get(id).controller.abort(); return 'cancelled'; }
     const sinceBreak=mode === 'break', button=chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine';
     // RA&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
@@ -3551,7 +3571,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // a backup warning riding on one makes it toast, as do a cancel and every stop.
     const say=(text,error=false,quiet=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error,'status',quiet);
     const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
-    const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
+    const box=$('draft'), passage=forDraft ? opcRefineCore.passage(forDraft.value,forDraft.start,forDraft.end)
+      : (sinceBreak ? breakPassage(box) : refinePassage(box)), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
       rev=draftRev(id), omit=noContext();
     // With drafts this job is bound to the Manager selected now (t): selecting another never stops or retargets it, and RA&S
     // sends to t (chain.origin). Without drafts (one box) the selection must still hold, as before.
@@ -3564,7 +3585,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     resolved=resolved || phoneResolved();
     const p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), thinking=resolved.thinking;
     const stated=text=>resolved && opcRefineResolver.substitutionNote(resolved) ? text+' · '+opcRefineResolver.substitutionNote(resolved) : text;
-    if (!apiKey) { setExtra('setup'); $('key').focus(); stop('Enter or import your Refine key. Reading and Send need no key.'); return 'refused'; }
+    if (!apiKey) { if (!forDraft) { setExtra('setup'); $('key').focus(); } stop('Enter or import your Refine key. Reading and Send need no key.'); return 'refused'; }
     const backupNote=retainOriginal(original), controller=new AbortController();
     jobs.set(id,{controller,button}); drafts?.mark(id,'refining'); syncRefine();
     say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''),false,!backupNote);
@@ -5065,7 +5086,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       if (!op || op.state === 'refused') openingNotSent(t.executionId,text,e.message);
       else notice('First message uncertain: '+e.message+' · querying its receipt only, never resent',true);
-    } finally { state.sending=false; renderState(); renderJournals(); }
+    } finally { state.sending=false; wakeSendWaiters(); renderState(); renderJournals(); }
   }
   // @beacon[
   //   id=opc-pane@phoneSendOpeningOpenCode,
@@ -6240,11 +6261,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       structureBar('');
     });
     sendGate=structure ? opcStructure.gate({lane:structure,bar:structureBar,say:text=>notice(text,false,'status',true),
+      boxId:()=>drafts ? drafts.activeId() : null,
       show:pending=>{ const x=$('send-cancel'); if (x) x.hidden=!pending; }}) : null;
     $('send-cancel')?.addEventListener('pointerdown',event=>event.preventDefault());  // the draft keeps its focus
     $('send-cancel')?.addEventListener('click',()=>void sendGate?.cancel());
     if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
       deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
+      began:id=>drafts?.hold(id),ended:id=>drafts?.unhold(id),
       ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       pauseButton:$('mic-pause'),keyboardButton:$('kbd')});
     else if ($('mic')) $('mic').hidden=true;

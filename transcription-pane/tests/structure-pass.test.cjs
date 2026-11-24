@@ -386,40 +386,44 @@ function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
   const dctx = vm.createContext({ performance: { now: () => clock }, document: { hidden: false, addEventListener() {} }, confirm: () => true,
     queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView, addEventListener() {} });
   vm.runInContext(read('dictation.js'), dctx);
-  const r = { draft: '', chunking: 0, log, advance, refineMs };
+  const r = { draft: '', draft2: '', active: 'd1', chunking: 0, log, advance, refineMs };
   const said = [...transcripts], answers = [...passes];
-  r.lane = S.lane({ timers: api, now: () => clock, active: () => 'd1', text: id => id === 'd1' ? r.draft : null, busy: () => r.chunking > 0,
-    write: (id, text) => { r.draft = text; },
+  const wordsOf = id => id === 'd1' ? r.draft : id === 'd2' ? r.draft2 : null, put = (id, text) => { if (id === 'd1') r.draft = text; else if (id === 'd2') r.draft2 = text; };
+  r.lane = S.lane({ timers: api, now: () => clock, active: () => r.active, text: wordsOf, busy: () => r.chunking > 0,
+    write: put,
     request: (id, text, signal) => {
-      log.requests.push({ text, at: clock, recording: r.recorder.state() });
+      log.requests.push({ id, text, at: clock, recording: r.recorder.state() });
       const reply = answers.shift() || { ms: 3000, ops: [] };
       return new Promise((resolve, reject) => {
         api.setTimeout(() => resolve({ text: JSON.stringify(typeof reply.ops === 'function' ? reply.ops(text) : reply.ops) }), reply.ms);
         signal.addEventListener('abort', () => reject(new Error('aborted')));
       });
     },
-    applied: (id, info) => log.applied.push({ at: clock, recording: r.recorder.state(), final: info.final }), say: () => {} });
+    applied: (id, info) => log.applied.push({ id, at: clock, recording: r.recorder.state(), final: info.final }), say: () => {} });
   // The wait before a Send, as m.js wires it (sendGate): its bar and its ✕ Cancel send (r.shown), Send through send().
-  r.gate = S.gate({ lane: r.lane, timers: api, now: () => clock, bar: text => { if (text) log.bars.push(text); }, show: p => { r.shown = !!p; }, say: () => {} });
-  const sent = () => { log.sends.push({ at: clock, draft: r.draft }); return 'sent'; };
+  // The ✕ and the bar follow the pill on screen (boxId, Leg 18).
+  r.gate = S.gate({ lane: r.lane, timers: api, now: () => clock, boxId: () => r.active,
+    bar: text => { if (text) log.bars.push(text); }, show: p => { r.shown = !!p; r.shownId = p && p.id; }, say: () => {} });
+  const sent = id => { log.sends.push({ at: clock, id: id || 'd1', draft: wordsOf(id || 'd1') }); return 'sent'; };
   r.rowSend = () => r.gate.send('d1', sent);  // the row's Send (sendWithStructure)
+  r.rowSend2 = () => r.gate.send('d2', sent);
   r.x = () => r.gate.cancel();               // a press on ✕ Cancel send
   async function deliver(text, id) {  // m.js deliverDictated
     r.chunking++;
     try {
-      const before = r.draft.replace(/\s+$/, ''), started = (before ? before + '\n\n' : '') + text;
-      r.draft = started; log.delivered.push({ text, at: clock });
+      const before = (wordsOf(id) || '').replace(/\s+$/, ''), started = (before ? before + '\n\n' : '') + text;
+      put(id, started); log.delivered.push({ id, text, at: clock });
       await later(refineMs);  // the chunk's own Refine (phoneRefine): it applies only to the text it started on
-      if (r.draft !== started) { log.parked.push(text); return 'discarded'; }
-      r.draft = started.slice(0, started.length - text.length) + refined(text); return 'applied';
+      if (wordsOf(id) !== started) { log.parked.push(text); return 'discarded'; }
+      put(id, started.slice(0, started.length - text.length) + refined(text)); return 'applied';
     } finally { r.chunking--; r.lane.landed(id); }
   }
   const button = element(), pause = element(), root = Object.assign(element(), { hidden: true, contains: () => false });
   r.menu = { root, finish: element(), send: element(), cancel: element() };
-  r.recorder = dctx.opcDictation.create({ button, pauseButton: pause, deliver, draftId: () => 'd1', menu: r.menu,
+  r.recorder = dctx.opcDictation.create({ button, pauseButton: pause, deliver, draftId: () => r.active, menu: r.menu,
     finished: id => void r.lane.finalPass(id),                                   // every finish that sends nothing
-    send: id => r.gate.dictated(id, sent),                                       // sendDictated
-    pending: (id, on) => r.gate.chunks(id, on, () => r.recorder.cancelSend()),  // dictationPending
+    send: id => r.gate.dictated(id, () => sent(id)),                            // sendDictated
+    pending: (id, on) => r.gate.chunks(id, on, () => r.recorder.cancelSend(id)),  // dictationPending
     timers: api, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
     fetch: async () => { const next = said.shift() || { text: 'more words', ms: 1000 }; await later(next.ms);
       return { ok: true, status: 200, json: async () => ({ text: next.text, seconds: 1 }) }; } });
@@ -644,4 +648,72 @@ test('the structure request with a box\'s own context (Leg 15): the turn or the 
   const view = S.request({ core, parts, history: '', historyBoundaries: [], draft: 'A View note.', between: core.noteContext({ item: '', after: '', kind: 'session' }).between });
   assert.equal(view.anthropicUser.filter(b => b.cache_control).length, 1);
   assert.ok(view.anthropicUser[0].text.startsWith('===== NOTE MODE') && view.anthropicUser[0].text.endsWith(mode));
+});
+
+test('Leg 18 · ＋ while a turn finishes: the next recording starts at once, and the old turn still sends exactly itself — refined, one final pass, once — while the new one records', async () => {
+  const first = long(4) + ' um', second = long(3) + ' um', turn2 = long(2) + ' um';
+  const r = recordingRig({ refineMs: 400, transcripts: [{ text: first, ms: 500 }, { text: second, ms: 500 }, { text: turn2, ms: 400 }],
+    passes: [{ ms: 700, ops: headingOp }] });
+  await r.tap(); r.talk(4); await r.advance(500);
+  await r.side(); r.talk(3);                                  // ⏎: chunk 1; the last chunk records
+  await r.tap(); await r.side();                                             // 📤: A's Finish and send
+  assert.equal(r.recorder.state(), 'finishing');
+  r.active = 'd2';                                            // ＋: the box moves to the fresh pill
+  await r.tap();                                              // 🎙 starts the next turn at once
+  assert.equal(r.recorder.state(), 'recording');
+  r.talk(2); await r.side();                                  // B records and submits a chunk while A still transcribes
+  assert.equal(r.draft2, '', 'B\'s chunk is on its way, not in the draft yet');
+  await r.advance(8000);                                      // A drains, its final pass runs, it sends — while B is paused
+  assert.deepEqual(r.log.sends.map(s => s.id), ['d1'], 'A sent once, by its own id');
+  assert.equal(r.log.sends[0].draft, '## Topic\n\n' + refined(first) + '\n\n' + refined(second),
+    'A sent exactly A\'s text: both chunks refined, one final pass');
+  assert.equal(r.log.requests.filter(q => q.id === 'd1').length, 1, 'A\'s final pass ran once');
+  assert.equal(r.draft2, refined(turn2), 'B\'s chunk landed refined in B alone, in order');
+  assert.equal(r.recorder.state(), 'recording', 'B was never disturbed');
+  r.talk(1); await r.tap(); await r.side(); await r.advance(6000);           // B finishes and sends on its own draft
+  assert.deepEqual(r.log.sends.map(s => s.id), ['d1', 'd2'], 'each turn sent exactly once');
+  assert.equal(r.log.requests.filter(q => q.id === 'd2').length, 1, 'B\'s final pass ran once');
+});
+
+test('Leg 18 · ✕ on the old turn while the new one records cancels only the old: nothing sent, its chunks and pass still land, the recording undisturbed', async () => {
+  const first = long(4) + ' um', second = long(3) + ' um', turn2 = long(2) + ' um';
+  const r = recordingRig({ refineMs: 400, transcripts: [{ text: first, ms: 500 }, { text: second, ms: 500 }, { text: turn2, ms: 400 }],
+    passes: [{ ms: 500, ops: headingOp }] });
+  await r.tap(); r.talk(4); await r.advance(500);
+  await r.side(); r.talk(3); await r.tap(); await r.side();
+  r.active = 'd2'; await r.tap(); r.talk(2);                  // B records while A drains
+  r.active = 'd1';                                            // Dan taps back on A's busy pill: the ✕ is A's again
+  assert.equal(r.shownId, 'd1');
+  await r.advance(600);                                       // past ✕'s 500 ms guard
+  assert.equal(r.x(), true);                                  // ✕ cancels A's waiting Send
+  await r.advance(8000);
+  assert.deepEqual(r.log.sends, [], 'nothing was sent');
+  assert.equal(r.draft, '## Topic\n\n' + refined(first) + '\n\n' + refined(second), 'A\'s chunks landed refined and its pass still landed');
+  assert.equal(r.recorder.state(), 'recording', 'B\'s recording undisturbed');
+  r.active = 'd2'; r.talk(1); await r.tap(); await r.side(); await r.advance(6000);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['d2'], 'B sends once on its own');
+});
+
+test('Leg 18 · two waiting sends at once: each keeps its own wait, the ✕ follows the pill on screen, and neither loses, crosses or double-sends', async () => {
+  const first = long(4) + ' um', turn2 = long(3) + ' um';
+  const r = recordingRig({ refineMs: 300, transcripts: [{ text: first, ms: 300 }, { text: turn2, ms: 300 }],
+    passes: [{ ms: 1200, ops: headingOp }, { ms: 600, ops: [] }] });
+  await r.tap(); r.talk(4); await r.advance(400); await r.tap(); await r.side();       // A finishes: its pass and Send wait
+  r.active = 'd2'; await r.tap(); r.talk(3); await r.advance(400); await r.tap(); await r.side();  // B finishes while A waits
+  await r.advance(300);
+  assert.equal(r.shownId, 'd2', 'the ✕ follows the box: B\'s pill is on screen');
+  await r.advance(600);
+  assert.equal(r.x(), true);                                            // ✕ cancels B (the box's own wait)
+  await r.advance(6000);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['d1'], 'A alone sent, exactly once, its own text');
+  assert.equal(r.log.sends[0].draft, '## Topic\n\n' + refined(first));
+  assert.equal(r.draft2, refined(turn2), 'B kept its words: cancelled, not sent');
+  // The same again without the cancel: both send, each once, in their own order.
+  const q = recordingRig({ refineMs: 300, transcripts: [{ text: first, ms: 300 }, { text: turn2, ms: 300 }],
+    passes: [{ ms: 900, ops: headingOp }, { ms: 500, ops: [] }] });
+  await q.tap(); q.talk(4); await q.advance(400); await q.tap(); await q.side();
+  q.active = 'd2'; await q.tap(); q.talk(3); await q.advance(400); await q.tap(); await q.side();
+  await q.advance(8000);
+  assert.deepEqual(q.log.sends.map(s => s.id), ['d1', 'd2'], 'both turns sent, each exactly once');
+  assert.equal(q.log.sends[1].draft, refined(turn2));
 });
