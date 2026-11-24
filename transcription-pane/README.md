@@ -5225,7 +5225,10 @@ finds his words unchanged (heading and emoji-only lines, line breaks, list and M
 aside; a fix may change at most 4 words, 3 a pass). Since Leg 11 a passage that clearly never got refined (an AP-ID
 spelled out, a symbol name spoken, one big paragraph, obvious tics: typed, or put in by Wispr) may be refined whole as
 normal mode would, op `refine`, under its own check instead (`refineCheck`: at least 85% of his content words kept in
-order, fillers and single letters aside; at most 15% new words; refine passages at most half the draft a pass); a pass that comes back while a chunk is on its way waits for that
+order, fillers and single letters aside; at most 15% new words; refine passages at most half the draft a pass). Since Leg 13
+an AP-ID he spelled (NATO words, spoken digits, letters, with *anchor point* before them) or a symbol he spoke counts on
+neither side when the replacement writes that exact handle (`[ap:KMRAB9]` for *kilo mike romeo alpha bravo nine*, its
+characters in order) or `` `symbol` ``; a pass that comes back while a chunk is on its way waits for that
 chunk's Refine, so neither parks the other. Words become text only at a tap, so a long untapped stretch is structured
 only once it is tapped in (Leg 7). Every 🎙 finish runs one final pass over the whole draft, whatever its length (only an
 empty draft, or one a pass has just left unchanged, needs none), so after a plain Finish a plain Send needs nothing more;
