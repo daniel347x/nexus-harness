@@ -62,7 +62,8 @@ OC_NOTICE_ID = re.compile(r'^<shell id="([^"]+)"(?:[^>]*\bstate="([^"]*)")?')
 # The label grammar the sending scripts write (oc_steer LABEL_HEAD / LABEL_TAIL, oc_ask) and the host's own texts,
 # lifted from leg 3's legs_wakes.py; read only for sends that carry no stamp.
 SENDER = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
-          r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator|Inbox-\d{3,}")
+          r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
+          r"|Sentinel tripwire|Inbox-\d{3,}")
 LABEL_RX = re.compile(rf"^(?:(?P<sender>{SENDER}) (?P<verb>writes|asks|rules)(?:, under \[ap:[A-Z0-9]+\])?"
                       r"|Dan (?P<dan>writes|asks|rules)): ")
 RELAY_TAIL = re.compile(r"\(relayed by (Manager-Session-\d{3,4}(?:-[a-z])?)")

@@ -6,7 +6,7 @@ labelled with its true sender: Dan's ruling relayed by the Manager, the Manager'
                                [--allocator] [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
     oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current | primary] --file steer.md (--asks | --rules [--under …])
-                               [--session NNN[-x]] [--record] [--queue] [--dry-run]
+                               [--session NNN[-x]] [--record] [--queue] [--dry-run] [--tripwire]
 
 What it does (the mechanics the Manager used to re-write as a one-off .py every time):
   1. reads the steer text from --file (or `--file -` for stdin) — never JSON on the command line
@@ -30,6 +30,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
         no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
         --allocator (any caller)     `Seat allocator writes: … (from Seat allocator, not Dan)` (no reply route;
                                       --rules refused; send stamp sender `allocator`, sender_kind `allocator`)
+        --tripwire (oc_tripwire)     `Sentinel tripwire writes: … (from Sentinel tripwire, not Dan)`: --manager
+                                      --asks only, to the current primary itself, up to 8,000 characters (stamp
+                                      sender `tripwire`, sender_kind `script`)
         the inbox agent              `Inbox-NNN writes: …` (oc_inbox_agent; its batches to the primary carry no reply
                                       route, since the primary answers them in its own chat); its one ruling,
                                       `Inbox-NNN rules, under [ap:9YT8P2]: …` (--rules --under "[ap:9YT8P2]", Dan's
@@ -195,11 +198,13 @@ OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Cond
 # Inbox-NNN)` (groups `via`, `rvia`).
 WRITES = "writes"
 ALLOCATOR_SENDER = "Seat allocator"
+TRIPWIRE_SENDER = "Sentinel tripwire"   # oc_tripwire's trip message: to the current primary itself, never batched
+TRIPWIRE_CAP = 8000         # characters of a trip message (Dan's ruling [ap:9P73OJ] is quoted in it whole)
 INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
 INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
-                  r"|Inbox-\d{3,}")
+                  r"|Sentinel tripwire|Inbox-\d{3,}")
 LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
                         r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
 LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?)(?: via (?P<via>Inbox-\d{3,}))?, not Dan"
@@ -319,7 +324,7 @@ STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
 #   id=oc_steer@steer_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator independently of the calling session; every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
+#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, independently of the calling session; every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
 # ]
 def steer_stamp(message: str, who: dict | None) -> dict:
     import oc_stamp
@@ -327,6 +332,8 @@ def steer_stamp(message: str, who: dict | None) -> dict:
     kind = STEER_KINDS.get((m.group("kind") or m.group("dan")) if m else None)
     if m and m.group("sender") == ALLOCATOR_SENDER:
         sender, sender_kind = "allocator", "allocator"
+    elif m and m.group("sender") == TRIPWIRE_SENDER:
+        sender, sender_kind = "tripwire", "script"
     else:
         try:
             sender, sender_kind = oc_stamp.sender_of(who if who is not None else identify())
@@ -1171,6 +1178,10 @@ async def run(args: argparse.Namespace) -> int:
     if allocator and args.rules:
         print("REFUSED: --allocator cannot use --rules; the Seat allocator never speaks for Dan. Nothing sent.")
         return 1
+    if getattr(args, "tripwire", False) and (args.rules or allocator or not getattr(args, "manager", None)):
+        print("REFUSED: --tripwire is the sentinel tripwire's message to the Manager: --manager with --asks only, "
+              "never --rules or --allocator. Nothing sent.")
+        return 1
     switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
     if switching and args.sid and not is_claude_handle(args.sid):
         print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
@@ -1238,7 +1249,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by an automated caller. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. Inbox batches carry no reply route and may run to INBOX_CAP. Report exact admission to any on_delivered hook.,
+#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by an automated caller. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs and the inbox and allocator's own routes are unchanged; --tripwire speaks as Sentinel tripwire straight to the current primary (never the inbox's batch), up to TRIPWIRE_CAP. Inbox batches carry no reply route and may run to INBOX_CAP. Report exact admission to any on_delivered hook.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
@@ -1254,9 +1265,11 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         state = await oc_managers.manager_state(who=who)
     who = state["caller"]
     allocator = getattr(args, "allocator", False)
+    tripwire = getattr(args, "tripwire", False)
+    fixed = ALLOCATOR_SENDER if allocator else TRIPWIRE_SENDER if tripwire else None   # automation, never the caller
     kind = oc_managers.kind_of(who)
-    non = allocator or kind in oc_managers.NON_MANAGER
-    caller_label = ALLOCATOR_SENDER if allocator else who.get("label", "the caller")
+    non = bool(fixed) or kind in oc_managers.NON_MANAGER
+    caller_label = fixed or who.get("label", "the caller")
     under = getattr(args, "under", None)
     inbox = str(handle or "").strip().lower() == "inbox"
 
@@ -1274,10 +1287,12 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 
     current = str(handle or "").strip().lower() in ("current", "")
     primary = str(handle or "").strip().lower() == "primary"
+    if tripwire and current:            # a trip is an emergency: the current primary itself, never the inbox's batch
+        current, primary = False, True
     sender = note = None
     warnings: list[str] = []
     if non:
-        if args.session is not None and not allocator:
+        if args.session is not None and not fixed:
             return refused(oc_managers.sender_identity(state, args.session, "--session")[1])
         if under:
             return refused(f"--under is a Manager's own ruling under a recorded delegation; {caller_label} is not "
@@ -1299,12 +1314,12 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
-        if (non and not allocator and kind != "inbox" and tid and tid == state.get("current")
+        if (non and not fixed and kind != "inbox" and tid and tid == state.get("current")
                 and oc_managers.norm(handle.strip().strip("`'\"")) == tid):
             duty = oc_managers.current_target(state)
             if duty.get("kind") == "inbox":
                 return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note)
-    policy_who = {"kind": "session"} if allocator else who
+    policy_who = {"kind": "session"} if fixed else who
     rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
         return refused(why if not tid else note if rule is None else rule["why"], tid,
@@ -1312,8 +1327,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     if non and args.rules:
         return refused(f"{caller_label} never rules a Manager, so send it as a message (--asks): rulings come from "
                        "Dan, through a Manager", tid)
-    from_inbox = not allocator and kind == "inbox"
-    cap = INBOX_CAP if from_inbox else MANAGER_CAP
+    from_inbox = not fixed and kind == "inbox"
+    cap = TRIPWIRE_CAP if tripwire else INBOX_CAP if from_inbox else MANAGER_CAP
     if non and len(text) > cap:
         return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
                        f"{cap:,}: put the detail in a node and pass its handle", tid)
@@ -1333,7 +1348,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     elif t["kind"] == "primary" and t["state"] == "older":
         target_note = (f"You are Manager-Session-{tid}, no longer the current Manager; "
                        f"Manager-Session-{state['current']} is current.")
-    origin = (f"{ALLOCATOR_SENDER} (automation, not Dan)" if allocator else
+    origin = (f"{fixed} (automation, not Dan)" if fixed else
               f"{who['label']} ({who['kind']}, not a Manager)" if non
               else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
     header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← {origin}",
@@ -1352,11 +1367,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         else:
             record_parent, record_where = await manager_record_home(state, t)
         header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
-    if allocator:
-        v = voice(who, False, None, allocator=True)
-        message = compose(f"{target_note}\n\n{text}" if target_note else text, False, None, sender=v["sender"])
-        kind = v["kind"]
-        record_name = f"📨 Steer · for Manager-Session-{tid} · from {ALLOCATOR_SENDER} · {today()}"
+    if fixed:
+        message = compose(f"{target_note}\n\n{text}" if target_note else text, False, None, sender=fixed)
+        kind = f"{fixed} {WRITES} · its own, not Dan's"
+        record_name = f"📨 Steer · for Manager-Session-{tid} · from {fixed} · {today()}"
     elif non:
         # the inbox agent's batch is answered in the primary's own chat, never by a steer back: no reply route
         message = compose_manager(text, False, None, label=who["label"], reply=None if from_inbox else who.get("reply"))
@@ -1664,6 +1678,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
     ap.add_argument("--allocator", action="store_true",
                     help="speak as Seat allocator, not Dan, from any caller; never with --rules")
+    ap.add_argument("--tripwire", action="store_true",
+                    help="speak as Sentinel tripwire, not Dan (oc_tripwire's trip message): --manager --asks only, "
+                         "to the current primary itself (never the inbox's batch), up to 8,000 characters")
     ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
                                                       "delegation X names, 'Manager-Session-‹yours› rules, under "
                                                       "[ap:X]:' (never Dan's); from the inbox agent, only "

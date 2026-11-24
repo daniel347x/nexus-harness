@@ -25,6 +25,8 @@ Allocator steers use `oc.sh steer "[ap:ROOT]" --allocator --writes --file F`: th
 `Seat allocator writes: ‹text› (from Seat allocator, not Dan)`, regardless of the calling session.
 There is no reply route, and `--allocator --rules` is refused. Its send stamp names sender `allocator`
 and sender kind `allocator`; calls without `--allocator` keep their existing labels.
+The sentinel tripwire's trip message uses `oc.sh steer --manager --tripwire --asks --file F`: `Sentinel tripwire
+writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary, up to 8,000 characters ([tripwire](tripwire.md)).
 
 ## How it runs
 

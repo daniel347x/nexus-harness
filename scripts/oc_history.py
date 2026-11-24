@@ -1421,11 +1421,20 @@ def history_lock(settings, verb, *, wait_seconds=0):
         os.close(fd)
 
 
+def tripwire_halt() -> str | None:
+    """The sentinel tripwire's halt reason while one stands (oc_tripwire.halt_in_force), else None; never raises."""
+    try:
+        import oc_tripwire
+        return oc_tripwire.halt_in_force()
+    except Exception:  # noqa: BLE001 — no tripwire, or an unreadable one, never stops History
+        return None
+
+
 # @beacon[
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep under History's run lock (waits out a capture, else HistoryBusy): archive idle sessions and publish backups, then run the one executor in automatic mode only when trim_enabled; hand-restored conversations stay live. Marks remain in the Library; persist last_sweep counts and duration.,
+#   comment=Daily child-process sweep under History's run lock (waits out a capture, else HistoryBusy): archive idle sessions and publish backups, then run the one executor in automatic mode only when trim_enabled and no sentinel-tripwire halt stands (the CLI skips the whole sweep during a halt); hand-restored conversations stay live. Marks remain in the Library; persist last_sweep counts and duration.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     """Archive/publish, then optionally trim automatically, keeping hand-restored conversations."""
@@ -1434,7 +1443,10 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
         start = time.perf_counter()
         result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
         finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
-        if settings.trim_enabled:
+        halted = tripwire_halt() if settings.trim_enabled else None
+        if halted:
+            result['trim_skipped'] = halted
+        elif settings.trim_enabled:
             result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
                                    workflowy_factory=workflowy_factory, print_report=False, automatic=True)
         result['duration_seconds'] = time.perf_counter() - start
@@ -3384,6 +3396,9 @@ def main(argv=None):
             return 0
         print('history capture ' + compact(capture_summary(result)), flush=True)
         return int(bool(result['failed']))
+    if args.verb == 'sweep' and (halted := tripwire_halt()):
+        print(compact({'skipped': halted, 'next': 'the next scheduled check after `oc.sh tripwire resume`'}), flush=True)
+        return 1
     if args.verb in ('sweep', 'seals'):
         con = open_archive(settings.archive_path)
         try:

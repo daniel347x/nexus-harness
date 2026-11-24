@@ -1,0 +1,240 @@
+"""Tests for oc_tripwire (the sentinel tripwire) and its hooks in oc_steer and oc_history.
+
+No test deletes a file: a delete event is fed to the watcher synthetically; a real one is a move. Real processes are
+only ones a test starts itself, frozen within a scope of the test's own process tree.
+"""
+import asyncio
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oc_tripwire as tw  # noqa: E402
+
+
+def make_cfg(tmp_path, **extra):
+    data = {'mode': 'halt', 'user': os.environ.get('USER') or 'daniel347x', 'state_dir': str(tmp_path / 'state'),
+            'folders': [str(tmp_path / 'home'), str(tmp_path / 'home' / '.config')], **extra}
+    path = tmp_path / 'cfg.toml'
+    path.write_text(f'mode = "{data["mode"]}"\n')
+    return tw.Config(str(path), data)
+
+
+@pytest.mark.parametrize('argv,want', [
+    (['rm', '-rf', '/home/x'], 'rm -r'),
+    (['/usr/bin/rm', '-r', 'dir'], 'rm -r'),
+    (['rm', '--recursive', 'dir'], 'rm -r'),
+    (['rm', '-f', 'file'], None),
+    (['find', '/x', '-name', '*.tmp', '-delete'], 'find -delete'),
+    (['find', '/x', '-exec', '/bin/rm', '{}', ';'], 'find -delete'),
+    (['find', '/x', '-name', 'y'], None),
+    (['python3', '-c', 'import shutil; shutil.rmtree(p)'], 'rmtree'),
+    (['/bin/bash', '-c', 'cd /x && rm -rf "$HOME"'], 'shell rm -r'),
+    (['bash', '-c', 'echo firm -rf'], None),
+    (['git', 'clean', '-fdx'], 'git clean'),
+    (['rsync', '-a', '--delete', 'a/', 'b/'], 'rsync --delete'),
+    (['rmdir', '-p', 'a/b/c'], 'rmdir -p'),
+    (['sleep', '600'], None),
+])
+def test_is_deleter_reads_argv_structurally(argv, want):
+    assert tw.is_deleter(argv) == want
+
+
+def test_rule_matches_exe_glob_and_path_suffix_only():
+    rule = {'name': 'claude host', 'exe': 'python*', 'args': ['/scripts/claude_host.py']}
+    assert tw.rule_matches(rule, ['/usr/bin/python3', '/repo/scripts/claude_host.py', '--socket-path', 'x'])
+    assert not tw.rule_matches(rule, ['/usr/bin/grep', 'x', '/repo/scripts/claude_host.py'])   # exe must match
+    assert not tw.rule_matches(rule, ['python3', 'scripts/claude_host.py'])                      # suffix needs the /
+    assert tw.rule_matches({'exe': 'opencode', 'args': ['serve']}, ['/h/.opencode/bin/opencode', 'serve', '--service'])
+    assert not tw.rule_matches({'exe': 'opencode', 'args': ['serve']}, ['opencode', 'attach'])
+    assert not tw.rule_matches({}, ['anything'])
+
+
+def test_set_mode_text_keeps_comments_and_refuses_bad_modes():
+    text = '# keep me\nmode = "observe"\nfolders = ["/x"]\n'
+    out = tw.set_mode_text(text, 'halt')
+    assert out == '# keep me\nmode = "halt"\nfolders = ["/x"]\n'
+    with pytest.raises(ValueError):
+        tw.set_mode_text(text, 'panic')
+
+
+def P(pid, ppid, *argv, uid=1000):
+    return tw.Proc(pid, ppid, uid, str(pid), 'S', list(argv))
+
+
+def test_plan_freeze_takes_tool_trees_parents_first_and_spares_services(tmp_path):
+    cfg = make_cfg(tmp_path)
+    procs = {p.pid: p for p in [
+        P(10, 1, 'python3', '/r/scripts/claude_host.py'),
+        P(11, 10, '/h/.local/bin/claude', '-p'),
+        P(12, 11, '/usr/bin/python3', '/r/scripts/claude_context_mcp.py'),
+        P(13, 11, '/bin/bash', '-c', 'rm -rf /home/x'),
+        P(14, 13, 'rm', '-rf', '/home/x'),
+        P(20, 1, '/h/.opencode/bin/opencode', 'serve', '--service'),
+        P(21, 20, 'bash'),
+        P(22, 21, 'sleep', '9'),
+        P(30, 1, 'python3', '/r/transcription-pane/server.py'),
+        P(31, 30, 'bash', '/r/scripts/oc.sh', 'claude_accounts', 'status'),
+        P(32, 30, '/v/python', '-X', 'utf8', '/r/scripts/oc_history.py', 'sweep'),
+        P(40, 1, 'python3', '/r/proxy/oc_payload_proxy.py'),
+        P(50, 13, '/h/.local/bin/claude', '-p', '--nested'),     # a claude run BY a tool: frozen with its tool
+    ]}
+    targets, layout = tw.plan_freeze(procs, cfg, [str(tmp_path)], own={999}, walkers=False)
+    order = [t['pid'] for t in targets]
+    assert set(order) == {13, 14, 50, 21, 22, 32}
+    assert order.index(13) < order.index(14) and order.index(13) < order.index(50) and order.index(21) < order.index(22)
+    assert {r['pid'] for r in layout['roots']} == {11, 20}
+    assert {s['pid'] for s in layout['services']} == {10, 30, 40}
+    assert next(t for t in targets if t['pid'] == 32)['why'].startswith('history sweep under manager app')
+
+
+def test_plan_freeze_never_includes_its_own_tree(tmp_path):
+    cfg = make_cfg(tmp_path)
+    procs = {p.pid: p for p in [P(11, 1, 'claude'), P(12, 11, 'bash'), P(13, 12, 'python3', 'watcher')]}
+    targets, _ = tw.plan_freeze(procs, cfg, [], own={13}, walkers=False)
+    assert [t['pid'] for t in targets] == [12]
+
+
+@pytest.fixture
+def own_tree(tmp_path):
+    """A dummy agent tree started by this test: claude → bash → sleep, plus an rm-shaped walker outside it."""
+    started = []
+    zone = tmp_path / 'home' / '.config'
+    zone.mkdir(parents=True)
+    spec = tmp_path / 'spec.py'
+    spec.write_text('import os, sys, subprocess, time\n'
+                    'if sys.argv[1] == "session":\n'
+                    '    subprocess.Popen(["bash", "-I", sys.argv[0], "tool"], executable="/usr/bin/python3")\n'
+                    'elif sys.argv[1] == "tool":\n'
+                    '    subprocess.Popen(["sleep", "-I", sys.argv[0], "leaf"], executable="/usr/bin/python3")\n'
+                    'elif sys.argv[1] == "walker":\n'
+                    f'    os.chdir({str(zone)!r}); fd = os.open({str(zone)!r}, os.O_RDONLY | os.O_DIRECTORY)\n'
+                    'time.sleep(120)\n')
+    py = '/usr/bin/python3'
+    started.append(subprocess.Popen(['claude', '-I', str(spec), 'session'], executable=py))
+    started.append(subprocess.Popen(['rm', '-I', str(spec), 'walker', '-rf', str(zone)], executable=py))
+    time.sleep(1.0)
+    yield started, zone
+    procs = tw.scan()
+    kids = tw.children_index(procs)
+    for p in started:
+        for pid in tw.descendants(p.pid, kids) + [p.pid]:
+            try:
+                os.kill(pid, signal.SIGCONT)
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def test_freeze_stops_the_shell_and_its_children_and_the_walker(tmp_path, own_tree):
+    started, zone = own_tree
+    cfg = make_cfg(tmp_path, drill={'scope_pid': os.getpid()})
+    new, layout = tw.freeze(cfg, [str(zone)], own=set())   # the scope root itself is never in its universe
+    by_argv = {f['argv'].split()[0]: f for f in new}
+    assert set(by_argv) == {'bash', 'sleep', 'rm'}            # the tool shell, its child, the walker; never claude
+    for f in new:
+        assert tw.read_proc(f['pid']).state == 'T'
+    assert by_argv['bash']['pid'] < by_argv['sleep']['pid'] or by_argv['bash']['frozen_at'] <= by_argv['sleep']['frozen_at']
+    assert tw.read_proc(started[0].pid).state != 'T'
+    culprits = tw.name_culprits(new, [str(zone)])
+    assert culprits[0]['pid'] == started[1].pid and 'runs rm -r' in culprits[0]['reasons']
+
+
+def test_watcher_classifies_moves_deletes_and_folder_loss(tmp_path):
+    cfg = make_cfg(tmp_path)
+    for f in cfg.folders:
+        os.makedirs(f, exist_ok=True)
+        open(cfg.sentinel(f), 'w').write('x')
+    w = tw.Watcher(cfg)
+    caught = []
+    w.trip = lambda trips: caught.extend(trips)
+    w.rearm()
+    armed = json.load(open(os.path.join(cfg.state_dir, 'armed.json')))
+    assert all(r['present'] and r['folder_watched'] and r['sentinel_watched'] for r in armed['sentinels'])
+    os.rename(cfg.sentinel(cfg.folders[1]), str(tmp_path / 'aside'))
+    w.handle(w.ino.read(2.0), time.time())
+    assert [(c['folder'], c['how']) for c in caught] == [(cfg.folders[1], 'moved away')]
+    wd = w.paths[cfg.folders[0]]
+    w.handle([(wd, tw.IN_DELETE, cfg.name)], time.time())                      # a delete, fed synthetically
+    w.handle([(wd, tw.IN_DELETE_SELF, '')], time.time())
+    assert [c['how'] for c in caught[1:]] == ['deleted', 'its folder deleted']
+    w.handle([(wd, tw.IN_CREATE, 'unrelated-file'), (wd, tw.IN_DELETE, 'unrelated-file')], time.time())
+    assert len(caught) == 3                                                     # other names never trip
+
+
+def test_watcher_rearms_a_folder_that_comes_back(tmp_path):
+    cfg = make_cfg(tmp_path, folders=[str(tmp_path / 'home' / 'later')])
+    os.makedirs(tmp_path / 'home')
+    w = tw.Watcher(cfg)
+    w.trip = lambda trips: None
+    w.rearm()
+    assert any(('pending', cfg.folders[0]) in r for r in w.roles.values())
+    os.makedirs(cfg.folders[0])
+    w.handle(w.ino.read(2.0), time.time())
+    assert ('folder', cfg.folders[0]) in w.roles.get(cfg.folders[0], set())
+
+
+def incident(cfg):
+    return {'id': '20261124T000000Z', 'mode': 'halt', 'record_path': '/var/lib/oc-tripwire/incidents/x.json',
+            'trips': [{'path': '/home/u/.ssh/' + tw.SENTINEL_NAME, 'how': 'deleted', 'at': 'T'}],
+            'frozen': [{'pid': 5, 'argv': 'rm -rf /home/u', 'start': '1'}],
+            'culprits': [{'pid': 5, 'argv': 'rm -rf /home/u', 'reasons': ['runs rm -r'], 'ids': {'claude': 'cc-x'},
+                          'tool_command': 'bash -c rm -rf "$HOME"'}],
+            'interrupts': {'claude': {'interrupted': [{'execution_id': 'cc-x'}],
+                                      'sessions': {'cc-x': {'role': 'worker', 'program': '[ap:P]'}}},
+                           'opencode': {'interrupted': []}},
+            'timers': {'stopped': [{'unit': 'wsl-backup-15m.timer'}], 'frozen': []}}
+
+
+def test_real_trip_message_carries_dans_ruling_and_drill_authorizes_nothing(tmp_path):
+    cfg = make_cfg(tmp_path)
+    title, text, message = tw.compose_messages(cfg, incident(cfg))
+    assert title == 'SENTINEL TRIPWIRE · HALT' and len(text) <= 1500
+    assert tw.FOLLOW_UP in message and tw.DAN_WORDS in message and len(message) < 8000
+    assert '--fork-self' in message and '--forklift' in message and 'claude-opus-5-5' in message and '--variant max' in message
+    assert 'cc-x' in message and 'program [ap:P]' in message and 'wsl-backup-15m.timer' in message
+    cfg.drill = True
+    title, _, drill = tw.compose_messages(cfg, incident(cfg))
+    assert title.startswith('DRILL') and 'THIS IS A DRILL' in drill and 'authorizes nothing' in drill
+    assert tw.DAN_WORDS not in drill and '--fork-self' not in drill
+
+
+def test_halt_in_force_fails_open(tmp_path):
+    path = tmp_path / 'state.json'
+    assert tw.halt_in_force(str(path)) is None
+    path.write_text('{not json')
+    assert tw.halt_in_force(str(path)) is None
+    path.write_text(json.dumps({'state': 'armed'}))
+    assert tw.halt_in_force(str(path)) is None
+    path.write_text(json.dumps({'state': 'halted', 'incident': 'X', 'since': 'S'}))
+    assert 'halt X' in tw.halt_in_force(str(path))
+
+
+def test_history_sweep_reads_the_halt(tmp_path, monkeypatch):
+    import oc_history
+    path = tmp_path / 'state.json'
+    path.write_text(json.dumps({'state': 'halted', 'incident': 'X', 'since': 'S'}))
+    monkeypatch.setenv(tw.STATE_ENV, str(path))
+    assert 'halt X' in oc_history.tripwire_halt()
+    monkeypatch.setenv(tw.STATE_ENV, str(tmp_path / 'missing.json'))
+    assert oc_history.tripwire_halt() is None
+
+
+def test_steer_tripwire_label_stamp_and_refusals(tmp_path, capsys):
+    import oc_steer
+    msg = oc_steer.compose('Sentinel went.', False, None, sender=oc_steer.TRIPWIRE_SENDER)
+    assert msg == 'Sentinel tripwire writes: Sentinel went. (from Sentinel tripwire, not Dan)'
+    m = oc_steer.LABEL_HEAD.match(msg)
+    assert m and m.group('sender') == 'Sentinel tripwire' and m.group('kind') == 'writes'
+    assert oc_steer.LABEL_TAIL.search(msg).group('from') == 'Sentinel tripwire'
+    args = oc_steer.build_parser().parse_args(['--tripwire', '--asks', '--file', 'x.md', '[ap:P]'])
+    assert asyncio.run(oc_steer.run(args)) == 1
+    args = oc_steer.build_parser().parse_args(['--manager', '--tripwire', '--rules', '--file', 'x.md'])
+    assert asyncio.run(oc_steer.run(args)) == 1
+    assert capsys.readouterr().out.count('REFUSED: --tripwire') == 2
