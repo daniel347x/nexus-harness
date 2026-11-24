@@ -158,11 +158,14 @@
       await mount();
       for(const fault of ['draft-after-journal','target-away-back-after-journal','serialize','mark']) {
         const text='  '+label+' · '+fault+' 😀\nOriginal second paragraph Ω  ',count=fx.posts.length;
+        const movedAfterPrepare=phone&&backend==='opencode'&&fault.endsWith('after-journal');
+        let preparedId=null;
         type(text);await sleep(450);
         if(fault.endsWith('after-journal'))fx.afterJournal=(key,raw)=>{
           if(backend==='claude'?!/^(pane_claude_send_v1:|pane_m_v1:send:)/.test(key):!key.includes(':opencode:send:'))return;
           const op=JSON.parse(raw),prepared=backend==='claude'?op.messageUuid&&op.state==='pending'||op.messageUuid&&op.frozen:op.kind==='send'&&op.phase==='prepared';
           if(!prepared)return;fx.afterJournal=null;
+          preparedId=id(op);
           if(fault==='draft-after-journal')type(text+'\nnew dictation 雪');
           else if(phone)api.state.selectionRevision+=2;else {api.invalidateTarget();api.invalidateTarget();}
         };
@@ -172,9 +175,15 @@
           store.mark=function(...args){if(once&&args[1]==='sending'){once=false;throw Error('scheduled draft mark failure');}return mark.apply(this,args);};
         }
         await api.send();fx.afterJournal=null;
-        const op=last(),current=box.value,why=backend==='claude'?op.note:op.notSent?.reason;
-        check(label+' · '+fault+' happens after preparation with zero Send POSTs and reason/not-sent',!!op&&fx.posts.length===count&&certainNotSent(op)&&!!why&&
-          /not (submitted|sent)|Not posted/i.test(status().textContent)&&!sendButton().disabled);
+        const op=last(),current=box.value,why=backend==='claude'?op?.note:op?.notSent?.reason;
+        const textStatus=status().textContent;
+        const statusMatches=movedAfterPrepare?textStatus==='Manager or text changed before sending; draft kept.':/not (submitted|sent)|Not posted/i.test(textStatus);
+        const stop=movedAfterPrepare?{preparedId,operationId:op?.operationId,phase:op?.phase,reason:why,posts:fx.posts.length-count,
+          status:textStatus,enabled:!sendButton().disabled,released:!!op?.releasedAt}:null;
+        check(label+' · '+fault+' happens after preparation with zero Send POSTs and reason/not-sent'+(stop?' '+JSON.stringify(stop):''),
+          !!op&&fx.posts.length===count&&certainNotSent(op)&&!!why&&statusMatches&&!sendButton().disabled);
+        if(stop)check(label+' · '+fault+' marks that prepared journal not sent, not released, with the exact pre-POST reason',
+          !!preparedId&&op.operationId===preparedId&&op.phase==='not-sent'&&why==='Manager or text changed before POST'&&!op.releasedAt);
         check(label+' · '+fault+' keeps exact original/submission and current draft',original(op)===text&&
           (backend==='claude'?op.submitted:op.intent.submitted)===text.trim()&&current===(fault==='draft-after-journal'?text+'\nnew dictation 雪':text));
         await sleep(450);await mount();await poll();
