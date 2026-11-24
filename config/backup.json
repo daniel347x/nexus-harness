@@ -27,13 +27,15 @@
     "daily": 1560,
     "1h": 150,
     "library": 1560,
-    "library_weekly": 11520
+    "library_weekly": 11520,
+    "verify": 11520
   },
   "busy_fail_minutes": {
     "default": 40,
     "6h": 120,
     "daily": 60,
-    "library": 60
+    "library": 60,
+    "verify": 90
   },
   "daily_lock_wait_seconds": 900,
   "inline_sqlite_max_bytes": 268435456,
@@ -130,6 +132,13 @@
           "control_account",
           "account_state"
         ]
+      },
+      "restore": {
+        "ports": [
+          4096
+        ],
+        "stop": "OpenCode (opencode service stop)",
+        "start": "opencode service start"
       }
     },
     "C": {
@@ -169,7 +178,21 @@
       "tiers": [
         "15m",
         "daily"
-      ]
+      ],
+      "restore": {
+        "ports": [
+          9911
+        ],
+        "units": [
+          "oc-history-capture.service",
+          "oc-history-capture.timer"
+        ],
+        "locks": [
+          ".local/state/opencode-companion/transcription-pane/history-run.lock"
+        ],
+        "stop": "the Manager App (bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh stop) and History's capture timer (sudo systemctl stop oc-history-capture.timer)",
+        "start": "sudo systemctl start oc-history-capture.timer; bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh start"
+      }
     },
     "E": {
       "title": "usage database (every model call, every meter reading)",
@@ -184,6 +207,18 @@
       "retention": {
         "6h": 4,
         "daily": 7
+      },
+      "restore": {
+        "user_units": [
+          "usage-db-sample.timer",
+          "usage-db-build.timer",
+          "usage-db-backup.timer",
+          "usage-db-sample.service",
+          "usage-db-build.service",
+          "usage-db-backup.service"
+        ],
+        "stop": "the usage database's three timers (systemctl --user stop usage-db-sample.timer usage-db-build.timer usage-db-backup.timer)",
+        "start": "systemctl --user start usage-db-sample.timer usage-db-build.timer usage-db-backup.timer; then oc.sh usage_db build --since the gap (plan §6.1)"
       }
     },
     "F": {
@@ -204,6 +239,10 @@
       "library": {
         "weekly": "host",
         "only_when_clean": true
+      },
+      "restore": {
+        "stop": "the Claude host, and with it every headless Claude session (how: RESTART [ap:0FKM2G]; claude_host.sh has no stop verb)",
+        "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh start"
       }
     },
     "G": {

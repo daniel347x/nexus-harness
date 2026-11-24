@@ -1,0 +1,19 @@
+[Unit]
+Description=WSL backup: the weekly verify, proving every kind of copy in /mnt/e/WSL-Backup and the Library reads back (opencode-companion oc.sh backup, plan [ap:UT4IK9])
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Every packed file's checksum, every database's quick_check (unpacked into /var/lib/wsl-backup/stage and removed
+# through the guard), every JSON parsed, every C delta's base, the Library's sets. It waits for the lock like the
+# daily base (up to 15 minutes: Sunday's 05:15 daily and its weekly Library items normally finish by 05:25); the
+# 15-minute runs it displaces are expected skips. A failed check exits 1 and turns oc.sh backup status red.
+ExecStart=/bin/bash "@OC_SH@" backup verify
+TimeoutStartSec=5400
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full

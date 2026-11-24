@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -1038,3 +1039,314 @@ def test_a_reference_an_example_or_an_e_mail_address_is_no_secret():
                            "api_key": "${API_KEY_FROM_ENV}", "token": "your-token-goes-here-please",
                            "login": "someone@example.invalid", "password": "a-real-looking-secret-0012"}).encode(), "t")
     assert list(found.values) == [b"a-real-looking-secret-0012"]
+
+
+# ---------------------------------------------------------------- leg 5: verify, its receipt and its status
+
+def verify(env, minutes=30, expect=0, snapshot=None):
+    code, entry = ob.verify_backup(env.cfg, snapshot, now=T0 + timedelta(minutes=minutes))
+    assert code == expect, entry
+    return entry
+
+
+def staged_left(env):
+    return sorted(p.name for p in (env.state / "stage").iterdir() if p.name != ob.MARKER)
+
+
+def rewrite_packed(env, snap, file_name, data):
+    """Replace one packed file by other bytes and record their checksum in the receipt: a copy that was quietly
+    corrupt when it was written (the checksum alone cannot see it)."""
+    path = env.root / "snapshots" / snap / file_name
+    path.unlink()  # inside the test's own tmp_path
+    path.write_bytes(data)
+    rec = receipt(env, snap)
+    for group in rec["groups"].values():
+        for packed in group.get("packed") or []:
+            if packed["file"] == file_name:
+                packed["sha256"] = hashlib.sha256(data).hexdigest()
+                packed["bytes"] = len(data)
+    (env.root / "snapshots" / snap / "receipt.json").write_text(json.dumps(rec), encoding="utf-8")
+
+
+def retar(path, change):
+    """The members of a tar.gz, each passed through change(name, bytes) -> bytes, as new tar.gz bytes."""
+    out = io.BytesIO()
+    with tarfile.open(path, "r:gz") as src, tarfile.open(fileobj=out, mode="w:gz") as dst:
+        for member in src:
+            data = src.extractfile(member).read() if member.isfile() else None
+            if data is not None:
+                data = change(member.name, data)
+                member.size = len(data)
+            dst.addfile(member, io.BytesIO(data) if data is not None else None)
+    return out.getvalue()
+
+
+def three_runs(env):
+    run(env, "daily", 0)
+    run(env, "6h", 5)
+    return run(env, "15m", 15)
+
+
+def test_verify_proves_every_kind_of_copy_and_writes_its_receipt(env):
+    three_runs(env)
+    entry = verify(env)
+    assert entry["outcome"] == "ok" and entry["failures"] == [], entry["failures"]
+    checks = entry["checks"]
+    assert {"A", "B", "C", "C base", "D", "E", "F", "checksums", "C deltas"} <= set(checks)
+    assert all(checks[k]["status"] == "ok" for k in checks), checks
+    assert checks["B"]["quick_check"] == "ok" and checks["F"]["quick_check"] == "ok"
+    assert checks["C base"]["files"] == checks["C base"]["tree_files"] == 32, "the base holds every file"
+    assert checks["C base"]["lines"] == 600 and checks["A"]["json"] >= 3 and checks["C deltas"]["checked"] == 2
+    assert checks["checksums"]["files"] == sum(len(g.get("packed") or []) for s in ob.list_snapshots(env.root)
+                                               for g in s["receipt"]["groups"].values())
+    assert checks["D"]["snapshot"] == "20261124T1015Z-daily", "an unchanged copy is read where it lives"
+    receipts = env.root / "receipts"
+    assert json.loads((receipts / "verify-last-success.json").read_text())["verify"] == entry["verify"]
+    assert not (receipts / "verify-last-failure.json").exists()
+    assert staged_left(env) == [], "every staged database was removed"
+    one = verify(env, 31, snapshot="20261124T1030Z-15m")
+    assert one["scope"] == "20261124T1030Z-15m" and set(one["checks"]) >= {"A", "B", "C", "C base", "D"}
+    assert (receipts / "verify-one-last-run.json").exists()
+
+
+def test_verify_catches_a_corrupted_packed_file(env):
+    three_runs(env)
+    path = env.root / "snapshots/20261124T1030Z-15m/A.tar.gz"
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    path.write_bytes(bytes(data))
+    entry = verify(env, expect=ob.EXIT_FAILED)
+    assert entry["checks"]["checksums"]["status"] == "failed" and "A.tar.gz: mismatch" in entry["checks"]["checksums"]["error"]
+    assert entry["checks"]["A"]["status"] == "failed"
+    assert json.loads((env.root / "receipts/verify-last-failure.json").read_text())["verify"] == entry["verify"]
+    assert staged_left(env) == []
+
+
+def test_verify_catches_a_database_that_fails_quick_check(env):
+    three_runs(env)
+    snap = "20261124T1030Z-15m"
+    db = bytearray(gzip.decompress((env.root / "snapshots" / snap / "B.sqlite3.gz").read_bytes()))
+    page = 4096
+    db[page + 8:page * 2] = b"\xa5" * (page - 8)  # scribble over the table's b-tree page
+    rewrite_packed(env, snap, "B.sqlite3.gz", gzip.compress(bytes(db)))
+    entry = verify(env, expect=ob.EXIT_FAILED)
+    b = entry["checks"]["B"]
+    assert b["status"] == "failed" and ("quick_check" in b["error"] or "malformed" in b["error"]), b
+    assert staged_left(env) == [], "the failed copy was removed through the guard too"
+
+
+def test_verify_catches_json_that_does_not_parse_unless_the_live_file_is_the_same(env):
+    three_runs(env)
+    snap, rel = "20261124T1030Z-15m", ".claude/settings.json"
+    path = env.root / "snapshots" / snap / "A.tar.gz"
+    original = path.read_bytes()
+    garbled = lambda name, data: (b"{" * len(data)) if name == rel else data  # same size: only the parse fails
+    rewrite_packed(env, snap, "A.tar.gz", retar(path, garbled))
+    entry = verify(env, expect=ob.EXIT_FAILED)
+    assert entry["checks"]["A"]["status"] == "failed" and f"{rel} does not parse" in entry["checks"]["A"]["error"]
+    (env.home / rel).write_bytes(b"{" * len((env.home / rel).read_bytes()))  # the source itself is unparsable
+    entry = verify(env, 31)
+    assert entry["outcome"] == "ok" and any("nor does the live file" in w for w in entry["warnings"])
+    rewrite_packed(env, snap, "A.tar.gz", original)
+
+
+def test_verify_catches_a_missing_c_base(env):
+    three_runs(env)
+    base = env.root / "snapshots/20261124T1015Z-daily"
+    os.rename(base, env.tmp / "moved-away-daily")  # inside the test's own tmp_path
+    entry = verify(env, expect=ob.EXIT_FAILED)
+    assert entry["checks"]["C deltas"]["status"] == "failed" and "base 20261124T1015Z-daily is missing" in \
+        entry["checks"]["C deltas"]["error"]
+
+
+def test_verify_skips_a_file_held_open_once_and_fails_the_second_time(env, monkeypatch):
+    three_runs(env)
+    real = ob.sha256_file
+
+    def held(path):
+        if str(path).endswith("E.sqlite3.gz"):
+            raise PermissionError(13, "held open by another program")
+        return real(path)
+
+    monkeypatch.setattr(ob, "sha256_file", held)
+    first = verify(env)
+    assert first["outcome"] == "ok" and any("could not" in w or "unreadable now" in w for w in first["warnings"])
+    second = verify(env, 31, expect=ob.EXIT_FAILED)
+    assert any("twice in a row" in f for f in second["failures"])
+
+
+def test_verify_takes_the_lock_and_a_15m_run_it_displaces_is_an_expected_skip(env):
+    three_runs(env)
+    now = ob.utc_now()
+    with ob.run_lock(env.cfg, 0, "verify") as lock:
+        assert lock["busy"] is False
+        code, entry = ob.run_snapshot(env.cfg, "15m", now=now)
+        assert code == 0 and entry["outcome"] == "skipped" and entry["expected"], entry
+        code, entry = ob.verify_backup(dict(env.cfg, daily_lock_wait_seconds=0), now=now)
+        assert code == 0 and entry["outcome"] == "skipped", "a verify waits for the lock, never runs beside a run"
+    receipts = env.root / "receipts"
+    done = datetime.strptime(json.loads((receipts / "last-success.json").read_text())["finished_at"],
+                             "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    ob.write_json_atomic(receipts / "last-run.json", {"outcome": "skipped"})
+    ob.write_json_atomic(receipts / "current-run.json", {"state": "running", "tier": "verify",
+                                                         "started_at": (done + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    busy = ob.status_report(env.cfg, now=done + timedelta(minutes=60))
+    assert busy["state"] == "ok" and busy["in_progress"]["tier"] == "verify", busy["problems"]
+    late = ob.status_report(env.cfg, now=done + timedelta(minutes=100))
+    assert late["state"] == "red" and any("has not finished" in p for p in late["problems"])
+
+
+def test_status_turns_red_on_a_failed_or_overdue_verify(env):
+    three_runs(env)
+    finished = json.loads((env.root / "receipts/last-success.json").read_text())["finished_at"]
+    now = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) + timedelta(minutes=5)
+    young = ob.status_report(env.cfg, now=now)
+    assert young["state"] == "ok" and young["verify"]["last_ok"] is None, "a backup younger than 8 days is not overdue"
+    old = ob.status_report(env.cfg, now=T0 + timedelta(days=9))
+    assert any("no verify has ever passed" in p for p in old["verify"]["problems"])
+    verify(env)
+    report = ob.status_report(env.cfg, now=now)
+    assert report["state"] == "ok" and report["verify"]["last_ok"]["outcome"] == "ok" and "verify" in ob.render_status(report)
+    overdue = ob.status_report(env.cfg, now=ob.utc_now() + timedelta(days=8, hours=1))
+    assert any("no verify has passed for" in p for p in overdue["verify"]["problems"])
+    path = env.root / "snapshots/20261124T1030Z-15m/B.sqlite3.gz"
+    path.write_bytes(path.read_bytes()[:-10])
+    verify(env, 32, expect=ob.EXIT_FAILED)
+    red = ob.status_report(env.cfg, now=now)
+    assert red["state"] == "red" and any(p.startswith("verify ") and "failed" in p for p in red["problems"])
+
+
+def test_units_render_the_weekly_verify(env):
+    rendered = ob.render_units(env.cfg)
+    assert "OnCalendar=Sun *-*-* 05:45:00" in rendered["wsl-backup-weekly.timer"]
+    assert "Persistent=true" in rendered["wsl-backup-weekly.timer"]
+    service = rendered["wsl-backup-weekly.service"]
+    assert "backup verify" in service and "TimeoutStartSec=5400" in service and "@" not in service
+    assert "wsl-backup-weekly.timer" in ob.TIMERS
+
+
+def test_verify_reads_the_library_sets_and_catches_a_bad_export(lenv):
+    prepare(lenv)
+    run(lenv, "15m", 7)
+    library_run(lenv, 10)
+    entry = verify(lenv, 20)
+    checks = entry["checks"]
+    assert entry["outcome"] == "ok", entry["failures"]
+    for key in ("Library daily A", "Library daily B", "Library daily C", "Library daily G", "Library daily H",
+                "Library daily I", "Library weekly transcripts", "Library weekly host", "Library exports", "G", "H",
+                "I", "J"):
+        assert checks[key]["status"] == "ok", (key, checks.get(key))
+    assert checks["Library exports"]["files"] == 2 and checks["Library weekly host"]["quick_check"] == "ok"
+    assert checks["G"]["nodes"] == 201
+    assert staged_left(lenv) == []
+    export = next((lenv.lib / "exports").glob("*/*.json.gz"))
+    export.chmod(0o644)
+    export.write_bytes(gzip.compress(b'{"nodes": [truncated'))
+    entry = verify(lenv, 21, expect=ob.EXIT_FAILED)
+    assert entry["checks"]["Library exports"]["status"] == "failed"
+
+
+# ---------------------------------------------------------------- leg 5: restore --in-place, and every group restores
+
+def hold_open(path):
+    """A separate process holding path open: a fake owner."""
+    import subprocess
+    import sys
+    proc = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1], 'rb'); print('ok', "
+                             "flush=True); time.sleep(120)", str(path)], stdout=subprocess.PIPE)
+    assert proc.stdout.readline().strip() == b"ok"
+    return proc
+
+
+def in_place_cfg(env, **rules):
+    """The env config with fake owners only (the real ones, port 4096 or History's timer, run on this machine)."""
+    cfg = json.loads(json.dumps(env.cfg))
+    for group in "BDEF":
+        cfg["groups"][group]["restore"] = dict(rules, stop="the fake owner")
+    return cfg
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_restore_in_place_refuses_while_a_fake_owner_holds_the_file_or_answers_on_its_port(env):
+    import socket
+    run(env, "daily", 0)
+    target = env.home / ".local/share/opencode/opencode.db"
+    before = tree_fingerprint(target.parent)
+    owner = hold_open(f"{target}-wal")
+    try:
+        with pytest.raises(ob.GuardError, match="holds opencode.db-wal open.*Stop the fake owner first"):
+            ob.restore_in_place(in_place_cfg(env), "B", "20261124T1015Z-daily")
+    finally:
+        owner.kill()
+        owner.wait()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with pytest.raises(ob.GuardError, match=f"answers on 127.0.0.1:{port}"):
+            ob.restore_in_place(in_place_cfg(env, ports=[port]), "B", "20261124T1015Z-daily")
+    assert tree_fingerprint(target.parent) == before, "nothing moved"
+    assert staged_left(env) == []
+
+
+def test_restore_in_place_refuses_while_a_lock_is_held_or_a_unit_runs_or_cannot_be_read(env, monkeypatch):
+    import fcntl
+    run(env, "daily", 0)
+    run(env, "6h", 5)
+    rel = ".local/state/opencode-companion/transcription-pane/history-run.lock"
+    lock = write(env.home / rel, "")
+    with open(lock) as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with pytest.raises(ob.GuardError, match="history-run.lock is held"):
+            ob.restore_in_place(in_place_cfg(env, locks=[rel]), "D", "20261124T1015Z-daily")
+    monkeypatch.setattr(ob, "_unit_active", lambda unit, user=False: True)
+    with pytest.raises(ob.GuardError, match="usage-db-sample.timer is active"):
+        ob.restore_in_place(in_place_cfg(env, user_units=["usage-db-sample.timer"]), "E", "20261124T1020Z-6h-usage")
+    monkeypatch.setattr(ob, "_unit_active", lambda unit, user=False: None)
+    with pytest.raises(ob.GuardError, match="cannot tell whether usage-db-sample.timer runs"):
+        ob.restore_in_place(in_place_cfg(env, user_units=["usage-db-sample.timer"]), "E", "20261124T1020Z-6h-usage")
+    with pytest.raises(ob.GuardError, match="side folder"):
+        ob.restore_in_place(in_place_cfg(env), "A", "20261124T1015Z-daily")
+
+
+def test_restore_in_place_moves_aside_never_deletes_and_leaves_no_old_wal(env, monkeypatch):
+    run(env, "daily", 0)
+    target = env.home / ".local/share/opencode/opencode.db"
+    env.dbs[0].execute("INSERT INTO t(body) VALUES ('written after the backup')")
+    env.dbs[0].commit()
+    assert Path(f"{target}-wal").exists() and Path(f"{target}-shm").exists()
+    before = {name: sha(target.parent / name) for name in ("opencode.db", "opencode.db-wal")}
+    monkeypatch.setattr(ob, "utc_now", lambda: datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc))
+    done = ob.restore_in_place(in_place_cfg(env), "B", "20261124T1015Z-daily")
+    stamp = "before-restore-20261124T120000Z"
+    assert done["moved_aside"] == {"opencode.db": f"opencode.db.{stamp}", "opencode.db-wal": f"opencode.db.{stamp}-wal",
+                                   "opencode.db-shm": f"opencode.db.{stamp}-shm"}
+    assert done["quick_check"] == done["quick_check_in_place"] == "ok" and done["beside"] == []
+    assert not Path(f"{target}-wal").exists() and not Path(f"{target}-shm").exists(), "no old -wal/-shm beside it"
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as restored:
+        assert restored.execute("SELECT count(*) FROM t").fetchone()[0] == 50, "the snapshot's rows"
+    assert sha(target.parent / f"opencode.db.{stamp}") == before["opencode.db"], "the old database is kept, unchanged"
+    assert sha(target.parent / f"opencode.db.{stamp}-wal") == before["opencode.db-wal"]
+    with sqlite3.connect(f"file:{target.parent / f'opencode.db.{stamp}'}?mode=ro", uri=True) as old:
+        assert old.execute("SELECT count(*) FROM t").fetchone()[0] == 51, "with its WAL, nothing of it is lost"
+    assert oct(target.stat().st_mode & 0o777) == oct((target.parent / f"opencode.db.{stamp}").stat().st_mode & 0o777)
+    assert staged_left(env) == []
+    now_there = sha(target)
+    with pytest.raises(ob.GuardError, match="already exists: nothing was moved"):
+        ob.restore_in_place(in_place_cfg(env), "B", "20261124T1015Z-daily")  # the same second: the aside name exists
+    assert sha(target) == now_there and staged_left(env) == []
+
+
+def test_h_and_i_restore_into_a_side_folder(lenv):
+    run(lenv, "daily", 0)
+    side_h, side_i = lenv.tmp / "restore-h", lenv.tmp / "restore-i"
+    assert ob.restore_group(lenv.cfg, "H", "20261124T1015Z-daily", str(side_h))["files"] == 4
+    assert (side_h / "archive_folder.json").read_bytes() == (lenv.daemon / "archive_folder.json").read_bytes()
+    assert sorted(p.name for p in (side_h / "nexus_backups").iterdir()) == \
+        sorted(p.name for p in (lenv.daemon / "nexus_backups").iterdir())
+    ob.restore_group(lenv.cfg, "I", "20261124T1015Z-daily", str(side_i))
+    assert json.loads((side_i / "index.json").read_text())["group"] == "I"
+    assert (side_i / "manifests/echo-version.txt").read_bytes().endswith(b"v1.2.3\n")

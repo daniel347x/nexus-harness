@@ -31,13 +31,13 @@ function Get-Problems {
                     [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
             }
             $age = [int]([datetime]::UtcNow - $finished).TotalMinutes
-            # A 6-hour (or daily) run holds the lock for minutes and displaces 15-minute runs: inside its limit
-            # (120 / 60 minutes, config busy_fail_minutes) the backup is busy, not stale.
+            # A long run (hourly, 6-hour, daily, Library, verify) holds the lock for minutes and displaces 15-minute
+            # runs: inside its limit (config busy_fail_minutes) the backup is busy, not stale.
             $busy = $false
             $current = Join-Path $receipts 'current-run.json'
             if (Test-Path -LiteralPath $current) {
                 $run = Get-Content -LiteralPath $current -Raw | ConvertFrom-Json
-                $limits = @{ '6h' = 120; 'daily' = 60 }
+                $limits = @{ '1h' = 40; '6h' = 120; 'daily' = 60; 'library' = 60; 'verify' = 90 }
                 if ($run.state -eq 'running' -and $limits.ContainsKey([string]$run.tier)) {
                     $since = $run.started_at
                     if ($since -isnot [datetime]) {

@@ -5,8 +5,10 @@
     oc.sh backup run --tier 15m|1h|6h|daily [--library|--library-catch-up]   # one snapshot, then thinning
     oc.sh backup library [--dry-run] [--weekly|--no-weekly]   # the day's credential-free set into the Library
     oc.sh backup status [--json]             # how fresh each group and the Library are, failures, alarms, disk use
+    oc.sh backup verify [SNAPSHOT] [--json]  # prove the copies read back (weekly, Sunday 05:45)
     oc.sh backup prune --dry-run|--apply     # what thinning keeps and removes, and why
-    oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # into a new side folder, never in place
+    oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # into a new side folder
+    oc.sh backup restore B|D|E|F --from SNAPSHOT --in-place     # a database back in place: owner stopped, old aside
     oc.sh backup ack                         # clear a latched shrink or missing-source alarm, after checking
     oc.sh backup units [--install]           # the systemd system units in /etc/systemd/system (sudo)
 
@@ -51,6 +53,7 @@ import sys
 import tarfile
 import time
 import urllib.parse
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -60,8 +63,10 @@ CONFIG_PATH = HERE.parent / "config" / "backup.json"
 UNIT_SOURCE_DIR = HERE / "systemd"
 UNIT_DIR = Path("/etc/systemd/system")
 UNITS = ("wsl-backup-15m.service", "wsl-backup-15m.timer", "wsl-backup-1h.service", "wsl-backup-1h.timer",
-         "wsl-backup-6h.service", "wsl-backup-6h.timer", "wsl-backup-daily.service", "wsl-backup-daily.timer")
-TIMERS = ("wsl-backup-15m.timer", "wsl-backup-1h.timer", "wsl-backup-6h.timer", "wsl-backup-daily.timer")
+         "wsl-backup-6h.service", "wsl-backup-6h.timer", "wsl-backup-daily.service", "wsl-backup-daily.timer",
+         "wsl-backup-weekly.service", "wsl-backup-weekly.timer")
+TIMERS = ("wsl-backup-15m.timer", "wsl-backup-1h.timer", "wsl-backup-6h.timer", "wsl-backup-daily.timer",
+          "wsl-backup-weekly.timer")
 
 MARKER = ".oc-backup-root.json"
 LOCAL_ID = "oc-backup:local"
@@ -69,7 +74,7 @@ LIBRARY_ID = "oc-backup:library"
 STAGE_ID = "oc-backup:stage"
 TIERS = ("15m", "1h", "6h", "daily")  # the run kinds; thinning keeps any snapshot of another kind
 LADDER_TIERS = ("15m", "daily")  # A-D's (and H, I's) folders, thinned by the ladder; own folders by their retention
-LONG_TIERS = ("1h", "6h", "daily", "library")  # holders whose displaced 15-minute runs are expected skips
+LONG_TIERS = ("1h", "6h", "daily", "library", "verify")  # holders whose displaced 15-minute runs are expected skips
 STAMP = "%Y%m%dT%H%MZ"
 # A group with its own folder (…-6h-usage, …-6h-host, …-1h-nodes, …-daily-claude) keeps its own versions; the
 # Library holds …-library (the daily set), …-weekly-host, …-weekly-transcripts and …-exports folders.
@@ -1374,7 +1379,7 @@ def _cleanup_leftovers(cfg, zones_):
 #   id=backup@run_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (a 15-minute run displaced by an hourly, 6-hour, daily or Library run is an expected, recorded skip, failed only past that holder's limit; 1h, 6h and daily wait), marks the run in receipts/current-run.json, packs this tier's groups into one shared folder plus one folder per own-folder group (E, F, G, and J only when its version changed), writes each receipt, renames it into snapshots/, latches shrink alarms, and thins only after a clean run; with --library (the daily unit) or --library-catch-up (the hourly unit, only when today's Library set is missing) the Library job follows under the same lock; one journal line each; exits 0 ok or skipped, 1 failed, 3 alarm.,
+#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (a 15-minute run displaced by an hourly, 6-hour, daily, Library or verify run is an expected, recorded skip, failed only past that holder's limit; 1h, 6h and daily wait), marks the run in receipts/current-run.json, packs this tier's groups into one shared folder plus one folder per own-folder group (E, F, G, and J only when its version changed), writes each receipt, renames it into snapshots/, latches shrink alarms, and thins only after a clean run; with --library (the daily unit) or --library-catch-up (the hourly unit, only when today's Library set is missing) the Library job follows under the same lock; one journal line each; exits 0 ok or skipped, 1 failed, 3 alarm.,
 # ]
 def run_snapshot(cfg, tier, now=None, library=None):
     """One snapshot of this tier's groups, then thinning (then the Library job); returns (exit code, run record)."""
@@ -2045,20 +2050,27 @@ def collect_library_secrets(cfg, sources, zl):
     return secrets, staged, problems
 
 
-def _stage_packed_db(cfg, snap, group, stage_zone):
-    """Unpack a packed local database into the Linux staging folder (never a WAL database on /mnt): its path."""
-    packed = ((snap["receipt"].get("groups") or {}).get(group) or {}).get("packed") or []
+def _stage_packed_db(cfg, snap, group, stage_zone, entry=None):
+    """Unpack a packed database (a local snapshot's, or with entry a Library set's item) into the Linux staging
+    folder (never a WAL database on /mnt), checksum first and the room checked: its path. A failed unpack leaves
+    nothing behind."""
+    entry = entry if entry is not None else ((snap["receipt"].get("groups") or {}).get(group) or {})
+    packed = entry.get("packed") or []
     source = snap["path"] / f"{group}.sqlite3.gz"
     if packed:
         _verify_packed(snap["path"], packed)
-    need = int(((snap["receipt"]["groups"][group]).get("bytes") or 0)) + int(cfg.get("stage_reserve_bytes", 8 << 30))
+    need = int(entry.get("bytes") or 0) + int(cfg.get("stage_reserve_bytes", 8 << 30))
     usage = os.statvfs(stage_zone.container)
     if usage.f_bavail * usage.f_frsize < need:
         raise NoRoomError(f"unpacking {group} needs {need / 1e9:.1f} GB free in {stage_zone.container}")
     target = stage_zone.container / f"{group}-{os.getpid()}-{secrets.token_hex(4)}.sqlite3"
-    with gzip.open(source, "rb") as src, open(target, "xb") as dst:
-        for block in iter(lambda: src.read(16 << 20), b""):
-            dst.write(block)
+    try:
+        with gzip.open(source, "rb") as src, open(target, "xb") as dst:
+            for block in iter(lambda: src.read(16 << 20), b""):
+                dst.write(block)
+    except BaseException:
+        _drop_staged([target], cfg, stage_zone)
+        raise
     return target
 
 
@@ -2716,7 +2728,7 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, a group's newest good copy is older than its tier allows (A-D 45 minutes, G 150 minutes, E and F 7 hours, H, I and J 26 hours), the last daily base over 26 hours, an alarm is latched, or the Library fails (no marker, no daily set within 26 hours, no weekly item within 8 days, its last run failed; a SyncBack-window refusal is recorded, not red); a long run still inside its lock limit suspends the 15-minute staleness (current-run.json). Per group the newest good copy and its age, the Library's sets, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
+#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, a group's newest good copy is older than its tier allows (A-D 45 minutes, G 150 minutes, E and F 7 hours, H, I and J 26 hours), the last daily base over 26 hours, an alarm is latched, the Library fails (no marker, no daily set within 26 hours, no weekly item within 8 days, its last run failed; a SyncBack-window refusal is recorded, not red), or the verify fails (the last one failed, or none passed within 8 days); a long run (hourly, 6-hour, daily, Library, verify) still inside its lock limit suspends the 15-minute staleness (current-run.json). Per group the newest good copy and its age, the Library's sets, the last verify, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
 # ]
 def status_report(cfg, now=None):
     """The backup's health as one dictionary (the App's warning box reads it)."""
@@ -2804,6 +2816,8 @@ def status_report(cfg, now=None):
     if cfg.get("library_root"):
         out["library"] = library_status(cfg, now)
         out["problems"] += out["library"]["problems"]
+    out["verify"] = verify_status(cfg, root, snaps, now)
+    out["problems"] += out["verify"]["problems"]
     if out["problems"]:
         out["state"] = "red"
     return out
@@ -2845,6 +2859,14 @@ def render_status(report):
         if last:
             lines.append(f"  Library run     {last.get('set')} {last.get('outcome')}"
                          + (f": {last.get('reason')}" if last.get("reason") else ""))
+    verify = report.get("verify") or {}
+    if verify:
+        good, last = verify.get("last_ok") or {}, verify.get("last_run") or {}
+        lines.append(f"  verify          " + (f"{good.get('verify')} ok, {(verify.get('age_minutes') or 0) / 1440:.1f} d"
+                                             f" ago ({good.get('seconds')} s)" if good else "none has run yet")
+                     + (f" · last attempt {last.get('verify')} {last.get('outcome')}"
+                        + (f": {last.get('reason')}" if last.get("reason") else "")
+                        if last and last.get("verify") != good.get("verify") else ""))
     failure = report.get("last_failure") or {}
     lines.append(f"  last failure    {failure.get('snapshot')} {failure.get('finished_at')}: "
                  f"{'; '.join(failure.get('failures') or [failure.get('error') or ''])}" if failure else
@@ -2895,7 +2917,7 @@ def _verify_packed(snapshot_path, packed):
 #   id=backup@restore_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup restore: unpacks one group of one snapshot into a NEW side folder only (never in place): checksums first; a C delta takes each file from wherever its manifest says (the base or the snapshot itself); a torn last line of a transcript is dropped; a database is unpacked and must pass quick_check; G's nodes-cache snapshot comes back under its own name and must parse; J unchanged in a daily folder is taken from its own folder.,
+#   comment=oc.sh backup restore --to: unpacks one group of one snapshot into a NEW side folder only (putting a database back at its own path is restore_in_place): checksums first; a C delta takes each file from wherever its manifest says (the base or the snapshot itself); a torn last line of a transcript is dropped; a database is unpacked and must pass quick_check; G's nodes-cache snapshot comes back under its own name and must parse; J unchanged in a daily folder is taken from its own folder.,
 # ]
 def restore_group(cfg, group, snapshot, to):
     """Unpack one group of one snapshot into the new folder `to`; return what was written."""
@@ -2976,6 +2998,704 @@ def restore_group(cfg, group, snapshot, to):
                 tar.extractall(dest, members=chosen(tar, wanted), filter=owner_can_enter)
     out["files"] = written[0]
     out["torn_lines_dropped"] = _drop_torn_last_lines(dest)
+    return out
+
+
+def _holders(paths):
+    """Every other process holding one of paths open, read from /proc/*/fd (read-only): [(pid, name, path)], and
+    how many processes could not be looked into (another user's)."""
+    wanted = {os.path.realpath(str(p)) for p in paths}
+    found, hidden = [], 0
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{entry.name}/fd")
+        except PermissionError:
+            hidden += 1
+            continue
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{entry.name}/fd/{fd}")
+            except OSError:
+                continue
+            if target in wanted:
+                try:
+                    name = Path(f"/proc/{entry.name}/comm").read_text().strip()
+                except OSError:
+                    name = "?"
+                found.append((int(entry.name), name, target))
+    return found, hidden
+
+
+def _lock_held(path):
+    """Whether any process holds a lock on path, from /proc/locks (read-only: the lock is never taken here)."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    key = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    with open("/proc/locks", encoding="utf-8") as handle:
+        return any(len(fields) > 5 and fields[5] == key for fields in (line.split() for line in handle))
+
+
+def _unit_active(unit, user=False):
+    """systemctl is-active, read-only: True, False, or None when it cannot tell (no bus)."""
+    try:
+        done = subprocess.run(["systemctl", *(["--user"] if user else []), "is-active", unit], capture_output=True,
+                              text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    state = done.stdout.strip()
+    return True if state in ("active", "activating", "reloading", "deactivating") else \
+        False if state in ("inactive", "failed", "unknown") or done.returncode in (3, 4) else None
+
+
+def _port_open(port):
+    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+        return True
+    return False
+
+
+def owner_running(cfg, group, target):
+    """Why the owner of a group's database runs (empty when it does not), all read-only: any process holding the
+    database or its -wal/-shm/-journal open (/proc/*/fd), and the group's own signs (config restore: a port that
+    answers, a system or user unit active, a lock file held). A sign that cannot be read is a refusal too."""
+    rules = cfg["groups"][group].get("restore") or {}
+    reasons = []
+    holders, _ = _holders([target, *(f"{target}{s}" for s in SQLITE_SIDECARS)])
+    for pid, name, path in holders[:5]:
+        reasons.append(f"{name} (pid {pid}) holds {Path(path).name} open")
+    for port in rules.get("ports") or []:
+        if _port_open(port):
+            reasons.append(f"something answers on 127.0.0.1:{port}")
+    for key, user in (("units", False), ("user_units", True)):
+        for unit in rules.get(key) or []:
+            active = _unit_active(unit, user)
+            if active is None:
+                reasons.append(f"cannot tell whether {unit} runs (systemctl{' --user' if user else ''} did not answer)")
+            elif active:
+                reasons.append(f"{unit} is active")
+    for lock in rules.get("locks") or []:
+        if _lock_held(Path(cfg["home"]) / lock):
+            reasons.append(f"{Path(lock).name} is held")
+    return reasons
+
+
+# @beacon[
+#   id=backup@restore_in_place,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=oc.sh backup restore B|D|E|F --from SNAPSHOT --in-place: puts one database back at its own path and never deletes. Refuses while its owner runs (owner_running: any process holding the file or its -wal/-shm open, plus the group's port, units or lock), names what to stop and never stops it; unpacks the copy into the staging zone (checksum, room, quick_check must say ok); moves the current database and its -wal/-shm/-journal aside under new dated names (each checked absent first: a rename would replace it); then links the checked copy in (never onto an existing name) and drops the staged name through the guard, so no old -wal/-shm is ever left beside it.,
+# ]
+def restore_in_place(cfg, group, snapshot):
+    """Put one database group back at its live path; returns what was moved aside and what went in."""
+    gcfg = cfg["groups"].get(group)
+    if not gcfg or gcfg.get("kind") != "sqlite":
+        raise GuardError(f"--in-place puts a database group back (B, D, E, F); restore {group} into a side folder "
+                         f"with --to and copy what you need (plan §6.1)")
+    rules = gcfg.get("restore") or {}
+    target = Path(cfg["home"]) / gcfg["source"]
+    stop = rules.get("stop") or "its program"
+
+    def refuse_if_running():
+        running = owner_running(cfg, group, target)
+        if running:
+            raise GuardError(f"{group} is in use: {'; '.join(running)}. Stop {stop} first, then run this again; "
+                             f"nothing was moved.")
+
+    refuse_if_running()
+    root = check_root(cfg["local_root"], LOCAL_ID, cfg)
+    stage = zones(cfg)["stage"]
+    receipt = read_json(root / "snapshots" / snapshot / "receipt.json") if SNAPSHOT_RE.fullmatch(snapshot) else None
+    result = ((receipt or {}).get("groups") or {}).get(group)
+    if not result or result.get("status") != "ok":
+        raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
+    holder = result.get("held_in") or snapshot
+    held = (((read_json(root / "snapshots" / holder / "receipt.json") or {}).get("groups") or {}).get(group)) or {}
+    stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+    aside = {s: target.with_name(f"{target.name}.before-restore-{stamp}{s}") for s in ("", *SQLITE_SIDECARS)}
+    taken = [p.name for p in aside.values() if os.path.lexists(p)]
+    if taken:
+        raise GuardError(f"{', '.join(taken)} already exists: nothing was moved (try again in a second)")
+    if target.parent.exists() and os.stat(stage.container).st_dev != os.stat(target.parent).st_dev:
+        raise GuardError(f"{stage.container} and {target.parent} are on different disks: restore into a side folder")
+    staged = _stage_packed_db(cfg, {"path": root / "snapshots" / holder, "receipt": None}, group, stage, entry=held)
+    out = {"group": group, "snapshot": snapshot, "from_snapshot": holder, "path": str(target), "moved_aside": {}}
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)) as db:
+            out["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
+        if out["quick_check"] != "ok":
+            raise SnapshotError(f"quick_check on the copy says {out['quick_check']!r}: nothing was moved")
+        mode = os.stat(target).st_mode & 0o777 if target.exists() else 0o600
+        os.chmod(staged, mode)
+        refuse_if_running()  # once more, just before anything moves
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for suffix, new in aside.items():
+            current = Path(f"{target}{suffix}")
+            if os.path.lexists(current):
+                if os.path.lexists(new):
+                    raise GuardError(f"{new.name} appeared meanwhile: stopped; already moved aside: {out['moved_aside']}")
+                os.rename(current, new)
+                out["moved_aside"][current.name] = new.name
+        left = [f"{target.name}{s}" for s in ("", *SQLITE_SIDECARS) if os.path.lexists(f"{target}{s}")]
+        if left:
+            raise GuardError(f"{', '.join(left)} appeared beside the database meanwhile (is {stop} starting?): the "
+                             f"current files are moved aside as {out['moved_aside']}; nothing went in")
+        os.link(staged, target)  # never onto an existing name
+    finally:
+        _drop_staged([staged], cfg, stage)
+    with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(target))}?mode=ro", uri=True)) as db:
+        out["quick_check_in_place"] = db.execute("PRAGMA quick_check").fetchone()[0]
+    out["beside"] = [f"{target.name}{s}" for s in SQLITE_SIDECARS if os.path.lexists(f"{target}{s}")]
+    out["start_again"] = rules.get("start") or f"start {stop.split(' (')[0]} again"
+    return out
+
+
+# ---------------------------------------------------------------- verify: every kind of copy reads back
+
+VERIFY_JSON_MAX = 256 << 20  # a bigger .json member is still read through (gzip checks it), not parsed
+
+
+def _verify_inline_db(head, handle, size, cfg, stage_zone, group):
+    """A SQLite file inside a tree (A's small databases): into the staging zone, quick_check read-only, removed
+    through the guard."""
+    usage = os.statvfs(stage_zone.container)
+    if usage.f_bavail * usage.f_frsize < size + int(cfg.get("stage_reserve_bytes", 8 << 30)):
+        raise NoRoomError(f"checking a {size / 1e9:.1f} GB database needs more room in {stage_zone.container}")
+    target = stage_zone.container / f"{group}-{os.getpid()}-{secrets.token_hex(4)}.sqlite3"
+    try:
+        with open(target, "xb") as dst:
+            dst.write(head)
+            for block in iter(lambda: handle.read(16 << 20), b""):
+                dst.write(block)
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(target))}?mode=ro", uri=True)) as db:
+            return db.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        _drop_staged([target], cfg, stage_zone)
+
+
+def _verify_tar_job(job):
+    """Stream one packed tar.gz, never unpacked to disk: every member read through to the gzip trailer (its CRC
+    and length checked), every .json parsed, every complete .jsonl line parsed (a torn last line counted: restore
+    drops it), each SQLite member quick_checked in the staging zone. Counts, problems and each file's size."""
+    path, cfg, stage_zone, group = job
+    out = {"file": Path(path).name, "files": 0, "bytes": 0, "json": 0, "lines": 0, "torn": 0, "bad_json": [],
+           "bad_lines": [], "databases": {}, "members": {}, "error": None}
+    inline_max = int(cfg.get("inline_sqlite_max_bytes", 256 << 20))
+    try:
+        with gzip.open(path, "rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tar:
+                for member in tar:
+                    if not member.isfile():
+                        continue
+                    handle = tar.extractfile(member)
+                    out["files"] += 1
+                    out["bytes"] += member.size
+                    out["members"][member.name] = member.size
+                    head = handle.read(16)
+                    if head == SQLITE_MAGIC and member.size <= inline_max:
+                        try:
+                            check = _verify_inline_db(head, handle, member.size, cfg, stage_zone, group)
+                        except (sqlite3.Error, NoRoomError) as error:
+                            check = f"{type(error).__name__}: {error}"[:200]
+                        out["databases"][member.name] = check
+                    elif member.name.endswith((".json", ".jsonl")) and member.size <= VERIFY_JSON_MAX:
+                        data = head + handle.read()
+                        if member.name.endswith(".json"):
+                            out["json"] += 1
+                            try:
+                                json.loads(data)
+                            except (ValueError, UnicodeDecodeError) as error:
+                                out["bad_json"].append([member.name, type(error).__name__])
+                            continue
+                        lines = data.split(b"\n")
+                        out["torn"] += bool(lines[-1])  # no newline at the end: copied mid-write
+                        bad = 0
+                        for line in lines[:-1]:
+                            if line.strip():
+                                out["lines"] += 1
+                                try:
+                                    json.loads(line)
+                                except (ValueError, UnicodeDecodeError):
+                                    bad += 1
+                        if bad:
+                            out["bad_lines"].append([member.name, bad])
+                    else:
+                        for _ in iter(lambda: handle.read(16 << 20), b""):
+                            pass
+            for _ in iter(lambda: gz.read(16 << 20), b""):  # to the trailer: gzip checks its CRC and length
+                pass
+    except FileNotFoundError as error:
+        out["error"], out["kind"] = f"missing: {error.filename}", "failed"
+    except (EOFError, tarfile.TarError, zlib.error, gzip.BadGzipFile) as error:
+        out["error"], out["kind"] = f"unreadable: {type(error).__name__}: {error}"[:300], "failed"
+    except OSError as error:  # a file another program holds open: tried again next time, twice is a failure
+        out["error"], out["kind"] = f"could not be read now: {type(error).__name__}: {error}"[:300], "skipped"
+    return out
+
+
+def _sha_job(job):
+    key, path, expected = job
+    try:
+        return key, ("ok" if sha256_file(path) == expected else "mismatch"), os.path.getsize(path)
+    except FileNotFoundError:
+        return key, "missing", 0
+    except OSError as error:
+        return key, f"unreadable now: {type(error).__name__}: {error}"[:200], 0
+
+
+def _verify_db(cfg, folder, group, entry, stage_zone, empty_tables=()):
+    """One packed database: its checksum, unpacked into the staging zone (room checked: a refusal is a failure,
+    never a pass), quick_check on a read-only connection, its size against the receipt, and tables that must be
+    empty; the staged copy removed through the guard."""
+    started = time.monotonic()
+    staged = _stage_packed_db(cfg, {"path": Path(folder), "receipt": None}, group, stage_zone, entry=entry)
+    try:
+        unpacked = time.monotonic()
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)) as db:
+            check = db.execute("PRAGMA quick_check").fetchone()[0]
+            size = db.execute("PRAGMA page_size").fetchone()[0] * db.execute("PRAGMA page_count").fetchone()[0]
+            names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            rows = {t: db.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in empty_tables if t in names}
+    finally:
+        _drop_staged([staged], cfg, stage_zone)
+    out = {"status": "ok", "quick_check": check, "bytes": size, "unpack_seconds": round(unpacked - started, 1),
+           "check_seconds": round(time.monotonic() - unpacked, 1)}
+    problems = [] if check == "ok" else [f"quick_check says {check!r}"[:200]]
+    if entry.get("bytes") and int(entry["bytes"]) != size:
+        problems.append(f"{size} bytes, the receipt says {entry['bytes']}")
+    if any(rows.values()):
+        problems.append(f"tables that must be empty hold rows: {rows}")
+        out["rows"] = rows
+    if problems:
+        out.update(status="failed", error="; ".join(problems))
+    return out
+
+
+def _verify_json_gz(path):
+    with gzip.open(path, "rb") as handle:
+        data = handle.read()
+    parsed = json.loads(data)
+    nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+    return {"bytes": len(data), "nodes": len(nodes) if isinstance(nodes, list) else None,
+            "raw_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _same_in_source(cfg, group, rel, bad_lines=None):
+    """A member that does not parse is the source's own state when the live file is just as unparsable: the copy is
+    faithful, not corrupt (a warning, never a failure)."""
+    gcfg = cfg["groups"].get(group) or {}
+    try:
+        data = (Path(gcfg.get("root") or cfg["home"]) / rel).read_bytes()
+    except OSError:
+        return False
+    if bad_lines is None:
+        try:
+            json.loads(data)
+            return False
+        except (ValueError, UnicodeDecodeError):
+            return True
+    bad = 0
+    for line in data.split(b"\n")[:-1]:
+        if line.strip():
+            try:
+                json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                bad += 1
+    return bad >= bad_lines
+
+
+def _tar_verdict(cfg, group, results, expect=None):
+    """Fold the tar jobs of one copy into its check: counts against the receipt, every problem named."""
+    out = {"status": "ok", "files": sum(r["files"] for r in results), "bytes": sum(r["bytes"] for r in results),
+           "json": sum(r["json"] for r in results), "lines": sum(r["lines"] for r in results),
+           "torn": sum(r["torn"] for r in results), "databases": sum(len(r["databases"]) for r in results)}
+    problems, warnings = [], []
+    for r in results:
+        if r["error"]:
+            (problems if r.get("kind") == "failed" else warnings).append(f"{r['file']}: {r['error']}")
+        for name, why in r["bad_json"]:
+            same = _same_in_source(cfg, group, name)
+            (warnings if same else problems).append(f"{r['file']}: {name} does not parse ({why})"
+                                                    + (" (nor does the live file)" if same else ""))
+        for name, bad in r["bad_lines"]:
+            same = _same_in_source(cfg, group, name, bad)
+            (warnings if same else problems).append(f"{r['file']}: {name} has {bad} line(s) that do not parse"
+                                                    + (" (so has the live file)" if same else ""))
+        for name, check in r["databases"].items():
+            if check != "ok":
+                problems.append(f"{r['file']}: database {name}: quick_check says {check!r}"[:300])
+    for key, value in (expect or {}).items():
+        if value is not None and out.get(key) != value and not any(r["error"] for r in results):
+            problems.append(f"{out.get(key)} {key}, the receipt says {value}")
+    if problems:
+        out.update(status="failed", error="; ".join(problems[:5])[:600])
+    elif warnings:
+        out.update(status="skipped" if any(r["error"] for r in results) else "ok", warnings=warnings[:10])
+    return out
+
+
+def _members(results):
+    merged = {}
+    for r in results:
+        merged.update(r["members"])
+    return merged
+
+
+def _verify_delta(snap, by_name, manifests):
+    """A C delta finds its base: the base folder is there with a full C, and every file the delta's manifest places
+    there is in the base's manifest with the same size. (problem or None, the manifest)"""
+    result = ((snap["receipt"] or {}).get("groups") or {}).get("C") or {}
+    manifest = manifests.setdefault(snap["name"], _load_manifest(snap["path"], "C"))
+    if not manifest or not isinstance(manifest.get("files"), dict):
+        return f"{snap['name']}: its C manifest is missing or unreadable", None
+    base_name = result.get("base")
+    if result.get("mode") == "full":
+        others = [rel for rel, e in manifest["files"].items() if e[2] != snap["name"]]
+        return (f"{snap['name']}: its full C manifest places {len(others)} file(s) elsewhere" if others else None), manifest
+    base = by_name.get(base_name)
+    base_c = (((base or {}).get("receipt") or {}).get("groups") or {}).get("C") or {}
+    if not base or base_c.get("status") != "ok" or base_c.get("mode") != "full":
+        return f"{snap['name']}: its C base {base_name} is missing or holds no full C", manifest
+    base_files = (manifests.setdefault(base_name, _load_manifest(base["path"], "C")) or {}).get("files") or {}
+    wrong = [rel for rel, e in manifest["files"].items() if e[2] not in (snap["name"], base_name) or
+             (e[2] == base_name and (base_files.get(rel) or [None])[0] != e[0])]
+    if wrong:
+        return f"{snap['name']}: {len(wrong)} file(s) its manifest takes from {base_name} are not there: {wrong[:3]}", manifest
+    return None, manifest
+
+
+def _verify_plan_local(cfg, snaps, snapshot):
+    """Which copies the deep checks read: with SNAPSHOT every group in it, else each group's newest good copy;
+    an unchanged copy (D, J) is read where it lives. [(group, snap, entry, why)] and the groups with no copy."""
+    by_name = {s["name"]: s for s in snaps}
+    picks, absent = [], []
+    if snapshot:
+        chosen = [(g, by_name[snapshot]) for g in ((by_name[snapshot]["receipt"] or {}).get("groups") or {})]
+    else:
+        newest = {}
+        for snap in reversed(snaps):
+            for g, r in ((snap["receipt"] or {}).get("groups") or {}).items():
+                if g not in newest and r.get("status") == "ok":
+                    newest[g] = snap
+        chosen = [(g, newest[g]) for g in cfg["groups"] if g in newest]
+        absent = [g for g in cfg["groups"] if g not in newest]
+    for g, snap in chosen:
+        entry = snap["receipt"]["groups"][g]
+        holder = entry.get("copy_in") or (entry.get("held_in") if entry.get("mode") == "unchanged" else None)
+        if holder and holder != snap["name"]:
+            held = by_name.get(holder)
+            entry = (((held or {}).get("receipt") or {}).get("groups") or {}).get(g)
+            if not held or not entry:
+                picks.append((g, snap, None, f"its copy lives in {holder}, which is missing"))
+                continue
+            snap = held
+        picks.append((g, snap, entry, None))
+    return picks, absent
+
+
+# @beacon[
+#   id=backup@verify_backup,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=oc.sh backup verify [SNAPSHOT] (weekly, Sunday 05:45): proves every kind of copy reads back, under the run lock (waits like the daily base; 15-minute runs it displaces are expected skips; thinning cannot remove what it reads): every packed file's checksum in every local snapshot and Library set; every C delta finds its base; each group's newest copy (or every group in SNAPSHOT) streamed (tars read through, never unpacked to disk: every .json and complete .jsonl line parsed, file counts and sizes against the receipt and C's manifest) or unpacked into the staging zone (a database: room checked, quick_check, size; removed through the guard) or parsed (G); the Library's newest daily set, weekly transcripts and host copy and every export likewise (B's credential tables empty). A bad check fails at once; a file another program holds open is skipped once, failed twice. Writes receipts/verify-last-run.json (-success, -failure), one journal line; exits 0 ok, 1 failed.,
+# ]
+def verify_backup(cfg, snapshot=None, now=None):
+    """oc.sh backup verify: takes the run lock; returns (exit code, record)."""
+    started = now or utc_now()
+    name = f"{started.strftime(STAMP)}-verify"
+    entry = {"verify": name, "scope": snapshot or "all", "started_at": iso(started)}
+    prefix = "verify-one-" if snapshot else "verify-"
+    try:
+        zones_ = zones(cfg)
+    except GuardError as error:
+        print(f"wsl-backup verify {name} FAILED: {error}")
+        return EXIT_FAILED, dict(entry, outcome="failed", error=str(error))
+    root = zones_["snapshots"].root
+    with run_lock(cfg, cfg.get("daily_lock_wait_seconds", 900), "verify") as lock:
+        if lock["busy"]:
+            return _busy_skip(cfg, lock, entry, root, f"wsl-backup verify {name}", prefix)
+        write_json_atomic(root / "receipts" / "current-run.json",
+                          {"state": "running", "tier": "verify", "started_at": iso(started), "pid": os.getpid()})
+        try:
+            return _verify_locked(cfg, root, zones_, entry, snapshot, prefix)
+        except Exception as error:  # noqa: BLE001 - a crashed verify still leaves its receipt and a journal line
+            entry.update(outcome="failed", error=f"{type(error).__name__}: {error}"[:400], finished_at=iso(utc_now()),
+                         failures=[f"verify crashed: {type(error).__name__}: {error}"[:400]])
+            with contextlib.suppress(OSError):
+                record_run(root, entry, prefix)
+            print(f"wsl-backup verify {name} FAILED: {entry['error']}")
+            return EXIT_FAILED, entry
+        finally:
+            with contextlib.suppress(OSError):
+                write_json_atomic(root / "receipts" / "current-run.json",
+                                  {"state": "finished", "tier": "verify", "started_at": iso(started),
+                                   "finished_at": iso(utc_now()), "pid": os.getpid()})
+
+
+def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
+    clock = time.monotonic()
+    stage = zones_["stage"]
+    snaps = list_snapshots(root)
+    by_name = {s["name"]: s for s in snaps}
+    if snapshot and (snapshot not in by_name or not by_name[snapshot]["receipt"]):
+        raise GuardError(f"no readable snapshot {snapshot}")
+    previous = read_json(root / "receipts" / f"{prefix}last-run.json") or {}
+    cleaned, problems = _cleanup_leftovers(cfg, zones_)  # a crashed run's staging copies: so what is left is ours
+    entry.update(cleaned=cleaned, problems=problems)
+    checks, manifests = {}, {}
+    workers = int(cfg.get("gzip_workers", 8))
+    lib, lib_sets = None, {}
+    if cfg.get("library_root") and not snapshot:
+        try:
+            lib = check_root(cfg["library_root"], LIBRARY_ID, cfg)
+            lib_sets = {"daily": _library_sets(lib / "daily", LIBRARY_DAILY_RE),
+                        "weekly": _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE),
+                        "exports": _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))}
+        except GuardError as error:
+            checks["library"] = {"status": "failed", "error": str(error)}
+    # 1. Every packed file's checksum: every local snapshot (or the one) and every Library set.
+    sha_jobs = []
+    for snap in ([by_name[snapshot]] if snapshot else snaps):
+        if not snap["receipt"]:
+            checks.setdefault("receipts", {"status": "failed", "error": ""})["error"] += f"{snap['name']} unreadable; "
+            continue
+        for g, r in (snap["receipt"].get("groups") or {}).items():
+            sha_jobs += [(f"{snap['name']}/{p['file']}", str(snap["path"] / p["file"]), p["sha256"])
+                         for p in r.get("packed") or []]
+    for kind, sets in lib_sets.items():
+        for s in sets:
+            if not s["receipt"]:
+                checks.setdefault("library", {"status": "failed", "error": ""})
+                checks["library"]["error"] = (checks["library"].get("error") or "") + f"{s['name']} unreadable; "
+                continue
+            for g, item in (s["receipt"].get("items") or {}).items():
+                sha_jobs += [(f"Library {kind}/{s['name']}/{p['file']}", str(s["path"] / p["file"]), p["sha256"])
+                             for p in item.get("packed") or []]
+    # 2. The deep checks: tars stream in the pool meanwhile; databases unpack here, one at a time.
+    picks, absent = _verify_plan_local(cfg, snaps, snapshot)
+    for g in absent:
+        checks[g] = {"status": "failed", "error": "no good copy to verify"}
+    tar_jobs = {}  # check key -> [future]
+    db_jobs, json_jobs, post = [], [], []
+    with _pool(workers) as pool:
+        sha_futures = [pool.submit(_sha_job, job) for job in sha_jobs]
+
+        def tars(key, folder, packed, group):
+            tar_jobs[key] = [pool.submit(_verify_tar_job, (str(Path(folder) / p["file"]), cfg, stage, group))
+                             for p in packed if p["file"].endswith(".tar.gz")]
+
+        for g, snap, gentry, why in picks:
+            if why:
+                checks[g] = {"status": "failed", "snapshot": snap["name"], "error": why}
+                continue
+            kind = cfg["groups"].get(g, {}).get("kind", "tree")
+            checks[g] = {"status": "ok", "snapshot": snap["name"]}
+            if kind == "sqlite":
+                db_jobs.append((g, snap["path"], g, gentry, ()))
+            elif kind == "nodes":
+                json_jobs.append((g, snap["path"] / gentry["packed"][0]["file"], gentry))
+            else:
+                tars(g, snap["path"], gentry.get("packed") or [], g)
+                post.append((g, g, gentry, snap))
+                if g == "C" and gentry.get("mode") == "delta":
+                    base = by_name.get(gentry.get("base"))
+                    base_c = (((base or {}).get("receipt") or {}).get("groups") or {}).get("C") or {}
+                    if base and base_c.get("packed"):
+                        tars("C base", base["path"], base_c["packed"], "C")
+                        post.append(("C base", "C", base_c, base))
+        newest = {kind: [s for s in sets if s["receipt"]] for kind, sets in lib_sets.items()}
+        daily = newest.get("daily", [])[-1:] if lib else []
+        if lib and not daily:
+            checks["Library daily"] = {"status": "failed", "error": "the Library holds no daily set"}
+        for s in daily:
+            items = s["receipt"].get("items") or {}
+            for g, item in items.items():
+                if item.get("status") != "ok" or not item.get("packed"):
+                    continue
+                key = f"Library daily {g}"
+                checks[key] = {"status": "ok", "snapshot": s["name"]}
+                if g in ("B", "F"):
+                    empty = tuple(cfg["groups"].get(g, {}).get("library", {}).get("empty_tables", [])) \
+                        if s["receipt"].get("credentials", "none") == "none" else ()
+                    db_jobs.append((key, s["path"], g, item, empty))
+                elif g == "G":
+                    json_jobs.append((key, s["path"] / item["packed"][0]["file"], item))
+                else:
+                    tars(key, s["path"], item["packed"], g)
+                    post.append((key, g, item, s))
+        for label in ("transcripts", "host"):
+            own = [s for s in newest.get("weekly", []) if s["label"] == label][-1:] if lib else []
+            for s in own:
+                group = "C" if label == "transcripts" else "F"
+                item = (s["receipt"].get("items") or {}).get(group) or {}
+                key = f"Library weekly {label}"
+                checks[key] = {"status": "ok", "snapshot": s["name"]}
+                if group == "F":
+                    db_jobs.append((key, s["path"], "F", item, ()))
+                else:
+                    tars(key, s["path"], item.get("packed") or [], "C")
+                    post.append((key, "C", item, s))
+        for g, folder, group, gentry, empty in db_jobs:
+            try:
+                checks[g].update(_verify_db(cfg, folder, group, gentry, stage, empty))
+            except NoRoomError as error:
+                checks[g].update(status="failed", error=f"{error}: not checked, which is a failure")
+            except FileNotFoundError as error:
+                checks[g].update(status="failed", error=f"missing: {error.filename}")
+            except (SnapshotError, sqlite3.Error, EOFError, zlib.error, gzip.BadGzipFile) as error:
+                checks[g].update(status="failed", error=f"{type(error).__name__}: {error}"[:300])
+            except OSError as error:
+                checks[g].update(status="skipped", error=f"could not be read now: {error}"[:300])
+        for g, path, gentry in json_jobs:
+            try:
+                got = _verify_json_gz(path)
+                checks[g].update(bytes=got["bytes"], nodes=got["nodes"])
+                if gentry.get("nodes") is not None and got["nodes"] != gentry["nodes"]:
+                    checks[g].update(status="failed", error=f"{got['nodes']} nodes, the receipt says {gentry['nodes']}")
+            except FileNotFoundError as error:
+                checks[g].update(status="failed", error=f"missing: {error.filename}")
+            except (ValueError, EOFError, zlib.error, gzip.BadGzipFile) as error:
+                checks[g].update(status="failed", error=f"does not read back as JSON: {type(error).__name__}: {error}"[:300])
+            except OSError as error:
+                checks[g].update(status="skipped", error=f"could not be read now: {error}"[:300])
+        exports = {"status": "ok", "files": 0}
+        for s in newest.get("exports", []) if lib else []:
+            for export, meta in (((s["receipt"].get("items") or {}).get("H") or {}).get("exports") or {}).items():
+                exports["files"] += 1
+                try:
+                    got = _verify_json_gz(s["path"] / meta["file"])
+                    wrong = got["bytes"] != meta.get("bytes") or (not meta.get("masked") and
+                                                                  got["raw_sha256"] != meta.get("raw_sha256"))
+                    if wrong:
+                        raise ValueError("its size or checksum is not the receipt's")
+                except (OSError, ValueError, EOFError, zlib.error) as error:
+                    exports.update(status="failed")
+                    exports.setdefault("errors", []).append(f"{s['name']}/{meta.get('file')}: {error}"[:200])
+        if lib:
+            checks["Library exports"] = dict(exports, error="; ".join(exports.get("errors", [])[:3]) or None)
+        sha = {"files": 0, "bytes": 0, "bad": [], "unreadable": []}
+        for future in sha_futures:
+            key, status, size = future.result()
+            sha["files"] += 1
+            sha["bytes"] += size
+            if status in ("mismatch", "missing"):
+                sha["bad"].append(f"{key}: {status}")
+            elif status != "ok":
+                sha["unreadable"].append(f"{key}: {status}")
+        checks["checksums"] = {"status": "failed" if sha["bad"] else "skipped" if sha["unreadable"] else "ok",
+                               "files": sha["files"], "bytes": sha["bytes"],
+                               "error": "; ".join((sha["bad"] + sha["unreadable"])[:5]) or None}
+        results = {key: [f.result() for f in futures] for key, futures in tar_jobs.items()}
+    # 3. Fold the streams into their checks: counts against receipts, C against its manifests.
+    for key, group, gentry, snap in post:
+        library = key.startswith("Library")
+        expect = {"files": gentry.get("changed" if key == "Library daily C" else "files"),
+                  "bytes": gentry.get("raw_bytes" if library else "bytes")}
+        verdict = _tar_verdict(cfg, group, results.get(key, []), expect)
+        members = _members(results.get(key, []))
+        if group == "C" and verdict["status"] == "ok":
+            manifest = _load_manifest(snap["path"], "C") or {}
+            files = manifest.get("files") if isinstance(manifest.get("files"), dict) else None
+            if files is None:
+                verdict.update(status="failed", error="its C manifest is missing or unreadable")
+            elif library:
+                state = {rel: v[0] for rel, v in files.items()}
+                wrong = [m for m, size in members.items() if state.get(m) != size]
+                if key.endswith("transcripts") and set(state) - set(members):
+                    wrong += sorted(set(state) - set(members))
+                if wrong:
+                    verdict.update(status="failed", error=f"{len(wrong)} file(s) differ from its C manifest: {wrong[:3]}")
+                verdict["tree_files"] = len(files)
+            else:
+                own = {rel: e[0] for rel, e in files.items() if e[2] == snap["name"]}
+                wrong = [rel for rel, size in own.items() if members.get(rel) != size]
+                if wrong:
+                    verdict.update(status="failed", error=f"{len(wrong)} file(s) its manifest places here are not "
+                                                          f"there as recorded: {wrong[:3]}")
+                verdict["tree_files"] = len(files)
+        checks.setdefault(key, {"snapshot": snap["name"]}).update(verdict)
+    deltas = {"status": "ok", "checked": 0, "errors": []}
+    for snap in ([by_name[snapshot]] if snapshot else snaps):
+        c = (((snap["receipt"] or {}).get("groups") or {}).get("C") or {})
+        if c.get("status") == "ok" and c.get("mode") in ("delta", "full"):
+            deltas["checked"] += 1
+            problem, _ = _verify_delta(snap, by_name, manifests)
+            if problem:
+                deltas["errors"].append(problem)
+    if deltas["errors"]:
+        deltas.update(status="failed", error="; ".join(deltas["errors"][:3]))
+    checks["C deltas"] = {k: v for k, v in deltas.items() if k != "errors"}
+    left = [p.name for p in stage.container.iterdir() if STAGE_FILE_RE.fullmatch(p.name)]  # under the lock: ours
+    if left:
+        checks["staging"] = {"status": "failed", "error": f"left in staging: {left}"}
+    # 4. The verdict: a bad check fails at once; a check that could not read a file now is skipped once, and fails
+    # the second time in a row (plan §5.3).
+    before = previous.get("checks") or {}
+    failures, warnings = [], []
+    for key, check in checks.items():
+        if check.get("status") == "failed":
+            failures.append(f"{key}: {check.get('error')}"[:400])
+        elif check.get("status") == "skipped":
+            twice = (before.get(key) or {}).get("status") in ("skipped", "failed")
+            (failures if twice else warnings).append(f"{key}: {check.get('error')}"[:300] + (" (twice in a row)" if twice else ""))
+        for warning in check.get("warnings") or []:
+            warnings.append(f"{key}: {warning}"[:300])
+    entry.update(outcome="failed" if failures else "ok", finished_at=iso(utc_now()),
+                 seconds=round(time.monotonic() - clock, 1), failures=failures, warnings=warnings,
+                 checks={k: {f: v for f, v in c.items() if f not in ("warnings",)} for k, c in checks.items()})
+    record_run(root, entry, prefix)
+    def line(key, c):
+        if c.get("status") != "ok":
+            return f"{key} {c.get('status', 'failed').upper()}"
+        if "quick_check" in c:
+            return f"{key} quick_check {c['quick_check']} {c.get('bytes', 0) / 1e9:.1f} GB"
+        if "nodes" in c:
+            return f"{key} {c['nodes']} nodes" if c.get("nodes") is not None else \
+                f"{key} parsed {c.get('bytes', 0) / 1e6:,.0f} MB"
+        if "files" in c:
+            return f"{key} {c['files']} files" + (f" {c['json']} json" if c.get("json") else "") + \
+                   (f" {c['lines']} lines" if c.get("lines") else "")
+        return f"{key} ok"
+    print(f"wsl-backup verify {entry['verify']} {entry['outcome']} {entry['seconds']}s · " +
+          " · ".join(line(k, c) for k, c in checks.items()) +
+          (f" · FAILURES: {'; '.join(failures)}" if failures else "") +
+          (f" · warnings: {'; '.join(warnings)}" if warnings else ""))
+    return (EXIT_FAILED if failures else 0), entry
+
+
+def verify_status(cfg, root, snaps, now):
+    """The verify's part of status: the last full verify, its age; red when the last one failed (or a verify of one
+    snapshot failed since) or none has passed within stale_minutes.verify (8 days; a backup younger than that is
+    not overdue)."""
+    receipts = root / "receipts"
+    last, good, bad = (read_json(receipts / f"verify-last-{k}.json") for k in ("run", "success", "failure"))
+    one_bad = read_json(receipts / "verify-one-last-failure.json")
+    limit = cfg.get("stale_minutes", {}).get("verify", 11520)
+    pick = lambda r: {k: (r or {}).get(k) for k in ("verify", "scope", "outcome", "started_at", "finished_at",
+                                                     "seconds", "reason", "failures")} if r else None
+    out = {"last_run": pick(last), "last_ok": pick(good), "stale_limit_minutes": limit, "problems": []}
+    good_at = (good or {}).get("finished_at") or ""
+    when = lambda r: ((r or {}).get("started_at") or "", (r or {}).get("finished_at") or "")  # ISO UTC: time order
+    if bad and when(bad) > when(good):
+        out["problems"].append(f"verify {bad.get('verify')} failed: "
+                               + "; ".join((bad.get("failures") or [bad.get("error") or ""])[:3]))
+    if one_bad and when(one_bad) > when(good):
+        out["problems"].append(f"a verify of {one_bad.get('scope')} failed: "
+                               + "; ".join((one_bad.get("failures") or [one_bad.get("error") or ""])[:2]))
+    out["age_minutes"] = age = _age_minutes(good_at, now) if good else None
+    if good is None:
+        oldest = (now - snaps[0]["at"]).total_seconds() / 60 if snaps else None
+        if oldest is not None and oldest > limit:
+            out["problems"].append(f"no verify has ever passed, and the backup is {oldest / 1440:.0f} days old "
+                                   f"(limit {limit / 1440:.0f} days): oc.sh backup verify")
+    elif age is not None and age > limit:
+        out["problems"].append(f"no verify has passed for {age / 1440:.1f} days (limit {limit / 1440:.0f} days): "
+                               f"oc.sh backup verify")
+    out["problems"] = [p[:400] for p in out["problems"]]
     return out
 
 
@@ -3095,7 +3815,7 @@ def init(cfg):
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The oc.sh backup surface: init, run --tier 15m|1h|6h|daily [--library|--library-catch-up], library [--dry-run] [--weekly|--no-weekly], status [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER, ack, units [--install].,
+#   comment=The oc.sh backup surface: init, run --tier 15m|1h|6h|daily [--library|--library-catch-up], library [--dry-run] [--weekly|--no-weekly], status [--json], verify [SNAPSHOT] [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER | --in-place (B, D, E, F), ack, units [--install].,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3117,15 +3837,22 @@ def main(argv=None):
     command.add_argument("--json", action="store_true")
     command = sub.add_parser("status", help="freshness, failures, alarms, disk use")
     command.add_argument("--json", action="store_true")
+    command = sub.add_parser("verify", help="prove the copies read back: checksums, quick_check, JSON, C bases")
+    command.add_argument("snapshot", nargs="?", help="one local snapshot (default: every kind of copy)")
+    command.add_argument("--json", action="store_true")
     command = sub.add_parser("prune", help="what thinning keeps and removes")
     mode = command.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
     command.add_argument("--json", action="store_true")
-    command = sub.add_parser("restore", help="one group of one snapshot into a new side folder")
+    command = sub.add_parser("restore", help="one group of one snapshot into a new side folder, or a database in place")
     command.add_argument("group")
     command.add_argument("--from", dest="snapshot", required=True)
-    command.add_argument("--to", required=True)
+    where = command.add_mutually_exclusive_group(required=True)
+    where.add_argument("--to", help="a new side folder")
+    where.add_argument("--in-place", action="store_true",
+                       help="a database group (B, D, E, F) back at its own path: refuses while its owner runs, moves "
+                            "the current file and its -wal/-shm aside, never deletes")
     sub.add_parser("ack", help="clear a latched alarm after checking the sources")
     command = sub.add_parser("units", help="the systemd system units")
     command.add_argument("--install", action="store_true")
@@ -3150,6 +3877,11 @@ def main(argv=None):
             report = status_report(cfg)
             print(json.dumps(report, indent=1) if args.json else render_status(report))
             return 0 if report["state"] == "ok" else EXIT_FAILED
+        if args.command == "verify":
+            code, entry = verify_backup(cfg, args.snapshot)
+            if args.json:
+                print(json.dumps(entry, indent=1, default=str))
+            return code
         if args.command == "prune":
             zones_ = zones(cfg)
             root = zones_["snapshots"].root
@@ -3183,7 +3915,9 @@ def main(argv=None):
                 print("an alarm is latched: no run thins until oc.sh backup ack")
             return 0
         if args.command == "restore":
-            print(json.dumps(restore_group(cfg, args.group, args.snapshot, args.to), indent=1))
+            done = restore_in_place(cfg, args.group, args.snapshot) if args.in_place else \
+                restore_group(cfg, args.group, args.snapshot, args.to)
+            print(json.dumps(done, indent=1))
             return 0
         if args.command == "ack":
             return ack_alarm(cfg)

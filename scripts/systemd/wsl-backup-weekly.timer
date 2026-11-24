@@ -1,0 +1,10 @@
+[Unit]
+Description=WSL backup: the weekly verify, Sunday 05:45 (opencode-companion oc.sh backup)
+
+[Timer]
+OnCalendar=Sun *-*-* 05:45:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
