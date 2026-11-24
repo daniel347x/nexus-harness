@@ -357,7 +357,7 @@
   //   id=opc-pane@opcStructure.gate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The wait before a Send (m.js on /m), over one lane: 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send tap meanwhile is Send now) show their wait (o.bar 'Structuring the draft … ~N s' with Send now) and ✕ Cancel send (o.show(pending)), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes the finish a plain Finish). Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
+  //   comment=The wait before a Send or Save (m.js on /m; app.js on the desktop), over one lane: 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send of that draft meanwhile is Send now, a Send of another draft goes at once) show their wait (o.bar 'Structuring the draft … ~N s' with Send now) and ✕ Cancel send (o.show(pending)), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes the finish a plain Finish). Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
   // ]
   function gate(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now());
@@ -385,9 +385,10 @@
       if (pending?.phase === 'chunks') show(null);  // the last chunks' wait, when no pass needed waiting for
       return how === 'cancel' ? 'cancelled' : send();
     }
-    // The row's Send of draft `id`: after a pass running on it (a second tap meanwhile is Send now).
+    // The row's Send of draft `id`: after a pass running on it (a second Send of that draft meanwhile is Send now; a Send of
+    // another draft goes its own way: no pass runs on it, so it sends at once).
     async function sendDraft(id, send) {
-      if (sendNow) { sendNow(); return 'now'; }
+      if (sendNow && pending?.id === id) { sendNow(); return 'now'; }
       return await wait(id) === 'cancel' ? 'cancelled' : send();
     }
     // 🎙's Finish and send while its last chunks come in (dictation.js options.pending): ✕ calls `cancel` (its cancelSend).

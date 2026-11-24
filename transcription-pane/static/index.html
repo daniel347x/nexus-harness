@@ -172,6 +172,8 @@
   <div id="drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
   <textarea id="transcript" spellcheck="true" data-teams-break placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)&#10;Ctrl+Alt+Shift+R = ✨📤 Refine, then Send&#10;Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send&#10;Ctrl+M = Teams message break&#10;⋯ under the box = 📄 Paste MD (a Teams copy as Markdown)"></textarea>
 
+  <!-- 🧱 The structure pass (app.js desktopStructure): a Send's wait for a running pass (~N s, Send now, ✕ Cancel send), or what a pass changed (↶). -->
+  <div id="structure" class="structure-bar" role="status" aria-live="polite" hidden><span id="structure-text"></span><button id="structure-now" type="button" class="btn btn-quiet" hidden>Send now</button><button id="structure-cancel" type="button" class="btn btn-quiet" hidden>✕ Cancel send</button><button id="structure-undo" type="button" class="btn btn-quiet" title="Undo the last structure pass" hidden>↶</button></div>
   <section class="row buttons">
     <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
     <button id="send-btn" class="btn btn-send">📤 Send</button>
@@ -315,6 +317,7 @@
 
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
+  <script src="structure-pass.js"></script>
   <script src="refine-settings.js"></script>
   <script src="read-aloud.js"></script>
   <script src="refine-view.js"></script>

@@ -119,6 +119,12 @@ button.mini { padding: 1px 8px; font-size: 12px; }
 .btn { font-weight: 600; padding: 6px 16px; }
 /* Under the editor: compact, one line each (Dan uses the shortcuts); cost wraps to its own line. */
 .row.buttons { gap: 5px; }
+/* 🧱 The structure pass's bar between the box and the buttons (app.js structureBar), and the box's flash when a pass lands. */
+.structure-bar { display: flex; align-items: center; gap: 6px; margin: 2px 0; font-size: 12px; color: var(--dim); }
+.structure-bar[hidden] { display: none; }
+#structure-text { flex: 1; min-width: 0; }
+#transcript.structured { animation: structured 1.6s ease-out; }
+@keyframes structured { 0% { box-shadow: 0 0 0 3px rgba(167,139,250,.75); } 100% { box-shadow: 0 0 0 0 rgba(167,139,250,0); } }
 .row.buttons .btn { font-size: 12px; padding: 2px 8px; white-space: nowrap; }
 #cost-info { margin-left: auto; white-space: nowrap; }
 .btn-refine { border-color: #6a5acd; }

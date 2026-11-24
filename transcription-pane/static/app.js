@@ -1498,7 +1498,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: bound to the Manager selected at its start, so selecting another Manager meanwhile neither stops nor retargets it and RA&S's Send goes there (chainFocus.origin); its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result, both in one verified write of the current text and its original or parked result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: bound to the Manager selected at its start, so selecting another Manager meanwhile neither stops nor retargets it and RA&S's Send goes there (chainFocus.origin); its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result, both in one verified write of the current text and its original or parked result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. An applied region Refine (a selection or After ---) schedules the 🧱 structure pass (desktopStructure). Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
 async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1610,8 +1610,73 @@ async function refine(mode, passage, chainFocus) {
       restoreRefineButton(doneLabel);
       renderTarget();
     }
+    // 🧱 A region Refine (a selection, or After ---) that applied: a structure pass follows once that draft is quiet
+    // (desktopStructure); a whole-box Refine has already seen everything, so it triggers none.
+    if (outcome === 'applied' && (usingSel || sinceBreak)) structure?.landed(id);
   }
   return outcome;
+}
+
+// @beacon[
+//   id=opc-pane@desktopStructure,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The desktop's 🧱 background structure pass on the main box's drafts (structure-pass.js opcStructure.lane and gate, as /m's phoneStructure; Leg 10): a pass follows a region Refine (a selection or After ---) that applied, about 9 s later once nothing runs on that draft (busy: its Refine, a Send in flight, a bound or Reply Send waiting, or a receipt awaited); a whole-box Refine triggers none. Its request is the main Refine's own: provider, model, parts (a saved system prompt included) and the same conversation context (buildContext, never refreshContext, which repaints the context line), then STRUCTURE MODE, with its own deadline and its cost in the Refine total. An applied pass keeps the caret, flashes the box and offers ↶ in #structure; Send (its button and keys) and RA&S's Send wait there for a pass running on their draft, with Send now and ✕ Cancel send. startStructure(clock) builds the lane and the gate (a test passes its clock).,
+// ]
+let structure = null, sendGate = null;
+function startStructure(clock = {}) {
+  structure = globalThis.opcStructure && globalThis.opcRefineCore ? opcStructure.lane({ active: () => drafts ? drafts.activeId() : null,
+    text: draftText, busy: structureBusy, write: structureWrite, request: structureRequest, applied: structureApplied,
+    say: (text, error) => status(text, error ? 'err' : 'info', null, !error), ...clock }) : null;
+  sendGate = structure ? opcStructure.gate({ lane: structure, bar: structureBar, say: text => status(text, 'info', null, true),
+    show: pending => { const x = $('structure-cancel'); if (x) x.hidden = !pending; }, ...clock }) : null;
+}
+function structureBusy(id) {
+  return jobs.has(id) || (!drafts && !!state.refineAbort) || !!state.sending || replySends.has(id) || drafts?.get(id)?.mark === 'sending';
+}
+async function structureRequest(id, text, signal) {
+  const p = getProvider(), model = getModel(p), apiKey = ls.get(K.key[p]) || '';
+  if (!apiKey) throw new Error('no Refine key in this browser');
+  const frozen = freezeRefineTarget(id, true);
+  const ctx = frozen.backend === 'claude' ? (frozen.noContext || !frozen.target ? null : await buildContext(frozen, signal).catch(() => null))
+    : frozen.target ? await buildContext(frozen.target.id).catch(() => null) : null;
+  const request = opcStructure.request({ parts: Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)])), draft: text,
+    history: ctx && ctx.text.trim() ? ctx.text : '', historyBoundaries: ctx && Array.isArray(ctx.historyBoundaries) ? ctx.historyBoundaries : [] });
+  const ctrl = new AbortController(); ctrl.end = Date.now() + refineDeadlineMs();
+  if (signal.aborted) ctrl.abort(); else signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+  const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, 'structure:' + refineCacheKey(frozen));
+  globalThis.opcRefineTotal?.add(res?.cost);
+  return res;
+}
+// Applied edits keep the caret and selection; a box scrolled to its end stays there. A draft not on screen takes its text.
+function structureWrite(id, text, map) {
+  if (drafts && id !== drafts.activeId()) { drafts.setText(id, text); return; }
+  const box = $('transcript'), a = box.selectionStart, b = box.selectionEnd, end = box.scrollHeight - box.clientHeight - box.scrollTop < 2, top = box.scrollTop;
+  box.value = text; draftChanged(); saveDraft();
+  if (map) box.setSelectionRange(map(a), map(b)); else box.setSelectionRange(text.length, text.length);
+  box.scrollTop = end ? box.scrollHeight : top;
+}
+// #structure, between the box and the buttons: a Send's wait (~N s, Send now, ✕ Cancel send) or what a pass changed (↶).
+function structureBar(text, { now = null, undo = false } = {}) {
+  const bar = $('structure'); if (!bar) return;
+  clearTimeout(structureBar.timer);
+  bar.hidden = !text; $('structure-text').textContent = text || '';
+  $('structure-now').hidden = !now; $('structure-now').onclick = now;
+  $('structure-undo').hidden = !undo;
+  if (undo) structureBar.timer = setTimeout(() => structureBar(''), 60000);
+}
+function structureApplied(id, info) {
+  status(draftWho(id) + '🧱 Structure pass: ' + info.summary + (info.skipped.length ? ' (' + info.skipped.length + ' skipped)' : '') + '.', 'info', null, true);
+  if (drafts && id !== drafts.activeId()) return;
+  const box = $('transcript'); box.classList?.remove('structured'); void box.offsetWidth; box.classList?.add('structured');
+  setTimeout(() => box.classList?.remove('structured'), 1600);
+  structureBar('🧱 ' + info.summary, { undo: true });
+}
+// Send (its button and keys) waits for a pass running on its draft, then sends THAT draft by id (a draft switched to during
+// the wait is not the one sent); a second Send of it meanwhile is Send now.
+function sendWithStructure() {
+  const id = drafts ? drafts.activeId() : null;
+  return sendGate ? sendGate.send(id, () => send(id ?? undefined)) : send();
 }
 
 // The core formats the provider's own reported cache tokens; routers report none, and undefined adds nothing.
@@ -3546,14 +3611,17 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft) to the Manager its Refine began on (refine's origin witness; waiting for a Send in flight there, never stopped or retargeted by another selection), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft) to the Manager its Refine began on (refine's origin witness; waiting for a Send in flight there, never stopped or retargeted by another selection), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts), after a 🧱 structure pass running on that draft (sendGate: Send now, ✕ Cancel send). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
 // ]
 async function refineAndSend(passage) {
   // The draft it began on is the one it sends, even after the box moved to another draft meanwhile, to the conversation it
   // began on, even after another was selected meanwhile (chainFocus.origin, refine's frozen witness).
   const id = drafts ? drafts.activeId() : undefined;
   const chainFocus = {};
-  if (await refine('send', passage, chainFocus) === 'applied') await send(id, false, chainFocus.element, chainFocus.origin);
+  if (await refine('send', passage, chainFocus) !== 'applied') return;
+  // Its Send waits for a structure pass running on that draft, as Send does (sendGate: Send now, ✕ Cancel send).
+  const go = () => send(id, false, chainFocus.element, chainFocus.origin);
+  await (sendGate ? sendGate.send(id ?? null, go) : go());
 }
 // RA&S's pop-up, the phone's kind: a click on RA&S opens its two choices (while a Refine runs that click cancels it, as
 // before); a choice runs refineAndSend at once if RA&S is available, as the button itself would. A click outside, Escape
@@ -3795,7 +3863,14 @@ function wire() {
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); renderOlderManager(); });
   $('refine-btn').onclick = refine;
-  $('send-btn').onclick = send;
+  // 🧱 The structure pass (desktopStructure): Send waits for a pass running on its draft; #structure's ↶ and ✕ Cancel send.
+  startStructure();
+  $('send-btn').onclick = () => sendWithStructure();
+  if ($('structure-undo')) $('structure-undo').onclick = () => {
+    if (!structure?.undo(drafts ? drafts.activeId() : null)) status('🧱 ↶ no longer applies: the draft changed above what the pass edited.', 'err');
+    structureBar('');
+  };
+  if ($('structure-cancel')) $('structure-cancel').onclick = () => void sendGate?.cancel();
   if ($('older-manager-move')) $('older-manager-move').onclick = () => void moveToCurrentManager();
   if ($('refine-send-btn')) {
     $('refine-send-btn').onclick = () => state.refineAbort ? refineAndSend() : setRasMenu($('ras-menu').hidden);
@@ -3895,7 +3970,7 @@ function wire() {
     if ((sendKey || refineKey || rasKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
       e.preventDefault(); return;
     }
-    if (sendKey) { e.preventDefault(); send(); return; }
+    if (sendKey) { e.preventDefault(); sendWithStructure(); return; }
     if (rasKey) { e.preventDefault(); rasChoice('refine'); return; }
     if (refineKey) { e.preventDefault(); refine(); }
   });
