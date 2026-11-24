@@ -16,6 +16,8 @@
  * Closing the view stops none of it: the writer is the reply's (writers), its blocks land in the stored reply (land; several wait on a stored
  * sheet, r.sheet), and RA&B's → Send choices go on through Send when every block has a draft of his words and he said nothing meanwhile
  * (→ Send closes the view itself the moment its Refine starts).
+ * A region Refine in the instruction or a pill is followed by the 🧱 background structure pass (replyStructure: headings and
+ * paragraphs, never his words), and Send waits for one running on a pill it sends.
  * Send sends the ticked pills (words in a pill tick it) as ONE ordinary draft through the page's ordinary Send (host.send: journal,
  * receipt, steer, reconnect). Once staged the draft owns the words; a stop names that chip and the next step in Reply. A draft he has
  * not yet had in the box (unread, ✎ on its chip) does not count as words until it has been shown there, so nothing he hasn't seen goes out.
@@ -530,7 +532,7 @@
   //   id=opc-pane@replyRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the shared selection and After --- rules), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider, each billed call's cost added once to the grand total under the editor's Refine tab (engine spent; RA&B's parallel pills each their own) and shown with its cache read/write on the completion line. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed.,
+  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the shared selection and After --- rules), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider, each billed call's cost added once to the grand total under the editor's Refine tab (engine spent; RA&B's parallel pills each their own) and shown with its cache read/write on the completion line. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed. An applied region Refine (a selection or After ---) schedules that box's 🧱 structure pass (replyStructure); a whole-box one none.,
   // ]
   async function refine(r, target, mode) {
     const id = targetId(r, target), running = jobs.get(id);
@@ -544,6 +546,7 @@
     if (!passage.transcription.trim()) { say(r, passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); your text is unchanged.' : 'The selection is empty; your text is unchanged.'); return 'refused'; }
     const controller = new AbortController(), { signal } = controller, { original, usingSelection, start, end, transcription } = passage, release = E.holdAwake();
     jobs.set(id, { controller, mode }); paint(); paintShelf();
+    let applied = false;
     try {
       say(r, 'Refining… reading the turn’s conversation');
       const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.summary || '', call: turn.kind === 'call' });
@@ -571,12 +574,18 @@
       if (live) { view.box.value = next; place(target); }
       if (!save(r)) say(r, 'Refined, but this device would not keep it: it is on this page only.', true);
       else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + paid + '.');
+      applied = true;
       return 'applied';
     } catch (e) {
       if (signal.aborted || e.userCanceled) { say(r, 'Refine cancelled; your text is unchanged.'); return 'cancelled'; }
       say(r, 'Refine failed: ' + (e.message || 'unknown error') + ' · your text is unchanged.', true);
       return 'failed';
-    } finally { jobs.delete(id); release(); paint(); paintShelf(); }
+    } finally {
+      jobs.delete(id); release(); paint(); paintShelf();
+      // 🧱 A region Refine (a selection, or After ---) that applied: a structure pass follows once that box is quiet
+      // (replyStructure); a whole-box Refine has already seen everything, so it triggers none.
+      if (applied && (usingSelection || passage.sinceBreak) && !discarded.has(r)) { structured.add(id); lane()?.landed(id); }
+    }
   }
   function undo(r) {
     const target = shownTarget(r), alt = target.alt;
@@ -584,6 +593,124 @@
     target.text = view.box.value; target.alt = { text: target.text, kind: alt.kind === 'original' ? 'refined' : 'original' }; target.text = alt.text;
     view.box.value = target.text; carets.delete(target); view.selection = null; save(r); paint();
     say(r, target.alt.kind === 'refined' ? 'The text from before Refine is back; Redo brings the refined text.' : 'The refined text is back.');
+  }
+
+  // ---- 🧱 The background structure pass on the reply's own boxes (structure-pass.js; app.js startStructure on the main box).
+  let structure = null, sendGate = null;
+  const structured = new Set();  // the targets a region Refine has landed in on this page: only they get a pass
+  // A target by its lane id: the view's reply first (the live one), then the stored ones; the holding box never.
+  function targetOf(id) {
+    for (const r of [view?.reply, ...replies.values()]) {
+      if (!r || discarded.has(r)) continue;
+      if (id === 'i:' + r.key) return { r, target: r.instruction };
+      const pill = r.pills.find(p => p.id === id);
+      if (pill) return { r, target: pill };
+    }
+    return null;
+  }
+  const onScreen = (r, target) => view?.reply === r && shownTarget(r) === target;
+  // @beacon[
+  //   id=opc-pane@replyStructure,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The Reply view's 🧱 background structure pass (structure-pass.js opcStructure.lane and gate, one per page over every reply's instruction and pills, keyed by target id; never the holding box; Leg 15): a pass follows a region Refine (a selection or After ---) that applied in that box, about 9 s later while it is on screen and nothing runs on it (busy: its Refine, a Send handing off, the block writer on the instruction); a whole-box Refine triggers none; back on a box it ran for, the lane looks again. Its request is the box's own Refine context (readTurn, then replyContext's THE TURN and CHAT AFTER IT; REPLY MODE, how to clean the text, left out: it conflicts with STRUCTURE MODE), its cost on the grand total. An applied pass keeps the caret (or a pill's remembered one), keeps a refined pill refined, flashes the box and offers ↶ in the bar under it; Send (the go button and its keys) and RA&S's Send wait there for a pass running on a pill they send, with Send now and ✕ Cancel send. startStructure(clock) builds the lane and the gate (configure's structureClock: a test's).,
+  // ]
+  function startStructure(clock = config.structureClock || {}) {
+    const S = globalThis.opcStructure;
+    if (!S?.lane || !S.gate || !S.request || !globalThis.opcRefineCore?.buildRequest) return null;
+    structure = S.lane({ active: structureActive, busy: structureBusy, write: structureWrite, request: structureRequest, applied: structureApplied,
+      text: id => { const t = targetOf(id); return !t ? null : onScreen(t.r, t.target) ? view.box.value : t.target.text; },
+      // What a pass says goes on the status line while its reply is on screen.
+      say: (text, error) => { const t = targetOf(structure.running()?.id); if (t && view?.reply === t.r) say(t.r, text, error); }, ...clock });
+    sendGate = S.gate({ lane: structure, ...clock,
+      bar: (text, { now = null } = {}) => structureBar(String(text || '').replace('the draft', 'your words'), { now }),
+      say: () => { if (view) say(view.reply, '📤 Send cancelled: nothing was sent; your words stay, and the structure pass still lands.'); },
+      show: pending => { if (view) view.structureCancel.hidden = !pending; } });
+    return structure;
+  }
+  const lane = () => structure || startStructure();
+  // The box on screen, once a region Refine has landed in it; none while the sheet is up or the holding box shows.
+  function structureActive() {
+    if (!view || view.picker) return undefined;
+    const r = view.reply, id = targetId(r, shownTarget(r));
+    return structured.has(id) ? id : undefined;
+  }
+  function structureBusy(id) {
+    const t = targetOf(id);
+    return !!t && (jobs.has(id) || submitting.has(t.r) || (id === 'i:' + t.r.key && writers.has(t.r.key)));
+  }
+  // The box's own Refine context, then STRUCTURE MODE: THE TURN and the chat after it as replyContext gives them to Refine;
+  // REPLY MODE (always its last block: how to clean the text, his instruction to the block writer or his words on a block's
+  // summary) is left out, since STRUCTURE MODE replaces the cleanup it asks for. Its cost goes on the grand total (spent).
+  async function structureRequest(id, text, signal) {
+    const t = targetOf(id); if (!t) throw new Error('the reply is gone');
+    const core = globalThis.opcRefineCore, E = engine(), settings = E.refineSettings();
+    if (!settings.apiKey) throw new Error('no Refine key on this device');
+    const turn = await readTurn(t.r, settings, signal);
+    const between = core.replyContext({ turn: turn.item, after: turn.after, call: turn.kind === 'call' }).between.slice(0, -1);
+    const request = opcStructure.request({ core, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries || [], draft: text, between });
+    if (view) view.lastStructureRequest = request;  // for checks: exactly what went
+    const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
+    const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
+      ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
+      system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'structure:reply:' + t.r.key, signal });
+    E.spent(result);
+    return result;
+  }
+  // Applied edits keep the caret and selection (a pill not on screen, its remembered one); a box scrolled to its end stays
+  // there. Words a Refine left stay refined (RA&S and Send read a pill as refined), and Undo still swaps with the text from
+  // before that Refine.
+  function structureWrite(id, text, map) {
+    const t = targetOf(id); if (!t) return;
+    const { r, target } = t, here = onScreen(r, target), moved = pos => map ? map(pos) : text.length;
+    if (here) target.text = view.box.value;
+    if (target.text === target.refined) target.refined = text;
+    target.text = text;
+    if (here) {
+      const box = view.box, { start, end } = selectionOf(), atEnd = box.scrollHeight - box.clientHeight - box.scrollTop < 2, top = box.scrollTop;
+      box.value = text;
+      try { box.setSelectionRange(moved(start), moved(end)); } catch (_) { /* not focusable */ }
+      if (view.selection) view.selection = { start: moved(start), end: moved(end) };
+      box.scrollTop = atEnd ? box.scrollHeight : top;
+    } else {
+      const caret = carets.get(target);
+      if (caret) carets.set(target, { ...caret, start: moved(caret.start), end: moved(caret.end) });
+    }
+    if (!save(r)) say(r, 'Structured, but this device would not keep it: it is on this page only.', true);
+    if (view?.reply === r) paint();
+  }
+  // The bar under the box: a Send's wait (~N s, Send now, ✕ Cancel send) or what a pass changed (↶, for a minute).
+  function structureBar(text, { now = null, undo = false } = {}) {
+    clearTimeout(structureBar.timer);
+    if (!view) return;
+    view.structureBar.hidden = !text; view.structureText.textContent = text || '';
+    view.structureNow.hidden = !now; view.structureNow.onclick = now;
+    view.structureUndo.hidden = !undo;
+    if (undo) structureBar.timer = setTimeout(() => { if (!sendGate?.waiting()) structureBar(''); }, 60000);
+  }
+  function structureApplied(id, info) {
+    const t = targetOf(id); if (!t || view?.reply !== t.r) return;
+    const { r, target } = t, line = info.summary + (info.skipped.length ? ' (' + info.skipped.length + ' skipped)' : '');
+    if (!onScreen(r, target)) {
+      const name = target === r.instruction ? 'your instruction' : '“' + (headingOf(target.summary) || target.summary).slice(0, 40) + '”';
+      return say(r, '🧱 Structure pass on ' + name + ': ' + line + '.');
+    }
+    say(r, '🧱 Structure pass: ' + line + '. ↶ under the box puts back the text from before.');
+    const box = view.box; box.classList?.remove('opc-structured'); void box.offsetWidth; box.classList?.add('opc-structured');
+    setTimeout(() => box.classList?.remove('opc-structured'), 1600);
+    if (!sendGate?.waiting()) structureBar('🧱 ' + info.summary, { undo: true });
+  }
+  // The pill a pass running now is on, when it is one of the pills this Send takes: that pass is what the Send waits for.
+  function structureWaitsOn(chosen) {
+    const id = structure?.running()?.id;
+    return id && chosen.some(p => p.id === id) ? id : null;
+  }
+  // Send (the go button and its keys) and RA&S's Send: after a pass running on one of the pills they send (a second Send
+  // meanwhile is Send now; ✕ Cancel send sends nothing), then the ordinary send.
+  function sendWithStructure(r, chosen = null, bound = null) {
+    const gate = sendGate || (lane() && sendGate), id = structureWaitsOn(chosen || r.pills.filter(goes));
+    if (!gate || (!id && !gate.waiting())) return send(r, chosen, bound);
+    return gate.send(id ?? targetId(r, shownTarget(r)), () => send(r, chosen, bound));
   }
 
   // The blocks' request: the note writer's one composer in the reply's words, the whole turn as the subject, his instruction as the
@@ -870,7 +997,7 @@
   //   id=opc-pane@replyRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S applies the chosen passage rule to every ticked unrefined pill in parallel, with a selection only for the pill on screen. It sends those exact pills to the Reply destination captured at the tap. A stopped or edited pill sends nothing, and words typed into another pill stay for later.,
+  //   comment=RA&S applies the chosen passage rule to every ticked unrefined pill in parallel, with a selection only for the pill on screen. It sends those exact pills to the Reply destination captured at the tap, after a 🧱 structure pass running on one of them (replyStructure's gate: Send now, ✕ Cancel send). A stopped or edited pill sends nothing, and words typed into another pill stay for later.,
   // ]
   async function refineAndSend(r, mode = 'break') {
     if (view.chain) { for (const job of view.chain) jobs.get(job)?.controller.abort(); return 'cancelled'; }
@@ -886,7 +1013,7 @@
       settle(r);
       if (vanished(r)) { say(r, 'RA&S stopped: another tab sent, emptied or cleaned up this reply, so nothing was sent; your words are kept.'); return 'stopped'; }
       if (!chosen.every(p => r.pills.includes(p) && goes(p) && p.text === p.refined)) { say(r, 'RA&S stopped: a pill it was sending changed meanwhile, so nothing was sent; your words are kept.'); return 'stopped'; }
-      return send(r, chosen, bound);
+      return sendWithStructure(r, chosen, bound);  // after a structure pass running on one of them (the gate; ✕ Cancel send there)
     } finally { open.chain = null; release(); paint(); }
   }
   // @beacon[
@@ -1137,6 +1264,9 @@
       place(target);
       if (pill) engine().drawBlock(view.summary, pill.summary);
       if (config.sheet && !holding) view.message.top();  // the phone reads the block first, then the message under it
+      // 🧱 The bar spoke of the box just left; back on a box a pass is due for, the lane looks again (replyStructure).
+      if (!sendGate?.waiting()) structureBar('');
+      if (structured.has(targetId(r, target))) structure?.tick();
     }
     if (pill) {
       view.tick.checked = goes(pill); view.tick.disabled = !pill.text.trim();
@@ -1181,7 +1311,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens one Reply from the turn's stamped key and ref without starring it, with History provenance separate from Send authority. The one view keeps the source message, existing instruction and pills, and shows the older-Manager choice when applicable; its top row has 🗑 Delete (the whole reply, discard) beside ✕. The shared textarea, focus, shortcuts, holding box, block sheet and background chain behavior stay in place on desktop and phone.,
+  //   comment=Opens one Reply from the turn's stamped key and ref without starring it, with History provenance separate from Send authority. The one view keeps the source message, existing instruction and pills, and shows the older-Manager choice when applicable; its top row has 🗑 Delete (the whole reply, discard) beside ✕. The shared textarea, focus, shortcuts, holding box, block sheet and background chain behavior stay in place on desktop and phone; the 🧱 structure bar sits under the box (replyStructure), the go button's Send going through its gate.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -1267,10 +1397,20 @@
     holdStop.addEventListener('click', () => { const job = jobs.get('i:' + r.key); if (job) job.controller.abort(); else writers.get(r.key)?.controller.abort(); });
     const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
     const entry = engine().textEntry(box, config.sheet);
-    if (strip) { strip.append(pills, card); panel.append(top, destination, strip, message.node, hold, entry.node, status, actions); }
-    else { work.append(top, destination, pills, card, hold, entry.node, status, actions); panel.append(message.node, work); }
+    // 🧱 The structure pass's bar under the box (replyStructure): a Send's wait for a running pass, or what a pass changed.
+    const structureNode = el('div', 'opc-structure-bar'), structureText = el('span', 'opc-structure-text');
+    const structureNow = button('Send now', 'opc-structure-now', 'Send at once, as your words stand: the structure pass still running is dropped');
+    const structureCancel = button('✕ Cancel send', 'opc-structure-cancel', 'Stop this Send: nothing is sent, your words stay, and the structure pass still lands');
+    const structureUndo = button('↶', 'opc-structure-undo', 'Undo the last structure pass on this box: the text from before it comes back');
+    for (const n of [structureNode, structureNow, structureUndo]) n.hidden = true;
+    structureCancel.hidden = !sendGate?.pending();  // a Send still waiting from before the view closed keeps its ✕
+    structureNode.setAttribute('role', 'status'); structureNode.setAttribute('aria-live', 'polite');
+    structureNode.append(structureText, structureNow, structureCancel, structureUndo);
+    if (strip) { strip.append(pills, card); panel.append(top, destination, strip, message.node, hold, entry.node, structureNode, status, actions); }
+    else { work.append(top, destination, pills, card, hold, entry.node, structureNode, status, actions); panel.append(message.node, work); }
     layer.append(panel);
     view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, remove, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, actions, hold, holdText, holdState, holdStop,
+      structureBar: structureNode, structureText, structureNow, structureCancel, structureUndo,
       destination, destinationText, destinationName, destinationSwitch,
       shown: null, selection: null, picker: null, chain: null, help: null,
       menu(show) {
@@ -1301,7 +1441,13 @@
     });
     for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void refineAndSend(r, mode); });
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
-    go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : send(r)));
+    go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : sendWithStructure(r)));
+    structureUndo.addEventListener('click', () => {
+      if (!structure?.undo(targetId(r, shownTarget(r)))) say(r, '🧱 ↶ no longer applies: the text changed above what the pass edited.', true);
+      else say(r, '🧱 The text from before the structure pass is back.');
+      structureBar('');
+    });
+    structureCancel.addEventListener('click', () => void sendGate?.cancel());
     full.addEventListener('click', () => void (r.instruction === shownTarget(r) && writeBlocks(r, 'full')));
     box.addEventListener('input', () => { closeHelp(); shownTarget(r).text = box.value; if (!save(r)) say(r, 'This device would not keep this text: it is on this page only.', true); paintPills(r); paint(); remember(); });
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, remember);
@@ -1436,8 +1582,9 @@
     // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);
     // send(text, {automatic}) stages one ordinary draft or throws, then hands back its id, store and ordinary Send's outcome promise; focus() (a desktop
     // page) takes the focus back as the view closes.
-    configure({ sheet, setup, prefix, host } = {}) {
+    configure({ sheet, setup, prefix, host, structureClock } = {}) {
       if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup;
+      if (structureClock && typeof structureClock === 'object') { config.structureClock = structureClock; structure = sendGate = null; }  // a test's { now, timers } for 🧱
       if (typeof prefix === 'string' && prefix) { config.prefix = prefix; replyRecords = null; replyPrefix = null; loaded = false; replies.clear(); seen.clear(); ownerSeen.clear(); targetIds.clear(); } if (host) config.host = host;
       load(); paintShelf();
     },
@@ -1448,6 +1595,7 @@
     subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => listeners.delete(fn); },
     // For checks.
     reply: key => replies.get(key) || null, keys: () => [...replies.keys()], request: () => view?.lastRequest ?? null, writeRequest: () => lastWrite, blocksRequest,
+    structureRequest: () => view?.lastStructureRequest ?? null,
     writing: key => writers.has(key),
     text: () => view?.box.value ?? null, section, collect, GC_AGE, GC_COUNT,
   });

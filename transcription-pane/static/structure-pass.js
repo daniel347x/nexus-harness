@@ -4,8 +4,9 @@
 // untouched; this lane reads the draft only while no chunk or Refine is running on it, and applies its edits only then.
 //
 // A pass is ONE call to the Refine provider with the standard system prompt (Dan's own, saved or default: the same rules,
-// so the two modes cannot drift) and the conversation as context, then a fixed STRUCTURE MODE block, the draft and a fixed
-// final fence (refine-defaults.js REFINE_STRUCTURE_*; opcRefineCore.buildRequest assembles it, unchanged). The model
+// so the two modes cannot drift) and the conversation as context (a Reply's or a note's box adds its own: the turn, the
+// noted item), then a fixed STRUCTURE MODE block, the draft and a fixed final fence (refine-defaults.js
+// REFINE_STRUCTURE_*; opcRefineCore.buildRequest assembles it, unchanged). The model
 // answers a JSON array of operations, each {op, find, replace}: `find` an exact passage of the draft, `replace` that
 // passage restructured. In code, before anything is applied, every operation must pass:
 //   - the anchor: `find` (at least MIN_FIND_WORDS words, heading lines included) occurs exactly once in the live draft
@@ -120,29 +121,47 @@
     if (current.startsWith(record.after)) return record.before + current.slice(record.after.length);
     return null;
   }
+  // The headings a pass wrote (the bar names them, Leg 15): each heading line in an edit's `after` its `before` lacked, its
+  // title without Markdown marks.
+  const HEADING_LINE = /^\s{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/;
+  function headingsAdded(edits) {
+    const titles = text => String(text ?? '').split('\n').map(line => line.match(HEADING_LINE)?.[1].replace(/[*_`]/g, '').trim()).filter(Boolean);
+    return edits.flatMap(e => { const had = new Set(titles(e.before)); return titles(e.after).filter(t => !had.has(t)); });
+  }
+  // What a pass changed, on one line: counts by kind, and the headings it wrote by title (at most NAMED, each cut at
+  // NAME_CHARS, then "+N more").
+  const NAMED = 3, NAME_CHARS = 28;
   function summary(edits) {
-    const n = k => edits.filter(e => e.op === k).length, parts = [];
+    const n = k => edits.filter(e => e.op === k).length, parts = [], added = headingsAdded(edits);
+    const named = !added.length ? '' : ' (' + [...added.slice(0, NAMED).map(t => t.length > NAME_CHARS ? t.slice(0, NAME_CHARS - 1).trimEnd() + '…' : t),
+      ...(added.length > NAMED ? ['+' + (added.length - NAMED) + ' more'] : [])].join(', ') + ')';
     for (const [k, one, many] of [['heading', 'heading', 'headings'], ['paragraph', 'paragraph break', 'paragraph breaks'],
       ['format', 'format', 'formats'], ['emoji', 'emoji', 'emojis'], ['fix', 'term fixed', 'terms fixed'],
       ['refine', 'unrefined passage refined', 'unrefined passages refined']])
-      if (n(k)) parts.push(n(k) + ' ' + (n(k) === 1 ? one : many));
+      if (n(k)) parts.push(n(k) + ' ' + (n(k) === 1 ? one : many) + (k === 'heading' ? named : ''));
+    if (named && !n('heading')) parts.push('headings' + named);  // written by another op (a refine's structure)
     return parts.join(' · ');
   }
 
   // The pass's request, through the unchanged opcRefineCore.buildRequest: the parts the normal mode resolves (its system
   // prompt, a saved override included, and its chat-history preamble: the same rules and the same cached prefix), the
-  // history, STRUCTURE MODE as a stable block (cached with the history), the draft and the structure final fence.
-  function request({ core = globalThis.opcRefineCore, parts, history = '', historyBoundaries = [], draft }) {
+  // history, the box's own read-only context (`between`, Leg 15: what that box's own Refine sends after the history, THE
+  // TURN and the chat after it for a Reply, THE NOTED ITEM, the chat after it and NOTE MODE for a note; a mode block that
+  // conflicts with STRUCTURE MODE, Reply's REPLY MODE, is left out by its adapter), then STRUCTURE MODE last: one stable
+  // run, so the cached prefix runs through STRUCTURE MODE; the draft and the structure final fence after it. Without
+  // `between` (the main box, desktop and /m) the request is exactly what it was.
+  function request({ core = globalThis.opcRefineCore, parts, history = '', historyBoundaries = [], draft, between = [] }) {
+    const context = (Array.isArray(between) ? between : []).map(block => ({ text: typeof block === 'string' ? block : block?.text, stable: true }));
     return core.buildRequest({ transcription: draft, history, historyBoundaries: history.trim() ? historyBoundaries : [],
       parts: { ...parts, transcription: REFINE_STRUCTURE_DRAFT_PREAMBLE, finalfence: REFINE_STRUCTURE_FINAL_FENCE },
-      between: [{ text: REFINE_STRUCTURE_MODE_PREAMBLE, stable: true }] });
+      between: [...context, { text: REFINE_STRUCTURE_MODE_PREAMBLE, stable: true }] });
   }
 
   // @beacon[
   //   id=opc-pane@opcStructure.lane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored edits (plan/apply: a structure edit wording-guarded, a fix or refine not) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
+  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop; reply.js over the Reply view's targets; note-editor.js one per Edit Note window): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored edits (plan/apply: a structure edit wording-guarded, a fix or refine not) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
   // ]
   function lane(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
@@ -266,7 +285,7 @@
   //   id=opc-pane@opcStructure.gate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The wait before a Send or Save (m.js on /m; app.js on the desktop), over one lane: 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send of that draft meanwhile is Send now, a Send of another draft goes at once) show their wait (o.bar 'Structuring the draft … ~N s' with Send now) and ✕ Cancel send (o.show(pending)), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes the finish a plain Finish). Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
+  //   comment=The wait before a Send or Save (m.js on /m; app.js on the desktop; reply.js's Send and RA&S; note-editor.js's Save), over one lane: 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send of that draft meanwhile is Send now, a Send of another draft goes at once) show their wait (o.bar 'Structuring the draft … ~N s' with Send now) and ✕ Cancel send (o.show(pending)), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes the finish a plain Finish). Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
   // ]
   function gate(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now());

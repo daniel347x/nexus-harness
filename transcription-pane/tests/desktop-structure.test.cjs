@@ -79,8 +79,8 @@ test('a region Refine that applied is followed by one pass about 9 s later; it l
   assert.equal(f.calls.structure, 1, 'one pass after it');
   assert.match(f.box.value, /\n\n## The keyboard\n\nThe second thing is the keyboard button/);
   assert.ok(f.box.value.endsWith('Cleaned middle.'), 'the refined passage kept');
-  assert.equal(f.bar(), '🧱 1 heading'); assert.equal(f.el('structure-undo').hidden, false);
-  assert.match(f.el('status').textContent, /🧱 Structure pass: 1 heading\./);
+  assert.equal(f.bar(), '🧱 1 heading (The keyboard)'); assert.equal(f.el('structure-undo').hidden, false);
+  assert.match(f.el('status').textContent, /🧱 Structure pass: 1 heading \(The keyboard\)\./);
   f.el('structure-undo').onclick();
   assert.doesNotMatch(f.box.value, /## The keyboard/, '↶ restores the text from before the pass');
   assert.ok(f.box.value.endsWith('Cleaned middle.'));

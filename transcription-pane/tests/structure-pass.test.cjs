@@ -176,6 +176,17 @@ test('Leg 17: several fixes and a long one land in one pass; structure edits (wo
   for (const name of ['FIX_MAX_WORDS', 'MAX_FIXES']) assert.equal(S[name], undefined, name + ' is gone');
 });
 
+test('the bar names the headings a pass wrote (Leg 15): by title, on one line, long titles cut, "+N more" past three', () => {
+  const e = (op, before, after) => ({ op, before, after });
+  assert.equal(S.summary([e('heading', 'The cache is read.', '## Caching\n\nThe cache is read.')]), '1 heading (Caching)');
+  assert.equal(S.summary([e('heading', '# Old\n\nText here.', '# New title\n\nText here.'), e('paragraph', 'a\n\nb', 'a b')]), '1 heading (New title) · 1 paragraph break');
+  assert.equal(S.summary([e('heading', '## Gone\n\nText.', 'Text.')]), '1 heading', 'a removed heading names nothing');
+  const many = ['Caching', 'The keyboard button that stays big when idle', 'Send', 'Undo', 'Two'].map(t => e('heading', 'x', '### **' + t + '**\n\nx'));
+  assert.equal(S.summary(many), '5 headings (Caching, The keyboard button that st…, Send, +2 more)');
+  assert.equal(S.summary([e('refine', 'raw words here', '## Topic\n\nRaw words here.')]), '1 unrefined passage refined · headings (Topic)', 'a refine that wrote a heading');
+  assert.equal(S.summary([e('format', 'the key point', 'the **key point**')]), '1 format', 'no heading, no names');
+});
+
 test('applied to a draft that grew and changed after the pass read it: untouched passages take their edits, the caret follows, his edit makes its op miss, new chunks are left alone', () => {
   const seen = DRAFT;
   const ops = [
@@ -589,4 +600,48 @@ test('the structure request: the normal mode\'s own system prompt (an override t
   }
   const bare = S.request({ core, parts, history: '', historyBoundaries: [], draft: 'A View note.' });
   assert.equal(bare.anthropicUser.filter(b => b.cache_control).length, 1, 'without a conversation, STRUCTURE MODE still caches with the system prompt');
+});
+
+// The structure request without `between` (the main box, desktop and /m), hashed; recorded on main 327cbd14 (Leg 16's
+// STRUCTURE MODE) before Leg 15's `between`.
+const STRUCTURE_GOLDEN = { history: '8f91c7e8876f1dbb', bare: '433e4fab5d2604e4' };
+test('the structure request with a box\'s own context (Leg 15): the turn or the noted item and the chat after it, then STRUCTURE MODE last, all in the cached prefix; without it, byte for byte what it was', () => {
+  const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];
+  let end = 0; const historyBoundaries = turns.map((t, i) => ({ id: 'm' + i, end: end += (i ? 7 : 0) + t.length }));
+  const history = turns.join('\n\n---\n\n'), draft = '# Draft\n\nThe draft text, refined.';
+  for (const [name, input] of Object.entries({ history: { history, historyBoundaries }, bare: { history: '', historyBoundaries: [] } })) {
+    const req = S.request({ core, parts, draft, ...input });
+    assert.equal(crypto.createHash('sha256').update(JSON.stringify(req)).digest('hex').slice(0, 16), STRUCTURE_GOLDEN[name], name + ': unchanged without between');
+    assert.deepEqual(plain(S.request({ core, parts, draft, ...input, between: [] })), plain(req), name + ': an empty between is none');
+  }
+  const mode = vm.runInContext('REFINE_STRUCTURE_MODE_PREAMBLE', ctx);
+  const reply = core.replyContext({ turn: turns[1], after: turns[2], summary: 'The block he replies to.' });
+  const note = core.noteContext({ item: turns[1], after: turns[2], kind: 'item' });
+  const cases = {
+    // Reply-to's adapter: THE TURN and CHAT AFTER IT; REPLY MODE (its last block, how to clean the text) left out.
+    reply: { between: reply.between.slice(0, -1), has: ['THE TURN BEING REPLIED TO', 'CHAT AFTER THE TURN'], not: ['REPLY MODE', 'The block he replies to.'] },
+    // The note editor's: THE NOTED ITEM, CHAT AFTER IT and NOTE MODE (its heading guidance for notes is a structure rule).
+    note: { between: note.between, has: ['THE NOTED ITEM', 'CHAT AFTER THE NOTED ITEM', 'NOTE MODE', 'HEADINGS IN A NOTE'], not: [] },
+    // A string block works too.
+    text: { between: ['===== A BLOCK OF ITS OWN =====\nRead-only.'], has: ['A BLOCK OF ITS OWN'], not: [] },
+  };
+  for (const [name, { between, has, not }] of Object.entries(cases)) {
+    const req = S.request({ core, parts, history, historyBoundaries, draft, between });
+    const texts = between.map(b => typeof b === 'string' ? b : b.text);
+    assert.deepEqual(plain(req.between), [...texts, mode], name + ': its own blocks in order, then STRUCTURE MODE last');
+    const marks = req.anthropicUser.flatMap((b, i) => b.cache_control ? [i] : []);
+    assert.equal(marks.length, 1, name + ': one breakpoint');
+    const head = req.anthropicUser.slice(0, marks[0] + 1).map(b => b.text).join('');
+    assert.ok(head.includes('The cache reads 97%') && head.endsWith(mode), name + ': the history, its blocks and STRUCTURE MODE cached');
+    for (const text of has) assert.ok(head.includes(text), name + ': ' + text + ' in the cached prefix');
+    for (const text of not) assert.ok(!req.user.includes(text), name + ': ' + text + ' left out');
+    assert.ok(req.user.indexOf(mode) > Math.max(...texts.map(t => req.user.indexOf(t))), name + ': STRUCTURE MODE after them');
+    assert.ok(!head.includes('The draft text, refined.') && req.user.includes('<draft>\n' + draft + '\n</draft>'), name + ': the draft after the cached prefix');
+    assert.ok(req.user.endsWith(vm.runInContext('REFINE_STRUCTURE_FINAL_FENCE', ctx)), name + ': the structure fence last');
+    assert.equal(req.system, parts.system);
+  }
+  // A View note's: no conversation, NOTE MODE alone before STRUCTURE MODE, still one cached prefix with the system prompt.
+  const view = S.request({ core, parts, history: '', historyBoundaries: [], draft: 'A View note.', between: core.noteContext({ item: '', after: '', kind: 'session' }).between });
+  assert.equal(view.anthropicUser.filter(b => b.cache_control).length, 1);
+  assert.ok(view.anthropicUser[0].text.startsWith('===== NOTE MODE') && view.anthropicUser[0].text.endsWith(mode));
 });

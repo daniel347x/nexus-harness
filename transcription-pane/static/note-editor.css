@@ -58,6 +58,14 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-status { flex: none; min-height: 1.2em; font-size: 13px; color: var(--text-dim, #b8c2d4); overflow-wrap: anywhere; }
 .opc-note-status:empty { display: none; }
 .opc-note-status[data-error="true"] { color: #ffb4ab; }
+/* 🧱 The structure pass's bar under the box, in both windows (note-editor.js noteStructure, reply.js replyStructure): a Save's
+   or Send's wait (~N s, Save now / Send now, ✕ Cancel), or what a pass changed (↶); the box flashes violet as a pass lands. */
+.opc-structure-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--text-dim, #b8c2d4); }
+.opc-structure-bar[hidden], .opc-structure-bar > [hidden] { display: none; }
+.opc-structure-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.opc-structure-bar .opc-note-button { min-height: 28px; padding: 3px 10px; }
+.opc-note-text.opc-structured { animation: opc-structured 1.6s ease-out; }
+@keyframes opc-structured { 0% { box-shadow: 0 0 0 3px rgba(167,139,250,.75); } 100% { box-shadow: 0 0 0 0 rgba(167,139,250,0); } }
 .opc-note-warn { display: block; color: #ff6b61; }
 .opc-note-actions { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .opc-note-tools, .opc-note-end { display: flex; flex-wrap: wrap; gap: 6px; }
