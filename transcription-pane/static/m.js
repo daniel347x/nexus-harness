@@ -601,7 +601,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     markManager(chip,row);
     const name=row.title || mid(row), back=state.view === 'chat';
-    chip.title='Send, Refine and RA&S go to '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
+    chip.title='Send and Refine… go to '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
     chip.setAttribute('aria-label',chip.title);
   }
   // ---- The banner on an older Manager (older-manager.js), above the one text box in every view.

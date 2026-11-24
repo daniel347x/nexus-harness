@@ -652,12 +652,12 @@
     const margin=el('draft-margin'),composer=el('composer');
     check('outside maximize there is no thumb margin and the composer does not scroll',!margin.getClientRects().length&&w.getComputedStyle(composer).overflowY==='visible');
     el('draft-max').click();
-    check('text maximize fills the screen with the same edit box and compact five-action row, hiding picker/settings/chat',api.state.maximized==='draft'&&
+    check('text maximize fills the screen with the same edit box and compact three-action row (Refine… · ⋯ · Send), hiding picker/settings/chat',api.state.maximized==='draft'&&
       box===mountedBox&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&el('draft-max').getAttribute('aria-pressed')==='true'&&
       el('composer').getBoundingClientRect().height>=w.innerHeight-1&&box.clientHeight>w.innerHeight-100&&
       w.getComputedStyle(el('chat')).display==='none'&&!el('managers').getClientRects().length&&!el('extras-bar').getClientRects().length&&!el('views').getClientRects().length&&
       d.activeElement===box&&
-      el('actions').querySelectorAll('button').length===5&&el('actions').getBoundingClientRect().bottom<=w.innerHeight);
+      el('actions').querySelectorAll('button').length===3&&el('actions').getBoundingClientRect().bottom<=w.innerHeight);
     phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
     check('the maximized editor and action row follow the keyboard-visible visual viewport',Math.abs(el('composer').getBoundingClientRect().top-20)<=1&&
       Math.abs(el('composer').getBoundingClientRect().height-540)<=1&&el('actions').getBoundingClientRect().bottom<=560&&box.clientHeight>430);
@@ -1150,7 +1150,7 @@
       const panel=el(view==='programs'?'programs':view==='glimpse'?'glimpse':'context').getBoundingClientRect(),under=composerNode.getBoundingClientRect();
       check(view+': the same composer and draft under the view, the view above it, the target chip naming the selected Manager',api.state.view===view&&el('composer')===composerNode&&el('draft')===box&&
         w.getComputedStyle(composerNode).display!=='none'&&under.bottom<=w.innerHeight+1&&Math.abs(under.top-panel.bottom-8)<=2&&!targetChip.hidden&&
-        targetChip.querySelector('.m-name').textContent==='Newest Manager'&&targetChip.title.startsWith('Send, Refine and RA&S go to Newest Manager')&&!el('kbd').hidden&&w.getComputedStyle(el('kbd')).display!=='none');
+        targetChip.querySelector('.m-name').textContent==='Newest Manager'&&targetChip.title.startsWith('Send and Refine… go to Newest Manager')&&!el('kbd').hidden&&w.getComputedStyle(el('kbd')).display!=='none');
     }
     for (const view of ['programs','glimpse']) {
       el('view-'+view).click();await until(()=>!api.state.pollBusy);
@@ -1465,7 +1465,7 @@
     phoneFixture.receiptMode='mismatch';await api.pollReceipts();
     check('mismatched receipt never clears or permits resend',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state!=='settled');
     phoneFixture.receiptMode='null';await api.pollReceipts();
-    const release=el('release').querySelector('button');check('held Send immediately gets an enabled explanatory release button beside the ordinary action row',!!release&&!release.disabled&&release.textContent==='Release held Send…'&&el('actions').children.length===5);
+    const release=el('release').querySelector('button');check('held Send immediately gets an enabled explanatory release button beside the ordinary action row',!!release&&!release.disabled&&release.textContent==='Release held Send…'&&el('actions').children.length===3);
     release.click();await until(()=>d.querySelector('.pane-held-send-dialog')?.open);
     check('held-Send explanation names its exact ID and says local release is not host cancellation or resend',d.querySelector('.pane-held-send-dialog').textContent.includes(uncertain.messageUuid)&&d.querySelector('.pane-held-send-dialog').textContent.includes('does not cancel host work or resend'));
     d.querySelector('.pane-held-send-dialog button:last-child').click();await until(()=>api.state.journals.get(uncertain.messageUuid).state==='released');
