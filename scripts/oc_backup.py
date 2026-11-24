@@ -1011,10 +1011,10 @@ def _run_capture(argv, env, cwd, timeout):
 #   id=backup@pack_rebuild_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Group I, daily: the facts a rebuild needs, as one tar of small text files: each manifest command's output (versions of OpenCode by --version only, Claude Code, uv, Node and the npm globals; dpkg and apt-manual lists; unit files), each /etc piece (root-only ones through the narrow sudo rule), the repositories' ignored local files, and every named home checkout's HEAD, status and uncommitted diff (git --no-optional-locks, so nothing is written) plus small untracked files. Absolute paths and a timeout on every command; a piece that fails is a recorded item, never a silent gap.,
+#   comment=Group I, daily: one tar of rebuild facts: manifest command outputs, /etc pieces (root-only ones through the narrow sudo rule), named ignored repo files, named Windows Startup shortcuts (copied as bytes under windows-startup/), and the HEAD, status, patches and small untracked files of named home checkouts. Commands have a timeout and git writes nothing; missing optional files are noted.,
 # ]
 def pack_rebuild_group(cfg, name, gcfg, tmpdir):
-    """Write I.tar.gz of manifests, /etc pieces, repo-local files and checkout patches; return its receipt entry."""
+    """Pack manifests, /etc pieces, named repo files and Windows Startup links, and checkout patches into I.tar.gz."""
     started = time.monotonic()
     home = cfg["home"]
     expand = lambda text: str(text).replace("~", home, 1) if str(text).startswith("~") else str(text)
@@ -1039,12 +1039,16 @@ def pack_rebuild_group(cfg, name, gcfg, tmpdir):
         except OSError as error:
             items[key] = "failed"
             notes.append(f"{path}: {error}"[:300])
+    local_files = []
     for path in gcfg.get("repo_local") or []:
         parts = Path(path).parts
         rel = "/".join(parts[parts.index("__repos") + 1:]) if "__repos" in parts else Path(path).name
+        local_files.append((path, f"repo-local/{rel}"))
+    local_files.extend((path, f"windows-startup/{Path(path).name}") for path in gcfg.get("windows_startup_links") or [])
+    for path, rel in local_files:
         try:
             st = os.stat(path)
-            members.append(_bytes_member(f"repo-local/{rel}", Path(path).read_bytes(), st.st_mode & 0o7777, st.st_mtime))
+            members.append(_bytes_member(rel, Path(path).read_bytes(), st.st_mode & 0o7777, st.st_mtime))
         except FileNotFoundError:
             notes.append(f"{path} is absent")
         except OSError as error:

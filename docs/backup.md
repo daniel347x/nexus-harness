@@ -1,10 +1,10 @@
 # The WSL backup
 
-`oc.sh backup` (`scripts/oc_backup.py`, settings in `config/backup.json`) copies what we would hate to lose from the
-WSL home into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`): every 15 minutes, outside the home, on another disk, not
-uploaded anywhere. Once a day a small credential-free set also goes to the Manager Library (below), the one copy that
-leaves the machine (SyncBack → `D:` at 09:00 → Backblaze). Why and what: Dan's backup plan [ap:UT4IK9]. Check it all
-with one command:
+`oc.sh backup` (`scripts/oc_backup.py`, settings in `config/backup.json`) backs up WSL home data every 15 minutes,
+plus selected Windows files at the cadences below, into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`), on another disk
+outside the home, never uploaded. The separate daily set goes to the Manager Library (SyncBack → `D:` at 09:00 →
+Backblaze); Backblaze's direct coverage of C: is separate from this job. Why and what: the backup plan [ap:UT4IK9].
+Check it all with one command:
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh backup status        # --json for the App
@@ -28,9 +28,9 @@ the daemon's `cartographer_jobs/.coherence/*/manifest.json` names (only that glo
 never listed). In the daily base, **H** the daemon's `archive_folder.json`, `broker_token` and pre-delete exports
 (`nexus_backups\`) and **I** the rebuild facts: version manifests (OpenCode by `--version` only), the dpkg and unit
 lists, `/etc` pieces (the two root-only files through the one narrow sudo rule, below), the repositories' ignored local
-files, and each named home checkout's HEAD, status, uncommitted diff and small untracked files (`git
---no-optional-locks`). **J** the Claude Code binaries, only when their version changes (a hard-linked copy is stored
-once). The daemon's Windows folder, `/etc`, the repositories and the home are only read.
+files, five AutoHotkey Startup shortcuts, and each named home checkout's HEAD, status, uncommitted diff and small
+untracked files (`git --no-optional-locks`). **J** the Claude Code binaries, only when their version changes (a
+hard-linked copy is stored once). The daemon's Windows folder, `/etc`, the repositories and the home are only read.
 
 A database is copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage` (Linux disk), checked
 with `quick_check`, then compressed (a big one by parallel workers, into one gzip file `gunzip` reads as usual): never
@@ -125,6 +125,8 @@ bash …/oc.sh backup restore C --from 20261124T0430Z-15m --to /mnt/c/tmp/restor
 
 G comes back as the daemon's snapshot file (`restore G --from …-1h-nodes`), J from its `…-daily-claude` folder.
 A Library set unpacks the same way by hand (`tar -xzf`, `gunzip`); its logins must be signed in again (plan §6.3).
+Group I's `windows-startup/` holds the five AutoHotkey `.lnk` files in both copies. After reinstalling AutoHotkey v1
+and restoring the scripts to `E:\__daniel347x\__Workspaces\AHK\`, copy those links to `shell:startup` on Windows.
 
 **A database back in place** (B, D, E, F): `restore B --from SNAPSHOT --in-place`. It refuses while the owner runs
 (any process holding the file or its `-wal`/`-shm` open, or B's OpenCode on 4096, D's App on 9911, History's lock or

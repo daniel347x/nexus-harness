@@ -459,6 +459,13 @@ def test_the_real_config_loads_and_names_both_roots():
     assert cfg["groups"]["E"]["retention"] == {"6h": 4, "daily": 7}
     assert cfg["groups"]["F"]["retention"] == {"6h": 4, "daily": 7, "weekly": 4}
     assert cfg["groups"]["F"]["source"].endswith("claude-headless/host.sqlite3")
+    assert {Path(path).name for path in cfg["groups"]["I"]["windows_startup_links"]} == {
+        "AHK - MoveAllWindowsToCurrentMonitor.lnk",
+        "AHK - NotesDirQuickOpen.lnk",
+        "AHK - WindowSwitcher.lnk",
+        "AHK - WindowSwitcherChrome.lnk",
+        "CopyQGuard (Ctrl+Alt+Shift+D clipboard sentinel).lnk",
+    }
 
 
 # ---------------------------------------------------------------- leg 3: E and F every 6 hours
@@ -710,9 +717,10 @@ def lenv(env, tmp_path, monkeypatch):
     cfg["groups"]["G"] = dict(groups["G"], root=str(daemon))
     cfg["groups"]["H"] = dict(groups["H"], root=str(daemon))
     cfg["groups"]["I"] = dict(groups["I"], commands={"echo-version": ["/bin/echo", "v1.2.3"]}, path=["/usr/bin", "/bin"],
-                              etc=[str(etc / "cloudflared/config.yml"), str(etc / "cloudflared/7a4c91e2.json"),
-                                   str(rootonly), str(etc / "wsl.conf")], repo_local=[str(repo_local)],
-                              checkouts=["ssh-mcp", "oc-worktrees/*"], library={"omit": ["*etc/cloudflared/*.json"]})
+                               etc=[str(etc / "cloudflared/config.yml"), str(etc / "cloudflared/7a4c91e2.json"),
+                                    str(rootonly), str(etc / "wsl.conf")], repo_local=[str(repo_local)],
+                               windows_startup_links=[], checkouts=["ssh-mcp", "oc-worktrees/*"],
+                               library={"omit": ["*etc/cloudflared/*.json"]})
     cfg["groups"]["J"] = groups["J"]
     cfg.update(library_root=str(library / "system-backup"), scan_workers=2)
     path = tmp_path / "backup-lenv.json"
@@ -975,6 +983,32 @@ def test_i_records_manifests_etc_repo_local_files_and_uncommitted_patches(lenv):
         assert tar.extractfile("checkouts/ssh-mcp/untracked/untracked.txt").read() == b"new file\n"
     assert "repo-local/opencode-companion/scripts/.oc_config.json" in names and "index.json" in names
     assert (lenv.checkout / ".git/index").stat().st_mtime_ns == index_before, "git --no-optional-locks wrote nothing"
+
+
+def test_i_copies_only_named_windows_startup_links_into_the_daily_and_library_sets(lenv):
+    startup = lenv.tmp / "Start Menu/Programs/Startup"
+    startup.mkdir(parents=True)
+    link = startup / "AHK - WindowSwitcher.lnk"
+    payload = b"L\x00\x00\x00fake shortcut\xff"
+    link.write_bytes(payload)
+    write(startup / "Unrelated.lnk", "do not copy")
+    missing = startup / "CopyQGuard (Ctrl+Alt+Shift+D clipboard sentinel).lnk"
+    lenv.cfg["groups"]["I"]["windows_startup_links"] = [str(link), str(missing)]
+    before = tree_fingerprint(startup)
+    prepare(lenv)
+    library_run(lenv, 10)
+    snapshot = lenv.root / "snapshots/20261124T1015Z-daily"
+    library = lenv.lib / "daily/20261124T1025Z-library"
+    member = f"windows-startup/{link.name}"
+    for folder in (snapshot, library):
+        with tarfile.open(folder / "I.tar.gz", "r:gz") as tar:
+            assert [name for name in tar.getnames() if name.startswith("windows-startup/")] == [member]
+            assert tar.extractfile(member).read() == payload
+    assert f"{missing} is absent" in receipt(lenv, snapshot.name)["groups"]["I"]["notes"]
+    side = lenv.tmp / "restore-links"
+    ob.restore_group(lenv.cfg, "I", snapshot.name, str(side))
+    assert (side / member).read_bytes() == payload
+    assert tree_fingerprint(startup) == before
 
 
 def test_every_source_is_only_read_the_daemon_folder_included(lenv):

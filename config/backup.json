@@ -355,6 +355,13 @@
         "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/seatbases.json",
         "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/measure_cache.json"
       ],
+      "windows_startup_links": [
+        "/mnt/c/Users/userx/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/AHK - MoveAllWindowsToCurrentMonitor.lnk",
+        "/mnt/c/Users/userx/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/AHK - NotesDirQuickOpen.lnk",
+        "/mnt/c/Users/userx/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/AHK - WindowSwitcher.lnk",
+        "/mnt/c/Users/userx/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/AHK - WindowSwitcherChrome.lnk",
+        "/mnt/c/Users/userx/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/CopyQGuard (Ctrl+Alt+Shift+D clipboard sentinel).lnk"
+      ],
       "checkouts": [
         "oc-worktrees/*",
         "ssh-mcp",
