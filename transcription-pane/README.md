@@ -5183,18 +5183,20 @@ at its own tap.) Once the box is home with the keyboard (⌨'s opening, or a tap
 resizes), it stays home through the keyboard's settling until his own press, wheel or touch: a scroll of the shell he did
 not make (iOS's own, as Wispr's keyboard rises or grows) no longer leaves the box below the keyboard, so every later
 resize brings it home, as the reply sheet follows the visual viewport (`homePin`). A finger tap in the box still places
-the caret where it lands. **Keyboard-free dictation: 🎙** (2026-11-23), above ⌨ in the same column (idle, where ⌨
-shows; recording, sending or failed, in every state). Since that day Wispr Flow's keyboard records inside itself, so it
-hears nothing while it is hidden; 🎙 records through the page's own microphone instead, and the keyboard can stay down
-the whole time. 🎙 is a big square beside the two rows above the box (the pills and Delete / Restore, as tall as both).
-Tap it and talk while you read and scroll any view; **each tap while it records sends a chunk** (all since the last tap)
-and keeps recording, the timer starting again. **⏸** at the box's top right, while a recording is on, sends the chunk so
-far exactly as a tap does and pauses (the microphone stays held); ▶ or a tap on 🎙 resumes, and a hold still finishes. Chunks are transcribed side by side but reach the
-draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of the draft the
-recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine as a
-highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until that
-Refine is through. **Press and hold** the red button for its menu: **Finish** (the last chunk goes in like the others,
-nothing sent), **Finish and send** (then Send, once every chunk is in and refined) or **Keep recording**. The button is
+the caret where it lands. **Keyboard-free dictation: 🎙** (2026-11-23). Since that day Wispr Flow's keyboard records
+inside itself, so it hears nothing while it is hidden; 🎙 records through the page's own microphone instead, and the
+keyboard can stay down the whole time. 🎙 is a big square beside the two rows above the box (the pills and Delete /
+Restore, as tall as both). Tap it and talk while you read and scroll any view; **each tap while it records sends a chunk**
+(all since the last tap) and keeps recording, the timer starting again; recording has no press and hold (a long press is
+a tap). **One button beside the box, by the state** (Leg 4, 2026-11-24), as wide as 🎙 in the box's reserved column: ⌨
+with nothing recording, **⏸** while recording (the chunk so far goes exactly as a tap sends it and recording pauses, the
+microphone held), **▶** while paused (resumes). **Paused, 🎙 is a stop (⏹):** a tap finishes (the last chunk goes in like
+the others, nothing sent); **press and hold** it for **Finish and send** (then Send, once every chunk is in and refined),
+**Finish** or **Cancel** (still paused); the hold's own lift never chooses an item. Chunks are transcribed side by side
+but reach the draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of
+the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
+as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
+that Refine is through. The button is
 the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
 while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
 send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,
@@ -6125,8 +6127,10 @@ state outside Chat); `phone-viewer` the box staying writable while a session is 
 selected Manager; `phone-no-microphone.test.cjs` that no script the page or its frames load references
 `getUserMedia` or `MediaRecorder` except 🎙's `dictation.js`, which stops its tracks; `dictation.test.cjs` (Node, fake
 browser audio and timers) 🎙's chunks on each tap, strict order (a slow first transcription still lands first, one
-Refine at a time), the hold menu (Keep, Finish, Finish and send only once all are in and refined), a failed chunk kept
-in its place and resent, the held microphone and each release, and the worklet's 16 kHz capture with pause and flush;
+Refine at a time), the one button beside the box by state (⌨ · ⏸ · ▶), no hold while recording, paused a tap on ⏹
+finishing and its hold menu (Finish and send only once all are in and refined, Finish, Cancel; the hold's own lift
+choosing nothing), a failed chunk kept in its place and resent, the held microphone and each release, and the worklet's
+16 kHz capture with pause and flush;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
 failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
