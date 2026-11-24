@@ -97,17 +97,24 @@ the live file), gzips it into the Manager Library's `usage-db/` folder
 (`library_dir` from the History settings: `E:\__daniel347x\__Files\ManagerLibrary\usage-db`,
 the folder Dan backs up), and keeps the newest 14 days plus the first copy of
 each month. `--dest` and `--keep-days` override them. To restore one, stop the
-timers first:
+timers, move the live database aside (never delete it: it may hold calls the copy
+lacks), unpack the copy and check it:
 
 ```bash
 bash scripts/oc.sh usage_db timers --uninstall
-gunzip -c /mnt/e/__daniel347x/__Files/ManagerLibrary/usage-db/usage-YYYY-MM-DD.sqlite.gz > ~/.local/state/opencode-companion/usage.sqlite
-rm -f ~/.local/state/opencode-companion/usage.sqlite-wal ~/.local/state/opencode-companion/usage.sqlite-shm
+D=~/.local/state/opencode-companion
+mkdir -p "$D/usage-db-aside"
+mv "$D"/usage.sqlite "$D"/usage.sqlite-wal "$D"/usage.sqlite-shm "$D/usage-db-aside/" 2>/dev/null
+gunzip -c /mnt/e/__daniel347x/__Files/ManagerLibrary/usage-db/usage-YYYY-MM-DD.sqlite.gz > "$D/usage.sqlite"
+python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA quick_check").fetchone()[0])' "$D/usage.sqlite"   # must print ok
 bash scripts/oc.sh usage_db timers --install
+bash scripts/oc.sh usage_db build --since 13h   # reach back to the copy's time
 ```
 
-A restored copy lacks only what came after its date; the next builds reload the
-calls whose sessions still exist.
+A restored copy lacks only what came after its date. The timer's build looks
+back only 2 hours, so run one build whose `--since` reaches back to the copy's
+time (a 04:30 copy restored at 16:15 needs about `13h`); it reloads the calls
+whose sessions still exist. Calls whose sessions are gone stay missing.
 
 ## Query it later
 
