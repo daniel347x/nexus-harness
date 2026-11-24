@@ -2075,7 +2075,7 @@ Send's own existing prompts), is available whenever Send is (a click on it while
 and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
 the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
 Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
-On the phone, since Leg 12 (2026-11-24, [ap:66SFR3]), RA&S's two choices live in one **Refine…** menu: the bottom row is
+On the phone, since 2026-11-24 ([ap:66SFR3], landed by [ap:3WS19Q]), RA&S's two choices live in one **Refine…** menu: the bottom row is
 **Refine… · ⋯ · Send** and the maximize toggle, and Refine… opens six choices, each action alone and then Send: Refine ·
 Refine, then Send · After --- · After ---, then Send · Structure pass (one pass over the whole draft now) · Structure pass,
 then Send (the pass, then Send, through the structure gate with Send now and ✕ Cancel send). Refine… reads Cancel while a
@@ -5316,7 +5316,7 @@ you read since. Turned while Programs, ★, Context or View shows, or under the 
 is put back as Chat returns. The restore is neither Dan's scroll to Following nor to paging. Desktop engines
 resize and do not rotate, so a real device still has to show a real rotation; `/m?thumbdebug=1` logs each
 hold as `width-hold`. A
-finger on one of the text box's buttons (Refine, After ---, ⋯ and RA&S and their menus' items, Send, maximize) or the
+finger on one of the text box's buttons (Refine…, ⋯ and their menus' items, Send, maximize) or the
 top view buttons (Chat, Programs, ★, Context, View), the **Rounds** pill or its 📝 notes badge holds the
 frame still until that tap is done: the keyboard resizing or the box losing
 focus waits until the click has landed (heard before any control's own handler, so ☆ and ● count too), or for the
@@ -5332,7 +5332,7 @@ That captured late focus is replayed in desktop checks, not reproduced by a real
 the original first Programs tap after Wispr still needs its phone recheck/capture below.
 Sliding a thumb on the lower button row still reveals the top row without pressing a button: it scrolls
 the shell with the keyboard up, the ordinary document after dismissal. The action row itself
-(Refine, After ---, ⋯, RA&S, Send) acts when a touch that went down on a button **lifts** within 12 px of
+(Refine…, ⋯, Send) acts when a touch that went down on a button **lifts** within 12 px of
 where it went down, not on the click iOS sends afterwards: between the
 two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
 before iOS hit-tests the click, which then landed elsewhere or nowhere. The 12 px allow for the page's pan: when
@@ -5379,9 +5379,11 @@ use Wispr's checkmark, hide the keyboard, tap Programs once without a slide or s
 immediately (return to Chat only if needed). A separate fresh reload and capture immediately after hiding,
 **before** any Programs tap, records the already-visible row without changing that tap's preconditions.
 
-Dictate/type in the box, then use the button row, **Refine · After --- · ⋯ · RA&S · Send**, with the text
-box's maximize icon after it. Send is last, RA&S (Refine or After ---, then Send) just before it, and the small ⋯ keeps both away
-from the Refine buttons. Each button is its label's width plus an equal share of the rest, so every label stays whole on
+Dictate/type in the box, then use the button row, **Refine… · ⋯ · Send**, with the text
+box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine…. **Refine…** opens its six
+choices above the row, over the text box: **Refine** | **Refine, then Send** · **After ---** | **After ---, then Send** ·
+**Structure pass** | **Structure pass, then Send** (each action alone on the left, then Send on the right, as RA&S was). Each
+button is its label's width plus an equal share of the rest, so every label stays whole on
 an iPhone with the keyboard up. ⋯ opens a
 small menu above the row with the rarely used actions, **Paste**, **What Refine sends**, **Re-check
 settings**, **Teams message break**, **Strip diagnostics** and **Status messages**. It closes on a choice or a tap elsewhere.
