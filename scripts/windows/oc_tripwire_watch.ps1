@@ -210,6 +210,15 @@ if ($Install) {
         -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew `
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue   # a redeploy runs the new copy
+    # Stopping the task ends its conhost, not the PowerShell beneath it, whose mutex would turn the new copy away:
+    # stop the running watcher itself, by the exact PID its state.json names, if its command line is this watcher's.
+    try {
+        $old = (Get-Content -Raw -LiteralPath (Join-Path $here 'state.json') | ConvertFrom-Json).pid
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
+        if ($proc -and $proc.CommandLine -like '*oc_tripwire_watch.ps1*-Run*' -and $proc.CommandLine -notlike '*-Config*') {
+            Stop-Process -Id $old -Force; Start-Sleep -Milliseconds 500
+        }
+    } catch { }
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
         -Force -Description ('The sentinel tripwire for E: (opencode-companion scripts/windows/oc_tripwire_watch.ps1): ' +
         'a delete or move of an E: sentinel trips the WSL halt. Config and log: C:\ProgramData\oc-tripwire\.') | Out-Null
