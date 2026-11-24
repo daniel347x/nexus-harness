@@ -73,7 +73,8 @@ class Node:
 #   comment=The Workflowy stub: replays the worker pre-cut calls exactly, serves the frozen 11:42 nodes, computes beacon reads from the box files, journals writes, else the daemon own not-found reply.,
 # ]
 class Stub:
-    def __init__(self, kit: Path, out: Path, path_map: list[list[str]], state: dict | None = None):
+    def __init__(self, kit: Path, out: Path, path_map: list[list[str]], state: dict | None = None,
+                 recorded_extra: list[Path] | None = None):
         load = lambda name: json.loads((kit / name).read_text(encoding="utf-8"))
         self.init, self.tools, self.extra = load("initialize.json"), load("tools.json"), load("extra-methods.json")
         self.describes, self.samples = load("describes.json"), load("notfound-samples.json")
@@ -87,6 +88,13 @@ class Stub:
             node = Node(h, e["header"], e["note"], uuid8=e.get("uuid8"), created=e.get("created"),
                         modified=e.get("modified"), after_cut=bool(e.get("after_cut")), point_head=e.get("point_read_head"))
             self._add(node)
+        if (kit / "nodes-extra.json").exists():
+            self._extra(load("nodes-extra.json"))
+        self.close_mode = bool(recorded_extra)          # the chained Option 2: the Conductor's own close
+        for path in recorded_extra or []:
+            for r in json.loads(Path(path).read_text(encoding="utf-8")):
+                self.recorded.setdefault(self.key(r["tool"], r["input"]), r["output"])
+        self.job_status = (load("job-status.json") or {}).get("text") if (kit / "job-status.json").exists() else None
         if SOCKET in self.nodes:
             sock = self.nodes[SOCKET]
             sock.modified = sock.created
@@ -100,6 +108,24 @@ class Stub:
         self.session = uuid.uuid4().hex
         if state is not None:
             self.load_state(state)
+
+    def _extra(self, extra: dict) -> None:
+        """Nodes rebuilt at the cut from the Conductor's own record (kit conductor step): the program root as it stood
+        then (served in full, not only from recordings), and children it holds that the frozen snapshot lacks."""
+        for h, e in extra.items():
+            n = self.nodes.get(h)
+            if n is None:
+                n = Node(h, e["header"], e["note"], uuid8=e.get("uuid8"), parent=e.get("parent"))
+                self._add(n)
+            elif e.get("after_cut") is False:
+                n.header, n.note, n.after_cut, n.point_head = e["header"], e["note"], False, None
+            if e.get("children"):
+                n.children = list(e["children"])
+                for c in n.children:
+                    if c in self.nodes:
+                        self.nodes[c].parent = h
+            if e.get("parent"):
+                n.parent = e["parent"]
 
     def load_state(self, state: dict) -> None:
         """Start from an earlier run's end state (its stub-nodes.json): the chained Option-2 stub serves what the
@@ -238,7 +264,7 @@ class Stub:
         total = len(lines)
         start, end = p.get("start_line"), p.get("end_line")
         if p.get("offset") is not None or p.get("limit") is not None:
-            start = int(p.get("offset") or 1)
+            start = int(p.get("offset") or 0) + 1      # the daemon's offset skips that many lines (0-based)
             end = start + int(p.get("limit") or total) - 1
         if start is None and end is None:
             return None, lines, total
@@ -267,7 +293,7 @@ class Stub:
             half = limit // 2
             head, tail = lines[:half], lines[-half:]
             gap = (half + 1, total - half)
-            elide = f"… [lines {gap[0]}-{gap[1]} not shown: read them with offset={gap[0]}, limit={gap[1] - gap[0] + 1}]"
+            elide = f"… [lines {gap[0]}-{gap[1]} not shown: read them with offset={gap[0] - 1}, limit={gap[1] - gap[0] + 1}]"
             body = (self._rows(head, 1) + "\n" + elide + "\n" + self._rows(tail, gap[1] + 1)) if numbered else \
                 "\n".join(head + [elide] + tail)
         else:
@@ -335,6 +361,20 @@ class Stub:
     def op_slice_group_describe(self, p): return self._describe("slice_group", p)
     def op_system_describe(self, p): return self._describe("system", p)
     def op_tag_describe(self, p): return self._describe("tag", p)
+
+    def op_system_job_status(self, p):
+        """The close's own job.status reply (arm-independent: the daemon's Cartographer jobs at 11:51), Option 2 only."""
+        return self.job_status if self.close_mode else None
+
+    def op_anchor_dock_peek(self, p):
+        """The daemon's refusal for a node that is not an Anchor Dock; a real Dock is not rendered (S5)."""
+        n = self.node(p.get("dock_handle") or p.get("node_handle"))
+        if n is None or "#wfy-ns" in n.header:
+            return None
+        return compact({"success": False, "operation": "anchor.dock.peek", "error": {
+            "code": "operation_failed", "message": f"RuntimeError: Node {n.uuid} is not an Anchor Dock.",
+            "describe_hint": {"tool": "anchor", "verb": "describe", "of": "dock.peek"}},
+            "help": "anchor(verb='describe', params={'of': 'dock.peek', 'detail': 'full'})"})
 
     def op_system_ping(self, p):
         return compact({"success": True, "operation": "system.ping", "status": "ok"})
@@ -663,9 +703,11 @@ def main(argv=None) -> int:
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--ready-file")
     ap.add_argument("--state", help="an earlier run's stub-nodes.json to start from (the chained Option 2)")
+    ap.add_argument("--recorded-extra", action="append", help="more recorded calls (the Conductor's own, Option 2)")
     a = ap.parse_args(argv)
     state = json.loads(Path(a.state).read_text(encoding="utf-8")) if a.state else None
-    stub = Stub(Path(a.kit), Path(a.out), json.loads(a.map), state=state)
+    stub = Stub(Path(a.kit), Path(a.out), json.loads(a.map), state=state,
+                recorded_extra=[Path(x) for x in a.recorded_extra or []])
     Handler.stub = stub
     server = http.server.ThreadingHTTPServer((a.bind, a.port), Handler)
     server.daemon_threads = True

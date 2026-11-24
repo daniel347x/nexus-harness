@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from replay_box import box
@@ -282,6 +283,74 @@ def cmd_diff(names: list[str]) -> int:
     return 0 if ok else 1
 
 
+def _numbered_note(text: str) -> str:
+    """A point.read's note, from its numbered rows (after the metadata header and the blank line)."""
+    import re
+    rows = text.split("\n\n", 1)[1].split("\n") if "\n\n" in text else []
+    return "\n".join(m.group(1) for r in rows if (m := re.match(r"^\s*\d+ \| ?(.*)$", r))) + "\n"
+
+
+# @beacon[
+#   id=oc-replay-box@prove.original_inputs,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=Builds a source run holding the original's own 11:51 inputs (its session to the first idle, its Result and human child as the Conductor read them, its commit ff48c1ec on the box main) so Option 2 can be proved and baselined on them; checks the wait-file generator byte for byte against the original file.,
+# ]
+def cmd_original_inputs(name: str) -> int:
+    """The original arm A's Option-1 output as the Conductor met it at 11:51, as a run folder Option 2 can chain on
+    (a dry run, never counted): the preserved session to its first idle after #54, the worker's Result and human
+    child exactly as the Conductor's own 11:51 reads returned them, and ff48c1ec on the box's main, pushed."""
+    from replay_box import kit as kitmod, option2
+    from replay_box.common import CONDUCTOR_SID, PRESERVE, read_json, write_private
+    run = box.prepare(name)
+    data = read_json(PRESERVE / "worker-ses_df19c8d8/export.json")["data"]
+    msgs = data["messages"]
+    first_idle = next(i for i, m in enumerate(msgs) if i > 54 and m.get("type") == "idle")
+    write_json(run.out / "session-export.json", {"data": {"info": data["info"], "messages": msgs[:first_idle + 1]}})
+    full = [json.loads(l) for l in (PRESERVE / "conductor-ef188884" / f"{CONDUCTOR_SID}.jsonl").read_text(
+        encoding="utf-8").splitlines() if l.strip()]
+    base_n = sum(1 for l in (KIT / "claude/conductor-base.jsonl").read_text(encoding="utf-8").splitlines() if l.strip())
+    post = kitmod._claude_calls(full[base_n:])
+    reads = {(inp.get("params") or {}).get("node_handle"): text for _, n, inp, text, _ in post
+             if n == "mcp__workflowy__anchor" and inp.get("verb") == "point.read"}
+    frozen = read_json(KIT / "stub/nodes.json")
+    sock = frozen["[ap:FA6J2E]"]
+    state = {"[ap:FA6J2E]": {"header": sock["header"], "note": _numbered_note(reads["[ap:FA6J2E]"]),
+                             "parent": "[ap:1TXXIA]", "children": ["[ap:USCTIL]", "[ap:7ERFCT]", "[ap:11CCTK]",
+                                                                   "[ap:2KC8S5]"]},
+             "[ap:2KC8S5]": {"header": "[name: not editable] [ap:2KC8S5] 🗣️ For the human · transcription accuracy "
+                                       "#prog-human", "note": _numbered_note(reads["[ap:2KC8S5]"]),
+                             "parent": "[ap:FA6J2E]", "children": [], "uuid": "09cfb6cc" + str(uuid.uuid4())[8:]}}
+    write_json(run.out / "stub-nodes.json", state)
+    original = next(r for r in full[base_n:] if isinstance(r.get("toolUseResult"), dict)
+                    and (r["toolUseResult"].get("file") or {}).get("filePath", "").endswith("bd4y8diwz.output"))
+    want = original["toolUseResult"]["file"]["content"]
+    got = option2.wait_file(run)
+    script = f"""set -e
+cd {LIVE_REPO}
+git fetch -q /var/live-repo-ro {WORKER_COMMIT}
+git update-ref refs/heads/main {WORKER_COMMIT}
+git checkout -q -f main
+git push -q origin main
+git log -2 --format='%h %s' | cut -c1-100
+"""
+    argv = box.bwrap(run, ["/bin/bash", "-c", script], box.agent_env())
+    i = argv.index("--clearenv")
+    argv[i:i] = ["--ro-bind", str(LIVE_REPO), "/var/live-repo-ro"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+    facts = {"messages": first_idle + 1, "result_lines": state["[ap:FA6J2E]"]["note"].count("\n"),
+             "human_lines": state["[ap:2KC8S5]"]["note"].count("\n"), "repo": (r.stdout + r.stderr).strip(),
+             "wait_file_equals_the_original": got == want, "wait_file_chars": [len(got), len(want)]}
+    if got != want:
+        import difflib
+        facts["wait_file_diff"] = list(difflib.unified_diff(want.split("\n"), got.split("\n"), lineterm="", n=0))[:20]
+    write_json(run.out / "run-label.json", {"run": name, "option": 1, "arm": "A", "dry": True, "counted": False,
+                                            "original_inputs": True})
+    write_json(run.out / "original-inputs.json", facts)
+    print(json.dumps(facts, ensure_ascii=False)[:2500])
+    return 0 if r.returncode == 0 else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="box.sh prove")
     sub = ap.add_subparsers(dest="verb", required=True)
@@ -292,7 +361,11 @@ def main(argv=None) -> int:
     c.add_argument("--run")
     d = sub.add_parser("diff")
     d.add_argument("runs", nargs="+")
+    o = sub.add_parser("original-inputs")
+    o.add_argument("--run", default="orig-A")
     a = ap.parse_args(argv)
+    if a.verb == "original-inputs":
+        return cmd_original_inputs(a.run)
     if a.verb == "negative":
         return cmd_negative(a.run)
     if a.verb == "capture":

@@ -190,12 +190,12 @@ def test_frozen_node_reads_and_the_anchor_point_header(box):
         return box.stub.call("node", {"verb": "read", "params": {"node_handle": FROZEN, **params}})
 
     assert read() == f"{header}\n\n{note}"
-    assert read(offset=2, limit=2) == "two\nthree"      # an explicit window returns the rows alone, as the daemon does
-    assert read(offset=2, limit=2, with_line_numbers=True) == "2 | two\n3 | three"
+    assert read(offset=1, limit=2) == "two\nthree"      # offset skips lines (0-based); the rows alone, as the daemon does
+    assert read(offset=1, limit=2, with_line_numbers=True) == "2 | two\n3 | three"
     assert read(with_line_numbers=True) == \
         f"{header}\n\n1 | one\n2 | two\n3 | three\n4 | four\n5 | five\n6 | six"
     assert read(max_lines=4) == (f"{header}\n\none\ntwo\n"
-                                 "… [lines 3-4 not shown: read them with offset=3, limit=2]\nfive\nsix")
+                                 "… [lines 3-4 not shown: read them with offset=2, limit=2]\nfive\nsix")
     assert read(size_only=True) == f"{header}\n\n[note: lines 1-6 of 6 | 6 lines, {size} bytes, ~{size // 3} tokens]"
 
     point = box.stub.call("anchor", {"verb": "point.read", "params": {"node_handle": FROZEN}})

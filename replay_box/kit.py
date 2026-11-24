@@ -462,6 +462,88 @@ def build_claude(report: dict) -> None:
         raise RuntimeError("the sent sentence is not exactly once in the Conductor's steer entry")
 
 
+# --- the Conductor's close (Option 2) --------------------------------------------------------------------------
+def _claude_calls(rows: list) -> list[tuple[int, str, dict, str | None, int | None]]:
+    """(row, tool name, input, result text, result row) for every tool call in a Claude transcript, in order."""
+    calls, results = [], {}
+    for i, r in enumerate(rows):
+        c = (r.get("message") or {}).get("content") if r.get("type") in ("assistant", "user") else None
+        for p in c if isinstance(c, list) else []:
+            if r["type"] == "assistant" and p.get("type") == "tool_use":
+                calls.append((i, p["name"], p.get("input") or {}, p["id"]))
+            elif r["type"] == "user" and p.get("type") == "tool_result":
+                cc = p.get("content")
+                results[p.get("tool_use_id")] = (i, cc if isinstance(cc, str) else "".join(
+                    x.get("text", "") for x in cc or [] if isinstance(x, dict)))
+    return [(i, name, inp, *(results.get(tid) or (None, None))[::-1]) for i, name, inp, tid in calls]
+
+
+def build_conductor(report: dict) -> None:
+    """What the chained Option 2 needs from the Conductor's own record, all from its transcript: its pre-cut
+    Workflowy calls (replayed when repeated exactly), the program root [ap:1TXXIA] as it stood at the cut (its
+    full read, then its own later edits, checked against the close's own read of the same lines), the close's
+    arm-independent job.status reply, the harness receipts its close got, and the 11:51:23 turn as sent."""
+    base = [json.loads(l) for l in (CLAUDE / "conductor-base.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    full = [json.loads(l) for l in (PRESERVE / f"conductor-{CONDUCTOR_SID[:8]}" / f"{CONDUCTOR_SID}.jsonl")
+            .read_text(encoding="utf-8").splitlines() if l.strip()]
+    pre = _claude_calls(base)
+    recorded = [{"tool": name.removeprefix("mcp__workflowy__"), "input": inp, "output": text}
+                for _, name, inp, text, _ in pre if name.startswith("mcp__workflowy__") and text is not None]
+    write_json(STUB / "recorded-conductor.json", recorded)
+    root = "[ap:1TXXIA]"
+    read = next(text for _, name, inp, text, _ in pre if name == "mcp__workflowy__node" and inp.get("verb") == "read"
+                and (inp.get("params") or {}).get("node_handle") == root and (inp.get("params") or {}).get("max_lines") == 0)
+    header, _, note = read.partition("\n\n")
+    applied = 0
+    for _, name, inp, text, _ in pre:
+        p = inp.get("params") or {}
+        if name == "mcp__workflowy__node" and inp.get("verb") == "edit" and p.get("node_handle") == root:
+            for e in p.get("note_edits") or []:
+                if note.count(e["search"]) != 1:
+                    raise RuntimeError("a Conductor edit of the program root does not apply exactly once")
+                note = note.replace(e["search"], e["replace"])
+                applied += 1
+    children = ["[ap:FA6J2E]"]
+    extra = {}
+    for _, name, inp, text, _ in pre:
+        p = inp.get("params") or {}
+        if name == "mcp__workflowy__anchor" and inp.get("verb") == "point.capture" and p.get("parent_handle") == root:
+            made = json.loads(text)["detail"]
+            tags = "".join(f" #{t}" for t in p.get("tags") or [])
+            extra[made["ap_id"]] = {"header": f"[name: not editable] {made['ap_id']} {p['name']}{tags}",
+                                    "note": p.get("content") or "", "uuid8": made["uuid"][:8], "parent": root}
+            children.append(made["ap_id"])
+    post = _claude_calls(full[len(base):])
+    check = next((text for _, name, inp, text, _ in post if name == "mcp__workflowy__node" and inp.get("verb") == "read"
+                  and (inp.get("params") or {}).get("node_handle") == root), None)
+    if check is not None:
+        lines = note.rstrip("\n").split("\n")
+        p = next(inp["params"] for _, name, inp, text, _ in post if text == check)
+        want = lines[int(p["offset"]):int(p["offset"]) + int(p["limit"])]     # offset skips that many lines
+        if check.rstrip("\n").split("\n") != want:
+            raise RuntimeError("the program root rebuilt at the cut differs from the close's own read of it")
+    extra[root] = {"header": header, "note": note, "children": children, "after_cut": False}
+    write_json(STUB / "nodes-extra.json", extra)
+    job = next((text for _, name, inp, text, _ in post if name == "mcp__workflowy__system"
+                and inp.get("verb") == "job.status"), None)
+    write_json(STUB / "job-status.json", {"text": job})
+    receipts = {}
+    for _, name, inp, text, _ in post:
+        cmd = (inp.get("command") or "") if name == "Bash" else ""
+        for key, needle in (("steer", "oc.sh steer --manager"), ("card", "oc.sh card"),
+                            ("registry", "oc.sh registry close")):
+            if needle in cmd and key not in receipts:
+                receipts[key] = text
+    write_json(CLAUDE / "shim-receipts.json", receipts)
+    turn = next(r for r in full if r.get("type") == "api-request-blob" and "<task-notification>" in json.dumps(r)
+                and "bd4y8diwz" in json.dumps(r) and full.index(r) > len(base))
+    write_json(CLAUDE / "notification-turn.json", turn["message"])
+    report["conductor"] = {"recorded_calls": len(recorded), "root_edits_applied": applied,
+                           "root_checked_against_the_close": check is not None, "root_children": children,
+                           "job_status": job is not None, "receipts": sorted(receipts),
+                           "notification_blocks": len(turn["message"]["content"])}
+
+
 # --- reference (the original's own request facts) ---------------------------------------------------------------
 def build_reference(report: dict) -> None:
     """The study worker's rows of the live OpenAI usage tap (read-only): the proxy's facts of each original request,
@@ -488,7 +570,7 @@ def build_reference(report: dict) -> None:
 
 STEPS = {"session": build_session, "repo": build_repo, "dictation": build_dictation_at_cut, "files": build_files,
          "home": build_home, "secrets": build_secrets, "stub": build_stub, "claude": build_claude,
-         "reference": build_reference}
+         "reference": build_reference, "conductor": build_conductor}
 
 
 # @beacon[
