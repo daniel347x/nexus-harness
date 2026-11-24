@@ -51,6 +51,11 @@ DEFAULT_STATE_DIR = '/var/lib/oc-tripwire'
 STATE_ENV = 'OC_TRIPWIRE_STATE'          # History's halt check reads this state file instead (tests, the drill)
 REPO_DEFAULT = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion'
 SENTINEL_NAME = 'OC-SENTINEL-DO-NOT-DELETE'
+# E: (drvfs) is walked in NTFS order, alphabetical: `+` sorts before `.`, letters and `_`, so an rm -rf of an E: folder
+# deletes this name first. The Windows watcher (scripts/windows/oc_tripwire_watch.ps1) watches these.
+WINDOWS_SENTINEL_NAME = '+OC-SENTINEL-DO-NOT-DELETE'
+WINDOWS_DIR = '/mnt/c/ProgramData/oc-tripwire'
+WINDOWS_SCRIPT = 'oc_tripwire_watch.ps1'
 FOLLOW_UP = '[ap:9P73OJ]'                # Dan's ruling: what the trip message to the Manager says and authorizes
 MODES = ('off', 'observe', 'halt')
 LOG_MAX = 256 * 1024
@@ -150,6 +155,13 @@ class Config:
             self.uid, self.gid, self.home = os.getuid(), os.getgid(), os.path.expanduser('~')
         self.repo = data.get('repo', REPO_DEFAULT)
         self.folders = [os.path.normpath(f) for f in data.get('folders', [])]
+        self.windows_folders = [os.path.normpath(f) for f in data.get('windows_folders', [])]
+        self.windows_name = data.get('windows_sentinel_name', WINDOWS_SENTINEL_NAME)
+        self.windows_dir = data.get('windows_dir', WINDOWS_DIR)
+        self.windows_task = data.get('windows_task', 'oc-tripwire-e')
+        self.distro = data.get('distro', os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu')
+        self.trip_script = data.get('trip_script', os.path.join(INSTALL_DIR, 'oc_tripwire.py'))
+        self.trip_as_root = bool(data.get('trip_as_root', True))
         self.state_dir = data.get('state_dir', DEFAULT_STATE_DIR)
         proc = data.get('processes', {})
         self.sessions = proc.get('sessions', DEFAULT_SESSIONS)
@@ -179,7 +191,7 @@ class Config:
         return os.path.join(self.state_dir, 'state.json')
 
     def sentinel(self, folder: str) -> str:
-        return os.path.join(folder, self.name)
+        return os.path.join(folder, self.windows_name if folder in self.windows_folders else self.name)
 
 
 def load_config(path: str | None = None) -> Config:
@@ -203,7 +215,7 @@ def set_mode_text(text: str, mode: str) -> str:
 
 def read_json(path: str, default=None):
     try:
-        with open(path, encoding='utf-8') as f:
+        with open(path, encoding='utf-8-sig') as f:      # the Windows watcher writes a BOM
             return json.load(f)
     except (OSError, ValueError):
         return default
@@ -992,6 +1004,7 @@ class Watcher:
         self.roles: dict[str, set] = {}
         self.lock = threading.Lock()
         self.incident: dict | None = None
+        self.popped = False
         self.password = self.read_password()
         self.config_dir = os.path.dirname(os.path.abspath(cfg.path))
         self.trips_dir = os.path.join(cfg.state_dir, 'trips')
@@ -1113,9 +1126,11 @@ class Watcher:
                     structural = True
                 elif kind == 'inbox' and name and mask & (IN_CLOSE_WRITE | IN_MOVED_TO):
                     note = read_json(os.path.join(path, name), {}) or {}
-                    trips.append(self.trip_entry(note.get('path') or os.path.join(path, name),
-                                                 f"tripped by hand: {crop(str(note.get('reason') or 'no reason'), 200)}",
-                                                 at, zone=note.get('zone')))
+                    reason = crop(str(note.get('reason') or 'no reason'), 200)
+                    how = (f"{reason} (seen by the {note['source']} watcher)" if note.get('source')
+                           else f'tripped by hand: {reason}')
+                    trips.append(self.trip_entry(note.get('path') or os.path.join(path, name), how, at,
+                                                 zone=note.get('zone')))
                 elif kind == 'config' and name == os.path.basename(self.cfg.path):
                     reload = True
         if trips:
@@ -1135,7 +1150,7 @@ class Watcher:
             self.rearm()
 
     def trip_entry(self, path: str, how: str, at: float, zone: list | None = None) -> dict:
-        folder = os.path.dirname(path) if os.path.basename(path) == self.cfg.name else path
+        folder = os.path.dirname(path) if os.path.basename(path) in (self.cfg.name, self.cfg.windows_name) else path
         return {'path': path, 'folder': folder, 'how': how, 'at': now_iso(at), 'at_epoch': at, 'zone': zone}
 
     def zone_for(self, trips: list[dict]) -> list[str]:
@@ -1143,7 +1158,7 @@ class Watcher:
         for t in trips:
             for z in t.get('zone') or [t['folder']]:
                 zone.add(z)
-                zone.update(f for f in self.cfg.folders if z.startswith(f.rstrip('/') + '/'))
+                zone.update(f for f in self.cfg.folders + self.cfg.windows_folders if z.startswith(f.rstrip('/') + '/'))
         return sorted(zone)
 
     # @beacon[
@@ -1205,8 +1220,10 @@ class Watcher:
             title, text, message = compose_messages(cfg, incident)
             base = incident['record_path'][:-5]
             write_atomic(base + '.manager.md', message)
+            show = not cfg.drill or (cfg.drill_popup and not self.popped)     # a drill shows its pop-up once
+            self.popped = self.popped or show
             incident['popup'] = {'title': title, 'text': text,
-                                 'result': popup(cfg, title, text) if (not cfg.drill or cfg.drill_popup) else 'not shown (drill)'}
+                                 'result': popup(cfg, title, text) if show else 'not shown (drill)'}
             incident['manager'] = (steer_manager(cfg, base + '.manager.md') if not cfg.drill
                                    else {'composed': base + '.manager.md', 'sent': False, 'why': 'a drill sends no steer'})
         except Exception as error:  # noqa: BLE001 — the freeze already holds; record what failed after it
@@ -1230,11 +1247,97 @@ class Watcher:
         write_atomic(path[:-5] + '.md', '\n'.join(lines) + '\n')
 
 
+# ----------------------------------------------------------------------------------------------- the E: side
+
+def to_windows(path: str) -> str:
+    """/mnt/e/a/b → E:\\a\\b (the Windows watcher's own form)."""
+    m = re.match(r'^/mnt/([a-zA-Z])(/.*)?$', path)
+    if not m:
+        raise ValueError(f'not a /mnt/<drive> path: {path}')
+    return m.group(1).upper() + ':' + (m.group(2) or '/').replace('/', '\\')
+
+
+def win(path: str) -> str:
+    """A /mnt/<drive> path in Windows form; any other path (a test's) unchanged."""
+    return to_windows(path) if re.match(r'^/mnt/[a-zA-Z](/|$)', path) else path
+
+
+def windows_config(cfg: Config) -> dict:
+    """What the Windows watcher reads (config.json): the mode, its folders and the exact WSL trip command."""
+    trip = (['wsl.exe', '-d', cfg.distro] + (['-u', 'root'] if cfg.trip_as_root else [])
+            + ['-e', '/usr/bin/python3', '-I', cfg.trip_script, '--config', cfg.path, 'trip'])
+    return {'mode': cfg.mode, 'drill': cfg.drill, 'sentinel_name': cfg.windows_name,
+            'folders': [win(f) for f in cfg.windows_folders], 'trip_command': trip,
+            'log': win(os.path.join(cfg.windows_dir, 'watch.log')), 'state': win(os.path.join(cfg.windows_dir, 'state.json'))}
+
+
+def write_windows_config(cfg: Config) -> str | None:
+    if not cfg.windows_folders:
+        return None
+    os.makedirs(cfg.windows_dir, exist_ok=True)
+    path = os.path.join(cfg.windows_dir, 'config.json')
+    write_atomic(path, json.dumps(windows_config(cfg), indent=1))
+    return path
+
+
+# @beacon[
+#   id=oc-tripwire@deploy_windows,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Deploys the E: side from the repository: copies scripts/windows/oc_tripwire_watch.ps1 to C:\\ProgramData\\oc-tripwire\\, writes its config.json from the TOML (the mode, the E: folders, the wsl.exe trip command), and registers and starts the logon task oc-tripwire-e through the script's own -Install, run as the user.,
+# ]
+def deploy_windows(cfg: Config, *, register: bool = True) -> list[str]:
+    if not cfg.windows_folders:
+        return ['no windows_folders: the E: side is not deployed']
+    os.makedirs(cfg.windows_dir, exist_ok=True)
+    dst = os.path.join(cfg.windows_dir, WINDOWS_SCRIPT)
+    shutil.copyfile(os.path.join(HERE, 'windows', WINDOWS_SCRIPT), dst)
+    out = [f'wrote {dst}', f'wrote {write_windows_config(cfg)}']
+    if register:
+        r = run_as_user(cfg, [cfg.powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                              to_windows(dst), '-Install'], timeout=180)
+        out.append(f"task {cfg.windows_task}: {(r.stdout + r.stderr).strip() or 'exit ' + str(r.returncode)}")
+    return out
+
+
+def windows_status(cfg: Config) -> tuple[bool, list[str]]:
+    """The E: side for status: the Windows watcher's heartbeat and mode, and each E: sentinel present and watched."""
+    if not cfg.windows_folders:
+        return True, []
+    st = read_json(os.path.join(cfg.windows_dir, 'state.json'), {}) or {}
+    age = None
+    try:
+        age = time.time() - time.mktime(time.strptime(st['heartbeat_at'][:19], '%Y-%m-%dT%H:%M:%S')) + time.timezone
+    except (KeyError, TypeError, ValueError):
+        pass
+    alive = age is not None and age < 660        # the heartbeat comes every 5 minutes
+    task = ''
+    if not cfg.drill:
+        try:
+            r = subprocess.run(['schtasks.exe', '/Query', '/TN', cfg.windows_task, '/FO', 'CSV', '/NH'],
+                               capture_output=True, text=True, timeout=30)
+            task = f" · task {r.stdout.strip().split(',')[-1].strip(chr(34)) if r.returncode == 0 else 'NOT REGISTERED'}"
+        except (OSError, subprocess.SubprocessError):
+            task = ' · task unreadable'
+    lines = [f"E: watcher (Windows): {'running, pid ' + str(st.get('pid')) if alive else 'NOT RUNNING'}{task} · armed "
+             f"{st.get('armed_at', '?')} in mode {st.get('mode', '?')} · heartbeat {int(age) if age is not None else '?'} s ago"]
+    rows = {r.get('folder'): r for r in st.get('sentinels') or []}
+    ok = alive and st.get('mode') == cfg.mode
+    for folder in cfg.windows_folders:
+        s = cfg.sentinel(folder)
+        present = os.path.exists(s)
+        watched = alive and bool((rows.get(win(folder)) or {}).get('watched'))
+        ok = ok and present and watched
+        lines.append(f"  {'✅' if present and watched else '⚠️ '} {'present' if present else 'MISSING'} · "
+                     f"{'watched' if watched else 'NOT watched'} · {s}")
+    return ok, lines
+
+
 # ----------------------------------------------------------------------------------------------- resume, status, place
 
 def place(cfg: Config) -> list[str]:
     out = []
-    for folder in cfg.folders:
+    for folder in cfg.folders + cfg.windows_folders:
         s = cfg.sentinel(folder)
         if os.path.exists(s):
             continue
@@ -1348,6 +1451,10 @@ def status(cfg: Config) -> int:
         ok = ok and present and bool(watched)
         mark = '✅' if present and watched else '⚠️ '
         print(f"  {mark} {'present' if present else 'MISSING'} · {'watched' if watched else 'NOT watched'} · {s}")
+    w_ok, w_lines = windows_status(cfg)
+    for line in w_lines:
+        print(line)
+    ok = ok and w_ok
     if state.get('state') == 'halted':
         print(f"⛔ HALT IN FORCE: incident {state.get('incident')} since {state.get('since')} · record {state.get('record')}")
         print('   resume: oc.sh tripwire resume --kill-culprits  (see the record first)')
@@ -1377,6 +1484,22 @@ folders = [
 # DEFAULT_SESSION_EXEMPT, DEFAULT_SESSION_PASSTHROUGH, DEFAULT_SERVICE_WORK) apply unless a [processes] table here replaces them.
 # Timers paused on a halt: DEFAULT_TIMERS unless a [timers] table (system = [...], user = [...]) replaces them.
 '''
+WINDOWS_BLOCK = '''
+# The E: side: the Windows watcher (scripts/windows/oc_tripwire_watch.ps1, the logon task oc-tripwire-e, its files in
+# C:\\ProgramData\\oc-tripwire\\) watches these, because WSL sees no file events on /mnt/e. Their sentinel is
+# +OC-SENTINEL-DO-NOT-DELETE: it sorts first on NTFS, so an rm -rf reaches it first. A repository's sits in its .git
+# (git status and git clean never see it). A delete or move made in Windows trips it too: Explorer, the Recycle Bin.
+distro = "{distro}"
+windows_folders = [
+{windows_folders}
+]
+'''
+
+PROPOSED_WINDOWS_FOLDERS = [
+    '/mnt/e/__daniel347x', '/mnt/e/__daniel347x/__Dan_Root', '/mnt/e/__daniel347x/__Dan_Root/__repos',
+    '/mnt/e/__daniel347x/__Files', '/mnt/e/__daniel347x/__Files/ManagerLibrary', '/mnt/e/WSL-Backup',
+] + [f'/mnt/e/__daniel347x/__Dan_Root/__repos/{r}/.git' for r in (
+    'opencode-companion', 'workflowy-nexus-mcp-tools', 'manager-sessions', 'samplemealplan', 'quick-worker')]
 
 PROPOSED_FOLDERS = [
     '{home}', '{home}/.ssh', '{home}/.config', '{home}/.config/opencode', '{home}/.config/opencode-companion',
@@ -1414,13 +1537,18 @@ def install(mode: str, dest: str | None, user: str, repo: str) -> int:
         os.makedirs(d, exist_ok=True)
     shutil.copyfile(os.path.abspath(__file__), os.path.join(paths['install'], 'oc_tripwire.py'))
     os.chmod(os.path.join(paths['install'], 'oc_tripwire.py'), 0o644)
+    windows = WINDOWS_BLOCK.format(distro=os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu',
+                                   windows_folders='\n'.join(f'  "{f}",' for f in PROPOSED_WINDOWS_FOLDERS))
     if not os.path.exists(paths['config']):
         folders = '\n'.join(f'  "{f.format(home=home)}",' for f in PROPOSED_FOLDERS)
         write_atomic(paths['config'], CONFIG_TEMPLATE.format(mode=mode, name=SENTINEL_NAME, user=user, repo=repo,
-                                                             folders=folders))
+                                                             folders=folders) + windows)
     else:
         with open(paths['config'], encoding='utf-8') as f:
-            write_atomic(paths['config'], set_mode_text(f.read(), mode))
+            text = set_mode_text(f.read(), mode)
+        if 'windows_folders' not in tomllib.loads(text):
+            text += windows                       # an install before the E: side: add its block once
+        write_atomic(paths['config'], text)
     write_atomic(paths['unit'], UNIT_TEMPLATE.format(install=INSTALL_DIR, config=DEFAULT_CONFIG))
     print('\n'.join(f'wrote {p}' for p in (os.path.join(paths['install'], 'oc_tripwire.py'), paths['config'], paths['unit'])))
     commands = [['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'oc-tripwire.service'],
@@ -1431,6 +1559,11 @@ def install(mode: str, dest: str | None, user: str, repo: str) -> int:
         else:
             r = subprocess.run(c, capture_output=True, text=True)
             print(f"{' '.join(c)}: {'ok' if r.returncode == 0 else r.stderr.strip()}")
+    if dest:
+        print('would deploy the E: side to C:\\ProgramData\\oc-tripwire\\ and register the task oc-tripwire-e')
+    else:
+        for line in deploy_windows(load_config(paths['config'])):
+            print(line)
     return 0
 
 
@@ -1445,13 +1578,14 @@ def as_root(argv: list[str]) -> int:
     return subprocess.call(['sudo', '-n', sys.executable, '-I', os.path.abspath(__file__), *argv])
 
 
-def trip_by_hand(cfg: Config, reason: str, path: str | None) -> int:
+def trip_by_hand(cfg: Config, reason: str, path: str | None, source: str | None = None) -> int:
     inbox = os.path.join(cfg.state_dir, 'trips')
     name = f'{stamp()}-{os.getpid()}.json'
     tmp = os.path.join(cfg.state_dir, '.' + name)
     with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({'reason': reason, 'path': path or f'hand trip by uid {os.getuid()}',
-                   'zone': [path] if path else []}, f)
+        folder = (os.path.dirname(path) if path and os.path.basename(path) in (cfg.name, cfg.windows_name) else path)
+        json.dump({'reason': reason, 'path': path or f'hand trip by uid {os.getuid()}', 'source': source,
+                   'zone': [folder] if folder else []}, f)
     os.replace(tmp, os.path.join(inbox, name))
     print(f'Tripped by hand ({reason}); the watcher acts in mode {cfg.mode}. Status: oc.sh tripwire status')
     return 0
@@ -1472,6 +1606,7 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser('trip')
     t.add_argument('--reason', required=True)
     t.add_argument('--path')
+    t.add_argument('--source', help='the outside watcher that saw it (windows)')
     d = sub.add_parser('drill')
     d.add_argument('--popup', action='store_true', help='show the real pop-up once, titled DRILL')
     i = sub.add_parser('install')
@@ -1509,6 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(cfg.path, encoding='utf-8') as f:
             write_atomic(cfg.path, set_mode_text(f.read(), args.mode))
         Log(cfg.state_dir)(f'mode set to {args.mode} by uid {os.environ.get("SUDO_UID", os.getuid())}')
+        write_windows_config(load_config(cfg.path))      # the Windows watcher reloads it at once
         print(f'Mode: {args.mode}. The watcher reloads its config at once; check with oc.sh tripwire status.')
         return 0
     if args.verb in ('resume', 'trip', 'watch') and os.getuid() != 0 and not os.access(cfg.state_dir, os.W_OK):
@@ -1520,7 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
         return 0
     if args.verb == 'trip':
-        return trip_by_hand(cfg, args.reason, args.path)
+        return trip_by_hand(cfg, args.reason, args.path, args.source)
     if args.verb == 'watch':
         os.makedirs(cfg.state_dir, exist_ok=True)
         lock = open(os.path.join(cfg.state_dir, 'watch.lock'), 'w')

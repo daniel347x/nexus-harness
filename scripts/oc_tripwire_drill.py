@@ -31,6 +31,7 @@ PY = '/usr/bin/python3'
 SCRATCH = os.environ.get('OC_TRIPWIRE_DRILL_DIR',
                          '/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/sentinel-tripwire/drill')
 EXT4 = os.environ.get('OC_TRIPWIRE_DRILL_EXT4', '/tmp/opencode/sentinel-tripwire-drill')
+WINDIR = os.environ.get('OC_TRIPWIRE_DRILL_WINDIR', '/mnt/c/tmp/sentinel-tripwire')   # the Windows watcher's drill files
 PASSWORD = 'drill-password'
 SLEEPER = '''import json, os, subprocess, sys, time
 spec = json.load(open(sys.argv[1]))
@@ -223,16 +224,23 @@ def main(popup_once: bool = False) -> int:
     host = FakeHost(os.path.join(ext4, 'host.sock'), pids['session'])
     host.start()
     server, oc_calls = fake_opencode()
-    for folder in folders + [efolder]:
+    for folder in folders:
         with open(os.path.join(folder, tw.SENTINEL_NAME), 'w') as f:
             f.write(tw.SENTINEL_TEXT)
+    esentinel = os.path.join(efolder, tw.WINDOWS_SENTINEL_NAME)
+    with open(esentinel, 'w') as f:
+        f.write(tw.SENTINEL_TEXT)
+    wdir = os.path.join(WINDIR, run)
     config = os.path.join(edir, 'drill.toml')
     lines = [f'mode = "halt"', f'sentinel_name = "{tw.SENTINEL_NAME}"', f'user = "{os.environ.get("USER", "daniel347x")}"',
              f'repo = {json.dumps(os.path.dirname(HERE))}', f'state_dir = {json.dumps(os.path.join(ext4, "state"))}',
-             f'folders = {toml_value(folders + [efolder])}', f'claude_socket = {json.dumps(host.path)}',
+             f'folders = {toml_value(folders)}', f'windows_folders = {toml_value([efolder])}',
+             f'windows_dir = {json.dumps(wdir)}', f'trip_script = {json.dumps(os.path.join(HERE, "oc_tripwire.py"))}',
+             'trip_as_root = false', f'distro = {json.dumps(os.environ.get("WSL_DISTRO_NAME") or "Ubuntu")}',
+             f'claude_socket = {json.dumps(host.path)}',
              f'opencode_base = "http://127.0.0.1:{server.server_address[1]}"', '', '[processes]']
     lines += [f'{k} = {toml_value(v)}' for k, v in DRILL_PROCESSES.items()]
-    lines += ['', '[drill]', f'scope_pid = {os.getpid()}', f'popup = {toml_value(popup_once)}',
+    lines += ['', '[drill]', f'scope_pid = {os.getpid()}', 'popup = false',
               f'opencode_password = "{PASSWORD}"']
     with open(config, 'w') as f:
         f.write('\n'.join(lines) + '\n')
@@ -318,17 +326,101 @@ def main(popup_once: bool = False) -> int:
                                 else None)(tw.read_json(armed_path)), 10)
     c['watcher re-armed on the restored sentinel'] = bool(rearmed)
 
-    # --- E: a move from WSL on /mnt/e raises no inotify event (9p drvfs)
-    log_path = os.path.join(cfg.state_dir, 'tripwire.log')
-    before = open(log_path).read().count('TRIP')
-    os.rename(os.path.join(efolder, tw.SENTINEL_NAME), os.path.join(edir, 'aside', tw.SENTINEL_NAME + '.moved'))
-    time.sleep(3)
-    after_log = open(log_path).read().count('TRIP')
-    report['e_drive'] = {'moved': os.path.join(efolder, tw.SENTINEL_NAME), 'trips_before': before,
-                         'trips_after_3s': after_log,
-                         'finding': 'no event: /mnt/e (9p drvfs) cannot be watched from WSL' if after_log == before
-                         else 'an event arrived'}
-    c['E: test ran (finding recorded; the live list is ext4 only)'] = True
+    # --- the E: side: a real Windows watcher on this drill's config sees a move from WSL, then one from Windows
+    e = report['e_drive'] = {}
+    tw.write_windows_config(tw.load_config(config))
+    e_del = child('e_deleter', 'rm', 'sleeper.py', extra=['-rf', efolder], cwd=efolder, hold=[efolder])
+    started.append(subprocess.Popen([e_del['argv0'], '-I', e_del['script'], e_del['spec'], *e_del['extra']], executable=PY,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    pidfile = os.path.join(edir, 'pids', 'e_deleter')
+    pids['e_deleter'] = wait_for(lambda: int(open(pidfile).read()) if os.path.exists(pidfile) else None, 15)
+    ps1 = tw.to_windows(os.path.join(HERE, 'windows', tw.WINDOWS_SCRIPT))
+    wcfg = tw.to_windows(os.path.join(wdir, 'config.json'))
+    started.append(subprocess.Popen(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                                     ps1, '-Run', '-Config', wcfg, '-ExitAfterSeconds', '300'], cwd='/mnt/c',
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    wstate = os.path.join(wdir, 'state.json')
+
+    def e_armed():
+        d = tw.read_json(wstate)
+        return d if d and d.get('sentinels') and all(r.get('present') and r.get('watched') for r in d['sentinels']) else None
+
+    c['E: the Windows watcher armed on the test sentinel'] = bool(wait_for(e_armed, 40, 0.2))
+    if popup_once:      # the one drill pop-up comes from the first E: trip (the watcher reloads its config at once)
+        with open(config) as f:
+            text = f.read()
+        with open(config, 'w') as f:
+            f.write(text.replace('popup = false', 'popup = true'))
+        time.sleep(1.0)
+
+    def e_trip(label, mover):
+        before = set(os.listdir(incidents))
+        t_move = mover()
+        rec = wait_for(lambda: next((os.path.join(incidents, n) for n in os.listdir(incidents)
+                                     if n.endswith('.json') and n not in before), None), 20, 0.01)
+        inc = rec and wait_for(lambda: (lambda d: d if d and d.get('aftermath_done') else None)(tw.read_json(rec)), 60, 0.1)
+        if not inc:
+            e[label] = {'error': 'no incident'}
+            return False
+        st = {r: state_of(pids[r]) for r in ('tool_bash', 'tool_sleep', 'sweep', 'e_deleter', 'host', 'session', 'ocserve',
+                                             'proxy', 'app', 'bystander')}
+        e[label] = {'move_to_frozen_ms': round((inc['freeze_done_epoch'] - t_move) * 1000, 1), 'how': inc['trips'][0]['how'],
+                    'inbox_to_frozen_ms': round((inc['freeze_done_epoch'] - inc['trips'][0]['at_epoch']) * 1000, 1),
+                    't_move': t_move,
+                    'frozen': len(inc['frozen']), 'states': st, 'culprit': (inc.get('culprits') or [{}])[0].get('pid'),
+                    'popup': (inc.get('popup') or {}).get('result'), 'message': inc['record_path'][:-5] + '.manager.md'}
+        return (all(st[r] == 'T' for r in ('tool_bash', 'tool_sleep', 'sweep', 'e_deleter'))
+                and all(st[r] != 'T' for r in ('host', 'session', 'ocserve', 'proxy', 'app', 'bystander'))
+                and e[label]['culprit'] == pids['e_deleter'])
+
+    def move_from_wsl():
+        t = time.time()
+        os.rename(esentinel, os.path.join(edir, 'aside', tw.WINDOWS_SENTINEL_NAME + '.moved-from-wsl'))
+        return t
+
+    def move_from_windows():
+        src, dst = tw.to_windows(esentinel), tw.to_windows(os.path.join(edir, 'aside', tw.WINDOWS_SENTINEL_NAME + '.moved-from-windows'))
+        r = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                            f"$t=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); Move-Item -LiteralPath '{src}' "
+                            f"-Destination '{dst}'; $t"], capture_output=True, text=True, cwd='/mnt/c', timeout=60)
+        return int(r.stdout.strip().splitlines()[-1]) / 1000.0
+
+    c['E: a move from WSL trips the halt through the Windows watcher (dummy tree frozen, deleter named)'] = e_trip('from_wsl', move_from_wsl)
+    again = subprocess.run(run_cli + ['--force'], capture_output=True, text=True, timeout=60)
+    c['E: resume --force continues everything and puts the E: sentinel back'] = (
+        again.returncode == 0 and os.path.exists(esentinel) and state_of(pids['e_deleter']) in ('S', 'R'))
+    c['E: the Windows watcher re-armed on the restored sentinel'] = bool(wait_for(e_armed, 30, 0.2))
+    time.sleep(1.0)
+    c['E: a move made in Windows trips the halt too'] = e_trip('from_windows', move_from_windows)
+    last = subprocess.run(run_cli + ['--kill-culprits'], capture_output=True, text=True, timeout=60)
+    time.sleep(0.5)
+    c['E: resume --kill-culprits kills the E: deleter, continues the rest, restores the sentinel'] = (
+        last.returncode == 0 and state_of(pids['e_deleter']) in ('GONE', 'Z') and os.path.exists(esentinel)
+        and all(state_of(pids[r]) in ('S', 'R') for r in ('tool_bash', 'tool_sleep', 'sweep')))
+    try:
+        e['windows_log'] = [line for line in open(os.path.join(wdir, 'watch.log'), encoding='utf-8-sig').read().splitlines()
+                            if 'TRIP' in line or 'armed' in line][-8:]
+    except OSError:
+        e['windows_log'] = []
+    # Windows' clock is not WSL's (seen ~0.4 s apart), so a move made in Windows is timed in same-clock pieces:
+    # the move to the watcher's TRIP line and its forwarding (Windows clock), then inbox → frozen (WSL clock).
+    win = e.get('from_windows') or {}
+    trip_lines = [ln for ln in e['windows_log'] if 'TRIP . mode' in ln]
+    fwd_lines = [ln for ln in e['windows_log'] if 'forwarded to WSL in' in ln]
+    if win.get('t_move') and trip_lines and fwd_lines:
+        seen = time.mktime(time.strptime(trip_lines[-1][:19], '%Y-%m-%dT%H:%M:%S')) - time.timezone + int(trip_lines[-1][20:23]) / 1000
+        win['windows_detect_ms'] = round((seen - win['t_move']) * 1000, 1)
+        win['forward_ms'] = int(fwd_lines[-1].split('forwarded to WSL in ')[1].split(' ms')[0])
+        win['move_to_frozen_ms_bound'] = round(win['windows_detect_ms'] + win['forward_ms'] + win['inbox_to_frozen_ms'], 1)
+        win['move_to_frozen_ms'] = None   # the cross-clock difference is not a measurement
+    drill_e_message = open(e['from_wsl']['message']).read() if os.path.exists(e.get('from_wsl', {}).get('message', '')) else ''
+    c['E: drill message says DRILL and authorizes nothing'] = 'THIS IS A DRILL' in drill_e_message and 'authorizes nothing' in drill_e_message
+    if popup_once:
+        c['E: the drill pop-up shown once (the first E: trip only)'] = (
+            e['from_wsl'].get('popup') == 'shown' and e['from_windows'].get('popup') == 'not shown (drill)')
+    wpid = (tw.read_json(wstate) or {}).get('pid')
+    if wpid:
+        subprocess.run(['taskkill.exe', '/PID', str(wpid), '/F'], capture_output=True, timeout=30)
 
     # --- teardown: stop what the drill started (its own processes only); delete nothing
     for p in [watcher] + started:
@@ -350,7 +442,9 @@ def main(popup_once: bool = False) -> int:
     md = [f"# Tripwire drill {run}: {'PASSED' if report['passed'] else 'FAILED'}", '',
           f"move → event {report['move_to_event_ms']} ms · move → frozen {report['move_to_frozen_ms']} ms", '']
     md += [f"- {'✅' if ok else '❌'} {name}" for name, ok in c.items()]
-    md += ['', f"E: {report['e_drive']['finding']}", '', '## Culprits',
+    md += ['', 'E: ' + ' · '.join(f"{k}: move → frozen {v.get('move_to_frozen_ms') or 'at most ' + str(v.get('move_to_frozen_ms_bound'))} ms ({v.get('how')})"
+                                   for k, v in report['e_drive'].items() if isinstance(v, dict) and 'how' in v),
+           *[f'    {line}' for line in report['e_drive'].get('windows_log', [])], '', '## Culprits',
            *[f"- {x['pid']} `{x['argv']}`: {'; '.join(x['reasons'])}" for x in culprits],
            '', '## Timer dry run', *[f'- `{x}`' for x in report['timer_dry_run'] or []],
            '', '## Drill message to the Manager (not sent)', '', drill_message,

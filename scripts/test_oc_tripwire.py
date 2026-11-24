@@ -241,3 +241,82 @@ def test_steer_tripwire_label_stamp_and_refusals(tmp_path, capsys):
     args = oc_steer.build_parser().parse_args(['--manager', '--tripwire', '--rules', '--file', 'x.md'])
     assert asyncio.run(oc_steer.run(args)) == 1
     assert capsys.readouterr().out.count('REFUSED: --tripwire') == 2
+
+
+# ----- the E: side (Leg 2): config, trip door, place, status, install
+
+def test_to_windows_and_windows_config(tmp_path):
+    assert tw.to_windows('/mnt/e/__a/__b/.git') == 'E:\\__a\\__b\\.git' and tw.to_windows('/mnt/c') == 'C:\\'
+    with pytest.raises(ValueError):
+        tw.to_windows('/home/x')
+    cfg = make_cfg(tmp_path, windows_folders=['/mnt/e/__a/__repos'], windows_dir=str(tmp_path / 'win'), distro='Ubuntu')
+    w = tw.windows_config(cfg)
+    assert w['folders'] == ['E:\\__a\\__repos'] and w['sentinel_name'] == '+OC-SENTINEL-DO-NOT-DELETE'
+    assert w['trip_command'][:5] == ['wsl.exe', '-d', 'Ubuntu', '-u', 'root'] and w['trip_command'][-3:] == ['--config', cfg.path, 'trip']
+    assert cfg.sentinel('/mnt/e/__a/__repos').endswith('/+OC-SENTINEL-DO-NOT-DELETE')
+    assert cfg.sentinel(cfg.folders[0]).endswith('/OC-SENTINEL-DO-NOT-DELETE')
+    path = tw.write_windows_config(cfg)
+    assert json.load(open(path))['mode'] == 'halt'
+    cfg.trip_as_root = False
+    assert '-u' not in tw.windows_config(cfg)['trip_command']
+
+
+def test_trip_door_carries_the_source_and_a_folder_zone(tmp_path):
+    cfg = make_cfg(tmp_path, windows_folders=['/mnt/e/__r'])
+    w = tw.Watcher(cfg)
+    caught = []
+    w.trip = lambda trips: caught.extend(trips)
+    w.rearm()
+    tw.trip_by_hand(cfg, 'deleted or moved to another folder', '/mnt/e/__r/+OC-SENTINEL-DO-NOT-DELETE', 'windows')
+    w.handle(w.ino.read(2.0), time.time())
+    assert len(caught) == 1
+    t = caught[0]
+    assert t['folder'] == '/mnt/e/__r' and t['zone'] == ['/mnt/e/__r']
+    assert t['how'] == 'deleted or moved to another folder (seen by the windows watcher)'
+    tw.trip_by_hand(cfg, 'panic', None)
+    w.handle(w.ino.read(2.0), time.time())
+    assert caught[1]['how'] == 'tripped by hand: panic'
+
+
+def test_place_puts_back_both_sides(tmp_path):
+    efolder = tmp_path / 'e-repo'
+    efolder.mkdir()
+    cfg = make_cfg(tmp_path, windows_folders=[str(efolder)])
+    os.makedirs(cfg.folders[1])
+    lines = tw.place(cfg)
+    assert (efolder / tw.WINDOWS_SENTINEL_NAME).exists() and os.path.exists(cfg.sentinel(cfg.folders[1]))
+    assert any(str(efolder) in line for line in lines)
+
+
+def test_windows_status_reads_the_watchers_heartbeat(tmp_path):
+    efolder = tmp_path / 'e-repo'
+    efolder.mkdir()
+    (efolder / tw.WINDOWS_SENTINEL_NAME).write_text('x')
+    cfg = make_cfg(tmp_path, windows_folders=[str(efolder)], windows_dir=str(tmp_path / 'win'),
+                   drill={'scope_pid': os.getpid()})
+    os.makedirs(cfg.windows_dir)
+    state = {'pid': 4, 'mode': 'halt', 'armed_at': 'A',
+             'heartbeat_at': time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime()),
+             'sentinels': [{'folder': str(efolder), 'present': True, 'watched': True}]}
+    (tmp_path / 'win' / 'state.json').write_text('\ufeff' + json.dumps(state), encoding='utf-8')   # PS 5.1 writes a BOM
+    ok, lines = tw.windows_status(cfg)
+    assert ok and 'running, pid 4' in lines[0] and '✅ present · watched' in lines[1]
+    state['heartbeat_at'] = '2020-01-01T00:00:00.000Z'
+    (tmp_path / 'win' / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+    ok, lines = tw.windows_status(cfg)
+    assert not ok and 'NOT RUNNING' in lines[0]
+
+
+def test_install_dest_writes_both_sides_config(tmp_path):
+    user = os.environ.get('USER') or 'daniel347x'
+    assert tw.install('halt', str(tmp_path / 'root'), user, '/repo') == 0
+    cfg = tw.load_config(str(tmp_path / 'root' / 'etc/oc-tripwire/sentinels.toml'))
+    assert cfg.mode == 'halt' and cfg.windows_folders == [os.path.normpath(f) for f in tw.PROPOSED_WINDOWS_FOLDERS]
+    assert all(f.endswith('/.git') for f in cfg.windows_folders[6:])
+    text = open(cfg.path).read()
+    tw.write_atomic(cfg.path, text.split('# The E: side')[0])           # a Leg 1 config: no windows block yet
+    assert tw.install('halt', str(tmp_path / 'root'), user, '/repo') == 0
+    assert tw.load_config(cfg.path).windows_folders == cfg.windows_folders  # added once
+    assert open(cfg.path).read().count('windows_folders') == 1
+    unit = open(tmp_path / 'root' / 'etc/systemd/system/oc-tripwire.service').read()
+    assert '--config /etc/oc-tripwire/sentinels.toml watch' in unit

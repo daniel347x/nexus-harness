@@ -55,8 +55,6 @@ The live list is in the config: the home, `.ssh`, `.config` (and its `opencode`,
 `.claude`, `.claude/projects`, `.claude-third`, `.claude-work` and `.opencode`. No ordinary historic delete would
 have removed one of them; the only historic delete that would have is the 11-23 command itself.
 
-**E: has no cover.** `/mnt/e` and `/mnt/c` are 9p drvfs, and a WSL-side rename or delete there raises no inotify
-event. So `__repos`, the Manager Library and `E:\WSL-Backup` carry no sentinel. A Windows-side watcher
-(FileSystemWatcher, calling `oc.sh tripwire trip`) would cover them; it needs a Windows scheduled task.
+**E: is covered by the Windows watcher** (`scripts/windows/oc_tripwire_watch.ps1`, the logon task `oc-tripwire-e`, deployed by `install` to `C:\ProgramData\oc-tripwire\`; the folders are `windows_folders` in the config, each with `+OC-SENTINEL-DO-NOT-DELETE`, in a repository's `.git`). It trips the WSL halt through `oc_tripwire.py trip`, from a delete or move made in WSL **or in Windows**: Explorer, and a send to the Recycle Bin, trip it too.
 
 To retire a sentinel, set `mode off` first, then move it.
