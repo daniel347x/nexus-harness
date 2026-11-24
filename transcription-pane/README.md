@@ -5230,9 +5230,21 @@ the recording's only sign: red with the time since the last chunk and a small co
 while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
 send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,
 so iOS does not announce every recording; it is released when the page is hidden (a recording then finishes, its last
-chunk still going), when another text box takes the focus (Wispr may want it there), when its sound ends (a call), or
-after ten idle minutes (`tests/phone-no-microphone.test.cjs`). The screen stays awake while it records; with no sound
-at all it records nothing and says so. Each chunk's note in Status messages gives its round trip and ElevenLabs' share.
+chunk still going), when another text box takes the focus (Wispr may want it there), or after an idle hour
+(`tests/phone-no-microphone.test.cjs`). **A held stream can die under it** (Leg 11: after Wispr's keyboard used the
+microphone, 218 s of exact digital zeros were recorded, transcribed as nothing, and nothing said so). A stream is dead
+when its track says so (muted: iOS gave the microphone to another app; or ended) or after **2 s of exact zeros**, never a
+low level: Dan's real recordings never held more than 45 ms of exact zeros (at a fresh stream's very start), and his
+quiet thinking time carries thousands of non-zero samples every quarter second. Only a dead stream is replaced, never a
+healthy one (iOS mutes or ends a live track when the page asks for the microphone again, WebKit bugs 179363 and 264288):
+while recording at once, by a new stream into the same capture node (the recording goes on, and the status line asks to
+say the last few seconds again), otherwise inside the next tap; dead again before any sound, or refused, the recording
+stops with **"🎙 isn't hearing you: tap 🎙 to reconnect"**, the button outlined red until that tap. A chunk whose words
+come back empty says so ("No speech heard in that 3:38 chunk … its recording is kept on the pane server as …"); none is
+dropped silently. Each chunk lands at the end of the box as it stands, whatever was typed or put in by Wispr meanwhile
+(`tests/phone-dictation-landing.test.cjs`); with the keyboard up the chunk is not left selected during its Refine, so a
+key or Wispr's words never replace it. The screen stays awake while it records; with no sound at all it records nothing
+and says so. Each chunk's note in Status messages gives its round trip and ElevenLabs' share.
 Code: `static/dictation.js` (`opcDictation.create`: getUserMedia, an AudioContext started inside the tap,
 `static/dictation-worklet.js` bringing it to 16 kHz mono 16-bit PCM off the main thread, paused between recordings, one
 WAV per chunk) and
@@ -6160,7 +6172,11 @@ browser audio and timers) Leg 8's roles (the big button 🎙 · ⏸ · ▶ with 
 tap being Finish and send and its hold menu (Finish and send only once all are in and refined, Finish sending nothing,
 Cancel; the hold's own lift choosing nothing), a waiting Finish and send reported and cancelled into a plain Finish,
 every finish that sends nothing ending in the final pass, a failed chunk kept in its place and resent, the held
-microphone and each release, and the worklet's 16 kHz capture with pause and flush; `structure-pass.test.cjs` the
+microphone and each release (an idle hour), a dead stream (2 s of exact zeros, or its track muted or ended) replaced at
+once or at the next tap while a quiet live one never is, dead again or refused stopping with "isn't hearing you", an
+empty chunk said on screen, and the worklet's 16 kHz capture with pause and flush; `phone-dictation-landing.test.cjs`
+(the actual `m.js`) each chunk at the end of the box after typed or Wispr text, and the keyboard up never letting a key
+replace the chunk during its Refine; `structure-pass.test.cjs` the
 structure pass's word check, anchors and skips, edits on a draft that changed after the pass read it, ↶, its triggers
 and cap, a draft cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying
 while a chunk's Refine runs, with the real 🎙 a pass while it records, a long untapped chunk left to the final pass, the
