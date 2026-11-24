@@ -306,8 +306,8 @@ def main(popup_once: bool = False) -> int:
         tw.FOLLOW_UP in real_message and tw.DAN_WORDS in real_message and '--fork-self' in real_message
         and '--forklift' in real_message and 'DRILL' not in real_message)
     report['popup'] = incident.get('popup')
-    c['pop-up composed (and shown once if --popup)'] = (incident.get('popup') or {}).get('title', '').startswith('DRILL') and (
-        (incident['popup']['result'] == 'shown') if popup_once else True)
+    c['pop-up composed, titled DRILL (with --popup the one pop-up comes from the first E: trip)'] = (
+        (incident.get('popup') or {}).get('title', '').startswith('DRILL'))
 
     # --- resume: refused while the culprit lives, then --kill-culprits
     run_cli = [PY, '-I', os.path.join(HERE, 'oc_tripwire.py'), '--config', config, 'resume']
