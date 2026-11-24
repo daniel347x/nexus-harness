@@ -49,10 +49,10 @@ of removals. Staged bytes are already in Git. Excludes cover dependencies, build
 `exclude_worktree_roots` skips registered checkouts below named paths. `allow_ignored` defaults to `{}`; to add an
 ignored file, map its absolute checkout path to a list of exact relative file names. It does not override excludes.
 The three named companion settings remain in I. Git is read without optional locks, clean filters or fetching.
-K stages objects before the mutable Git metadata on the Linux disk, retries changed reads and checks object
-connectivity before publishing. It captures each checkout's overlay against the saved index, so a live commit
-after staging does not invalidate unrelated work or hide edits from the overlay. It does not heal missing objects
-from a remote. A previously captured clone that disappears from a configured parent trips the missing-source alarm.
+K stages objects first on the Linux disk, checks refs and worktree registrations as a set, and checks object
+connectivity before publishing. An index refresh does not invalidate a stable copy. Each checkout's overlay uses
+its saved index. K retries a missed repository after the others rather than holding up their copies. It does not
+heal missing objects from a remote. A clone that disappears still trips the missing-source alarm.
 
 ## Where it goes
 
@@ -68,8 +68,9 @@ daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failur
 `ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily, 8 weekly
 and 12 monthly, plus any snapshot a kept one depends on; E keeps its newest 4 and the first of each of 7 days, F the
 same plus the first of each of 4 weeks, G its newest 24 and the first of each of 14 days and 8 weeks, J its
-newest 2, and K the first copy of each of 14 days and 4 weeks, plus the newest if different
-(`oc.sh backup prune --dry-run` shows why).
+newest 2, and K the first copy of each of 14 days and 4 weeks, plus the newest if different. A partial K copy
+keeps every successful archive and holds each missed repository's last good snapshot outside that schedule if
+needed (`oc.sh backup prune --dry-run` shows why).
 
 **Second disk for K (off by default).** To protect against loss of E:, set `groups.K.second_root` in
 `config/backup.json` from `null` to `"/mnt/d/WSL-Git-Backup"` and run `oc.sh backup init` once. The next daily
@@ -109,8 +110,9 @@ packed file's checksum in every local snapshot and Library set, and that every C
 proves each group's newest copy reads back: ordinary tars streamed (every file read through, every
 `.json` and transcript line parsed, counts and sizes against the receipt and C's manifest); each database unpacked
 into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_check`ed, then removed through the
-guard; G parsed; and K's newest Git stores unpacked one at a time for offline `git fsck --full`. K's working files
-are checked as bytes, not parsed. If the second disk is enabled, its retained checksums are checked too.
+guard; G parsed; and the newest archive of each K repository, including any held copy, unpacked one at a time for
+offline `git fsck --full`. K's working files are checked as bytes, not parsed. A named snapshot checks only the
+archives present on that date. If the second disk is enabled, its retained checksums are checked too.
 The Library's newest daily set, weekly transcripts and host copy and every export get the same (a
 secret in a copy is never a finding). `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
 thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
@@ -130,6 +132,9 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 
 - **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.
+- **Git backup:** a repository missed once is a warning in `oc.sh backup status`, not an alert. The same repository
+  missing on two consecutive K runs turns status red until it gets a good copy. The warning or error names its
+  last good snapshot, if there is one. Other repositories still get their new copies.
 - **Library:** `status` turns red when the Library has no daily set within 26 hours, a weekly item is over 8 days
   old, or the last Library run failed.
 - **Watchdog:** the Windows task `wsl-backup-watchdog` (`scripts/windows/wsl_backup_watchdog.ps1`) checks hourly and
@@ -159,8 +164,9 @@ and restoring the scripts to `E:\__daniel347x\__Workspaces\AHK\`, copy those lin
 bash …/oc.sh backup restore K --from 20261124T1015Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo
 ```
 
-Use the original absolute path if the name is ambiguous; omit `--repo` for all repositories in numbered side
-folders. Each contains `git/` (the saved store), `index.json` (original checkout paths, relative Git admin
+Use the original absolute path if the name is ambiguous; omit `--repo` for every archive present on that date.
+If a repository was missed, select its last good snapshot from `oc.sh backup status` instead.
+Each numbered side folder contains `git/` (the saved store), `index.json` (original checkout paths, relative Git admin
 directories, overlays and removals), and `changes/` for working overlays. From the side folder, inspect
 `git --git-dir="$PWD/git" branch` or `git --git-dir="$PWD/git" stash list`. To reconstruct working files, make an
 empty side checkout and run `git --git-dir="$PWD/git" --work-tree=/absolute/side/checkout checkout-index --all`.

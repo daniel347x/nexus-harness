@@ -1203,7 +1203,7 @@ def test_git_restores_refs_stashes_index_and_working_bytes_without_junk(gitenv):
     assert tree_fingerprint(repo, linked, scratch) == before
 
 
-def test_git_does_not_run_clean_filters_and_retries_a_moved_ref(gitenv, monkeypatch):
+def test_git_does_not_run_clean_filters_and_retries_until_refs_settle(gitenv, monkeypatch):
     env = gitenv
     repo = env.repo
     write(repo / ".gitattributes", "*.txt filter=canary\n")
@@ -1219,17 +1219,18 @@ def test_git_does_not_run_clean_filters_and_retries_a_moved_ref(gitenv, monkeypa
         result = stage(members, workspace)
         if any(m["rel"] == "git/HEAD" for m in members):
             captures += 1
-            if captures == 1:
-                git(repo, "branch", "new-during-copy")
+            if captures <= 2:
+                git(repo, "branch", f"new-during-copy-{captures}")
         return result
 
     monkeypatch.setattr(ob, "_stage_git_members", move_after_staging)
+    monkeypatch.setattr(ob, "GIT_RETRY_DELAYS", (0, 0, 0))
     snap, group = git_copy(env)
-    assert captures == 2 and group["repositories"][str(repo)]["attempts"] == 2
+    assert captures == 3 and group["repositories"][str(repo)]["attempts"] == 3
     assert not marker.exists()
     dest = env.tmp / "after-change"
     ob.restore_group(env.cfg, "K", snap, dest, repository=repo.name)
-    assert (dest / "git/refs/heads/new-during-copy").read_bytes() == git(repo, "rev-parse", "HEAD")
+    assert (dest / "git/refs/heads/new-during-copy-2").read_bytes() == git(repo, "rev-parse", "HEAD")
     assert (dest / "changes/0/edit.txt").read_bytes() == b"updated working bytes\n"
 
 
@@ -1254,6 +1255,122 @@ def test_git_working_overlay_uses_the_captured_index_during_a_live_commit(gitenv
     assert git(dest, admin, "rev-parse", "HEAD") == old_head != git(repo, "rev-parse", "HEAD")
     assert git(dest, admin, "cat-file", "blob", ":edit.txt") == b"base\n"
     assert (dest / "changes/0/edit.txt").read_bytes() == (repo / "edit.txt").read_bytes()
+
+
+def test_git_admin_index_refresh_does_not_invalidate_stable_refs(gitenv, monkeypatch):
+    env = gitenv
+    linked = env.tmp / "refresh-tree"
+    git(env.repo, "worktree", "add", "-qb", "refresh", str(linked))
+    index = env.repo / ".git/worktrees/refresh-tree/index"
+    stage = ob._stage_git_members
+
+    def refresh_only_the_index(members, workspace):
+        if any(m["rel"] == "git/HEAD" for m in members):
+            # Git's index refresh atomically replaces a file without changing refs or staged content.
+            index.with_suffix(".tmp").write_bytes(index.read_bytes())
+            index.with_suffix(".tmp").replace(index)
+        return stage(members, workspace)
+
+    monkeypatch.setattr(ob, "_stage_git_members", refresh_only_the_index)
+    snap, group = git_copy(env)
+    assert group["repositories"][str(env.repo)]["attempts"] == 1
+    assert verify(env, snapshot=snap)["checks"]["K"]["fsck"] == "ok"
+
+
+def test_git_retries_when_a_linked_index_needs_a_new_object(gitenv, monkeypatch):
+    env = gitenv
+    linked = env.tmp / "stage-tree"
+    git(env.repo, "worktree", "add", "-qb", "staging", str(linked))
+    stage = ob._stage_git_members
+    planted = False
+
+    def stage_after_object_copy(members, workspace):
+        nonlocal planted
+        staged = stage(members, workspace)
+        if not planted and any(m["rel"] == "git/objects" for m in members):
+            planted = True
+            write(linked / "edit.txt", "staged after the Git object copy\n")
+            git(linked, "add", "edit.txt")
+        return staged
+
+    monkeypatch.setattr(ob, "_stage_git_members", stage_after_object_copy)
+    monkeypatch.setattr(ob, "GIT_RETRY_DELAYS", (0, 0, 0))
+    snap, group = git_copy(env)
+    assert group["repositories"][str(env.repo)]["attempts"] == 2
+    assert verify(env, snapshot=snap)["checks"]["K"]["fsck"] == "ok"
+
+
+def test_git_misses_are_per_repo_and_alert_only_after_consecutive_runs(gitenv, monkeypatch):
+    env = gitenv
+    repo = env.repo
+    ready = env.parent / "ready"
+    write(ready / "note.txt", "healthy at the first run\n")
+    git(ready, "init", "-q", "-b", "main")
+    git(ready, "add", ".")
+    git(ready, "commit", "-qm", "Healthy repository")
+    second = env.tmp / "second-disk"
+    env.cfg["groups"]["K"].update(retention={"newest": 1}, second_root=str(second))
+    ob.init(env.cfg)
+    first, _ = git_copy(env)
+    run(env, "6h", 5)
+    stage = ob._stage_git_members
+    capture = ob._pack_git_repository
+    moving = True
+    edits, calls = 0, []
+    day = 24 * 60
+
+    def keep_moving(members, workspace):
+        nonlocal edits
+        staged = stage(members, workspace)
+        if moving and any(m["rel"] == "git/HEAD" and m.get("path") == str(repo / ".git/HEAD") for m in members):
+            edits += 1
+            git(repo, "branch", f"busy-branch-{edits}")
+        return staged
+
+    def record_attempt(cfg, gcfg, source, *args):
+        calls.append(source.name)
+        return capture(cfg, gcfg, source, *args)
+
+    monkeypatch.setattr(ob, "_stage_git_members", keep_moving)
+    monkeypatch.setattr(ob, "_pack_git_repository", record_attempt)
+    monkeypatch.setattr(ob, "GIT_RETRY_DELAYS", (0, 0, 0))
+    write(ready / "note.txt", "working bytes on the first missed day\n")
+    first_miss = run(env, "daily", day)
+    assert calls == [repo.name, ready.name, repo.name, repo.name]
+    assert not first_miss["failures"] and any("K: project missed on one run" in note for note in first_miss["warnings"])
+    partial = next(s for s in first_miss["snapshots"] if s.endswith("-daily-git"))
+    record = receipt(env, partial)["groups"]["K"]
+    assert record["mode"] == "partial" and set(record["repositories"]) == {str(ready)}
+    assert record["missed_repositories"][str(repo)]["consecutive"] == 1
+    report = ob.status_report(env.cfg)
+    assert report["state"] == "ok" and "warning: K: project" in ob.render_status(report)
+    assert report["groups"]["K"]["missed_repositories"][str(repo)]["last_good"] == first
+    assert all((root / "snapshots" / first).exists() for root in (env.root, second))
+    copies = verify(env, snapshot=partial)["checks"]
+    assert copies["K"]["repositories"] == 1 and copies["K"]["fsck"] == "ok"
+    out = env.tmp / "restore-partial"
+    restored = ob.restore_group(env.cfg, "K", partial, out)
+    assert set(restored["repositories"]) == {str(ready)} and restored["missed_repositories"] == [str(repo)]
+    assert (out / "K-1/changes/0/note.txt").read_bytes().startswith(b"working bytes")
+
+    second_miss = run(env, "daily", 2 * day, expect=ob.EXIT_FAILED)
+    newest = next(s for s in second_miss["snapshots"] if s.endswith("-daily-git"))
+    assert receipt(env, newest)["groups"]["K"]["missed_repositories"][str(repo)]["consecutive"] == 2
+    run(env, "15m", 2 * day + 15)
+    report = ob.status_report(env.cfg)
+    assert report["last_run"]["outcome"] == "ok" and report["state"] == "red"
+    assert len(report["problems"]) == 1 and "project missed on 2 consecutive runs" in report["problems"][0]
+    assert all((root / "snapshots" / first).exists() for root in (env.root, second))
+    older = env.tmp / "restore-held"
+    ob.restore_group(env.cfg, "K", first, older, repository=repo.name)
+    assert (older / "git/HEAD").read_bytes() == (repo / ".git/HEAD").read_bytes()
+    checks = verify(env)["checks"]
+    assert checks[f"K held {first}"]["repositories"] == 1 and checks[f"K held {first}"]["fsck"] == "ok"
+
+    moving = False
+    recovered, group = git_copy(env, 3 * day)
+    assert group["mode"] == "full" and recovered != newest
+    assert ob.status_report(env.cfg)["state"] == "ok"
 
 
 def test_git_verify_runs_fsck_even_if_the_archive_checksum_matches(gitenv):
