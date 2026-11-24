@@ -1229,6 +1229,14 @@ exactly the programs held now). Ordinary quick-program age holds and small recor
 to the owning Conductor in one steer: `oc.sh archive_schedule --repair "[ap:X]" | oc.sh steer "[ap:X]" --asks --file -`
 (what is wrong, where, the repair, and the read-only check `oc.sh archive_daily --program "[ap:X]"`); an owner
 the host cannot reach needs a successor Conductor first. The next daily run reads the repaired records again.
+
+**Do a program's records parse?** `oc.sh records_check "[ap:PROG]"` (read-only; `--note HANDLE` adds a note,
+`--json`) checks every YAML block of the root note (program_interface, policy/quick_state) and of its live
+ConductorState, and prints every error with its note line, its cause and the exact repair as unique old → new
+text for one targeted `node.edit`. A parser stops at its first error, so the check applies each known repair in
+memory (an invalid `\` escape in double quotes, an apostrophe in single quotes) and parses again, listing every
+line the same round must fix. Exit 0 parses, 1 errors, 2 unreadable. The daily's parse holds use it, and the
+repair instruction names it.
 If delivery cannot be confirmed, the notice waits in `daily/schedule/notices/`: the next Manager runs
 `oc.sh archive_schedule --pending` at startup and uses `--ack YYYY-MM-DD` after reading it. Do not reintroduce a
 check-in run.

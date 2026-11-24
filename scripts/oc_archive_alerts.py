@@ -27,8 +27,10 @@ STANDING_SECONDS = 20 * 3600     # a hold first seen at yesterday's slot counts 
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 SLOT_GRACE = timedelta(hours=3)  # a slot not claimed this long after 19:00 UTC was missed
 UNIT = "oc-archive-daily"
-ERROR_HOLDS = ("ConductorState", "no ConductorState", "quick program records", "keep handles that do not resolve",
-               "parent-pointer cycle")
+# Real record errors only: a missing ConductorState (or keep list) is a record hold, and a quick program is never
+# planned as a full one, so it can never show as a ConductorState failure.
+ERROR_HOLDS = ("ConductorState [", "ConductorState does not parse", "quick program records",
+               "keep handles that do not resolve", "parent-pointer cycle")
 FENCE = re.compile(r"```(?:yaml|yml)?\s*\n(.*?)```", re.S)
 AP_SHAPE = re.compile(r"[A-Za-z0-9]{6}")
 UUID_SHAPE = re.compile(r"[a-f0-9]{8,32}", re.I)
@@ -41,61 +43,11 @@ def mib(n):
 
 
 def yaml_errors(note, key):
-    """Each fenced YAML block holding `key:` that does not parse, as 'problem at note line N (line text…)'."""
-    import yaml
-    errors = []
-    for match in FENCE.finditer(note or ""):
-        body = match.group(1)
-        if not re.search(rf"^\s*{re.escape(key)}\s*:", body, re.M):
-            continue
-        try:
-            yaml.safe_load(body)
-        except yaml.YAMLError as error:
-            mark = getattr(error, "problem_mark", None)
-            lines = body.splitlines()
-            line = note[:match.start(1)].count("\n") + mark.line + 1 if mark else None
-            text = lines[mark.line].strip()[:60] if mark and mark.line < len(lines) else ""
-            problem = getattr(error, "problem", None) or str(error).splitlines()[0]
-            offset = note[:match.start(1)].count("\n") + 1
-            later = [offset + i for i in _later_errors(lines, mark.line, problem)] if mark else []
-            errors.append(problem + (f" at note line {line}" if line else "") + (f" ({text}…)" if text else "")
-                          + (f"; after that repair the same problem at note line{'s' if len(later) > 1 else ''} "
-                             + ", ".join(map(str, later)) if later else ""))
-    return errors
-
-
-def _simulated_fix(text, problem):
-    """The stated repair applied to one line in memory (never written): None when it is not a known mistake."""
-    if "escape character" in problem:
-        return text.replace("\\", "\\\\")
-    head, sep, value = text.partition(": '")
-    if "found '<scalar>'" in problem and sep and value.rstrip().endswith("'"):
-        body = value.rstrip()[:-1]
-        return head + sep + body.replace("''", "'").replace("'", "''") + "'"
-    return None
-
-
-def _later_errors(lines, first, problem, rounds=10):
-    """Exact further error lines (0-based): repeat the stated repair in memory and re-parse, so one round of edits
-    can fix every line the parser would stop at, never a pattern guess."""
-    import yaml
-    lines, found, at = list(lines), [], first
-    for _ in range(rounds):
-        fixed = _simulated_fix(lines[at], problem)
-        if fixed is None or fixed == lines[at]:
-            break
-        lines[at] = fixed
-        try:
-            yaml.safe_load("\n".join(lines))
-            break
-        except yaml.YAMLError as error:
-            mark = getattr(error, "problem_mark", None)
-            nxt = getattr(error, "problem", None) or ""
-            if mark is None or mark.line == at or nxt != problem:
-                break
-            found.append(mark.line)
-            at = mark.line
-    return found
+    """The blocks holding `key:` that do not parse, as one line: the first problem with its note line, then every
+    further line the same repair round must fix (oc_records_check, the one parse helper)."""
+    import oc_records_check as records
+    text = records.summary(records.check_note(note, keys=[key]))
+    return [text] if text else []
 
 
 def quick_records_error(interface, root_note):
@@ -232,19 +184,6 @@ def owner_short(owner):
     return f"owner {owner['conductor']} · {state}"
 
 
-def cause_hint(problem):
-    """(cause, the concrete repair) for a YAML problem text."""
-    if "unknown escape character" in problem:
-        return ("a backslash inside a double-quoted value (a Windows path, \\w, \\) …)",
-                "write each backslash twice (\\\\), or put that value in single quotes")
-    if "found '<scalar>'" in problem or "block end" in problem:
-        return ("text goes on after a quoted value has ended: usually an apostrophe inside a single-quoted value",
-                "write that apostrophe twice ('') inside the value, or put the value in double quotes")
-    if "mapping values are not allowed" in problem:
-        return ("a ': ' inside an unquoted value", "put that value in quotes")
-    return ("malformed YAML", "correct that line so the block parses")
-
-
 def repair_text(row):
     """The ready-to-send instruction for the program's own Conductor: what is wrong, where, the repair, the check."""
     holds = row.get("holds") or []
@@ -254,10 +193,9 @@ def repair_text(row):
     for hold in holds:
         lines.append(f"What is wrong: {hold}.")
         if "not parse" in hold:
-            cause, fix = cause_hint(hold)
-            where = "the root note's policy/quick_state block" if hold.startswith("quick program") else "that note"
-            lines.append(f"Cause: {cause}. Repair: one targeted edit of {where}, at the line named: {fix}. "
-                         "Change nothing else.")
+            lines.append(f'Repair: run oc.sh records_check "{program}" (read-only). It prints every error with its '
+                         "note line and the exact replacement text; make each as one targeted node.edit (search → "
+                         "replace), change nothing else, and run it again until it says the records parse.")
         elif "do not resolve" in hold:
             lines.append("Repair: in ConductorState keep_writable, correct each handle named (or remove the entry): "
                          "no node carries it, so the daily cannot place it.")
@@ -284,15 +222,13 @@ def clears(row):
     text = " ".join(row.get("holds") or ()) or row.get("error") or ""
     if row.get("outcome") == "error":
         return "read the receipt; the next slot retries"
-    if text.startswith("quick program records"):
-        return "its Conductor repairs the root note's quick_state YAML"
     if "not parse" in text:
-        return "its Conductor repairs that YAML line"
+        return f'its Conductor makes the repairs oc.sh records_check "{row.get("program")}" prints'
     if "do not resolve" in text:
         return "its Conductor corrects those keep_writable entries"
     if "read from history" in text:
         return "its Conductor records a live keep_writable"
-    if "no keep list" in text:
+    if "no keep list" in text or "no ConductorState" in text:
         return "its Conductor records keep_writable; finished: archive_cut --finished, or it leaves with its session"
     return "see the receipt"
 

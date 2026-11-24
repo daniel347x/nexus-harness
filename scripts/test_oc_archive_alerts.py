@@ -1,4 +1,5 @@
 """Fixture tests for the daily archive's hold reasons, sizes, alert classes and health status. No live calls."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -110,7 +111,7 @@ def test_classes_summary_and_issue_lines():
     assert [r["program"] for r in alerts.held_rows(report)] == ["[ap:ERR001]", "[ap:FAIL01]", "[ap:REC001]"]
     assert alerts.held_summary(report) == "held 37.0 MiB in 3 programs (2 need a fix)"
     line = alerts.program_issue(rows[0])
-    assert "[ap:ERR001] · 13.0 MiB · ConductorState" in line and "repairs that YAML line" in line
+    assert "[ap:ERR001] · 13.0 MiB · ConductorState" in line and "records_check" in line
 
 
 def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
@@ -220,12 +221,12 @@ def test_repair_text_is_a_ready_to_send_instruction_for_the_owning_conductor():
         "ConductorState [ap:VMBC0W] does not parse: expected <block end>, but found '<scalar>' at note line 71 (x…)",
         "no keep list recorded (keep_writable absent or null)"])
     text = alerts.repair_text(held)
-    assert "[ap:VMBC0W]" in text and "note line 71" in text and "write that apostrophe twice ('')" in text
+    assert "[ap:VMBC0W]" in text and "note line 71" in text and 'oc.sh records_check "[ap:6MU3WV]"' in text
     assert "record keep_writable" in text and 'oc.sh archive_daily --program "[ap:6MU3WV]"' in text
     quick = alerts.repair_text(row("[ap:XBGJFE]", size=MIB // 4, holds=[
         "quick program records do not parse (root note policy/quick_state: found unknown escape character 'w' "
         "at note line 53 (record: …))"]))
-    assert "root note's policy/quick_state block" in quick and "backslash twice" in quick
+    assert 'oc.sh records_check "[ap:XBGJFE]"' in quick and "exact replacement text" in quick
 
 
 def test_show_repair_reads_the_newest_receipt_that_planned_the_program(tmp_path, capsys):
@@ -249,3 +250,39 @@ def test_the_notice_carries_the_one_steer_relay_command(tmp_path):
               "issues": ["Backup build [ap:XBGJFE] · 0.3 MiB · quick program records do not parse → repair"]}
     text = schedule.notice_text(notice, tmp_path / "n.json")
     assert schedule.RELAY.format(handle="[ap:X]") in text and len(text) < oc_steer.MANAGER_CAP
+
+
+def test_a_missing_conductor_state_is_a_record_hold_never_a_parse_failure():
+    missing = row("[ap:FULL01]", holds=["no ConductorState record under the root",
+                                        "no keep list recorded (keep_writable absent or null)"], size=5 * MIB)
+    broken = row("[ap:FULL02]", holds=["ConductorState [ap:S] does not parse: x at note line 3"], size=MIB)
+    assert alerts.hold_class(missing) == "record" and alerts.hold_class(broken) == "error"
+    assert schedule.report_issues({"apply": True, "archives": [], "programs": [missing]}) == []
+
+
+class SizeOnlyWorkflowy:
+    """one_program's only Workflowy call after the read is the size read."""
+
+    async def call(self, family, verb, params):
+        assert (family, verb) == ("node", "ancestors")
+        return json.dumps({"rows": [{"metrics": {"subtree_bytes": 1234}}]})
+
+
+@pytest.mark.parametrize("policy, outcome", [("profile: quick\n  job: x", "quick"), (None, "held")])
+def test_one_program_reads_a_healthy_quick_program_as_quick_never_as_a_state_failure(monkeypatch, policy, outcome):
+    note = "```yaml\nprogram_interface:\n  seed:\n    kind: quick\n```\n" + (
+        f"```yaml\npolicy:\n  {policy}\n\nquick_state:\n  state: running\n```\n" if policy else
+        '```yaml\npolicy:\n  profile: quick\n\nquick_state:\n  record: "C:\\work"\n```\n')
+    root = {"id": "root", "uuid": "root", "name": "[ap:QUICK1] ⚡ QUICK PROGRAM · X", "note": note}
+
+    async def read_program(wf, program):
+        return root, {"id": "parent"}, [], {"seed": {"kind": "quick"}, "sessions": []}, None
+
+    monkeypatch.setattr(daily.cut, "read_program", read_program)
+    monkeypatch.setattr(daily.cut, "plan_cut", lambda *a, **k: pytest.fail("a quick program is never planned"))
+    args = type("Args", (), {"min_mib": 1.0, "apply": False})()
+    result = asyncio.run(daily.one_program(SizeOnlyWorkflowy(), "[ap:QUICK1]", args))
+    assert result["outcome"] == outcome and result["tree_bytes"] == 1234
+    assert not any("ConductorState" in h for h in result.get("holds") or [])
+    if outcome == "held":
+        assert result["holds"][0].startswith("quick program records do not parse") and alerts.hold_class(result) == "error"
