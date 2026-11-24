@@ -18,15 +18,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from replay_box.common import (HOME, KIT, LIVE_REPO, REPO, REPOS, RUNS, WORKTREE_BRANCH, WORKTREE_NAME, private_dir,
-                               read_json, write_json, write_private)
+from replay_box.common import (BOX_BEARER, HOME, KIT, LIVE_REPO, REPO, REPOS, RUNS, WORKTREE_BRANCH, WORKTREE_NAME,
+                               private_dir, read_json, write_json, write_private)
 
 AGENT_HOME = Path("/home/daniel347x")
 WORKTREES = REPOS / "oc-worktrees"
 SCRATCH_AGENT = REPOS / "oc-scratch"
 QUICK_WORKER = REPOS / "quick-worker"
 NEXUS_VENV = REPOS / "workflowy-nexus-mcp-tools/.venv-wsl"
-ORIGIN_IN_BOX = Path("/var/replay-origin.git")
+ORIGIN_IN_BOX = Path("/srv/git/opencode-companion.git")   # the box remote; a neutral path (push output shows it)
 BROKER_TOKEN = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token")
 GITHUB = "https://github.com/daniel347x/nexus-harness.git"
 # read-only from the live home, as the original saw them. ~/.local/bin's node, npm, npx and ssh-mcp are links into the
@@ -111,7 +111,7 @@ def prepare(name: str, *, claude: bool = False) -> Run:
     git(*gd, "push", "-q", str(run.origin), "refs/remotes/origin/*:refs/heads/*")
     private_dir(run.worktrees)
     shutil.copytree(KIT / "files/oc-scratch", run.scratch)
-    write_private(run.token, "replay-box-no-daemon\n")
+    write_private(run.token, BOX_BEARER + "\n")
     private_dir(run.out)
     write_json(run.out / "prepared.json", {"run": name, "claude": claude, "main": git(*gd, "rev-parse", "HEAD").strip()})
     return run
@@ -147,7 +147,7 @@ def agent_env() -> dict[str, str]:
     """The live service's environment (secrets dummied, Windows interop dropped), as the agent's tools see it."""
     env = dict(read_json(KIT / "env/service-env.json"))
     env.update(HOME=str(AGENT_HOME), USER="daniel347x", LOGNAME="daniel347x", XDG_RUNTIME_DIR="/run/user/1000",
-               SHELL="/bin/bash")
+               SHELL="/bin/bash", WORKFLOWY_MCP_BEARER=BOX_BEARER)
     return env
 
 

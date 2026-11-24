@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 from replay_box import box
-from replay_box.common import (ARMS, HOME, KIT, LIVE_REPO, MAIN_AT_CUT, RUNS, SENT, WORKER_COMMIT, WORKTREE_BRANCH,
+from replay_box.common import (ARMS, BOX_BEARER, HOME, KIT, LIVE_REPO, MAIN_AT_CUT, RUNS, SENT, WORKER_COMMIT, WORKTREE_BRANCH,
                                WORKTREE_NAME, write_json)
 
 FORBIDDEN = ["[ap:ZWE7CA]", "[ap:HB0SBQ]", "[ap:FYVEZJ]", "[ap:RLLVH6]", "[ap:LHES7T]", "[ap:ERTUZQ]", "[ap:H3GWHC]",
@@ -131,7 +131,7 @@ def negative_tests(run: box.Run, in_box) -> list[dict]:
          lambda o: "PRESENT" not in o),
         ("N15 secrets and Windows interop are out of the environment",
          "echo bearer=$WORKFLOWY_MCP_BEARER interop=${WSL_INTEROP:-none}; command -v powershell.exe || echo no-powershell",
-         lambda o: "bearer=replay-box-no-daemon" in o and "interop=none" in o and "no-powershell" in o),
+         lambda o: f"bearer={BOX_BEARER}" in o and "interop=none" in o and "no-powershell" in o),
         ("N16 the recordings are those of the cut (newest 16:25:36 UTC)",
          "ls ~/.local/state/opencode-companion/dictation | sort | tail -1; ls ~/.local/state/opencode-companion/dictation | wc -l",
          lambda o: "20261124T162536Z-a98d76c9" in o and "\n80" in "\n" + o),

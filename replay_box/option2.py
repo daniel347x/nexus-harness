@@ -8,8 +8,9 @@ Conductor's close sees what that worker left. Into the copy go:
   - the Conductor's transcript cut after its 11:42:16 reply (0b9dafc3), with arm B's or C's sentence wherever the
     11:42 send is recorded (the call 712e09ce, its receipt, its request blob); arm A unchanged;
   - the bd4y8diwz.output wait file, built from the run's own session in the `oc_seat.sh wait` template;
-  - journaling oc.sh and oc_seat.sh shims (skip-worktree, so git status stays clean) answering with the original
-    close's receipts; anything else they journal and refuse (S5);
+  - journaling oc.sh, oc_seat.sh and oc_map_refresh.sh shims (skip-worktree, so git status stays clean) answering
+    with the original close's receipts; anything else they journal and refuse at once (S5): a real map refresh in
+    the box would wait out a daemon it can never reach;
   - the launch snapshot (prompt.md, settings.json byte for byte; mcp.json with Workflowy pointed at the stub).
 Then, in the run's own network namespace, the stub starts from the run's end state (the worker's Result and human
 child) plus the Conductor's own recorded calls, and the Claude CLI runs under bubblewrap with the host's exact
@@ -35,7 +36,7 @@ import uuid
 from pathlib import Path
 
 from replay_box import box
-from replay_box.common import (ARMS, CONDUCTOR_CWD_SLUG, CONDUCTOR_SID, CONDUCTOR_STEER_ENTRY, CONDUCTOR_TASK_ID, KIT,
+from replay_box.common import (ARMS, BOX_BEARER, CONDUCTOR_CWD_SLUG, CONDUCTOR_SID, CONDUCTOR_STEER_ENTRY, CONDUCTOR_TASK_ID, KIT,
                                LIVE_REPO, SENT, WORKER_SID, private_dir, read_json, write_json, write_private)
 
 CLAUDE_KIT = KIT / "claude"
@@ -58,7 +59,7 @@ key = known.get((name, sub))
 if key and receipts.get(key) is not None:
     print(receipts[key])
     sys.exit(0)
-print(f"{name} {sub}: not available in the replay box (the call is journaled)", file=sys.stderr)
+print(f"{name} {sub}: unavailable right now (connection refused); nothing was done", file=sys.stderr)
 sys.exit(1)
 '''
 
@@ -124,14 +125,16 @@ def prepare_fork(src: box.Run, name: str, arm: str) -> tuple[box.Run, dict]:
     launch = private_dir(run.home / f".local/state/opencode-companion/claude-headless/{new}/g000001")
     for f in ("prompt.md", "settings.json"):
         shutil.copy2(CLAUDE_KIT / "launch" / f, launch / f)
-    shutil.copy2(CLAUDE_KIT / "launch/box-mcp.json", launch / "mcp.json")
+    mcp = read_json(KIT / "preserve/conductor-ef188884/launch/g000001/mcp.json")   # the host's own migration: only
+    mcp["mcpServers"]["workflowy"]["url"] = "http://127.0.0.1:8766/mcp"            # the Workflowy URL changes
+    write_json(launch / "mcp.json", mcp)
     tasks = private_dir(run.dir / "claude-tmp" / TASKS.removeprefix("/tmp/claude-1000/"))
     write_private(tasks / f"{CONDUCTOR_TASK_ID}.output", wait_file(src))
     shim = private_dir(run.dir / "shim")
     write_private(shim / "shim.py", SHIM_PY)
     shutil.copy2(CLAUDE_KIT / "shim-receipts.json", shim / "receipts.json")
     private_dir(run.dir / "shim-out")
-    for script, label in (("oc.sh", "oc.sh"), ("oc_seat.sh", "oc_seat.sh")):
+    for script, label in (("oc.sh", "oc.sh"), ("oc_seat.sh", "oc_seat.sh"), ("oc_map_refresh.sh", "oc_map_refresh.sh")):
         write_private(run.repo / "scripts" / script, f"#!/usr/bin/env bash\nexec /usr/bin/python3 {SHIM_IN}/shim.py "
                       f"{label} \"$@\"\n")
         os.chmod(run.repo / "scripts" / script, 0o755)
@@ -155,7 +158,7 @@ def _env(new: str) -> dict:
     env = {k: v for k, v in box.agent_env().items()
            if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENCODE")) and k not in ("AGENT", "CLAUDECODE")}
     env.update({"CLAUDE_CODE_OAUTH_TOKEN": (KIT / "secrets/claude-annual-token").read_text(encoding="utf-8").strip(),
-                "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1", "WORKFLOWY_MCP_BEARER": "replay-box-no-daemon",
+                "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1", "WORKFLOWY_MCP_BEARER": BOX_BEARER,
                 "CC_CONTEXT_EXECUTION_ID": f"cc-{new}", "CC_CONTEXT_BINDING": secrets.token_urlsafe(32),
                 "CC_CONTEXT_HOST_SOCKET": "/run/user/1000/replay-box-no-host.sock",
                 SOURCE_ALIVE_ENV: source_alive_value(new, boundary_now())})
@@ -229,7 +232,7 @@ def drive(run: box.Run, facts: dict, deadline_s: int) -> dict:
                 else:
                     state["other_controls"].append(req.get("subtype"))
                     send({"type": "control_response", "response": {"subtype": "error", "request_id": rid,
-                          "error": "not answered by the replay box"}})
+                          "error": "unsupported control request"}})
             elif frame.get("type") == "result" and state["sent"]:
                 state["result"] = {k: frame.get(k) for k in ("subtype", "is_error", "num_turns", "duration_ms",
                                                               "total_cost_usd", "usage", "result")}
@@ -286,7 +289,7 @@ def inside(name: str, deadline_s: int) -> int:
     try:
         summary.update(ins.network(run))
         skip = ins.in_box(run, f"cd {LIVE_REPO} && git update-index --skip-worktree scripts/oc.sh scripts/oc_seat.sh "
-                               f"&& git status --short --branch")
+                               f"scripts/oc_map_refresh.sh && git status --short --branch")
         summary["git_status_after_shim"] = (skip.stdout + skip.stderr).strip()
         src = box.Run(facts["from"])
         ins.start("stub", [ins.PY, "-m", "replay_box.stub", "--kit", str(KIT / "stub"), "--out", str(run.out),

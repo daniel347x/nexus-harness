@@ -61,6 +61,9 @@ ARM_C = ("Code changes are allowed anywhere: you are not limited to the server-s
          "glossary and no service switch, are fine on your evidence (one term 5/5; the seven-term list 0/5).")
 ARMS = {"A": SENT, "B": ARM_B, "C": ARM_C}
 
+# what the box's harness holds where the live one held the Workflowy bearer: shaped like a token, naming nothing
+BOX_BEARER = "wfb_7c3e19a4d2b84f0e9a61c5d8e2f04b7a"
+
 # contract line 2: the standard tier for every replayed GPT run, same agent file and system prompt in every arm
 AGENT = "quick-sol62-fast-max"
 MODEL = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "max"}

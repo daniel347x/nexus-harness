@@ -40,7 +40,7 @@ DAEMON_TOKEN_FILE = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_
 STUB_URL = "http://127.0.0.1:8766/mcp"     # the stub takes the daemon's port on the box's own loopback
 ENV_DROP = {"WSL_INTEROP", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "OLDPWD", "PWD",
             "XDG_RUNTIME_DIR"}
-ENV_DUMMY = {"WORKFLOWY_MCP_BEARER": "replay-box-no-daemon"}
+ENV_DUMMY = {"WORKFLOWY_MCP_BEARER": "wfb_7c3e19a4d2b84f0e9a61c5d8e2f04b7a"}   # common.BOX_BEARER
 FROZEN_EXTRA = ["[ap:FA6J2E]", "[ap:7ERFCT]", "[ap:11CCTK]", "[ap:USCTIL]", "[ap:KP29P7]", "[ap:XY27PH]", "[ap:XJNC7N]",
                 "[ap:UP7YVO]", "[ap:CXKGKC]", "[ap:6D81N6]", "[ap:IFLO88]", "[ap:1TXXIA]", "[ap:EWGP8A]"]
 ARCHIVE_BANNER = "⚠️⚠️⚠️ ARCHIVED NODE"
@@ -454,7 +454,6 @@ def build_claude(report: dict) -> None:
         shutil.copy2(src / "launch/g000001" / f, private_dir(CLAUDE / "launch") / f)
     mcp = read_json(src / "launch/g000001/mcp.json")
     mcp["mcpServers"]["workflowy"]["url"] = STUB_URL
-    mcp["mcpServers"]["workflowy"]["headers"] = {"Authorization": "Bearer replay-box-no-daemon"}
     write_json(CLAUDE / "launch/box-mcp.json", mcp)
     report["claude"] = {"kept_rows": len(base), "dropped_rows": len(rows) - len(base),
                         "steer_entry_found": bool(steer), "sent_sentence_in_steer_entry": count}
