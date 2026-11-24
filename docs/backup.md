@@ -17,11 +17,15 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh bac
 | C | Claude transcripts (`~/.claude/projects`) and the host's run folders | files changed since the base | whole |
 | D | History's database (`archive.sqlite3`) | only when it changed | whole |
 
-Still to come (plan §7.11): History's own 15-minute capture, the usage and host databases every 6 hours, the Windows
-items and the daily copy into the Manager Library, and `verify`.
+Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
+daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
+only that file). Still to come (plan §7.11): History's own 15-minute capture, the Windows items and the daily copy
+into the Manager Library, and `verify`.
 
 A database is copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage` (Linux disk), checked
-with `quick_check`, then compressed: never a raw copy of a live `.db`, `-wal` or `-shm`. Symlinks are stored as
+with `quick_check`, then compressed (a big one by parallel workers, into one gzip file `gunzip` reads as usual): never
+a raw copy of a live `.db`, `-wal` or `-shm`. A copy the Linux disk cannot hold (the database, its WAL and 8 GB to
+spare) is refused, and that is a failure at once. Symlinks are stored as
 symlinks, never followed. `~/.claude.json` and the other files rewritten whole must parse, else one retry, else the
 last good copy is packed (twice in a row is a failure).
 
@@ -29,16 +33,21 @@ last good copy is packed (twice in a row is a failure).
 
 `E:\WSL-Backup\snapshots\YYYYMMDDTHHMMZ-15m|daily\`: one folder per run, each a restore point with its base: `A.tar.gz`,
 `B.sqlite3.gz`, `C.tar.gz` (or `C-0…7.tar.gz` in a base) with `C-manifest.json.gz`, `D.sqlite3.gz` when it changed,
-and `receipt.json` (bytes, files, seconds and the checksum of every file, anything skipped and why).
+and `receipt.json` (bytes, files, seconds and the checksum of every file, anything skipped and why). A 6-hour run
+writes `YYYYMMDDTHHMMZ-6h-usage\E.sqlite3.gz` and `…-6h-host\F.sqlite3.gz`, each with its receipt.
 `receipts\` holds `last-run.json`, `last-success.json`, `last-failure.json`, `runs.jsonl` (rotated at 512 KB) and,
 while an alarm is latched, `ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily,
-8 weekly and 12 monthly, plus any snapshot a kept one depends on (`oc.sh backup prune --dry-run` shows why).
+8 weekly and 12 monthly, plus any snapshot a kept one depends on; E keeps its newest 4 and the first of each of 7
+days, F the same plus the first of each of 4 weeks (`oc.sh backup prune --dry-run` shows why).
 
 ## Schedules and alarms
 
-System units, not user units: `wsl-backup-15m.timer` (every 15 minutes) and `wsl-backup-daily.timer` (05:15), in
-`/etc/systemd/system`, running as `daniel347x` at idle I/O priority. `journalctl -u wsl-backup-15m -u wsl-backup-daily`
-shows one line per run. A run exits 1 when it failed and 3 when an alarm is latched; systemd marks both failed.
+System units, not user units: `wsl-backup-15m.timer` (every 15 minutes), `wsl-backup-6h.timer` and
+`wsl-backup-daily.timer` (05:15), in `/etc/systemd/system`, running as `daniel347x` at idle I/O priority.
+`journalctl -u 'wsl-backup-*'` shows one line per run. A run exits 1 when it failed and 3 when an alarm is latched;
+systemd marks both failed. One lock: a 15-minute run that lands while a 6-hour or daily run works is an expected,
+recorded skip (it fails only after 120 or 60 minutes), and while such a run is marked in `receipts\current-run.json`
+neither `status` nor the watchdog counts the 15-minute copies as stale.
 
 - **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.
