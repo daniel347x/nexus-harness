@@ -5,6 +5,8 @@
 #   bash replay_box/box.sh prove ...                 the box's proofs (negative tests, first-request diff)
 #   bash replay_box/box.sh option1 --arm A --run N   one Option-1 replay (add --dry for a dry run)
 #   bash replay_box/box.sh option2 --from RUN        the chained Option-2 replay of the Conductor's close
+#   bash replay_box/box.sh login                     Dan's one sign-in: the box's own ChatGPT login
+#   bash replay_box/box.sh refresher                 the one refresher of that login (keep it running during runs)
 # It picks a Python that has the MCP SDK (the stub needs it), as scripts/run_tests.sh does.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +26,9 @@ case "$verb" in
     prove) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.prove "$@" ;;
     option1) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.option1 "$@" ;;
     option2) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.option2 "$@" ;;
+    login) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.login "$@" ;;
+    refresher) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.login refresher "$@" ;;
     inside) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.inside "$@" ;;
     stub) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.stub "$@" ;;
-    *) sed -n '2,8p' "$0"; exit 2 ;;
+    *) sed -n '2,10p' "$0"; exit 2 ;;
 esac

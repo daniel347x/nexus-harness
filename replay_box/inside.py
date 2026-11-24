@@ -102,8 +102,10 @@ def start_services(run: box.Run, *, capture_only: bool) -> OpenCodeAPI:
                    json.dumps(run.path_map())], run)
     penv = os.environ.copy()
     penv["XDG_STATE_HOME"] = str(run.out / "proxy-state")
+    bearer = KIT / "secrets/box-chatgpt-access"
     start("proxy", [PY, "-m", "replay_box.proxy_run", "--proxy-dir", str(KIT / "proxy"), "--capture",
-                    str(run.out / "requests"), *(["--capture-only"] if capture_only else [])], run, penv)
+                    str(run.out / "requests"), *(["--capture-only"] if capture_only else []),
+                    *(["--bearer-file", str(bearer)] if bearer.exists() else [])], run, penv)
     wait_port(8766)
     wait_port(4097)
     start("opencode", box.bwrap(run, [str(box.AGENT_HOME / ".opencode/bin/opencode"), "serve", "--service"],
@@ -119,8 +121,22 @@ def start_services(run: box.Run, *, capture_only: bool) -> OpenCodeAPI:
     raise RuntimeError("the box's OpenCode did not answer /api/agent")
 
 
+def box_credentials() -> list[dict]:
+    """The box's one model credential. With the box's own ChatGPT grant (replay_box/login.py): a copy whose refresh
+    is blocked and whose expiry is far off, so this OpenCode never refreshes; the proxy sends the refresher's current
+    token. Without it, the kit's earlier copy (capture mode makes no model call)."""
+    grant = KIT / "secrets/box-chatgpt.json"
+    if not grant.exists():
+        return read_json(KIT / "secrets/opencode-credentials.json")
+    g = read_json(grant)
+    value = {k: v for k, v in g.items() if k not in ("refreshed_at", "source", "credential_id", "label")}
+    value.update(refresh="replay-box-refresh-blocked", expires=int((time.time() + 30 * 86400) * 1000))
+    return [{"id": g.get("credential_id") or "cred_replaybox", "integrationID": "openai",
+             "label": g.get("label") or "replay box", "value": value}]
+
+
 def import_all(run: box.Run, api: OpenCodeAPI) -> str:
-    for c in read_json(KIT / "secrets/opencode-credentials.json"):
+    for c in box_credentials():
         code, r = api.call("POST", "/api/credential", {"id": c["id"], "integrationID": c["integrationID"],
                                                         "label": c["label"], "value": c["value"], "activate": True})
         if code >= 400 and code != 409:
