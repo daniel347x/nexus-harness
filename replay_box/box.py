@@ -29,7 +29,11 @@ NEXUS_VENV = REPOS / "workflowy-nexus-mcp-tools/.venv-wsl"
 ORIGIN_IN_BOX = Path("/var/replay-origin.git")
 BROKER_TOKEN = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token")
 GITHUB = "https://github.com/daniel347x/nexus-harness.git"
-RO_HOME = [".opencode/bin", ".local/bin", ".local/share/claude/versions", ".cache/ms-playwright"]
+# read-only from the live home, as the original saw them. ~/.local/bin's node, npm, npx and ssh-mcp are links into the
+# node install: without it they dangle, and the ssh-gpu1 MCP cannot start (its tools would be missing from every
+# request). ssh-mcp reads its key only when a tool first connects; the key's folder is absent and nft rejects the host.
+RO_HOME = [".opencode/bin", ".local/bin", ".local/node-v24.20.0-linux-x64", ".local/share/claude/versions",
+           ".cache/ms-playwright"]
 DNS = "10.255.255.254"
 DENY_HOSTS = ["198.51.100.242", "192.0.2.153"]   # Dan's A100 (the ssh-gpu1 MCP) and his Gitea: his own services
 NFT_RULES = f"""

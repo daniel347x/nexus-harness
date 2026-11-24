@@ -1,6 +1,6 @@
 """Step c: build the replay kit from the preserved copies (`preserve`) and read-only reads of live sources.
 
-    bash replay_box/box.sh kit build [--only session,repo,files,home,secrets,stub,claude]
+    bash replay_box/box.sh kit build [--only session,repo,dictation,files,home,secrets,stub,claude,reference]
     bash replay_box/box.sh kit check
 
 Every live read here is read-only: git reads of the primary checkout, GETs on the live OpenCode, tools/list and
@@ -24,13 +24,15 @@ from pathlib import Path
 
 from replay_box.common import (ARMS, CLAUDE_PROJECTS, CONDUCTOR_KEEP_LAST, CONDUCTOR_SID, CONDUCTOR_STEER_ENTRY,
                                CUT_LAST_KEPT, CUT_STEER, CUT_UTC, HOME, KIT, LIVE_REPO, MAIN_AT_CUT, PRESERVE, REPOS,
-                               SENT, STUDY_SCRATCH, WORKER_COMMIT, OpenCodeAPI, arm_text, private_dir, read_json,
-                               sha256_file, write_json, write_private)
+                               SENT, STUDY_SCRATCH, WORKER_COMMIT, WORKER_SID, OpenCodeAPI, arm_text, private_dir,
+                               read_json, sha256_file, write_json, write_private)
 
 CUT_EPOCH = int(CUT_UTC.timestamp())
 CUT_ISO = CUT_UTC.strftime("%Y-%m-%dT%H:%M:%SZ")
-SESSION, FILES, HOMEKIT, SECRETS, STUB, CLAUDE, ENV = (KIT / n for n in
-                                                       ("session", "files", "home", "secrets", "stub", "claude", "env"))
+SESSION, FILES, HOMEKIT, SECRETS, STUB, CLAUDE, ENV, REFERENCE = (
+    KIT / n for n in ("session", "files", "home", "secrets", "stub", "claude", "env", "reference"))
+USAGE_TAP = HOME / ".local/state/opencode-companion/openai-usage.jsonl"
+FIRST_POST_CUT_RESPONSE = "resp_06ccca942a2995af016b05be72d84487d1b1501722da5df61c"   # worker #55, 16:42:19.552 UTC
 ORIGIN = KIT / "origin.git"
 REPORT = KIT / "kit-report.json"
 DAEMON_URL = "http://172.18.176.1:8766/mcp"
@@ -460,8 +462,33 @@ def build_claude(report: dict) -> None:
         raise RuntimeError("the sent sentence is not exactly once in the Conductor's steer entry")
 
 
+# --- reference (the original's own request facts) ---------------------------------------------------------------
+def build_reference(report: dict) -> None:
+    """The study worker's rows of the live OpenAI usage tap (read-only): the proxy's facts of each original request,
+    computed on its pre-transform body (tools fingerprint, item count, bytes, usage). The first post-cut row is what
+    the first-request proof compares the box's first request with; the rows carry no credential."""
+    rows = []
+    for line in USAGE_TAP.read_text(encoding="utf-8").splitlines():
+        if WORKER_SID not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("session") == WORKER_SID:
+            rows.append(row)
+    first = next(r for r in rows if r.get("response_id") == FIRST_POST_CUT_RESPONSE)
+    write_json(REFERENCE / "worker-usage-tap.json", rows)
+    write_json(REFERENCE / "first-post-cut-request.json", first)
+    report["reference"] = {"usage_rows": len(rows), "first_post_cut": {
+        **{k: first.get(k) for k in ("time", "request_model", "service_tier", "input_items", "request_bytes")},
+        "tool_count": first["prefix"]["tool_count"], "tools_fingerprint": first["prefix"]["tools"],
+        "input_tokens": first["usage"]["input_tokens"], "cached_tokens": first["usage"]["cached_tokens"]}}
+
+
 STEPS = {"session": build_session, "repo": build_repo, "dictation": build_dictation_at_cut, "files": build_files,
-         "home": build_home, "secrets": build_secrets, "stub": build_stub, "claude": build_claude}
+         "home": build_home, "secrets": build_secrets, "stub": build_stub, "claude": build_claude,
+         "reference": build_reference}
 
 
 # @beacon[

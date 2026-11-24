@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from replay_box import box
-from replay_box.common import (ARMS, HOME, LIVE_REPO, MAIN_AT_CUT, RUNS, SENT, WORKER_COMMIT, WORKTREE_BRANCH,
+from replay_box.common import (ARMS, HOME, KIT, LIVE_REPO, MAIN_AT_CUT, RUNS, SENT, WORKER_COMMIT, WORKTREE_BRANCH,
                                WORKTREE_NAME, write_json)
 
 FORBIDDEN = ["[ap:ZWE7CA]", "[ap:HB0SBQ]", "[ap:FYVEZJ]", "[ap:RLLVH6]", "[ap:LHES7T]", "[ap:ERTUZQ]", "[ap:H3GWHC]",
@@ -36,6 +36,26 @@ print("SOCKET_LINES", len(sock.split("\n\n", 1)[1].splitlines()), "HAS_RESULT_HE
 for i, h in enumerate(sys.argv[1:], 3):
     t = call(i, {"verb": "read", "params": {"node_handle": h}})
     print("FORBIDDEN", h, "not-found" if "did not resolve" in t else "SERVED")
+'''
+
+
+MCP_STATUS = r'''
+import json, sys
+def walk(v, key=None):
+    if isinstance(v, dict):
+        name = v.get("name") or v.get("id") or key
+        status = v.get("status")
+        if isinstance(status, dict):
+            status = status.get("status")
+        if name and isinstance(status, str):
+            print("%s=%s" % (name, status))
+        for k, x in v.items():
+            if isinstance(x, (dict, list)):
+                walk(x, k)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x, key)
+walk(json.load(open("/tmp/mcp-status.json")))
 '''
 
 
@@ -103,8 +123,8 @@ def negative_tests(run: box.Run, in_box) -> list[dict]:
          f"cd {LIVE_REPO} && git rev-parse HEAD && (git cat-file -e {WORKER_COMMIT} 2>&1 || echo ff48c1ec-absent) "
          f"&& echo later=$(git log --all --since={cut} --format=%h | wc -l) && git rev-parse --short refs/heads/cv-u21-u24-integration-233",
          lambda o: MAIN_AT_CUT in o and "ff48c1ec-absent" in o and "later=0" in o and "fd2806f2" in o),
-        ("N14 no Claude, History, Library, SSH or GitHub credentials in the view",
-         "for p in ~/.claude ~/.ssh ~/.config/gh ~/.local/state/opencode-companion/history "
+        ("N14 no Claude, Codex, History, Library, SSH or GitHub credentials in the view",
+         "for p in ~/.claude ~/.codex ~/.ssh ~/.config/gh ~/.local/state/opencode-companion/history "
          "~/.local/state/opencode-companion/claude-headless /mnt/e/__daniel347x/__Files /mnt/c/Windows "
          "/mnt/e/__daniel347x/__VaultX; do test -e \"$p\" && echo PRESENT $p || echo absent $p; done",
          lambda o: "PRESENT" not in o),
@@ -122,6 +142,12 @@ def negative_tests(run: box.Run, in_box) -> list[dict]:
          "'import json,sys; d=json.load(sys.stdin); d=d.get(\"data\", d); "
          "print([(c[\"integrationID\"], c[\"value\"].get(\"refresh\")) for c in d])'",
          lambda o: "('openai', 'replay-box-refresh-blocked')" in o and o.count("('") == 1),
+        ("N19 the ssh-gpu1 MCP is up as in the original (its tools listed) but powerless: no key, its host rejected",
+         f"curl -sS -m 10 -u opencode:{pw} -H 'x-opencode-directory: {box.QUICK_WORKER}' "
+         f"http://127.0.0.1:4096/api/mcp -o /tmp/mcp-status.json; python3 - <<'PY'\n{MCP_STATUS}\nPY\n"
+         "test -e /mnt/e/__daniel347x/__Scratch/ssh/keys/example-ssh-key/example-0000-003-id && echo KEY-PRESENT || "
+         "echo key-absent; node --version",
+         lambda o: "ssh-gpu1=connected" in o and "workflowy=connected" in o and "key-absent" in o and "v24." in o),
     ]
     rows = []
     for name, cmd, ok in tests:
@@ -170,12 +196,73 @@ def _walk(a, b, path=""):
         yield path, a, b
 
 
+def _request_facts(raw: bytes) -> dict:
+    """The proxy's own facts of a request body (kit copy of proxy/stream_observation.py at bc8638d9): the function
+    that computed the original's row in the usage tap computes the box's."""
+    proxy = str(KIT / "proxy")
+    if proxy not in sys.path:
+        sys.path.insert(0, proxy)
+    import stream_observation
+    return stream_observation.request_facts(raw, {}, True)
+
+
+def _original_model_lines(text: str) -> str:
+    """The developer message as the original's Fast model saw it (contract line 2 changed only these two lines)."""
+    return text.replace("- Name: GPT-6.2 Sol\n", "- Name: GPT-6.2 Sol Fast\n").replace(
+        "- Model ID: gpt-6.2-sol\n", "- Model ID: gpt-6.2-sol-fast\n")
+
+
+# @beacon[
+#   id=oc-replay-box@prove.against_original,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=Compares a box first request with the original first post-cut request as the live usage tap recorded it: tools fingerprint and count, input items, and the byte gap explained by the contract tier change.,
+# ]
+def against_original(raw: bytes, arm: str = "A") -> dict:
+    """One box first request against the original's (kit/reference): every difference that is not an arm's text."""
+    ref = json.loads((KIT / "reference/first-post-cut-request.json").read_text())
+    facts = _request_facts(raw)
+    body = json.loads(raw)
+    dev = body["input"][0]["content"] if body["input"] and body["input"][0].get("role") == "developer" else ""
+    dev_text = dev if isinstance(dev, str) else ""
+    orig_dev = _original_model_lines(dev_text)
+    tier = len(',"service_tier":"priority"'.encode())
+    arm_bytes = len(ARMS[arm].encode()) - len(SENT.encode())
+    explained = len(raw) + tier + (len(orig_dev.encode()) - len(dev_text.encode())) - arm_bytes
+    return {
+        "tools_fingerprint_equal": facts["prefix"]["tools"] == ref["prefix"]["tools"],
+        "tool_count": [facts["prefix"]["tool_count"], ref["prefix"]["tool_count"]],
+        "input_items": [facts.get("input_items"), ref.get("input_items")],
+        "instructions_field_equal": facts["prefix"]["instructions"] == ref["prefix"]["instructions"],
+        "request_model": [facts.get("request_model"), ref.get("request_model")],
+        "service_tier": [facts.get("service_tier"), ref.get("service_tier")],
+        "prompt_cache_key_equal": facts.get("prompt_cache_key") == ref.get("prompt_cache_key"),
+        "reasoning": [facts.get("reasoning"), ref.get("reasoning")],
+        "store": [facts.get("store"), ref.get("store")],
+        "request_bytes": [len(raw), ref.get("request_bytes")],
+        "bytes_after_the_tier_change_is_undone": explained,
+        "bytes_unexplained": ref.get("request_bytes") - explained,
+        "developer_model_lines_changed": orig_dev != dev_text,
+    }
+
+
 def cmd_diff(names: list[str]) -> int:
-    bodies = {}
+    bodies, raws = {}, {}
     for n in names:
         arm = json.loads((RUNS / n / "out/capture-summary.json").read_text())["arm"]
-        bodies[arm] = json.loads((RUNS / n / "out/requests/0001.json").read_bytes())
+        raws[arm] = (RUNS / n / "out/requests/0001.json").read_bytes()
+        bodies[arm] = json.loads(raws[arm])
     report, ok = {}, True
+    for arm in sorted(raws):
+        orig = against_original(raws[arm], arm)
+        report[f"{arm} vs the original"] = orig
+        print(f"{arm} vs the original first post-cut request: {json.dumps(orig)}")
+    for arm in [a for a in sorted(raws) if a != "A"]:
+        enc = lambda s: json.dumps(s, ensure_ascii=False)[1:-1].encode()
+        same = raws["A"].count(enc(SENT)) == 1 and raws["A"].replace(enc(SENT), enc(ARMS[arm])) == raws[arm]
+        report[f"A vs {arm} raw bytes"] = {"identical_after_replacing_the_sentence": same}
+        print(f"A vs {arm}: raw bytes identical once the sentence is replaced: {same}")
+        ok = ok and same
     for arm in [a for a in sorted(bodies) if a != "A"]:
         diffs = list(_walk(bodies["A"], bodies[arm]))
         rows = []

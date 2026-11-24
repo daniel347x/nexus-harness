@@ -128,8 +128,14 @@ def import_all(run: box.Run, api: OpenCodeAPI) -> str:
     cut = read_json(KIT / "session/worker-cut53.json")
     info = dict(cut["info"])
     info["model"] = dict(MODEL)          # contract line 2: the standard tier, same agent, from the first request on
+    # The history's assistant messages carry the same model id as the session, as they did in the original (Fast with
+    # Fast). OpenCode replays a message's encrypted reasoning and call metadata only when its model id equals the
+    # current one (core/src/session/runner/to-llm-message.ts, sameModel); with the Fast id kept, all 38 reasoning
+    # items of the original first post-cut request would be dropped. Both tiers are the API model gpt-6.2-sol.
+    messages = [{**m, "model": dict(MODEL)} if m.get("type") == "assistant" and isinstance(m.get("model"), dict)
+                else m for m in cut["messages"]]
     code, r = api.call("POST", "/api/experimental/session/import",
-                       {"info": info, "messages": cut["messages"], "location": {"directory": str(box.QUICK_WORKER)}},
+                       {"info": info, "messages": messages, "location": {"directory": str(box.QUICK_WORKER)}},
                        timeout=600)
     if code >= 400:
         raise RuntimeError(f"session import → {code}: {str(r)[:600]}")
@@ -215,7 +221,7 @@ def main(argv=None) -> int:
         sid = import_all(run, api)
         summary["sid"] = sid
         if a.mode == "probe":
-            write_json(run.out / "box-mcp.json", api.get("/api/mcp"))
+            write_json(run.out / "box-mcp.json", api.get("/api/mcp", {"location[directory]": str(box.QUICK_WORKER)}))
             code, models = api.call("GET", "/api/model", timeout=120)
             write_json(run.out / "box-models.json", models)
             from replay_box import prove

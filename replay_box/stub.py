@@ -24,6 +24,7 @@ import http.server
 import json
 import random
 import re
+import signal
 import string
 import sys
 import threading
@@ -72,7 +73,7 @@ class Node:
 #   comment=The Workflowy stub: replays the worker pre-cut calls exactly, serves the frozen 11:42 nodes, computes beacon reads from the box files, journals writes, else the daemon own not-found reply.,
 # ]
 class Stub:
-    def __init__(self, kit: Path, out: Path, path_map: list[list[str]]):
+    def __init__(self, kit: Path, out: Path, path_map: list[list[str]], state: dict | None = None):
         load = lambda name: json.loads((kit / name).read_text(encoding="utf-8"))
         self.init, self.tools, self.extra = load("initialize.json"), load("tools.json"), load("extra-methods.json")
         self.describes, self.samples = load("describes.json"), load("notfound-samples.json")
@@ -93,9 +94,29 @@ class Stub:
             for c in sock.children:
                 self.nodes[c].parent = SOCKET
         out.mkdir(parents=True, exist_ok=True)
+        self.out = out
         self.journal = open(out / "stub-journal.jsonl", "a", encoding="utf-8")
         self._symbols = None
         self.session = uuid.uuid4().hex
+        if state is not None:
+            self.load_state(state)
+
+    def load_state(self, state: dict) -> None:
+        """Start from an earlier run's end state (its stub-nodes.json): the chained Option-2 stub serves what the
+        Option-1 worker wrote (its Result in the socket's note, its human child) on top of the frozen snapshot."""
+        for h, e in state.items():
+            n = self.nodes.get(h)
+            if n is None:
+                n = Node(h, e["header"], e["note"], created=e.get("created"), modified=e.get("modified"),
+                         parent=e.get("parent"))
+                if e.get("uuid"):
+                    n.uuid = e["uuid"]
+                self._add(n)
+            n.header, n.note, n.parent = e["header"], e["note"], e.get("parent")
+            n.children = list(e.get("children") or [])
+            n.after_cut = False
+            n.modified = e.get("modified") or n.modified
+            self.dirty.add(h)
 
     # ---- bookkeeping ------------------------------------------------------------------------------------------
     @staticmethod
@@ -183,6 +204,8 @@ class Stub:
         if text is None:
             text, kind = self.not_found(tool, verb, params), "unanswered"
         self.log(tool=tool, verb=verb, params=params, kind=kind, chars=len(text))
+        if kind == "write":
+            self.save()
         return text
 
     # ---- not found --------------------------------------------------------------------------------------------
@@ -577,8 +600,16 @@ class Stub:
 
     def snapshot(self) -> dict:
         """Every node the box changed or created, as it stands (the run's Workflowy output)."""
-        return {h: {"header": n.header, "note": n.note, "parent": n.parent, "children": n.children}
+        return {h: {"header": n.header, "note": n.note, "parent": n.parent, "children": n.children, "uuid": n.uuid,
+                    "created": n.created, "modified": n.modified}
                 for h, n in self.nodes.items() if h in self.dirty}
+
+    def save(self) -> None:
+        """Rewrite out/stub-nodes.json after every write, atomically: the run's Workflowy output survives any stop."""
+        with self.lock:
+            tmp = self.out / "stub-nodes.json.tmp"
+            tmp.write_text(json.dumps(self.snapshot(), ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.out / "stub-nodes.json")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -631,17 +662,20 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8766)
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--ready-file")
+    ap.add_argument("--state", help="an earlier run's stub-nodes.json to start from (the chained Option 2)")
     a = ap.parse_args(argv)
-    stub = Stub(Path(a.kit), Path(a.out), json.loads(a.map))
+    state = json.loads(Path(a.state).read_text(encoding="utf-8")) if a.state else None
+    stub = Stub(Path(a.kit), Path(a.out), json.loads(a.map), state=state)
     Handler.stub = stub
     server = http.server.ThreadingHTTPServer((a.bind, a.port), Handler)
     server.daemon_threads = True
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # so the finally below runs on the supervisor's stop
     if a.ready_file:
         Path(a.ready_file).write_text(str(a.port))
     try:
         server.serve_forever()
     finally:
-        (Path(a.out) / "stub-nodes.json").write_text(json.dumps(stub.snapshot(), ensure_ascii=False, indent=1))
+        stub.save()
     return 0
 
 
