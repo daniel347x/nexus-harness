@@ -1255,6 +1255,33 @@ Hand runs still work. `--apply` takes the same cut lock; a competing apply exits
 to select roots, or pass `--limit N` to bound seals and head exports. The permanent version is Unified archiving
 [ap:ZN65YR].
 
+## Carry forward: archive old Manager Sessions
+
+`bash scripts/oc.sh carry_forward --from ‹one old session Dock, or a container holding only old session Docks›
+--to ‹the current primary's Dock›` prints one plan and writes nothing in Workflowy (one receipt,
+`~/.local/state/opencode-companion/archive/carry/carry-‹UTC›Z-dry.json`). Every program root under `--from` goes on
+one of two lists, with its session, its size and the reason:
+
+- **moves forward** (into one container `📦 Carried forward from … (‹from uuid8›)` created inside `--to`; handles
+  unchanged): a root that is not Finished, that owes Dan or the Manager anything but its seal, has a Keep mark or an
+  owed quick follow-up, whose sessions may be live (the seal's own quiescence check; "can't tell" counts as live),
+  that a Residue line outside its 🧵 session-record lines points at or into, or that cannot be judged; plus every
+  page such a Residue line points at, a tether the Board names, the external keep-list targets of the programs
+  moving forward, and the newest `🔖 curated` checkpoint if it is in the block. `--forward "[ap:X]"` adds one.
+- **archived with the block:** everything else, finished programs (done, only awaiting a seal) included, Board or
+  not (marked `⚠️ ON THE BOARD`): they can be sealed from the Manager App afterwards, never resumed.
+
+The plan ends with the Residue and Board lines that will point at a moved or an archived node, for the Manager.
+`--apply` needs a dry run of the same `--from` in the last 24 hours and stops if anything that dry run moved forward
+would now be archived, or a root it never showed would be. It refuses within an hour before the daily's 19:00 UTC
+slot and while it runs, while a Seal all is queued or running, and while the daily's cut lock
+(`/tmp/oc_archive_cut.lock`) is held. Then: the moves (each read live first; gone or already moved is normal), and,
+under the block's programs' seal locks, one verified export installed as `ManagerLibrary\workflowy\manager-sessions-
+NNN-MMM.json` (never replacing a file), the export checked again, one `system.cache.refresh`, a second export
+compared with the first (an edit between export and delete stops the run and removes its file), `node.delete`, and
+`system.archives.list` (the new file reads `dormant` until the daemon's next refresh). A re-run after any stop
+finishes the job. Exit 0 planned or done, 1 stopped (said plainly; nothing deleted unless it says so), 2 not now.
+
 ## Archive measure
 
 `bash scripts/oc.sh archive measure` prints one 📏 line: cache/kinds, 24-hour refresh cycles, archives, disk watch and problems, then the result path.
