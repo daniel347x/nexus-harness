@@ -12,7 +12,12 @@
 //     does not overlap an operation already taken;
 //   - the wording guard: the words of the passage before and after are identical, ignoring heading lines, emoji-only
 //     lines, line breaks, list markers, Markdown marks, punctuation and case; only an op 'fix' may change one span of at
-//     most FIX_MAX_WORDS words each way (at most MAX_FIXES per pass): a misheard AP-ID or symbol name.
+//     most FIX_MAX_WORDS words each way (at most MAX_FIXES per pass): a misheard AP-ID or symbol name;
+//   - an op 'refine' (Leg 11, Dan: text that clearly never went through a cleanup, its AP-IDs spelled out, symbol names
+//     spoken, one big paragraph, obvious tics) may clean a whole passage as normal mode would, under its own looser check
+//     (refineCheck): at least REFINE_KEEP of his content words kept in order (fillers and single letters aside), at most
+//     REFINE_NEW new words, and refine passages together at most REFINE_SHARE of the draft per pass. Every other op keeps
+//     the strict guard.
 // Anything else is skipped and counted. Applied edits keep the caret; one ↶ restores the text from before the last pass
 // (chunks appended since are kept). The gate is the wait before a Send that this lane's passes cause, with Send now and
 // ✕ Cancel send (Leg 8).
@@ -27,7 +32,15 @@
   const POLL_MS = 300;                  // how often a returned pass checks whether the chunk lane is idle again
   const HEAD = 64;                      // a draft no longer starting with these characters of the last pass's text was replaced
   const GUARD_MS = 500;                 // ✕ Cancel send ignores a press this soon after it appeared (gate)
-  const KINDS = new Set(['heading', 'paragraph', 'format', 'emoji', 'fix']);
+  const KINDS = new Set(['heading', 'paragraph', 'format', 'emoji', 'fix', 'refine']);
+  // An op 'refine' (unrefined text cleaned as a whole passage): its own looser check, and a bound on how much of the draft.
+  const REFINE_MIN_WORDS = 8;           // a passage, not a phrase
+  const REFINE_KEEP = 0.85;             // at least this share of his content words stays, in order (the meaning kept)
+  const REFINE_NEW = 0.15;              // at most this share of new words (a written AP-ID, a symbol in backticks), plus 3
+  const REFINE_SHARE = 0.5;             // refine passages together cover at most this share of the draft's characters per pass
+  // Not content: the spoken fillers normal mode removes (single letters, as in a spelled-out ID, count as none either).
+  const FILLERS = new Set(['um', 'uh', 'uhm', 'er', 'erm', 'ah', 'like', 'just', 'so', 'you', 'know', 'mean', 'okay', 'ok', 'well',
+    'basically', 'actually', 'literally', 'dot']);
 
   // ---- The wording guard
   const PICTO = /\p{Extended_Pictographic}/u;
@@ -50,6 +63,23 @@
     const removed = a.length - i - j, added = b.length - i - j;
     if (!removed && !added) return 'same';
     return removed <= FIX_MAX_WORDS && added <= FIX_MAX_WORDS ? 'fix' : 'changed';
+  }
+  // The longest common subsequence of two word lists (his words kept, in order); null when too long to check here.
+  function lcs(a, b) {
+    if (a.length * b.length > 16e6) return null;
+    let prev = new Uint32Array(b.length + 1), row = new Uint32Array(b.length + 1);
+    for (let i = 1; i <= a.length; i++) {
+      for (let j = 1; j <= b.length; j++) row[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], row[j - 1]);
+      [prev, row] = [row, prev];
+    }
+    return prev[b.length];
+  }
+  // An op 'refine': 'ok', 'too long', or 'changed' (his content words not kept in order, or too many new words).
+  function refineCheck(before, after) {
+    const a = words(before), b = words(after), content = a.filter(w => w.length > 1 && !FILLERS.has(w));
+    const kept = lcs(content, b), all = lcs(a, b);
+    if (kept == null || all == null) return 'too long';
+    return kept >= REFINE_KEEP * content.length && b.length - all <= REFINE_NEW * a.length + 3 ? 'ok' : 'changed';
   }
 
   // ---- The model's answer
@@ -78,16 +108,25 @@
   // Which operations can apply to `text` now: anchored, guarded, non-overlapping, within the settled `limit`.
   function plan(text, ops, limit = text.length) {
     const edits = [], skipped = [];
-    let fixes = 0;
+    let fixes = 0, refined = 0;
     for (const o of ops || []) {
-      if (words(o.find).length < MIN_FIND_WORDS) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
+      const refine = o.op === 'refine';
+      if (words(o.find).length < (refine ? REFINE_MIN_WORDS : MIN_FIND_WORDS)) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
       const at = locate(text, o.find, limit);
       if (at.why) { skipped.push({ ...o, why: at.why }); continue; }
-      const verdict = compare(text.slice(at.start, at.end), o.replace);
-      if (verdict === 'changed' || (verdict === 'fix' && (o.op !== 'fix' || ++fixes > MAX_FIXES))) {
-        skipped.push({ ...o, why: 'would change words' }); continue;
+      if (refine) {
+        // Its own looser check, never the strict guard's silent drop: kept meaning, few new words, a bounded share.
+        const verdict = refineCheck(text.slice(at.start, at.end), o.replace);
+        if (verdict !== 'ok') { skipped.push({ ...o, why: verdict === 'too long' ? 'refine too long to check' : 'refine changed too much' }); continue; }
+        if (refined + (at.end - at.start) > REFINE_SHARE * text.length) { skipped.push({ ...o, why: 'refine over its share of the draft' }); continue; }
+      } else {
+        const verdict = compare(text.slice(at.start, at.end), o.replace);
+        if (verdict === 'changed' || (verdict === 'fix' && (o.op !== 'fix' || ++fixes > MAX_FIXES))) {
+          skipped.push({ ...o, why: 'would change words' }); continue;
+        }
       }
       if (edits.some(e => at.start < e.end && e.start < at.end)) { skipped.push({ ...o, why: 'overlaps another' }); continue; }
+      if (refine) refined += at.end - at.start;
       edits.push({ op: o.op, start: at.start, end: at.end, before: text.slice(at.start, at.end), after: o.replace });
     }
     edits.sort((x, y) => x.start - y.start);
@@ -121,7 +160,8 @@
   function summary(edits) {
     const n = k => edits.filter(e => e.op === k).length, parts = [];
     for (const [k, one, many] of [['heading', 'heading', 'headings'], ['paragraph', 'paragraph break', 'paragraph breaks'],
-      ['format', 'format', 'formats'], ['emoji', 'emoji', 'emojis'], ['fix', 'term fixed', 'terms fixed']])
+      ['format', 'format', 'formats'], ['emoji', 'emoji', 'emojis'], ['fix', 'term fixed', 'terms fixed'],
+      ['refine', 'unrefined passage refined', 'unrefined passages refined']])
       if (n(k)) parts.push(n(k) + ' ' + (n(k) === 1 ? one : many));
     return parts.join(' · ');
   }
@@ -303,6 +343,6 @@
     return { dictated, send: sendDraft, chunks, cancel, pending: () => pending, waiting: () => !!sendNow };
   }
 
-  globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,
-    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS, GUARD_MS });
+  globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, refineCheck, locate, summary, emojiOnly,
+    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS, GUARD_MS, REFINE_KEEP, REFINE_NEW, REFINE_SHARE, REFINE_MIN_WORDS });
 })();

@@ -88,6 +88,33 @@ test('anchors and skips: exact or whitespace-tolerant, unique, long enough, insi
   assert.deepEqual(plain(S.parseOps('[]')), []);
 });
 
+// Leg 11 (Dan): text that clearly never got refined may be refined as a whole passage, under its own looser check.
+const RAW = 'so um the next thing I want to look at is ap k 8 f s e v which is the engine room map and like the function phone refine in m dot js you know it reads the passage first and then it calls the provider and I mean the cache is read every time so that is fine';
+const CLEAN = 'The next thing I want to look at is [ap:K8FSEV], which is the Engine Room map, and the function `phoneRefine` in `m.js`: it reads the passage first, and then it calls the provider.\n\nThe cache is read every time, so that is fine.';
+test('the refine op: a clearly unrefined passage (an AP-ID spelled out, a symbol spoken, tics, one big paragraph) is cleaned whole under its own check; the strict guard still holds every other op', () => {
+  const draft = DRAFT + '\n\n' + RAW;
+  const ok = S.plan(draft, [{ op: 'refine', find: RAW, replace: CLEAN }]);
+  assert.deepEqual(plain(ok.edits.map(e => e.op)), ['refine'], 'its own check lets the cleanup through');
+  assert.ok(S.apply(draft, ok.edits).text.endsWith(CLEAN));
+  assert.equal(S.summary(ok.edits), '1 unrefined passage refined');
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'format', find: RAW, replace: CLEAN }]).skipped.map(s => s.why)), ['would change words'],
+    'the same edit under any other op meets the strict guard');
+  const dropped = CLEAN.replace(' it reads the passage first, and then it calls the provider.', '');  // a whole point gone
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: RAW, replace: dropped }]).skipped.map(s => s.why)), ['refine changed too much'], 'his meaning kept');
+  const added = CLEAN + ' Also we should rewrite the whole cache layer next week with a new design and new tests.';
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: RAW, replace: added }]).skipped.map(s => s.why)), ['refine changed too much'], 'almost no new words');
+  assert.equal(S.refineCheck(RAW, CLEAN), 'ok');
+  // At most half the draft per pass: a draft that is all unrefined text is a job for Refine, not the pass.
+  assert.deepEqual(plain(S.plan(RAW, [{ op: 'refine', find: RAW, replace: CLEAN }]).skipped.map(s => s.why)), ['refine over its share of the draft']);
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: 'so um the next thing', replace: 'The next thing' }]).skipped.map(s => s.why)), ['anchor too short'], 'a passage, never a phrase');
+  assert.equal(S.parseOps('[{"op":"refine","find":"a b","replace":"c"}]')[0].op, 'refine', 'parsed as its own kind');
+  // STRUCTURE MODE carries Dan's caveat, and the fence lists the op.
+  const mode = vm.runInContext('REFINE_STRUCTURE_MODE_PREAMBLE', ctx), fence = vm.runInContext('REFINE_STRUCTURE_FINAL_FENCE', ctx);
+  assert.match(mode, /"refine": ONLY for text that, in your best judgment, clearly never got refined at all/);
+  assert.match(mode, /Anchor Point IDs spelled out.*\n?.*symbol/s); assert.match(mode, /verbal tics/); assert.match(mode, /no\s+paragraph breaks/);
+  assert.match(fence, /"fix", "refine"/);
+});
+
 test('applied to a draft that grew and changed after the pass read it: untouched passages take their edits, the caret follows, his edit makes its op miss, new chunks are left alone', () => {
   const seen = DRAFT;
   const ops = [
