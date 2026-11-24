@@ -44,6 +44,7 @@ shows one line per run. A run exits 1 when it failed and 3 when an alarm is latc
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.
 - **Watchdog:** the Windows task `wsl-backup-watchdog` (`scripts/windows/wsl_backup_watchdog.ps1`) checks hourly and
   shows a Windows notification when the newest good run is over 45 minutes old, an alarm is latched, or WSL is down.
+  `-Status` shows the task and its last check; `-Test` shows one notification.
 
 ## Restore
 

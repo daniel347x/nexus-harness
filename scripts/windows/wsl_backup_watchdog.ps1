@@ -7,8 +7,9 @@
 #   -Status          its state, last run and result, and the last check it wrote
 #   -Uninstall       remove the task
 #   -Run [-DryRun]   what the task runs: check, print the verdict, and notify on a problem unless -DryRun
+#   -Test            show one test notification, to see that the alarm can reach you
 # Each check is written to E:\WSL-Backup\receipts\watchdog-last.json (one small file, replaced each hour).
-param([switch]$Install, [switch]$Status, [switch]$Uninstall, [switch]$Run, [switch]$DryRun,
+param([switch]$Install, [switch]$Status, [switch]$Uninstall, [switch]$Run, [switch]$DryRun, [switch]$Test,
       [string]$Root = 'E:\WSL-Backup', [int]$StaleMinutes = 45, [string]$Distro = 'Ubuntu')
 $ErrorActionPreference = 'Stop'
 $taskName = 'wsl-backup-watchdog'
@@ -52,6 +53,12 @@ function Show-Notification([string]$title, [string]$body) {
     $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
     $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+}
+
+if ($Test) {
+    Show-Notification 'WSL backup watchdog' 'A test: when the backup stops or WSL is down, the hourly check shows a notice like this.'
+    'test notification shown'
+    exit 0
 }
 
 if ($Run) {
@@ -105,4 +112,4 @@ if ($Status) {
     if (Test-Path -LiteralPath $last) { Get-Content -LiteralPath $last -Raw } else { 'no check written yet' }
     exit 0
 }
-'Usage: wsl_backup_watchdog.ps1 -Install | -Status | -Uninstall | -Run [-DryRun]'
+'Usage: wsl_backup_watchdog.ps1 -Install | -Status | -Uninstall | -Run [-DryRun] | -Test'
