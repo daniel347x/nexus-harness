@@ -5234,14 +5234,21 @@ chunk's Refine, so neither parks the other. Words become text only at a tap, so 
 only once it is tapped in (Leg 7). Every 🎙 finish runs one final pass over the whole draft, whatever its length (only an
 empty draft, or one a pass has just left unchanged, needs none), so after a plain Finish a plain Send needs nothing more;
 Finish and send, or Send pressed meanwhile, waits for it ("Structuring the draft … ~N s", **Send now**, ✕ Cancel send). A pass that changed the draft flashes the box violet and
-leaves "🧱 what changed · ↶" above it (↶: the text from before the pass, chunks added since kept). Its prompt is the
+leaves "🧱 what changed · ↶" above it, the headings it wrote named ("🧱 2 headings (Caching, The keyboard)", three at most,
+then "+N more"; ↶: the text from before the pass, chunks added since kept). Its prompt is the
 normal Refine's system prompt (a saved override too), the conversation, then the fixed `REFINE_STRUCTURE_*` of
 `refine-defaults.js`, so its prefix is cached as Refine's is; the standard Refine request is unchanged
 (`tests/structure-pass.test.cjs`, a golden recorded from main). Browser-only: a `/m` reload. On the desktop (Leg 10)
 the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
 whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
 send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop
-reload). The button is
+reload). Since Leg 15 Reply-to (its instruction and each pill) and every Edit Note window (a chat message's or tool call's
+note, a session's on the Programs pane, a saved view's or Recent root's) get the same pass after a region Refine in that
+box, from its own Refine context (`opcStructure.request`'s `between`: a Reply's turn and the chat after it, REPLY MODE left
+out; a note's item, the chat after it and NOTE MODE; a View note's note alone), in a bar under the box: Send or Save
+waits for a running pass there (Send now or Save now, ✕ Cancel), a closed note window saves nothing, and ↶ undoes the pass
+(`reply.js` `replyStructure`, `note-editor.js` `noteStructure`; `sessions.html` loads `structure-pass.js` for the
+desktop Programs pane's own editor; `tests/box-structure.test.cjs`). The button is
 the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
 while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
 send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,
@@ -6202,7 +6209,11 @@ anchors and skips, edits on a draft that changed after the pass read it, ↶, it
 and cap, a draft cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying
 while a chunk's Refine runs, with the real 🎙 a pass while it records, a long untapped chunk left to the final pass, the
 final pass on a draft under 250 characters with a plain Send after it needing nothing more, and ✕ Cancel send in its
-three paths (`opcStructure.gate`), and the standard Refine request byte for byte as before;
+three paths (`opcStructure.gate`), the standard Refine request byte for byte as before, the structure request with a
+box's own context (`between`, and without it as before), and the bar naming the headings a pass wrote;
+`box-structure.test.cjs` (the actual `note-editor.js` and `reply.js` on a small fake page) the Edit Note window's and the
+Reply view's pass after a region Refine (none after a whole-box one), their requests, Save or Send waiting with Save now or
+Send now and ✕ Cancel, a closed note window saving nothing, ↶ and the word check;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
 failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
