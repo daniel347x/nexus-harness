@@ -1,0 +1,253 @@
+// 🧱 The background structure pass (Leg 5 of the 🎙 program, spec [ap:I6TF1F]): while Dan dictates in chunks, idle-time
+// passes over the whole SETTLED draft add or remove headings and fix structure as targeted edits that never rewrite his
+// words. Two lanes on disjoint text: the chunk lane (deliverDictated → the ordinary Refine of the newest chunk) is
+// untouched; this lane reads the draft only while no chunk or Refine is running on it, and applies its edits only then.
+//
+// A pass is ONE call to the Refine provider with the standard system prompt (Dan's own, saved or default: the same rules,
+// so the two modes cannot drift) and the conversation as context, then a fixed STRUCTURE MODE block, the draft and a fixed
+// final fence (refine-defaults.js REFINE_STRUCTURE_*; opcRefineCore.buildRequest assembles it, unchanged). The model
+// answers a JSON array of operations, each {op, find, replace}: `find` an exact passage of the draft, `replace` that
+// passage restructured. In code, before anything is applied, every operation must pass:
+//   - the anchor: `find` (at least MIN_FIND_WORDS words) occurs exactly once in the live draft (whitespace-tolerant), and
+//     does not overlap an operation already taken;
+//   - the wording guard: the words of the passage before and after are identical, ignoring heading lines, emoji-only
+//     lines, line breaks, list markers, Markdown marks, punctuation and case; only an op 'fix' may change one span of at
+//     most FIX_MAX_WORDS words each way (at most MAX_FIXES per pass): a misheard AP-ID or symbol name.
+// Anything else is skipped and counted. Applied edits keep the caret; one ↶ restores the text from before the last pass
+// (chunks appended since are kept).
+(function () {
+  'use strict';
+  const MIN_FIND_WORDS = 4;             // an anchor shorter than this is too likely to be ambiguous or to drift
+  const MAX_OPS = 16;                   // a pass applies at most this many operations
+  const FIX_MAX_WORDS = 4, MAX_FIXES = 3;
+  const IDLE_MS = 9000;                 // a pass starts this long after the last chunk or Refine landed
+  const MIN_NEW = 250;                  // and only with this many characters of new settled text since the last pass
+  const MAX_PASSES = 10;                // idle passes per draft (the final pass is never refused by it)
+  const POLL_MS = 300;                  // how often a returned pass checks whether the chunk lane is idle again
+  const KINDS = new Set(['heading', 'paragraph', 'format', 'emoji', 'fix']);
+
+  // ---- The wording guard
+  const PICTO = /\p{Extended_Pictographic}/u;
+  function emojiOnly(line) {
+    const rest = line.replace(/[\s‍️⃣\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}\u{E0020}-\u{E007F}]/gu, '');
+    return !!rest && PICTO.test(rest) && [...rest].every(ch => PICTO.test(ch));
+  }
+  // The words of a passage as the guard compares them.
+  function words(text) {
+    const kept = String(text ?? '').split('\n')
+      .filter(line => !/^\s{0,3}#{1,6}(?:\s|$)/.test(line) && !emojiOnly(line))
+      .map(line => line.replace(/^\s*(?:>\s*)*(?:[-*+]|\d{1,3}[.)])\s+/, ' '));
+    return kept.join(' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  }
+  // 'same' | 'fix' (one span of at most FIX_MAX_WORDS words changed each way) | 'changed'
+  function compare(before, after) {
+    const a = words(before), b = words(after);
+    let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    let j = 0; while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+    const removed = a.length - i - j, added = b.length - i - j;
+    if (!removed && !added) return 'same';
+    return removed <= FIX_MAX_WORDS && added <= FIX_MAX_WORDS ? 'fix' : 'changed';
+  }
+
+  // ---- The model's answer
+  function parseOps(text) {
+    const s = String(text ?? ''), from = s.indexOf('['), to = s.lastIndexOf(']');
+    if (from < 0 || to <= from) return null;
+    let list; try { list = JSON.parse(s.slice(from, to + 1)); } catch (_) { return null; }
+    if (!Array.isArray(list)) return null;
+    return list.filter(o => o && typeof o.find === 'string' && typeof o.replace === 'string' && o.find !== o.replace)
+      .map(o => ({ op: KINDS.has(o.op) ? o.op : 'format', find: o.find, replace: o.replace })).slice(0, MAX_OPS);
+  }
+
+  // ---- Anchors: exactly once in text[0, limit), else whitespace-tolerant, else not at all.
+  const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  function locate(text, find, limit = text.length) {
+    const region = text.slice(0, limit), hits = [];
+    for (let at = region.indexOf(find); at >= 0 && hits.length < 2; at = region.indexOf(find, at + 1)) hits.push([at, at + find.length]);
+    if (hits.length === 1) return { start: hits[0][0], end: hits[0][1] };
+    if (hits.length > 1) return { why: 'not unique' };
+    const pattern = new RegExp(find.split(/(\s+)/).map(p => /^\s+$/.test(p) ? '\\s+' : escape(p)).join(''), 'g');
+    const loose = [...region.matchAll(pattern)].slice(0, 2);
+    if (loose.length === 1) return { start: loose[0].index, end: loose[0].index + loose[0][0].length };
+    return { why: loose.length ? 'not unique' : 'passage changed' };
+  }
+
+  // Which operations can apply to `text` now: anchored, guarded, non-overlapping, within the settled `limit`.
+  function plan(text, ops, limit = text.length) {
+    const edits = [], skipped = [];
+    let fixes = 0;
+    for (const o of ops || []) {
+      if (words(o.find).length < MIN_FIND_WORDS) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
+      const at = locate(text, o.find, limit);
+      if (at.why) { skipped.push({ ...o, why: at.why }); continue; }
+      const verdict = compare(text.slice(at.start, at.end), o.replace);
+      if (verdict === 'changed' || (verdict === 'fix' && (o.op !== 'fix' || ++fixes > MAX_FIXES))) {
+        skipped.push({ ...o, why: 'would change words' }); continue;
+      }
+      if (edits.some(e => at.start < e.end && e.start < at.end)) { skipped.push({ ...o, why: 'overlaps another' }); continue; }
+      edits.push({ op: o.op, start: at.start, end: at.end, before: text.slice(at.start, at.end), after: o.replace });
+    }
+    edits.sort((x, y) => x.start - y.start);
+    return { edits, skipped };
+  }
+  // The edits applied (from the end, so offsets hold), and a mapper for a caret or selection offset.
+  function apply(text, edits) {
+    let out = text;
+    for (const e of [...edits].sort((x, y) => y.start - x.start)) out = out.slice(0, e.start) + e.after + out.slice(e.end);
+    const map = pos => {
+      let shift = 0;
+      for (const e of edits) {
+        if (pos <= e.start) break;
+        if (pos < e.end) return e.start + shift + e.after.length;
+        shift += e.after.length - (e.end - e.start);
+      }
+      return pos + shift;
+    };
+    // Where each edit now sits in the new text (for the flash).
+    let shift = 0;
+    const ranges = edits.map(e => { const start = e.start + shift; shift += e.after.length - (e.end - e.start); return { start, end: start + e.after.length, op: e.op }; });
+    return { text: out, map, ranges };
+  }
+  // ↶: the text before the pass, keeping what came after it (a chunk appended below); null once that is not clear.
+  function undo(current, record) {
+    if (!record) return null;
+    if (current === record.after) return record.before;
+    if (current.startsWith(record.after)) return record.before + current.slice(record.after.length);
+    return null;
+  }
+  function summary(edits) {
+    const n = k => edits.filter(e => e.op === k).length, parts = [];
+    for (const [k, one, many] of [['heading', 'heading', 'headings'], ['paragraph', 'paragraph break', 'paragraph breaks'],
+      ['format', 'format', 'formats'], ['emoji', 'emoji', 'emojis'], ['fix', 'term fixed', 'terms fixed']])
+      if (n(k)) parts.push(n(k) + ' ' + (n(k) === 1 ? one : many));
+    return parts.join(' · ');
+  }
+
+  // The pass's request, through the unchanged opcRefineCore.buildRequest: the parts the normal mode resolves (its system
+  // prompt, a saved override included, and its chat-history preamble: the same rules and the same cached prefix), the
+  // history, STRUCTURE MODE as a stable block (cached with the history), the draft and the structure final fence.
+  function request({ core = globalThis.opcRefineCore, parts, history = '', historyBoundaries = [], draft }) {
+    return core.buildRequest({ transcription: draft, history, historyBoundaries: history.trim() ? historyBoundaries : [],
+      parts: { ...parts, transcription: REFINE_STRUCTURE_DRAFT_PREAMBLE, finalfence: REFINE_STRUCTURE_FINAL_FENCE },
+      between: [{ text: REFINE_STRUCTURE_MODE_PREAMBLE, stable: true }] });
+  }
+
+  // @beacon[
+  //   id=opc-pane@opcStructure.lane,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored, wording-guarded edits (plan/apply) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
+  // ]
+  function lane(o) {
+    const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
+    const per = new Map();  // draft id → { passes, lastLen, landedAt, record }
+    const durations = [];
+    let running = null, timer = null;
+    const of = id => { if (!per.has(id)) per.set(id, { passes: 0, lastLen: 0, landedAt: 0, record: null, doneText: null }); return per.get(id); };
+    function estimate() { return durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : 8000; }
+    function schedule(ms = IDLE_MS) { timers.clearTimeout(timer); timer = timers.setTimeout(tick, ms); }
+
+    // A chunk (or a region Refine) landed in draft `id`, and its lane is idle for this instant: a pass that came back
+    // meanwhile applies now, synchronously, before the next chunk can start; else a pass may follow once things are quiet.
+    function landed(id) { of(id).landedAt = now(); if (held) attempt(); if (!running) schedule(); }
+    function tick() {
+      timer = null;
+      if (running || o.enabled?.() === false) return;
+      const id = o.active?.();
+      if (id === undefined) return;
+      const p = of(id), text = o.text(id);
+      if (text == null || p.passes >= MAX_PASSES || text.length - p.lastLen < MIN_NEW) return;
+      if (o.busy(id)) return schedule(1000);
+      const wait = p.landedAt + IDLE_MS - now();
+      if (wait > 0) return schedule(wait);
+      p.passes++;
+      void run(id, false);
+    }
+
+    // One pass over draft `id`'s text as it is now (the lane is idle). Resolves when applied, skipped or failed.
+    async function run(id, final) {
+      const p = of(id), text = o.text(id), controller = new AbortController(), started = now();
+      const job = running = { id, final, controller, started, done: null };
+      job.done = (async () => {
+        try {
+          p.lastLen = text.length;
+          const result = await o.request(id, text, controller.signal);
+          if (controller.signal.aborted) return { outcome: 'cancelled' };
+          durations.push(now() - started); if (durations.length > 3) durations.shift();
+          const ops = parseOps(result?.text);
+          if (!ops) { say('🧱 Structure pass: the answer was not a list of edits; nothing changed.', false); return { outcome: 'failed' }; }
+          // Never apply while a chunk or Refine runs on this draft: its own Refine applies only to the text it started on.
+          // Held until the lane is idle: landed() (the chunk lane's own moment of idleness) or a poll applies it, at once.
+          return await new Promise(resolve => {
+            held = { id, ops, text, result, final, controller, resolve };
+            attempt();
+          });
+        } catch (error) {
+          if (controller.signal.aborted) return { outcome: 'cancelled' };
+          say('🧱 Structure pass failed: ' + (error?.message || error) + '. The draft is as it was.', !!final);
+          return { outcome: 'failed', error };
+        } finally {
+          if (running === job) running = null;
+          const after = o.text(id);
+          if (!final && after != null && after.length - of(id).lastLen >= MIN_NEW) schedule();
+        }
+      })();
+      return job.done;
+    }
+
+    // Apply the held pass if its draft is idle now (synchronously), else look again shortly.
+    let held = null;
+    function attempt() {
+      const h = held;
+      if (!h) return;
+      if (h.controller.signal.aborted) { held = null; return h.resolve({ outcome: 'cancelled' }); }
+      if (o.busy(h.id)) { timers.clearTimeout(h.poll); h.poll = timers.setTimeout(attempt, POLL_MS); return; }
+      held = null; timers.clearTimeout(h.poll);
+      const p = of(h.id), current = o.text(h.id);
+      if (current == null) return h.resolve({ outcome: 'gone' });
+      const { edits, skipped } = plan(current, h.ops, current.length);
+      if (!edits.length) {
+        if (current === h.text) p.doneText = current;
+        say('🧱 Structure pass: nothing to change' + (skipped.length ? ' (' + skipped.length + ' skipped)' : '') + '.', false, true);
+        return h.resolve({ outcome: 'none', skipped, result: h.result });
+      }
+      const out = apply(current, edits);
+      o.write(h.id, out.text, out.map);
+      p.record = { before: current, after: out.text }; p.doneText = current === h.text ? out.text : null;
+      p.lastLen = out.text.length - (current.length - h.text.length);  // text after the pass's input still counts as new
+      o.applied?.(h.id, { edits, skipped, ranges: out.ranges, summary: summary(edits), result: h.result, final: h.final });
+      h.resolve({ outcome: 'applied', edits, skipped, result: h.result });
+    }
+
+    // 🎙 Finish (and Finish and send): one pass over the whole draft once every chunk is in, after any pass in flight.
+    async function finalPass(id) {
+      const mine = of(id);
+      if (running) await running.done;
+      if (per.get(id) !== mine) return { outcome: 'cancelled' };  // Send now (forget) while it waited
+      const p = mine, text = o.text(id);
+      timers.clearTimeout(timer); timer = null;
+      if (text == null || !text.trim() || text === p.doneText) return { outcome: 'current' };
+      return run(id, true);
+    }
+    // A Send of draft `id` waits for the pass running on it (sendNow() ends the wait; the pass still lands).
+    function hold(id) {
+      if (!running || running.id !== id) return null;
+      const job = running, left = Math.max(1000, estimate() - (now() - job.started));
+      let release;
+      const wait = new Promise(done => { release = done; job.done.then(() => done('done')); });
+      return { wait, left, sendNow: () => release('now') };
+    }
+    function undoLast(id) {
+      const p = of(id), back = undo(o.text(id) ?? '', p.record);
+      if (back == null) return false;
+      o.write(id, back, null); p.record = null; p.lastLen = back.length;
+      return true;
+    }
+    function forget(id) { per.delete(id); if (running?.id === id) { running.controller.abort(); attempt(); } }
+    return { landed, finalPass, hold, undo: undoLast, canUndo: id => !!per.get(id)?.record, running: () => running && { id: running.id, final: running.final },
+      estimate, forget, tick };
+  }
+
+  globalThis.opcStructure = Object.freeze({ lane, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,
+    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS });
+})();

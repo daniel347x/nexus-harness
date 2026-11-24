@@ -459,6 +459,15 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-s
   #m-composer:not(.m-maximized-panel) #m-draft { height: calc(3 * 1.4em + 18px); min-height: 0; max-height: none;
     overflow-y: auto; overscroll-behavior-y: contain; }
 }
+/* 🧱 The structure pass (m.js phoneStructure): one quiet line above the box only while a Send waits for a pass ("Structuring
+   the draft … ~N s" + Send now) or after one changed the draft (what changed + ↶); a violet ring flashes as it lands. */
+#m-structure { display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: 13.5px; color: var(--dim); }
+#m-structure .m-structure-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#m-structure button { flex: none; height: 34px; padding: 0 12px; font-size: 14px; font-weight: 600; border-radius: 8px; }
+#m-structure-now { border-color: #3f9e6a; background: #1f4d37; }
+#m-structure-undo { min-width: 44px; font-size: 18px; }
+#m-draft.m-structured { border-color: #b39ddb; box-shadow: 0 0 0 3px rgba(179,157,219,.35), 0 0 18px rgba(179,157,219,.3); animation: m-structured 1.6s ease-out; }
+@keyframes m-structured { 0% { box-shadow: 0 0 0 7px rgba(179,157,219,.55), 0 0 30px rgba(179,157,219,.6); } }
 /* Refine-done cue: the box sits low on the screen, so a green ring (your colour) says it changed. */
 #m-draft.m-refined { border-color: var(--you-accent); box-shadow: 0 0 0 3px rgba(63,207,122,.3), 0 0 18px rgba(63,207,122,.25); animation: m-refined 1.4s ease-out; }
 @keyframes m-refined { 0% { box-shadow: 0 0 0 7px rgba(63,207,122,.55), 0 0 30px rgba(63,207,122,.6); } }

@@ -210,6 +210,9 @@
               </div>
               <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" aria-controls="m-mic-menu" aria-label="Dictate" title="Dictate">🎙</button>
             </div>
+            <!-- 🧱 The background structure pass (structure-pass.js, m.js phoneStructure): "Structuring the draft … ~N s" with
+                 Send now while a Send waits for it, or what the last pass changed with ↶; hidden otherwise. -->
+            <div id="m-structure" role="status" hidden><span class="m-structure-text"></span><button id="m-structure-now" type="button" hidden>Send now</button><button id="m-structure-undo" type="button" hidden aria-label="Undo the structure pass" title="Undo the structure pass: the text from before it (chunks added since are kept)">↶</button></div>
             <div id="m-draft-row">
               <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
               <!-- The box's reserved right column (the room it always keeps for the thumb strip and its one big button, as wide
@@ -359,6 +362,7 @@
   <script src="/diff-view.js"></script>
   <script src="/refine-defaults.js"></script>
   <script src="/refine-core.js"></script>
+  <script src="/structure-pass.js"></script>
   <script src="/refine-settings.js"></script>
   <!-- U59 native long-source admission only; live View opening remains a separate consumer. -->
   <script src="/read-aloud-doc.js"></script>

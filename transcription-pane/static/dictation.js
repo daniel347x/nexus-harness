@@ -251,7 +251,11 @@
       state = 'idle'; paint(); idleLater();
       if (!f) return;
       const outcomes = f.recording.outcomes, bad = outcomes.findIndex(o => o !== 'applied' && o !== 'empty');
-      if (!f.send) { if (outcomes.length) say('🎙 Finished: every chunk is in the draft.', false); return; }
+      if (!f.send) {
+        if (outcomes.length) say('🎙 Finished: every chunk is in the draft.', false);
+        try { options.finished?.(f.recording.id); } catch (_) {}  // the final structure pass (m.js), nothing sent
+        return;
+      }
       if (!outcomes.some(o => o !== 'empty')) { say('🎙 Finished; nothing was sent: no chunk had words.', false); return; }
       if (bad >= 0) { say('🎙 Finished; nothing was sent: chunk ' + (bad + 1) + '\'s Refine ' + outcomes[bad] + '. Check the draft, then tap Send.', true); return; }
       void Promise.resolve().then(() => sendDraft?.(f.recording.id)).catch(error => say('🎙 Finished, but Send failed: ' + (error?.message || error), true));
