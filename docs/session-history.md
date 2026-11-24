@@ -27,6 +27,7 @@ into a request thread.
 | `dirname(archive_path)/history-operations.log` | Permanent restore/prune/backfill receipts from `history_log`; never rotated or selected by plan retention |
 | `dirname(archive_path)/history-operations-legacy.log.gz` | Original mixed log preserved by `preserve_history_log`; durable evidence, not a cleanup candidate |
 | `dirname(archive_path)/prune-plan-<UTC>.json` | Each real/dry trim run's unchanged plan; its writer keeps newest `trim_plans_keep` only once `retention_rules_enabled` is on, subject to reported errors/overlap; count is not a byte bound |
+| `lock_dir/history-run.lock` | History's one run lock (`flock`, WSL disk only): held by `capture`, `sweep` and a real `prune`; names its holder's verb, pid and start |
 
 The Manager Library (`library_dir`) holds `history/`, `item-favorites/`
 (☆ single messages and tool calls, written by the pane), `app-marks/` (every other
@@ -34,14 +35,15 @@ mark) and `workflowy/` (Workflowy exports, the GLIMPSE extension's Archive folde
 The old daily copy, `marks/`, is retired: never read and may be deleted.
 The working SQLite stores stay in WSL. Missing archive, export and ledger paths
 are created by their writers; readers treat an absent archive or ledger as empty. A **missing archive
-is never started empty over its backups**: every writing verb (`sweep`, `seals`,
+is never started empty over its backups**: every writing verb (`sweep`, `capture`, `seals`,
 `export`, `archive`, `prune`, and so the seal's detached child and the pane's
 sweep child) first rebuilds it from the images in `export_dir` (`seed_missing`,
 the same path as `rebuild`); a bad image stops the writer instead. Republishing a
 month never drops a conversation that is in the old image but has no archive row
 at all: it is carried over verbatim (the header's `carried` count). Two archive runs may overlap: SQLite
-serializes their transactions. There is no extra lock file, source cache, retry
-loop or TTL. Conversation history and backups have no retention cap; the trim-plan
+serializes their transactions. The one lock file is `history-run.lock`
+(§ *Background operation*): it keeps the capture out of the sweep and any trim.
+There is no source cache, retry loop or TTL. Conversation history and backups have no retention cap; the trim-plan
 count rule below is separate. Telemetry uses `oc_telemetry`'s own existing read-only
 sources and incremental cache.
 
@@ -83,6 +85,7 @@ bash scripts/oc.sh history archive --idle 24
 bash scripts/oc.sh history archive --session claude:cc-UUID opencode:ses_ID
 bash scripts/oc.sh history archive --all --dry-run
 bash scripts/oc.sh history sweep
+bash scripts/oc.sh history capture      # what the 15-minute timer runs
 bash scripts/oc.sh history verify --all
 bash scripts/oc.sh history verify --program ABC123
 bash scripts/oc.sh history verify --session opencode:ses_ID
@@ -108,6 +111,16 @@ other sessions continue, and a later sweep takes it. The CLI exits nonzero
 when its run has failures. Settings problems are reported by `status`, not
 used to refuse work.
 
+`capture` is `archive` with no idle filter: every conversation changed since its
+last capture, open ones included, and nothing else (no seal backfill, image
+export, trim or `last_sweep_at`). It prints one bounded `history capture {…}`
+line. A half-written last line is a recorded skip (`incomplete`) that the next
+run takes; the same transcript still torn and unchanged at the next run, or torn
+for an hour, fails the run. An unreachable source (the host, OpenCode, the
+transcript folder) fails it; a held run lock is an expected skip (exit 0).
+`status` shows `capture_state` (`ok`, `failed`, `stale` past 45 minutes, `never`),
+`capture_age_minutes` and `last_capture`.
+
 `junk` starts `forget {empty_sid: true}` on the Claude host and prints admission
 and health's `forget` progress until done or interrupted. The host deletes only
 empty-sid `row_sets`, `rows`, `row_parts`, `row_keys`, `row_diagnostics` and
@@ -130,8 +143,9 @@ keeps its archived body when that transcript is gone. OpenCode history uses only
 
 ### What History does not hold yet: `oc.sh uncaptured`
 
-A conversation exists only in its live store until the sweep archives it (24 hours
-idle), so losing that store loses it. `bash scripts/oc.sh uncaptured` lists those
+A conversation exists only in its live store until the 15-minute capture copies it
+(open or not), so losing that store loses at most its last minutes; a recapture
+lags its last call by up to about 15 minutes. `bash scripts/oc.sh uncaptured --backend all` lists those
 conversations, read-only, grouped by program: the usage ledger's sessions with no
 History row (`never`) or whose History copy is older than their last call by more
 than a minute (`stale`). `--scan PATH` (repeatable, with `--skip TEXT` and
@@ -341,6 +355,26 @@ the work is a child process under `nice -n 19` and, when installed, `ionice -c3`
 Only the sweep thread waits for it. Child failures wait for the next scheduled
 check, not an immediate retry.
 
+**The 15-minute capture runs without the App:** the system units
+`oc-history-capture.{service,timer}` (in `scripts/systemd/`, installed in
+`/etc/systemd/system`) run `oc.sh history capture` at :10, :25, :40 and :55, five
+minutes before each `wsl-backup-15m` run copies History's database (`docs/backup.md`,
+group D). Its journal is `journalctl -u oc-history-capture.service`. Install or
+reinstall them from the checkout:
+
+```sh
+cd /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion && for u in oc-history-capture.service oc-history-capture.timer; do sed -e "s|@OC_SH@|$PWD/scripts/oc.sh|g" -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" "scripts/systemd/$u" | sudo tee "/etc/systemd/system/$u" >/dev/null; done && sudo systemctl daemon-reload && sudo systemctl enable --now oc-history-capture.timer
+```
+
+**One run lock**, `lock_dir/history-run.lock` (`history_lock`), keeps the
+capture apart from the sweep and from every real trim (`history prune`,
+`sessions --prune`, the sweep's own), so no capture lands inside the sweep's
+export-then-trim or between a trim's verification and its deletion. A capture
+that finds it held skips (exit 0; the next run takes it). A sweep or a real prune
+waits up to 15 minutes for a capture, then exits 1 without trimming or writing
+`last_sweep_at`, so the App's next check runs the sweep again. Dry runs and the
+other verbs take no lock.
+
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
 unit seal metadata, publishes every missing/stale export, and records its counts
 and completion time. Only when `trim_enabled` is true does it then call
@@ -389,7 +423,7 @@ types use their defaults and are listed once by `history status`.
 | `archive_path` / `export_dir` | The paths above |
 | `originals_dir` | `"full-originals"`: relative = a folder under `export_dir` (so it follows the backup folder); an absolute path stands alone |
 | `library_dir` | `/mnt/e/__daniel347x/__Files/ManagerLibrary`: its `item-favorites/` and `app-marks/` are derived; `export_dir` defaults to its `history/` |
-| `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, plus the cut-over's `marks-cutover/` |
+| `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, the cut-over's `marks-cutover/` and `history-run.lock`; never under `/mnt/` (refused) |
 | `trim_sealed_days` | 7 |
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
 | `measure_dir` | `~/.local/state/opencode-companion/archive/measure`: `archive measure` result files only; override this too in measurement tests |

@@ -4,7 +4,9 @@
 Archiving sources are read-only; the explicit prune executor alone removes
 verified live copies. This module alone writes the history archive; the pane
 does not import it. A session, its body and its unit are committed together.
-There are deliberately no locks outside SQLite, retries or source caches.
+One run lock outside SQLite (history_lock, a flock on the WSL disk) keeps the 15-minute
+capture apart from the sweep and from any trim; there are deliberately no other locks,
+retries or source caches.
 Optional trim-plan count retention belongs only to the plan writer, not to
 conversation or operation-receipt retention. Automatic trimming is Dan's trim_enabled switch; manual prune
 is the Manager's one-run act on Dan's word. The host owns forget and junk:
@@ -16,8 +18,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fcntl
 import gzip
 import hashlib
 import html
@@ -30,6 +34,7 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zlib
 
@@ -1348,30 +1353,99 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
     return result
 
 
+HISTORY_LOCK_NAME = 'history-run.lock'   # in lock_dir, on the WSL disk: flock is unreliable on /mnt/* (drvfs)
+HISTORY_LOCK_WAIT_SECONDS = 900          # a sweep or prune waits out a capture (seconds; its unit stops it at 14 min)
+_history_lock_held = threading.local()   # re-entry in one thread: the sweep's own prune runs inside its lock
+
+
+class HistoryBusy(RuntimeError):
+    """Another History run holds the run lock; `holder` is what it wrote there (verb, pid, since)."""
+
+    def __init__(self, holder):
+        self.holder = holder
+        what = holder.get('verb') or 'another History run'
+        super().__init__(f"the {what} (pid {holder.get('pid', '?')}, since {holder.get('since', '?')}) holds the History lock")
+
+
+# @beacon[
+#   id=opc-history@history_lock,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=History's one run lock: a flock on lock_dir/history-run.lock (refused under /mnt), taken by capture, sweep and a real prune so no capture lands between a trim's verification and its deletion or inside the sweep's export-then-trim. Re-entrant in one thread (the sweep's prune); a busy lock waits up to wait_seconds, then raises HistoryBusy naming the holder.,
+# ]
+@contextmanager
+def history_lock(settings, verb, *, wait_seconds=0):
+    """Hold History's run lock for one capture, sweep or prune; HistoryBusy when another run keeps it."""
+    if getattr(_history_lock_held, 'verbs', None):
+        _history_lock_held.verbs.append(verb)
+        try:
+            yield
+        finally:
+            _history_lock_held.verbs.pop()
+        return
+    path = Path(settings.lock_dir) / HISTORY_LOCK_NAME
+    if str(path.absolute()).startswith('/mnt/'):
+        raise RuntimeError(f'History lock {path} is on a mounted Windows drive, where flock is unreliable: '
+                           'lock_dir must be a WSL folder')
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline, told = time.monotonic() + wait_seconds, False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                try:
+                    holder = json.loads(os.pread(fd, 4096, 0) or b'{}')
+                except ValueError:
+                    holder = {}
+                holder = holder if isinstance(holder, dict) else {}
+                if time.monotonic() >= deadline:
+                    raise HistoryBusy(holder) from None
+                if not told:
+                    print(f'history {verb}: waiting for {HistoryBusy(holder)} to be released', file=sys.stderr, flush=True)
+                    told = True
+                time.sleep(1)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(),
+                               'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}).encode(), 0)
+        _history_lock_held.verbs = [verb]
+        try:
+            yield
+        finally:
+            _history_lock_held.verbs = []
+            os.ftruncate(fd, 0)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 # @beacon[
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep: archive idle sessions and publish backups, then run the one executor in automatic mode only when trim_enabled; hand-restored conversations stay live. Marks remain in the Library; persist last_sweep counts and duration.,
+#   comment=Daily child-process sweep under History's run lock (waits out a capture, else HistoryBusy): archive idle sessions and publish backups, then run the one executor in automatic mode only when trim_enabled; hand-restored conversations stay live. Marks remain in the Library; persist last_sweep counts and duration.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     """Archive/publish, then optionally trim automatically, keeping hand-restored conversations."""
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
-    start = time.perf_counter()
-    result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
-    finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
-    if settings.trim_enabled:
-        result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
-                               workflowy_factory=workflowy_factory, print_report=False, automatic=True)
-    result['duration_seconds'] = time.perf_counter() - start
-    con.execute('BEGIN IMMEDIATE')
-    try:
-        meta_set(con, 'last_sweep_at', now_ms())
-        meta_set(con, 'last_sweep', compact({k: result[k] for k in ('archived', 'unchanged', 'failed', 'duration_seconds')}))
-        con.commit()
-    except BaseException:
-        con.rollback()
-        raise
+    with history_lock(settings, 'sweep', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
+        start = time.perf_counter()
+        result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
+        finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
+        if settings.trim_enabled:
+            result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
+                                   workflowy_factory=workflowy_factory, print_report=False, automatic=True)
+        result['duration_seconds'] = time.perf_counter() - start
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            meta_set(con, 'last_sweep_at', now_ms())
+            meta_set(con, 'last_sweep', compact({k: result[k] for k in ('archived', 'unchanged', 'failed', 'duration_seconds')}))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
     return result
 
 
@@ -1458,6 +1532,73 @@ def sweep_summary(result):
         projected['originals_bytes'] = sum(_sweep_count(item.get('bytes', 0)) for item in trim.get('originals', []))
         projected['failures'], projected['failures_count'] = _sweep_failures(trim.get('failures', []))
         summary['trim'] = projected
+    return summary
+
+
+CAPTURE_TORN_LIMIT_MS = 3600000   # a last line still half-written after an hour is broken, not mid-write
+CAPTURE_STALE_MINUTES = 45        # status: three missed 15-minute captures (the backup's own 15m limit, plan §5.3)
+
+
+# @beacon[
+#   id=opc-history@capture,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The 15-minute capture (oc.sh history capture, its own system timer, under History's run lock): archive() with no idle filter, so every conversation changed since its last capture is copied, open ones included; no seal backfill, image export, trim or last_sweep_at. A half-written last line is a recorded skip the next run takes, and a failure once unchanged since the last run or torn for an hour; a missing transcript folder or any source failure fails the run. Persists last_capture_at, last_capture and capture_incomplete in meta.,
+# ]
+def capture(con, settings=None, *, sources=None, telemetry=None):
+    """Copy every changed conversation, open ones included; the caller holds history_lock."""
+    settings, sources = settings or oc_history_settings.load(), sources or Sources()
+    start = time.perf_counter()
+    result = archive(con, Selection(), sources=sources, telemetry=telemetry)
+    if not sources.projects.is_dir():   # an unreachable source is a failure, never "nothing changed"
+        result['failed'] += 1
+        result['failures'].append({'key': 'claude:*', 'reason': f'no Claude transcripts folder at {sources.projects}'})
+    previous = json.loads(meta_get(con, 'capture_incomplete') or '{}')
+    transcripts, at = sources.transcripts(), now_ms()
+    incomplete, failures, skipped = {}, [], []
+    for failure in result['failures']:
+        transcript = transcripts.get(failure.get('key'))
+        if failure.get('reason') != 'incomplete-last-line' or transcript is None:   # IncompleteTranscript's reason
+            failures.append(failure)
+            continue
+        try:
+            stat = transcript.path.stat()
+        except OSError as error:
+            failures.append({'key': failure['key'], 'reason': str(error)})
+            continue
+        seen, before = [stat.st_ino, stat.st_size, stat.st_mtime_ns], previous.get(failure['key']) or {}
+        since = before.get('since', at)
+        incomplete[failure['key']] = {'stat': seen, 'since': since}
+        if before.get('stat') == seen or at - since >= CAPTURE_TORN_LIMIT_MS:
+            failures.append({'key': failure['key'], 'reason': 'incomplete-last-line since '
+                             + datetime.fromtimestamp(since / 1000, timezone.utc).isoformat(timespec='seconds')
+                             + (', unchanged since the last capture' if before.get('stat') == seen else '')})
+        else:
+            skipped.append(failure['key'])
+    result.update(failures=failures, failed=len(failures), incomplete=skipped,
+                  duration_seconds=time.perf_counter() - start)
+    result['state'] = 'failed' if failures else 'ok'
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        meta_set(con, 'capture_incomplete', compact(incomplete, sort_keys=True))
+        meta_set(con, 'last_capture_at', now_ms())
+        meta_set(con, 'last_capture', compact(capture_summary(result)))
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return result
+
+
+def capture_summary(result):
+    """The capture's bounded record: one journal line and meta.last_capture (sweep_summary's projections)."""
+    summary = {'state': result.get('state')}
+    summary.update({key: _sweep_count(result.get(key, 0)) for key in ('archived', 'unchanged', 'skipped', 'incomplete', 'failed')})
+    summary['duration_seconds'] = round(result['duration_seconds'], 2) if type(result.get('duration_seconds')) in (int, float) else None
+    summary['incomplete_ids'] = [_sweep_text(key, SWEEP_ID_JSON_BYTES) for key in result.get('incomplete', [])[:SWEEP_DISPLAY_IDS]]
+    summary['source_counts'] = {key: _sweep_count(value) for key, value in (result.get('source_counts') or {}).items()}
+    for key in ('failures', 'source_failures'):
+        summary[key], summary[key + '_count'] = _sweep_failures(result.get(key, []))
     return summary
 
 
@@ -2812,7 +2953,7 @@ def _print_restore(result):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: carry automatic mode through fresh rechecks so hand-restored conversations stay live only in sweeps. Children-first actions require fresh R3/R4/R7 and verified originals; observed completion stamps pruned_at and republishes exports. Explicit forget waits before connect once; tombstone observation opts out of even a supplied required wait.,
+#   comment=The ONE trim executor for prune/sweep/sessions, holding History's run lock for a real run (re-entered inside the sweep's): carry automatic mode through fresh rechecks so hand-restored conversations stay live only in sweeps. Children-first actions require fresh R3/R4/R7 and verified originals; observed completion stamps pruned_at and republishes exports. Explicit forget waits before connect once; tombstone observation opts out of even a supplied required wait.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
@@ -2831,12 +2972,15 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     settings = settings or oc_history_settings.load()
     sources, host = sources or Sources(), host or HostConnection(host_socket())
     pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
+    run_lock = ExitStack()   # a real trim holds History's run lock: no capture between a verification and its deletion
+    if not dry_run:
+        run_lock.enter_context(history_lock(settings, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS))
     owned = con is None
-    if owned:
-        if not dry_run:
-            seed_missing(settings)  # history prune and sessions --prune: never trim against an empty new archive
-        con = open_archive(settings.archive_path, readonly=dry_run)
     try:
+        if owned:
+            if not dry_run:
+                seed_missing(settings)  # history prune and sessions --prune: never trim against an empty new archive
+            con = open_archive(settings.archive_path, readonly=dry_run)
         exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
         plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
                          workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
@@ -2959,6 +3103,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     finally:
         if owned and con is not None:
             con.close()
+        run_lock.close()
 
 
 # @beacon[
@@ -3065,7 +3210,13 @@ def status(settings):
     try:
         files = sorted(Path(settings.export_dir).glob('session-history-*.jsonl.gz'))
         originals = sorted(Path(settings.originals_dir).glob('*/*.tar.gz'))
+        captured_at, captured = meta_get(con, 'last_capture_at'), meta_get(con, 'last_capture')
+        capture_age = round((now_ms() - int(captured_at)) / 60000, 1) if captured_at else None
+        capture_state = ('never' if capture_age is None else 'stale' if capture_age > CAPTURE_STALE_MINUTES
+                         else 'failed' if json.loads(captured or '{}').get('state') != 'ok' else 'ok')
         return {'status': 'complete' if con else 'empty',
+                'capture_state': capture_state, 'capture_age_minutes': capture_age,
+                'last_capture_at': captured_at, 'last_capture': captured,
                 'settings': {k: v for k, v in vars(settings).items() if k != 'problems'},
                 'problems': list(settings.problems), 'archive_path': settings.archive_path,
                 'log': str(Path(settings.archive_path).parent / 'history.log'),
@@ -3147,6 +3298,8 @@ def parser():
     native.add_argument('key', type=_restore_key, metavar='KEY')
     verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
+    verbs.add_parser('capture', help='copy every conversation changed since its last capture, open ones included '
+                                     '(the 15-minute timer; no images, seals or trimming)')
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
     trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
@@ -3162,15 +3315,19 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History dispatch with only sweep stdout projected through bounded sweep_summary; full-result exit truth and other verbs stay unchanged. One settings loader and trim plan/executor; writing verbs seed missing History from backups. Existing diagnostic and permanent receipt owners remain separate with no end-of-command rotator.,
+#   comment=History dispatch with sweep and capture stdout projected through bounded sweep_summary/capture_summary; full-result exit truth and other verbs stay unchanged. capture runs under History's run lock and a busy lock is an expected skip (exit 0); a sweep or prune that outwaits it exits 1 and is run again. One settings loader and trim plan/executor; writing verbs seed missing History from backups. Existing diagnostic and permanent receipt owners remain separate with no end-of-command rotator.,
 # ]
 def main(argv=None):
-    """Dispatch History; only sweep's printed acknowledgement is projected."""
+    """Dispatch History; only sweep's and capture's printed acknowledgements are projected."""
     args, settings = parser().parse_args(argv), oc_history_settings.load()
     if args.verb == 'junk':
         return junk()
     if args.verb == 'prune':
-        return int(bool(prune(settings=settings, dry_run=args.dry_run)['failures']))
+        try:
+            return int(bool(prune(settings=settings, dry_run=args.dry_run)['failures']))
+        except HistoryBusy as busy:
+            print(f'history prune: {busy}; nothing was trimmed: run the same command again', flush=True)
+            return 1
     if args.verb == 'status':
         print(compact(status(settings)))
         return 0
@@ -3196,13 +3353,31 @@ def main(argv=None):
         _print_restore(result)
         return int(bool(result['exports']['failures']) or any(
             item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
-    if args.verb in ('sweep', 'seals', 'export', 'facts') or (args.verb == 'archive' and not args.dry_run):
+    if args.verb in ('sweep', 'seals', 'export', 'facts', 'capture') or (args.verb == 'archive' and not args.dry_run):
         seed_missing(settings)  # a missing archive starts from its backups, never empty over them
+    if args.verb == 'capture':
+        try:
+            with history_lock(settings, 'capture'):
+                con = open_archive(settings.archive_path)
+                try:
+                    result = capture(con, settings)
+                finally:
+                    con.close()
+        except HistoryBusy as busy:
+            print('history capture ' + compact({'state': 'skipped', 'expected': True, 'reason': str(busy),
+                                                'next': 'the next 15-minute run takes it'}), flush=True)
+            return 0
+        print('history capture ' + compact(capture_summary(result)), flush=True)
+        return int(bool(result['failed']))
     if args.verb in ('sweep', 'seals'):
         con = open_archive(settings.archive_path)
         try:
             if args.verb == 'sweep':
-                result = sweep(con, settings)
+                try:
+                    result = sweep(con, settings)
+                except HistoryBusy as busy:
+                    print(compact({'skipped': str(busy), 'next': 'the next scheduled check runs the sweep'}), flush=True)
+                    return 1
                 failed = result['failed'] or result['exports']['failures'] or result.get('seals', {}).get('failures') or result.get('trim', {}).get('failures')
             else:
                 result = backfill_seals(con, settings=settings)

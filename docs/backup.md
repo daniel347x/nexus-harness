@@ -19,8 +19,10 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh bac
 
 Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
 daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
-only that file). Still to come (plan §7.11): History's own 15-minute capture, the Windows items and the daily copy
-into the Manager Library, and `verify`.
+only that file). D is current because History's own capture (`oc-history-capture.timer`, at :10/:25/:40/:55)
+copies every changed conversation, open ones included, five minutes before each 15-minute run
+(`docs/session-history.md` § *Background operation*). Still to come (plan §7.11): the Windows items and the daily
+copy into the Manager Library, and `verify`.
 
 A database is copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage` (Linux disk), checked
 with `quick_check`, then compressed (a big one by parallel workers, into one gzip file `gunzip` reads as usual): never

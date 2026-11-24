@@ -1,0 +1,16 @@
+[Unit]
+Description=History capture: every conversation changed since its last capture, open ones included (opencode-companion oc.sh history capture, plan [ap:UT4IK9] §3.4)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Seconds when little changed. It skips itself (exit 0) while the daily sweep or a trim holds History's run lock.
+ExecStart=/bin/bash "@OC_SH@" history capture
+TimeoutStartSec=840
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
