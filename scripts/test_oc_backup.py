@@ -413,12 +413,12 @@ def test_crashed_runs_leftovers_are_cleaned_through_the_guard(env):
 
 
 def test_the_library_job_refuses_the_syncback_window():
-    zone = timezone(timedelta(hours=-5))
+    # Local wall-clock times (SyncBack runs at 09:00 local), whatever zone the test process runs in.
     for hh, mm in ((8, 45), (9, 0), (9, 14)):
         with pytest.raises(ob.GuardError):
-            ob.refuse_in_syncback_window(datetime(2026, 11, 24, hh, mm, tzinfo=zone).astimezone())
+            ob.refuse_in_syncback_window(datetime(2026, 11, 24, hh, mm).astimezone())
     for hh, mm in ((8, 44), (9, 15), (5, 15)):
-        ob.refuse_in_syncback_window(datetime(2026, 11, 24, hh, mm, tzinfo=zone).astimezone())
+        ob.refuse_in_syncback_window(datetime(2026, 11, 24, hh, mm).astimezone())
 
 
 # ---------------------------------------------------------------- status and the units
