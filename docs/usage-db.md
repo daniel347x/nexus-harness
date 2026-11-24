@@ -96,9 +96,12 @@ takes an online, consistent copy through SQLite's backup API (never a raw copy o
 the live file), gzips it into the Manager Library's `usage-db/` folder
 (`library_dir` from the History settings: `E:\__daniel347x\__Files\ManagerLibrary\usage-db`,
 the folder Dan backs up), and keeps the newest 14 days plus the first copy of
-each month. `--dest` and `--keep-days` override them. To restore one, stop the
-timers, move the live database aside (never delete it: it may hold calls the copy
-lacks), unpack the copy and check it:
+each month. `--dest` and `--keep-days` override them. The WSL backup also copies it
+every 6 hours into `E:\WSL-Backup\` (group E): `oc.sh backup restore E --from SNAPSHOT --in-place`
+refuses while these timers run, moves the live files aside and checks the copy
+([`backup.md`](backup.md) § *Restore*); the `build --since` step below applies to it too.
+To restore a daily copy by hand, stop the timers, move the live database aside (never
+delete it: it may hold calls the copy lacks), unpack the copy and check it:
 
 ```bash
 bash scripts/oc.sh usage_db timers --uninstall

@@ -906,7 +906,9 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   `python3 -m pytest scripts/test_claude_version.py -q` (WSL; a scratch HOME, never the live install).
 * **After any update, re-probe the root-search guard in a fresh session** before trusting the new
   version: a `grep -rn` at a repository root must be refused ([root-search-guard.md](root-search-guard.md),
-  *Is it still working?*: the health read, then the one-command probe).
+  *Is it still working?*: the health read, then the one-command probe). Once the delete guard is
+  switched on (designed, not yet live: Workflowy [ap:IYU4SR]), probe it too, as its contract page
+  `docs/delete-guard.md` will say.
 
 ## Limitations and what is not claimed
 

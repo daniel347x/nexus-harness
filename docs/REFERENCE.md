@@ -1444,6 +1444,15 @@ checks, stronger-seat hand-ups, a pre-screen and a split audit. It is not the
 proxy's relay marker. Commands, flags, exits, state and evidence forms:
 [`docs/relay.md`](relay.md).
 
+## The WSL backup and the safety net
+
+`oc.sh backup` copies the WSL home every 15 minutes (the usage and Claude host databases every 6 hours, the
+Workflowy nodes cache hourly, the Windows-side items daily) into `E:\WSL-Backup\`, and a daily credential-free set
+into the Manager Library: `status`, `verify`, `restore` (a side folder, or `--in-place` for the databases), the
+alarms and the install are in [`docs/backup.md`](backup.md); History's own 15-minute capture is in
+[`docs/session-history.md`](session-history.md). How the backups, the delete guard and the sentinel tripwire fit
+together, and what to do after a trip or a loss: Workflowy [ap:SDSOWU].
+
 ## What does NOT live here
 
 - **Workflowy MCP tooling**: `workflowy-nexus-mcp-tools` (separate, open-source).
