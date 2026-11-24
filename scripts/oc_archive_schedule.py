@@ -201,6 +201,8 @@ def show_status(folder, now):
     """Print whether archiving works, then each problem and detail; exit 1 when anything needs attention."""
     state = alerts.status(folder, now)
     print(f"Archive: {state['line']}")
+    for line in state["fixes"]:
+        print(f"  needs a fix: {line}")
     for line in state["problems"]:
         print(f"  ⚠️  {line}")
     for line in state["details"]:

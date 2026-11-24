@@ -263,7 +263,7 @@ def program_issue(row, extra=""):
     """The Manager's line for one program: what, how big (archived · remaining), why, owner, then the hint."""
     title = (row.get("title") or "").split(" · ", 1)[-1]
     title = title if len(title) <= 60 else title[:59] + "…"
-    remaining = mib(row["tree_bytes"]) if row.get("tree_bytes") is not None else "size unknown"
+    remaining = size_text(row)
     archived = mib(row.get("moved_bytes"))
     why = "; ".join(row.get("holds") or ()) or row.get("error") or ""
     if not why and still_large(row):
@@ -282,6 +282,44 @@ def held_rows(report):
     return sorted(rows, key=lambda r: (hold_class(r) != "error", -(r.get("tree_bytes") or 0)))
 
 
+def size_text(row):
+    """A program's remaining Workflowy size, or plainly that the receipt does not carry it: never a made-up 0.0 MiB."""
+    size = row.get("tree_bytes")
+    return mib(size) if isinstance(size, int) and not isinstance(size, bool) else "size not recorded"
+
+
+def _sized(rows, what):
+    """'held 63.2 MiB in 14 programs' · '14 programs held, size not recorded in this receipt' · 'held at least …'."""
+    known = [r["tree_bytes"] for r in rows if size_text(r) != "size not recorded"]
+    if len(known) == len(rows):
+        return f"{what} {mib(sum(known))} in {len(rows)} programs"
+    if not known:
+        return f"{len(rows)} programs {what}, size not recorded in this receipt"
+    missing = len(rows) - len(known)
+    return f"{what} at least {mib(sum(known))} in {len(rows)} programs ({missing} size{'s' if missing > 1 else ''} not recorded)"
+
+
+def cause_class(row):
+    """The kind of fix a held program needs, in two or three words."""
+    text = " ".join(row.get("holds") or ())
+    if row.get("outcome") == "error":
+        return "failed run"
+    return ("parse error" if "not parse" in text else "unresolved keep handle" if "do not resolve" in text else
+            "parent cycle" if "cycle" in text else "record hold" if hold_class(row) else "still large")
+
+
+def fix_lines(report):
+    """One line per program that needs a fix (error class), never cropped: title, handle, size, cause class."""
+    return [f"{(r.get('title') or '').split(' · ', 1)[-1][:60]} {r.get('program')} · {size_text(r)} · {cause_class(r)}"
+            for r in held_rows(report) if hold_class(r) == "error"]
+
+
+# @beacon[
+#   id=oc-archive-alerts@held_summary,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The pile-up headline of a receipt: the held total with its program count and how many need a fix, then programs still large. A size the receipt does not carry is said plainly ('size not recorded in this receipt', 'at least'), never summed as 0.0 MiB.,
+# ]
 def held_summary(report):
     """'held 63.2 MiB in 13 programs (5 need a fix)' from a receipt's program rows; '' when nothing is held."""
     rows = held_rows(report)
@@ -289,10 +327,10 @@ def held_summary(report):
     if not rows and not large:
         return ""
     errors = sum(hold_class(r) == "error" for r in rows)
-    total = sum(r.get("tree_bytes") or 0 for r in rows)
-    text = f"held {mib(total)} in {len(rows)} programs" + (f" ({errors} need a fix)" if errors else "")
+    text = (_sized(rows, "held") + (f" ({errors} need a fix)" if errors else "")) if rows else ""
     if large:
-        text += f"; {len(large)} more still large ({mib(sum(r.get('tree_bytes') or 0 for r in large))})"
+        text += ("; " if text else "") + (f"{len(large)} more still large "
+                                          f"({mib(sum(r['tree_bytes'] for r in large))})")
     return text
 
 
@@ -367,7 +405,7 @@ def newest_receipt(daily_dir, apply=None, limit=30):
 #   id=oc-archive-alerts@status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Is archiving working? Read-only, from systemd and local files: the system timer installed and enabled, its next run, the last service result, whether the newest due 19:00 UTC slot was claimed (slot.json), notices still waiting, and the pile-up held in the newest receipt. One plain line (oc.sh managers' Archive line) plus details; ok False on any of them.,
+#   comment=Is archiving working? Read-only, from systemd and local files: the system timer installed and enabled, its next run, the last service result, whether the newest due 19:00 UTC slot was claimed (slot.json), notices still waiting, and the pile-up held in the newest whole-run receipt (apply or dry run) with its real sizes or 'size not recorded'. One plain line (oc.sh managers' Archive line), the programs that need a fix named beneath it (fixes), details; ok False on any problem.,
 # ]
 def status(folder, now=None, *, systemctl=_systemctl):
     """{'ok', 'line', 'problems', 'details'} for `oc.sh archive_schedule --status` and `oc.sh managers`."""
@@ -407,9 +445,7 @@ def status(folder, now=None, *, systemctl=_systemctl):
                if not (p.with_suffix(".admitted").exists() or p.with_suffix(".seen").exists())]
     if notices:
         problems.append(f"{len(notices)} archive notice(s) never reached a Manager: oc.sh archive_schedule --pending")
-    receipt, report = newest_receipt(folder.parent, apply=True)
-    if report is None:
-        receipt, report = newest_receipt(folder.parent)
+    receipt, report = newest_receipt(folder.parent)  # the newest whole run, apply or dry run
     summary = held_summary(report) if report else ""
     if report:
         details.append(f"newest receipt {receipt.name} ({'apply' if report.get('apply') else 'dry run'}): "
@@ -417,4 +453,4 @@ def status(folder, now=None, *, systemctl=_systemctl):
     head = "⚠️ " + "; ".join(problems) if problems else "✅ daily timer on, the newest due slot ran"
     line = " · ".join([head] + [d for d in details if d.startswith("next run")] + ([summary] if summary else []))
     return {"ok": not problems, "line": line, "problems": problems, "details": details,
-            "receipt": str(receipt) if receipt else None}
+            "fixes": fix_lines(report) if report else [], "receipt": str(receipt) if receipt else None}

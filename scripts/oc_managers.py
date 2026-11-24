@@ -804,6 +804,7 @@ def render(state: dict) -> str:
     lines.extend(f"⚠️  {login['warning']}" for login in state.get("claude_logins", []) if login.get("warning"))
     if state.get("archive"):
         lines.append(f"Archive: {state['archive']['line']} (oc.sh archive_schedule --status)")
+        lines.extend(f"  needs a fix: {line}" for line in state["archive"].get("fixes") or ())
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -833,7 +834,7 @@ def archive_health() -> dict | None:
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing and coverage, Allocator and Inbox lines, current Claude sign-in warnings and the daily archive's health (the Archive line: a dead or failed timer, a missed slot, the held pile-up). JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing and coverage, Allocator and Inbox lines, current Claude sign-in warnings and the daily archive's health (the Archive line: a dead or failed timer, a missed slot, the held pile-up with real sizes, and every program that needs a fix named beneath it). JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):

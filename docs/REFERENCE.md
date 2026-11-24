@@ -1247,7 +1247,7 @@ check-in run.
 
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
-ran (3 hours' grace), any notice that never reached a Manager, and what is held. `oc.sh managers` prints the same
+ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. `oc.sh managers` prints the same
 verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.

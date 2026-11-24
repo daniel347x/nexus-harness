@@ -109,7 +109,7 @@ def test_classes_summary_and_issue_lines():
     report = {"programs": rows}
     assert [alerts.hold_class(r) for r in rows] == ["error", "record", "error", None]
     assert [r["program"] for r in alerts.held_rows(report)] == ["[ap:ERR001]", "[ap:FAIL01]", "[ap:REC001]"]
-    assert alerts.held_summary(report) == "held 37.0 MiB in 3 programs (2 need a fix)"
+    assert alerts.held_summary(report) == "held at least 37.0 MiB in 3 programs (1 size not recorded) (2 need a fix)"
     line = alerts.program_issue(rows[0])
     assert "[ap:ERR001] · archived 0.0 MiB · remaining 13.0 MiB · ConductorState" in line and "records_check" in line
     assert alerts.HINT not in line  # a parse repair is certain: records_check re-parses it
@@ -318,3 +318,60 @@ def test_every_failure_to_archive_is_named_with_both_sizes(case):
     assert len(named) == 1 and "archived " in named[0] and "remaining " in named[0]
     assert ("cause unknown" in named[0]) == (case == "unknown cause")
     assert alerts.still_large(row("[ap:OK0001]", outcome="cut", size=20 * MIB) | {"moved_bytes": 6 * MIB}) is False
+
+
+
+def sized_report(sizes):
+    holds = ["ConductorState [ap:S] does not parse: x", "no keep list recorded", "keep handles that do not resolve: X"]
+    rows = []
+    for n, size in enumerate(sizes):
+        r = row(f"[ap:SZ{n:04}]", holds=[holds[n % 3]], size=size, title=f"Program {n}")
+        if size == "absent":
+            del r["tree_bytes"]  # a receipt from before sizes were recorded
+        rows.append(r)
+    return {"apply": True, "programs": rows}
+
+
+def status_for(tmp_path, report):
+    folder = tmp_path / "daily" / "schedule"
+    write_slot(folder, "2026-11-25")
+    (tmp_path / "daily" / "daily-20261124T190002Z.json").write_text(json.dumps(report))
+    return alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
+
+
+def test_the_line_shows_real_sizes_and_names_each_program_that_needs_a_fix(tmp_path):
+    state = status_for(tmp_path, sized_report([13 * MIB, 24 * MIB, 4 * MIB]))
+    assert "held 41.0 MiB in 3 programs (2 need a fix)" in state["line"]
+    assert state["fixes"] == ["Program 0 [ap:SZ0000] · 13.0 MiB · parse error",
+                              "Program 2 [ap:SZ0002] · 4.0 MiB · unresolved keep handle"]
+
+
+def test_a_receipt_without_sizes_never_prints_zero(tmp_path):
+    state = status_for(tmp_path, sized_report(["absent"] * 3))
+    assert "3 programs held, size not recorded in this receipt (2 need a fix)" in state["line"]
+    assert "0.0 MiB" not in state["line"] and all("size not recorded" in f for f in state["fixes"])
+
+
+def test_one_program_missing_its_size_is_said_plainly(tmp_path):
+    state = status_for(tmp_path, sized_report([13 * MIB, 24 * MIB, None]))
+    assert "held at least 37.0 MiB in 3 programs (1 size not recorded)" in state["line"]
+    assert "Program 2 [ap:SZ0002] · size not recorded · unresolved keep handle" in state["fixes"]
+
+
+def test_five_programs_needing_a_fix_are_all_named_on_status_and_managers(tmp_path, capsys):
+    import oc_managers
+    report = sized_report([MIB * (n + 1) for n in range(15)])  # 10 of 15 need a fix (two of every three)
+    state = status_for(tmp_path, report)
+    assert len(state["fixes"]) == 10 and all(f"[ap:SZ{n:04}]" in " ".join(state["fixes"]) for n in range(15) if n % 3 != 1)
+    five = {"apply": True, "programs": [row(f"[ap:FX{n:04}]", holds=["ConductorState [ap:S] does not parse: x"],
+                                            size=(n + 1) * MIB) for n in range(5)]}
+    folder = tmp_path / "daily" / "schedule"
+    (tmp_path / "daily" / "daily-20261124T200000Z.json").write_text(json.dumps(five))
+    state = alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
+    assert len(state["fixes"]) == 5 and "held 15.0 MiB in 5 programs (5 need a fix)" in state["line"]
+    assert schedule.show_status(folder, NOW + timedelta(hours=4)) in (0, 1)
+    printed = capsys.readouterr().out
+    assert all(f"needs a fix: Program [ap:FX{n:04}] · {n + 1}.0 MiB · parse error" in printed for n in range(5))
+    text = oc_managers.render({"sessions": [], "notes": [], "programs_ask": {"id": None, "why": "x"},
+                               "watch": {"id": None, "health": "unknown"}, "archive": state, "caller": {}})
+    assert all(f"  needs a fix: Program [ap:FX{n:04}]" in text for n in range(5))
