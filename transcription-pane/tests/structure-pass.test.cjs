@@ -88,65 +88,64 @@ test('anchors and skips: exact or whitespace-tolerant, unique, long enough, insi
   assert.deepEqual(plain(S.parseOps('[]')), []);
 });
 
-// Leg 11 (Dan): text that clearly never got refined may be refined as a whole passage, under its own looser check.
+// Leg 11 (Dan): text that clearly never got refined may be refined as a whole passage. Leg 16 (Dan's ruling [ap:VUAH3Z]):
+// a refine is anchored like every op and not word-checked; its guard is the prompt's rules, as for the chunk Refine.
 const RAW = 'so um the next thing I want to look at is ap k 8 f s e v which is the engine room map and like the function phone refine in m dot js you know it reads the passage first and then it calls the provider and I mean the cache is read every time so that is fine';
 const CLEAN = 'The next thing I want to look at is [ap:K8FSEV], which is the Engine Room map, and the function `phoneRefine` in `m.js`: it reads the passage first, and then it calls the provider.\n\nThe cache is read every time, so that is fine.';
-test('the refine op: a clearly unrefined passage (an AP-ID spelled out, a symbol spoken, tics, one big paragraph) is cleaned whole under its own check; the strict guard still holds every other op', () => {
+test('the refine op: a clearly unrefined passage (an AP-ID spelled out, a symbol spoken, tics, one big paragraph) is cleaned whole, anchored and not word-checked; the strict guard still holds every other op', () => {
   const draft = DRAFT + '\n\n' + RAW;
   const ok = S.plan(draft, [{ op: 'refine', find: RAW, replace: CLEAN }]);
-  assert.deepEqual(plain(ok.edits.map(e => e.op)), ['refine'], 'its own check lets the cleanup through');
+  assert.deepEqual(plain(ok.edits.map(e => e.op)), ['refine'], 'the cleanup lands');
   assert.ok(S.apply(draft, ok.edits).text.endsWith(CLEAN));
   assert.equal(S.summary(ok.edits), '1 unrefined passage refined');
   assert.deepEqual(plain(S.plan(draft, [{ op: 'format', find: RAW, replace: CLEAN }]).skipped.map(s => s.why)), ['would change words'],
     'the same edit under any other op meets the strict guard');
-  const dropped = CLEAN.replace(' it reads the passage first, and then it calls the provider.', '');  // a whole point gone
-  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: RAW, replace: dropped }]).skipped.map(s => s.why)), ['refine changed too much'], 'his meaning kept');
-  const added = CLEAN + ' Also we should rewrite the whole cache layer next week with a new design and new tests.';
-  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: RAW, replace: added }]).skipped.map(s => s.why)), ['refine changed too much'], 'almost no new words');
-  assert.equal(S.refineCheck(RAW, CLEAN), 'ok');
-  // At most half the draft per pass: a draft that is all unrefined text is a job for Refine, not the pass.
-  assert.deepEqual(plain(S.plan(RAW, [{ op: 'refine', find: RAW, replace: CLEAN }]).skipped.map(s => s.why)), ['refine over its share of the draft']);
-  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: 'so um the next thing', replace: 'The next thing' }]).skipped.map(s => s.why)), ['anchor too short'], 'a passage, never a phrase');
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: 'so um the', replace: 'The' }]).skipped.map(s => s.why)), ['anchor too short'], 'an anchor under MIN_FIND_WORDS, as for every op');
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: RAW.replace('provider', 'model'), replace: CLEAN }]).skipped.map(s => s.why)), ['passage changed'], 'a passage that changed is skipped');
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: RAW, replace: CLEAN }], draft.length - 40).skipped.map(s => s.why)), ['passage changed'], 'one reaching unsettled text is skipped');
   assert.equal(S.parseOps('[{"op":"refine","find":"a b","replace":"c"}]')[0].op, 'refine', 'parsed as its own kind');
   // STRUCTURE MODE carries Dan's caveat, and the fence lists the op.
   const mode = vm.runInContext('REFINE_STRUCTURE_MODE_PREAMBLE', ctx), fence = vm.runInContext('REFINE_STRUCTURE_FINAL_FENCE', ctx);
   assert.match(mode, /"refine": ONLY for text that, in your best judgment, clearly never got refined at all/);
   assert.match(mode, /Anchor Point IDs spelled out.*\n?.*symbol/s); assert.match(mode, /verbal tics/); assert.match(mode, /no\s+paragraph breaks/);
   assert.match(fence, /"fix", "refine"/);
+  // Leg 16: a spelled-out AP-ID or a spoken symbol goes as a refine (which lands), never as a fix (whose 4-word cap drops
+  // it); a quoted spelling stays; the prompt no longer says a refine is checked in code.
+  assert.match(mode, /still spelled out, or a symbol name still spoken out loud, is never a "fix"/);
+  assert.match(mode, /is a "refine" even in otherwise clean text/); assert.match(mode, /quoting the\s+spelling itself as an example/);
+  assert.match(mode, /Every edit but a "refine" is checked in code/); assert.doesNotMatch(mode, /a "refine" for keeping nearly all/);
+  assert.match(fence, /always a "refine", never a "fix"/);
 });
 
-// Leg 13 (Dan spells AP-IDs in the NATO alphabet): a spelled handle the replacement writes counts on neither side.
+// Dan's NATO-spelled AP-ID (Leg 13's pair) as the refine edit STRUCTURE MODE now sends it, alone or in a long draft.
 const SPOKEN = 'Oops, that was actually Anchor Point Kilo Mike Romeo Alpha Bravo Nine';
 const WRITTEN = 'Oops, that was actually [ap:KMRAB9]';
-test('the refine op and spelling: Dan\'s NATO-spelled AP-ID becomes its handle; a handle that does not match what he spelled, or a dropped sentence, still fails; every other op keeps the strict guard', () => {
-  assert.equal(S.refineCheck(SPOKEN, WRITTEN), 'ok', 'Dan\'s pair: the spelled letters and digits are the handle\'s, in order');
+test('a long refine edit and a short whole-draft refine both land (Leg 16: no half-draft cap); Dan\'s spelled AP-ID lands as its handle; every other op keeps the strict guard', () => {
   const draft = DRAFT + '\n\n' + SPOKEN;
   const ok = S.plan(draft, [{ op: 'refine', find: SPOKEN, replace: WRITTEN }]);
   assert.deepEqual(plain(ok.edits.map(e => e.op)), ['refine']);
   assert.ok(S.apply(draft, ok.edits).text.endsWith('\n\n' + WRITTEN), 'the AP-ID lands as its handle, not spelled out');
-  // A handle whose characters are not what he spelled: his spelled words count as ever, and the edit is skipped.
-  for (const wrong of ['[ap:KMRAB8]', '[ap:MKRAB9]', '[ap:KMRAB]', '[ap:KMRAB99]'])
-    assert.equal(S.refineCheck(SPOKEN, WRITTEN.replace('[ap:KMRAB9]', wrong)), 'changed', wrong + ' does not match the spelling');
-  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: SPOKEN, replace: WRITTEN.replace('9]', '8]') }]).skipped.map(s => s.why)), ['refine changed too much']);
-  // A dropped sentence still fails, the handle written or not.
-  const longer = SPOKEN + ', and the second pass should read the whole draft again before it sends anything to the Manager.';
-  assert.equal(S.refineCheck(longer, WRITTEN + ', and the second pass should read the whole draft again before it sends anything to the Manager.'), 'ok');
-  assert.equal(S.refineCheck(longer, WRITTEN + '.'), 'changed', 'the second sentence dropped');
-  // The other ways he spells: numerals, single letters, "x ray", "anchor point ID", two handles in one passage.
-  assert.equal(S.refineCheck('Oops, that was actually anchor point kilo mike romeo alpha bravo 9', WRITTEN), 'ok');
-  assert.equal(S.refineCheck('Oops, that was actually anchor point K M R A B 9', WRITTEN), 'ok');
-  assert.equal(S.refineCheck('Oops, that was actually anchor point KMRAB9', WRITTEN), 'ok', 'already one word: "anchor point" announced it');
-  assert.equal(S.refineCheck('Then read anchor point ID x ray zulu one two delta echo first', 'Then read [ap:XZ12DE] first'), 'ok');
-  assert.equal(S.refineCheck('Compare anchor point kilo eight foxtrot sierra echo victor with anchor point golf oscar kilo two november zulu please',
-    'Compare [ap:K8FSEV] with [ap:GOK2NZ] please'), 'ok');
-  assert.equal(S.refineCheck('Compare anchor point kilo eight foxtrot sierra echo victor with anchor point golf oscar kilo two november zulu please',
-    'Compare [ap:K8FSEV] with [ap:GOK2NX] please'), 'changed', 'the second handle does not match');
-  // A symbol name spoken and written in backticks is the same kind of token.
-  assert.equal(S.refineCheck('so the function build context in app dot js reads the whole draft before it calls the provider',
-    'The function `buildContext` in `app.js` reads the whole draft before it calls the provider.'), 'ok');
-  // Every other op keeps the strict guard: the same spelled handle as a heading, format or fix is refused.
-  for (const op of ['format', 'fix', 'paragraph'])
+  // His sentence alone: the whole draft is the refine (the half-draft cap refused this one).
+  const alone = S.plan(SPOKEN, [{ op: 'refine', find: SPOKEN, replace: WRITTEN }]);
+  assert.deepEqual(plain(alone.edits.map(e => e.op)), ['refine'], 'a short whole-draft refine lands');
+  assert.equal(S.apply(SPOKEN, alone.edits).text, WRITTEN);
+  // A long unrefined draft, nine tenths of it raw, refined in one edit (the cap refused this one too).
+  const longRaw = Array.from({ length: 6 }, () => RAW).join(' and then '), head = '# A short refined start\n\nThis part is refined.\n\n';
+  const longClean = Array.from({ length: 6 }, () => CLEAN).join('\n\n');
+  const long = S.plan(head + longRaw, [{ op: 'refine', find: longRaw, replace: longClean }]);
+  assert.ok(longRaw.length > 0.9 * (head + longRaw).length);
+  assert.deepEqual(plain(long.edits.map(e => e.op)), ['refine'], 'a long refine edit lands');
+  assert.equal(S.apply(head + longRaw, long.edits).text, head + longClean);
+  // Two refine edits together past half the draft land too, beside a heading edit the strict guard passes.
+  const two = head + RAW + '\n\n' + RAW.replace('so um', 'and uh');
+  const both = S.plan(two, [{ op: 'refine', find: RAW, replace: CLEAN }, { op: 'refine', find: RAW.replace('so um', 'and uh'), replace: CLEAN },
+    { op: 'heading', find: 'This part is refined.', replace: '## Refined\n\nThis part is refined.' }]);
+  assert.deepEqual(plain(both.edits.map(e => e.op)), ['heading', 'refine', 'refine']);
+  // Every other op keeps the strict guard: the same spelled handle as a heading, format, fix or paragraph is refused.
+  for (const op of ['heading', 'format', 'fix', 'paragraph'])
     assert.deepEqual(plain(S.plan(draft, [{ op, find: SPOKEN, replace: WRITTEN }]).skipped.map(s => s.why)), ['would change words'], op);
+  assert.equal(S.refineCheck, undefined, 'the refine check is gone');
+  for (const name of ['REFINE_KEEP', 'REFINE_NEW', 'REFINE_SHARE', 'REFINE_MIN_WORDS']) assert.equal(S[name], undefined, name + ' is gone');
 });
 
 test('applied to a draft that grew and changed after the pass read it: untouched passages take their edits, the caret follows, his edit makes its op miss, new chunks are left alone', () => {

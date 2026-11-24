@@ -14,12 +14,9 @@
 //     lines, line breaks, list markers, Markdown marks, punctuation and case; only an op 'fix' may change one span of at
 //     most FIX_MAX_WORDS words each way (at most MAX_FIXES per pass): a misheard AP-ID or symbol name;
 //   - an op 'refine' (Leg 11, Dan: text that clearly never went through a cleanup, its AP-IDs spelled out, symbol names
-//     spoken, one big paragraph, obvious tics) may clean a whole passage as normal mode would, under its own looser check
-//     (refineCheck): at least REFINE_KEEP of his content words kept in order (fillers and single letters aside), at most
-//     REFINE_NEW new words, and refine passages together at most REFINE_SHARE of the draft per pass. An AP-ID he spelled
-//     ("anchor point kilo mike romeo alpha bravo nine", NATO words, spoken digits, letters) or a symbol he spoke ("build
-//     context") counts on neither side when the replacement writes that exact handle ([ap:KMRAB9]) or `symbol` (Leg 13,
-//     spoken). Every other op keeps the strict guard.
+//     spoken, one big paragraph, obvious tics) cleans a whole passage as normal mode would: anchored like every op, and not
+//     word-checked (Leg 16, Dan's ruling [ap:VUAH3Z]: its guard is the prompt's rules, as for the chunk Refine). Every other
+//     op keeps the strict guard.
 // Anything else is skipped and counted. Applied edits keep the caret; one ↶ restores the text from before the last pass
 // (chunks appended since are kept). The gate is the wait before a Send that this lane's passes cause, with Send now and
 // ✕ Cancel send (Leg 8).
@@ -35,23 +32,6 @@
   const HEAD = 64;                      // a draft no longer starting with these characters of the last pass's text was replaced
   const GUARD_MS = 500;                 // ✕ Cancel send ignores a press this soon after it appeared (gate)
   const KINDS = new Set(['heading', 'paragraph', 'format', 'emoji', 'fix', 'refine']);
-  // An op 'refine' (unrefined text cleaned as a whole passage): its own looser check, and a bound on how much of the draft.
-  const REFINE_MIN_WORDS = 8;           // a passage, not a phrase
-  const REFINE_KEEP = 0.85;             // at least this share of his content words stays, in order (the meaning kept)
-  const REFINE_NEW = 0.15;              // at most this share of new words (a written AP-ID, a symbol in backticks), plus 3
-  const REFINE_SHARE = 0.5;             // refine passages together cover at most this share of the draft's characters per pass
-  // Not content: the spoken fillers normal mode removes (single letters, as in a spelled-out ID, count as none either).
-  const FILLERS = new Set(['um', 'uh', 'uhm', 'er', 'erm', 'ah', 'like', 'just', 'so', 'you', 'know', 'mean', 'okay', 'ok', 'well',
-    'basically', 'actually', 'literally', 'dot']);
-  // Spelling tokens (Leg 13: Dan spells AP-IDs in the NATO alphabet): one character per spoken word. A single letter or a
-  // number stands for itself, "x ray" for x.
-  const SPELLED = new Map(Object.entries({ alpha: 'a', alfa: 'a', bravo: 'b', charlie: 'c', delta: 'd', echo: 'e', foxtrot: 'f',
-    golf: 'g', hotel: 'h', india: 'i', juliet: 'j', juliett: 'j', kilo: 'k', lima: 'l', mike: 'm', november: 'n', oscar: 'o',
-    papa: 'p', quebec: 'q', romeo: 'r', sierra: 's', tango: 't', uniform: 'u', victor: 'v', whiskey: 'w', whisky: 'w', xray: 'x',
-    yankee: 'y', zulu: 'z', zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8',
-    nine: '9', niner: '9' }));
-  // Spoken between the parts of a symbol name ("m dot js" for `m.js`).
-  const JOINERS = new Set(['dot', 'underscore', 'dash', 'hyphen', 'slash']);
 
   // ---- The wording guard
   const PICTO = /\p{Extended_Pictographic}/u;
@@ -74,66 +54,6 @@
     const removed = a.length - i - j, added = b.length - i - j;
     if (!removed && !added) return 'same';
     return removed <= FIX_MAX_WORDS && added <= FIX_MAX_WORDS ? 'fix' : 'changed';
-  }
-  // The longest common subsequence of two word lists (his words kept, in order); null when too long to check here.
-  function lcs(a, b) {
-    if (a.length * b.length > 16e6) return null;
-    let prev = new Uint32Array(b.length + 1), row = new Uint32Array(b.length + 1);
-    for (let i = 1; i <= a.length; i++) {
-      for (let j = 1; j <= b.length; j++) row[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], row[j - 1]);
-      [prev, row] = [row, prev];
-    }
-    return prev[b.length];
-  }
-  // What a refine wrote as one that Dan spoke out loud (Leg 13): each AP-ID handle in `after` ([ap:KMRAB9]) whose
-  // characters the passage's words `a` spell in order ("kilo mike romeo alpha bravo nine", "K M R A B 9", or already
-  // "KMRAB9"), with the words announcing it just before ("anchor point" or "ap", then "id"), and each `symbol` in
-  // backticks the words say part by part ("build context" for `buildContext`, "m dot js" for `m.js`). Returns the
-  // indexes of `a` so spoken (each handle or symbol matches its first free spelling) and `after` without them.
-  function spoken(a, after) {
-    const skip = new Set(), free = (i, j) => { for (let k = i; k < j; k++) if (skip.has(k)) return false; return true; };
-    const take = (i, j) => { for (let k = i; k < j; k++) skip.add(k); return ' '; };
-    const char = i => a[i] === 'x' && a[i + 1] === 'ray' ? ['x', 2] : SPELLED.has(a[i]) ? [SPELLED.get(a[i]), 1]
-      : /^(?:\p{L}|\p{N}+)$/u.test(a[i] ?? '') ? [a[i], 1] : null;
-    const spells = (i, core) => {  // the index after the words from i that spell `core` exactly, else -1
-      let got = '';
-      while (got.length < core.length) { const c = char(i); if (!c || !core.startsWith(got + c[0])) return -1; got += c[0]; i += c[1]; }
-      return i;
-    };
-    const rest = String(after ?? '').replace(/\[ap:([a-z0-9]+)\]/gi, (handle, core) => {
-      core = core.toLowerCase();
-      for (let i = 0; i < a.length; i++) {
-        const end = a[i] === core ? i + 1 : spells(i, core);  // already one word ("anchor point KMRAB9"), else spelled
-        if (end < 0 || !free(i, end)) continue;
-        let from = i;
-        if (a[from - 1] === 'id') from--;
-        if (a[from - 2] === 'anchor' && a[from - 1] === 'point') from -= 2; else if (a[from - 1] === 'ap') from--;
-        return take(free(from, i) ? from : i, end);
-      }
-      return handle;
-    }).replace(/`([^`\n]+)`/g, (symbol, name) => {
-      const whole = (name.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join('');
-      for (let i = 0; whole && i < a.length; i++) {
-        if (skip.has(i) || !whole.startsWith(a[i])) continue;
-        let got = a[i], j = i + 1;
-        for (; got.length < whole.length && j < a.length && !skip.has(j); j++) {
-          if (whole.startsWith(got + a[j])) got += a[j]; else if (!JOINERS.has(a[j])) break;
-        }
-        if (got === whole) return take(i, j);
-      }
-      return symbol;
-    });
-    return { skip, rest };
-  }
-  // An op 'refine': 'ok', 'too long', or 'changed' (his content words not kept in order, or too many new words). A handle or
-  // symbol he spoke out loud and the replacement writes (spoken) counts on neither side: its spelled words are not content to
-  // keep, and the handle or symbol is not a new word; a handle whose characters do not match what he spelled counts as ever.
-  function refineCheck(before, after) {
-    const all = words(before), { skip, rest } = spoken(all, after);
-    const a = all.filter((w, i) => !skip.has(i)), b = words(rest), content = a.filter(w => w.length > 1 && !FILLERS.has(w));
-    const kept = lcs(content, b), same = lcs(a, b);
-    if (kept == null || same == null) return 'too long';
-    return kept >= REFINE_KEEP * content.length && b.length - same <= REFINE_NEW * a.length + 3 ? 'ok' : 'changed';
   }
 
   // ---- The model's answer
@@ -159,28 +79,23 @@
     return { why: loose.length ? 'not unique' : 'passage changed' };
   }
 
-  // Which operations can apply to `text` now: anchored, guarded, non-overlapping, within the settled `limit`.
+  // Which operations can apply to `text` now: anchored, guarded, non-overlapping, within the settled `limit`. A 'refine' is
+  // anchored and placed like every op but not word-checked (Leg 16, Dan's ruling [ap:VUAH3Z]); every other op keeps the
+  // strict guard (Dan's ruling [ap:I6TF1F]): his words unchanged, a 'fix' for a few of them, MAX_FIXES a pass.
   function plan(text, ops, limit = text.length) {
     const edits = [], skipped = [];
-    let fixes = 0, refined = 0;
+    let fixes = 0;
     for (const o of ops || []) {
-      const refine = o.op === 'refine';
-      if (words(o.find).length < (refine ? REFINE_MIN_WORDS : MIN_FIND_WORDS)) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
+      if (words(o.find).length < MIN_FIND_WORDS) { skipped.push({ ...o, why: 'anchor too short' }); continue; }
       const at = locate(text, o.find, limit);
       if (at.why) { skipped.push({ ...o, why: at.why }); continue; }
-      if (refine) {
-        // Its own looser check, never the strict guard's silent drop: kept meaning, few new words, a bounded share.
-        const verdict = refineCheck(text.slice(at.start, at.end), o.replace);
-        if (verdict !== 'ok') { skipped.push({ ...o, why: verdict === 'too long' ? 'refine too long to check' : 'refine changed too much' }); continue; }
-        if (refined + (at.end - at.start) > REFINE_SHARE * text.length) { skipped.push({ ...o, why: 'refine over its share of the draft' }); continue; }
-      } else {
+      if (o.op !== 'refine') {
         const verdict = compare(text.slice(at.start, at.end), o.replace);
         if (verdict === 'changed' || (verdict === 'fix' && (o.op !== 'fix' || ++fixes > MAX_FIXES))) {
           skipped.push({ ...o, why: 'would change words' }); continue;
         }
       }
       if (edits.some(e => at.start < e.end && e.start < at.end)) { skipped.push({ ...o, why: 'overlaps another' }); continue; }
-      if (refine) refined += at.end - at.start;
       edits.push({ op: o.op, start: at.start, end: at.end, before: text.slice(at.start, at.end), after: o.replace });
     }
     edits.sort((x, y) => x.start - y.start);
@@ -233,7 +148,7 @@
   //   id=opc-pane@opcStructure.lane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored, wording-guarded edits (plan/apply) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
+  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored edits (plan/apply: every op but a refine wording-guarded) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
   // ]
   function lane(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
@@ -398,6 +313,6 @@
     return { dictated, send: sendDraft, chunks, cancel, pending: () => pending, waiting: () => !!sendNow };
   }
 
-  globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, refineCheck, locate, summary, emojiOnly,
-    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS, GUARD_MS, REFINE_KEEP, REFINE_NEW, REFINE_SHARE, REFINE_MIN_WORDS });
+  globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,
+    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS, GUARD_MS });
 })();
