@@ -30,7 +30,7 @@ never listed). In the daily base, **H** the daemon's `archive_folder.json`, `bro
 lists, `/etc` pieces (the two root-only files through the one narrow sudo rule, below), the repositories' ignored local
 files, and each named home checkout's HEAD, status, uncommitted diff and small untracked files (`git
 --no-optional-locks`). **J** the Claude Code binaries, only when their version changes (a hard-linked copy is stored
-once). The daemon's Windows folder, `/etc`, the repositories and the home are only read. Still to come: `verify`.
+once). The daemon's Windows folder, `/etc`, the repositories and the home are only read.
 
 A database is copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage` (Linux disk), checked
 with `quick_check`, then compressed (a big one by parallel workers, into one gzip file `gunzip` reads as usual): never
@@ -47,8 +47,9 @@ and `receipt.json` (bytes, files, seconds and the checksum of every file, anythi
 writes `YYYYMMDDTHHMMZ-6h-usage\E.sqlite3.gz` and `…-6h-host\F.sqlite3.gz`, each with its receipt.
 G writes `…-1h-nodes\G.json.gz`, J `…-daily-claude\J.tar.gz` (a daily base whose J is unchanged names that folder);
 H and I sit in the daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failure.json`,
-`runs.jsonl` (rotated at 512 KB), the Library's `library-last-run.json` (and `-success`, `-failure`) and, while an
-alarm is latched, `ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily, 8 weekly
+`runs.jsonl` (rotated at 512 KB), the Library's `library-last-run.json` (and `-success`, `-failure`), the verify's
+`verify-last-run.json` (and `-success`, `-failure`; `verify-one-…` for one snapshot) and, while an alarm is latched,
+`ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily, 8 weekly
 and 12 monthly, plus any snapshot a kept one depends on; E keeps its newest 4 and the first of each of 7 days, F the
 same plus the first of each of 4 weeks, G its newest 24 and the first of each of 14 days and 8 weeks, J its newest 2
 (`oc.sh backup prune --dry-run` shows why).
@@ -78,15 +79,29 @@ and every raw byte of it is clean. Any value found fails that item and nothing o
 items go in as they are.
 
 
+## Verify (weekly): the copies read back
+
+`oc.sh backup verify` (Sunday 05:45, `wsl-backup-weekly.timer`; by hand any time, about 7 minutes) checks every
+packed file's checksum in every local snapshot and Library set, and that every C delta finds its base. Then it
+proves each group's newest copy reads back: the tars streamed, never unpacked to disk (every file read through, every
+`.json` and transcript line parsed, counts and sizes against the receipt and C's manifest); each database unpacked
+into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_check`ed, then removed through the
+guard; G parsed. The Library's newest daily set, weekly transcripts and host copy and every export get the same, and
+B's credential tables must be empty. `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
+thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
+and fails the second time. Receipt: `receipts\verify-last-run.json`; `status` shows the last verify and turns red when
+it failed or none has passed for 8 days.
+
 ## Schedules and alarms
 
 System units, not user units: `wsl-backup-15m.timer` (every 15 minutes), `wsl-backup-1h.timer` (:05, G, and the
-Library catch-up), `wsl-backup-6h.timer` and `wsl-backup-daily.timer` (05:15, then the Library), in
-`/etc/systemd/system`, running as `daniel347x` at idle I/O priority.
+Library catch-up), `wsl-backup-6h.timer`, `wsl-backup-daily.timer` (05:15, then the Library) and
+`wsl-backup-weekly.timer` (Sunday 05:45, `verify`), in `/etc/systemd/system`, running as `daniel347x` at idle I/O
+priority.
 `journalctl -u 'wsl-backup-*'` shows one line per run. A run exits 1 when it failed and 3 when an alarm is latched;
-systemd marks both failed. One lock: a 15-minute run that lands while a 6-hour or daily run works is an expected,
-recorded skip (it fails only after 120 or 60 minutes), and while such a run is marked in `receipts\current-run.json`
-neither `status` nor the watchdog counts the 15-minute copies as stale.
+systemd marks both failed. One lock: a 15-minute run that lands while an hourly, 6-hour, daily, Library or verify run
+works is an expected, recorded skip (it fails only past that holder's limit, `busy_fail_minutes`), and while such a
+run is marked in `receipts\current-run.json` neither `status` nor the watchdog counts the 15-minute copies as stale.
 
 - **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.
@@ -95,10 +110,13 @@ neither `status` nor the watchdog counts the 15-minute copies as stale.
 - **Watchdog:** the Windows task `wsl-backup-watchdog` (`scripts/windows/wsl_backup_watchdog.ps1`) checks hourly and
   shows a Windows notification when the newest good run is over 45 minutes old, an alarm is latched, or WSL is down.
   `-Status` shows the task and its last check; `-Test` shows one notification.
+- **The Manager App** shows an amber *WSL backup needs attention* box (desktop and `/m`) once `status` has been red,
+  or History's capture failed or stale, for five minutes without a break; never from one failed read
+  (`transcription-pane/README.md` § *The backup box*).
 
 ## Restore
 
-Always into a new side folder; never in place:
+Into a new side folder (every group, A-J):
 
 ```bash
 bash …/oc.sh backup restore B --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-b   # unpacks and quick_checks
@@ -107,8 +125,14 @@ bash …/oc.sh backup restore C --from 20261124T0430Z-15m --to /mnt/c/tmp/restor
 
 G comes back as the daemon's snapshot file (`restore G --from …-1h-nodes`), J from its `…-daily-claude` folder.
 A Library set unpacks the same way by hand (`tar -xzf`, `gunzip`); its logins must be signed in again (plan §6.3).
-Putting a database back: stop its program first, move the live file aside (never delete it), copy the restored file
-in without any old `-wal`/`-shm` (plan §4.2, §6).
+
+**A database back in place** (B, D, E, F): `restore B --from SNAPSHOT --in-place`. It refuses while the owner runs
+(any process holding the file or its `-wal`/`-shm` open, or B's OpenCode on 4096, D's App on 9911, History's lock or
+capture timer, E's three usage timers) and names what to stop; it never stops anything. The copy is checked in
+staging, the current database and its `-wal`/`-shm` are moved aside as `….before-restore-STAMP` (never deleted,
+never onto an existing name), and the checked copy goes in with no old `-wal`/`-shm` beside it. Then start the
+owner again. Trees (A, C, the rest) go to a side folder: copy back what you need by plan §6.1 (transcripts: only
+missing or shorter files; logins: keep mode 600, which the tar records, not `/mnt/e`).
 
 ## Install (once per machine)
 

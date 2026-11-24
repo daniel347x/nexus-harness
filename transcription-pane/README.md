@@ -2269,6 +2269,16 @@ the Claude host 5 s for its running-account counts; a slower host reads as *Runn
 never as unknown sign-ins. Code: `GRACE_MS` in `static/claude-renewal.js`, `HOST_STATUS_BUDGET` in
 `scripts/oc_claude_accounts.py`.
 
+**💾 The backup box.** Under the same header, desktop and phone, an amber **WSL backup needs attention** box
+appears when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
+minutes without a break: no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`),
+a verify that failed or is overdue, a Library copy missing. It names the problem and the one command,
+`oc.sh backup status`, and goes at the first good reading. A failed or late reading shows nothing; the
+Windows watchdog covers WSL itself being down (`docs/backup.md`). The page reads `GET /api/backup/status`
+once a minute (`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a good reading reused 45 s);
+code: `static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
+browser `--suite backup-warning`, `tests/test_backup_status.py`.
+
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
 (`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
 the server in memory. The browser does not store or redisplay the paste or receive the annual token.
