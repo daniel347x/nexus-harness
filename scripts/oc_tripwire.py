@@ -75,6 +75,10 @@ DEFAULT_SERVICES = [
 DEFAULT_SESSION_EXEMPT = [
     {'name': 'claude context mcp', 'exe': 'python*', 'args': ['/scripts/claude_context_mcp.py']},
 ]
+# A session's direct child that hosts its shells: kept running (the host can still end them), its children frozen.
+DEFAULT_SESSION_PASSTHROUGH = [
+    {'name': 'opencode pty daemon', 'exe': 'opencode-pty', 'args': ['daemon']},
+]
 # Work beneath a service that is frozen anyway: History's daily sweep and trim, run by the Manager App.
 DEFAULT_SERVICE_WORK = [
     {'name': 'history sweep', 'under': 'manager app', 'args': ['/scripts/oc_history.py', 'sweep']},
@@ -151,6 +155,7 @@ class Config:
         self.sessions = proc.get('sessions', DEFAULT_SESSIONS)
         self.services = proc.get('services', DEFAULT_SERVICES)
         self.session_exempt = proc.get('session_exempt', DEFAULT_SESSION_EXEMPT)
+        self.session_passthrough = proc.get('session_passthrough', DEFAULT_SESSION_PASSTHROUGH)
         self.service_work = proc.get('service_work', DEFAULT_SERVICE_WORK)
         timers = data.get('timers', {})
         self.timers_system = timers.get('system', DEFAULT_TIMERS['system'])
@@ -451,7 +456,7 @@ def crop(text: str, n: int = 300) -> str:
 #   id=oc-tripwire@plan_freeze,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Which exact PIDs a halt freezes, read from /proc: every descendant of each top-level agent session (claude, opencode serve), parents before children, minus a session's service children (context MCP); History's sweep beneath the Manager App; and, outside the trees, a process deleting in the tripped zone (argv rm -r/find -delete/rmtree with a path link) or a user process walking it with open directory handles. Services, the watcher and system processes are never chosen. Never a name-pattern kill.,
+#   comment=Which exact PIDs a halt freezes, read from /proc: every descendant of each top-level agent session (claude, opencode serve), parents before children, minus a session's service children (context MCP) and its shell host itself (the opencode-pty daemon runs on, its shells freeze); History's sweep beneath the Manager App; and, outside the trees, a process deleting in the tripped zone (argv rm -r/find -delete/rmtree with a path link) or a user process walking it with open directory handles. Services, the watcher and system processes are never chosen. Never a name-pattern kill.,
 # ]
 def plan_freeze(procs: dict[int, Proc], cfg: Config, zone: list[str], *, own: set[int],
                 already: set[int] = frozenset(), walkers: bool = True) -> tuple[list[dict], dict]:
@@ -491,9 +496,11 @@ def plan_freeze(procs: dict[int, Proc], cfg: Config, zone: list[str], *, own: se
         for c in kids.get(r, []):
             if first_match(cfg.session_exempt, procs[c].argv):
                 continue
-            take(c, f"tool execution under {rule['name']} {r}", r)
-            for d in descendants(c, kids):
-                take(d, f"tool execution under {rule['name']} {r}", r)
+            heads = kids.get(c, []) if first_match(cfg.session_passthrough, procs[c].argv) else [c]
+            for h in heads:
+                take(h, f"tool execution under {rule['name']} {r}", r)
+                for d in descendants(h, kids):
+                    take(d, f"tool execution under {rule['name']} {r}", r)
     for s in services:
         name = first_match(cfg.services, procs[s].argv)['name']
         work = [w for w in cfg.service_work if w.get('under') == name]
@@ -1367,7 +1374,7 @@ folders = [
 ]
 
 # Exemptions and agent sessions: the defaults in oc_tripwire.py (DEFAULT_SESSIONS, DEFAULT_SERVICES,
-# DEFAULT_SESSION_EXEMPT, DEFAULT_SERVICE_WORK) apply unless a [processes] table here replaces them.
+# DEFAULT_SESSION_EXEMPT, DEFAULT_SESSION_PASSTHROUGH, DEFAULT_SERVICE_WORK) apply unless a [processes] table here replaces them.
 # Timers paused on a halt: DEFAULT_TIMERS unless a [timers] table (system = [...], user = [...]) replaces them.
 '''
 

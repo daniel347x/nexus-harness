@@ -79,6 +79,9 @@ def test_plan_freeze_takes_tool_trees_parents_first_and_spares_services(tmp_path
         P(20, 1, '/h/.opencode/bin/opencode', 'serve', '--service'),
         P(21, 20, 'bash'),
         P(22, 21, 'sleep', '9'),
+        P(23, 20, '/h/.cache/opencode/bin/opencode-pty/0.6.0/opencode-pty', 'daemon', '--runtime-dir', 'x'),
+        P(24, 23, 'bash'),
+        P(25, 24, 'rm', '-rf', '/home/x'),
         P(30, 1, 'python3', '/r/transcription-pane/server.py'),
         P(31, 30, 'bash', '/r/scripts/oc.sh', 'claude_accounts', 'status'),
         P(32, 30, '/v/python', '-X', 'utf8', '/r/scripts/oc_history.py', 'sweep'),
@@ -87,7 +90,7 @@ def test_plan_freeze_takes_tool_trees_parents_first_and_spares_services(tmp_path
     ]}
     targets, layout = tw.plan_freeze(procs, cfg, [str(tmp_path)], own={999}, walkers=False)
     order = [t['pid'] for t in targets]
-    assert set(order) == {13, 14, 50, 21, 22, 32}
+    assert set(order) == {13, 14, 50, 21, 22, 24, 25, 32}          # the pty daemon (23) runs on, its shells freeze
     assert order.index(13) < order.index(14) and order.index(13) < order.index(50) and order.index(21) < order.index(22)
     assert {r['pid'] for r in layout['roots']} == {11, 20}
     assert {s['pid'] for s in layout['services']} == {10, 30, 40}
