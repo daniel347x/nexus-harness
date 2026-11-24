@@ -214,6 +214,11 @@ class Stub:
             except ValueError:
                 params = {}
         params = params if isinstance(params, dict) else {}
+        if "_nexus" in params:
+            # OpenCode's MCP plugins add the daemon's invocation key (_nexus) to every Workflowy call; it is the
+            # daemon's protocol, not part of the call, and the recordings never carried it.
+            params = {k: v for k, v in params.items() if k != "_nexus"}
+            args = {**args, "params": params}
         handles = set(AP.findall(json.dumps(params))) | {params.get(k) for k in HANDLE_KEYS if isinstance(params.get(k), str)}
         op = getattr(self, f"op_{tool}_{(verb or '').replace('.', '_')}", None)
         kind, text = None, None

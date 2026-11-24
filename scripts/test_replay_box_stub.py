@@ -181,6 +181,15 @@ def test_recorded_call_replays_byte_for_byte(box):
     assert (row["tool"], row["verb"], row["chars"]) == ("node", "read", len(text))
 
 
+def test_the_invocation_key_is_protocol_not_part_of_the_call(box):
+    # OpenCode's MCP plugins add the daemon's _nexus invocation key; a recorded call still replays exactly.
+    key = {"protocol": 1, "invocation_id": "nxi1-test", "intent": "invoke"}
+    text = box.stub.call("node", {"verb": "read", "params": {"node_handle": REPLAY_ONLY, "_nexus": key}})
+    assert text == "RECORDED-ONLY\nsecond line\n\n"
+    row = journal(box.out)[-1]
+    assert row["kind"] == "recorded" and "_nexus" not in row["params"]
+
+
 def test_frozen_node_reads_and_the_anchor_point_header(box):
     note, header = NODES[FROZEN]["note"], NODES[FROZEN]["header"]
     size = len(note.encode("utf-8"))
