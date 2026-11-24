@@ -2075,7 +2075,12 @@ Send's own existing prompts), is available whenever Send is (a click on it while
 and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
 the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
 Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
-The phone's RA&S is the same (see *Phone Manager page*). **Ctrl+Alt+Shift+R** is RA&S's *Refine, then Send* from the
+On the phone, since Leg 12 (2026-11-24, [ap:66SFR3]), RA&S's two choices live in one **Refine…** menu: the bottom row is
+**Refine… · ⋯ · Send** and the maximize toggle, and Refine… opens six choices, each action alone and then Send: Refine ·
+Refine, then Send · After --- · After ---, then Send · Structure pass (one pass over the whole draft now) · Structure pass,
+then Send (the pass, then Send, through the structure gate with Send now and ✕ Cancel send). Refine… reads Cancel while a
+Refine runs on that draft (a tap cancels it); the then Send choices follow Send's hold (`m.js` `setRefineMenu`,
+`structurePassNow`; see *Phone Manager page*). The desktop's row is unchanged. **Ctrl+Alt+Shift+R** is RA&S's *Refine, then Send* from the
 keyboard: the menu item's own action (`rasChoice`), so it runs only while RA&S is available; Alt+R (Alt+Shift+R too) stays
 ✨ Refine. Not Alt+Shift+R: Chrome gives an extension's shortcut its key before the page (the Obsidian Web Clipper's reader
 holds Alt+Shift+R in Dan's profile), and no extension may take a Ctrl+Alt key. In a Reply or Edit Note window it is that
