@@ -115,6 +115,39 @@ test('the refine op: a clearly unrefined passage (an AP-ID spelled out, a symbol
   assert.match(fence, /"fix", "refine"/);
 });
 
+// Leg 13 (Dan spells AP-IDs in the NATO alphabet): a spelled handle the replacement writes counts on neither side.
+const SPOKEN = 'Oops, that was actually Anchor Point Kilo Mike Romeo Alpha Bravo Nine';
+const WRITTEN = 'Oops, that was actually [ap:KMRAB9]';
+test('the refine op and spelling: Dan\'s NATO-spelled AP-ID becomes its handle; a handle that does not match what he spelled, or a dropped sentence, still fails; every other op keeps the strict guard', () => {
+  assert.equal(S.refineCheck(SPOKEN, WRITTEN), 'ok', 'Dan\'s pair: the spelled letters and digits are the handle\'s, in order');
+  const draft = DRAFT + '\n\n' + SPOKEN;
+  const ok = S.plan(draft, [{ op: 'refine', find: SPOKEN, replace: WRITTEN }]);
+  assert.deepEqual(plain(ok.edits.map(e => e.op)), ['refine']);
+  assert.ok(S.apply(draft, ok.edits).text.endsWith('\n\n' + WRITTEN), 'the AP-ID lands as its handle, not spelled out');
+  // A handle whose characters are not what he spelled: his spelled words count as ever, and the edit is skipped.
+  for (const wrong of ['[ap:KMRAB8]', '[ap:MKRAB9]', '[ap:KMRAB]', '[ap:KMRAB99]'])
+    assert.equal(S.refineCheck(SPOKEN, WRITTEN.replace('[ap:KMRAB9]', wrong)), 'changed', wrong + ' does not match the spelling');
+  assert.deepEqual(plain(S.plan(draft, [{ op: 'refine', find: SPOKEN, replace: WRITTEN.replace('9]', '8]') }]).skipped.map(s => s.why)), ['refine changed too much']);
+  // A dropped sentence still fails, the handle written or not.
+  const longer = SPOKEN + ', and the second pass should read the whole draft again before it sends anything to the Manager.';
+  assert.equal(S.refineCheck(longer, WRITTEN + ', and the second pass should read the whole draft again before it sends anything to the Manager.'), 'ok');
+  assert.equal(S.refineCheck(longer, WRITTEN + '.'), 'changed', 'the second sentence dropped');
+  // The other ways he spells: numerals, single letters, "x ray", "anchor point ID", two handles in one passage.
+  assert.equal(S.refineCheck('Oops, that was actually anchor point kilo mike romeo alpha bravo 9', WRITTEN), 'ok');
+  assert.equal(S.refineCheck('Oops, that was actually anchor point K M R A B 9', WRITTEN), 'ok');
+  assert.equal(S.refineCheck('Then read anchor point ID x ray zulu one two delta echo first', 'Then read [ap:XZ12DE] first'), 'ok');
+  assert.equal(S.refineCheck('Compare anchor point kilo eight foxtrot sierra echo victor with anchor point golf oscar kilo two november zulu please',
+    'Compare [ap:K8FSEV] with [ap:GOK2NZ] please'), 'ok');
+  assert.equal(S.refineCheck('Compare anchor point kilo eight foxtrot sierra echo victor with anchor point golf oscar kilo two november zulu please',
+    'Compare [ap:K8FSEV] with [ap:GOK2NX] please'), 'changed', 'the second handle does not match');
+  // A symbol name spoken and written in backticks is the same kind of token.
+  assert.equal(S.refineCheck('so the function build context in app dot js reads the whole draft before it calls the provider',
+    'The function `buildContext` in `app.js` reads the whole draft before it calls the provider.'), 'ok');
+  // Every other op keeps the strict guard: the same spelled handle as a heading, format or fix is refused.
+  for (const op of ['format', 'fix', 'paragraph'])
+    assert.deepEqual(plain(S.plan(draft, [{ op, find: SPOKEN, replace: WRITTEN }]).skipped.map(s => s.why)), ['would change words'], op);
+});
+
 test('applied to a draft that grew and changed after the pass read it: untouched passages take their edits, the caret follows, his edit makes its op miss, new chunks are left alone', () => {
   const seen = DRAFT;
   const ops = [
