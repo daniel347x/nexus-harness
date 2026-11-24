@@ -193,7 +193,7 @@
       const button=releaseButton(),sendRect=sendButton().getBoundingClientRect();
       check(label+' · explanation/release is immediately beside the real Send, with RA&S held but Refine available',!!button&&!button.hidden&&!button.disabled&&
         (phone?button.getBoundingClientRect().top>=sendRect.top:button.parentNode===sendButton().parentNode)&&
-        d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&!d.getElementById(phone?'m-refine':'refine-btn').disabled);
+        d.getElementById(phone?'m-ras-refine':'refine-send-btn').disabled&&!d.getElementById(phone?'m-refine':'refine-btn').disabled);
       await tap(button);
       let dialog=d.querySelector('.pane-held-send-dialog');
       check(label+' · trusted click/tap opens full identity, reason and honest local-release explanation '+JSON.stringify({open:dialog?.open,text:dialog?.textContent,focus:d.activeElement?.outerHTML?.slice(0,200),trusted:fx.trusted.slice(-2),errors:fx.errors}),dialog?.open&&dialog.textContent.includes(operationId)&&
@@ -229,7 +229,7 @@
       await tap(d.querySelector('.pane-held-send-dialog button:last-child'));
       if(backend==='opencode') {
         check(label+' · I2 first-message checked release opens Send AND RA&S while A HTTP is still unresolved',
-          !sendButton().disabled&&!d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&!!finishA&&!fx.completed.has(lateId)&&
+          !sendButton().disabled&&!d.getElementById(phone?'m-ras-refine':'refine-send-btn').disabled&&!!finishA&&!fx.completed.has(lateId)&&
           wasReleased(journal(lateId))&&box.value===mainText&&journal(lateId).opening===true);
         const bText='  Deliberate B while A still waits '+label+' 雪\nexact second original β  ',store=api.drafts(),bDraft=store.add(bText);
         const mainDraft=store.list().find(x=>x.text===mainText);
@@ -237,11 +237,11 @@
         type(bText);await tap(sendButton(),false);
         await until(()=>fx.posts.length===before+3,'B own POST');const bId=id(last()),finishB=fx.waiters.get(bId),owner=api.state.sending;
         check(label+' · I2 B owns its own exact operation, POST and hold before old A completes',bId!==lateId&&!!finishB&&original(journal(bId))===bText&&
-          sendButton().disabled&&d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled);
+          sendButton().disabled&&d.getElementById(phone?'m-ras-refine':'refine-send-btn').disabled);
         status().textContent='Ordinary B owns current progress';
         Object.assign(fx.ops.get(lateId),{acknowledged:true,state:'delivered'});fx.missing=false;finishA.resolve();await sending;
         check(label+' · I2 late first-message ACK/finally keeps B owner, progress and BOTH independent drafts untouched',api.state.sending===owner&&sendButton().disabled&&
-          d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&status().textContent==='Ordinary B owns current progress'&&box.value===bText&&
+          d.getElementById(phone?'m-ras-refine':'refine-send-btn').disabled&&status().textContent==='Ordinary B owns current progress'&&box.value===bText&&
           store.get(mainDraft.id)?.text===mainText&&store.get(bDraft.id)?.text===bText&&wasReleased(journal(lateId))&&journal(lateId).receipt?.acknowledged===true&&
           original(journal(lateId))===lateText&&journal(lateId).intent.submitted===lateText.trim()&&journal(lateId).nativeId===lateNative);
         Object.assign(fx.ops.get(bId),{acknowledged:true,state:'delivered'});finishB.resolve();
@@ -269,7 +269,7 @@
         status().textContent='Staged Reply B owns current progress';
         Object.assign(fx.ops.get(replyAId),{acknowledged:true,state:'delivered'});fx.missing=false;replyAFinish.resolve();await replyA;
         check(label+' · I2 old first-message completion cannot retire staged Reply B, replace progress or clear either draft',api.state.sending===replyOwner&&sendButton().disabled&&
-          d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&status().textContent==='Staged Reply B owns current progress'&&
+          d.getElementById(phone?'m-ras-refine':'refine-send-btn').disabled&&status().textContent==='Staged Reply B owns current progress'&&
           store.get(staged.id)?.text===replyText&&box.value===replyMain);
         Object.assign(fx.ops.get(replyBId),{acknowledged:true,state:'delivered'});replyBFinish.resolve();await until(()=>!api.state.sending,'Reply B completion');fx.defer=false;
         check(label+' · I2 actual Reply B settles once and stays quiet, with A released/query-only',fx.posts.length===replyStart+2&&wasReleased(journal(replyAId))&&

@@ -312,20 +312,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     box.dataset.draftRefining=String(jobs.has(d.id));
     $('original').value=d.alt?.kind === 'original' ? d.alt.text : d.alt ? '' : legacyOriginal;
   }
-  // The Refine buttons show the active draft's own Refine: Cancel only where that draft's Refine runs.
-  const REFINE_LABELS={refine:'Refine','refine-break':'After ---','refine-send':'RA&S'};
+  // The Refine controls show the active draft's own Refine: Refine… (the row's one Refine button, Leg 11) reads Cancel
+  // while any Refine runs on that draft; inside its menu, Refine or After --- reads Cancel where that one runs.
+  const REFINE_LABELS={refine:'Refine','refine-break':'After ---'};
   function paintComposerWarning(level=opcRefineResolver.thinkingFor(resolverStorage).thinking) {
-    for (const id of Object.keys(REFINE_LABELS)) {
-      const button=$(id);
-      const cancel=id === 'refine-send' ? state.refineAbort : button?.dataset.busy === 'true';
-      opcRefineCore.thinkingWarning(cancel ? '' : level,button);
-    }
-    opcRefineCore.thinkingWarning(level,$('ras-refine'),$('ras-break'));
+    for (const id of Object.keys(REFINE_LABELS)) opcRefineCore.thinkingWarning($(id)?.dataset.busy === 'true' ? '' : level,$(id));
+    opcRefineCore.thinkingWarning(state.refineAbort ? '' : level,$('refine-menu'));
+    opcRefineCore.thinkingWarning(level,$('ras-refine'),$('ras-break'),$('structure-pass'),$('structure-send'));
   }
   function syncRefine() {
     const job=jobs.get(drafts ? drafts.activeId() : null);
     state.refineAbort=job?.controller || null;
     for (const [id,text] of Object.entries(REFINE_LABELS)) { const b=$(id); b.textContent=job?.button === id ? 'Cancel' : text; b.dataset.busy=String(job?.button === id); }
+    const menu=$('refine-menu'); if (menu) { menu.textContent=job ? 'Cancel' : 'Refine…'; menu.dataset.busy=String(!!job); }
     paintComposerWarning(); markBreakButton(); paintDraftBox(); renderOlder();
   }
   // @beacon[
@@ -3058,7 +3057,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // this hold (so it never pays for a Refine whose Send would only be refused); its Refine alone never holds anything.
     const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
     const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null, claudeHeld=pending(state.target);
-    $('send').disabled=$('refine-send').disabled=!!state.sending || !!claudeHeld || !!ocHeld;
+    $('send').disabled=$('ras-refine').disabled=$('ras-break').disabled=$('structure-send').disabled=!!state.sending || !!claudeHeld || !!ocHeld;
     renderOlder();
     // The box shows the same Send on its way until its acknowledgement; a busy Manager's queued steer has already arrived
     // where it waits (its delivered cue lit), and an OpenCode conflict is an error the toast shows instead.
@@ -3660,7 +3659,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S, so Dan can choose and walk away (or work in another draft meanwhile): its menu's two choices (setRasMenu) run this at once with the passage, mode 'refine' (Refine's: the selection, else the whole box) or 'break' (After ---'s: the selection, else the text after the last --- line, else the whole box; the default). phoneRefine(mode, chained) refines it and, only when it applied its result, the ordinary phoneSend sends THAT draft whole once to the Manager its Refine began on (chain.origin, whatever is selected now; waiting for a Send in flight there; Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its button shares Send's hold (renderJournals) and is Cancel while its Refine runs (a tap then cancels, no menu). Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
+  //   comment=RA&S, so Dan can choose and walk away (or work in another draft meanwhile): Refine…'s two Refine-then-Send choices (setRefineMenu: Refine, then Send · After ---, then Send) run this at once with the passage, mode 'refine' (Refine's: the selection, else the whole box) or 'break' (After ---'s: the selection, else the text after the last --- line, else the whole box; the default). phoneRefine(mode, chained) refines it and, only when it applied its result, the ordinary phoneSend sends THAT draft whole once to the Manager its Refine began on (chain.origin, whatever is selected now; waiting for a Send in flight there; Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its two choices share Send's hold (renderJournals), and Refine… is Cancel while its Refine runs (a tap then cancels, no menu). Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
   // ]
   async function phoneRefineAndSend(mode='break') {
     // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
@@ -4275,11 +4274,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
   }
   // ⋯ More: the rarely used actions in a small menu above the button row. One composer menu at a time: every caller
-  // that closes this one (a view change, a sheet opening, a tap elsewhere) closes RA&S's too.
+  // that closes this one (a view change, a sheet opening, a tap elsewhere) closes Refine…'s too.
   function setMoreMenu(open) {
     if (open) renderInterrupt();
     $('more-menu').hidden=!open; $('more').setAttribute('aria-expanded',String(open));
-    $('ras-menu').hidden=true; $('refine-send').setAttribute('aria-expanded','false');
+    $('refine-choices').hidden=true; $('refine-menu').setAttribute('aria-expanded','false');
   }
   // @beacon[
   //   id=opc-pane@setChatMenu,
@@ -4291,14 +4290,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('chat-menu').hidden=!open; $('chat-more').setAttribute('aria-expanded',String(open));
   }
   // @beacon[
-  //   id=opc-pane@setRasMenu,
+  //   id=opc-pane@setRefineMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S's pop-up, the ⋯ menu's kind and place (over the text box, moving nothing): a tap on RA&S opens it, unless a Refine is running (that tap cancels it, as before); Refine, then Send or After ---, then Send runs phoneRefineAndSend at once with that passage. A tap outside, Escape, the button again or ⋯ closes it. Its items take the ⋯ items' ordinary click, the press hold and the live-keyboard range guard (wirePasteSelection); RA&S itself acts on its lift (wireTapOnLift).,
+  //   comment=Refine…'s pop-up (Leg 11: the bottom row is Refine… · ⋯ · Send · maximize), the ⋯ menu's kind, over the text box and moving nothing: a tap on Refine… opens its six choices, unless a Refine is running on this draft (Refine… reads Cancel, and that tap cancels it). On the left each action alone, on the right the same then Send: Refine and After --- (phoneRefine, as their buttons were), Refine, then Send and After ---, then Send (phoneRefineAndSend, as RA&S was, held as Send is), Structure pass (structurePassNow: one pass over the whole draft now) and Structure pass, then Send (sendDictated: the pass, then Send, with Send now and ✕ Cancel send). A choice closes it, then runs; a tap outside, Escape, the button again or ⋯ closes it. Its items take the ⋯ items' ordinary click, the press hold and the live-keyboard range guard (wirePasteSelection); Refine… itself acts on its lift (wireTapOnLift).,
   // ]
-  function setRasMenu(open) {
+  function setRefineMenu(open) {
     setMoreMenu(false);
-    $('ras-menu').hidden=!open; $('refine-send').setAttribute('aria-expanded',String(open));
+    $('refine-choices').hidden=!open; $('refine-menu').setAttribute('aria-expanded',String(open));
+  }
+  // Refine… → Structure pass: one pass over the whole draft now (the final pass's rule, whatever the length, after any pass
+  // in flight); its edits land as any pass's do (the flash, the bar's ↶). Nothing is sent.
+  async function structurePassNow() {
+    const id=drafts ? drafts.activeId() : null;
+    if (!structure) { notice('🧱 The structure pass is not available on this page: reload it.',true); return 'refused'; }
+    if (!String(draftText(id) || '').trim()) { notice('🧱 Nothing to structure: the draft is empty.'); return 'empty'; }
+    notice('🧱 Structure pass: reviewing the whole draft…',false,'status',true);
+    const out=await structure.finalPass(id);
+    if (out?.outcome === 'current') notice('🧱 The draft is as the last structure pass left it: nothing more to do.',false,'status',true);
+    return out?.outcome;
   }
   // ＋ New Manager: the desktop's New Manager (app.js openNewManager / launchNewManager /
   // adoptLaunchedManager), phone-sized: the same defaults route, the same one launch request and
@@ -6140,7 +6150,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
     // The maximized text box's rounds pill and the rounds sheet too: opened mid-dictation, any tap in it (a round, Close,
-    // the backdrop) keeps the text box as it was. RA&S's two choices as well: the range they refine is the box's. So do
+    // the backdrop) keeps the text box as it was. Refine…'s choices as well: the range they refine is the box's. So do
     // ⋯ → ★ Starred and the notes badge (until the ★ view lowers it), a ☆ in the conversation (a message head, a tool bar) and the ★ view's and its large reader's
     // buttons; a tap into the list's filter or note field still takes the keyboard there. The older-Manager banner's one tap too.
     const keepKeyboard=event=>{
@@ -6148,7 +6158,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (event.target.closest?.('input, textarea, select')) return;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     };
-    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes','older-move'])
+    for (const action of ['paste','refine-menu','refine','refine-break','ras-refine','ras-break','structure-pass','structure-send','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes','older-move'])
       $(action).addEventListener('pointerdown',keepKeyboard);
     $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read, .m-reply')) keepKeyboard(event); });
     // Draft controls keep the keyboard up, on the same box.
@@ -6241,19 +6251,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // The target chip (renderTarget): Chat, or, in Chat while another session is viewed, the selected Manager's own conversation.
     $('target').addEventListener('click',()=>{ if (state.view !== 'chat') showPhoneView('chat'); else if (state.viewing) void leaveViewer(); });
     thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus
-    wireTapOnLift();  // Refine, After ---, ⋯, RA&S and Send act on a touch's lift, before the shell can come or go under the finger
+    wireTapOnLift();  // Refine…, ⋯ and Send act on a touch's lift, before the shell can come or go under the finger
     // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
     $('strip-log').addEventListener('click',()=>void phoneStripDiagnostics());
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
-    $('refine').addEventListener('click',paneActivity('refine',()=>phoneRefine()));
+    // Refine… (setRefineMenu) opens its six choices; while a Refine runs on this draft it reads Cancel and the tap cancels it,
+    // as each Refine button's did. A choice closes the menu first (capture), then runs: Refine and After --- as their
+    // buttons did; the then Send ones held as Send is (Send's hold), one lease across the Refine or the pass and the Send.
+    const refineNow=paneActivity('refine',()=>phoneRefine());
+    $('refine-menu').addEventListener('click',()=>state.refineAbort ? void refineNow() : setRefineMenu($('refine-choices').hidden));
+    $('refine-choices').addEventListener('click',()=>setRefineMenu(false),true);
+    $('refine').addEventListener('click',refineNow);
     $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',sendWithStructure));
-    // RA&S opens its two choices; while a Refine runs (RA&S reads Cancel during its own) the tap cancels it, as before. A
-    // choice runs at once, held as the button is (Send's hold), with one lease across its Refine and its Send.
     const rasChain=paneActivity('send',phoneRefineAndSend);
-    $('refine-send').addEventListener('click',()=>state.refineAbort ? rasChain() : setRasMenu($('ras-menu').hidden));
     for (const [id,mode] of [['ras-refine','refine'],['ras-break','break']])
-      $(id).addEventListener('click',()=>{ setRasMenu(false); if (!$('refine-send').disabled) return rasChain(mode); });
+      $(id).addEventListener('click',()=>{ if (!$(id).disabled) return rasChain(mode); });
+    $('structure-pass').addEventListener('click',()=>void structurePassNow());
+    $('structure-send').addEventListener('click',()=>{ if (!$('structure-send').disabled) return sendDictated(drafts ? drafts.activeId() : null); });
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
     // ⋯ → ★ Starred, shown once the pane server has item stars; a star carries this conversation's display hints. The ★ tab
     // stands in the row from the start and leaves if there are none; tapped before the store answers, it fills then.
@@ -6335,12 +6350,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       $(id).addEventListener(kind,()=>{$(id).dataset.chosen='1'; newChoice();});
     // The menu closes on any tap outside it; Escape closes the menu, then the View, then New Manager.
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
-    document.addEventListener('pointerdown',event=>{if (!$('ras-menu').hidden && !event.target.closest?.('#m-ras-menu, #m-refine-send')) setRasMenu(false);},true);
+    document.addEventListener('pointerdown',event=>{if (!$('refine-choices').hidden && !event.target.closest?.('#m-refine-choices, #m-refine-menu')) setRefineMenu(false);},true);
     document.addEventListener('pointerdown',event=>{if (!$('chat-menu').hidden && !event.target.closest?.('#m-chat-menu, #m-chat-more')) setChatMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
       const addedMenu=Object.keys(ADDED).find(which=>$(which+'-more-menu')?.hidden === false || $(which+'-ras-menu')?.hidden === false);
-      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-choices').hidden) setRefineMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});

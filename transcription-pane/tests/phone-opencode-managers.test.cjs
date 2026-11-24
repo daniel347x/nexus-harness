@@ -306,17 +306,17 @@ for(const ending of ['ACK','transport error']) test('U53 I2 actual phone adapter
   const polling=f.api.pollReceipts();await until(()=>finishPoll);
   f.el('release').children[0].onclick();await until(()=>JSON.parse(f.storage.getItem(key(first.operationId))).releasedAt);
   assert.equal(f.el('send').disabled,false,'the actual phone adapter must retire A before its HTTP observation returns');
-  assert.equal(f.el('refine-send').disabled,false);assert.equal(f.el('draft').value,aText);
+  assert.equal(f.el('ras-refine').disabled,false);assert.equal(f.el('draft').value,aText);
   f.el('draft').value=bText;f.api.state.draftRevision++;const b=f.api.send();await until(()=>finishers.size===2);
   const second=[...server.ops.values()][1],owner=f.api.state.sending;
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);
   f.el('status').textContent='B owns current progress';finishPoll();await polling;
   assert.equal(f.el('status').textContent,'B owns current progress','late released A poll cannot replace B progress');
   assert.equal(f.api.state.sending,owner);assert.equal(f.el('draft').value,bText);
   if(ending==='ACK')finishers.get(first.operationId).resolve();else finishers.get(first.operationId).reject(Error('Scheduled old A transport loss'));
   await a;
   assert.equal(f.api.state.sending,owner,'A finally cannot retire B');
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);assert.equal(f.el('draft').value,bText);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);assert.equal(f.el('draft').value,bText);
   const saved=JSON.parse(f.storage.getItem(key(first.operationId)));
   assert.ok(saved.releasedAt);assert.equal(saved.receipt.acknowledged,true);assert.equal(saved.intent.original,aText);assert.equal(saved.intent.submitted,aText.trim());
   const pending=JSON.parse(f.storage.getItem(key(second.operationId)));assert.equal(pending.intent.original,bText);assert.equal(pending.releasedAt,undefined);
@@ -324,7 +324,7 @@ for(const ending of ['ACK','transport error']) test('U53 I2 actual phone adapter
   const reload=phoneRules(server,{dom:true,storage:recovered});reload.api.state.target=target;reload.api.state.selected=SID_A;
   reload.el('draft').value=bText;await reload.api.send();assert.equal(server.calls.send,2,'recovered B only queries; no duplicate POST');
   finishers.get(second.operationId).resolve();await b;
-  assert.equal(f.el('draft').value,'');assert.equal(f.el('send').disabled,false);assert.equal(f.el('refine-send').disabled,false);
+  assert.equal(f.el('draft').value,'');assert.equal(f.el('send').disabled,false);assert.equal(f.el('ras-refine').disabled,false);
   assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(server.calls.send,2);assert.equal(f.heldDialogs.length,1);
 });
 for(const ending of ['ACK','transport error','journal error']) test('U53 first-message phone release opens both actions before HTTP; late '+ending+' preserves ordinary B owner and progress',async()=>{
@@ -335,17 +335,17 @@ for(const ending of ['ACK','transport error','journal error']) test('U53 first-m
   f.el('draft').value=main;f.storage.setItem('pane_m_v1:draft',JSON.stringify({text:main,target:SID_A}));
   const a=f.api.fixture.opening(SID_A,opening);await until(()=>finishers.size===1);
   const first=[...server.ops.values()][0],key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);
   assert.equal(JSON.parse(f.storage.getItem(key(first.operationId))).handledAck,true);
   await f.api.pollReceipts();assert.equal(server.calls.receipt,0,'the existing phone poll skips handled opening ACKs; execute still owns its observation');
   f.el('release').children[0].onclick();await until(()=>JSON.parse(f.storage.getItem(key(first.operationId))).releasedAt);
   const released=JSON.parse(f.storage.getItem(key(first.operationId)));
   assert.equal(f.el('send').disabled,false,'first-message phone release must open Send before A HTTP settles');
-  assert.equal(f.el('refine-send').disabled,false,'first-message phone release must open RA&S before A HTTP settles');
+  assert.equal(f.el('ras-refine').disabled,false,'first-message phone release must open Refine, then Send before A HTTP settles');
   assert.equal(f.el('release').children.length,0);assert.equal(f.el('draft').value,main);assert.equal(JSON.parse(f.storage.getItem('pane_m_v1:draft')).text,main);
   f.el('draft').value=bText;f.api.state.draftRevision++;const b=f.api.send();await until(()=>finishers.size===2);
   const second=[...server.ops.values()][1],owner=f.api.state.sending;assert.equal(owner.operationId,second.operationId);
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);
   f.el('status').textContent='Ordinary phone B owns current progress';assert.equal(f.api.state.sending,owner);
   const set=f.storage.setItem.bind(f.storage);let denied=0;
   if(ending==='journal error')f.storage.setItem=(name,value)=>{if(name===key(first.operationId)&&denied++<2)throw Error('Scheduled A late journal write failure');return set(name,value);};
@@ -353,7 +353,7 @@ for(const ending of ['ACK','transport error','journal error']) test('U53 first-m
   await a;f.storage.setItem=set;
   assert.equal(f.api.state.sending,owner,'old first-message phone finally cannot retire ordinary B');
   assert.equal(f.el('status').textContent,'Ordinary phone B owns current progress','old first-message response/catch cannot replace B progress');
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);assert.equal(f.el('draft').value,bText);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);assert.equal(f.el('draft').value,bText);
   // A scheduled journal failure prevents the execute result from being stored. Recover that exact
   // late evidence through the unchanged shared query owner after the real adapter catch has run.
   if(ending==='journal error')await f.ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:f.storage}).poll(JSON.parse(f.storage.getItem(key(first.operationId))));
@@ -385,7 +385,7 @@ test('U53 first-message phone release wakes staged Reply once; old completion ke
   f.api.fixture.renderJournals();f.api.fixture.renderJournals();await turn();assert.equal(server.calls.send,2,'release/repaints wake this staged Reply once');
   f.el('status').textContent='Staged phone Reply B owns current progress';finishers.get(first.operationId).resolve();await a;
   assert.equal(f.api.state.sending,owner,'old first-message phone finally cannot retire staged Reply B');assert.equal(f.el('status').textContent,'Staged phone Reply B owns current progress');
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);assert.equal(f.el('draft').value,main);assert.equal(store.get(mainId).text,main);assert.equal(store.get(staged.id).text,replyText);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);assert.equal(f.el('draft').value,main);assert.equal(store.get(mainId).text,main);assert.equal(store.get(staged.id).text,replyText);
   const saved=JSON.parse(f.storage.getItem(key(first.operationId)));assert.ok(saved.releasedAt);assert.equal(saved.receipt.acknowledged,true);assert.equal(saved.nativeId,first.nativeId);assert.equal(saved.intent.original,opening);
   finishers.get(second.operationId).resolve();await b;assert.equal(store.live(staged.id).mark,'sent');assert.equal(store.get(mainId).text,main);assert.equal(f.el('draft').value,main);assert.equal(server.calls.send,2);
   assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(f.heldDialogs.length,1);

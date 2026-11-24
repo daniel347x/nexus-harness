@@ -236,11 +236,11 @@
               <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
             </div>
             <div class="m-compose-footer">
+              <!-- Leg 11: Refine… · ⋯ · Send (and the maximize toggle beside them). Refine…'s menu holds Refine, After --- and the
+                   structure pass, each also "then Send" (m.js setRefineMenu); while a Refine runs on this draft it reads Cancel. -->
               <div id="m-actions">
-                <button id="m-refine" type="button">Refine</button>
-                <button id="m-refine-break" type="button" aria-disabled="false" title="Refine the selection, or the text after the last --- or three dots (... or …) alone on a line outside code fences. If there is no break, refine the whole box.">After ---</button>
+                <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
                 <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-                <button id="m-refine-send" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send">RA&amp;S</button>
                 <button id="m-send" type="button">Send</button>
               </div>
               <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
@@ -254,10 +254,16 @@
                 <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the ★ view at this conversation">★ Starred<small>This conversation's starred and noted items</small></button>
                 <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
               </div>
-              <!-- RA&S's two choices, each refining and then sending the whole box (m.js setRasMenu, phoneRefineAndSend). -->
-              <div id="m-ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
-                <button id="m-ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else the whole box</small></button>
-                <button id="m-ras-break" type="button" role="menuitem">After ---, then Send<small>Selection first; else after the last --- or three dots (... or …) alone on a line outside code fences. No break: whole box.</small></button>
+              <!-- Refine…'s six choices (m.js setRefineMenu): each action alone on the left, then Send on the right (the "then Send"
+                   ones follow Send's hold). Refine and After --- as their buttons were (phoneRefine); then Send as RA&S was
+                   (phoneRefineAndSend); the structure pass over the whole draft now (structurePassNow), then Send (sendDictated). -->
+              <div id="m-refine-choices" role="menu" aria-label="Refine…" hidden>
+                <button id="m-refine" type="button" role="menuitem" title="Refine the selection, else the whole box">Refine</button>
+                <button id="m-ras-refine" type="button" role="menuitem" title="Refine the selection, else the whole box, then Send the whole box">Refine, then Send</button>
+                <button id="m-refine-break" type="button" role="menuitem" aria-disabled="false" title="Refine the selection, or the text after the last --- or three dots (... or …) alone on a line outside code fences. If there is no break, refine the whole box.">After ---</button>
+                <button id="m-ras-break" type="button" role="menuitem" title="After ---, then Send: selection first; else after the last --- or three dots (... or …) alone on a line outside code fences. No break: whole box.">After ---, then Send</button>
+                <button id="m-structure-pass" type="button" role="menuitem" title="One structure pass over the whole draft now: headings, paragraphs, formatting; his words unchanged">Structure pass</button>
+                <button id="m-structure-send" type="button" role="menuitem" title="One structure pass over the whole draft, then Send (Send now and ✕ Cancel send while it runs)">Structure pass, then Send</button>
               </div>
             </div>
             <div id="m-status" role="status" aria-live="polite"></div>

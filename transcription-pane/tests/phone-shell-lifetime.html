@@ -258,33 +258,33 @@
     // with the shell gone, before any further touch. The code before this rule leaves the press held: the frame stands at
     // the keyboard's height over a blank band, and RA&S never acts.
     for(const variant of ['trusted','shifted','stale','off']){
-      if(variant==='trusted'&&!window.nativePressDriver){record('RA&S ghost · the trusted press driver is present',false);continue;}
-      const p=await boot(),{w,d,el,box}=p,rs=el('refine-send'),root=d.documentElement.style,frameNow=()=>root.getPropertyValue('--m-viewport-height').trim();
+      if(variant==='trusted'&&!window.nativePressDriver){record('Refine… ghost · the trusted press driver is present',false);continue;}
+      const p=await boot(),{w,d,el,box}=p,rs=el('refine-menu'),root=d.documentElement.style,frameNow=()=>root.getPropertyValue('--m-viewport-height').trim();
       const inner=Object.getOwnPropertyDescriptor(w,'innerHeight');Object.defineProperty(w,'innerHeight',{configurable:true,get:()=>w.visualViewport.height});
       try{
-        box.value='Dictated words for RA&S.';box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:box.value}));
+        box.value='Dictated words for Refine….';box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:box.value}));
         box.focus();w.__vv(411,340);await sleep(150);
         const r=rs.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,up=p.snapshot(),frameUp=frameNow();let clicks=0;rs.addEventListener('click',()=>clicks++);
-        record('RA&S ghost · '+variant+' · keyboard up after a dictation: the shell on, the draft focused, the frame at the keyboard-up height, RA&S on screen',
+        record('Refine… ghost · '+variant+' · keyboard up after a dictation: the shell on, the draft focused, the frame at the keyboard-up height, Refine… on screen',
           up.shell&&up.focused&&frameUp==='411px'&&y>0&&y<411&&!rs.disabled);
         const ptr=(type,cx,cy)=>rs.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:61,button:0,clientX:cx,clientY:cy}));
         fixture.dropClicks=true;fixture.dropped=0;
         if(variant==='trusted'){const outer=frame.getBoundingClientRect();window.touchedDown=false;
-          window.touchDownAt={x:Math.round(outer.left+x),y:Math.round(outer.top+y+w.visualViewport.offsetTop)};await until(()=>window.touchedDown,'trusted RA&S press');}
+          window.touchDownAt={x:Math.round(outer.left+x),y:Math.round(outer.top+y+w.visualViewport.offsetTop)};await until(()=>window.touchedDown,'trusted Refine… press');}
         else ptr('pointerdown',x,y);
         if(variant==='stale')box.dispatchEvent(new w.FocusEvent('blur'));else box.blur();  // the stale one: the draft still reported active
         w.__vv(751,0);await sleep(60);const during=p.snapshot(),frameDuring=frameNow();
-        if(variant==='trusted'){window.touchedUp=false;window.touchUpAt=true;await until(()=>window.touchedUp,'trusted RA&S lift');}
+        if(variant==='trusted'){window.touchedUp=false;window.touchUpAt=true;await until(()=>window.touchedUp,'trusted Refine… lift');}
         else ptr('pointerup',x+(variant==='off'?40:0),y+340);  // read across the pan reset: moved by the pan (and 40 px off the button)
         await sleep(250);
-        const after=p.snapshot(),frameAfter=frameNow(),menu=!el('ras-menu').hidden,acts=variant!=='off';
-        record('RA&S ghost · '+variant+' · during the press the keyboard\'s going moved nothing under the finger (the shell held, the frame still '+frameDuring+')',
+        const after=p.snapshot(),frameAfter=frameNow(),menu=!el('refine-choices').hidden,acts=variant!=='off';
+        record('Refine… ghost · '+variant+' · during the press the keyboard\'s going moved nothing under the finger (the shell held, the frame still '+frameDuring+')',
           during.shell&&frameDuring==='411px');
-        record('RA&S ghost · '+variant+' · '+(acts?'the finger lifted on RA&S: its choices open, from its lift alone (no click from iOS)':'the finger moved off RA&S: nothing opens')+
+        record('Refine… ghost · '+variant+' · '+(acts?'the finger lifted on Refine…: its choices open, from its lift alone (no click from iOS)':'the finger moved off Refine…: nothing opens')+
           ' ['+[menu,clicks,fixture.dropped]+']',acts?menu&&clicks===1:!menu&&clicks===0);
-        record('RA&S ghost · '+variant+' · the press ends with its lift: the shell gone and the frame the whole screen again ('+frameAfter+'), no keyboard-height band and no further touch needed',
+        record('Refine… ghost · '+variant+' · the press ends with its lift: the shell gone and the frame the whole screen again ('+frameAfter+'), no keyboard-height band and no further touch needed',
           !after.shell&&frameAfter==='751px'&&d.body.dataset.keyboard!=='true'&&(variant==='stale'?after.focused:!after.focused));
-        steps.push({scenario:'RA&S with the keyboard going during the press · '+variant,up,during,after,frames:[frameUp,frameDuring,frameAfter],menu,clicks,dropped:fixture.dropped});
+        steps.push({scenario:'Refine… with the keyboard going during the press · '+variant,up,during,after,frames:[frameUp,frameDuring,frameAfter],menu,clicks,dropped:fixture.dropped});
       }finally{fixture.dropClicks=false;if(inner)Object.defineProperty(w,'innerHeight',inner);else delete w.innerHeight;}
     }
     record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage|marks\/round-reads)/.test(url)));

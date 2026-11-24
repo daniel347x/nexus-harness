@@ -484,14 +484,18 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-s
 @keyframes m-refined { 0% { box-shadow: 0 0 0 7px rgba(63,207,122,.55), 0 0 30px rgba(63,207,122,.6); } }
 .m-compose-footer { position: relative; display: flex; gap: 6px; }
 #m-actions { flex: 1; min-width: 0; display: flex; gap: 6px; }
-/* Each button is its label's width plus an equal share of the rest, so five fit an iPhone with the keyboard up and every
-   label stays whole (After --- needs the most; RA&S and Send the least). */
+/* Each button is its label's width plus an equal share of the rest (Leg 11: Refine… · ⋯ · Send). */
 #m-actions button { flex: 1 1 auto; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#m-refine, #m-refine-break { border-color: #4a6ea8; background: #23375a; }
-:is(#m-refine, #m-refine-break, #m-refine-send)[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
-/* RA&S is a Send (green) that refines first (Refine's blue edge); lit like ⋯ while its two choices are open. */
-#m-refine-send { border-color: #4a6ea8; background: #1f4d37; }
-#m-refine-send[aria-expanded="true"]:not([data-busy="true"]) { color: #fff; border-color: #91baff; background: #283d5b; }
+#m-refine-menu { border-color: #4a6ea8; background: #23375a; }
+#m-refine-menu[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+#m-refine-menu[aria-expanded="true"]:not([data-busy="true"]) { color: #fff; border-color: #91baff; background: #283d5b; }
+/* Refine…'s six choices: each action on the left, the same then Send on the right (Send's green edge). */
+#m-refine-choices { position: absolute; z-index: 15; left: 0; right: 0; bottom: calc(100% + 6px); display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px;
+  border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
+#m-refine-choices button { min-height: 46px; padding: 6px 10px; text-align: left; font-size: 15.5px; font-weight: 600; border-radius: 8px; border-color: #4a6ea8; background: #23375a; }
+#m-refine-choices button:nth-child(even) { border-color: #3f9e6a; background: #1f4d37; }
+#m-refine-choices button:active { background: #283d5b; }
+#m-refine-choices button[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
 /* After --- only looks unavailable under a selection (a tap then refines the selection, as Refine does): never disabled. */
 #m-refine-break[aria-disabled="true"]:not([data-busy="true"]) { opacity: .45; }
 #m-send { border-color: #3f9e6a; background: #1f4d37; }
@@ -500,7 +504,7 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-s
 #m-actions #m-more { flex: 0 0 46px; padding: 0; display: grid; place-items: center; color: var(--dim); }
 #m-more svg { width: 20px; height: 20px; }
 #m-more[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
-/* RA&S's two choices are the same kind of menu, in the same place: over the text box, moving nothing. */
+/* 🎙's finish menu is the same kind of menu, in the same place: over the text box, moving nothing. */
 :is(#m-more-menu, #m-ras-menu, #m-mic-menu) { position: absolute; z-index: 15; right: 0; bottom: calc(100% + 6px); width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
   border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
 :is(#m-more-menu, #m-ras-menu, #m-mic-menu) button { display: block; width: 100%; padding: 9px 12px; text-align: left; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: transparent; }

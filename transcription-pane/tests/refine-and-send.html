@@ -130,7 +130,7 @@
       .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5,-1),app+'\nparent.rsFixture.api=phoneManager;']
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
-    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),rs=()=>el('refine-send');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),rs=()=>el('refine-menu');
     const chip=key=>el('managers').querySelector('[data-execution-id="'+key+'"]');
     await until(()=>el('managers').children.length===3,'three Manager chips');
     chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId&&el('messages').querySelectorAll('article').length>=6,'Manager A');
@@ -140,7 +140,7 @@
     const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
     const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
     // RA&S, then one of its two choices (mode 'refine' or 'break'), as two taps.
-    const ras=async(mode='break')=>{rs().click();await until(()=>!el('ras-menu').hidden,'the RA&S choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
+    const ras=async(mode='break')=>{rs().click();await until(()=>!el('refine-choices').hidden,'the Refine… choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
     const same=(a,b)=>['left','top','width','height'].every(k=>Math.abs(a[k]-b[k])<0.5);
     const nativeTap=async(x,y,kind)=>{
       const outer=frame.getBoundingClientRect();window.tapped=false;window.tapAt={x:Math.round(outer.left+x),y:Math.round(outer.top+y+w.visualViewport.offsetTop),kind};
@@ -153,18 +153,18 @@
       const measure=()=>{const bs=row(),rects=bs.map(b=>b.getBoundingClientRect());return {ids:bs.map(b=>b.id).join('|'),
         widths:rects.map(r=>Math.round(r.width)),heights:rects.map(r=>Math.round(r.height)),line:rects.every(r=>Math.abs(r.top-rects[0].top)<1),
         whole:bs.every(b=>b.scrollWidth<=b.clientWidth),right:Math.max(...rects.map(r=>r.right)),top:Math.min(...rects.map(r=>r.top)),bottom:Math.max(...rects.map(r=>r.bottom))};};
-      const five='m-refine|m-refine-break|m-more|m-refine-send|m-send';
+      const five='m-refine-menu|m-more|m-send';
       const thumb=(m,height,min=44)=>m.ids===five&&m.line&&m.whole&&m.widths.every(x=>x>=min)&&m.heights.every(x=>Math.abs(x-height)<=1);
       const down=measure();
-      record('428×751: the row is Refine · After --- · ⋯ · RA&S · Send on one line, every label whole, each at least 44 px wide and 42 px tall '+JSON.stringify(down),
-        thumb(down,42)&&down.right<=w.innerWidth&&rs().textContent==='RA&S'&&rs().getAttribute('aria-label')==='Refine or After ---, then Send'&&
-        rs().title==='Refine or After ---, then Send'&&rs().getAttribute('aria-haspopup')==='menu'&&el('send').textContent==='Send');
+      record('428×751: the row is Refine… · ⋯ · Send on one line, every label whole, each at least 44 px wide and 42 px tall '+JSON.stringify(down),
+        thumb(down,42)&&down.right<=w.innerWidth&&rs().textContent==='Refine…'&&rs().getAttribute('aria-label')==='Refine…: Refine, After --- or the structure pass, each with or without Send'&&
+        rs().title==='Refine… · After --- · Structure pass, each with or without Send'&&rs().getAttribute('aria-haspopup')==='menu'&&el('send').textContent==='Send');
       box.focus();w.__vv(411,340);await sleep(250);
       const up=measure();
-      record('keyboard up (the shell on): the same five, whole, thumb-sized and on screen '+JSON.stringify(up),d.body.dataset.thumb==='on'&&thumb(up,42)&&up.top>=0&&up.bottom<=411);
+      record('keyboard up (the shell on): the same three, whole, thumb-sized and on screen '+JSON.stringify(up),d.body.dataset.thumb==='on'&&thumb(up,42)&&up.top>=0&&up.bottom<=411);
       el('draft-max').click();await sleep(250);
       const max=measure();
-      record('maximized with the keyboard up: the same five at 38 px, whole '+JSON.stringify(max),d.body.dataset.maximized==='draft'&&thumb(max,38)&&max.bottom<=411);
+      record('maximized with the keyboard up: the same three at 38 px, whole '+JSON.stringify(max),d.body.dataset.maximized==='draft'&&thumb(max,38)&&max.bottom<=411);
       el('draft-max').click();await sleep(150);box.blur();w.__vv(751,0);await sleep(250);
       window.deviceRequest={width:390,height:844,mobile:true,token:'r390'};await until(()=>window.deviceApplied==='r390','390 metrics');await sleep(250);
       w.__vv(844,0);await sleep(100);box.focus();w.__vv(450,394);await sleep(250);
@@ -176,27 +176,28 @@
     });
 
     await section('pop-up',async()=>{
-      await edit('Pop-up words');const menu=el('ras-menu'),conv=el('conversation'),n=fx.calls.length,posts=fx.claudePosts.length,wake=fx.wake.length;
+      await edit('Pop-up words');const menu=el('refine-choices'),conv=el('conversation'),n=fx.calls.length,posts=fx.claudePosts.length,wake=fx.wake.length;
       const convTop=conv.scrollTop,draftBox=box.getBoundingClientRect(),rowBox=el('actions').getBoundingClientRect();
       rs().click();await sleep(60);
       const items=[...menu.querySelectorAll('button')],rects=items.map(b=>b.getBoundingClientRect()),m=menu.getBoundingClientRect(),r=rs().getBoundingClientRect();
-      record('a tap on RA&S opens its two choices, Refine, then Send and After ---, then Send, and runs nothing yet ['+items.map(b=>b.firstChild.textContent).join(' | ')+']',
-        !menu.hidden&&rs().getAttribute('aria-expanded')==='true'&&items.map(b=>b.id).join('|')==='m-ras-refine|m-ras-break'&&
-        items[0].firstChild.textContent==='Refine, then Send'&&items[1].firstChild.textContent==='After ---, then Send'&&
+      record('a tap on Refine… opens its six choices, each action alone and then Send, and runs nothing yet ['+items.map(b=>b.firstChild.textContent).join(' | ')+']',
+        !menu.hidden&&rs().getAttribute('aria-expanded')==='true'&&items.map(b=>b.id).join('|')==='m-refine|m-ras-refine|m-refine-break|m-ras-break|m-structure-pass|m-structure-send'&&
+        items.map(b=>b.firstChild.textContent).join('|')==='Refine|Refine, then Send|After ---|After ---, then Send|Structure pass|Structure pass, then Send'&&
+        rects[1].left>rects[0].left&&Math.abs(rects[1].top-rects[0].top)<1&&rects[2].top>rects[0].top&&
         fx.calls.length===n&&fx.claudePosts.length===posts&&fx.wake.length===wake&&box.value==='Pop-up words');
-      record('thumb-sized at 428×751: each choice at least 44 px tall and 200 px wide, the menu whole on screen just above the row, RA&S uncovered '+
+      record('thumb-sized at 428×751: two columns, each choice at least 44 px tall and 150 px wide, the menu whole on screen just above the row, Refine… uncovered '+
         JSON.stringify({menu:[m.left,m.top,m.right,m.bottom].map(Math.round),items:rects.map(x=>[Math.round(x.width),Math.round(x.height)])}),
-        rects.every(x=>x.height>=44&&x.width>=200)&&m.left>=0&&m.right<=w.innerWidth&&m.top>=0&&m.bottom<=rowBox.top&&m.bottom<=r.top);
+        rects.every(x=>x.height>=44&&x.width>=150)&&m.left>=0&&m.right<=w.innerWidth&&m.top>=0&&m.bottom<=rowBox.top&&m.bottom<=r.top);
       record('it opens over the text box: the conversation, the text box and the row do not move',
         conv.scrollTop===convTop&&same(box.getBoundingClientRect(),draftBox)&&same(el('actions').getBoundingClientRect(),rowBox));
       conv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));await sleep(30);
       record('a tap outside closes it, running nothing',menu.hidden&&rs().getAttribute('aria-expanded')==='false'&&fx.calls.length===n);
       rs().click();await sleep(30);d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(30);
       const escaped=menu.hidden;rs().click();await sleep(30);rs().click();await sleep(30);
-      record('Escape closes it, and so does RA&S again',escaped&&menu.hidden&&fx.calls.length===n);
+      record('Escape closes it, and so does Refine… again',escaped&&menu.hidden&&fx.calls.length===n);
       rs().click();await sleep(30);el('more').click();await sleep(30);const more=!el('more-menu').hidden&&menu.hidden;
       rs().click();await sleep(30);const back=!menu.hidden&&el('more-menu').hidden;rs().click();await sleep(30);
-      record('one menu at a time: ⋯ closes RA&S’s choices, and RA&S closes ⋯',more&&back&&menu.hidden&&fx.calls.length===n&&fx.claudePosts.length===posts);
+      record('one menu at a time: ⋯ closes Refine…’s choices, and Refine… closes ⋯',more&&back&&menu.hidden&&fx.calls.length===n&&fx.claudePosts.length===posts);
       el('draft-max').click();await sleep(200);rs().click();await sleep(60);
       const mm=menu.getBoundingClientRect(),mr=el('actions').getBoundingClientRect();
       record('in the maximized text box too: the choices open above the row, on screen',d.body.dataset.maximized==='draft'&&!menu.hidden&&mm.top>=0&&mm.bottom<=mr.top);
@@ -206,7 +207,7 @@
     await section("today's buttons",async()=>{
       const posts=fx.claudePosts.length,wake=fx.wake.length;
       await edit('alpha raw words');let n=fx.calls.length;el('refine').click();const c1=await held(n+1);
-      record('Refine alone: its own button reads Cancel while it runs',el('refine').textContent==='Cancel'&&rs()?.textContent!=='Cancel');
+      record('Refine alone: Refine… and its Refine choice read Cancel while it runs',el('refine').textContent==='Cancel'&&rs().textContent==='Cancel'&&el('ras-refine').textContent==='Refine, then Send');
       answer(c1,'Alpha, refined.');await settle();
       record('Refine alone applies its result and sends nothing ['+status()+']',box.value==='Alpha, refined.'&&fx.claudePosts.length===posts&&el('refine').textContent==='Refine'&&/^Refined\./.test(status()));
       await edit('cancel this refine');n=fx.calls.length;el('refine').click();await held(n+1);el('refine').click();await settle();
@@ -221,17 +222,35 @@
       record('neither Refine, After --- nor Send holds a screen wake lock',fx.wake.length===wake);
     });
 
+    // Leg 12: Refine…'s two structure choices. Structure pass runs one pass over the whole draft now and sends nothing;
+    // Structure pass, then Send waits for that pass (the gate), then sends the draft once.
+    await section('structure choices',async()=>{
+      const words='Structure words, long enough for one pass to review.';
+      await edit(words);let n=fx.calls.length;const posts=fx.claudePosts.length;
+      rs().click();await sleep(30);el('structure-pass').click();const c=await held(n+1);
+      record('Structure pass: the menu closes and one call reviews the whole draft in STRUCTURE MODE; nothing is sent',
+        el('refine-choices').hidden&&String(c.options.user).includes('STRUCTURE MODE')&&String(c.options.user).includes(words)&&fx.claudePosts.length===posts);
+      answer(c,'[]');await sleep(300);
+      record('…an answer with nothing to change leaves the draft as it was ['+status()+']',box.value===words&&/nothing to change/.test(status())&&fx.claudePosts.length===posts);
+      const more=words+' And one more sentence, so the draft is no longer as that pass left it.';await edit(more);
+      n=fx.calls.length;rs().click();await sleep(30);el('structure-send').click();const c2=await held(n+1);await sleep(100);
+      record('Structure pass, then Send: the pass runs first and the Send waits for it ['+status()+']',
+        String(c2.options.user).includes('STRUCTURE MODE')&&fx.claudePosts.length===posts&&el('refine-choices').hidden);
+      answer(c2,'[]');await until(()=>fx.claudePosts.length===posts+1,'the Send after the pass');await settle();await sleep(300);
+      record('…then the draft is sent once',fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).original===more);
+    });
+
     await section('RA&S sends',async()=>{
       const posts=fx.claudePosts.length;fx.wake.length=0;
       await edit('Dictated raw words, then walk away');let n=fx.calls.length;await ras('break');let c=await held(n+1);
-      record('After ---, then Send: its Refine runs first (RA&S reads Cancel, the choices gone), nothing is posted yet, the screen is held awake, the status says Refine & Send ['+status()+']',
-        rs().textContent==='Cancel'&&rs().dataset.busy==='true'&&el('ras-menu').hidden&&fx.claudePosts.length===posts&&fx.locks()===1&&fx.wake[0]==='request:screen'&&/^Refine & Send · /.test(status()));
+      record('After ---, then Send: its Refine runs first (Refine… reads Cancel, the choices gone), nothing is posted yet, the screen is held awake, the status says Refine & Send ['+status()+']',
+        rs().textContent==='Cancel'&&rs().dataset.busy==='true'&&el('refine-choices').hidden&&fx.claudePosts.length===posts&&fx.locks()===1&&fx.wake[0]==='request:screen'&&/^Refine & Send · /.test(status()));
       answer(c,'Dictated, refined.');
       await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await settle();await until(()=>box.value==='','the ACK clearing the draft');await sleep(300);
       const post=fx.claudePosts.at(-1);
       record('…then it sends exactly once, the refined text (no --- : the whole box), through the journalled Send, and the draft clears on its ACK ['+JSON.stringify(post.original)+' · '+status()+']',
         fx.claudePosts.length===posts+1&&post.original==='Dictated, refined.'&&post.submitted==='Dictated, refined.'&&post.executionId===A.executionId&&!error());
-      record('…the outcome releases the wake lock, and the button reads RA&S again',fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='RA&S'&&rs().dataset.busy==='false');
+      record('…the outcome releases the wake lock, and the button reads Refine… again',fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='Refine…'&&rs().dataset.busy==='false');
       await edit('Already refined part.\n…\nnew raw dictation');n=fx.calls.length;await ras('break');c=await held(n+1);
       answer(c,'New dictation, refined.');await until(()=>fx.claudePosts.length===posts+2,'After ---, then Send');await settle();
       record('After ---, then Send refines only the text after the iPhone ellipsis and sends the whole box ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
@@ -244,7 +263,7 @@
       await until(()=>box.value==='','the ACK clearing the draft');
       fx.wake.length=0;await edit('Earlier part, raw.\n\n---\n\nlater part, raw');n=fx.calls.length;await ras('refine');c=await held(n+1);
       record('Refine, then Send: its Refine runs first, the same way (Cancel, held awake, Refine & Send) ['+status()+']',
-        rs().textContent==='Cancel'&&el('ras-menu').hidden&&fx.claudePosts.length===posts+3&&fx.locks()===1&&/^Refine & Send · /.test(status()));
+        rs().textContent==='Cancel'&&el('refine-choices').hidden&&fx.claudePosts.length===posts+3&&fx.locks()===1&&/^Refine & Send · /.test(status()));
       answer(c,'The whole thing, refined.');await until(()=>fx.claudePosts.length===posts+4,'Refine, then Send');await settle();
       record('…it refines the whole box, --- and all, and sends exactly once the refined whole ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
         fx.claudePosts.length===posts+4&&fx.claudePosts.at(-1).original==='The whole thing, refined.'&&fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&!error());
@@ -261,18 +280,18 @@
       await edit('Fail me');let n=fx.calls.length;await ras('break');let c=await held(n+1);
       c.reject(Object.assign(new Error('fixture provider down'),{status:503}));await settle();await sleep(150);
       record('Refine fails: nothing sent, the text kept, and an error that stays says so ['+status()+']',fx.claudePosts.length===posts&&box.value==='Fail me'&&error()&&
-        status()==='Refine & Send stopped · Refine failed: fixture provider down · text kept. Nothing sent.'&&fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='RA&S');
+        status()==='Refine & Send stopped · Refine failed: fixture provider down · text kept. Nothing sent.'&&fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='Refine…');
       n=fx.calls.length;await ras('refine');c=await held(n+1);c.reject(Object.assign(new Error('fixture provider down'),{status:503}));await settle();await sleep(150);
       record('…and the same for Refine, then Send ['+status()+']',fx.claudePosts.length===posts&&box.value==='Fail me'&&error()&&
         status()==='Refine & Send stopped · Refine failed: fixture provider down · text kept. Nothing sent.'&&fx.locks()===0);
       await edit('Cancel me');n=fx.calls.length;await ras('break');await held(n+1);rs().click();await settle();await sleep(150);
-      record('a tap on RA&S while its Refine runs (its Cancel) cancels it, opening no menu: nothing sent, the text kept, no error ['+status()+']',fx.claudePosts.length===posts&&
-        box.value==='Cancel me'&&!error()&&el('ras-menu').hidden&&status()==='Refine & Send · Refine cancelled; text kept. Nothing sent.'&&fx.locks()===0);
+      record('a tap on Refine… while its RA&S Refine runs (its Cancel) cancels it, opening no menu: nothing sent, the text kept, no error ['+status()+']',fx.claudePosts.length===posts&&
+        box.value==='Cancel me'&&!error()&&el('refine-choices').hidden&&status()==='Refine & Send · Refine cancelled; text kept. Nothing sent.'&&fx.locks()===0);
       n=fx.calls.length;await ras('refine');await held(n+1);el('refine').click();await settle();await sleep(150);
-      record('the Refine button cancels a running RA&S too: nothing sent',fx.claudePosts.length===posts&&box.value==='Cancel me'&&/Refine cancelled/.test(status()));
+      record('the Refine choice cancels a running RA&S too: nothing sent',fx.claudePosts.length===posts&&box.value==='Cancel me'&&/Refine cancelled/.test(status()));
       n=fx.calls.length;el('refine').click();await held(n+1);rs().click();await settle();await sleep(150);
-      record('a tap on RA&S while Refine alone runs cancels that Refine, as before, opening no menu',fx.claudePosts.length===posts&&box.value==='Cancel me'&&
-        el('ras-menu').hidden&&/Refine cancelled/.test(status()));
+      record('a tap on Refine… while Refine alone runs cancels that Refine, as before, opening no menu',fx.claudePosts.length===posts&&box.value==='Cancel me'&&
+        el('refine-choices').hidden&&/Refine cancelled/.test(status()));
       await edit('Before Wispr');n=fx.calls.length;await ras('break');c=await held(n+1);await edit('Before Wispr, and words Wispr typed meanwhile');
       answer(c,'Refined too late.');await settle();await sleep(150);
       record('the draft edited during Refine: nothing sent, the edited text kept, an error that stays ['+status()+']',fx.claudePosts.length===posts&&
@@ -291,17 +310,18 @@
     });
 
     await section("Send's own rules",async()=>{
-      fx.claudeAck=false;await edit('An earlier Send, still unresolved');rs().click();await sleep(30);const opened=!el('ras-menu').hidden;el('send').click();
+      fx.claudeAck=false;await edit('An earlier Send, still unresolved');rs().click();await sleep(30);const opened=!el('refine-choices').hidden;el('send').click();
       await until(()=>fx.claudePosts.at(-1)?.original==='An earlier Send, still unresolved','the held Send');await settle();
       const posts=fx.claudePosts.length;await edit('The next thought, raw');let n=fx.calls.length;el('ras-break').click();await sleep(150);
-      record('a choice in RA&S’s menu, opened before an earlier Send went out, runs nothing while that Send is unresolved',
-        opened&&el('ras-menu').hidden&&fx.calls.length===n&&fx.claudePosts.length===posts&&box.value==='The next thought, raw');
+      record('a then Send choice in Refine…’s menu, opened before an earlier Send went out, runs nothing while that Send is unresolved',
+        opened&&el('refine-choices').hidden&&fx.calls.length===n&&fx.claudePosts.length===posts&&box.value==='The next thought, raw');
       rs().click();await sleep(150);
-      record('an earlier Send unresolved: RA&S shares Send’s hold (both dimmed, no menu), so no Refine is paid for a Send that would be refused',
-        el('send').disabled&&rs().disabled&&el('ras-menu').hidden&&fx.calls.length===n&&fx.claudePosts.length===posts);
+      record('an earlier Send unresolved: Refine…’s then Send choices share Send’s hold (dimmed, running nothing), so no Refine is paid for a Send that would be refused; Refine alone stays available',
+        el('send').disabled&&el('ras-refine').disabled&&el('ras-break').disabled&&el('structure-send').disabled&&!rs().disabled&&!el('refine-choices').hidden&&!el('refine').disabled&&fx.calls.length===n&&fx.claudePosts.length===posts);
+      rs().click();await sleep(30);
       const earlier=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(earlier,{acknowledged:true,status:'acknowledged'});fx.claudeAck=true;
-      await api.pollReceipts();await until(()=>!el('send').disabled&&!rs().disabled,'the earlier Send settling');
-      record('its exact ACK releases both',!el('send').disabled&&!rs().disabled&&box.value==='The next thought, raw');
+      await api.pollReceipts();await until(()=>!el('send').disabled&&!el('ras-refine').disabled,'the earlier Send settling');
+      record('its exact ACK releases them',!el('send').disabled&&!el('ras-refine').disabled&&!el('ras-break').disabled&&!el('structure-send').disabled&&box.value==='The next thought, raw');
       n=fx.calls.length;await ras('break');const c=await held(n+1);
       api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:'conductor-session',scopeRef:'conductor-main',title:'A Conductor',label:'Conductor'}});
       await until(()=>api.state.viewing,'a Conductor opened read-only');answer(c,'Sent while reading another session.');
@@ -373,21 +393,21 @@
       let clicks=0;const count=()=>clicks++;rs().addEventListener('click',count);
       const r=rs().getBoundingClientRect(),n=fx.calls.length,posts=fx.claudePosts.length,shell=d.body.dataset.thumb==='on';
       await nativeTap(r.left+r.width/2,r.top+r.height/2,'touch');await sleep(150);
-      const m=el('ras-menu').getBoundingClientRect();
-      record('keyboard up: ONE trusted touch on RA&S acts on its lift, exactly once (iOS’s late click swallowed): its choices open, on screen above the keyboard, the keyboard kept ['+
+      const m=el('refine-choices').getBoundingClientRect();
+      record('keyboard up: ONE trusted touch on Refine… acts on its lift, exactly once (iOS’s late click swallowed): its choices open, on screen above the keyboard, the keyboard kept ['+
         [shell,clicks,fx.calls.length-n,d.activeElement?.id,Math.round(m.top),Math.round(m.bottom)]+']',
-        shell&&clicks===1&&!el('ras-menu').hidden&&fx.calls.length===n&&m.top>=0&&m.bottom<=411&&d.activeElement===box&&d.body.dataset.thumb==='on');
+        shell&&clicks===1&&!el('refine-choices').hidden&&fx.calls.length===n&&m.top>=0&&m.bottom<=411&&d.activeElement===box&&d.body.dataset.thumb==='on');
       const b=el('ras-break').getBoundingClientRect();
       await nativeTap(b.left+b.width/2,b.top+b.height/2,'touch');const c=await held(n+1);await sleep(150);
       record('…a second trusted touch, on After ---, then Send, starts its Refine exactly once and closes the choices, the keyboard still up ['+[fx.calls.length-n,d.activeElement?.id]+']',
-        fx.calls.length===n+1&&el('ras-menu').hidden&&rs().textContent==='Cancel'&&d.activeElement===box&&d.body.dataset.thumb==='on');
+        fx.calls.length===n+1&&el('refine-choices').hidden&&rs().textContent==='Cancel'&&d.activeElement===box&&d.body.dataset.thumb==='on');
       answer(c,'Lifted, refined.');await until(()=>fx.claudePosts.length===posts+1,'the lifted RA&S Send');await settle();await sleep(300);
       record('…and sends once',fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).original==='Lifted, refined.');
       await edit('Keep this. RAW MIDDLE. Keep that.');box.focus();box.setSelectionRange(11,22);await sleep(100);
       const r2=rs().getBoundingClientRect();await nativeTap(r2.left+r2.width/2,r2.top+r2.height/2,'touch');await sleep(150);
       const f=el('ras-refine').getBoundingClientRect();await nativeTap(f.left+f.width/2,f.top+f.height/2,'touch');const c2=await held(n+2);
       answer(c2,'Lifted middle.');await until(()=>fx.claudePosts.length===posts+2,'the lifted Refine, then Send');await settle();await sleep(300);
-      record('keyboard up, a selection in the box: two trusted touches, RA&S then Refine, then Send, refine just that selection and send the whole box once ['+
+      record('keyboard up, a selection in the box: two trusted touches, Refine… then Refine, then Send, refine just that selection and send the whole box once ['+
         JSON.stringify(fx.claudePosts.at(-1).original)+']',fx.claudePosts.length===posts+2&&fx.claudePosts.at(-1).original==='Keep this. Lifted middle. Keep that.');
       rs().removeEventListener('click',count);box.blur();w.__vv(751,0);await sleep(200);
     });

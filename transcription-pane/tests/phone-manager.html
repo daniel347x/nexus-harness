@@ -252,7 +252,7 @@
       html.indexOf('/vendor/highlight.min.js')>0&&html.indexOf('/vendor/highlight.min.js')<html.indexOf('/diff-view.js')&&html.indexOf('/diff-view.js')<html.indexOf('/m.js')&&
       html.indexOf('/m.css')<html.indexOf('/status-toast.css')&&html.indexOf('/status-toast.css')<html.indexOf('/diff-view.css')&&html.indexOf('/diff-view.css')<html.indexOf('/glare.css')&&
       html.indexOf('/quota-halt.js')<html.indexOf('/status-toast.js')&&html.indexOf('/status-toast.js')<html.indexOf('/m.js')&&
-      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine|m-refine-break|m-more|m-refine-send|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
+      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-menu|m-more|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
       el('more-menu').contains(el('recheck'))&&el('more-menu').contains(el('paste'))&&el('refine-break').textContent==='After ---'&&el('refine-break').title==='Refine the selection, or the text after the last --- or three dots (... or …) alone on a line outside code fences. If there is no break, refine the whole box.'&&el('more-menu').hidden&&el('more').getBoundingClientRect().width<el('refine').getBoundingClientRect().width);
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
@@ -738,11 +738,11 @@
     hBtn.click();el('status').textContent='';phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));w.scrollTo(0,0);
     box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0}));box.focus();await sleep(20);
     check('focused again: the shell back, at home',d.body.dataset.thumb==='on'&&el('more-menu').hidden&&jAtHome());
-    hPtr('pointerdown',el('refine'));el('status').textContent='Two\nlines';await sleep(40);
-    const hHeld=jAtHome();hPtr('pointercancel',el('refine'));await sleep(20);
+    hPtr('pointerdown',el('refine-menu'));el('status').textContent='Two\nlines';await sleep(40);
+    const hHeld=jAtHome();hPtr('pointercancel',el('refine-menu'));await sleep(20);
     check('a cancelled touch (the finger scrolled instead) lets go at once; a two-line status while it was held had moved nothing ['+[hHeld,jAtHome()]+']',
       hHeld&&jAtHome()&&d.activeElement===box);
-    hPtr('pointerdown',el('refine'));el('status').textContent='';await sleep(40);
+    hPtr('pointerdown',el('refine-menu'));el('status').textContent='';await sleep(40);
     const hHeld2=jAtHome();jConv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerId:42,pointerType:'touch',isPrimary:true}));await sleep(20);
     check('a touch elsewhere lets go of a hold whose click never came, and clearing the status never moved home either ['+[hHeld2,jAtHome()]+']',hHeld2&&jAtHome()&&d.activeElement===box);
     // Dan's Refine and Send taps that flipped the keyboard shell (the margin came or went) lost their click: the action row
@@ -760,8 +760,8 @@
     el('more').click();
     check('the swallow is one click only: the next ordinary click acts',el('more-menu').hidden);
     const lCount={refine:0,send:0},lCounter=id=>e=>{lCount[id]++;e.stopImmediatePropagation();};
-    const lRefine=lCounter('refine'),lSend=lCounter('send');el('refine').addEventListener('click',lRefine,true);el('send').addEventListener('click',lSend,true);
-    [lx,ly]=lTap(el('refine'));box.focus();await sleep(20);  // the box taking focus after the lift brings the margin in
+    const lRefine=lCounter('refine'),lSend=lCounter('send');el('refine-menu').addEventListener('click',lRefine,true);el('send').addEventListener('click',lSend,true);
+    [lx,ly]=lTap(el('refine-menu'));box.focus();await sleep(20);  // the box taking focus after the lift brings the margin in
     const lShellCame=d.body.dataset.thumb==='on';lClickAt(lx,ly);await sleep(20);
     [lx,ly]=lTap(el('send'));box.blur();await sleep(20);lClickAt(lx,ly);await sleep(20);
     check('Refine with the margin appearing after the lift and Send with it leaving each act exactly once ['+[lShellCame,lCount.refine,lCount.send,el('send').disabled]+']',
@@ -769,12 +769,12 @@
     w.scrollTo(0,0);box.focus();await sleep(20);box.setSelectionRange(2,7);
     lTap(el('more'),30);await sleep(20);
     check('a touch that moved (a drag) does not act on its lift',el('more-menu').hidden);
-    lTap(el('refine'));await sleep(20);
+    lTap(el('refine-menu'));await sleep(20);
     check('a lift on Refine keeps the selection guard: the box keeps focus and its range ['+[box.selectionStart,box.selectionEnd]+']',
       lCount.refine===2&&d.activeElement===box&&box.selectionStart===2&&box.selectionEnd===7);
     lTap(el('send'),0,'mouse');await sleep(20);
     check('a mouse keeps the ordinary click (nothing on its lift)',lCount.send===1);
-    el('refine').removeEventListener('click',lRefine,true);el('send').removeEventListener('click',lSend,true);
+    el('refine-menu').removeEventListener('click',lRefine,true);el('send').removeEventListener('click',lSend,true);
     jConv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerId:44,pointerType:'touch',isPrimary:true}));
     w.scrollTo(0,0);box.blur();await sleep(20);box.focus();await sleep(20);box.setSelectionRange(ranges[0],ranges[1]);
     check('back where the strip checks begin: focused, the shell on, at home, the earlier range',d.body.dataset.thumb==='on'&&el('more-menu').hidden&&jAtHome()&&
@@ -1194,9 +1194,9 @@
     check('whole-box Refine leaves only the caret at the end, no selection or Refine ring',box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&!box.classList.contains('m-refined'));
     // A Refine completed at xhigh or max says so in red beneath its line (max costs real money on Dan's key); high and below say nothing.
     check('a Refine at medium thinking adds no reminder',el('status').textContent.startsWith('Refined.')&&!el('status').querySelector('.m-think-warn'));
-    const warnIds=['refine','refine-break','refine-send','ras-refine','ras-break',...['new','sub'].flatMap(prefix=>['refine','after','ras','ras-refine','ras-break'].map(suffix=>prefix+'-'+suffix))];
+    const warnIds=['refine-menu','refine','refine-break','ras-refine','ras-break','structure-pass','structure-send',...['new','sub'].flatMap(prefix=>['refine','after','ras','ras-refine','ras-break'].map(suffix=>prefix+'-'+suffix))];
     const checkThinking=(where,color)=>check(where+' repaints the composer and both session-start boxes, not More or Send',warnIds.every(id=>el(id)?.dataset.refineWarning===color)&&
-      ['more','send','new-more','sub-more'].every(id=>!el(id).dataset.refineWarning)&&(!color||w.getComputedStyle(el('refine')).boxShadow.includes(color==='red'?'4px':'2px')));
+      ['more','send','new-more','sub-more'].every(id=>!el(id).dataset.refineWarning)&&(!color||w.getComputedStyle(el('refine-menu')).boxShadow.includes(color==='red'?'4px':'2px')));
     const thinkAt=async level=>{el('thinking').value=level;el('thinking').dispatchEvent(new w.Event('change'));
       checkThinking(level,({max:'red',xhigh:'orange'})[level]);edit('  alpha bravo charlie one two three buildContext  \n');
       await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));return el('status').querySelector('.m-think-warn');};

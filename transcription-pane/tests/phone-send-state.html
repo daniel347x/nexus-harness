@@ -130,7 +130,7 @@
     const settle=()=>until(()=>!api.state.refineAbort&&!api.state.sending,'Refine/Send settle');
     const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
     const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
-    const ras=async(mode='refine')=>{el('refine-send').click();await until(()=>!el('ras-menu').hidden,'the RA&S choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
+    const ras=async(mode='refine')=>{el('refine-menu').click();await until(()=>!el('refine-choices').hidden,'the Refine… choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
     const logged=()=>[...d.querySelectorAll('.pane-status-log .pane-status-entry')].map(n=>n.textContent);
     // Errors as Status messages keeps them, ⋯ red until read, and reading it (⋯ → Status messages, then Close).
     const errors=()=>logged().filter(t=>t.includes('Error · ')),unread=()=>el('more').dataset.error==='true';

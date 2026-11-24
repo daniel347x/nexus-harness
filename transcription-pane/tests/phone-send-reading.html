@@ -166,7 +166,7 @@
     await section('the Send lands',async()=>{
       // RA&S on the yellow draft; while it refines, a second draft takes the box and Dan dictates into it, reading above.
       const yellow=api.drafts().activeId();await edit('First draft, dictated raw');const n=fx.calls.length;
-      el('refine-send').click();await until(()=>!el('ras-menu').hidden,'the RA&S choices');el('ras-refine').click();const c=await held(n+1);
+      el('refine-menu').click();await until(()=>!el('refine-choices').hidden,'the Refine… choices');el('ras-refine').click();const c=await held(n+1);
       api.switchDraft(null);await until(()=>api.drafts().activeId()!==yellow,'the second draft');
       await edit('Second draft, Dan dictating meanwhile');
       const mark=await readAt(251),posts=fx.posts.length,rows=fx.total;
