@@ -5186,14 +5186,17 @@ resize brings it home, as the reply sheet follows the visual viewport (`homePin`
 the caret where it lands. **Keyboard-free dictation: 🎙** (2026-11-23). Since that day Wispr Flow's keyboard records
 inside itself, so it hears nothing while it is hidden; 🎙 records through the page's own microphone instead, and the
 keyboard can stay down the whole time. 🎙 is a big square beside the two rows above the box (the pills and Delete /
-Restore, as tall as both). Tap it and talk while you read and scroll any view; **each tap while it records sends a chunk**
-(all since the last tap) and keeps recording, the timer starting again; recording has no press and hold (a long press is
-a tap). **One button beside the box, by the state** (Leg 4, 2026-11-24), as wide as 🎙 in the box's reserved column: ⌨
-with nothing recording, **⏸** while recording (the chunk so far goes exactly as a tap sends it and recording pauses, the
-microphone held), **▶** while paused (resumes). **Paused, 🎙 is a stop (⏹):** a tap is **Finish and send** (Leg 6: the
-last chunk goes in like the others, then Send, once every chunk is in and refined); **press and hold** it for **Finish
-and send**, **Finish** (nothing sent: the only stop without a Send) or **Cancel** (still paused); the hold's own lift
-never chooses an item. Chunks are transcribed side by side
+Restore, as tall as both). Tap it and talk while you read and scroll any view. **Since Leg 8 (2026-11-24) the big button
+starts, pauses and resumes:** recording it shows **⏸** (a tap sends the chunk so far and pauses, the microphone held),
+paused **▶** (a tap resumes); it has no press and hold (a long press is a tap). **One button beside the box, by the
+state** (Leg 4), as wide as 🎙 in the box's reserved column: ⌨ with nothing recording; **⏎** while recording (**each tap
+sends a chunk**, all since the last one, and keeps recording; the time since the last chunk shows under it); **📤** while
+paused: a tap is **Finish and send** (the last chunk goes in like the others, then Send, once every chunk is in and
+refined); **press and hold** it for **Finish and send**, **Finish** (nothing sent: the only stop without a Send) or
+**Cancel** (still paused); the hold's own lift never chooses an item. **While a Send waits** (🎙's last chunks, then the
+final structure pass, or Send pressed while a pass runs), **✕ Cancel send** takes that place beside the box: nothing is
+sent, the draft stays, the chunks still land and the pass still lands (`opcStructure.gate`; a press in its first half
+second is ignored). Chunks are transcribed side by side
 but reach the draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of
 the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
 as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
@@ -5206,8 +5209,9 @@ short term fix). Each is applied only where its passage is still found exactly o
 finds his words unchanged (heading and emoji-only lines, line breaks, list and Markdown marks, punctuation and case
 aside; a fix may change at most 4 words, 3 a pass); a pass that comes back while a chunk is on its way waits for that
 chunk's Refine, so neither parks the other. Words become text only at a tap, so a long untapped stretch is structured
-only once it is tapped in (Leg 7). 🎙 Finish runs a final pass; Finish and send, or Send pressed meanwhile,
-waits for it ("Structuring the draft … ~N s", **Send now**). A pass that changed the draft flashes the box violet and
+only once it is tapped in (Leg 7). Every 🎙 finish runs one final pass over the whole draft, whatever its length (only an
+empty draft, or one a pass has just left unchanged, needs none), so after a plain Finish a plain Send needs nothing more;
+Finish and send, or Send pressed meanwhile, waits for it ("Structuring the draft … ~N s", **Send now**, ✕ Cancel send). A pass that changed the draft flashes the box violet and
 leaves "🧱 what changed · ↶" above it (↶: the text from before the pass, chunks added since kept). Its prompt is the
 normal Refine's system prompt (a saved override too), the conversation, then the fixed `REFINE_STRUCTURE_*` of
 `refine-defaults.js`, so its prefix is cached as Refine's is; the standard Refine request is unchanged
@@ -6141,15 +6145,17 @@ reaching the selected Manager with the exact request, no note popping up over th
 state outside Chat); `phone-viewer` the box staying writable while a session is viewed, its Send going to the
 selected Manager; `phone-no-microphone.test.cjs` that no script the page or its frames load references
 `getUserMedia` or `MediaRecorder` except 🎙's `dictation.js`, which stops its tracks; `dictation.test.cjs` (Node, fake
-browser audio and timers) 🎙's chunks on each tap, strict order (a slow first transcription still lands first, one
-Refine at a time), the one button beside the box by state (⌨ · ⏸ · ▶), no hold while recording, paused a tap on ⏹
-being Finish and send and its hold menu (Finish and send only once all are in and refined, Finish sending nothing,
-Cancel; the hold's own lift choosing nothing), a failed chunk kept in its place and resent, the held microphone and
-each release, and the worklet's 16 kHz capture with pause and flush; `structure-pass.test.cjs` the structure pass's
-word check, anchors and skips, edits on a draft that changed after the pass read it, ↶, its triggers and cap, a draft
-cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying while a chunk's
-Refine runs, with the real 🎙 a pass while it records and a long untapped chunk left to the final pass, and the
-standard Refine request byte for byte as before;
+browser audio and timers) Leg 8's roles (the big button 🎙 · ⏸ · ▶ with no hold; beside the box ⌨ · ⏎ with its clock ·
+📤), 🎙's chunks on each ⏎, strict order (a slow first transcription still lands first, one Refine at a time), 📤's
+tap being Finish and send and its hold menu (Finish and send only once all are in and refined, Finish sending nothing,
+Cancel; the hold's own lift choosing nothing), a waiting Finish and send reported and cancelled into a plain Finish,
+every finish that sends nothing ending in the final pass, a failed chunk kept in its place and resent, the held
+microphone and each release, and the worklet's 16 kHz capture with pause and flush; `structure-pass.test.cjs` the
+structure pass's word check, anchors and skips, edits on a draft that changed after the pass read it, ↶, its triggers
+and cap, a draft cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying
+while a chunk's Refine runs, with the real 🎙 a pass while it records, a long untapped chunk left to the final pass, the
+final pass on a draft under 250 characters with a plain Send after it needing nothing more, and ✕ Cancel send in its
+three paths (`opcStructure.gate`), and the standard Refine request byte for byte as before;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
 failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
