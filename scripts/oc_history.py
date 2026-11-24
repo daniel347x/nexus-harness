@@ -1543,7 +1543,7 @@ CAPTURE_STALE_MINUTES = 45        # status: three missed 15-minute captures (the
 #   id=opc-history@capture,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The 15-minute capture (oc.sh history capture, its own system timer, under History's run lock): archive() with no idle filter, so every conversation changed since its last capture is copied, open ones included; no seal backfill, image export, trim or last_sweep_at. A half-written last line is a recorded skip the next run takes, and a failure once unchanged since the last run or torn for an hour; a missing transcript folder or any source failure fails the run. Persists last_capture_at, last_capture and capture_incomplete in meta.,
+#   comment=The 15-minute capture (oc.sh history capture, its own system timer, under History's run lock): archive() with no idle filter, so every conversation changed since its last capture is copied, open ones included; no seal backfill, image export, trim or last_sweep_at. A half-written last line is a recorded skip the next run takes, and a failure once unchanged since the last run or torn for an hour; a conversation deleted by its owner mid-run (a fresh OpenCode 404, a vanished transcript) is a recorded gone; a missing transcript folder or any other source failure fails the run. Persists last_capture_at, last_capture and capture_incomplete in meta.,
 # ]
 def capture(con, settings=None, *, sources=None, telemetry=None):
     """Copy every changed conversation, open ones included; the caller holds history_lock."""
@@ -1555,9 +1555,23 @@ def capture(con, settings=None, *, sources=None, telemetry=None):
         result['failures'].append({'key': 'claude:*', 'reason': f'no Claude transcripts folder at {sources.projects}'})
     previous = json.loads(meta_get(con, 'capture_incomplete') or '{}')
     transcripts, at = sources.transcripts(), now_ms()
-    incomplete, failures, skipped = {}, [], []
+    incomplete, failures, skipped, gone = {}, [], [], []
     for failure in result['failures']:
-        transcript = transcripts.get(failure.get('key'))
+        key = failure.get('key') or ''
+        transcript = transcripts.get(key)
+        # Deleted by its owner after this run listed it (a throwaway session): nothing is left to capture.
+        if key.startswith('opencode:ses_'):
+            try:
+                sources.opencode_session(key.removeprefix('opencode:'))
+            except oc_client.OpenCodeError as error:
+                if error.status == 404:
+                    gone.append(key)
+                    continue
+            except Exception:  # noqa: BLE001 — unconfirmed: it stays the failure it was
+                pass
+        elif transcript is not None and not transcript.path.exists():
+            gone.append(key)
+            continue
         if failure.get('reason') != 'incomplete-last-line' or transcript is None:   # IncompleteTranscript's reason
             failures.append(failure)
             continue
@@ -1575,7 +1589,7 @@ def capture(con, settings=None, *, sources=None, telemetry=None):
                              + (', unchanged since the last capture' if before.get('stat') == seen else '')})
         else:
             skipped.append(failure['key'])
-    result.update(failures=failures, failed=len(failures), incomplete=skipped,
+    result.update(failures=failures, failed=len(failures), incomplete=skipped, gone=gone,
                   duration_seconds=time.perf_counter() - start)
     result['state'] = 'failed' if failures else 'ok'
     con.execute('BEGIN IMMEDIATE')
@@ -1593,9 +1607,10 @@ def capture(con, settings=None, *, sources=None, telemetry=None):
 def capture_summary(result):
     """The capture's bounded record: one journal line and meta.last_capture (sweep_summary's projections)."""
     summary = {'state': result.get('state')}
-    summary.update({key: _sweep_count(result.get(key, 0)) for key in ('archived', 'unchanged', 'skipped', 'incomplete', 'failed')})
+    summary.update({key: _sweep_count(result.get(key, 0)) for key in ('archived', 'unchanged', 'skipped', 'incomplete', 'gone', 'failed')})
     summary['duration_seconds'] = round(result['duration_seconds'], 2) if type(result.get('duration_seconds')) in (int, float) else None
-    summary['incomplete_ids'] = [_sweep_text(key, SWEEP_ID_JSON_BYTES) for key in result.get('incomplete', [])[:SWEEP_DISPLAY_IDS]]
+    for key in ('incomplete', 'gone'):
+        summary[key + '_ids'] = [_sweep_text(value, SWEEP_ID_JSON_BYTES) for value in result.get(key, [])[:SWEEP_DISPLAY_IDS]]
     summary['source_counts'] = {key: _sweep_count(value) for key, value in (result.get('source_counts') or {}).items()}
     for key in ('failures', 'source_failures'):
         summary[key], summary[key + '_count'] = _sweep_failures(result.get(key, []))

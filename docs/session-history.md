@@ -116,8 +116,10 @@ last capture, open ones included, and nothing else (no seal backfill, image
 export, trim or `last_sweep_at`). It prints one bounded `history capture {…}`
 line. A half-written last line is a recorded skip (`incomplete`) that the next
 run takes; the same transcript still torn and unchanged at the next run, or torn
-for an hour, fails the run. An unreachable source (the host, OpenCode, the
-transcript folder) fails it; a held run lock is an expected skip (exit 0).
+for an hour, fails the run. A conversation its owner deleted after the run listed
+it (a fresh OpenCode 404, a vanished transcript) is recorded as `gone`. An
+unreachable source (the host, OpenCode, the transcript folder) fails the run; a
+held run lock is an expected skip (exit 0).
 `status` shows `capture_state` (`ok`, `failed`, `stale` past 45 minutes, `never`),
 `capture_age_minutes` and `last_capture`.
 

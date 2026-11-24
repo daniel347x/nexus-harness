@@ -15,7 +15,7 @@ import pytest
 
 import oc_history as h
 from test_oc_history import (CC, MS, OC, FakeSources, FakeTelemetry, archive_env, body, fake_oc_delete,  # noqa: F401
-                             isolated_settings, record, trim_env)
+                             isolated_settings, oc_error, oc_info, record, trim_env)
 
 SYSTEMD = Path(__file__).resolve().parent / 'systemd'
 
@@ -171,6 +171,26 @@ def test_a_source_the_capture_cannot_read_is_a_failure_never_nothing_changed(arc
     code, summary = capture(e, monkeypatch, capsys, sources)
     assert code == 1 and summary['state'] == 'failed' and summary['failed'] >= 1
     assert h.status(settings())['capture_state'] == 'failed'
+
+
+def test_a_conversation_deleted_by_its_owner_mid_run_is_gone_not_a_failure(archive_env, monkeypatch, capsys):
+    e = archive_env
+
+    def deleted_after_the_list(sid):   # a throwaway session, deleted between the list and its message read
+        e.sources.infos = []
+        raise oc_error(404)
+    monkeypatch.setattr(e.sources, 'opencode_messages', deleted_after_the_list)
+    code, summary = capture(e, monkeypatch, capsys)
+    assert code == 0 and summary['state'] == 'ok' and summary['failed'] == 0
+    assert summary['gone'] == 1 and summary['gone_ids'] == [OC] and summary['archived'] == 1   # the Claude one
+    # A read error on a session that still exists stays a failure.
+    e.sources.infos = [oc_info()]
+
+    def broken(sid):
+        raise oc_error(500)
+    monkeypatch.setattr(e.sources, 'opencode_messages', broken)
+    code, summary = capture(e, monkeypatch, capsys)
+    assert code == 1 and summary['gone'] == 0 and summary['failures'][0]['ids'] == [OC]
 
 
 def test_status_shows_the_last_capture_and_a_stopped_one(archive_env, monkeypatch, capsys):
