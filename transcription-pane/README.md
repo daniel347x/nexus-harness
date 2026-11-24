@@ -5190,9 +5190,10 @@ Restore, as tall as both). Tap it and talk while you read and scroll any view; *
 (all since the last tap) and keeps recording, the timer starting again; recording has no press and hold (a long press is
 a tap). **One button beside the box, by the state** (Leg 4, 2026-11-24), as wide as 🎙 in the box's reserved column: ⌨
 with nothing recording, **⏸** while recording (the chunk so far goes exactly as a tap sends it and recording pauses, the
-microphone held), **▶** while paused (resumes). **Paused, 🎙 is a stop (⏹):** a tap finishes (the last chunk goes in like
-the others, nothing sent); **press and hold** it for **Finish and send** (then Send, once every chunk is in and refined),
-**Finish** or **Cancel** (still paused); the hold's own lift never chooses an item. Chunks are transcribed side by side
+microphone held), **▶** while paused (resumes). **Paused, 🎙 is a stop (⏹):** a tap is **Finish and send** (Leg 6: the
+last chunk goes in like the others, then Send, once every chunk is in and refined); **press and hold** it for **Finish
+and send**, **Finish** (nothing sent: the only stop without a Send) or **Cancel** (still paused); the hold's own lift
+never chooses an item. Chunks are transcribed side by side
 but reach the draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of
 the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
 as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
@@ -6140,8 +6141,8 @@ selected Manager; `phone-no-microphone.test.cjs` that no script the page or its 
 `getUserMedia` or `MediaRecorder` except 🎙's `dictation.js`, which stops its tracks; `dictation.test.cjs` (Node, fake
 browser audio and timers) 🎙's chunks on each tap, strict order (a slow first transcription still lands first, one
 Refine at a time), the one button beside the box by state (⌨ · ⏸ · ▶), no hold while recording, paused a tap on ⏹
-finishing and its hold menu (Finish and send only once all are in and refined, Finish, Cancel; the hold's own lift
-choosing nothing), a failed chunk kept in its place and resent, the held microphone and each release, and the worklet's
+being Finish and send and its hold menu (Finish and send only once all are in and refined, Finish sending nothing,
+Cancel; the hold's own lift choosing nothing), a failed chunk kept in its place and resent, the held microphone and each release, and the worklet's
 16 kHz capture with pause and flush; `structure-pass.test.cjs` the structure pass's word check, anchors and skips, edits
 on a draft that changed after the pass read it, ↶, its triggers and cap, the final pass with Send's wait and Send now,
 a pass never applying while a chunk's Refine runs, and the standard Refine request byte for byte as before;
