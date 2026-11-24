@@ -19,8 +19,20 @@
 //
 // The microphone is opened on the first tap and HELD for the page session, each later recording reusing it (iOS
 // announces each new microphone use); it is released when the page is hidden or goes away, when another text box takes
-// the focus (Wispr's keyboard may want the microphone there), when its sound stops (a call), or after IDLE_MS without
-// a recording (tests/phone-no-microphone.test.cjs). Between recordings the capture node is paused: nothing is kept.
+// the focus (Wispr's keyboard may want the microphone there), when its sound stops (a call), or after IDLE_MS (an hour)
+// without a recording (tests/phone-no-microphone.test.cjs). Between recordings the capture node is paused: nothing is kept.
+//
+// A held stream can die under it (Leg 11, 2026-11-24: after Wispr Flow's keyboard used the microphone, the page went on
+// recording 218 s of exact digital zeros, transcribed as nothing, with no word to Dan). So a stream is DEAD when its track
+// says so (muted: iOS gave the microphone to another app; or ended) or when DEAD_MS of EXACT zeros come in: never a low
+// level, since a live microphone always carries its noise floor (Dan's real recordings: at most 45 ms of exact zeros, at
+// the very start of a fresh stream, under 1 ms anywhere after; thousands of non-zero samples in every quarter second of
+// his thinking time). Only a dead stream is replaced (reconnect): iOS mutes or ends a live track when the page asks for
+// the microphone again (WebKit bugs 179363, 264288), so a healthy one is never re-taken. A dead one is replaced at once
+// while recording (a new getUserMedia into the same capture node: the recording carries on, and Dan is told), and inside
+// the next tap otherwise; dead again before any sound, or refused, the recording stops and says "🎙 isn't hearing you:
+// tap 🎙 to reconnect". A chunk whose words come back empty says so (no chunk is dropped silently); its recording is kept
+// on the pane server.
 //
 // The big button is the recording's sign: red (⏸) while it records, a small count of chunks still on their way, amber
 // (…) while a finish waits for them, ↻ when a chunk's words did not come back after three tries (the chunk is kept and
@@ -29,13 +41,19 @@
 (function () {
   'use strict';
   const RATE = 16000;
-  const SILENT_MS = 2500;           // no samples at all by then: the microphone is not giving sound
+  const SILENT_MS = 2500;           // no samples at all by then: the page's audio is not running
+  const DEAD_MS = 2000;             // this long of EXACT digital zeros (every sample 0) is a dead stream, never a quiet room
   const HOLD_MS = 550;              // a press this long on 📤 beside the box (paused) opens the finish menu
   const GHOST_MS = 450;             // after a hold's lift, a menu click with no press of its own is the lift's (ignored)
   const LONG_PRESS_MS = 650;        // ↻ held this long offers to discard
   const MIN_CHUNK = 0.5;            // seconds: a shorter chunk (a tap with nothing said) is dropped
-  const IDLE_MS = 10 * 60 * 1000;   // the held microphone is released after this long without a recording
+  const IDLE_MS = 60 * 60 * 1000;   // the held microphone is released after an hour without a recording (Dan, Leg 11)
   const RETRIES = [2000, 5000, 12000];
+  const AUDIO = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+  // Why a stream is dead, in Dan's words on screen.
+  const DEAD_WHY = { silent: 'only exact digital silence came in for ' + DEAD_MS / 1000 + ' s',
+    muted: 'iOS muted it: another app, Wispr\'s keyboard perhaps, took the microphone', ended: 'its track ended',
+    nosound: 'no sound came in at all', closed: 'its audio had closed' };
 
   // One canonical 16-bit PCM WAV around the recorded chunks (Int16Array each).
   function wav(chunks, rate) {
@@ -57,7 +75,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 on the phone's text box, in chunks: the first tap on the big button opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings). Since Leg 8 the big button starts, then pauses (⏸: the chunk so far goes and the held microphone rests) and resumes (▶), with no press and hold (a long press is a tap). The button beside the box (options.pauseButton) is ⏎ while recording (a tap ends a chunk at the worklet's flush with no gap and keeps recording; its face shows the time since the last chunk) and 📤 while paused (a tap is Finish and send through options.send once every chunk is in and refined; a press and hold opens the finish menu: Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item); ⌨ (options.keyboardButton) shows there otherwise. Each chunk posts as one WAV to /api/dictation at once (three retries) and reaches the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). A Finish and send waiting for its last chunks reports options.pending(id, on); cancelSend() turns it into a plain Finish (nothing sent; the chunks still land). Every finish that sends nothing (Finish, a cancelled send, a Finish and send stopped by an unapplied chunk Refine or no words, an automatic stop) ends in options.finished (m.js: the final structure pass). The big button shows the state (idle · starting · recording red ⏸ with a count of chunks on their way · paused ▶ · finishing … · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The microphone is released on a hidden page, another text box's focus, an ended track or IDLE_MS idle; the screen is held awake while recording (options.awake). No press takes the draft's focus.,
+  //   comment=🎙 on the phone's text box, in chunks: the first tap on the big button opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings). Since Leg 8 the big button starts, then pauses (⏸: the chunk so far goes and the held microphone rests) and resumes (▶), with no press and hold (a long press is a tap). The button beside the box (options.pauseButton) is ⏎ while recording (a tap ends a chunk at the worklet's flush with no gap and keeps recording; its face shows the time since the last chunk) and 📤 while paused (a tap is Finish and send through options.send once every chunk is in and refined; a press and hold opens the finish menu: Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item); ⌨ (options.keyboardButton) shows there otherwise. Each chunk posts as one WAV to /api/dictation at once (three retries) and reaches the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it). A Finish and send waiting for its last chunks reports options.pending(id, on); cancelSend() turns it into a plain Finish (nothing sent; the chunks still land). Every finish that sends nothing (Finish, a cancelled send, a Finish and send stopped by an unapplied chunk Refine or no words, an automatic stop) ends in options.finished (m.js: the final structure pass). The big button shows the state (idle · starting · recording red ⏸ with a count of chunks on their way · paused ▶ · finishing … · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The held microphone is released on a hidden page, another text box's focus or IDLE_MS (an hour) idle. A dead stream (its track muted or ended: another app such as Wispr's keyboard took the microphone; or DEAD_MS of EXACT digital zeros, never a low level) is replaced, at once while recording (reconnect: a new getUserMedia into the same capture node, the recording carries on, Dan is told) and inside the next tap otherwise; a healthy one is never re-taken (iOS mutes or ends a live track on a second request); dead again before any sound, or refused, the recording stops deaf ("🎙 isn't hearing you: tap 🎙 to reconnect", the big button marked until the next tap). A chunk whose words come back empty says so in the status line, its recording kept on the pane server. The screen is held awake while recording (options.awake). No press takes the draft's focus.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -71,6 +89,7 @@
     const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
     const worklet = options.workletUrl || '/dictation-worklet.js', limit = options.maxSeconds || 1200;
     let state = 'idle', mic = null, rec = null, seq = 0, pumping = false, finishing = null;
+    let deafened = false;  // the last recording stopped deaf: the big button says so until the next tap (the status line moves on)
     let liftedAt = -Infinity, menuPressed = false;  // the hold's lift, and a press of the menu's own since it opened
     const queue = [];  // chunks in recorded order: {seq, id, recording, body, seconds, state sending|ready|failed|delivering, text, tries}
 
@@ -78,8 +97,9 @@
       button.dataset.state = state;
       if (queue.length) button.dataset.pending = String(queue.length); else delete button.dataset.pending;
       const seconds = rec ? (now() - rec.started) / 1000 : 0, out = queue.length ? ' · ' + queue.length + ' on the way' : '';
+      if (deafened && state === 'idle') button.dataset.deaf = 'true'; else delete button.dataset.deaf;
       const [face, label] = {
-        idle: ['🎙', 'Dictate: tap to record with this page\'s microphone'],
+        idle: ['🎙', deafened ? '🎙 isn\'t hearing you: tap to reconnect (a new microphone)' : 'Dictate: tap to record with this page\'s microphone'],
         starting: ['🎙', 'Opening the microphone…'],
         recording: ['⏸', 'Recording ' + clock(seconds) + out + ': tap to pause (the chunk so far goes now); ⏎ beside the box sends this chunk and keeps recording'],
         paused: ['▶', 'Paused' + out + ': tap to resume recording; 📤 beside the box finishes and sends (press and hold it for Finish and send · Finish · Cancel)'],
@@ -111,11 +131,20 @@
       timers.clearInterval(r.ticker); timers.clearTimeout(r.silent); r.heard = true;
       state = 'paused'; paint();
     }
+    // Resume (▶): a stream that died while paused (its track muted or ended: Wispr's keyboard used the microphone) is
+    // replaced at once, inside this tap; a healthy one simply goes on.
     function resume() {
       const r = rec; if (!r || state !== 'paused') return;
       try { mic?.node.port.postMessage('resume'); } catch (_) {}
-      r.started = now(); state = 'recording'; paint();
+      r.started = now(); r.zeros = 0; r.reconnected = false; state = 'recording'; paint();
       r.ticker = timers.setInterval(paint, 500);
+      listen(r);
+      const dead = deadMic(mic); if (dead) void reconnect(r, dead);
+    }
+    // No samples at all within SILENT_MS of a start or resume: the page's audio is not running.
+    function listen(r) {
+      r.heard = false; timers.clearTimeout(r.silent);
+      r.silent = timers.setTimeout(() => { if (rec === r && state === 'recording' && !r.heard) deaf(r, 'nosound'); }, SILENT_MS);
     }
 
     // ---- The held microphone
@@ -128,27 +157,103 @@
     }
     function releaseMic() { const m = mic; if (!m || rec) return; mic = null; closeMic(m); }
     function idleLater() { if (!mic || rec) return; timers.clearTimeout(mic.idle); mic.idle = timers.setTimeout(releaseMic, IDLE_MS); }
+    const stopAll = stream => { for (const track of stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} } };
+    const current = (m, track) => (m.stream?.getAudioTracks?.() || []).includes(track);
+    // Why the held stream is dead (its own track's word, or the zero check's), or null: a healthy stream, however quiet.
+    function deadMic(m) {
+      if (!m) return null;
+      if (m.dead) return m.dead;
+      for (const track of m.stream?.getAudioTracks?.() || []) {
+        if (track.readyState === 'ended') return 'ended';
+        if (track.muted === true) return 'muted';
+      }
+      return null;
+    }
+    // The track's own signs. Muted (iOS gave the microphone to another app) or ended: while recording it is replaced at once;
+    // otherwise it is marked, and the next start or resume replaces it inside its own tap. Unmuted by itself, it is live again.
+    // A reconnect's own request may mute the old track (WebKit): that one is no longer current and is ignored.
+    function watchTracks(m) {
+      for (const track of m.stream?.getAudioTracks?.() || []) {
+        track.addEventListener?.('mute', () => {
+          if (mic !== m || !current(m, track) || rec?.reconnecting) return;
+          m.dead = 'muted'; if (rec && state === 'recording') void reconnect(rec, 'muted');
+        });
+        track.addEventListener?.('unmute', () => { if (mic === m && current(m, track) && m.dead === 'muted') m.dead = null; });
+        track.addEventListener?.('ended', () => {
+          if (mic !== m || !current(m, track) || rec?.reconnecting) return;
+          m.dead = 'ended'; if (rec && state === 'recording') void reconnect(rec, 'ended'); else if (!rec) releaseMic();
+        });
+      }
+    }
+    // A dead stream while recording, replaced at once: a new getUserMedia stream into the same capture node and audio context,
+    // so the recording (and its chunk) carries on. Only ever a dead one (see the top). Dead again before any sound came, or
+    // refused: deaf.
+    async function reconnect(r, why) {
+      const m = mic;
+      if (!m || rec !== r || r.reconnecting || r.finishing) return;
+      if (r.reconnected) return deaf(r, why);  // the new stream is no better: never record silence unknowingly
+      r.reconnecting = true;
+      let stream = null;
+      try {
+        if (!media()?.getUserMedia) throw new Error('this browser gives the page no microphone');
+        stream = await media().getUserMedia(AUDIO);
+        if (rec !== r || mic !== m || r.finishing) { stopAll(stream); return; }
+        const source = m.ctx.createMediaStreamSource(stream);
+        try { m.source?.disconnect(); } catch (_) {}
+        stopAll(m.stream);
+        m.stream = stream; m.source = source; m.dead = null;
+        source.connect(m.node); watchTracks(m);
+        r.reconnected = true; r.zeros = 0; listen(r);
+        say('🎙 The microphone had gone silent (' + DEAD_WHY[why] + '); it is reconnected and recording. Say again anything from the last few seconds.', true);
+      } catch (error) {
+        if (stream && m.stream !== stream) stopAll(stream);
+        if (rec === r) deaf(r, why, error);
+      } finally { r.reconnecting = false; }
+    }
+    // The microphone is not hearing Dan and could not be brought back: the recording stops (its chunks so far still land, in
+    // order), the microphone is let go, and the next tap on 🎙 opens a new one inside that tap.
+    function deaf(r, why, error) {
+      if (rec !== r || r.finishing) return;
+      if (mic) mic.dead = mic.dead || why;
+      deafened = true;
+      const detail = DEAD_WHY[why] + (error ? '; ' + (error.message || error.name || error) : '');
+      say(why === 'nosound' && !r.sound
+        ? '🎙 isn\'t hearing you: the microphone gave no sound, so nothing was recorded. Tap 🎙 to reconnect.'
+        : '🎙 isn\'t hearing you (' + detail + '): recording stopped. Tap 🎙 to reconnect; what it heard before goes in as usual.', true);
+      void finish(false, 'deaf');
+    }
     function heard(m, data) {
       if (data && typeof data === 'object' && !(data instanceof Int16Array) && 'rate' in data) { m.rate = data.rate; return; }
       if (data === 'done') { const done = m.flushed; m.flushed = null; done?.(); return; }
       const r = rec;
       if (!r || mic !== m || !(data instanceof Int16Array) || !data.length) return;
       r.chunks.push(data); r.samples += data.length; r.heard = true;
+      // Exact digital zeros: how many end what came in. A live microphone's noise floor never gives DEAD_MS of them.
+      let live = 0, last = -1;
+      for (let i = 0; i < data.length; i++) if (data[i] !== 0) { live++; last = i; }
+      r.live += live;
+      if (last >= 0) { r.zeros = data.length - 1 - last; r.sound = true; r.reconnected = false; }
+      else r.zeros += data.length;
+      if (state === 'recording' && r.zeros >= DEAD_MS / 1000 * m.rate) { m.dead = 'silent'; void reconnect(r, 'silent'); }
       if (r.samples >= limit * m.rate) void cut();  // a very long chunk ends by itself; the recording goes on
     }
 
     async function start() {
-      state = 'starting'; paint();
-      const r = { id: draftId(), chunks: [], samples: 0, started: now(), outcomes: [], heard: false };
+      deafened = false; state = 'starting'; paint();
+      const r = { id: draftId(), chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
       rec = r;
-      let m = mic;
+      let m = mic, retook = null;
       try {
         if (!media()?.getUserMedia || !Context || !Worklet) throw new Error('this browser gives the page no microphone recorder');
+        // A held stream known dead (its track muted or ended, or found so by the zero check) is not reused: a new one is
+        // opened inside this tap. A healthy one is reused as it is, never re-taken (see the top).
+        retook = m && (deadMic(m) || (m.ctx.state === 'closed' ? 'closed' : null));
+        if (retook) { mic = null; closeMic(m); m = null; }
         if (m) { timers.clearTimeout(m.idle); m.ctx.resume?.()?.catch?.(() => {}); }  // inside the tap, as iOS wants
         else {
           m = { ctx: new Context(), rate: RATE };  // inside the tap: iOS starts audio only from a user gesture
           const resumed = m.ctx.resume?.();
-          m.stream = await media().getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+          m.stream = await media().getUserMedia(AUDIO);
           await resumed;
           await m.ctx.audioWorklet.addModule(worklet);
           m.source = m.ctx.createMediaStreamSource(m.stream);
@@ -156,8 +261,7 @@
           m.mute = m.ctx.createGain(); m.mute.gain.value = 0;  // pulled by the destination, heard by nobody
           m.node.port.onmessage = event => heard(m, event.data);
           m.source.connect(m.node); m.node.connect(m.mute); m.mute.connect(m.ctx.destination);
-          for (const track of m.stream.getAudioTracks?.() || [])
-            track.addEventListener?.('ended', () => { if (mic !== m) return; if (rec) void finish(false, 'ended'); else releaseMic(); });
+          watchTracks(m);
           m.ctx.onstatechange = () => { if (mic === m && rec && state === 'recording' && m.ctx.state !== 'running' && m.ctx.state !== 'suspended') void finish(false, 'interrupted'); };
           if (rec !== r) { closeMic(m); return; }  // cancelled while the permission prompt was up
           mic = m;
@@ -167,8 +271,9 @@
         r.awake = options.awake ? options.awake() : null;
         r.started = now(); state = 'recording'; paint();
         r.ticker = timers.setInterval(paint, 500);
-        r.silent = timers.setTimeout(() => { if (rec === r && !r.heard) void finish(false, 'silent'); }, SILENT_MS);
-        say('🎙 Recording: ⏎ beside the box sends each chunk and keeps recording; ⏸ above pauses, then 📤 beside the box finishes and sends.', false);
+        listen(r);
+        say((retook ? '🎙 A new microphone stream (the held one was dead: ' + DEAD_WHY[retook] + '). ' : '🎙 ') +
+          'Recording: ⏎ beside the box sends each chunk and keeps recording; ⏸ above pauses, then 📤 beside the box finishes and sends.', false);
       } catch (error) {
         if (m && m !== mic) closeMic(m);
         if (rec !== r) return;  // cancelled meanwhile
@@ -192,10 +297,12 @@
         try { m.node.port.postMessage('flush'); } catch (_) { done(); }
         timers.setTimeout(done, 400);
       });
-      const chunks = r.chunks, samples = r.samples;
-      r.chunks = []; r.samples = 0; r.cutting = false;
+      const chunks = r.chunks, samples = r.samples, live = r.live;
+      r.chunks = []; r.samples = 0; r.live = 0; r.cutting = false;
       if (samples / m.rate < MIN_CHUNK) return;  // a tap with (almost) nothing said
-      const item = { seq: ++seq, id: r.id, recording: r, body: wav(chunks, m.rate), seconds: samples / m.rate, state: 'sending', tries: 0 };
+      // silent: (almost) every sample an exact zero, a dead stream's chunk, so an empty answer can say why.
+      const item = { seq: ++seq, id: r.id, recording: r, body: wav(chunks, m.rate), seconds: samples / m.rate, state: 'sending', tries: 0,
+        silent: live < samples / 1000 };
       queue.push(item); paint();
       void transcribe(item);
     }
@@ -212,7 +319,7 @@
           throw Object.assign(new Error(reply?.error || ('the pane server answered ' + response.status)),
             { retry: response.status >= 500 || response.status === 429 });
         }
-        item.text = String(reply?.text || '').trim(); item.state = 'ready';
+        item.text = String(reply?.text || '').trim(); item.state = 'ready'; item.saved = reply?.saved || null;
         item.timing = { back: (now() - item.sentAt) / 1000, provider: reply?.seconds };
         paint(); void pump();
       } catch (error) {
@@ -242,6 +349,10 @@
             catch (error) { outcome = 'failed'; say('🎙 Chunk ' + item.seq + ': ' + (error?.message || error), true); }
             say('🎙 Chunk ' + item.seq + ': ' + words(item.text) + ' words (' + clock(item.seconds) + ' of audio, back in ' +
               item.timing.back.toFixed(1) + ' s of which ElevenLabs ' + (item.timing.provider ?? '?') + ' s; Refine ' + outcome + ').', false);
+          } else {
+            // Never dropped silently: an empty answer says so, and the recording stays on the pane server.
+            say('🎙 No speech heard in that ' + clock(item.seconds) + ' chunk' + (item.silent ? ' (the microphone gave only silence)' : '') +
+              ': nothing was added. Its recording is kept on the pane server' + (item.saved ? ' as ' + item.saved : '') + '.', true);
           }
           item.recording.outcomes.push(outcome);
           queue.shift(); paint();
@@ -286,15 +397,10 @@
       try { r.awake?.(); } catch (_) {}
       finishing = { send, recording: r };
       if (send) try { options.pending?.(r.id, true); } catch (_) {}  // m.js: ✕ Cancel send while the last chunks come in
-      if (why === 'silent') {
-        say('🎙 The microphone gave no sound, so nothing was recorded. Check that no other app holds it, then try again.', true);
-        releaseMic();
-      } else {
-        const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)',
-          interrupted: ' (the audio was interrupted)' }[why];
-        if (reason) say('🎙 Recording finished' + reason + '; its last chunk is on its way.', false);
-        if (why === 'ended') releaseMic();
-      }
+      const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)',
+        interrupted: ' (the audio was interrupted)' }[why];
+      if (reason) say('🎙 Recording finished' + reason + '; its last chunk is on its way.', false);
+      if (why === 'ended' || why === 'deaf') releaseMic();  // deaf: the next tap opens a new microphone inside that tap
       settle();
     }
 

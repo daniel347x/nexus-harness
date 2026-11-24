@@ -186,20 +186,28 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@deliverDictated,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on (the box's draft if that one is gone), after a blank line (none in an empty draft), then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it, the chunks already refined, going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. A draft not shown in the box takes the words alone, unrefined ('appended'; Refine works on the box).,
+  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on as it stands now (typed or Wispr text anywhere in it simply stays where it is), after a blank line (none in an empty draft); the box's draft, with a status line saying so, if that one is gone. Then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. With the keyboard up (⌨, Wispr) the chunk is selected only while phoneRefine reads its passage: then Dan's own caret comes back (one at the old end moves past the chunk), so a key or Wispr's words never replace the chunk; an edit during its Refine parks the result, the chunk's words staying in the box. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. A draft not shown in the box takes the words alone, unrefined ('appended'; Refine works on the box).,
   // ]
   async function deliverDictated(text, id) {
     const words=String(text || '').trim(); if (!words) return 'empty';
     const key=drafts ? (id && drafts.get(id) ? id : drafts.activeId()) : null;
+    if (drafts && id && key !== id) notice('🎙 The draft this recording began on is gone: its words went to the end of the draft in the box.',true);
     chunking++;  // the structure lane neither reads nor edits the draft while a chunk is on its way in
     try {
       while (jobs.has(key)) await new Promise(done=>setTimeout(done,300));
       const join=before=>(before=before.replace(/\s+$/,'')) ? before+'\n\n'+words : words;
       if (drafts && key !== drafts.activeId()) { drafts.setText(key,join(drafts.get(key)?.text || '')); return 'appended'; }
       const box=$('draft'), before=box.value.replace(/\s+$/,''), start=before ? before.length+2 : 0;
+      const typing=document.activeElement === box, a=box.selectionStart, b=box.selectionEnd;
       box.value=join(box.value); changedDraft(); markBreakButton();
       box.setSelectionRange(start,box.value.length); box.scrollTop=box.scrollHeight;  // no focus(): no keyboard
-      return await paneActivity('refine',()=>phoneRefine('refine'))();
+      const refining=paneActivity('refine',()=>phoneRefine('refine'))();  // it reads its passage (the chunk) at once
+      // The keyboard up (⌨, Wispr): the selected chunk would be replaced by the next key or by Wispr's words. Dan's caret
+      // comes back instead; one at the old end goes past the chunk, so what he says or types next follows it.
+      if (typing && document.activeElement === box) {
+        if (b >= before.length) box.setSelectionRange(box.value.length,box.value.length); else box.setSelectionRange(a,b);
+      }
+      return await refining;
     } finally { chunking--; structure?.landed(key); }
   }
   // 🎙's Finish and send (paused, a tap on 📤 beside the box or the hold menu's item), once every chunk is in and refined:
@@ -6404,7 +6412,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
-    starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,
+    starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,deliverDictated,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,READERS}};
 })(document.currentScript?.conversationDependencies);

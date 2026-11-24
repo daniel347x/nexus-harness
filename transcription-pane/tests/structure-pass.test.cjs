@@ -329,7 +329,9 @@ function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
   r.tap = () => press(button); r.side = () => press(pause);
   r.sideHold = async () => { pause.fire('pointerdown'); await advance(600); pause.fire('pointerup'); pause.fire('click'); await settle(); };
   r.choose = async item => { root.fire('pointerdown'); item.fire('click'); await settle(); };
-  r.talk = seconds => { node.port.onmessage?.({ data: { rate: 16000 } }); node.port.onmessage?.({ data: new Int16Array(16000 * seconds) }); };
+  // Live samples, never exact zeros: a real microphone always carries its noise floor, and dictation.js takes 2 s of exact
+  // zeros for a dead stream (Leg 11).
+  r.talk = seconds => { node.port.onmessage?.({ data: { rate: 16000 } }); node.port.onmessage?.({ data: Int16Array.from({ length: 16000 * seconds }, (_, i) => (i % 97) - 48 || 1) }); };
   return r;
 }
 

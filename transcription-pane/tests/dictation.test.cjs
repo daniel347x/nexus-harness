@@ -52,7 +52,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     constructor() { this.state = 'suspended'; this.destination = { id: 'destination' }; log.contexts.push(this);
       this.audioWorklet = { addModule: async () => {} }; }
     resume() { this.state = 'running'; return Promise.resolve(); }
-    createMediaStreamSource(stream) { return { stream, connect: () => {}, disconnect() {} }; }
+    createMediaStreamSource(stream) { const s = { stream, connected: false, connect() { this.connected = true; }, disconnect() { this.connected = false; } };
+      (log.sources ||= []).push(s); return s; }
     createGain() { return { gain: { value: 1 }, connect: to => { this.gainTo = to; }, disconnect() {} }; }
     close() { this.state = 'closed'; return Promise.resolve(); }
   }
@@ -62,10 +63,16 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     connect() {} disconnect() {}
     say(data) { this.port.onmessage?.({ data }); }
   }
+  // A track as iOS gives it: live, muted when another app (Wispr's keyboard) takes the microphone, ended when stopped.
   const media = { getUserMedia: async () => {
     log.gum++;
     if (deny) throw Object.assign(new Error('denied'), { name: deny });
-    const track = { stopped: false, stop() { this.stopped = true; }, addEventListener() {} };
+    if (r.refuseNext) { r.refuseNext = false; throw Object.assign(new Error('Could not start audio source'), { name: 'NotReadableError' }); }
+    const handlers = {};
+    const track = { stopped: false, muted: false, readyState: 'live', stop() { this.stopped = true; this.readyState = 'ended'; },
+      addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+      fire(type) { if (type === 'mute') this.muted = true; if (type === 'unmute') this.muted = false; if (type === 'ended') this.readyState = 'ended';
+        for (const fn of handlers[type] || []) fn({ type }); } };
     log.tracks.push(track);
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
@@ -105,7 +112,12 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     choose: async item => { root.fire('pointerdown'); item.fire('click'); await settle(); },
     // ⏸, then a hold on 📤 and the menu's Finish: the one stop that sends nothing.
     finishOnly: async () => { await r.tap(); await r.sideHold(); await r.choose(finish); },
-    talk: n => r.node().say(Int16Array.from({ length: n }, (_, i) => i % 100)) };
+    talk: n => r.node().say(Int16Array.from({ length: n }, (_, i) => i % 100)),
+    // Quarter-second blocks as the worklet posts them, over virtual time: Dan's real noise floor while he thinks (small
+    // values, peak 27, about a quarter of the samples exactly 0 but never a run longer than a millisecond), or a dead
+    // stream's exact zeros.
+    quiet: async seconds => { for (let i = 0; i < seconds * 4; i++) { r.node().say(Int16Array.from({ length: 4000 }, (_, k) => k % 4 === 0 ? 0 : ((k * 7919) % 55) - 27)); await advance(250); } },
+    zeros: async seconds => { for (let i = 0; i < seconds * 4; i++) { r.node().say(new Int16Array(4000)); await advance(250); } } };
   return r;
 }
 
@@ -279,8 +291,101 @@ test('the held microphone is released when the page is hidden (finishing a recor
   r.fire('focusin', { target: r.box }); assert.equal(r.log.tracks[1].stopped, false, 'the main box keeps it');
   r.fire('focusin', { target: element('TEXTAREA') }); assert.equal(r.log.tracks[1].stopped, true, 'a Reply or note box lets it go (Wispr may want it)');
   await r.tap(); await r.stop(); await r.advance(500);
-  await r.advance(9 * 60 * 1000); assert.equal(r.log.tracks[2].stopped, false);
-  await r.advance(2 * 60 * 1000); assert.equal(r.log.tracks[2].stopped, true, 'released after ten idle minutes');
+  await r.advance(59 * 60 * 1000); assert.equal(r.log.tracks[2].stopped, false, 'still held after 59 idle minutes');
+  await r.advance(2 * 60 * 1000); assert.equal(r.log.tracks[2].stopped, true, 'released after an idle hour');
+});
+
+// Leg 11: the 04:17 recording was 218 s of exact digital zeros from the held stream after Wispr's keyboard used the microphone.
+test('a dead held stream: 2 s of exact zeros while recording bring a new stream at once and the recording carries on; Dan\'s quiet thinking time (a live noise floor) never does', async () => {
+  const r = rig();
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000);
+  await r.quiet(30);                                                  // half a minute of thinking: live, never exact zeros
+  assert.equal(r.log.gum, 1, 'a quiet live microphone is never re-taken');
+  await r.zeros(1.75);                                                // Wispr's keyboard took it: exact zeros
+  assert.equal(r.log.gum, 1, 'not before 2 s of exact zeros');
+  await r.zeros(0.25);
+  assert.equal(r.log.gum, 2, 'at 2 s of exact zeros, a new stream');
+  assert.equal(r.log.tracks[0].stopped, true, 'the dead one let go');
+  assert.equal(r.log.sources.at(-1).stream.getAudioTracks()[0], r.log.tracks[1]);
+  assert.equal(r.log.sources.at(-1).connected, true, 'the new stream feeds the same capture node');
+  assert.equal(r.log.nodes.length, 1, 'no new capture node: the recording and its chunk go on');
+  assert.equal(r.recorder.state(), 'recording');
+  const note = r.log.notes.find(n => /had gone silent/.test(n.text));
+  assert.ok(note && note.error, 'Dan is told, on screen');
+  assert.match(note.text, /only exact digital silence came in for 2 s.*reconnected and recording.*Say again/);
+  r.talk(16000);                                                      // the new stream hears him
+  await r.side(); await r.advance(1000);
+  assert.equal(r.log.delivers.length, 1, 'the chunk, silence and all, goes in as usual');
+  await r.quiet(5); await r.zeros(2);                                 // dead again later: its own new stream
+  assert.equal(r.log.gum, 3);
+  assert.equal(r.recorder.state(), 'recording');
+});
+
+test('the track\'s own word: muted while held (Wispr took the microphone) means a new stream inside the next tap; muted while recording, at once; unmuted by itself, or healthy, it is reused, never re-taken', async () => {
+  const r = rig();
+  await r.tap(); r.node().say({ rate: 16000 }); r.talk(16000); await r.stop(); await r.advance(1000);
+  for (let i = 0; i < 3; i++) { await r.tap(); r.talk(16000); await r.stop(); await r.advance(1000); }
+  assert.equal(r.log.gum, 1, 'a healthy held microphone is reused for every recording: no new request, no announcement');
+  r.log.tracks[0].fire('mute'); r.log.tracks[0].fire('unmute');
+  await r.tap(); r.talk(16000); await r.stop(); await r.advance(1000);
+  assert.equal(r.log.gum, 1, 'muted, then unmuted by itself: live again, reused');
+  r.log.tracks[0].fire('mute');                                       // ⌨, then Wispr's keyboard used the microphone
+  assert.equal(r.log.gum, 1, 'nothing happens while idle');
+  await r.tap();
+  assert.equal(r.log.gum, 2, 'the next tap opens a new stream, inside the tap');
+  assert.equal(r.log.tracks[0].stopped, true);
+  assert.match(r.log.notes.at(-1).text, /the held one was dead: iOS muted it/);
+  assert.equal(r.recorder.state(), 'recording');
+  r.node().say({ rate: 16000 }); r.talk(16000);
+  r.log.tracks[1].fire('mute'); await settle();                       // muted mid-recording
+  assert.equal(r.log.gum, 3, 'replaced at once');
+  assert.equal(r.recorder.state(), 'recording');
+  r.talk(16000); await r.tap();                                       // ⏸
+  r.log.tracks[2].fire('mute');                                       // used by Wispr while paused
+  await r.tap();                                                      // ▶
+  assert.equal(r.log.gum, 4, 'resume replaces a stream that died while paused, inside its tap');
+  r.talk(16000); await r.stop(); await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 1', 'words 2', 'words 3', 'words 4', 'words 5', 'words 6', 'words 7'], 'every chunk went in, in order');
+});
+
+test('dead again after the new stream, or the new stream refused: the recording stops, "🎙 isn\'t hearing you: tap 🎙 to reconnect", the button marked; what it heard goes in; the next tap opens a new microphone', async () => {
+  const r = rig();
+  await r.tap(); r.node().say({ rate: 16000 }); r.talk(16000);
+  await r.zeros(2); assert.equal(r.log.gum, 2);
+  await r.zeros(2);                                                   // the new stream is dead too
+  await r.advance(1000);
+  assert.equal(r.log.gum, 2, 'no endless retaking');
+  assert.equal(r.recorder.state(), 'idle', 'stopped');
+  const note = r.log.notes.find(n => /isn't hearing you/.test(n.text));
+  assert.ok(note && note.error); assert.match(note.text, /Tap 🎙 to reconnect/);
+  assert.equal(r.b.dataset.deaf, 'true', 'the big button stays marked while the status line moves on');
+  assert.match(r.b.title, /isn't hearing you: tap to reconnect/);
+  assert.equal(r.log.tracks[1].stopped, true, 'the microphone let go');
+  assert.equal(r.log.delivers[0]?.text, 'words 1', 'what it heard before the silence went in');
+  assert.deepEqual(r.log.finished, ['d1'], 'as a Finish: the final structure pass');
+  await r.tap();
+  assert.equal(r.log.gum, 3, 'the next tap opens a new microphone'); assert.equal(r.b.dataset.deaf, undefined);
+  assert.equal(r.recorder.state(), 'recording');
+  const s = rig();
+  await s.tap(); s.node().say({ rate: 16000 }); s.talk(16000);
+  s.refuseNext = true; await s.zeros(2); await s.advance(1000);
+  assert.equal(s.recorder.state(), 'idle');
+  assert.match(s.log.notes.find(n => /isn't hearing you/.test(n.text)).text, /NotReadableError|Could not start audio source/);
+});
+
+test('a chunk whose words come back empty says so on screen, with where its recording is kept; a silent one says the microphone gave only silence', async () => {
+  const r = rig({ replies: [{ status: 200, body: { text: '', seconds: 0.4, saved: '20261124T091732Z-6947f5b8' } },
+    { status: 200, body: { text: '  ', seconds: 0.2, saved: '20261124T091839Z-343cf6fc' } }] });
+  await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(48000); await r.side(); await r.advance(1000);
+  assert.equal(r.log.delivers.length, 0, 'nothing to add');
+  const said = r.log.notes.at(-1);
+  assert.equal(said.error, true, 'on screen, never only in the log');
+  assert.equal(said.text, '🎙 No speech heard in that 0:03 chunk: nothing was added. Its recording is kept on the pane server as 20261124T091732Z-6947f5b8.');
+  await r.zeros(1.5); await r.side(); await r.advance(1000);
+  assert.match(r.log.notes.at(-1).text, /No speech heard in that 0:01 chunk \(the microphone gave only silence\): nothing was added\. .*20261124T091839Z-343cf6fc/);
+  assert.equal(r.recorder.state(), 'recording', 'and the recording goes on');
 });
 
 test('a refused microphone says how to allow it; no sound at all records nothing; a mouse acts on its click; a moving finger does nothing', async () => {

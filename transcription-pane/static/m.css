@@ -451,6 +451,8 @@ body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-dr
 #m-mic[data-pending]::after { content: attr(data-pending); position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 3px;
   border-radius: 8px; background: #ffd54f; color: #111; font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center; }
 #m-mic[data-state="failed"] { color: #ff8a80; border-color: #ff8a80; font-size: 20px; }
+/* 🎙 isn't hearing you (dictation.js deaf: the stream died and could not be brought back): marked until the next tap reconnects. */
+#m-mic[data-deaf="true"] { color: #ff8a80; border-color: #ff8a80; box-shadow: 0 0 0 3px rgba(255,138,128,.35); }
 @keyframes m-mic-pulse { to { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { #m-mic { animation: none; } }
 /* Its text column is the same with the keyboard shell on or off: outside the shell its right padding (--m-slot, the
