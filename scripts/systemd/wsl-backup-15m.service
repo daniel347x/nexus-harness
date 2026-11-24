@@ -1,0 +1,16 @@
+[Unit]
+Description=WSL backup: a 15-minute snapshot into /mnt/e/WSL-Backup (opencode-companion oc.sh backup, plan [ap:UT4IK9])
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# A run takes seconds; the tool skips itself when another run holds its lock.
+ExecStart=/bin/bash "@OC_SH@" backup run --tier 15m
+TimeoutStartSec=600
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full

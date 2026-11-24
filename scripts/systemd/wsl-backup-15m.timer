@@ -1,0 +1,10 @@
+[Unit]
+Description=WSL backup: every 15 minutes (opencode-companion oc.sh backup)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
