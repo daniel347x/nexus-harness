@@ -6,7 +6,7 @@ as 16 kHz mono 16-bit WAV. ElevenLabs Scribe turns it into text with the key in
 ~/.config/opencode-companion/dictation.json (mode 600); the key never reaches the browser, a response or a log.
 
     {"provider": "elevenlabs", "elevenlabs": {"api_key": "sk_…", "model_id": "scribe_v3", "language_code": "en",
-                                              "no_verbatim": true, "keyterms": ["live resume"]}}
+                                              "no_verbatim": true, "keyterms": []}}
 
 Everything but the key is optional (the defaults below); the file is read on every request, so config edits need no
 restart. Keyterms are billed by ElevenLabs and bias recognition toward those words or phrases, not a replacement rule.
