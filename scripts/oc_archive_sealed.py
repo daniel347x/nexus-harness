@@ -32,6 +32,7 @@ from workflowy_invocation import ReplyTooLarge
 AUTHORITY = ("Dan, Manager-Session-320, 2026-11-22 [ap:XEDMKE] — "
              "Yes, please GO on all four. We need to be archiving constantly where possible.")
 QUIET_SECONDS = 2 * 24 * 60 * 60
+CARRY_SLACK = 300   # seconds between carry_forward's recorded move and the modifiedAt Workflowy stamps on the moved root
 AP = re.compile(r"\[ap:([A-Z0-9]{6})\]")
 ROOT_TAG = re.compile(r"(?<!\S)#prog-root(?=\s|$)")
 MANAGER_DOCK = re.compile(r"Manager-Session-\d+(?:-[a-z])?(?:\s+#\S+)*\s*$")
@@ -200,8 +201,47 @@ def owed_followups(records, root_id, job):
             and title_of(row).startswith("↪ Follow-up") and core_of(row) not in cited]
 
 
-async def quick_evidence(wf, core, root_id, seals_dock, now):
-    """Check the live root clock and then cached follow-ups; only a known young clock is an ordinary age hold."""
+def carry_dir():
+    """carry_forward's receipts (oc_carry_forward.receipt_dir, not imported: carry_forward imports this module)."""
+    return cut.ledger_path().parent / "carry"
+
+
+def _clock(value):
+    try:
+        return unix_time(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def carry_moves(folder=None):
+    """{root id: [(moved_at, the root's modifiedAt before that move)]} from carry_forward's apply receipts. A receipt
+    written before carry_forward recorded both clocks contributes nothing; an unreadable one is skipped."""
+    moves = defaultdict(list)
+    for path in sorted((folder or carry_dir()).glob("carry-*Z.json")):   # apply receipts; a dry run's ends -dry.json
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8")).get("moves") or ()
+        except (OSError, ValueError, AttributeError):
+            continue
+        for row in rows:
+            if isinstance(row, dict) and row.get("outcome") == "moved":
+                moved, before = _clock(row.get("moved_at")), _clock(row.get("modified_before"))
+                if moved is not None and before is not None:
+                    moves[row.get("id")].append((moved, before))
+    return moves
+
+
+def quiet_clock(changed, moves):
+    """The root's own clock with each carry_forward move peeled off, newest first: Workflowy stamps a moved node's
+    modifiedAt, and a move is not program activity. A clock beyond a move's slack (an edit after it) stands."""
+    for moved, before in sorted(moves or (), reverse=True):
+        if changed is not None and abs(changed - moved) <= CARRY_SLACK:
+            changed = before
+    return changed
+
+
+async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
+    """Check the live root clock and then cached follow-ups; only a known young clock is an ordinary age hold.
+    moves (carry_moves) take a carry_forward move off the clock: the root keeps the quiet time it had before."""
     live = json.loads(await wf.call("node", "read", {"node_handle": root_id, "as_raw_node": False}))
     if live.get("id") != root_id or live.get("archived") or live.get("archive_warning"):
         raise Hold("the live quick root could not be read")
@@ -210,6 +250,7 @@ async def quick_evidence(wf, core, root_id, seals_dock, now):
     if not policy or not status.parse_root(live.get("note"))["program"]:
         raise Hold("the live root is no longer a done quick program")
     changed = unix_time(live.get("modifiedAt") or live.get("createdAt"))
+    changed = quiet_clock(changed, (carry_moves() if moves is None else moves).get(root_id))
     line = ledger.latest().get(core)
     if line and line.get("state") == "reopened" and changed is not None:
         changed = max(changed, line["at"] / 1000)
@@ -226,9 +267,9 @@ async def quick_evidence(wf, core, root_id, seals_dock, now):
     return live, records
 
 
-async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card):
+async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card, moves=None):
     if not apply:
-        live, records = await quick_evidence(wf, core, root["id"], seals_dock, now)
+        live, records = await quick_evidence(wf, core, root["id"], seals_dock, now, moves)
         await quiet(wf, core, live["note"])
         row.update(outcome="would_seal", bytes=record_bytes(records), nodes=len(records))
         return
@@ -238,7 +279,7 @@ async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card):
     reply = seal.Reply("seal", core, args.via, False)
 
     async def recheck(_root):
-        await quick_evidence(wf, core, root["id"], seals_dock, time.time())
+        await quick_evidence(wf, core, root["id"], seals_dock, time.time(), moves)
 
     try:
         with redirect_stdout(io.StringIO()):
@@ -406,7 +447,7 @@ async def selected_cores(wf, handles):
 #   id=oc-archive-sealed@archive_batch,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Self-seal quiet done quick programs without changing stars and mark ordinary age holds separately from transient discovery failures. Stage verified sealed heads under their program locks and compare the exported records after the single shared refresh before deletion. Dry runs report candidates without writing to Workflowy.,
+#   comment=Self-seal quiet done quick programs without changing stars and mark ordinary age holds separately from transient discovery failures; a carry_forward move is not activity (the root keeps the quiet clock its receipt recorded before the move, quiet_clock). Stage verified sealed heads under their program locks and compare the exported records after the single shared refresh before deletion. Dry runs report candidates without writing to Workflowy.,
 # ]
 async def archive_batch(wf, args, export_pending):
     """Report seal and archive outcomes, including transient discovery failures and ordinary quiet-age holds."""
@@ -421,6 +462,7 @@ async def archive_batch(wf, args, export_pending):
     open_cores = sorted(known - entries.keys())
     cards = ProgramCards().all(open_cores)
     marks = SessionPins().all()
+    moves = carry_moves()
     limit = args.limit
     seals, heads, staged, previews, new, failed_seals = [], [], [], [], [], set()
     account_refusal = False
@@ -444,7 +486,7 @@ async def archive_batch(wf, args, export_pending):
                 if args.apply:
                     await locks.enter_async_context(seal.program_lock(core))
                 await self_seal(wf, core, root, row, apply=args.apply, seals_dock=settings.seals_dock,
-                                now=time.time(), card=card)
+                                now=time.time(), card=card, moves=moves)
             if args.apply:
                 new.append(core)
             else:

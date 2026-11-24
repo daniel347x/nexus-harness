@@ -131,6 +131,7 @@ def wf(tmp_path, monkeypatch):
     monkeypatch.setattr(archive.ledger, "append", lambda core, *args, **kwargs:
                         wf.entries.update({core: sealed_entry(core)}))
     monkeypatch.setattr(archive.status, "known_cores", lambda: {CORE})
+    monkeypatch.setattr(archive, "carry_dir", lambda: tmp_path / "carry")   # never the live carry receipts
     monkeypatch.setattr(archive, "SessionPins", lambda: SimpleNamespace(all=wf.stars.copy))
     monkeypatch.setattr(archive.ProgramCards, "__init__", lambda *a, **k: None)
     monkeypatch.setattr(archive.ProgramCards, "all", lambda self, cores: {k: wf.cards[k] for k in cores if k in wf.cards})
@@ -339,6 +340,43 @@ def test_one_day_old_and_kept_quick_programs_are_not_sealed(wf):
     row, = run(wf)["quick_seals"]
     assert row["outcome"] == "held" and "Keep" in row["why"]
     assert "point.capture" not in ops(wf) and "cache.refresh" not in ops(wf)
+
+
+def carry_receipt(wf, name, *moves):
+    folder = wf.folder.parent / "carry"
+    folder.mkdir(exist_ok=True)
+    (folder / name).write_text(json.dumps({"apply": not name.endswith("-dry.json"), "moves": [
+        {"id": ident, "label": "x", "bytes": 1, "outcome": outcome, "modified_before": before, "moved_at": moved}
+        for ident, outcome, before, moved in moves]}), encoding="utf-8")
+
+
+def test_a_carry_forward_move_is_not_activity_for_the_two_quiet_days(wf):
+    """Workflowy stamps a moved root's modifiedAt: 11-24's carry_forward made three quiet quick programs wait two
+    more days. The receipt's pre-move clock is the root's clock; an edit after the move still counts."""
+    now = time.time()
+    moved = now - 3600                                                   # the carry_forward move, an hour ago
+    wf.nodes["root"]["modifiedAt"] = int(moved) + 20                     # Workflowy's stamp of that move
+    carry_receipt(wf, "carry-20261124T145219Z-dry.json", ("root", "moved", now - 3 * 86400, moved))
+    assert run(wf, apply=False)["quick_seals"][0]["outcome"] == "held"  # a dry run's plan is never a move
+    carry_receipt(wf, "carry-20261124T145219Z.json", ("root", "moved", now - 3 * 86400, moved))
+    assert run(wf, apply=False)["quick_seals"][0]["outcome"] == "would_seal"
+    wf.nodes["root"]["modifiedAt"] = int(now) - 1200                     # an edit 40 minutes after the move
+    row, = run(wf, apply=False)["quick_seals"]
+    assert row["outcome"] == "held" and row.get("hold_kind") == "age"
+
+
+def test_moves_chain_back_to_the_last_real_activity_and_a_young_clock_still_holds(wf):
+    now = time.time()
+    wf.nodes["root"]["modifiedAt"] = int(now) - 10
+    carry_receipt(wf, "carry-20261120T100000Z.json", ("root", "moved", now - 5 * 86400, now - 4 * 86400))
+    carry_receipt(wf, "carry-20261124T145219Z.json", ("root", "moved", now - 4 * 86400, now - 12),
+                  ("other", "gone (no longer live): nothing to move", now - 9 * 86400, None))
+    assert run(wf, apply=False)["quick_seals"][0]["outcome"] == "would_seal"
+    assert archive.quiet_clock(now, [(now - 60, now - 86400)]) == now - 86400       # within the slack: peeled
+    assert archive.quiet_clock(now, [(now - 3600, now - 86400)]) == now             # an edit after it: stands
+    carry_receipt(wf, "carry-20261124T145219Z.json", ("root", "moved", now - 86400, now - 12))
+    row, = run(wf, apply=False)["quick_seals"]                       # moved a day after its last activity
+    assert row["outcome"] == "held" and "two days" in row["why"]
 
 
 def test_follow_up_needs_the_reference_in_a_decision_before_automatic_seal(wf):

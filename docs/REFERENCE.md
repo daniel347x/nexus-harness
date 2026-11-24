@@ -1193,7 +1193,9 @@ the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a liv
 
 `bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing to Workflowy.
 With `--apply`, the daily cuts clean unsealed full programs and seals done quick programs after two quiet days with
-no pending follow-up or active seat. An explicit Keep mark skips automatic seal; the daily never clears a ★.
+no pending follow-up or active seat. A `carry_forward` move is not activity: Workflowy stamps the moved root's clock,
+so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic seal;
+the daily never clears a ★.
 Unsealed full programs still need Dan's seal. For cuts, the live keep list must parse and resolve without overrides,
 and at least `--min-mib` (default 1) must be movable. An all-kept recheck leaves no cut or pending export.
 
@@ -1247,7 +1249,7 @@ check-in run.
 
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
-ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. `oc.sh managers` prints the same
+ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
 verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
@@ -1271,7 +1273,12 @@ one of two lists, with its session, its size and the reason:
 - **archived with the block:** everything else, finished programs (done, only awaiting a seal) included, Board or
   not (marked `⚠️ ON THE BOARD`): they can be sealed from the Manager App afterwards, never resumed.
 
-The plan ends with the Residue and Board lines that will point at a moved or an archived node, for the Manager.
+The plan opens with the **🚩 red flags** (Dan, Manager-Session-325): every program root of 4 MiB or more (the peek's
+`tree:` size) that moves forward while the newest whole daily run held it, failed on it or cut little from it (the
+daily's own still-large rule), or never planned it (a quick program is never cut), each with the daily's line and its
+labelled hint. Each is a failure to archive the Manager looks into; the daily's notice names a full program again
+every run while it stays large. The plan ends with the Residue and Board lines that will point at a moved or an
+archived node, for the Manager. Each move row in the apply receipt keeps the root's clock from before the move.
 `--apply` needs a dry run of the same `--from` in the last 24 hours and stops if anything that dry run moved forward
 would now be archived, or a root it never showed would be. It refuses within an hour before the daily's 19:00 UTC
 slot and while it runs, while a Seal all is queued or running, and while the daily's cut lock

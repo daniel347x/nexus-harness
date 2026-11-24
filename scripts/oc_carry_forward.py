@@ -6,7 +6,10 @@
     oc.sh carry_forward … --forward "[ap:X]"     (repeatable) also move this root or page forward
 
 The dry run prints one combined plan and writes nothing in Workflowy: every program root under --from with its
-session and size, on one of two lists, each with its reason, plus totals.
+session and size, on one of two lists, each with its reason, plus totals. It opens with the 🚩 red flags: every
+program root of 4 MiB or more (oc_archive_alerts.LARGE_BYTES, the peek's tree size) that moves forward while the
+newest whole daily run held it, failed on it or cut little from it (the daily's own still-large rule), or never
+planned it; each is a failure to archive the Manager looks into, as the daily's notice names it.
   Moves forward (into one container created inside --to; every handle unchanged): every root that is live or may be
   continued (not Finished, a session that may be live, owing Dan anything but its seal, a Keep mark, an owed quick
   follow-up, or a Residue line outside its 🧵 session records pointing at or into it), every root it cannot judge,
@@ -23,7 +26,9 @@ is normal); then, holding the block's programs' seal locks, one verified export 
 installed in the Manager Library's workflowy/ folder under a new name (never replacing a file) and its records checked
 again; one system.cache.refresh; a second export compared with the first, so an edit between export and delete stops
 the run with nothing deleted; node.delete; system.archives.list. One receipt per run in
-~/.local/state/opencode-companion/archive/carry/. A re-run after any interruption finishes the job.
+~/.local/state/opencode-companion/archive/carry/; each move row keeps the root's clock from before the move
+(modified_before) and when it moved (moved_at), because Workflowy stamps a moved node's modifiedAt and the daily's
+two-quiet-days seal must not read the move as activity. A re-run after any interruption finishes the job.
 
 Exit 0 planned, done or nothing left to do · 1 stopped (a refusal or a failure, said plainly with who fixes it; nothing
 is deleted unless the output says so) · 2 not now (the cut lock is held, a Seal all is queued or running, or the
@@ -45,6 +50,7 @@ import sys
 import tempfile
 import time
 
+import oc_archive_alerts as alerts
 import oc_archive_cut as cut
 import oc_archive_sealed as sealed
 from oc_archive_inventory import HandleIndex, decode_record, handle_tokens, subtree_ids
@@ -106,6 +112,11 @@ def session_label(title):
 
 def receipt_dir():
     return cut.ledger_path().parent / "carry"
+
+
+def daily_dir():
+    """The daily's receipts (oc_archive_daily.report_dir)."""
+    return cut.ledger_path().parent / "daily"
 
 
 def library_folder():
@@ -455,10 +466,12 @@ class Planner:
         archived = sorted(i for i in self.roots if i not in top and i not in travels)
 
         def entry(ident, side):
-            return {"id": ident, "core": sealed.core_of(block.records[ident]), "label": self.label(ident),
+            row = block.records[ident]
+            return {"id": ident, "core": sealed.core_of(row), "label": self.label(ident),
                     "kind": "root" if ident in self.roots else "page", "session": block.session(ident),
                     "bytes": block.bytes[ident], "nodes": block.count[ident], "side": side,
-                    "reasons": self.reasons.get(ident) or [], "board": ident in self.board_marks}
+                    "reasons": self.reasons.get(ident) or [], "board": ident in self.board_marks,
+                    "modified_at": row.get("modifiedAt") or row.get("modified_at") or row.get("modified")}
 
         order = lambda e: (e["kind"] != "root", e["session"], -e["bytes"])  # noqa: E731
         moving = sorted((entry(i, "forward") for i in top), key=order)
@@ -500,6 +513,34 @@ class Planner:
         return out
 
 
+# @beacon[
+#   id=oc-carry-forward@red_flags,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Dan's red flag (Manager-Session-325): every program root of LARGE_BYTES or more (the peek's tree size) moving forward that the newest whole daily run held, failed on or left still large (oc_archive_alerts' own rule, with its program_issue line and labelled hint), or never planned (a quick program is never cut). Printed first in the plan and kept in the receipt; read-only.,
+# ]
+def red_flags(plan, folder=None):
+    """[{id, core, label, bytes, line}]: the forward program roots the daily cut is not slimming."""
+    path, report = alerts.newest_receipt(folder or daily_dir())
+    rows = {r.get("program"): r for r in (report or {}).get("programs") or () if isinstance(r, dict)}
+    where = f"newest whole daily run {path.name}" if path else "no whole daily run recorded"
+    flags = []
+    for entry in plan["forward"]:
+        if entry["kind"] != "root" or entry["bytes"] < alerts.LARGE_BYTES:
+            continue
+        row = rows.get(f"[ap:{entry['core']}]") if entry.get("core") else None
+        if row is None:
+            why = (f"{entry['label']} · no daily run planned it ({where}): the daily cuts only the full programs the "
+                   "Library knows; a quick program is never cut, only sealed and archived whole")
+        elif alerts.hold_class(row) or alerts.still_large(row):
+            why = f"{alerts.program_issue(row)} ({where})"
+        else:
+            continue   # the daily is cutting it, or will at its next apply
+        flags.append({"id": entry["id"], "core": entry.get("core"), "label": entry["label"], "bytes": entry["bytes"],
+                      "line": f"🚩 {size(entry['bytes'])} moves forward · {why}"})
+    return flags
+
+
 # ----------------------------------------------------------------------------- the plan, printed
 
 def plan_lines(plan, *, apply, preconditions):
@@ -509,6 +550,15 @@ def plan_lines(plan, *, apply, preconditions):
              f"({span}: {f['nodes']} nodes, {size(f['bytes'])}) → --to `{short(plan['to']['id'])}` "
              f"Manager-Session-{plan['to']['primary']} (the current primary)", "", "Preconditions:"]
     lines += [f"  {mark} {text}" for mark, text in preconditions]
+    flags, large = plan.get("red_flags") or [], size(alerts.LARGE_BYTES)
+    if flags:
+        lines += ["", f"🚩 RED FLAGS · {len(flags)} program{'s' if len(flags) != 1 else ''} of {large} or more move forward "
+                      f"while the daily cut takes little or nothing from them ({size(sum(x['bytes'] for x in flags))}): "
+                      "finished material is not leaving Workflowy. Look into each as you would a failed program; "
+                      "oc.sh archive_cut HANDLE (a dry run) shows what keeps it:"]
+        lines += [f"  {x['line']}" for x in flags]
+    else:
+        lines += ["", f"🚩 Red flags: none (no program of {large} or more moves forward with little cut)"]
     lines += ["", f"MOVES FORWARD into one container inside Manager-Session-{plan['to']['primary']} "
                   f"({len(plan['forward'])} items, {size(t['forward_bytes'])}):"]
     for e in plan["forward"]:
@@ -525,7 +575,8 @@ def plan_lines(plan, *, apply, preconditions):
     lines += ["", f"Totals: moves forward {size(t['forward_bytes'])} ({t['forward_nodes']} nodes) · archived "
                   f"{size(t['archive_bytes'])} ({t['archive_nodes']} nodes; program roots {size(t['archive_root_bytes'])}, "
                   f"the rest session records and pages) · Board-followed roots archived: {len(t['board_archived'])} "
-                  f"({size(t['board_archived_bytes'])})"]
+                  f"({size(t['board_archived_bytes'])}) · 🚩 red flags: {len(flags)}"
+                  + (f" ({size(sum(x['bytes'] for x in flags))})" if flags else "")]
     if plan["notes"]:
         lines += ["", "Notes:"] + [f"  · {n}" for n in plan["notes"]]
     pointers = plan["pointers"]
@@ -697,15 +748,17 @@ async def container(wf, to_id, from_id, span, now, receipt):
 #   id=oc-carry-forward@move_forward,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Moves each planned item into the container by node.move, handle unchanged, after a live re-read: gone, already moved or moved elsewhere is a normal outcome; a refused move stops the whole run with every earlier move recorded.,
+#   comment=Moves each planned item into the container by node.move, handle unchanged, after a live re-read: gone, already moved or moved elsewhere is a normal outcome; a refused move stops the whole run with every earlier move recorded. Each move row keeps the item's clock from before the move and the move's time, so the daily's quiet-days seal never reads the move as activity (oc_archive_sealed.quiet_clock).,
 # ]
 async def move_forward(wf, plan, box, from_id, rows, out=print):
     """Each item read first (the daemon's cache, current for every daemon write; a GUI edit since the last refresh is
     caught by the refresh-and-compare before any delete): gone, already moved or moved elsewhere is normal; a refused
-    move stops the run. Each outcome is recorded and printed as it happens."""
+    move stops the run. Each outcome is recorded and printed as it happens; a moved row also records modified_before
+    (the witness export's clock) and moved_at, since Workflowy stamps the moved node's modifiedAt."""
     memo = {}
     for item in plan["forward"]:
-        row = {"id": item["id"], "label": item["label"], "bytes": item["bytes"]}
+        row = {"id": item["id"], "label": item["label"], "bytes": item["bytes"],
+               "modified_before": item.get("modified_at")}
         rows.append(row)
         live = await status.read_root(wf, item["id"])
         if live["error"] == "unreadable" or live.get("archived"):
@@ -727,7 +780,7 @@ async def move_forward(wf, plan, box, from_id, rows, out=print):
                 raise Stop(f"moving {item['label']} failed ({sealed.error_line(error)[:300]}); every move before it is "
                            f"confirmed and nothing was deleted. Run again once Workflowy accepts writes. {WHO_FIXES}"
                            ) from None
-            row["outcome"] = "moved"
+            row.update(outcome="moved", moved_at=time.time())
         out(f"  {row['outcome']}: {row['label']} · {size(row['bytes'])}")
 
 
@@ -853,7 +906,7 @@ async def archive_states(wf):
 #   id=oc-carry-forward@carry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner), then with --apply the moves into one container and the verified archive; one receipt per run.,
+#   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run.,
 # ]
 async def carry(args, wf, started, report, out=print):
     """The whole run, filling `report` as it goes (so a stop keeps every confirmed move); raises Stop for a plain
@@ -934,7 +987,8 @@ async def carry(args, wf, started, report, out=print):
                       known=known, sealed_cores=set(ledger.read()), cards=ProgramCards().all(sorted(roots_cores)),
                       marks=SessionPins().all(), live_check=lambda core, note: live_blockers(wf, core, note))
     plan = report["plan"] = await planner.plan()
-    span = report["span"] = (f"Manager Sessions {plan['from']['sessions'][0]}–{plan['from']['sessions'][1]}"
+    plan["red_flags"] = red_flags(plan)
+    span = report["span"] =(f"Manager Sessions {plan['from']['sessions'][0]}–{plan['from']['sessions'][1]}"
                              if plan["from"].get("sessions") else plan["from"]["title"])
     if not args.apply:
         busy = seal_all_busy()

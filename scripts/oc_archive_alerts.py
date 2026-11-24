@@ -248,8 +248,12 @@ HINT = "This is a hint. It might not be correct."
 
 def still_large(row):
     """A program the run left large: nothing cut, or a cut that moved little (under a tenth, or under 1 MiB), while
-    LARGE_BYTES or more remains in Workflowy. Dan counts it as a failure to archive ([ap:32YZXP])."""
+    LARGE_BYTES or more remains in Workflowy. A dry run's would_cut counts what it would move (its eligible bytes) and
+    what would then remain. Dan counts it as a failure to archive ([ap:32YZXP])."""
     remaining, moved = row.get("tree_bytes"), row.get("moved_bytes") or 0
+    if row.get("outcome") == "would_cut" and remaining is not None:
+        moved = row.get("eligible") or 0
+        remaining -= moved
     return (row.get("outcome") in ("cut", "nothing_to_cut", "quick", "would_cut") and remaining is not None
             and remaining >= LARGE_BYTES and moved < max(MIB, remaining / 10))
 

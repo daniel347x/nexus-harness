@@ -145,6 +145,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cf.cut.oc_history_settings, "load", lambda: settings)
     monkeypatch.setattr(cf.cut, "workflowy_folder", lambda: PureWindowsPath("E:/library/workflowy"))
     monkeypatch.setattr(cf, "receipt_dir", lambda: tmp_path / "carry")
+    monkeypatch.setattr(cf, "daily_dir", lambda: tmp_path / "daily")
     monkeypatch.setattr(cf, "seal_queue_path", lambda: tmp_path / "seal-queue.json")
     monkeypatch.setattr(cf, "slot_state", lambda: {"next_due": "2999-01-01"})
     monkeypatch.setattr(cf, "service_active", lambda: False)
@@ -317,6 +318,74 @@ def test_forward_flag_moves_a_finished_root(env):
     forward, _ = sides(receipt(env))
     assert "QUICK1" in forward
     assert run(env, "--forward", "[ap:NOWHERE]") == 1
+
+
+# ----------------------------------------------------------------------------- red flags (Dan, Manager-Session-325)
+
+def daily_receipt(env, *rows, name="daily-20261124T190002Z.json", apply=True):
+    folder = env.tmp / "daily"
+    folder.mkdir(exist_ok=True)
+    (folder / name).write_text(json.dumps({"apply": apply, "selected": False, "programs": list(rows)}),
+                               encoding="utf-8")
+
+
+def live_row(**fields):
+    return {"program": "[ap:LIVE01]", "title": "PROGRAM · Live program", "holds": [], "eligible": 0,
+            "tree_bytes": 6 * 1048576, **fields}
+
+
+@pytest.fixture
+def large_live(env, monkeypatch):
+    monkeypatch.setattr(cf.alerts, "LARGE_BYTES", 4096)          # LIVE01 is about 6.5 KB with this child
+    env.wf.add("livework", "Live work", "live", "y" * 6000)
+    return env
+
+
+def test_large_program_the_daily_holds_is_a_red_flag_first_in_the_plan(large_live, capsys):
+    daily_receipt(large_live, live_row(outcome="held", holds=["no keep list recorded (keep_writable absent or null)"]))
+    assert run(large_live) == 0
+    text = capsys.readouterr().out
+    assert "🚩 RED FLAGS · 1 program" in text and text.index("🚩 RED FLAGS") < text.index("MOVES FORWARD")
+    flag, = receipt(large_live)["plan"]["red_flags"]
+    assert flag["core"] == "LIVE01" and "no keep list recorded" in flag["line"]
+    assert "remaining 6.0 MiB" in flag["line"] and "daily-20261124T190002Z.json" in flag["line"]
+    assert "red flags: 1" in text   # the totals line counts them too
+
+
+@pytest.mark.parametrize("fields,flagged", [
+    ({"outcome": "nothing_to_cut"}, True),                                             # nothing left it
+    ({"outcome": "cut", "moved_bytes": 300_000}, True),                                # a cut that moved little
+    ({"outcome": "cut", "moved_bytes": 2 * 1048576}, False),                           # the daily is slimming it
+    ({"outcome": "would_cut", "eligible": 2 * 1048576}, False),                        # and will at its next apply
+])
+def test_red_flag_follows_the_dailys_own_still_large_rule(large_live, fields, flagged):
+    daily_receipt(large_live, live_row(**fields))
+    assert run(large_live) == 0
+    assert [f["core"] for f in receipt(large_live)["plan"]["red_flags"]] == (["LIVE01"] if flagged else [])
+
+
+def test_large_program_no_daily_run_planned_is_flagged_and_small_ones_never_are(large_live, capsys):
+    assert run(large_live) == 0   # no daily receipt at all
+    flag, = receipt(large_live)["plan"]["red_flags"]
+    assert flag["core"] == "LIVE01" and "no daily run planned it" in flag["line"]
+    daily_receipt(large_live, live_row(outcome="held", holds=["x"]) | {"program": "[ap:OWES01]"})
+    assert run(large_live) == 0   # OWES01 is held in the daily but small: never a red flag
+    assert [f["core"] for f in receipt(large_live)["plan"]["red_flags"]] == ["LIVE01"]
+
+
+def test_no_red_flags_says_so(env, capsys):
+    assert run(env) == 0
+    assert "🚩 Red flags: none" in capsys.readouterr().out and receipt(env)["plan"]["red_flags"] == []
+
+
+def test_each_move_keeps_the_roots_clock_from_before_the_move(env):
+    assert apply_after_dry_run(env) == 0
+    moves = receipt(env, dry=False)["moves"]
+    assert {m["outcome"] for m in moves} == {"moved"}
+    assert all(m["modified_before"] == 100 and isinstance(m["moved_at"], float) for m in moves)
+    moved = cf.sealed.carry_moves(env.tmp / "carry")       # what the daily's quiet-days seal reads back
+    live = next(m for m in moves if m["id"] == "live")
+    assert moved["live"] == [(live["moved_at"], 100.0)] and "record" not in moved
 
 
 # ----------------------------------------------------------------------------- preconditions

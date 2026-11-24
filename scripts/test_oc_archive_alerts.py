@@ -320,6 +320,13 @@ def test_every_failure_to_archive_is_named_with_both_sizes(case):
     assert alerts.still_large(row("[ap:OK0001]", outcome="cut", size=20 * MIB) | {"moved_bytes": 6 * MIB}) is False
 
 
+def test_a_dry_runs_would_cut_is_judged_by_what_it_would_move():
+    # Conversation view's 11-24 dry run: 13.6 MiB, 2.2 MiB would move (a sixth): the apply would not leave it large.
+    assert alerts.still_large(row("[ap:WC0001]", outcome="would_cut", size=14 * MIB) | {"eligible": 2 * MIB}) is False
+    assert alerts.still_large(row("[ap:WC0002]", outcome="would_cut", size=14 * MIB) | {"eligible": MIB // 2}) is True
+    assert alerts.still_large(row("[ap:WC0003]", outcome="would_cut", size=5 * MIB) | {"eligible": 2 * MIB}) is False
+
+
 
 def sized_report(sizes):
     holds = ["ConductorState [ap:S] does not parse: x", "no keep list recorded", "keep handles that do not resolve: X"]
