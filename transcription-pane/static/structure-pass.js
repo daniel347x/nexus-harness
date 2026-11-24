@@ -86,10 +86,10 @@
     return prev[b.length];
   }
   // What a refine wrote as one that Dan spoke out loud (Leg 13): each AP-ID handle in `after` ([ap:KMRAB9]) whose
-  // characters the passage's words `a` spell in order ("kilo mike romeo alpha bravo nine", "K M R A B 9"), with the words
-  // announcing it just before ("anchor point" or "ap", then "id"), and each `symbol` in backticks the words say part by part
-  // ("build context" for `buildContext`, "m dot js" for `m.js`). Returns the indexes of `a` so spoken (each handle or
-  // symbol matches its first free spelling) and `after` without those handles and symbols.
+  // characters the passage's words `a` spell in order ("kilo mike romeo alpha bravo nine", "K M R A B 9", or already
+  // "KMRAB9"), with the words announcing it just before ("anchor point" or "ap", then "id"), and each `symbol` in
+  // backticks the words say part by part ("build context" for `buildContext`, "m dot js" for `m.js`). Returns the
+  // indexes of `a` so spoken (each handle or symbol matches its first free spelling) and `after` without them.
   function spoken(a, after) {
     const skip = new Set(), free = (i, j) => { for (let k = i; k < j; k++) if (skip.has(k)) return false; return true; };
     const take = (i, j) => { for (let k = i; k < j; k++) skip.add(k); return ' '; };
@@ -103,7 +103,7 @@
     const rest = String(after ?? '').replace(/\[ap:([a-z0-9]+)\]/gi, (handle, core) => {
       core = core.toLowerCase();
       for (let i = 0; i < a.length; i++) {
-        const end = spells(i, core);
+        const end = a[i] === core ? i + 1 : spells(i, core);  // already one word ("anchor point KMRAB9"), else spelled
         if (end < 0 || !free(i, end)) continue;
         let from = i;
         if (a[from - 1] === 'id') from--;

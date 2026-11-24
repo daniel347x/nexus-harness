@@ -135,6 +135,7 @@ test('the refine op and spelling: Dan\'s NATO-spelled AP-ID becomes its handle; 
   // The other ways he spells: numerals, single letters, "x ray", "anchor point ID", two handles in one passage.
   assert.equal(S.refineCheck('Oops, that was actually anchor point kilo mike romeo alpha bravo 9', WRITTEN), 'ok');
   assert.equal(S.refineCheck('Oops, that was actually anchor point K M R A B 9', WRITTEN), 'ok');
+  assert.equal(S.refineCheck('Oops, that was actually anchor point KMRAB9', WRITTEN), 'ok', 'already one word: "anchor point" announced it');
   assert.equal(S.refineCheck('Then read anchor point ID x ray zulu one two delta echo first', 'Then read [ap:XZ12DE] first'), 'ok');
   assert.equal(S.refineCheck('Compare anchor point kilo eight foxtrot sierra echo victor with anchor point golf oscar kilo two november zulu please',
     'Compare [ap:K8FSEV] with [ap:GOK2NZ] please'), 'ok');
