@@ -5220,13 +5220,15 @@ that Refine is through. **🧱 The background structure pass** (Leg 5, 2026-11-2
 none of these: passes run while 🎙 keeps recording) and at least 250 new characters since the last pass (10 passes a
 draft at most, one at a time, never restarted; a draft cleared or replaced by hand counts afresh), one call reviews the
 whole draft and answers a JSON list of anchored edits (headings, paragraph merges and breaks, formatting, emoji, a
-short term fix). Each is applied only where its passage is still found exactly once, and only if a word check in code
-finds his words unchanged (heading and emoji-only lines, line breaks, list and Markdown marks, punctuation and case
-aside; a fix may change at most 4 words, 3 a pass). Since Leg 11 a passage that clearly never got refined (an AP-ID
-spelled out, a symbol name spoken, one big paragraph, obvious tics: typed, or put in by Wispr) may be refined whole as
-normal mode would, op `refine`: anchored like every edit and, since Leg 16 (Dan's ruling [ap:VUAH3Z]), not word-checked,
-its guard the prompt's rules, as for the chunk Refine. A spelled AP-ID or a spoken symbol name goes as such a `refine` of
-its sentence even in otherwise clean text, never as a capped `fix` (`[ap:KMRAB9]` for *Anchor Point Kilo Mike Romeo
+short term fix). Each is applied only where its passage is still found exactly once (at least 4 words, heading words
+included), and a structure edit (heading, paragraph, formatting, emoji) only if a word check in code finds his words
+unchanged (heading and emoji-only lines, line breaks, list and Markdown marks, punctuation and case aside). Since Leg 11
+a passage that clearly never got refined (an AP-ID spelled out, a symbol name spoken, one big paragraph, obvious tics:
+typed, or put in by Wispr) may be refined whole as normal mode would, op `refine`. A `fix` (a term in refined text) and a
+`refine` may change his words: anchored like every edit, not word-checked (Leg 16, Dan's ruling [ap:VUAH3Z]) and with
+no cap on length or count (Leg 17, [ap:JBTWWI]), their guard the prompt's rules, as for the chunk Refine; one pass may
+make structure edits and word edits side by side. A spelled AP-ID or a spoken symbol name goes as a `refine` of its
+sentence even in otherwise clean text (`[ap:KMRAB9]` for *Anchor Point Kilo Mike Romeo
 Alpha Bravo Nine*); a pass that comes back while a chunk is on its way waits for that
 chunk's Refine, so neither parks the other. Words become text only at a tap, so a long untapped stretch is structured
 only once it is tapped in (Leg 7). Every 🎙 finish runs one final pass over the whole draft, whatever its length (only an
@@ -6193,7 +6195,9 @@ once or at the next tap while a quiet live one never is, dead again or refused s
 empty chunk said on screen, and the worklet's 16 kHz capture with pause and flush; `phone-dictation-landing.test.cjs`
 (the actual `m.js`) each chunk at the end of the box after typed or Wispr text, and the keyboard up never letting a key
 replace the chunk during its Refine; `structure-pass.test.cjs` the
-structure pass's word check, the `refine` op (anchored, not word-checked; a long one and a whole-draft one both land),
+structure pass's word check (structure edits only), the `fix` and `refine` ops (anchored, not word-checked, uncapped:
+a long refine, a whole-draft one, several fixes and a long fix all land; structure and word edits side by side; a
+top-heading retitle),
 anchors and skips, edits on a draft that changed after the pass read it, ↶, its triggers
 and cap, a draft cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying
 while a chunk's Refine runs, with the real 🎙 a pass while it records, a long untapped chunk left to the final pass, the
