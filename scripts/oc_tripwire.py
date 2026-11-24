@@ -1430,6 +1430,12 @@ def watcher_alive(armed: dict) -> bool:
         return False
 
 
+# @beacon[
+#   id=oc-tripwire@status,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=`oc.sh tripwire status`: the mode, the WSL watcher (armed.json, its pid alive) and each ext4 sentinel present and watched, then the E: side through windows_status (the Windows watcher's heartbeat under 660 s, its task, each E: sentinel), and any halt in force; exit 0 only when every sentinel on both sides is present and watched,
+# ]
 def status(cfg: Config) -> int:
     armed = read_json(os.path.join(cfg.state_dir, 'armed.json'), {}) or {}
     state = read_json(cfg.state_path, {}) or {}
@@ -1525,6 +1531,12 @@ WantedBy=multi-user.target
 '''
 
 
+# @beacon[
+#   id=oc-tripwire@install,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=`oc.sh tripwire install`: as root, copies this file to /usr/local/lib/oc-tripwire/, writes the config once (later only its mode; a pre-E: config gains the windows_folders block once) and the unit, enables and restarts oc-tripwire.service, then deploy_windows (the .ps1, config.json, the logon task); --dest writes the files under a folder only,
+# ]
 def install(mode: str, dest: str | None, user: str, repo: str) -> int:
     """Copy this file outside $HOME, write the config (if absent) and the unit; enable and start (unless --dest)."""
     root = dest or '/'
@@ -1578,6 +1590,12 @@ def as_root(argv: list[str]) -> int:
     return subprocess.call(['sudo', '-n', sys.executable, '-I', os.path.abspath(__file__), *argv])
 
 
+# @beacon[
+#   id=oc-tripwire@trip_by_hand,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=`oc.sh tripwire trip`: the door into the watcher's inbox (state_dir/trips/), used by hand as a panic button and by the Windows watcher (--source windows); the note carries the path, the reason, the source and the tripped folder as its zone,
+# ]
 def trip_by_hand(cfg: Config, reason: str, path: str | None, source: str | None = None) -> int:
     inbox = os.path.join(cfg.state_dir, 'trips')
     name = f'{stamp()}-{os.getpid()}.json'

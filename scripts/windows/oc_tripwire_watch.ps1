@@ -74,6 +74,14 @@ function Write-State($cfg, $rows, [string]$armedAt) {
     $tmp = $cfg.state + '.tmp'
     ($state | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $tmp -Encoding UTF8
     Move-Item -LiteralPath $tmp -Destination $cfg.state -Force
+    $script:lastBeat = Get-Date
+}
+
+# The 5-minute housekeeping: re-arm a folder that came back, else refresh state.json (the heartbeat status reads).
+function Heartbeat($cfg) {
+    $again = $false
+    foreach ($r in $script:rows) { if ((-not $r.watched) -and (Test-Path -LiteralPath $r.folder -PathType Container)) { $again = $true } }
+    if ($again) { Arm-Watchers $cfg } else { Write-State $cfg $script:rows $script:armedAt }
 }
 
 function New-Watch([string]$dir, [hashtable]$data) {
@@ -131,7 +139,7 @@ function Arm-Watchers($cfg) {
 #   id=oc-tripwire@Watch-Loop,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=The Windows watcher's event loop (what the logon task runs): blocks on FileSystemWatcher events and classifies each one: the sentinel Deleted (a move to another folder or the Recycle Bin is a Delete too) or Renamed away, its folder Deleted or Renamed away, which trip through Invoke-Trip; a folder created or the config changed, which re-arm; a watcher Error (buffer overflow), which re-checks every sentinel and trips any that went missing. A 5-minute heartbeat refreshes state.json and re-arms a folder that came back; it never detects.,
+#   comment=The Windows watcher's event loop (what the logon task runs): blocks on FileSystemWatcher events and classifies each one: the sentinel Deleted (a move to another folder or the Recycle Bin is a Delete too) or Renamed away, its folder Deleted or Renamed away, which trip through Invoke-Trip; a folder created or the config changed, which re-arm; a watcher Error (buffer overflow), which re-checks every sentinel and trips any that went missing. A 5-minute heartbeat (Heartbeat) refreshes state.json and re-arms a folder that came back, on any loop pass once 300 s have passed since the last write, events or not; it never detects.,
 # ]
 function Watch-Loop {
     $mutex = New-Object Threading.Mutex($false, ('Local\oc-tripwire-' + [Math]::Abs($Config.ToLower().GetHashCode())))
@@ -142,19 +150,17 @@ function Watch-Loop {
     Arm-Watchers $cfg
     $start = Get-Date
     while ($true) {
-        $wait = 300
+        # Wait no longer than the next heartbeat is due: a steady stream of ignored events (git's own writes in a
+        # watched .git\) must never keep state.json from refreshing, or status reads a live watcher as dead.
+        $wait = [Math]::Max(1, [Math]::Ceiling(300 - ((Get-Date) - $script:lastBeat).TotalSeconds))
         if ($ExitAfterSeconds -gt 0) {
             $left = $ExitAfterSeconds - ((Get-Date) - $start).TotalSeconds
             if ($left -le 0) { Write-Log $cfg 'exit (drill time limit)'; break }
             $wait = [Math]::Min($wait, [Math]::Ceiling($left))
         }
         $e = Wait-Event -Timeout $wait
-        if (-not $e) {
-            $again = $false
-            foreach ($r in $script:rows) { if ((-not $r.watched) -and (Test-Path -LiteralPath $r.folder -PathType Container)) { $again = $true } }
-            if ($again) { Arm-Watchers $cfg } else { Write-State $cfg $script:rows $script:armedAt }
-            continue
-        }
+        if (((Get-Date) - $script:lastBeat).TotalSeconds -ge 300) { Heartbeat $cfg }   # on any pass, event or not
+        if (-not $e) { continue }
         Remove-Event -EventIdentifier $e.EventIdentifier
         $d = $e.MessageData; $a = $e.SourceEventArgs
         $trips = @(); $rearm = $false

@@ -320,3 +320,13 @@ def test_install_dest_writes_both_sides_config(tmp_path):
     assert open(cfg.path).read().count('windows_folders') == 1
     unit = open(tmp_path / 'root' / 'etc/systemd/system/oc-tripwire.service').read()
     assert '--config /etc/oc-tripwire/sentinels.toml watch' in unit
+
+
+def test_windows_heartbeat_is_not_starved_by_events():
+    """Leg 3's finding: the heartbeat ran only on a Wait-Event timeout, so ignored events (git in a watched .git) starved it."""
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'windows', 'oc_tripwire_watch.ps1')).read()
+    loop = src[src.index('function Watch-Loop'):src.index('if ($Run)')]
+    assert '$script:lastBeat = Get-Date' in src[src.index('function Write-State'):src.index('function Heartbeat')]
+    assert "if (((Get-Date) - $script:lastBeat).TotalSeconds -ge 300) { Heartbeat $cfg }" in loop
+    assert loop.index('Heartbeat $cfg') < loop.index('if (-not $e) { continue }')   # before, on any pass
+    assert '300 - ((Get-Date) - $script:lastBeat).TotalSeconds' in loop                 # the wait ends when it is due

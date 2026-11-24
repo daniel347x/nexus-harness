@@ -150,7 +150,8 @@ A missing config prints *not installed* and exits 2. `resume` with no halt stand
   Only arguments with spaces are quoted: `wsl.exe` does not read a quoted `-d` as an option.
 - **WSL not reached** (no start, no answer in 30 s, a non-zero exit): a log line and its own pop-up, *SENTINEL TRIPWIRE
   . E: . WSL NOT REACHED*, saying nothing was frozen.
-- **The heartbeat:** after five minutes with no event, it rewrites `state.json` and re-arms any folder that came back.
+- **The heartbeat:** every five minutes, whatever events arrive, it rewrites `state.json` and re-arms any folder that
+  came back.
   It never detects anything.
 
 ## Freeze first, then record, then interrupt
@@ -225,11 +226,6 @@ adds the E: block to a config that lacks it), restarts the service and re-regist
   WSL user process outside the agent trees holding a directory open anywhere under it is frozen too, until `resume`.
 - **No E: cover from WSL alone:** drvfs (`/mnt/e`) raises no inotify events, so E: depends on the Windows task. That
   task runs only while Dan is signed in to Windows.
-- **`status` can report the E: watcher *NOT RUNNING* (and every E: sentinel *NOT watched*) while it runs.** The
-  heartbeat waits for five minutes with no event, and ordinary activity in a watched folder (git's own writes in the
-  `.git\` folders) keeps restarting that wait, so the heartbeat goes stale. To check by hand:
-  `schtasks.exe /Query /TN oc-tripwire-e` says *Running*, and the `pid` in `C:\ProgramData\oc-tripwire\state.json`
-  is alive (`tasklist.exe /FI "PID eq ‹pid›"`). The fix (a heartbeat on its own clock) is pending: [ap:N7RZ9B].
 - **A trip forwarded while WSL is still starting may be missed:** the watcher acts on inbox notes that arrive after it
   arms. With WSL down no agent runs, so nothing needed freezing.
 - **Freeze and interrupt both stay on** (Dan's ruling [ap:L40EUK]). `interrupt_turns = false` in the config would make
