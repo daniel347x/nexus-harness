@@ -70,6 +70,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
+  GET  /api/backup/status         💾 the backup warning box's reading: `oc.sh backup status --json` and History's capture
+                                  state, read by oc.sh children off the request thread (backup_status.py), reused 45 s
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
@@ -188,6 +190,7 @@ import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for ev
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
 import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
+import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -341,6 +344,7 @@ class PaneActivity:
 _activity = PaneActivity()
 _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
 _standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
+_backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
 
 
 # @beacon[
@@ -3402,6 +3406,28 @@ class Handler(BaseHTTPRequestHandler):
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._backup_status_route,
+    #   slice_labels=opc-pane,opc-backup,
+    #   kind=ast,
+    #   comment=GET /api/backup/status (the 💾 backup warning box's reading) behind the shared loopback/Serve origin guard, GET only, no query: backup_status.BackupStatus (server.backup_status in tests, else the one _backup) reads oc.sh backup status --json and History's capture state through children off the request thread; 200 with the reading (ok false when it could not be read), 400 a query, 405 another method. A page gone while waiting gets no answer.,
+    # ]
+    def _backup_status_route(self, query):
+        """💾 The backup's state for the warning box: one fixed reading; the children belong to backup_status."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "the backup status is GET only")
+            if query:
+                raise ToolError(400, "the backup status takes no query")
+            owner = getattr(self.server, "backup_status", None) or _backup
+            reply = owner.status(gone=self._client_gone)
+            if reply is None:
+                return None  # nobody is listening any more; a good reading is kept for the next ask
+            return self._json(*reply)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+
     def _client_gone(self):
         """True once the page has gone away (its Cancel, a closed window): the request's connection reads as closed."""
         try:
@@ -4977,6 +5003,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._boom_route(parsed.query)
         if parsed.path == "/api/standing-agents" or parsed.path.startswith("/api/standing-agents/"):
             return self._standing_agents_route(parsed.path, parsed.query)
+        if parsed.path == "/api/backup/status":
+            return self._backup_status_route(parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
@@ -5126,6 +5154,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/standing-agents" or path.startswith("/api/standing-agents/"):
             return self._json(403, {"schemaVersion": 1, "ok": False,
                                     "error": "standing agents grant no cross-origin preflight"})
+        if path == "/api/backup/status":
+            return self._json(403, {"schemaVersion": 1, "ok": False,
+                                    "error": "the backup status grants no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

@@ -26,7 +26,7 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
           'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
-          'standing-agents',
+          'standing-agents', 'backup-warning',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'held-send', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
