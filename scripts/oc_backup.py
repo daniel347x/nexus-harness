@@ -2774,7 +2774,7 @@ def status_report(cfg, now=None):
             if name in groups or group.get("status") != "ok":
                 continue
             groups[name] = {"snapshot": snap["name"], "age_minutes": _age_minutes(snap["receipt"].get("finished_at"), now),
-                            "mode": group.get("mode"), "held_in": group.get("held_in"),
+                            "mode": group.get("mode"), "held_in": group.get("held_in") or group.get("copy_in"),
                             "packed_bytes": sum(p["bytes"] for p in group.get("packed") or []),
                             "files": group.get("tree_files", group.get("files")), "bytes": group.get("tree_bytes", group.get("bytes")),
                             "title": group.get("title")}
