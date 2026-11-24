@@ -2,9 +2,11 @@
 // splits, merges, formatting, emoji-only lines and capped term fixes pass; any other change of words is refused), anchors
 // (exact, whitespace-tolerant, unique, long enough, non-overlapping), application to a draft that grew and changed after
 // the pass started, ↶, the lane's triggers (idle time, new settled text, one pass in flight, rescheduling, the per-draft
-// cap), the final pass with Send's hold and Send now, and the hazard: a pass never applies while a chunk's Refine runs, so
-// that Refine (which applies only to the text it started on) never parks. Also: the standard Refine request is byte for
-// byte what main sent before Leg 5, and the structure request carries the normal mode's own system prompt.
+// cap, a draft cleared by hand counting afresh), the final pass with Send's hold and Send now, and the hazard: a pass never
+// applies while a chunk's Refine runs, so that Refine (which applies only to the text it started on) never parks. With the
+// real 🎙 (dictation.js) wired as m.js wires it: a pass runs while the microphone keeps recording, and what Dan saw (a long
+// untapped chunk is audio, not text, until the tap). Also: the standard Refine request is byte for byte what main sent
+// before Leg 5, and the structure request carries the normal mode's own system prompt.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -223,6 +225,157 @@ test('the final pass: after the one in flight, over the whole draft; Send waits 
   await s.advance(6000);
   assert.equal((await pass).outcome, 'cancelled'); assert.equal(s.log.writes.length, 0, 'nothing lands on a draft being sent');
   assert.equal((await rig().lane.finalPass('d1')).outcome, 'current', 'an empty draft needs no pass');
+});
+
+test('a draft cleared or replaced by hand, then dictated into again, counts its new text and its passes afresh', async () => {
+  const r = rig({ replies: [{ ms: 500, ops: headingOp }] });
+  r.draft = long(6); r.lane.landed('d1'); await r.advance(S.IDLE_MS + 1000);
+  assert.equal(r.log.applied.length, 1);
+  r.draft = long(7); r.lane.landed('d1'); await r.advance(S.IDLE_MS + 1000);  // new words, a little longer than the old draft
+  assert.equal(r.log.requests.length, 2, 'new words count as new even though the draft is no shorter');
+  r.draft += '\n\nA short chunk.'; r.lane.landed('d1'); await r.advance(S.IDLE_MS + 1000);
+  assert.equal(r.log.requests.length, 2, 'an ordinary append is still measured from the last pass');
+  const c = rig();
+  for (let i = 0; i < S.MAX_PASSES; i++) { c.draft += ' ' + long(5); c.lane.landed('d1'); await c.advance(S.IDLE_MS + 2000); }
+  assert.equal(c.log.requests.length, S.MAX_PASSES, 'the cap reached');
+  c.draft = long(5); c.lane.landed('d1'); await c.advance(S.IDLE_MS + 2000);   // cleared, then one new chunk
+  assert.equal(c.log.requests.length, S.MAX_PASSES + 1, 'a new dictation in the cleared draft gets its passes again');
+});
+
+// 🎙 (dictation.js) and the lane together, wired as m.js wires them, over fake browser audio, fetch and one virtual clock.
+// deliverDictated appends each chunk after a blank line and runs that chunk's own Refine, which applies only to the text it
+// started on; the lane is busy only while a chunk lands and refines (m.js structureBusy: also a Refine or a Send on that
+// draft), never because the microphone records; Finish runs the final pass, and Finish and send waits for it (sendDictated).
+const refined = text => text.replace(/ um\b/g, '');
+function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
+  let clock = 0, node = null;
+  const timers = [], log = { requests: [], applied: [], delivered: [], parked: [], sends: [], gum: 0 };
+  const api = {
+    setTimeout: (fn, ms) => { const t = { fn, at: clock + ms, once: true }; timers.push(t); return t; },
+    clearTimeout: t => { if (t) t.cleared = true; },
+    setInterval: (fn, ms) => { const t = { fn, at: clock + ms, every: ms }; timers.push(t); return t; },
+    clearInterval: t => { if (t) t.cleared = true; },
+  };
+  const advance = async ms => {
+    const end = clock + ms;
+    for (;;) {
+      const due = timers.filter(t => !t.cleared && t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      clock = Math.max(clock, due.at);
+      if (due.once) due.cleared = true; else due.at += due.every;
+      due.fn(); await settle();
+    }
+    clock = end; await settle();
+  };
+  const later = ms => new Promise(done => api.setTimeout(done, ms));
+  class Context {
+    constructor() { this.state = 'running'; this.destination = {}; this.audioWorklet = { addModule: async () => {} }; }
+    resume() { return Promise.resolve(); }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+    close() { return Promise.resolve(); }
+  }
+  class Node {
+    constructor() { node = this; this.port = { postMessage: msg => { if (msg === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: 'done' })); }, onmessage: null }; }
+    connect() {} disconnect() {}
+  }
+  const media = { getUserMedia: async () => { log.gum++; const track = { stop() {}, addEventListener() {} }; return { getTracks: () => [track], getAudioTracks: () => [track] }; } };
+  const element = () => ({ dataset: {}, hidden: false, textContent: '', title: '', handlers: {}, setAttribute() {},
+    addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); },
+    fire(type) { const e = { type, target: this, pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 10, preventDefault() {} }; for (const fn of this.handlers[type] || []) fn(e); } });
+  const dctx = vm.createContext({ performance: { now: () => clock }, document: { hidden: false, addEventListener() {} }, confirm: () => true,
+    queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView, addEventListener() {} });
+  vm.runInContext(read('dictation.js'), dctx);
+  const r = { draft: '', chunking: 0, log, advance, refineMs };
+  const said = [...transcripts], answers = [...passes];
+  r.lane = S.lane({ timers: api, now: () => clock, active: () => 'd1', text: id => id === 'd1' ? r.draft : null, busy: () => r.chunking > 0,
+    write: (id, text) => { r.draft = text; },
+    request: (id, text, signal) => {
+      log.requests.push({ text, at: clock, recording: r.recorder.state() });
+      const reply = answers.shift() || { ms: 3000, ops: [] };
+      return new Promise((resolve, reject) => {
+        api.setTimeout(() => resolve({ text: JSON.stringify(typeof reply.ops === 'function' ? reply.ops(text) : reply.ops) }), reply.ms);
+        signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    },
+    applied: (id, info) => log.applied.push({ at: clock, recording: r.recorder.state(), final: info.final }), say: () => {} });
+  async function deliver(text, id) {  // m.js deliverDictated
+    r.chunking++;
+    try {
+      const before = r.draft.replace(/\s+$/, ''), started = (before ? before + '\n\n' : '') + text;
+      r.draft = started; log.delivered.push({ text, at: clock });
+      await later(refineMs);  // the chunk's own Refine (phoneRefine): it applies only to the text it started on
+      if (r.draft !== started) { log.parked.push(text); return 'discarded'; }
+      r.draft = started.slice(0, started.length - text.length) + refined(text); return 'applied';
+    } finally { r.chunking--; r.lane.landed(id); }
+  }
+  const button = element(), pause = element();
+  r.recorder = dctx.opcDictation.create({ button, pauseButton: pause, deliver, draftId: () => 'd1',
+    finished: id => void r.lane.finalPass(id),
+    send: async id => { await r.lane.finalPass(id); log.sends.push({ at: clock, draft: r.draft }); },
+    timers: api, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
+    fetch: async () => { const next = said.shift() || { text: 'more words', ms: 1000 }; await later(next.ms);
+      return { ok: true, status: 200, json: async () => ({ text: next.text, seconds: 1 }) }; } });
+  const press = async el => { el.fire('pointerdown'); el.fire('pointerup'); el.fire('click'); await settle(); };
+  r.tap = () => press(button); r.pauseTap = () => press(pause);
+  r.talk = seconds => { node.port.onmessage?.({ data: { rate: 16000 } }); node.port.onmessage?.({ data: new Int16Array(16000 * seconds) }); };
+  return r;
+}
+
+test('while 🎙 keeps recording, a pass runs about 9 s after a chunk lands and is refined, over the settled text; the next chunk then lands after it, in order', async () => {
+  const first = long(6) + ' um', second = long(5) + ' um';
+  const r = recordingRig({ transcripts: [{ text: first, ms: 1500 }, { text: second, ms: 1500 }], passes: [{ ms: 3000, ops: headingOp }] });
+  await r.tap(); r.talk(5); await r.advance(5000);
+  await r.tap();                                                         // chunk 1
+  for (let s = 0; s < 60; s++) { r.talk(1); await r.advance(1000); }   // he keeps talking for a minute
+  assert.equal(r.recorder.state(), 'recording');
+  const landed = r.log.delivered[0].at + r.refineMs, pass = r.log.requests[0];
+  assert.equal(r.log.requests.length, 1, 'one pass while the recording went on');
+  assert.equal(pass.recording, 'recording', 'a recording is not busy');
+  assert.ok(pass.at >= landed + S.IDLE_MS && pass.at < landed + S.IDLE_MS + 1000, 'about 9 s after chunk 1 landed and was refined');
+  assert.equal(pass.text, refined(first), 'it read the settled text: chunk 1, refined');
+  assert.equal(r.log.applied.length, 1); assert.equal(r.log.applied[0].recording, 'recording', 'and its edits landed while recording');
+  await r.tap(); await r.advance(4000);                                 // chunk 2: the minute's words
+  assert.deepEqual(r.log.parked, [], 'no chunk Refine found its draft changed under it');
+  assert.equal(r.draft, '## Topic\n\n' + refined(first) + '\n\n' + refined(second), 'chunk 2 lands after the structured text, in order, refined');
+  await r.advance(S.IDLE_MS + 1000);
+  assert.equal(r.log.requests.length, 2, 'and the next pass follows it');
+  assert.equal(r.log.requests[1].recording, 'recording', 'still during the recording');
+});
+
+test('a chunk tapped while a pass is out lands and is refined first; the pass then edits the settled text only, and nothing parks', async () => {
+  const first = long(6) + ' um', second = long(2) + ' um';
+  const r = recordingRig({ refineMs: 5000, transcripts: [{ text: first, ms: 1000 }, { text: second, ms: 1000 }], passes: [{ ms: 4000, ops: headingOp }] });
+  await r.tap(); r.talk(4); await r.advance(4000);
+  await r.tap();                                                         // chunk 1
+  while (!r.log.requests.length) { r.talk(1); await r.advance(1000); }  // until the pass starts
+  r.talk(1); await r.tap();                                              // chunk 2, while the pass is out
+  await r.advance(8000);
+  assert.equal(r.log.applied.length, 1);
+  assert.equal(r.log.applied[0].at, r.log.delivered[1].at + r.refineMs, 'held while chunk 2 refined, applied the moment it landed');
+  assert.deepEqual(r.log.parked, []);
+  assert.equal(r.draft, '## Topic\n\n' + refined(first) + '\n\n' + refined(second), 'chunk 2 untouched, in order, refined');
+  assert.equal(r.recorder.state(), 'recording');
+});
+
+test('what Dan saw: short opening sentences, then a minute in one chunk: until the tap the minute is audio, so no pass runs; the final pass at ⏹ structures it all before the Send; the microphone stays held', async () => {
+  const opening = 'Okay, testing the structure pass now um', minute = long(8) + ' um';
+  const r = recordingRig({ transcripts: [{ text: opening, ms: 1000 }, { text: minute, ms: 2500 }], passes: [{ ms: 4000, ops: headingOp }] });
+  await r.tap(); r.talk(3); await r.advance(3000);
+  await r.tap();                                                         // the opening: one short chunk
+  for (let s = 0; s < 60; s++) { r.talk(1); await r.advance(1000); }   // then a minute, untapped
+  assert.ok(refined(opening).length < S.MIN_NEW);
+  assert.equal(r.log.requests.length, 0, 'no pass: the only settled text is the short opening; the minute is not text yet');
+  await r.pauseTap();                                                    // ⏸: the minute goes as one chunk
+  await r.tap();                                                         // ⏹: Finish and send
+  await r.advance(20000);
+  assert.equal(r.log.requests.length, 1, 'one pass: the final one');
+  assert.equal(r.log.requests[0].text, refined(opening) + '\n\n' + refined(minute), 'over the whole draft, once the minute is in and refined');
+  assert.equal(r.log.applied[0].final, true);
+  assert.equal(r.log.sends.length, 1); assert.ok(r.log.sends[0].draft.startsWith('## Topic\n\n'), 'the message goes with its structure');
+  await r.tap();
+  assert.equal(r.recorder.state(), 'recording');
+  assert.equal(r.log.gum, 1, 'Finish and send, the final pass and the Send keep the held microphone: the next recording opens no new one');
 });
 
 // The standard Refine's exact request (built request and HTTP body), hashed; recorded on main c453bfa0 before Leg 5.

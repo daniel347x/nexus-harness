@@ -24,6 +24,7 @@
   const MIN_NEW = 250;                  // and only with this many characters of new settled text since the last pass
   const MAX_PASSES = 10;                // idle passes per draft (the final pass is never refused by it)
   const POLL_MS = 300;                  // how often a returned pass checks whether the chunk lane is idle again
+  const HEAD = 64;                      // a draft no longer starting with these characters of the last pass's text was replaced
   const KINDS = new Set(['heading', 'paragraph', 'format', 'emoji', 'fix']);
 
   // ---- The wording guard
@@ -136,20 +137,28 @@
   //   id=opc-pane@opcStructure.lane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored, wording-guarded edits (plan/apply) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
+  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored, wording-guarded edits (plan/apply) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
   // ]
   function lane(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
-    const per = new Map();  // draft id → { passes, lastLen, landedAt, record }
+    const per = new Map();  // draft id → { passes, lastLen, head, landedAt, record, doneText }
     const durations = [];
     let running = null, timer = null;
-    const of = id => { if (!per.has(id)) per.set(id, { passes: 0, lastLen: 0, landedAt: 0, record: null, doneText: null }); return per.get(id); };
+    const of = id => { if (!per.has(id)) per.set(id, { passes: 0, lastLen: 0, head: null, landedAt: 0, record: null, doneText: null }); return per.get(id); };
+    // New settled text is counted from here: `len` characters of `text`, the text a pass read or left.
+    const base = (p, text, len = text.length) => { p.lastLen = len; p.head = text.slice(0, HEAD); };
     function estimate() { return durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : 8000; }
     function schedule(ms = IDLE_MS) { timers.clearTimeout(timer); timer = timers.setTimeout(tick, ms); }
 
     // A chunk (or a region Refine) landed in draft `id`, and its lane is idle for this instant: a pass that came back
     // meanwhile applies now, synchronously, before the next chunk can start; else a pass may follow once things are quiet.
-    function landed(id) { of(id).landedAt = now(); if (held) attempt(); if (!running) schedule(); }
+    // A draft shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand: what is in it
+    // now counts as new, and its passes start again from none.
+    function landed(id) {
+      const p = of(id), text = o.text(id);
+      if (text != null && p.head != null && (text.length < p.lastLen || !text.startsWith(p.head))) Object.assign(p, { passes: 0, lastLen: 0, head: null });
+      p.landedAt = now(); if (held) attempt(); if (!running) schedule();
+    }
     function tick() {
       timer = null;
       if (running || o.enabled?.() === false) return;
@@ -170,7 +179,7 @@
       const job = running = { id, final, controller, started, done: null };
       job.done = (async () => {
         try {
-          p.lastLen = text.length;
+          base(p, text);
           const result = await o.request(id, text, controller.signal);
           if (controller.signal.aborted) return { outcome: 'cancelled' };
           durations.push(now() - started); if (durations.length > 3) durations.shift();
@@ -214,7 +223,7 @@
       const out = apply(current, edits);
       o.write(h.id, out.text, out.map);
       p.record = { before: current, after: out.text }; p.doneText = current === h.text ? out.text : null;
-      p.lastLen = out.text.length - (current.length - h.text.length);  // text after the pass's input still counts as new
+      base(p, out.text, out.text.length - Math.max(0, current.length - h.text.length));  // text after the pass's input still counts as new
       o.applied?.(h.id, { edits, skipped, ranges: out.ranges, summary: summary(edits), result: h.result, final: h.final });
       h.resolve({ outcome: 'applied', edits, skipped, result: h.result });
     }
@@ -240,7 +249,7 @@
     function undoLast(id) {
       const p = of(id), back = undo(o.text(id) ?? '', p.record);
       if (back == null) return false;
-      o.write(id, back, null); p.record = null; p.lastLen = back.length;
+      o.write(id, back, null); p.record = null; base(p, back);
       return true;
     }
     function forget(id) { per.delete(id); if (running?.id === id) { running.controller.abort(); attempt(); } }
