@@ -1,22 +1,37 @@
-<!doctype html><meta charset="utf-8"><title>Expanded conversation status line</title>
+<!doctype html><meta charset="utf-8"><title>Conversation status line</title>
 <style>iframe { display:block; border:0; }</style>
 <pre id="results">Running…</pre>
 <script>
 (async () => {
   const checks=[], measurements=[], check=(name,passed)=>checks.push({name,passed});
-  const load=async (name,styles,width,height)=>{
+  const load=async (name,styles,width,height,scripts=[])=>{
     const read=async file=>(await fetch('../static/'+file)).text();
     const [html,...css]=await Promise.all([name+'.html',...styles].map(read));
     const frame=document.createElement('iframe');
     frame.width=width; frame.height=height;
     await new Promise(resolve=>{
       frame.onload=resolve;
-      // Use the shipped layout without booting the Manager or making any API requests.
+      // Use the shipped layout. For the phone's click handler, boot the actual app with inert reads and no poll interval.
+      const boot=scripts.length ? '<script>window.fetch=()=>new Promise(()=>{}); window.setInterval=()=>0;<\/script>'+
+        scripts.map(file=>'<script src="../static/'+file+'"><\/script>').join('') : '';
       frame.srcdoc=html.replace(/<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
-        .replace('</head>','<style>'+css.join('\n')+'</style></head>');
+        .replace('</head>','<style>'+css.join('\n')+'</style></head>').replace('</body>',()=>boot+'</body>');
       document.body.append(frame);
     });
-    return frame.contentDocument;
+    return frame;
+  };
+  const until=async (predicate,label)=>{
+    const end=performance.now()+1500;
+    while (!predicate()) {
+      if (performance.now()>end) throw new Error('Timed out waiting for '+label);
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+    }
+  };
+  const tap=async (frame,target)=>{
+    const outer=frame.getBoundingClientRect(), rect=target.getBoundingClientRect();
+    window.tapped=false;
+    window.tapAt={x:outer.left+rect.left+rect.width/2,y:outer.top+rect.top+rect.height/2};
+    await until(()=>window.tapped,'the trusted click');
   };
   const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
   const long='Reconnecting to the same conversation: the host is temporarily unavailable and the messages on screen stay while the app retries. '.repeat(8).trim();
@@ -32,55 +47,80 @@
     return marker;
   };
   try {
-    const phone=await load('m',['m.css','glare.css'],390,844), p=id=>phone.getElementById('m-'+id);
-    const line=phone.querySelector('.m-lines'), state=p('state'), notice=p('read-status'), chat=p('conversation');
+    const frame=await load('m',['m.css','glare.css'],390,844,
+      ['refine-defaults.js','refine-core.js','refine-settings.js','conversation-reader.js','m.js']);
+    const phone=frame.contentDocument, p=id=>phone.getElementById('m-'+id);
+    const row=phone.querySelector('.m-lines'), line=p('lines-text'), toggle=p('lines-toggle');
+    const state=p('state'), notice=p('read-status'), chat=p('conversation');
     p('list-status').textContent=''; state.textContent='Live · idle';
     const marker=markerIn(phone,'m-messages',chat);
-    const normal=measure(line,chat,marker);
-    notice.textContent=long;
-    check('Normal phone Chat still wraps a long notice',measure(line,chat,marker).height>normal.height);
-    notice.textContent='';
-    // setMaximized('chat') sets these same layout flags.
-    phone.body.classList.add('m-maximized'); phone.body.dataset.maximized='chat';
-    p('chat').classList.add('m-maximized-panel');
-    for (const glare of ['off','on']) {
-      phone.documentElement.dataset.glare=glare;
-      const oneLine=parseFloat(phone.defaultView.getComputedStyle(line).lineHeight);
-      const idle=measure(line,chat,marker);
+    const style=(el,pseudo)=>phone.defaultView.getComputedStyle(el,pseudo);
+    for (const [mode,glare] of [['ordinary','off'],['ordinary','on'],['maximized','off'],['maximized','on']]) {
+      if (mode==='maximized' && phone.body.dataset.maximized!=='chat') p('chat-max').click();
+      phone.documentElement.dataset.glare=glare; chat.scrollTop=120;
+      const label='Phone '+mode+', glare '+glare;
+      const oneLine=parseFloat(style(row).lineHeight), idle=measure(row,chat,marker);
       notice.textContent='Loading earlier messages…';
-      const short=measure(line,chat,marker);
-      notice.textContent=long;
-      const blip=measure(line,chat,marker);
-      check('Phone ('+glare+'): the status line stays one line and the reading place is unchanged',
-        Math.abs(idle.height-oneLine)<0.1 && idle.scroll>0 && same(idle,short) && same(idle,blip));
-      check('Phone ('+glare+'): clipped notice keeps its full text in the live status node',
-        line.scrollWidth>line.clientWidth && phone.defaultView.getComputedStyle(line).textOverflow==='ellipsis' && notice.textContent===long);
+      await Promise.resolve();
+      const short=measure(row,chat,marker);
+      check(label+': short statuses fit with no disclosure',toggle.hidden);
+      notice.textContent=long; notice.dataset.error='true';
+      await Promise.resolve();
+      const blip=measure(row,chat,marker);
+      check(label+': a long status leaves one line and the same reading place',
+        (phone.body.dataset.maximized==='chat')===(mode==='maximized') && Math.abs(idle.height-oneLine)<0.1 &&
+        idle.scroll>0 && same(idle,short) && same(idle,blip));
+      check(label+': clipped text stays in its live status node with its error colour',
+        !toggle.hidden && toggle.getAttribute('aria-expanded')==='false' && style(toggle,'::before').content==='"▾"' &&
+        line.scrollWidth>line.clientWidth && style(line).textOverflow==='ellipsis' && notice.textContent===long &&
+        notice.getAttribute('role')==='status' && style(notice).color==='rgb(255, 189, 173)');
+      // A true click on the text, not just the arrow. A click on the arrow collapses the same row.
+      if (mode==='ordinary' && glare==='off') await tap(frame,line); else line.click();
+      const open=measure(row,chat,marker);
+      check(label+': one tap opens all the text and points back up',
+        open.height>oneLine && !toggle.hidden && toggle.getAttribute('aria-expanded')==='true' &&
+        style(toggle,'::before').content==='"▴"' && line.scrollWidth===line.clientWidth && notice.textContent===long);
+      if (mode==='ordinary' && glare==='off') await tap(frame,toggle); else toggle.click();
+      check(label+': a second tap restores the one-line layout',
+        toggle.getAttribute('aria-expanded')==='false' && same(blip,measure(row,chat,marker)));
       notice.textContent=''; state.textContent='';
-      const empty=measure(line,chat,marker);
+      await Promise.resolve();
+      const empty=measure(row,chat,marker);
+      check(label+': even empty, the row keeps its height and has no arrow',toggle.hidden && same(idle,empty));
       state.textContent='Live · idle';
-      check('Phone ('+glare+'): clearing and restoring all text never moves the conversation',same(idle,empty) && same(idle,measure(line,chat,marker)));
-      measurements.push({surface:'Phone, glare '+glare,idle,short,blip,empty});
+      check(label+': restoring text never moves the conversation',same(idle,measure(row,chat,marker)));
+      measurements.push({surface:label,idle,short,blip,open,empty});
     }
+    p('chat-max').click(); phone.documentElement.dataset.glare='off';
+    const damage=Object.assign(phone.createElement('span'),{id:'m-damaged-status',
+      textContent:'stored rows for this conversation are damaged; showing what the raw log allows'});
+    damage.setAttribute('role','status'); notice.after(damage);
+    await Promise.resolve();
+    check('Phone: a late damage span can trigger the disclosure on its own',!toggle.hidden);
+    frame.width=800;
+    await until(()=>toggle.hidden,'the disclosure to hide at the wider width');
+    frame.width=390;
+    await until(()=>!toggle.hidden,'the disclosure to return at the narrower width');
+    check('Phone: resizing alone updates whether the arrow is needed',toggle.getAttribute('aria-expanded')==='false');
 
-    const desktop=await load('sessions',['sessions.css'],900,900), d=id=>desktop.getElementById(id);
+    const desktop=(await load('sessions',['sessions.css'],900,900)).contentDocument, d=id=>desktop.getElementById(id);
     desktop.body.classList.add('embedded');
     const activity=d('history-activity'), viewport=d('history-viewport');
     d('history-session-name').hidden=false; d('history-session-name').textContent='Manager Session 308';
     d('history-new').hidden=false; activity.dataset.offer='false'; activity.textContent='last event 2 s ago';
-    const turn=markerIn(desktop,'history-events',viewport), before=measure(activity,viewport,turn);
-    activity.textContent=long;
-    check('Desktop with Programs visible still wraps long activity text',measure(activity,viewport,turn).height>before.height);
-    activity.textContent='last event 2 s ago';
-    desktop.documentElement.classList.add('hide-sidebar');
-    const idle=measure(activity,viewport,turn);
-    activity.textContent=long;
-    const blip=measure(activity,viewport,turn);
-    check('Expanded desktop: long activity clips without moving the reading place',
-      idle.scroll>0 && same(idle,blip) && activity.scrollWidth>activity.clientWidth &&
-      desktop.defaultView.getComputedStyle(activity).textOverflow==='ellipsis' && activity.textContent===long);
-    activity.textContent='last event 2 s ago';
-    check('Expanded desktop: clearing the blip never moves the conversation',same(idle,measure(activity,viewport,turn)));
-    measurements.push({surface:'Desktop',idle,blip});
+    const turn=markerIn(desktop,'history-events',viewport);
+    for (const programs of [true,false]) {
+      desktop.documentElement.classList.toggle('hide-sidebar',!programs);
+      const label='Desktop, Programs '+(programs?'shown':'hidden'), idle=measure(activity,viewport,turn);
+      activity.textContent=long;
+      const blip=measure(activity,viewport,turn);
+      check(label+': long activity clips without moving the reading place',
+        idle.scroll>0 && same(idle,blip) && activity.scrollWidth>activity.clientWidth &&
+        desktop.defaultView.getComputedStyle(activity).textOverflow==='ellipsis' && activity.textContent===long);
+      activity.textContent='last event 2 s ago';
+      check(label+': clearing the blip never moves the conversation',same(idle,measure(activity,viewport,turn)));
+      measurements.push({surface:label,idle,blip});
+    }
   } catch (error) { check(error.stack,false); }
   const passed=checks.filter(c=>c.passed).length, failed=checks.length-passed;
   document.getElementById('results').textContent=JSON.stringify({passed,failed,checks,measurements},null,2);

@@ -43,7 +43,7 @@ MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.

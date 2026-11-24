@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. Existing paging/target policy stays; Send witnesses actual transport invocation for local non-sends and exposes the existing checked release immediately beside Send through the shared explanatory popup.,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. The chat status row discloses clipped text without changing notice timing. Existing paging/target policy stays; Send witnesses actual transport invocation for local non-sends and exposes the existing checked release immediately beside Send through the shared explanatory popup.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -480,7 +480,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const WINDOW={top:null,hi:null,keep:null,paging:false};
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
-  // The damaged-rows note gets one quiet line of its own beside the read status (.m-lines hides an empty one), made
+  // The damaged-rows note gets its own quiet span beside the read status (.m-lines-text hides an empty one), made
   // on first use: no markup or CSS of its own, and it can never overwrite what "Catching up" says.
   let damagedNode=null;
   function damagedLine() {
@@ -6168,11 +6168,27 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     document.addEventListener('selectionchange',markBreakButton);
     markBreakButton();
   }
+  // Keep the status text live and untouched, including the damaged span inserted after the first read.
+  function wireChatStatusDisclosure() {
+    const toggle=$('lines-toggle'), row=toggle?.parentElement, line=$('lines-text');
+    if (!row || !line) return;
+    const expanded=()=>toggle.getAttribute('aria-expanded') === 'true';
+    // Measure against the whole row, not against the narrower text box after the arrow appears.
+    const refresh=()=>{ toggle.hidden=!expanded() && line.scrollWidth <= row.clientWidth; };
+    row.addEventListener('click',()=>{
+      if (toggle.hidden) return;
+      toggle.setAttribute('aria-expanded',String(!expanded()));
+      refresh();
+    });
+    new MutationObserver(refresh).observe(line,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-busy']});
+    new ResizeObserver(refresh).observe(row);
+    refresh();
+  }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the composer, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, navigation and keyboard. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
+  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the one-line chat status disclosure, the composer, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, navigation and keyboard. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
   // ]
   async function phoneStart() {
     try {
@@ -6213,6 +6229,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (const view of PHONE_VIEWS) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
     $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
     for (const kind of ['draft','chat','programs','starred']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
+    wireChatStatusDisclosure();
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
     // The box's reserved column: ⌨ (keyboard down) puts the caret at the end of the active draft and raises the keyboard

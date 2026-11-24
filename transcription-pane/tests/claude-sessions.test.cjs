@@ -543,7 +543,7 @@ test('history pages show the measured context, the transcript source progress an
   await f.api.browse(session);
   assert.match(f.el('history-activity').textContent,/ · context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/);
   assert.equal(f.el('history-activity').dataset.context,'measured');
-  assert.equal(f.el('history-activity').title,readout.label);
+  assert.equal(f.el('history-activity').title,f.el('history-activity').textContent+'\n'+readout.label);
   assert.match(f.el('history-window').textContent,/viewer memory \d+ bytes \(resident rows, not context\)/);
   assert.match(f.el('history-window').textContent,/viewer source 1\.9 MB \/ 1\.9 MB indexed \(transcript\)/);
   assert.doesNotMatch(f.el('history-window').textContent,/stored view bytes/);

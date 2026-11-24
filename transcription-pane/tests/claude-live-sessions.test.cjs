@@ -548,6 +548,7 @@ test('the conversation ribbon names the viewed session beside the pie and hides 
   assert.doesNotMatch(banner.textContent,/busy|idle/i);
   f.api.state.observationError='read refused';f.api.activity(112000);
   assert.match(banner.textContent,/^last read failed: read refused · last good read 12 s ago · view only$/);
+  assert.equal(banner.title.split('\n')[0],banner.textContent);
 });
 test('native result is a small keyed end-of-turn marker, never repeated assistant prose or untrusted receipt bodies',async()=>{
   const reply='U06B-STREAM-OK unique final reply',result={...event(2,reply),kind:'result',receipt:{subtype:'success',is_error:false,total_cost_usd:0.0123,usage:{input_tokens:100,output_tokens:40,cache_read_input_tokens:0,cache_creation_input_tokens:20},permission_denials:[{tool_name:'secret detail'}],result:reply,errors:['<img src=x> private body']}};
@@ -580,7 +581,7 @@ test('a measured context readout rides the live activity line with its as-of tim
   const f=fixture(()=>page([event(1)],{liveState,contextReadout:readout,sourceProgress:progress}));await f.api.browse(host);
   assert.match(f.el('history-activity').textContent,/^last event \d+ s ago · context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/);
   assert.equal(f.el('history-activity').dataset.context,'measured');
-  assert.equal(f.el('history-activity').title,readout.label);
+  assert.equal(f.el('history-activity').title,f.el('history-activity').textContent+'\n'+readout.label);
   assert.match(f.el('history-window').textContent,/viewer memory \d+ bytes \(resident rows, not context\)/);
   assert.match(f.el('history-window').textContent,/viewer source 2\.5 MB \/ 5\.0 MB indexed \(raw stream\)/);
   assert.doesNotMatch(f.el('history-window').textContent,/stored view bytes/);

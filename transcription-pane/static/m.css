@@ -165,12 +165,17 @@ button:disabled { opacity: .5; cursor: default; }
 .m-added-menu[hidden], .m-added-menu button[hidden] { display: none; }
 .m-added-menu button { min-height: 44px; text-align: left; font-size: 15px; font-weight: 600; }
 .m-added-menu small { display: block; font-size: 12.5px; font-weight: 400; color: var(--dim); }
-.m-lines { display: flex; flex-wrap: wrap; column-gap: 10px; font-size: 13px; line-height: 1.35; color: var(--dim); }
-.m-lines > :empty { display: none; }
-/* Maximized Chat reserves one line even with no status. Clip the whole line so a long
-   reconnect notice takes only the space left after the preceding status parts. */
-body[data-maximized="chat"] .m-lines { display: block; flex: none; block-size: 1lh; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-body[data-maximized="chat"] .m-lines > :not(:empty) ~ :not(:empty) { margin-inline-start: 10px; }
+/* Reserve one line even with no text. Only a deliberate disclosure lets it grow. */
+.m-lines { position: relative; flex: none; min-block-size: 1lh; font-size: 13px; line-height: 1.35; color: var(--dim); }
+.m-lines-text { block-size: 1lh; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-lines-text > :empty { display: none; }
+.m-lines-text > :not(:empty) ~ :not(:empty) { margin-inline-start: 10px; }
+#m-lines-toggle { position: absolute; inset-block-start: 0; inset-inline-end: 0; inline-size: 2em; block-size: 1lh;
+  padding: 0; border: 0; font: inherit; color: var(--link); background: var(--control); }
+#m-lines-toggle::before { content: '▾'; }
+#m-lines-toggle[aria-expanded="true"]::before { content: '▴'; }
+#m-lines-toggle:not([hidden]) + .m-lines-text { margin-inline-end: 2em; cursor: pointer; touch-action: manipulation; }
+#m-lines-toggle[aria-expanded="true"] + .m-lines-text { block-size: auto; white-space: pre-wrap; overflow: visible; overflow-wrap: anywhere; }
 #m-state[data-busy="true"] { color: var(--running-text); }
 #m-state[data-busy="true"]::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--running-border); vertical-align: 1px; animation: m-pulse 1.4s ease-in-out infinite; }
 @keyframes m-pulse { 50% { opacity: .25; } }
