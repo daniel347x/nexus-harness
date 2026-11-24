@@ -61,8 +61,9 @@ def quick_records_error(interface, root_note):
     if quick_policy(text):
         return None
     errors = yaml_errors(text, "policy")
-    return ("quick program records do not parse (root note policy/quick_state: "
-            + (errors[0] if errors else "no policy block with profile: quick") + ")")
+    if not errors:
+        return None  # no policy block that fails to parse (a promoted program, say): only a real parse error holds
+    return f"quick program records do not parse (root note policy/quick_state: {errors[0]})"
 
 
 def state_parse_reason(rows, root_id):
@@ -393,9 +394,9 @@ def newest_receipt(daily_dir, apply=None, limit=30):
             report = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if report.get("selected") or (len(report.get("programs") or []) <= 1 and "selected" not in report
-                                      and not report.get("apply")):
-            continue  # a run on chosen programs says nothing about the pile-up
+        legacy_narrow = "selected" not in report and not report.get("apply") and len(report.get("programs") or []) < 10
+        if report.get("selected") or legacy_narrow:
+            continue  # a run on chosen programs says nothing about the pile-up (older receipts: under 10 programs)
         if apply is None or report.get("apply") is apply:
             return path, report
     return None, None

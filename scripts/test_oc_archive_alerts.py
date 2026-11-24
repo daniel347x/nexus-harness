@@ -375,3 +375,22 @@ def test_five_programs_needing_a_fix_are_all_named_on_status_and_managers(tmp_pa
     text = oc_managers.render({"sessions": [], "notes": [], "programs_ask": {"id": None, "why": "x"},
                                "watch": {"id": None, "health": "unknown"}, "archive": state, "caller": {}})
     assert all(f"  needs a fix: Program [ap:FX{n:04}]" in text for n in range(5))
+
+
+
+def test_a_promoted_program_without_a_broken_policy_block_is_no_parse_error():
+    promoted = "```yaml\nprogram_interface:\n  seed:\n    kind: quick\n```\nPromoted to the full procedure.\n"
+    assert alerts.quick_records_error({"seed": {"kind": "quick"}}, promoted) is None
+
+
+def test_an_older_narrow_dry_run_never_stands_for_the_pile_up(tmp_path):
+    folder = tmp_path / "daily" / "schedule"
+    write_slot(folder, "2026-11-25")
+    whole = {"apply": False, "programs": [row(f"[ap:W{n:05}]", holds=["no keep list recorded"], size=MIB)
+                                          for n in range(12)]}
+    (tmp_path / "daily" / "daily-20261124T113459Z.json").write_text(json.dumps(whole))
+    narrow = {"apply": False, "programs": [row(f"[ap:N{n:05}]", holds=["no keep list recorded"], size=MIB)
+                                           for n in range(3)]}
+    (tmp_path / "daily" / "daily-20261124T115450Z.json").write_text(json.dumps(narrow))
+    state = alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
+    assert "held 12.0 MiB in 12 programs" in state["line"]
