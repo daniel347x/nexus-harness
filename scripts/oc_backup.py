@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The WSL backup: snapshots of the home's irreplaceable files into E:\\WSL-Backup (plan [ap:UT4IK9]).
 
-    oc.sh backup init                        # once per machine: the local root and its marker, the staging folder
-    oc.sh backup run --tier 15m|6h|daily     # one snapshot, then thinning (the systemd units run these)
-    oc.sh backup status [--json]             # how fresh each group is, the last failure, alarms, disk use
+    oc.sh backup init                        # once per machine: both roots and their markers, the staging folders
+    oc.sh backup run --tier 15m|1h|6h|daily [--library|--library-catch-up]   # one snapshot, then thinning
+    oc.sh backup library [--dry-run] [--weekly|--no-weekly]   # the day's credential-free set into the Library
+    oc.sh backup status [--json]             # how fresh each group and the Library are, failures, alarms, disk use
     oc.sh backup prune --dry-run|--apply     # what thinning keeps and removes, and why
     oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # into a new side folder, never in place
     oc.sh backup ack                         # clear a latched shrink or missing-source alarm, after checking
@@ -12,8 +13,17 @@
 Groups (config/backup.json): A small and critical files, whole every run; B OpenCode's database; C Claude
 transcripts and the host's run folders, whole in the daily base and only the files changed since that base every
 15 minutes; D History's database, only when it changed; every 6 hours E the usage database and F the Claude host
-database, each in its own folder with its own retention. A SQLite database is copied only by a one-step online
-backup into the staging folder on the Linux disk, checked with quick_check, then compressed into the snapshot.
+database; hourly G the Workflowy nodes cache; daily H the daemon's settings and pre-delete exports and I the
+rebuild facts (manifests, /etc pieces, repo-local files, uncommitted worktree patches); J the Claude Code binaries
+when their version changes. A group with a "folder" gets its own folder and retention. A SQLite database is copied
+only by a one-step online backup into the staging folder on the Linux disk, checked with quick_check, then
+compressed into the snapshot.
+
+The Library job (after the daily base) builds a daily set from the newest good local snapshots into
+E:\\WSL-Backup\\.staging-library, credential-free while library_credentials is "none" (credential files left out,
+OpenCode's credential tables emptied, every known secret value masked, then every byte searched for each value),
+and moves each folder into ManagerLibrary\\system-backup under a new name, never overwriting and never inside
+SyncBack's 08:45-09:15 window; weekly it adds the host database and the full transcripts.
 
 Deletes: thinning and the tool's own leftovers only, each through guarded_delete: inside a marked root,
 path-resolved, name-checked, and only flat folders of the tool's own files. Sources are only read.
@@ -22,8 +32,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import fcntl
 import fnmatch
+import glob
 import gzip
 import hashlib
 import io
@@ -47,22 +59,31 @@ HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE.parent / "config" / "backup.json"
 UNIT_SOURCE_DIR = HERE / "systemd"
 UNIT_DIR = Path("/etc/systemd/system")
-UNITS = ("wsl-backup-15m.service", "wsl-backup-15m.timer", "wsl-backup-6h.service", "wsl-backup-6h.timer",
-         "wsl-backup-daily.service", "wsl-backup-daily.timer")
-TIMERS = ("wsl-backup-15m.timer", "wsl-backup-6h.timer", "wsl-backup-daily.timer")
+UNITS = ("wsl-backup-15m.service", "wsl-backup-15m.timer", "wsl-backup-1h.service", "wsl-backup-1h.timer",
+         "wsl-backup-6h.service", "wsl-backup-6h.timer", "wsl-backup-daily.service", "wsl-backup-daily.timer")
+TIMERS = ("wsl-backup-15m.timer", "wsl-backup-1h.timer", "wsl-backup-6h.timer", "wsl-backup-daily.timer")
 
 MARKER = ".oc-backup-root.json"
 LOCAL_ID = "oc-backup:local"
 LIBRARY_ID = "oc-backup:library"
 STAGE_ID = "oc-backup:stage"
-TIERS = ("15m", "6h", "daily")  # the run kinds; thinning keeps any snapshot of another kind
-LADDER_TIERS = ("15m", "daily")  # A-D's folders, thinned by the ladder; 6h folders by their group's retention
+TIERS = ("15m", "1h", "6h", "daily")  # the run kinds; thinning keeps any snapshot of another kind
+LADDER_TIERS = ("15m", "daily")  # A-D's (and H, I's) folders, thinned by the ladder; own folders by their retention
+LONG_TIERS = ("1h", "6h", "daily", "library")  # holders whose displaced 15-minute runs are expected skips
 STAMP = "%Y%m%dT%H%MZ"
-# A 6-hour run writes one folder per group (…-6h-usage, …-6h-host), so each group keeps its own versions.
-SNAPSHOT_RE = re.compile(r"(\d{8}T\d{4}Z)-(15m|6h|daily|weekly)(?:-([a-z]+))?")
-TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|6h|daily|weekly)(?:-[a-z]+)?-(\d+)")
-SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-J](-\d{1,2})?\.tar\.gz|[A-J]\.sqlite3\.gz|[A-J]-manifest\.json\.gz")
+# A group with its own folder (…-6h-usage, …-6h-host, …-1h-nodes, …-daily-claude) keeps its own versions; the
+# Library holds …-library (the daily set), …-weekly-host, …-weekly-transcripts and …-exports folders.
+SNAPSHOT_RE = re.compile(r"(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|exports)(?:-([a-z]+))?")
+TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|exports)(?:-[a-z]+)?-(\d+)")
+SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-J](-\d{1,2})?\.tar\.gz|[A-J]\.sqlite3\.gz|[A-J]-manifest\.json\.gz"
+                              r"|[A-J]\.json\.gz")
 STAGE_FILE_RE = re.compile(r"[A-J]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
+LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
+LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
+EXPORT_FILE_RE = re.compile(r"\d{8}-\d{6}-[^/\x00]*\.json\.gz")  # a pre-delete export keeps the daemon's own name
+LIBRARY_STAGE_FILE_RE = re.compile(f"(?:{SNAPSHOT_FILE_RE.pattern})|(?:{EXPORT_FILE_RE.pattern})")
+LIBRARY_STAGE = ".staging-library"
+LIBRARY_FOLDERS = ("daily", "weekly", "exports")
 SQLITE_MAGIC = b"SQLite format 3\x00"
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 DRIVE_ROOT_RE = re.compile(r"/mnt/[A-Za-z]/?")
@@ -166,16 +187,27 @@ class Zone:
     file_re: re.Pattern | None = None
 
 
-def zones(cfg):
-    """The three places the tool deletes in: thinned snapshots, crashed runs' temporary folders, staging copies."""
+def zones(cfg, library=False):
+    """Where the tool deletes: thinned snapshots, crashed runs' temporary folders, staging copies, the Library's
+    staging folders; with library=True also the Library's daily and weekly sets (never its exports, never
+    anything outside system-backup's own daily and weekly folders)."""
     root = check_root(cfg["local_root"], LOCAL_ID, cfg)
     stage = check_root(stage_dir(cfg), STAGE_ID, cfg)
-    return {
+    out = {
         "snapshots": Zone("snapshots", root, LOCAL_ID, Path(os.path.realpath(root / "snapshots")), SNAPSHOT_RE,
                           "dir", SNAPSHOT_FILE_RE),
         "tmp": Zone("tmp", root, LOCAL_ID, Path(os.path.realpath(root / ".tmp")), TMP_RE, "dir", SNAPSHOT_FILE_RE),
         "stage": Zone("stage", stage, STAGE_ID, stage, STAGE_FILE_RE, "file"),
+        "library-stage": Zone("library-stage", root, LOCAL_ID, Path(os.path.realpath(root / LIBRARY_STAGE)), TMP_RE,
+                              "dir", LIBRARY_STAGE_FILE_RE),
     }
+    if library:
+        lib = check_root(cfg.get("library_root"), LIBRARY_ID, cfg)
+        out["library-daily"] = Zone("library-daily", lib, LIBRARY_ID, Path(os.path.realpath(lib / "daily")),
+                                    LIBRARY_DAILY_RE, "dir", SNAPSHOT_FILE_RE)
+        out["library-weekly"] = Zone("library-weekly", lib, LIBRARY_ID, Path(os.path.realpath(lib / "weekly")),
+                                     LIBRARY_WEEKLY_RE, "dir", SNAPSHOT_FILE_RE)
+    return out
 
 
 # @beacon[
@@ -216,7 +248,9 @@ def guarded_delete(path, zone, cfg):
     for entry in entries:
         if entry.is_symlink() or not entry.is_file(follow_symlinks=False) or not zone.file_re.fullmatch(entry.name):
             raise GuardError(f"refusing to delete {real}: it holds {entry.name!r}, which this tool never writes")
-    for entry in entries:
+    # The receipt goes last: a delete refused part-way (SyncBack holding a file open) leaves a folder that still
+    # names itself, so the next run retries it.
+    for entry in sorted(entries, key=lambda e: e.name == "receipt.json"):
         os.unlink(real / entry.name)
     os.rmdir(real)
     return True
@@ -502,7 +536,30 @@ def walk_tree(home, sources, exclude):
 
 def _file_member(rel, path, st):
     return {"t": "file", "rel": rel, "path": str(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
-            "mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid}
+            "mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid,
+            "inode": [st.st_dev, st.st_ino] if st.st_nlink > 1 else None}
+
+
+def _hardlinks(members):
+    """A file linked under two names (J: the Claude Code version and its known-good copy) is stored once; the second
+    name becomes a tar hard link to the first."""
+    seen, out = {}, []
+    for member in members:
+        key = tuple(member["inode"]) if member["t"] == "file" and member.get("inode") else None
+        if key and key in seen:
+            out.append({"t": "hardlink", "rel": member["rel"], "link": seen[key], "mode": member["mode"],
+                        "uid": member["uid"], "gid": member["gid"], "mtime_ns": member["mtime_ns"]})
+            continue
+        if key:
+            seen[key] = member["rel"]
+        out.append(member)
+    return out
+
+
+def tree_witness(cfg, gcfg):
+    """Every file's name, size and mtime under a tree group's sources: unchanged means nothing to copy (J)."""
+    listing = walk_tree(Path(gcfg.get("root") or cfg["home"]), gcfg["sources"], gcfg.get("exclude", []))
+    return sorted([rel, m["size"], m["mtime_ns"]] for rel, m in listing["files"].items())
 
 
 def _dir_member(rel, st):
@@ -570,8 +627,8 @@ def _pack_members(job):
                     info.type = tarfile.DIRTYPE
                     tar.addfile(info)
                     continue
-                if kind == "link":
-                    info.type = tarfile.SYMTYPE
+                if kind in ("link", "hardlink"):
+                    info.type = tarfile.SYMTYPE if kind == "link" else tarfile.LNKTYPE
                     info.linkname = member["link"]
                     tar.addfile(info)
                     continue
@@ -639,12 +696,12 @@ def _run_pack_jobs(jobs):
 #   id=backup@pack_tree_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one file-tree group (A whole; C whole in a base, else only files changed since its base, with a manifest saying where each file lives). Never follows a symlink; copies SQLite files found in the tree by online backup and skips their -wal/-shm; JSON rewritten whole (~/.claude.json) must parse, else one retry, else the last good copy.,
+#   comment=Packs one file-tree group (A and H whole; J whole when its version changed; C whole in a base, else only files changed since its base, with a manifest saying where each file lives); sources are relative to the home or to the group's own root (H: the daemon's Windows folder). Never follows a symlink; a file linked under two names is stored once; copies SQLite files found in the tree by online backup and skips their -wal/-shm; JSON rewritten whole (~/.claude.json) must parse, else one retry, else the last good copy.,
 # ]
 def pack_tree_group(cfg, name, gcfg, tmpdir, zones_, prev, base, snapshot):
     """Pack one tree group into tmpdir; return its receipt entry."""
     started = time.monotonic()
-    home = Path(cfg["home"])
+    home = Path(gcfg.get("root") or cfg["home"])
     listing = walk_tree(home, gcfg["sources"], gcfg.get("exclude", []))
     result = {"status": "ok", "title": gcfg.get("title", ""), "sources": gcfg["sources"], "warnings": [],
               "items": {}}
@@ -707,6 +764,11 @@ def pack_tree_group(cfg, name, gcfg, tmpdir, zones_, prev, base, snapshot):
     if not full:
         members = [m for m in members if m["t"] != "dir"]
     shard_count = gcfg.get("full_shards", 1) if full else 1
+    if shard_count == 1:
+        members = _hardlinks(members)
+    if gcfg.get("only_when_changed"):
+        result["witness"] = sorted([rel, m["size"], m["mtime_ns"]] for rel, m in files.items())
+        result["held_in"] = snapshot
     buckets = _shards(members, shard_count) or [[]]
     names = [f"{name}.tar.gz"] if len(buckets) == 1 else [f"{name}-{i}.tar.gz" for i in range(len(buckets))]
     jobs = [(str(tmpdir / file_name), gcfg.get("level", 6), bucket) for file_name, bucket in zip(names, buckets)]
@@ -843,6 +905,196 @@ def pack_sqlite_group(cfg, name, gcfg, tmpdir, zones_, prev, tier, snapshot, sna
     return result
 
 
+def _gzip_bytes(data, target, level):
+    """Compress bytes already in memory into a new file (never overwritten), fsynced; its size and checksum."""
+    with open(target, "xb") as raw:
+        writer = _HashWriter(raw)
+        with gzip.GzipFile(fileobj=writer, mode="wb", compresslevel=level, mtime=0) as packed:
+            view = memoryview(data)
+            for offset in range(0, len(data), 1 << 20):
+                packed.write(view[offset:offset + (1 << 20)])
+        raw.flush()
+        os.fsync(raw.fileno())
+    return {"file": Path(target).name, "bytes": writer.bytes, "sha256": writer.sha.hexdigest()}
+
+
+def windows_to_wsl(path):
+    """C:\\Users\\… → /mnt/c/Users/…; a POSIX path is returned as it is."""
+    match = re.fullmatch(r"([A-Za-z]):[\\/](.*)", str(path))
+    return f"/mnt/{match[1].lower()}/{match[2].replace(chr(92), '/')}" if match else str(path)
+
+
+def _nodes_snapshot(folder):
+    """The nodes-cache snapshot the daemon's coherence manifest names: (path, manifest) or (None, why).
+
+    Only cartographer_jobs/.coherence/*/manifest.json is globbed: cartographer_jobs itself (62,000 job records) is
+    never listed."""
+    manifests = []
+    for path in glob.glob(str(Path(folder) / "cartographer_jobs" / ".coherence" / "*" / "manifest.json")):
+        data = read_json(path)
+        if isinstance(data, dict) and data.get("base_snapshot_path"):
+            manifests.append((str(data.get("updated_at") or ""), path, data))
+    if not manifests:
+        return None, "no coherence manifest names a nodes-cache snapshot"
+    _, path, data = max(manifests)
+    return Path(windows_to_wsl(data["base_snapshot_path"])), path
+
+
+# @beacon[
+#   id=backup@pack_nodes_group,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Group G, hourly: copies the Workflowy nodes-cache snapshot the daemon's coherence manifest names (its Windows path translated), read whole, size-checked and parsed as JSON, then gzipped into G.json.gz. The daemon keeps only a few snapshots minutes apart: a vanished or half-read one re-reads the manifest once and retries, else the run skips G with a warning (twice in a row is a failure). Never writes in the daemon's folder.,
+# ]
+def pack_nodes_group(cfg, name, gcfg, tmpdir):
+    """Copy the named nodes-cache snapshot into tmpdir as G.json.gz; return its receipt entry."""
+    started = time.monotonic()
+    result = {"status": "ok", "title": gcfg.get("title", ""), "attempts": []}
+    for attempt in range(2):
+        source, manifest = _nodes_snapshot(gcfg["root"])
+        if source is None:
+            result["attempts"].append(manifest)
+            continue
+        try:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                data = handle.read()
+            if len(data) != size:
+                raise SnapshotError(f"read {len(data)} of {size} bytes")
+            parsed = json.loads(data)
+        except (OSError, ValueError, SnapshotError) as error:
+            result["attempts"].append(f"{source.name}: {type(error).__name__}: {error}"[:300])
+            continue
+        nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+        del parsed
+        result.update(source=str(source), source_name=source.name, manifest=manifest, bytes=len(data),
+                      nodes=len(nodes) if isinstance(nodes, list) else None, measure={"bytes": len(data)},
+                      packed=[_gzip_bytes(data, tmpdir / f"{name}.json.gz", gcfg.get("level", 6))])
+        result["seconds"] = round(time.monotonic() - started, 2)
+        return result
+    result.update(status="skipped", error="the nodes-cache snapshot vanished or could not be read twice: "
+                  + "; ".join(result["attempts"])[:300], seconds=round(time.monotonic() - started, 2))
+    return result
+
+
+def _sudo_read(path):
+    """Read one root-only file through the narrow sudo rule (sudo -n /usr/bin/cat PATH, exactly as it names it)."""
+    done = subprocess.run(["sudo", "-n", "/usr/bin/cat", str(path)], capture_output=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    if done.returncode != 0:
+        raise OSError(f"sudo -n /usr/bin/cat {path}: {done.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    return done.stdout
+
+
+def _bytes_member(rel, data, mode=0o600, mtime=None, uid=None, gid=None):
+    return {"t": "bytes", "rel": rel, "data": data, "size": len(data), "mode": mode,
+            "mtime_ns": int((mtime if mtime is not None else time.time()) * 1e9),
+            "uid": os.getuid() if uid is None else uid, "gid": os.getgid() if gid is None else gid}
+
+
+def _run_capture(argv, env, cwd, timeout):
+    """Run one read-only command; its output and exit code as text (never raises)."""
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=timeout, env=env, cwd=cwd, stdin=subprocess.DEVNULL)
+        return done.returncode, done.stdout, done.stderr
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, b"", f"{type(error).__name__}: {error}".encode()
+
+
+# @beacon[
+#   id=backup@pack_rebuild_group,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Group I, daily: the facts a rebuild needs, as one tar of small text files: each manifest command's output (versions of OpenCode by --version only, Claude Code, uv, Node and the npm globals; dpkg and apt-manual lists; unit files), each /etc piece (root-only ones through the narrow sudo rule), the repositories' ignored local files, and every named home checkout's HEAD, status and uncommitted diff (git --no-optional-locks, so nothing is written) plus small untracked files. Absolute paths and a timeout on every command; a piece that fails is a recorded item, never a silent gap.,
+# ]
+def pack_rebuild_group(cfg, name, gcfg, tmpdir):
+    """Write I.tar.gz of manifests, /etc pieces, repo-local files and checkout patches; return its receipt entry."""
+    started = time.monotonic()
+    home = cfg["home"]
+    expand = lambda text: str(text).replace("~", home, 1) if str(text).startswith("~") else str(text)
+    env = {"HOME": home, "LANG": "C.UTF-8", "PATH": ":".join(expand(p) for p in gcfg.get("path", ["/usr/bin", "/bin"]))}
+    timeout = gcfg.get("command_timeout", 120)
+    members, items, notes = [], {}, []
+    for key, argv in (gcfg.get("commands") or {}).items():
+        argv = [expand(a) for a in argv]
+        code, out, err = _run_capture(argv, env, home, timeout)
+        members.append(_bytes_member(f"manifests/{key}.txt", f"$ {' '.join(argv)}\n# exit {code}\n".encode() + out +
+                                     (b"\n# stderr\n" + err if err else b"")))
+        items[f"{name}:manifest:{key}"] = "ok" if code == 0 else "failed"
+    for path in gcfg.get("etc") or []:
+        key = f"{name}:{path}"
+        try:
+            st = os.stat(path)
+            data = Path(path).read_bytes() if os.access(path, os.R_OK) else _sudo_read(path)
+            members.append(_bytes_member(path.lstrip("/"), data, st.st_mode & 0o7777, st.st_mtime, st.st_uid, st.st_gid))
+            items[key] = "ok"
+        except FileNotFoundError:
+            notes.append(f"{path} is absent")
+        except OSError as error:
+            items[key] = "failed"
+            notes.append(f"{path}: {error}"[:300])
+    for path in gcfg.get("repo_local") or []:
+        parts = Path(path).parts
+        rel = "/".join(parts[parts.index("__repos") + 1:]) if "__repos" in parts else Path(path).name
+        try:
+            st = os.stat(path)
+            members.append(_bytes_member(f"repo-local/{rel}", Path(path).read_bytes(), st.st_mode & 0o7777, st.st_mtime))
+        except FileNotFoundError:
+            notes.append(f"{path} is absent")
+        except OSError as error:
+            items[f"{name}:{path}"] = "failed"
+            notes.append(f"{path}: {error}"[:300])
+    checkouts = []
+    for pattern in gcfg.get("checkouts") or []:
+        checkouts += sorted(glob.glob(str(Path(home) / pattern)))  # a plain listing of one named folder, never a walk
+    git = ["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    untracked_max = int(gcfg.get("untracked_max_bytes", 1 << 20))
+    for folder in checkouts:
+        label = os.path.relpath(folder, home)
+        if not os.path.exists(os.path.join(folder, ".git")):
+            notes.append(f"{label}: not a git checkout, skipped")
+            continue
+        run = lambda *args: _run_capture([*git, "-C", folder, *args], env, folder, timeout)
+        code_h, head, _ = run("rev-parse", "HEAD")
+        _, branch, _ = run("rev-parse", "--abbrev-ref", "HEAD")
+        code_s, status_out, status_err = run("status", "--porcelain=v1", "--branch")
+        code_d, diff, diff_err = run("diff", "HEAD", "--binary")
+        code_u, untracked, _ = run("ls-files", "--others", "--exclude-standard", "-z")
+        if None in (code_h, code_s, code_d, code_u) or code_s or code_d:
+            items[f"{name}:checkout:{label}"] = "failed"
+            notes.append(f"{label}: git failed: {(status_err or diff_err).decode('utf-8', 'replace')[:200]}")
+            continue
+        items[f"{name}:checkout:{label}"] = "ok"
+        members.append(_bytes_member(f"checkouts/{label}/HEAD.txt", head + branch))
+        members.append(_bytes_member(f"checkouts/{label}/status.txt", status_out))
+        if diff:
+            members.append(_bytes_member(f"checkouts/{label}/diff.patch", diff))
+        for rel in [r for r in untracked.decode("utf-8", "surrogateescape").split("\0") if r]:
+            path = os.path.join(folder, rel)
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > untracked_max:
+                    notes.append(f"{label}/{rel}: untracked, {st.st_size} bytes, not copied (over {untracked_max})")
+                    continue
+                members.append(_bytes_member(f"checkouts/{label}/untracked/{rel}", Path(path).read_bytes(),
+                                             st.st_mode & 0o7777, st.st_mtime))
+            except OSError as error:
+                notes.append(f"{label}/{rel}: {error}"[:200])
+    members.append(_bytes_member("index.json", json.dumps({"group": name, "items": items, "notes": notes,
+                                                           "checkouts": [os.path.relpath(f, home) for f in checkouts]},
+                                                          indent=1).encode()))
+    pack = _pack_members((str(tmpdir / f"{name}.tar.gz"), gcfg.get("level", 6), members))
+    result = {"status": "ok", "title": gcfg.get("title", ""), "items": items, "notes": notes[:50],
+              "packed": [{"file": pack["file"], "bytes": pack["bytes"], "sha256": pack["sha256"]}],
+              "files": pack["files"], "bytes": pack["raw_bytes"], "checkouts": len(checkouts),
+              "measure": {"bytes": pack["raw_bytes"]},  # checkouts come and go: no file-count shrink rule here
+              "seconds": round(time.monotonic() - started, 2)}
+    return result
+
+
 # ---------------------------------------------------------------- snapshots, alarms and thinning
 
 def list_snapshots(root):
@@ -929,35 +1181,37 @@ def _bucket_firsts(snaps, key):
 #   id=backup@plan_thinning,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Guard 4, the ladder (8 · 12 · 8 · 14 · 8 · 12) for A-D's folders, and each 6-hour group's own retention (E 4 six-hourly + 7 daily; F 4 + 7 + 4 weekly): keeps the newest runs, the first run of each hour, six-hour block, day, week (from Sunday) and month, plus every snapshot a kept one depends on; never removes from a tier that holds no more than its count, never an unknown kind or folder, never more than a set number per run.,
+#   comment=Guard 4, the ladder (8 · 12 · 8 · 14 · 8 · 12) for the shared folders (A-D every 15 minutes; H and I in the daily base), and each own-folder group's retention (E 4 six-hourly + 7 daily; F 4 + 7 + 4 weekly; G 24 hourly + 14 daily + 8 weekly; J the newest 2): keeps the newest runs, the first run of each hour, six-hour block, day, week (from Sunday) and month, plus every snapshot a kept one depends on; never removes from a tier that holds no more than its count, never an unknown kind or folder, never more than a set number per run.,
 # ]
 def plan_thinning(snaps, cfg, tz=None):
     """Decide which snapshots stay (with every reason) and which go, oldest first, capped per run."""
     tz = tz or datetime.now().astimezone().tzinfo
     ladder = cfg.get("ladder", {})
     keep = {}
-    retained = {g["folder"]: (name, g["retention"]) for name, g in (cfg.get("groups") or {}).items()
+    retained = {g["folder"]: (name, g["retention"], group_tiers(g)) for name, g in (cfg.get("groups") or {}).items()
                 if g.get("retention") and g.get("folder")}
+    words = {"6h": "6-hourly", "1h": "hourly", "daily": "copy"}
 
     def mark(snap, why):
         keep.setdefault(snap["name"], []).append(why)
 
     for snap in snaps:
-        if snap.get("label") is not None and (snap["tier"] != "6h" or snap.get("label") not in retained):
+        label = snap.get("label")
+        if label is not None and (label not in retained or snap["tier"] not in retained[label][2]):
             mark(snap, f"folder {snap['name']} has no retention here: kept")
-        elif snap.get("label") is None and snap["tier"] not in LADDER_TIERS:
+        elif label is None and snap["tier"] not in LADDER_TIERS:
             mark(snap, f"kind {snap['tier']} is not thinned here")
         elif not snap["receipt"]:
             mark(snap, "its receipt is unreadable: kept")
     local = lambda s: s["at"].astimezone(tz)
     week = lambda s: local(s).date() - timedelta(days=(local(s).weekday() + 1) % 7)
-    for label, (group, rules) in retained.items():
+    for label, (group, rules, tiers) in retained.items():
         # Only folders holding a good copy count toward the retention; a failed run's folder can go.
-        own = [s for s in snaps if s.get("label") == label and s["tier"] == "6h" and
+        own = [s for s in snaps if s.get("label") == label and s["tier"] in tiers and
                (((s["receipt"] or {}).get("groups") or {}).get(group) or {}).get("status") == "ok"]
-        newest = int(rules.get("6h", 4))
+        newest = int(rules.get("newest", rules.get(tiers[0], 4)))
         for snap in own[-newest:]:
-            mark(snap, f"{group} 6-hourly: among the newest {newest}")
+            mark(snap, f"{group} {words.get(tiers[0], tiers[0])}: among the newest {newest}")
         if rules.get("daily"):
             for snap in _bucket_firsts(own, lambda s: local(s).date())[-int(rules["daily"]):]:
                 mark(snap, f"{group} daily: first of {local(snap):%a %d %b}")
@@ -1052,15 +1306,17 @@ def run_lock(cfg, wait_seconds, tier):
         os.close(fd)
 
 
-def record_run(root, entry, outcome_receipt=None):
-    """receipts/: last-run, last-success or last-failure, and one line in runs.jsonl (rotated at 512 KB)."""
+def record_run(root, entry, prefix=""):
+    """receipts/: last-run, last-success or last-failure, and one line in runs.jsonl (rotated at 512 KB).
+
+    The Library job keeps its own (prefix "library-"): library-last-run.json and so on."""
     folder = Path(root) / "receipts"
     folder.mkdir(exist_ok=True)
-    write_json_atomic(folder / "last-run.json", entry)
+    write_json_atomic(folder / f"{prefix}last-run.json", entry)
     if entry.get("outcome") == "ok":
-        write_json_atomic(folder / "last-success.json", entry)
+        write_json_atomic(folder / f"{prefix}last-success.json", entry)
     elif entry.get("outcome") in ("failed", "alarm"):
-        write_json_atomic(folder / "last-failure.json", entry)
+        write_json_atomic(folder / f"{prefix}last-failure.json", entry)
     log = folder / "runs.jsonl"
     try:
         if log.stat().st_size > 512 * 1024:
@@ -1098,7 +1354,7 @@ def _tool_commit():
 def _cleanup_leftovers(cfg, zones_):
     """Under the lock no other run is working: remove crashed runs' temporary folders and staging copies."""
     removed, problems = [], []
-    for zone_name in ("tmp", "stage"):
+    for zone_name in ("tmp", "stage", "library-stage"):
         zone = zones_[zone_name]
         try:
             entries = list(os.scandir(zone.container))
@@ -1118,10 +1374,10 @@ def _cleanup_leftovers(cfg, zones_):
 #   id=backup@run_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (a 15-minute run displaced by a 6-hour or daily run is an expected, recorded skip, failed only past that holder's limit; 6h and daily wait), marks the run in receipts/current-run.json, packs this tier's groups into one folder (a 6-hour run: one folder per group), writes each receipt, renames it into snapshots/, latches shrink alarms, and thins only after a clean run; one journal line; exits 0 ok or skipped, 1 failed, 3 alarm.,
+#   comment=oc.sh backup run: checks both markers, takes the single-flight lock (a 15-minute run displaced by an hourly, 6-hour, daily or Library run is an expected, recorded skip, failed only past that holder's limit; 1h, 6h and daily wait), marks the run in receipts/current-run.json, packs this tier's groups into one shared folder plus one folder per own-folder group (E, F, G, and J only when its version changed), writes each receipt, renames it into snapshots/, latches shrink alarms, and thins only after a clean run; with --library (the daily unit) or --library-catch-up (the hourly unit, only when today's Library set is missing) the Library job follows under the same lock; one journal line each; exits 0 ok or skipped, 1 failed, 3 alarm.,
 # ]
-def run_snapshot(cfg, tier, now=None):
-    """One snapshot of this tier's groups, then thinning; returns (exit code, run record)."""
+def run_snapshot(cfg, tier, now=None, library=None):
+    """One snapshot of this tier's groups, then thinning (then the Library job); returns (exit code, run record)."""
     started = now or utc_now()
     clock = time.monotonic()
     name = f"{started.strftime(STAMP)}-{tier}"
@@ -1133,37 +1389,28 @@ def run_snapshot(cfg, tier, now=None):
         print(f"wsl-backup {tier} {name} FAILED: {error}")
         return EXIT_FAILED, entry
     root = zones_["snapshots"].root
-    wait = cfg.get("daily_lock_wait_seconds", 900) if tier in ("daily", "6h") else 0
+    wait = cfg.get("daily_lock_wait_seconds", 900) if tier in ("daily", "6h", "1h") else 0
     with run_lock(cfg, wait, tier) as lock:
         if lock["busy"]:
-            holder = lock.get("holder") or {}
-            held = None
-            with contextlib.suppress(ValueError, TypeError, KeyError):
-                held = (utc_now() - datetime.strptime(holder["started_at"], "%Y-%m-%dT%H:%M:%SZ")
-                        .replace(tzinfo=timezone.utc)).total_seconds() / 60
-            limit = _busy_limit(cfg, holder.get("tier"))
-            too_long = held is not None and held > limit
-            # A 15-minute run that lands inside a 6-hour (or daily) run is the plan's skipped slot, not a fault.
-            expected = not too_long and holder.get("tier") in ("6h", "daily")
-            reason = (f"another run (pid {holder.get('pid')}, {holder.get('tier')}) has held the lock for "
-                      f"{held or 0:.0f} min (limit {limit:.0f})" if too_long else
-                      f"expected: the {holder.get('tier')} run (started {holder.get('started_at')}) holds the lock"
-                      if expected else f"another run ({holder.get('tier')}) is in progress")
-            entry.update(outcome="failed" if too_long else "skipped", expected=expected, reason=reason,
-                         finished_at=iso(utc_now()), holder=holder, error=reason if too_long else None)
-            record_run(root, entry)
-            print(f"wsl-backup {tier} {name} {'FAILED' if too_long else 'skipped'}: {reason}")
-            return (EXIT_FAILED if too_long else 0), entry
+            return _busy_skip(cfg, lock, entry, root, f"wsl-backup {tier} {name}")
         write_json_atomic(root / "receipts" / "current-run.json",
                           {"state": "running", "tier": tier, "started_at": iso(started), "pid": os.getpid()})
         try:
-            return _run_locked(cfg, tier, name, started, clock, entry, zones_, root)
-        except Exception as error:  # noqa: BLE001 - a crashed run still leaves its receipt and a journal line
-            entry.update(outcome="failed", error=f"{type(error).__name__}: {error}"[:400], finished_at=iso(utc_now()))
-            with contextlib.suppress(OSError):
-                record_run(root, entry)
-            print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
-            return EXIT_FAILED, entry
+            try:
+                code, entry = _run_locked(cfg, tier, name, started, clock, entry, zones_, root)
+            except Exception as error:  # noqa: BLE001 - a crashed run still leaves its receipt and a journal line
+                entry.update(outcome="failed", error=f"{type(error).__name__}: {error}"[:400],
+                             finished_at=iso(utc_now()))
+                with contextlib.suppress(OSError):
+                    record_run(root, entry)
+                print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
+                code = EXIT_FAILED
+            if library:
+                lib_code, lib_entry = _library_guarded(cfg, root, now=now, catch_up=library == "catch-up")
+                if lib_entry is not None:
+                    entry["library"] = {k: lib_entry.get(k) for k in ("set", "outcome", "reason", "error")}
+                code = code or lib_code
+            return code, entry
         finally:
             with contextlib.suppress(OSError):
                 write_json_atomic(root / "receipts" / "current-run.json",
@@ -1171,15 +1418,62 @@ def run_snapshot(cfg, tier, now=None):
                                    "finished_at": iso(utc_now()), "pid": os.getpid()})
 
 
+def _busy_skip(cfg, lock, entry, root, title, prefix=""):
+    """Another run holds the lock: an expected skip inside a long run's limit, a failure past it."""
+    holder = lock.get("holder") or {}
+    held = None
+    with contextlib.suppress(ValueError, TypeError, KeyError):
+        held = (utc_now() - datetime.strptime(holder["started_at"], "%Y-%m-%dT%H:%M:%SZ")
+                .replace(tzinfo=timezone.utc)).total_seconds() / 60
+    limit = _busy_limit(cfg, holder.get("tier"))
+    too_long = held is not None and held > limit
+    # A 15-minute run that lands inside a 6-hour (or daily, hourly, Library) run is the plan's skipped slot.
+    expected = not too_long and holder.get("tier") in LONG_TIERS
+    reason = (f"another run (pid {holder.get('pid')}, {holder.get('tier')}) has held the lock for "
+              f"{held or 0:.0f} min (limit {limit:.0f})" if too_long else
+              f"expected: the {holder.get('tier')} run (started {holder.get('started_at')}) holds the lock"
+              if expected else f"another run ({holder.get('tier')}) is in progress")
+    entry.update(outcome="failed" if too_long else "skipped", expected=expected, reason=reason,
+                 finished_at=iso(utc_now()), holder=holder, error=reason if too_long else None)
+    record_run(root, entry, prefix)
+    print(f"{title} {'FAILED' if too_long else 'skipped'}: {reason}")
+    return (EXIT_FAILED if too_long else 0), entry
+
+
+def _unchanged_copy(cfg, group, gcfg, previous, snapshots_dir):
+    """J: when its files are exactly those of its newest good copy, that copy's record (else None)."""
+    earlier = (previous.get("groups") or {}).get(group) or {}
+    holder = earlier.get("held_in") or earlier.get("copy_in")
+    if earlier.get("status") != "ok" or not holder or not (snapshots_dir / holder).is_dir():
+        return None
+    witness = tree_witness(cfg, gcfg)
+    if witness != earlier.get("witness"):
+        return None
+    return {"status": "ok", "title": gcfg.get("title", ""), "mode": "unchanged", "copy_in": holder,
+            "witness": witness, "files": earlier.get("files"), "bytes": earlier.get("bytes"),
+            "measure": earlier.get("measure")}
+
+
 def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
     cleaned, problems = _cleanup_leftovers(cfg, zones_)
     snaps = list_snapshots(root)
     previous = previous_by_group(snaps)  # each group against its own last copy
     selected = [(g, gcfg) for g, gcfg in cfg["groups"].items() if tier in group_tiers(gcfg)]
-    if tier == "6h":  # one folder per group, so each keeps its own retention
-        units = [(f"{name}-{gcfg['folder']}", [(g, gcfg)]) for g, gcfg in selected]
-    else:
-        units = [(name, selected)] if selected else []
+    # Groups without a folder share the tier's folder; a group with one gets its own, so it keeps its own
+    # retention (E, F every 6 hours; G hourly; J only when the Claude Code version changed).
+    shared = [(g, gcfg) for g, gcfg in selected if not gcfg.get("folder")]
+    unchanged = {}
+    own = []
+    for g, gcfg in selected:
+        if not gcfg.get("folder"):
+            continue
+        if gcfg.get("only_when_changed") and gcfg["kind"] == "tree":
+            same = _unchanged_copy(cfg, g, gcfg, previous, zones_["snapshots"].container)
+            if same:
+                unchanged[g] = same
+                continue
+        own.append((f"{name}-{gcfg['folder']}", [(g, gcfg)]))
+    units = ([(name, shared)] if shared else []) + own
     taken = [unit for unit, _ in units if (zones_["snapshots"].container / unit).exists()]
     if not units or taken:
         entry.update(outcome="failed", finished_at=iso(utc_now()),
@@ -1197,7 +1491,7 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
     failures, warnings, alarms, lines, names, latched = [], [], [], {}, [], None
     for unit, groups in units:
         receipt, unit_failures, unit_warnings = _pack_unit(cfg, tier, unit, groups, started, clock, zones_,
-                                                           previous, base)
+                                                           previous, base, unchanged if unit == name else None)
         failures += unit_failures
         warnings += unit_warnings
         alarms += receipt["alarms"]
@@ -1232,10 +1526,12 @@ def _run_locked(cfg, tier, name, started, clock, entry, zones_, root):
     return (EXIT_ALARM if latched else EXIT_FAILED if failures else 0), entry
 
 
-def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base):
+def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base, unchanged=None):
     """Pack one snapshot folder's groups into a temporary folder, write its receipt, rename it into snapshots/.
 
-    Returns the receipt, the failures (an item not ok twice in a row, §5.3) and the warnings (not ok once)."""
+    unchanged: own-folder groups found unchanged (J), recorded in this shared folder's receipt (copy_in names
+    their folder, which is no dependency: J's own retention keeps it). Returns the receipt, the failures (an item
+    not ok twice in a row, §5.3) and the warnings (not ok once; G's vanished snapshot is "skipped")."""
     tmpdir = zones_["tmp"].container / f".tmp-{unit}-{os.getpid()}"
     final = zones_["snapshots"].container / unit
     tmpdir.mkdir()
@@ -1245,6 +1541,10 @@ def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base):
         try:
             if gcfg["kind"] == "tree":
                 result = pack_tree_group(cfg, group_name, gcfg, tmpdir, zones_, previous, base, unit)
+            elif gcfg["kind"] == "nodes":
+                result = pack_nodes_group(cfg, group_name, gcfg, tmpdir)
+            elif gcfg["kind"] == "rebuild":
+                result = pack_rebuild_group(cfg, group_name, gcfg, tmpdir)
             else:
                 result = pack_sqlite_group(cfg, group_name, gcfg, tmpdir, zones_, previous, tier, unit,
                                            zones_["snapshots"].container)
@@ -1254,18 +1554,19 @@ def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base):
             if isinstance(error, NoRoomError):
                 result["no_room"] = True
         receipt["groups"][group_name] = result
+    receipt["groups"].update(unchanged or {})
     receipt["depends_on"] = sorted(
         {g.get("base") for g in receipt["groups"].values() if g.get("base") and g["base"] != unit} |
         {g.get("held_in") for g in receipt["groups"].values() if g.get("held_in") and g["held_in"] != unit})
     items = {}
     for group_name, group in receipt["groups"].items():
-        items[group_name] = "ok" if group.get("status") == "ok" else "failed"
+        items[group_name] = "ok" if group.get("status") == "ok" else group.get("status") or "failed"
         items.update(group.get("items") or {})
     receipt["items"] = items
     prev_items = previous.get("items") or {}
     errors = {g: r.get("error") for g, r in receipt["groups"].items() if r.get("status") != "ok"}
     failures, warnings = [], []
-    nothing = all(r.get("status") != "ok" for r in receipt["groups"].values())
+    nothing = all(r.get("status") == "failed" for r in receipt["groups"].values())
     for key, value in items.items():
         if value == "ok":
             continue
@@ -1292,13 +1593,1085 @@ def _pack_unit(cfg, tier, unit, groups, started, clock, zones_, previous, base):
 
 def _group_line(result):
     if result.get("status") != "ok":
-        return f"FAILED ({(result.get('error') or '')[:80]})"
+        return f"{(result.get('status') or 'failed').upper()} ({(result.get('error') or '')[:80]})"
     packed = sum(p["bytes"] for p in result.get("packed") or [])
     if result.get("mode") == "unchanged":
-        return f"unchanged (in {result.get('held_in')})"
+        return f"unchanged (in {result.get('held_in') or result.get('copy_in')})"
     if result.get("mode") == "delta":
         return f"delta {result.get('files')} files {_mb(packed)} of {result.get('tree_files')}"
     return f"{result['files']} files {_mb(packed)}" if "files" in result else _mb(packed)
+
+
+# ---------------------------------------------------------------- the Library: credential-free daily and weekly sets
+
+SECRET_KEY_RE = re.compile(r"(?i)(token|secret|password|passwd|api_?key|apikey|private_?key|login|controlkey|"
+                           r"runtimekey|authorization|cookie|^access$|^refresh$|^key$)$")
+TEXT_SECRET_RE = re.compile(rb"(?im)^[ \t]*[\w.-]*(?:token|secret|password|api_?key)[ \t]*[:=][ \t]*['\"]?"
+                            rb"([^\s'\"]{16,})")
+PEM_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(.*?)-----END", re.S)
+MIN_SECRET = 16
+REDACTED = b"<redacted:oc-backup>"
+MINE_JSON_MAX = 4 << 20
+
+
+def _local_now():
+    return datetime.now().astimezone()
+
+
+def _json_leaves(obj, path=()):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield from _json_leaves(value, path + (str(key),))
+    elif isinstance(obj, list):
+        for index, value in enumerate(obj):
+            yield from _json_leaves(value, path + (str(index),))
+    else:
+        yield path, obj
+
+
+class SecretSet:
+    """Known secret values, held in memory only (never written anywhere): each with a label naming its source."""
+
+    def __init__(self):
+        self.values = {}
+
+    def add(self, value, label):
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        if not isinstance(value, bytes):
+            return
+        value = value.strip()
+        if len(value) < MIN_SECRET:
+            return
+        self.values.setdefault(value, label)
+        for scheme in (b"Bearer ", b"Basic ", b"bearer "):
+            if value.startswith(scheme):
+                self.add(value[len(scheme):], label)
+
+    def mine(self, data, label, raw=False):
+        """A raw token file whole; JSON leaves under secret-named keys; `key: value` lines; a PEM key's body."""
+        if raw:
+            self.add(data, label)
+            return
+        try:
+            obj = json.loads(data)
+        except (ValueError, UnicodeDecodeError):
+            obj = None
+        if isinstance(obj, (dict, list)):
+            for path, value in _json_leaves(obj):
+                if path and isinstance(value, str) and SECRET_KEY_RE.search(path[-1]):
+                    self.add(value, f"{label}:{path[-1]}")
+            return
+        for match in TEXT_SECRET_RE.finditer(data):
+            self.add(match[1], f"{label}:line")
+        for match in PEM_RE.finditer(data):
+            lines = [line.strip() for line in match[1].splitlines() if len(line.strip()) >= MIN_SECRET]
+            for line in lines[:1] + lines[len(lines) // 2:len(lines) // 2 + 1] + lines[-1:]:
+                self.add(line, f"{label}:private-key")
+
+    def needles(self):
+        return sorted(self.values.items(), key=lambda item: -len(item[0]))  # longest first
+
+    def by_source(self):
+        out = {}
+        for label in self.values.values():
+            source = label.split(":")[0] + ":" + label.split(":")[1] if label.count(":") else label
+            out[source] = out.get(source, 0) + 1
+        return out
+
+
+def _scrub(data, needles, mask=True):
+    """Count every known value in data, and (mask) overwrite each with a same-length marker: sizes and offsets
+    stay, so a SQLite file inside a tree stays well formed."""
+    counts = {}
+    for needle, label in needles:
+        found = data.count(needle)
+        if found:
+            counts[label] = counts.get(label, 0) + found
+            if mask:
+                data = data.replace(needle, (REDACTED + b"#" * len(needle))[:len(needle)])
+    return data, counts
+
+
+def _add_counts(total, more):
+    for label, count in (more or {}).items():
+        total[label] = total.get(label, 0) + count
+    return total
+
+
+def _count_chunk(buf, tail, needles):
+    """Matches in buf (tail + new bytes) not already counted in the tail, which ended the previous buffer."""
+    counts = {}
+    for needle, label in needles:
+        found = buf.count(needle) - (tail.count(needle) if tail else 0)
+        if found > 0:
+            counts[label] = counts.get(label, 0) + found
+    return counts
+
+
+def _scan_stream(chunks, needles):
+    counts, tail = {}, b""
+    keep = max((len(n) for n, _ in needles), default=1) - 1
+    for chunk in chunks:
+        buf = tail + chunk
+        _add_counts(counts, _count_chunk(buf, tail, needles))
+        tail = buf[-keep:] if keep else b""
+    return counts
+
+
+def _gz_chunks(path, size=16 << 20):
+    with gzip.open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(size), b""):
+            yield block
+
+
+def _scan_gz_job(job):
+    path, needles = job
+    return str(path), _scan_stream(_gz_chunks(path), needles)
+
+
+def _scan_range_job(job):
+    path, start, end, needles = job
+    keep = max((len(n) for n, _ in needles), default=1) - 1
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        buf = handle.read(end - start + keep)
+    counts = {}
+    for needle, label in needles:  # a match starting in [start, end) belongs here; the overhang to the next range
+        found = buf.count(needle) - buf[end - start:].count(needle)
+        if found > 0:
+            counts[label] = counts.get(label, 0) + found
+    return counts
+
+
+def _pool(workers):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    return ProcessPoolExecutor(max_workers=max(1, workers), mp_context=multiprocessing.get_context("fork"))
+
+
+def scan_files(paths, needles, workers=8, gz=True):
+    """Every byte of each file (decompressed when gz) searched for every known value: {file name: {label: n}}."""
+    if not needles or not paths:
+        return {Path(p).name: {} for p in paths}
+    if gz:
+        with _pool(min(workers, len(paths))) as pool:
+            return {Path(p).name: c for p, c in pool.map(_scan_gz_job, [(str(p), needles) for p in paths])}
+    out = {}
+    chunk = 64 << 20
+    for path in paths:
+        size = os.path.getsize(path)
+        jobs = [(str(path), offset, min(offset + chunk, size), needles) for offset in range(0, size, chunk)] or []
+        counts = {}
+        with _pool(workers) as pool:
+            for part in pool.map(_scan_range_job, jobs):
+                _add_counts(counts, part)
+        out[Path(path).name] = counts
+    return out
+
+
+def _sqlite_scan_job(job):
+    path, table, columns, lo, hi, needles = job
+    con = sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
+    con.text_factory = bytes
+    counts, batch, size = {}, [], 0
+    cols = ", ".join(f'"{c}"' for c in columns)
+    sql = f'SELECT {cols} FROM "{table}"' + (" WHERE rowid BETWEEN ? AND ?" if lo is not None else "")
+    try:
+        for row in con.execute(sql, (lo, hi) if lo is not None else ()):
+            for value in row:
+                if isinstance(value, bytes):
+                    batch.append(value)
+                    size += len(value)
+            if size >= 32 << 20:
+                _add_counts(counts, _count_chunk(b"\0".join(batch), b"", needles))
+                batch, size = [], 0
+        if batch:
+            _add_counts(counts, _count_chunk(b"\0".join(batch), b"", needles))
+    finally:
+        con.close()
+    return table, counts
+
+
+def sqlite_secret_counts(path, needles, workers=8):
+    """Every TEXT and BLOB value of every table read through SQLite (a value split across overflow pages is whole
+    here) and searched for every known value: {table: {label: n}}; tables are split by rowid across workers."""
+    if not needles:
+        return {}
+    con = sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
+    jobs = []
+    try:
+        for table, sql in con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall():
+            columns = [r[1] for r in con.execute(f'PRAGMA table_info("{table}")')]
+            if not columns:
+                continue
+            if "without rowid" in (sql or "").lower():
+                jobs.append((str(path), table, columns, None, None, needles))
+                continue
+            lo, hi = con.execute(f'SELECT min(rowid), max(rowid) FROM "{table}"').fetchone()
+            if lo is None:
+                continue
+            parts = max(1, min(workers, (hi - lo) // 20000 + 1))
+            step = (hi - lo) // parts + 1
+            jobs += [(str(path), table, columns, lo + i * step, min(hi, lo + (i + 1) * step - 1), needles)
+                     for i in range(parts)]
+    finally:
+        con.close()
+    out = {}
+    with _pool(workers) as pool:
+        for table, counts in pool.map(_sqlite_scan_job, jobs):
+            if counts:
+                _add_counts(out.setdefault(table, {}), counts)
+    return out
+
+
+def _omitted(name, patterns):
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def _library_member(name, data, rules):
+    """One file member bound for the Library: (bytes, counts) or None when left out; masks known values and, for
+    a small JSON file, any value under a secret-named key (a run folder's mcp.json Authorization header)."""
+    if _omitted(name, rules["omit"]):
+        return None
+    counts = {}
+    if rules["mask"] and name.endswith(".json") and len(data) <= MINE_JSON_MAX:
+        local = SecretSet()
+        local.mine(data, f"{rules['group']}:{name}")
+        extra = [(v, label) for v, label in local.needles() if v not in rules["known"]]
+        if extra:
+            data, found = _scrub(data, extra)
+            _add_counts(counts, found)
+    data, found = _scrub(data, rules["needles"], rules["mask"])
+    return data, _add_counts(counts, found)
+
+
+def _library_tar_job(job):
+    """Re-pack one local tar.gz for the Library (left-out members, masked values): written to out, or, with
+    wanted, only those files returned to the caller."""
+    source, out, wanted, rules, level = job
+    stats = {"files": 0, "raw_bytes": 0, "omitted": [], "masked": {}}
+    collected = []
+
+    def handle(tar_out):
+        with tarfile.open(source, "r:gz") as tar:
+            for member in tar:
+                if wanted is not None and not (member.isfile() and member.name in wanted):
+                    continue
+                if member.isfile():
+                    data = tar.extractfile(member).read()
+                    kept = _library_member(member.name, data, rules)
+                    if kept is None:
+                        stats["omitted"].append(member.name)
+                        continue
+                    data, counts = kept
+                    _add_counts(stats["masked"], counts)
+                    info = copy.copy(member)
+                    info.size = len(data)
+                    stats["files"] += 1
+                    stats["raw_bytes"] += len(data)
+                    if tar_out is None:  # back to the parent process: a TarInfo read from a file does not pickle
+                        collected.append(({"name": info.name, "mode": info.mode, "uid": info.uid, "gid": info.gid,
+                                           "uname": info.uname, "gname": info.gname, "mtime": info.mtime,
+                                           "pax": dict(info.pax_headers)}, data))
+                    else:
+                        tar_out.addfile(info, io.BytesIO(data))
+                elif _omitted(member.name, rules["omit"]):
+                    stats["omitted"].append(member.name)
+                elif tar_out is not None:
+                    tar_out.addfile(member)
+
+    if out is None:
+        handle(None)
+        stats["collected"] = collected
+        return stats
+    with open(out, "xb") as raw:
+        writer = _HashWriter(raw)
+        with gzip.GzipFile(fileobj=writer, mode="wb", compresslevel=level, mtime=0) as packed, \
+                tarfile.open(fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT) as tar_out:
+            handle(tar_out)
+        raw.flush()
+        os.fsync(raw.fileno())
+    stats.update(file=Path(out).name, bytes=writer.bytes, sha256=writer.sha.hexdigest())
+    return stats
+
+
+def _write_tar(out, members, level):
+    """A new tar.gz of (member fields, bytes) pairs, fsynced: its name, size and checksum."""
+    with open(out, "xb") as raw:
+        writer = _HashWriter(raw)
+        with gzip.GzipFile(fileobj=writer, mode="wb", compresslevel=level, mtime=0) as packed, \
+                tarfile.open(fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            for fields, data in members:
+                info = tarfile.TarInfo(fields["name"])
+                info.mode, info.uid, info.gid = fields["mode"], fields["uid"], fields["gid"]
+                info.uname, info.gname, info.mtime, info.size = fields["uname"], fields["gname"], fields["mtime"], len(data)
+                info.pax_headers = {k: v for k, v in fields.get("pax", {}).items() if k not in ("size", "path")}
+                tar.addfile(info, io.BytesIO(data))
+        raw.flush()
+        os.fsync(raw.fileno())
+    return {"file": Path(out).name, "bytes": writer.bytes, "sha256": writer.sha.hexdigest()}
+
+
+def _copy_file(source, target, expect_sha=None):
+    """Copy a packed local file into the Library's staging folder (new file, fsynced), checking its checksum."""
+    digest = hashlib.sha256()
+    with open(source, "rb") as src, open(target, "xb") as dst:
+        for block in iter(lambda: src.read(8 << 20), b""):
+            digest.update(block)
+            dst.write(block)
+        dst.flush()
+        os.fsync(dst.fileno())
+    sha = digest.hexdigest()
+    if expect_sha and sha != expect_sha:
+        raise SnapshotError(f"{Path(source).name}: checksum {sha[:12]} is not the receipt's {expect_sha[:12]}")
+    return {"file": Path(target).name, "bytes": os.path.getsize(target), "sha256": sha}
+
+
+def _library_sources(snaps):
+    """For every group, the newest local snapshot holding a good packed copy (C: the newest full daily base)."""
+    out = {}
+    for snap in reversed(snaps):
+        for group, result in ((snap["receipt"] or {}).get("groups") or {}).items():
+            if group in out or result.get("status") != "ok" or not result.get("packed"):
+                continue
+            if group == "C" and result.get("mode") != "full":
+                continue
+            out[group] = (snap, result)
+    return out
+
+
+def _library_sets(folder, regex):
+    out = []
+    try:
+        entries = list(os.scandir(folder))
+    except FileNotFoundError:
+        return out
+    for entry in entries:
+        match = regex.fullmatch(entry.name)
+        if not match or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            continue
+        out.append({"name": entry.name, "path": Path(entry.path), "at": parse_stamp(match[1]),
+                    "label": match[2] if match.lastindex and match.lastindex >= 2 else None,
+                    "receipt": read_json(Path(entry.path) / "receipt.json")})
+    out.sort(key=lambda s: (s["at"], s["name"]))
+    return out
+
+
+def _week_start(day):
+    return day - timedelta(days=(day.weekday() + 1) % 7)
+
+
+def _rules(cfg, group, secrets, mask_extra=()):
+    gcfg = cfg["groups"].get(group, {})
+    none = cfg.get("library_credentials", "none") == "none"
+    return {"group": group, "omit": list((gcfg.get("library") or {}).get("omit", [])) + list(mask_extra)
+            if none else list(mask_extra), "mask": none, "needles": secrets.needles(),
+            "known": set(secrets.values)}
+
+
+# @beacon[
+#   id=backup@collect_library_secrets,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=The live credential check's first half: gathers every known secret value into memory only (never a receipt, the journal or a file): every secret-named field of A's credential files and of every small JSON file in A (OpenCode's own config carries a bearer header), H's broker_token, I's tunnel credential, every live run folder's mcp.json Authorization header, and OpenCode's credential and account tables from the staged copy of B; values of 16 characters or more.,
+# ]
+def collect_library_secrets(cfg, sources, zl):
+    """(SecretSet, staged copy of B for its own item or None, problems) from the newest local snapshots."""
+    secrets, problems, staged = SecretSet(), [], None
+    for group in ("A", "H", "I"):
+        if group not in sources:
+            continue
+        snap, result = sources[group]
+        lib = (cfg["groups"].get(group, {}).get("library") or {})
+        omit, raw = lib.get("omit", []), lib.get("raw", [])
+        for item in result.get("packed") or []:
+            try:
+                with tarfile.open(snap["path"] / item["file"], "r:gz") as tar:
+                    for member in tar:
+                        if not member.isfile():
+                            continue
+                        secret_file = _omitted(member.name, omit)
+                        if not secret_file and not (member.name.endswith(".json") and member.size <= MINE_JSON_MAX):
+                            continue
+                        data = tar.extractfile(member).read()
+                        secrets.mine(data, f"{group}:{member.name}", raw=_omitted(member.name, raw))
+            except (OSError, tarfile.TarError, EOFError) as error:
+                problems.append(f"{group}: {snap['name']}/{item['file']} could not be read for its secrets: {error}")
+    runs = Path(cfg["home"]) / ".local/state/opencode-companion/claude-headless"
+    for path in sorted(glob.glob(str(runs / "*" / "g*" / "mcp.json"))):
+        try:
+            secrets.mine(Path(path).read_bytes(), f"C:{os.path.relpath(path, cfg['home'])}")
+        except OSError as error:
+            problems.append(f"C: {path}: {error}")
+    if "B" in sources:
+        snap, result = sources["B"]
+        staged = _stage_packed_db(cfg, snap, "B", zl["stage"])
+        con = sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)
+        try:
+            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "credential" in names:
+                for cid, value in con.execute("SELECT id, value FROM credential"):
+                    if isinstance(value, str):
+                        before = len(secrets.values)
+                        secrets.mine(value.encode(), f"B:credential:{cid}")
+                        if len(secrets.values) == before:  # not JSON with named keys: the value itself
+                            secrets.add(value, f"B:credential:{cid}")
+            for table in ("account", "control_account"):
+                if table in names:
+                    for row in con.execute(f'SELECT access_token, refresh_token FROM "{table}"'):
+                        for value in row:
+                            secrets.add(value, f"B:{table}")
+        finally:
+            con.close()
+    return secrets, staged, problems
+
+
+def _stage_packed_db(cfg, snap, group, stage_zone):
+    """Unpack a packed local database into the Linux staging folder (never a WAL database on /mnt): its path."""
+    packed = ((snap["receipt"].get("groups") or {}).get(group) or {}).get("packed") or []
+    source = snap["path"] / f"{group}.sqlite3.gz"
+    if packed:
+        _verify_packed(snap["path"], packed)
+    need = int(((snap["receipt"]["groups"][group]).get("bytes") or 0)) + int(cfg.get("stage_reserve_bytes", 8 << 30))
+    usage = os.statvfs(stage_zone.container)
+    if usage.f_bavail * usage.f_frsize < need:
+        raise NoRoomError(f"unpacking {group} needs {need / 1e9:.1f} GB free in {stage_zone.container}")
+    target = stage_zone.container / f"{group}-{os.getpid()}-{secrets.token_hex(4)}.sqlite3"
+    with gzip.open(source, "rb") as src, open(target, "xb") as dst:
+        for block in iter(lambda: src.read(16 << 20), b""):
+            dst.write(block)
+    return target
+
+
+def _drop_staged(paths, cfg, zone):
+    for path in paths:
+        if path:
+            for leftover in (Path(path), *(Path(f"{path}{s}") for s in SQLITE_SIDECARS)):
+                with contextlib.suppress(FileNotFoundError):
+                    guarded_delete(leftover, zone, cfg)
+
+
+# @beacon[
+#   id=backup@library_scrub_sqlite,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=B for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, OpenCode's four credential tables emptied (schema kept, so a restored database opens and asks for logins again), every known value left in any TEXT column masked by UPDATE, then VACUUM INTO a fresh file (no free pages, no residue), quick_check, and both checks: every value read through SQLite and every raw byte searched, each count zero, before it is compressed; with library_credentials clear the packed copy goes in as it is.,
+# ]
+def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
+    """Scrub the staged copy of B into out_dir/B.sqlite3.gz; return the item record."""
+    lib = cfg["groups"][group].get("library") or {}
+    item = {"status": "ok", "emptied": {}, "masked": {}}
+    vacuumed = zl["stage"].container / f"{group}-{os.getpid()}-{secrets_token()}.sqlite3"
+    try:
+        con = sqlite3.connect(staged)
+        try:
+            con.execute("PRAGMA secure_delete=ON")
+            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in lib.get("empty_tables", []):
+                if table in names:
+                    item["emptied"][table] = con.execute(f'DELETE FROM "{table}"').rowcount
+            con.commit()
+            hits = sqlite_secret_counts(staged, secrets.needles(), workers)
+            for table in hits:
+                columns = [(r[1], (r[2] or "").upper()) for r in con.execute(f'PRAGMA table_info("{table}")')]
+                for needle, label in secrets.needles():
+                    for column, kind in columns:
+                        where = f'instr(CAST("{column}" AS BLOB), ?) > 0'
+                        if not con.execute(f'SELECT count(*) FROM "{table}" WHERE {where}', (needle,)).fetchone()[0]:
+                            continue
+                        if "BLOB" in kind:
+                            raise SnapshotError(f"{group}: a known secret sits in BLOB column {table}.{column}")
+                        text = needle.decode("utf-8")
+                        mask = (REDACTED + b"#" * len(needle))[:len(needle)].decode()
+                        changed = con.execute(f'UPDATE "{table}" SET "{column}" = replace("{column}", ?, ?) '
+                                              f'WHERE {where}', (text, mask, needle)).rowcount
+                        item["masked"][f"{table}.{column}:{label}"] = changed
+            con.commit()
+            con.execute("VACUUM INTO ?", (str(vacuumed),))
+        finally:
+            con.close()
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(vacuumed))}?mode=ro", uri=True)) as db:
+            item["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
+        if item["quick_check"] != "ok":
+            raise SnapshotError(f"{group}: quick_check on the scrubbed copy says {item['quick_check']!r}")
+        item["check_sql"] = sqlite_secret_counts(vacuumed, secrets.needles(), workers)
+        item["check_raw"] = scan_files([vacuumed], secrets.needles(), workers, gz=False)[vacuumed.name]
+        if item["check_sql"] or item["check_raw"]:
+            raise SnapshotError(f"{group}: known secret values remain after the scrub: "
+                                f"{sum(sum(c.values()) for c in item['check_sql'].values()) + sum(item['check_raw'].values())}")
+        item["bytes"] = os.path.getsize(vacuumed)
+        item["packed"] = [gzip_file(vacuumed, out_dir / f"{group}.sqlite3.gz", cfg["groups"][group].get("level", 6), cfg)]
+    finally:
+        _drop_staged([vacuumed], cfg, zl["stage"])
+    return item
+
+
+def secrets_token():
+    return secrets.token_hex(4)
+
+
+def _check_item(item, out_dir, needles, workers):
+    """The live credential check's second half: every byte of the item's files, decompressed, searched."""
+    found = scan_files([out_dir / p["file"] for p in item.get("packed") or []], needles, workers)
+    item["check"] = {name: counts for name, counts in found.items() if counts}
+    item["found"] = sum(sum(c.values()) for c in found.values())
+    return item
+
+
+# @beacon[
+#   id=backup@library_build_set,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Builds one Library folder in E:\WSL-Backup\.staging-library from the newest good local snapshots: the daily set (A whole, B scrubbed, C the files changed since the Library's newest C state, G, H's settings, I), the new pre-delete exports (each once, never rotated), or a weekly item (the full transcripts re-packed shard by shard; the host database copied only when every value and every byte of it is clean). Under library_credentials none each file leaves out its group's credential files and masks every known value, then is searched again whole: any value found fails the item.,
+# ]
+def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
+    """Fill tmpdir for one Library folder; returns its items and failures (each item records what it carries)."""
+    none = cfg.get("library_credentials", "none") == "none"
+    workers = int(cfg.get("scan_workers", 16))
+    items, failures = {}, []
+    needles = secrets.needles()
+
+    def run_item(group, build):
+        started = time.monotonic()
+        try:
+            item = build()
+            if none and item.get("packed") and not item.get("clean"):
+                _check_item(item, tmpdir, needles, workers)
+                if item["found"]:
+                    item["status"] = "failed"
+                    item["error"] = f"{item['found']} known secret value(s) found after the scrub: not moved in"
+            if item.get("status") == "ok" and not none:
+                item["credentials"] = "clear: carried as they are"
+        except (OSError, SnapshotError, sqlite3.Error, tarfile.TarError, GuardError, EOFError) as error:
+            item = {"status": "failed", "error": f"{type(error).__name__}: {error}"[:400]}
+        item["seconds"] = round(time.monotonic() - started, 2)
+        items[group] = item
+        if item["status"] != "ok":
+            failures.append(f"{group}: {item.get('error')}")
+
+    def tree_item(group, extra_omit=(), from_group=None):
+        snap, result = sources[from_group or group]
+        rules = _rules(cfg, group, secrets, extra_omit)
+        if not rules["omit"] and not rules["mask"] and len(result["packed"]) == 1 and not extra_omit:
+            packed = result["packed"][0]
+            return {"status": "ok", "from": snap["name"], "files": result.get("files"),
+                    "packed": [_copy_file(snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]}
+        _verify_packed(snap["path"], result["packed"])
+        stats = _library_tar_job((str(snap["path"] / result["packed"][0]["file"]), str(tmpdir / f"{group}.tar.gz"),
+                                  None, rules, cfg["groups"][group].get("level", 6)))
+        return {"status": "ok", "from": snap["name"], "files": stats["files"], "raw_bytes": stats["raw_bytes"],
+                "omitted": len(stats["omitted"]), "omitted_names": stats["omitted"][:60], "masked": stats["masked"],
+                "packed": [{k: stats[k] for k in ("file", "bytes", "sha256")}]}
+
+    if kind == "daily":
+        for group in ("A", "B", "C", "G", "H", "I"):
+            if group not in sources:
+                items[group] = {"status": "failed", "error": "no good local copy to build from"}
+                failures.append(f"{group}: no good local copy to build from")
+                continue
+            if group == "A":
+                run_item("A", lambda: tree_item("A"))
+            elif group == "B":
+                def build_b():
+                    snap, result = sources["B"]
+                    if not none:
+                        packed = result["packed"][0]
+                        return {"status": "ok", "from": snap["name"], "packed": [_copy_file(
+                            snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]}
+                    item = library_scrub_sqlite(cfg, "B", ctx["b_staged"], secrets, tmpdir, zl, workers)
+                    item["from"] = snap["name"]
+                    return item
+                run_item("B", build_b)
+            elif group == "C":
+                run_item("C", lambda: _library_c_changed(cfg, sources["C"], tmpdir, secrets, ctx, workers))
+            elif group == "G":
+                run_item("G", lambda: _library_nodes(cfg, sources["G"], tmpdir, secrets, workers))
+            elif group == "H":  # the settings only: each pre-delete export goes once, into exports/
+                exports = (cfg["groups"]["H"].get("library") or {}).get("exports", "nexus_backups")
+                run_item("H", lambda: tree_item("H", extra_omit=[exports, exports + "/*"]))
+            elif group == "I":
+                run_item("I", lambda: tree_item("I"))
+    elif kind == "exports":
+        run_item("H", lambda: _library_exports(cfg, sources["H"], tmpdir, secrets, ctx))
+    elif kind == "transcripts":
+        run_item("C", lambda: _library_c_full(cfg, sources["C"], tmpdir, secrets, ctx, workers))
+    elif kind == "host":
+        run_item("F", lambda: _library_host(cfg, sources["F"], tmpdir, secrets, zl, workers))
+    return items, failures
+
+
+def _library_c_state(lib, ctx):
+    """The files the Library's newest C copy holds ({rel: [size, mtime_ns]}), from this run or the Library."""
+    if ctx.get("c_state") is not None:
+        return ctx["c_state"]
+    sets = _library_sets(lib / "daily", LIBRARY_DAILY_RE) + _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE)
+    for snap in sorted(sets, key=lambda s: (s["at"], s["name"]), reverse=True):
+        manifest = _load_manifest(snap["path"], "C")
+        if manifest and isinstance(manifest.get("files"), dict):
+            return manifest["files"]
+    return None
+
+
+def _write_c_manifest(tmpdir, state, base, changed):
+    with open(tmpdir / "C-manifest.json.gz", "xb") as raw, \
+            gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as packed:
+        packed.write(json.dumps({"group": "C", "base": base, "changed": changed, "files": state},
+                                separators=(",", ":")).encode("utf-8"))
+    return {"file": "C-manifest.json.gz", "bytes": os.path.getsize(tmpdir / "C-manifest.json.gz"),
+            "sha256": sha256_file(tmpdir / "C-manifest.json.gz")}
+
+
+def _library_c_changed(cfg, source, tmpdir, secrets, ctx, workers):
+    """C in the daily set: the files whose size or mtime differ from the Library's newest C copy, taken from the
+    newest local daily base's shards (in parallel), masked, in one C.tar.gz, with the whole state beside it."""
+    snap, result = source
+    base_files = (_load_manifest(snap["path"], "C") or {}).get("files") or {}
+    if not base_files:
+        raise SnapshotError(f"{snap['name']} has no readable C manifest")
+    state = _library_c_state(ctx["lib"], ctx)
+    if state is None:
+        raise SnapshotError("the Library holds no C copy yet: the weekly transcripts set comes first")
+    rules = _rules(cfg, "C", secrets)
+    wanted = {rel for rel, v in base_files.items() if state.get(rel) != [v[0], v[1]] and not _omitted(rel, rules["omit"])}
+    _verify_packed(snap["path"], result["packed"])
+    members = []
+    stats_all = {"omitted": [], "masked": {}}
+    if wanted:
+        jobs = [(str(snap["path"] / p["file"]), None, wanted, rules, 6) for p in result["packed"]]
+        with _pool(min(workers, len(jobs))) as pool:
+            for stats in pool.map(_library_tar_job, jobs):
+                members += stats["collected"]
+                stats_all["omitted"] += stats["omitted"]
+                _add_counts(stats_all["masked"], stats["masked"])
+    members.sort(key=lambda m: m[0]["name"])
+    packed = [_write_tar(tmpdir / "C.tar.gz", members, cfg["groups"]["C"].get("library_level", 6))]
+    new_state = {rel: [v[0], v[1]] for rel, v in base_files.items() if not _omitted(rel, rules["omit"])}
+    packed.append(_write_c_manifest(tmpdir, new_state, snap["name"], len(members)))
+    ctx["c_state"] = new_state
+    return {"status": "ok", "from": snap["name"], "changed": len(members), "tree_files": len(new_state),
+            "raw_bytes": sum(len(d) for _, d in members), "masked": stats_all["masked"],
+            "omitted": len(stats_all["omitted"]), "packed": packed}
+
+
+def _library_c_full(cfg, source, tmpdir, secrets, ctx, workers):
+    """The weekly transcripts set: every shard of the newest local daily base re-packed in parallel, masked."""
+    snap, result = source
+    base_files = (_load_manifest(snap["path"], "C") or {}).get("files") or {}
+    rules = _rules(cfg, "C", secrets)
+    _verify_packed(snap["path"], result["packed"])
+    if not rules["mask"] and not rules["omit"]:
+        packed = [_copy_file(snap["path"] / p["file"], tmpdir / p["file"], p["sha256"]) for p in result["packed"]]
+        stats_list = []
+    else:
+        jobs = [(str(snap["path"] / p["file"]), str(tmpdir / p["file"]), None, rules,
+                 cfg["groups"]["C"].get("level", 1)) for p in result["packed"]]
+        with _pool(min(workers, len(jobs))) as pool:
+            stats_list = list(pool.map(_library_tar_job, jobs))
+        packed = [{k: s[k] for k in ("file", "bytes", "sha256")} for s in stats_list]
+    state = {rel: [v[0], v[1]] for rel, v in base_files.items() if not _omitted(rel, rules["omit"])}
+    packed.append(_write_c_manifest(tmpdir, state, snap["name"], len(state)))
+    ctx["c_state"] = state
+    masked = {}
+    for stats in stats_list:
+        _add_counts(masked, stats["masked"])
+    return {"status": "ok", "from": snap["name"], "files": sum(s["files"] for s in stats_list) or len(state),
+            "raw_bytes": sum(s["raw_bytes"] for s in stats_list), "masked": masked,
+            "omitted": sum(len(s["omitted"]) for s in stats_list), "packed": packed}
+
+
+def _library_nodes(cfg, source, tmpdir, secrets, workers):
+    """G: the newest hourly nodes-cache copy, copied as it is when no known value is in it, else masked."""
+    snap, result = source
+    packed = result["packed"][0]
+    src = snap["path"] / packed["file"]
+    _verify_packed(snap["path"], result["packed"])
+    none = cfg.get("library_credentials", "none") == "none"
+    found = scan_files([src], secrets.needles(), workers)[src.name] if none else {}
+    if not found:  # every byte was just searched; the copy is checked identical by its checksum
+        return {"status": "ok", "from": snap["name"], "source_name": result.get("source_name"),
+                "clean": none, "found": 0, "packed": [_copy_file(src, tmpdir / packed["file"], packed["sha256"])]}
+    with gzip.open(src, "rb") as handle:
+        data, masked = _scrub(handle.read(), secrets.needles())
+    return {"status": "ok", "from": snap["name"], "source_name": result.get("source_name"), "masked": masked,
+            "packed": [_gzip_bytes(data, tmpdir / packed["file"], cfg["groups"]["G"].get("level", 6))]}
+
+
+def _library_exports(cfg, source, tmpdir, secrets, ctx):
+    """H's pre-delete exports: each one the Library does not hold yet (by name and checksum), masked, gzipped
+    under its own name; the exports folders are never rotated."""
+    snap, result = source
+    prefix = (cfg["groups"]["H"].get("library") or {}).get("exports", "nexus_backups") + "/"
+    held = set()
+    for folder in _library_sets(ctx["lib"] / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports")):
+        for name, entry in (((folder["receipt"] or {}).get("items") or {}).get("H", {}).get("exports") or {}).items():
+            held.add((name, entry.get("raw_sha256")))
+    held |= ctx.get("exports_held", set())
+    _verify_packed(snap["path"], result["packed"])
+    rules = _rules(cfg, "H", secrets)
+    exports, packed, masked = {}, [], {}
+    with tarfile.open(snap["path"] / result["packed"][0]["file"], "r:gz") as tar:
+        for member in tar:
+            if not (member.isfile() and member.name.startswith(prefix)):
+                continue
+            name = member.name[len(prefix):]
+            data = tar.extractfile(member).read()
+            raw_sha = hashlib.sha256(data).hexdigest()
+            if "/" in name or (name, raw_sha) in held or not EXPORT_FILE_RE.fullmatch(name + ".gz"):
+                continue
+            data, counts = _scrub(data, rules["needles"], rules["mask"])
+            _add_counts(masked, counts)
+            out = _gzip_bytes(data, tmpdir / f"{name}.gz", 6)
+            packed.append(out)
+            exports[name] = {"raw_sha256": raw_sha, "bytes": len(data), "file": out["file"], "masked": counts}
+    ctx["exports_held"] = held | {(n, e["raw_sha256"]) for n, e in exports.items()}
+    return {"status": "ok", "from": snap["name"], "new": len(exports), "exports": exports, "masked": masked,
+            "packed": packed}
+
+
+def _library_host(cfg, source, tmpdir, secrets, zl, workers):
+    """F weekly: the newest 6-hourly host copy goes in as it is only when its unpacked database is clean: every
+    value read through SQLite and every raw byte searched for every known value. A dirty one is not copied."""
+    snap, result = source
+    packed = result["packed"][0]
+    none = cfg.get("library_credentials", "none") == "none"
+    item = {"status": "ok", "from": snap["name"]}
+    if none:
+        staged = _stage_packed_db(cfg, snap, "F", zl["stage"])
+        try:
+            started = time.monotonic()
+            item["check_raw"] = scan_files([staged], secrets.needles(), workers, gz=False)[staged.name]
+            item["check_sql"] = sqlite_secret_counts(staged, secrets.needles(), workers)
+            item["check_seconds"] = round(time.monotonic() - started, 1)
+        finally:
+            _drop_staged([staged], cfg, zl["stage"])
+        dirty = sum(item["check_raw"].values()) + sum(sum(c.values()) for c in item["check_sql"].values())
+        if dirty:
+            item.update(status="failed", error=f"the host database holds {dirty} known secret value(s) "
+                        f"(tables: {', '.join(sorted(item['check_sql'])) or 'free pages only'}): not copied")
+            return item
+        item.update(clean=True, found=0)  # the copy below is checked identical to what was searched
+    item["packed"] = [_copy_file(snap["path"] / packed["file"], tmpdir / packed["file"], packed["sha256"])]
+    item["bytes"] = result.get("bytes")
+    return item
+
+
+def _move_in(tmpdir, final):
+    """One staged Library folder into the Library: never inside SyncBack's window (checked here, before this
+    move), never onto an existing name (on Linux a rename would replace it), one same-volume rename."""
+    refuse_in_syncback_window(_local_now())
+    if os.path.lexists(final):
+        raise GuardError(f"{final} already exists: the Library never overwrites")
+    final.parent.mkdir(exist_ok=True)
+    for attempt in range(6):
+        try:
+            os.rename(tmpdir, final)
+            return
+        except OSError:
+            if attempt == 5:
+                raise
+            time.sleep(0.5 * 2 ** attempt)
+
+
+# @beacon[
+#   id=backup@plan_library_thinning,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=The Library's rotation: keeps the first set of each of the newest 14 days plus the first set of every month (the usage backup's rule) and the newest 4 of each weekly item; never removes while 14 or fewer daily sets (4 weekly) exist, never a set whose receipt is unreadable, never more than a set number per run; the exports folders are never rotated.,
+# ]
+def plan_library_thinning(daily, weekly, cfg, tz=None):
+    tz = tz or datetime.now().astimezone().tzinfo
+    rules = cfg.get("library_retention", {})
+    keep_days, keep_weeks = int(rules.get("daily", 14)), int(rules.get("weekly", 4))
+    keep = {}
+
+    def mark(snap, why):
+        keep.setdefault(snap["name"], []).append(why)
+
+    local = lambda s: s["at"].astimezone(tz)
+    good = [s for s in daily if s["receipt"]]
+    for snap in daily + weekly:
+        if not snap["receipt"]:
+            mark(snap, "its receipt is unreadable: kept")
+    for snap in _bucket_firsts(good, lambda s: local(s).date())[-keep_days:]:
+        mark(snap, f"daily: first of {local(snap):%a %d %b}")
+    for snap in _bucket_firsts(good, lambda s: local(s).strftime("%Y%m")):
+        mark(snap, f"monthly: first of {local(snap):%b %Y}")
+    if good:
+        mark(good[-1], "the newest set")
+    if len(good) <= keep_days:
+        for snap in good:
+            mark(snap, f"floor: only {len(good)} daily sets, none is removed")
+    for label in ("host", "transcripts"):
+        own = [s for s in weekly if s["label"] == label and s["receipt"]]
+        for snap in own[-keep_weeks:]:
+            mark(snap, f"weekly {label}: among the newest {keep_weeks}")
+    candidates = sorted((s for s in daily + weekly if s["name"] not in keep), key=lambda s: (s["at"], s["name"]))
+    cap = int(cfg.get("max_removals_per_run", 4))
+    return {"keep": keep, "remove": [{"name": s["name"], "zone": "library-daily" if s in daily else "library-weekly"}
+                                     for s in candidates[:cap]], "deferred": [s["name"] for s in candidates[cap:]]}
+
+
+def apply_library_thinning(cfg, plan, zl):
+    """Rotation through guarded_delete only; a delete refused (SyncBack holding a file open) is a problem retried
+    at the next run, never a failed run."""
+    removed, problems = [], []
+    for item in plan["remove"]:
+        zone = zl[item["zone"]]
+        try:
+            if guarded_delete(zone.container / item["name"], zone, cfg):
+                removed.append(item["name"])
+        except (GuardError, OSError) as error:
+            problems.append(f"{item['name']}: {error} (retried at the next run)")
+    return removed, problems
+
+
+def library_due(cfg, now=None):
+    """The hourly catch-up: today's Library set is missing, it is past 05:15 and outside SyncBack's window, and no
+    Library run failed today (a failure waits for a fix, and status is red meanwhile)."""
+    local = (now or _local_now()).astimezone()
+    if (local.hour, local.minute) < (5, 15):
+        return False
+    with contextlib.suppress(GuardError):
+        refuse_in_syncback_window(local)
+        try:
+            lib = check_root(cfg.get("library_root"), LIBRARY_ID, cfg)
+        except GuardError:
+            return False
+        sets = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
+        if sets and sets[-1]["at"].astimezone(local.tzinfo).date() == local.date():
+            return False
+        last = read_json(Path(cfg["local_root"]) / "receipts" / "library-last-run.json") or {}
+        when = _age_minutes(last.get("started_at"), local.astimezone(timezone.utc))
+        if last.get("outcome") == "failed" and when is not None and when < (local.hour * 60 + local.minute):
+            return False
+        return True
+    return False
+
+
+def _library_guarded(cfg, root, now=None, weekly=None, dry_run=False, catch_up=False):
+    """The Library job under a lock its caller holds: (exit code, run record or None when the catch-up had
+    nothing to do). A crash is a recorded failure."""
+    if catch_up and not library_due(cfg, now):
+        return 0, None
+    started = now or utc_now()
+    entry = {"job": "library", "set": f"{started.strftime(STAMP)}-library", "started_at": iso(started),
+             "credentials": cfg.get("library_credentials", "none"), "dry_run": dry_run, "catch_up": catch_up}
+    try:
+        return _library_locked(cfg, root, started, entry, weekly, dry_run)
+    except Exception as error:  # noqa: BLE001 - a crashed Library run still leaves its receipt and a journal line
+        entry.update(outcome="failed", error=f"{type(error).__name__}: {error}"[:400], finished_at=iso(utc_now()))
+        with contextlib.suppress(OSError):
+            if not dry_run:
+                record_run(root, entry, "library-")
+        print(f"wsl-backup library {entry['set']} FAILED: {entry['error']}")
+        return EXIT_FAILED, entry
+
+
+# @beacon[
+#   id=backup@run_library,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=oc.sh backup library (and run --library after the daily base, under the same lock): refuses at once inside SyncBack's 08:45-09:15 window (an expected, recorded refusal) and without the Library marker; gathers the known secrets; builds each folder in .staging-library (the weekly transcripts first when due, then the daily set, the new exports, the weekly host copy) and checks it; moves each in under a new dated name, never overwriting and checking the window again before each move; then the Library rotation (skipped while an alarm is latched or after an unclean run). --dry-run builds and checks everything and moves nothing.,
+# ]
+def run_library(cfg, now=None, weekly=None, dry_run=False):
+    """oc.sh backup library on its own: takes the run lock itself."""
+    try:
+        zones_ = zones(cfg)
+    except GuardError as error:
+        print(f"wsl-backup library FAILED: {error}")
+        return EXIT_FAILED, {"outcome": "failed", "error": str(error)}
+    root = zones_["snapshots"].root
+    started = now or utc_now()
+    with run_lock(cfg, cfg.get("daily_lock_wait_seconds", 900), "library") as lock:
+        if lock["busy"]:
+            entry = {"job": "library", "set": f"{started.strftime(STAMP)}-library", "started_at": iso(started)}
+            return _busy_skip(cfg, lock, entry, root, f"wsl-backup library {entry['set']}", "library-")
+        write_json_atomic(root / "receipts" / "current-run.json",
+                          {"state": "running", "tier": "library", "started_at": iso(started), "pid": os.getpid()})
+        try:
+            return _library_guarded(cfg, root, now, weekly, dry_run)
+        finally:
+            with contextlib.suppress(OSError):
+                write_json_atomic(root / "receipts" / "current-run.json",
+                                  {"state": "finished", "tier": "library", "started_at": iso(started),
+                                   "finished_at": iso(utc_now()), "pid": os.getpid()})
+
+
+def _library_locked(cfg, root, started, entry, weekly, dry_run):
+    clock = time.monotonic()
+    title = f"wsl-backup library {entry['set']}"
+    try:
+        zl = zones(cfg, library=True)
+    except GuardError as error:
+        entry.update(outcome="failed", error=f"{error} (oc.sh backup init creates the Library root)",
+                     finished_at=iso(utc_now()))
+        if not dry_run:
+            record_run(root, entry, "library-")
+        print(f"{title} FAILED: {entry['error']}")
+        return EXIT_FAILED, entry
+    if not dry_run:
+        try:
+            refuse_in_syncback_window(started)
+        except GuardError as error:
+            entry.update(outcome="refused", expected=True, reason=str(error), finished_at=iso(utc_now()))
+            record_run(root, entry, "library-")
+            print(f"{title} refused (expected): {error}")
+            return 0, entry
+    lib = zl["library-daily"].root
+    stage = zl["library-stage"].container
+    stage.mkdir(exist_ok=True)
+    for sub in LIBRARY_FOLDERS:
+        (lib / sub).mkdir(exist_ok=True)
+    tz = started.astimezone().tzinfo
+    snaps = list_snapshots(root)
+    sources = _library_sources(snaps)
+    stamp = started.strftime(STAMP)
+    plan = []
+    if weekly is not False:
+        for label, group in (("transcripts", "C"), ("host", "F")):
+            due = weekly is True or not [s for s in _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE)
+                                         if s["label"] == label and s["receipt"] and
+                                         _week_start(s["at"].astimezone(tz).date()) ==
+                                         _week_start(started.astimezone(tz).date())]
+            if due:
+                plan.append((label, f"{stamp}-weekly-{label}", "library-weekly", group))
+    plan = [p for p in plan if p[0] == "transcripts"] + [("daily", f"{stamp}-library", "library-daily", None),
+                                                         ("exports", f"{stamp}-exports", None, "H")] + \
+        [p for p in plan if p[0] == "host"]
+    ctx = {"lib": lib, "b_staged": None}
+    entry.update(sets={}, failures=[], problems=[], moved=[])
+    refused = None
+    try:
+        secrets_, ctx["b_staged"], secret_problems = collect_library_secrets(cfg, sources, zl)
+        entry["secrets"] = {"known": len(secrets_.values), "by_source": secrets_.by_source()}
+        entry["failures"] += secret_problems  # a source that could not be read leaves its values unsearched
+        for kind, name, zone_key, needs in plan:
+            if needs and needs not in sources:
+                entry["failures"].append(f"{kind}: no good local copy of {needs} to build from")
+                continue
+            tmpdir = stage / f".tmp-{name}-{os.getpid()}"
+            tmpdir.mkdir()
+            items, failures = library_build_set(cfg, kind, tmpdir, sources, secrets_, zl, ctx)
+            entry["failures"] += failures
+            if kind == "exports" and not (items.get("H") or {}).get("new"):
+                guarded_delete(tmpdir, zl["library-stage"], cfg)  # no new export today: no folder
+                entry["sets"][name] = {"new": 0}
+                continue
+            leaked = [g for g, i in items.items() if i.get("found")]
+            receipt = {"tool": "oc-backup", "version": 1, "set": name, "kind": kind, "started_at": iso(started),
+                       "finished_at": iso(utc_now()), "credentials": entry["credentials"], "commit": _tool_commit(),
+                       "host": socket.gethostname(), "secrets_known": len(secrets_.values), "items": items}
+            write_json_new(tmpdir / "receipt.json", receipt)
+            entry["sets"][name] = {g: _library_line(i) for g, i in items.items()}
+            final = (lib / LIBRARY_FOLDERS[0] if kind == "daily" else
+                     lib / "exports" if kind == "exports" else lib / "weekly") / name
+            if dry_run or leaked or not any(i.get("status") == "ok" for i in items.values()):
+                guarded_delete(tmpdir, zl["library-stage"], cfg)
+                continue
+            try:
+                _move_in(tmpdir, final)
+                entry["moved"].append(name)
+            except GuardError as error:
+                if "window" in str(error):
+                    refused = str(error)  # kept in staging; the next run builds afresh
+                    break
+                raise
+    finally:
+        _drop_staged([ctx.get("b_staged")], cfg, zl["stage"])
+    entry["thinning"] = {"removed": [], "skipped": None}
+    latched = read_json(root / "receipts" / "ALARM.json")
+    if dry_run:
+        entry["thinning"]["skipped"] = "a dry run"
+    elif latched:
+        entry["thinning"]["skipped"] = "an alarm is latched"
+    elif entry["failures"] or refused:
+        entry["thinning"]["skipped"] = "this run was not clean"
+    else:
+        tplan = plan_library_thinning(_library_sets(lib / "daily", LIBRARY_DAILY_RE),
+                                      _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE), cfg, tz)
+        entry["thinning"]["removed"], problems = apply_library_thinning(cfg, tplan, zl)
+        entry["problems"] += problems
+    outcome = "failed" if entry["failures"] else "refused" if refused else "ok"
+    entry.update(outcome=outcome, finished_at=iso(utc_now()), seconds=round(time.monotonic() - clock, 1),
+                 reason=refused, expected=bool(refused and not entry["failures"]))
+    if not dry_run:
+        record_run(root, entry, "library-")
+    lines = [f"{n.rsplit('-', 1)[-1] if 'weekly' in n else n.split('-', 1)[1]}: " +
+             " · ".join(f"{g} {line}" for g, line in s.items()) for n, s in entry["sets"].items()]
+    print(f"{title} {outcome}{' (dry run)' if dry_run else ''} {entry['seconds']}s · secrets {len(secrets_.values) if 'secrets' in entry else '?'} "
+          f"known · moved {len(entry['moved'])} · " + " | ".join(lines) +
+          f" · rotated {len(entry['thinning']['removed'])}" +
+          (f" · refused: {refused}" if refused else "") +
+          (f" · FAILURES: {'; '.join(entry['failures'])}" if entry["failures"] else "") +
+          (f" · problems: {'; '.join(entry['problems'])}" if entry["problems"] else ""))
+    return (EXIT_FAILED if entry["failures"] else 0), entry
+
+
+def _library_line(item):
+    if item.get("status") != "ok":
+        return f"FAILED ({(item.get('error') or '')[:100]})"
+    size = _mb(sum(p["bytes"] for p in item.get("packed") or []))
+    bits = [size]
+    if "changed" in item:
+        bits.insert(0, f"{item['changed']} changed")
+    if "new" in item:
+        bits.insert(0, f"{item['new']} new")
+    if item.get("omitted"):
+        bits.append(f"left out {item['omitted']}")
+    if item.get("emptied"):
+        bits.append(f"emptied {', '.join(item['emptied'])}")
+    masked = sum((item.get("masked") or {}).values())
+    if masked:
+        bits.append(f"masked {masked}")
+    if item.get("clean"):
+        bits.append("clean")
+    if "found" in item:
+        bits.append(f"found {item['found']}")
+    return " ".join(bits)
+
+
+def library_status(cfg, now):
+    """The Library's part of status: its newest daily and weekly sets and their ages, exports, size, last run."""
+    out = {"root": cfg.get("library_root"), "credentials": cfg.get("library_credentials", "none"), "problems": []}
+    stale = cfg.get("stale_minutes", {})
+    try:
+        lib = check_root(cfg.get("library_root"), LIBRARY_ID, cfg)
+    except GuardError as error:
+        out["problems"].append(f"Library: {error}")
+        return out
+    daily = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
+    weekly = [s for s in _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE) if s["receipt"]]
+    exports = _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))
+    age = lambda s: _age_minutes(s["receipt"].get("finished_at"), now) if s.get("receipt") else None
+    out["daily"] = {"count": len(daily), "newest": daily[-1]["name"] if daily else None,
+                    "age_minutes": age(daily[-1]) if daily else None}
+    limit = stale.get("library", 1560)
+    newest_age = out["daily"]["age_minutes"]
+    if not daily or (newest_age or 0) > limit:
+        since = "ever" if not daily else f"{(newest_age or 0) / 60:.0f} h"
+        out["problems"].append(f"Library: no daily set for {since} (limit {limit / 60:.0f} h)")
+    out["weekly"] = {}
+    for label in ("host", "transcripts"):
+        own = [s for s in weekly if s["label"] == label]
+        out["weekly"][label] = {"count": len(own), "newest": own[-1]["name"] if own else None,
+                                "age_minutes": age(own[-1]) if own else None}
+        wlimit = stale.get("library_weekly", 11520)
+        if not own or (out["weekly"][label]["age_minutes"] or 0) > wlimit:
+            out["problems"].append(f"Library: no weekly {label} set within {wlimit / 1440:.0f} days")
+    out["exports"] = {"folders": len(exports), "files": sum(len(((e["receipt"] or {}).get("items") or {})
+                                                                .get("H", {}).get("exports") or {}) for e in exports)}
+    total = 0
+    for snap in daily + weekly + exports:
+        with contextlib.suppress(OSError):
+            total += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
+    out["bytes"] = total
+    last = read_json(Path(cfg["local_root"]) / "receipts" / "library-last-run.json")
+    out["last_run"] = {k: (last or {}).get(k) for k in ("set", "outcome", "started_at", "finished_at", "seconds",
+                                                         "reason", "error", "failures", "moved", "secrets")} if last else None
+    if last and last.get("outcome") == "failed":
+        out["problems"].append(f"Library: the last run failed: {'; '.join(last.get('failures') or [last.get('error') or ''])}"[:400])
+    return out
 
 
 # ---------------------------------------------------------------- status, restore, ack, units, init
@@ -1315,7 +2688,7 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, a group's newest good copy is older than its tier allows (A-D 45 minutes, E and F 7 hours), the last daily base over 26 hours, or an alarm is latched; a 6-hour or daily run still inside its lock limit suspends the 15-minute staleness (current-run.json). Per group the newest good copy and its age, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
+#   comment=oc.sh backup status: red when the marker is missing, the last good run is over 45 minutes old, a group's newest good copy is older than its tier allows (A-D 45 minutes, G 150 minutes, E and F 7 hours, H, I and J 26 hours), the last daily base over 26 hours, an alarm is latched, or the Library fails (no marker, no daily set within 26 hours, no weekly item within 8 days, its last run failed; a SyncBack-window refusal is recorded, not red); a long run still inside its lock limit suspends the 15-minute staleness (current-run.json). Per group the newest good copy and its age, the Library's sets, the last failure, snapshot counts and disk use. The Manager App's warning box reads its --json.,
 # ]
 def status_report(cfg, now=None):
     """The backup's health as one dictionary (the App's warning box reads it)."""
@@ -1341,7 +2714,7 @@ def status_report(cfg, now=None):
     # limit, 15-minute staleness waits; past the limit it is a problem of its own.
     current = read_json(receipts / "current-run.json") or {}
     in_progress = False
-    if current.get("state") == "running" and current.get("tier") in ("6h", "daily"):
+    if current.get("state") == "running" and current.get("tier") in LONG_TIERS:
         held = _age_minutes(current.get("started_at"), now)
         limit = _busy_limit(cfg, current["tier"])
         out["in_progress"] = {"tier": current["tier"], "started_at": current.get("started_at"), "minutes": held}
@@ -1400,6 +2773,9 @@ def status_report(cfg, now=None):
     with contextlib.suppress(OSError):
         usage = os.statvfs(root)
         out["free_bytes"] = usage.f_bavail * usage.f_frsize
+    if cfg.get("library_root"):
+        out["library"] = library_status(cfg, now)
+        out["problems"] += out["library"]["problems"]
     if out["problems"]:
         out["state"] = "red"
     return out
@@ -1429,6 +2805,18 @@ def render_status(report):
         tiers = ", ".join(f"{k} {v}" for k, v in sorted(snaps.get("by_tier", {}).items()))
         lines.append(f"  snapshots {snaps.get('count')} ({tiers}) · {snaps.get('bytes', 0) / 1e9:.1f} GB · "
                      f"{(report.get('free_bytes') or 0) / 1e12:.1f} TB free")
+    library = report.get("library") or {}
+    if library.get("daily"):
+        weekly = ", ".join(f"{label} {(w.get('age_minutes') or 0) / 1440:.1f} d ago" if w.get("newest") else
+                           f"{label} none" for label, w in (library.get("weekly") or {}).items())
+        last = library.get("last_run") or {}
+        lines.append(f"  Library         {library['daily']['newest']} "
+                     f"{(library['daily'].get('age_minutes') or 0) / 60:.1f} h ago ({library['daily']['count']} daily)"
+                     f" · weekly: {weekly} · {library.get('exports', {}).get('files', 0)} exports · "
+                     f"{(library.get('bytes') or 0) / 1e9:.1f} GB · credentials {library.get('credentials')}")
+        if last:
+            lines.append(f"  Library run     {last.get('set')} {last.get('outcome')}"
+                         + (f": {last.get('reason')}" if last.get("reason") else ""))
     failure = report.get("last_failure") or {}
     lines.append(f"  last failure    {failure.get('snapshot')} {failure.get('finished_at')}: "
                  f"{'; '.join(failure.get('failures') or [failure.get('error') or ''])}" if failure else
@@ -1479,7 +2867,7 @@ def _verify_packed(snapshot_path, packed):
 #   id=backup@restore_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup restore: unpacks one group of one snapshot into a NEW side folder only (never in place): checksums first; a C delta takes each file from wherever its manifest says (the base or the snapshot itself); a torn last line of a transcript is dropped; a database is unpacked and must pass quick_check.,
+#   comment=oc.sh backup restore: unpacks one group of one snapshot into a NEW side folder only (never in place): checksums first; a C delta takes each file from wherever its manifest says (the base or the snapshot itself); a torn last line of a transcript is dropped; a database is unpacked and must pass quick_check; G's nodes-cache snapshot comes back under its own name and must parse; J unchanged in a daily folder is taken from its own folder.,
 # ]
 def restore_group(cfg, group, snapshot, to):
     """Unpack one group of one snapshot into the new folder `to`; return what was written."""
@@ -1501,8 +2889,19 @@ def restore_group(cfg, group, snapshot, to):
     gcfg = cfg["groups"].get(group)
     if not result or result.get("status") != "ok" or not gcfg:
         raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
+    if result.get("mode") == "unchanged" and result.get("copy_in"):  # J: the copy lives in its own folder
+        return restore_group(cfg, group, result["copy_in"], to)
     dest.mkdir(parents=True)
     out = {"group": group, "snapshot": snapshot, "to": str(dest)}
+    if gcfg["kind"] == "nodes":  # G: the nodes-cache snapshot back under its own name, parsed
+        _verify_packed(snap_path, result.get("packed"))
+        target = dest / (result.get("source_name") or "nodes_export_snapshot.json")
+        with gzip.open(snap_path / result["packed"][0]["file"], "rb") as packed, open(target, "xb") as handle:
+            for block in iter(lambda: packed.read(1 << 20), b""):
+                handle.write(block)
+        json.loads(target.read_bytes())
+        out.update(path=str(target), bytes=target.stat().st_size, parses=True)
+        return out
     if gcfg["kind"] == "sqlite":
         holder = result.get("held_in") or snapshot
         holder_path = root / "snapshots" / holder
@@ -1593,7 +2992,7 @@ def units(cfg, install):
         _sudo("systemctl", "enable", "--now", *TIMERS)
     done = subprocess.run(["systemctl", "list-timers", "--all", *TIMERS], capture_output=True, text=True, timeout=60)
     print((done.stdout or done.stderr).strip())
-    for service in ("wsl-backup-15m.service", "wsl-backup-6h.service", "wsl-backup-daily.service"):
+    for service in (u for u in UNITS if u.endswith(".service")):
         shown = subprocess.run(["systemctl", "show", service, "-p", "Result", "-p", "ExecMainStatus",
                                 "-p", "ExecMainExitTimestamp"], capture_output=True, text=True, timeout=60)
         print(f"{service}: " + " ".join(shown.stdout.split()))
@@ -1607,8 +3006,34 @@ def _write_marker(folder, marker_id):
                 "and only while this marker is here. Plan [ap:UT4IK9]."})
 
 
+def _init_library(cfg, root):
+    """The Library root ManagerLibrary\\system-backup with its marker (moved in from staging, like every Library
+    file) and its daily, weekly and exports folders; never creates ManagerLibrary itself; refuses a folder that
+    is not empty and has no marker."""
+    lib = Path(cfg["library_root"])
+    if not lib.parent.is_dir():
+        raise GuardError(f"{lib.parent} is missing: the Library root is not created (wrong disk?)")
+    if not lib.is_dir():
+        lib.mkdir()
+    if not (lib / MARKER).exists():
+        if any(lib.iterdir()):
+            raise GuardError(f"{lib} is not empty and has no marker: is it the right folder? Nothing written.")
+        refuse_in_syncback_window(_local_now())
+        part = root / LIBRARY_STAGE / f".library-marker-{os.getpid()}.json"
+        _write_marker(part.parent, LIBRARY_ID)
+        os.rename(part.parent / MARKER, part)
+        if os.path.lexists(lib / MARKER):
+            raise GuardError(f"{lib / MARKER} appeared meanwhile: nothing overwritten")
+        os.rename(part, lib / MARKER)
+    check_root(lib, LIBRARY_ID, cfg)
+    for sub in LIBRARY_FOLDERS:
+        (lib / sub).mkdir(exist_ok=True)
+    return lib
+
+
 def init(cfg):
-    """Create the local root with its marker and the staging folder with its own (idempotent; sudo for /var/lib)."""
+    """Create the local root with its marker, the staging folders, and the Library root with its own marker
+    (idempotent; sudo for /var/lib)."""
     root = Path(cfg["local_root"])
     if not root.is_dir():
         root.mkdir()
@@ -1618,7 +3043,7 @@ def init(cfg):
             raise GuardError(f"{root} is not empty and has no marker: is it the right folder? Nothing written.")
         _write_marker(root, LOCAL_ID)
     check_root(root, LOCAL_ID, cfg)
-    for sub in ("snapshots", ".tmp", "receipts"):
+    for sub in ("snapshots", ".tmp", "receipts", LIBRARY_STAGE):
         (root / sub).mkdir(exist_ok=True)
     state = Path(cfg["state_dir"])
     for folder in (state, state / "stage", state / "last-good"):
@@ -1632,7 +3057,9 @@ def init(cfg):
     if not (stage / MARKER).exists():
         _write_marker(stage, STAGE_ID)
     check_root(stage, STAGE_ID, cfg)
-    print(f"ready: {root} (marker {LOCAL_ID}) and {stage} (marker {STAGE_ID})")
+    lib = _init_library(cfg, root) if cfg.get("library_root") else None
+    print(f"ready: {root} (marker {LOCAL_ID}), {stage} (marker {STAGE_ID})"
+          + (f" and {lib} (marker {LIBRARY_ID})" if lib else ""))
     return 0
 
 
@@ -1640,15 +3067,25 @@ def init(cfg):
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The oc.sh backup surface: init, run --tier 15m|6h|daily, status [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER, ack, units [--install].,
+#   comment=The oc.sh backup surface: init, run --tier 15m|1h|6h|daily [--library|--library-catch-up], library [--dry-run] [--weekly|--no-weekly], status [--json], prune --dry-run|--apply, restore GROUP --from SNAPSHOT --to NEW_FOLDER, ack, units [--install].,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, help="default config/backup.json (or OC_BACKUP_CONFIG)")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init", help="the local root and its marker, the staging folder (idempotent)")
+    sub.add_parser("init", help="both roots and their markers, the staging folders (idempotent)")
     command = sub.add_parser("run", help="one snapshot, then thinning")
     command.add_argument("--tier", choices=TIERS, required=True)
+    then = command.add_mutually_exclusive_group()
+    then.add_argument("--library", action="store_true", help="then the Library job, under the same lock (daily)")
+    then.add_argument("--library-catch-up", action="store_true",
+                      help="then the Library job, only when today's set is missing (hourly)")
+    command.add_argument("--json", action="store_true")
+    command = sub.add_parser("library", help="the day's credential-free set into ManagerLibrary\\system-backup")
+    command.add_argument("--dry-run", action="store_true", help="build and check everything in staging, move nothing")
+    weekly = command.add_mutually_exclusive_group()
+    weekly.add_argument("--weekly", action="store_true", help="the weekly items now, whatever the day")
+    weekly.add_argument("--no-weekly", action="store_true", help="no weekly items this run")
     command.add_argument("--json", action="store_true")
     command = sub.add_parser("status", help="freshness, failures, alarms, disk use")
     command.add_argument("--json", action="store_true")
@@ -1670,9 +3107,16 @@ def main(argv=None):
         if args.command == "init":
             return init(cfg)
         if args.command == "run":
-            code, entry = run_snapshot(cfg, args.tier)
+            code, entry = run_snapshot(cfg, args.tier, library="always" if args.library else
+                                       "catch-up" if args.library_catch_up else None)
             if args.json:
                 print(json.dumps(entry, indent=1))
+            return code
+        if args.command == "library":
+            code, entry = run_library(cfg, weekly=True if args.weekly else False if args.no_weekly else None,
+                                      dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(entry, indent=1, default=str))
             return code
         if args.command == "status":
             report = status_report(cfg)

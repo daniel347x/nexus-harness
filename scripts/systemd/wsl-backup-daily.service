@@ -1,5 +1,5 @@
 [Unit]
-Description=WSL backup: the daily base snapshot into /mnt/e/WSL-Backup (opencode-companion oc.sh backup, plan [ap:UT4IK9])
+Description=WSL backup: the daily base snapshot into /mnt/e/WSL-Backup and the Library's daily set (opencode-companion oc.sh backup, plan [ap:UT4IK9])
 After=local-fs.target
 
 [Service]
@@ -8,8 +8,10 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# The daily base waits for a running 15-minute snapshot to finish (up to 15 minutes), never skips.
-ExecStart=/bin/bash "@OC_SH@" backup run --tier daily
+# The daily base waits for a running 15-minute snapshot to finish (up to 15 minutes), never skips; then, under the
+# same lock, the Library job (the credential-free daily set into ManagerLibrary\system-backup, weekly items on the
+# first run of each week from Sunday). It refuses SyncBack's 08:45-09:15 window; the hourly unit catches up after.
+ExecStart=/bin/bash "@OC_SH@" backup run --tier daily --library
 TimeoutStartSec=3600
 Nice=10
 IOSchedulingClass=idle

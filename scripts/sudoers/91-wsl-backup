@@ -1,0 +1,4 @@
+# oc.sh backup (opencode-companion scripts/oc_backup.py, plan [ap:UT4IK9] §5.2): group I reads these two root-only
+# files once a day, from the wsl-backup units (User=daniel347x), with `sudo -n /usr/bin/cat PATH`; nothing else.
+# Installed as /etc/sudoers.d/91-wsl-backup (no dot in the name, or sudo ignores it), 0440 root:root; see docs/backup.md.
+daniel347x ALL=(root) NOPASSWD: /usr/bin/cat /etc/cloudflared/7a4c91e2-5b8d-41a3-9c6f-2e8b4d1a7f39.json, /usr/bin/cat /etc/sudoers.d/90-daniel347x-nopasswd

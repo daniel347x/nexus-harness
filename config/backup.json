@@ -1,5 +1,5 @@
 {
-  "about": "oc.sh backup (scripts/oc_backup.py): the WSL backup. Plan [ap:UT4IK9]; how to use it: docs/backup.md. Paths in groups are relative to home.",
+  "about": "oc.sh backup (scripts/oc_backup.py): the WSL backup. Plan [ap:UT4IK9]; how to use it: docs/backup.md. Paths in groups are relative to home, or to the group's root.",
   "user": "daniel347x",
   "home": "/home/daniel347x",
   "local_root": "/mnt/e/WSL-Backup",
@@ -24,12 +24,16 @@
   "stale_minutes": {
     "15m": 45,
     "6h": 420,
-    "daily": 1560
+    "daily": 1560,
+    "1h": 150,
+    "library": 1560,
+    "library_weekly": 11520
   },
   "busy_fail_minutes": {
     "default": 40,
     "6h": 120,
-    "daily": 60
+    "daily": 60,
+    "library": 60
   },
   "daily_lock_wait_seconds": 900,
   "inline_sqlite_max_bytes": 268435456,
@@ -88,7 +92,26 @@
       "tiers": [
         "15m",
         "daily"
-      ]
+      ],
+      "library": {
+        "omit": [
+          ".claude/.credentials.json",
+          ".claude-third/.credentials.json",
+          ".claude-work/.credentials.json",
+          ".codex/auth.json",
+          ".codex-2/auth.json",
+          ".config/gh/hosts.yml",
+          ".config/opencode/service.json",
+          ".config/opencode-companion/dictation.json",
+          ".config/opencode-companion/elevenlabs.json",
+          ".config/opencode-companion/pane-remote.json",
+          ".config/opencode-companion/read-aloud.json",
+          ".local/state/opencode-companion/claude-annual-enrollments/*",
+          ".ssh/*",
+          ".databucket/*",
+          ".amr/config.json"
+        ]
+      }
     },
     "B": {
       "title": "OpenCode database",
@@ -99,7 +122,15 @@
       "tiers": [
         "15m",
         "daily"
-      ]
+      ],
+      "library": {
+        "empty_tables": [
+          "credential",
+          "account",
+          "control_account",
+          "account_state"
+        ]
+      }
     },
     "C": {
       "title": "Claude transcripts and the host's run folders",
@@ -121,7 +152,12 @@
       "tiers": [
         "15m",
         "daily"
-      ]
+      ],
+      "library": {
+        "daily": "the files changed since the Library's newest C copy",
+        "weekly": "transcripts"
+      },
+      "library_level": 6
     },
     "D": {
       "title": "History database",
@@ -164,10 +200,162 @@
         "6h": 4,
         "daily": 7,
         "weekly": 4
+      },
+      "library": {
+        "weekly": "host",
+        "only_when_clean": true
+      }
+    },
+    "G": {
+      "title": "Workflowy nodes cache: the snapshot the daemon's coherence manifest names",
+      "kind": "nodes",
+      "root": "/mnt/c/Users/userx/AppData/Local/workflowy-mcp",
+      "tiers": [
+        "1h"
+      ],
+      "folder": "nodes",
+      "level": 6,
+      "retention": {
+        "1h": 24,
+        "daily": 14,
+        "weekly": 8
+      },
+      "library": {}
+    },
+    "H": {
+      "title": "the Workflowy daemon's settings and pre-delete exports",
+      "kind": "tree",
+      "root": "/mnt/c/Users/userx/AppData/Local/workflowy-mcp",
+      "sources": [
+        "archive_folder.json",
+        "broker_token",
+        "nexus_backups"
+      ],
+      "required": [
+        "archive_folder.json",
+        "nexus_backups"
+      ],
+      "exclude": [],
+      "level": 6,
+      "tiers": [
+        "daily"
+      ],
+      "library": {
+        "omit": [
+          "broker_token"
+        ],
+        "raw": [
+          "broker_token"
+        ],
+        "exports": "nexus_backups"
+      }
+    },
+    "I": {
+      "title": "rebuild facts: manifests, /etc pieces, repo-local files, worktree patches",
+      "kind": "rebuild",
+      "tiers": [
+        "daily"
+      ],
+      "level": 6,
+      "command_timeout": 120,
+      "path": [
+        "~/.local/node-v24.20.0-linux-x64/bin",
+        "~/.local/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin"
+      ],
+      "commands": {
+        "opencode-version": [
+          "~/.opencode/bin/opencode",
+          "--version"
+        ],
+        "claude-version": [
+          "~/.local/bin/claude",
+          "--version"
+        ],
+        "uv-version": [
+          "~/.local/bin/uv",
+          "--version"
+        ],
+        "node-version": [
+          "~/.local/node-v24.20.0-linux-x64/bin/node",
+          "--version"
+        ],
+        "npm-globals": [
+          "~/.local/node-v24.20.0-linux-x64/bin/npm",
+          "ls",
+          "-g",
+          "--depth=0",
+          "--logs-max=0",
+          "--no-update-notifier"
+        ],
+        "dpkg": [
+          "/usr/bin/dpkg-query",
+          "-W",
+          "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n"
+        ],
+        "apt-manual": [
+          "/usr/bin/apt-mark",
+          "showmanual"
+        ],
+        "unit-files": [
+          "/usr/bin/systemctl",
+          "list-unit-files",
+          "--no-pager"
+        ]
+      },
+      "etc": [
+        "/etc/cloudflared/config.yml",
+        "/etc/cloudflared/7a4c91e2-5b8d-41a3-9c6f-2e8b4d1a7f39.json",
+        "/etc/sudoers.d/90-daniel347x-nopasswd",
+        "/etc/wsl.conf"
+      ],
+      "repo_local": [
+        "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/.oc_config.json",
+        "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/seatbases.json",
+        "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/measure_cache.json"
+      ],
+      "checkouts": [
+        "oc-worktrees/*",
+        "ssh-mcp",
+        "notesdir-theme-categorizer",
+        "typingmind-mcp-original",
+        "workflowy-glimpse-cache"
+      ],
+      "untracked_max_bytes": 1048576,
+      "library": {
+        "omit": [
+          "etc/cloudflared/*.json"
+        ]
+      }
+    },
+    "J": {
+      "title": "Claude Code binaries (copied when the version changes)",
+      "kind": "tree",
+      "sources": [
+        ".local/share/claude/versions",
+        ".local/state/opencode-companion/claude-code-known-good"
+      ],
+      "exclude": [],
+      "tiers": [
+        "daily"
+      ],
+      "folder": "claude",
+      "only_when_changed": true,
+      "level": 1,
+      "retention": {
+        "newest": 2
       }
     }
   },
   "gzip_workers": 8,
   "parallel_gzip_min_bytes": 268435456,
-  "stage_reserve_bytes": 8589934592
+  "stage_reserve_bytes": 8589934592,
+  "library_retention": {
+    "daily": 14,
+    "monthly_firsts": "every month, as the usage backup keeps",
+    "weekly": 4
+  },
+  "scan_workers": 16
 }

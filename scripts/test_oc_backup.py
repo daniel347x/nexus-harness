@@ -36,6 +36,12 @@ def write(path, text):
     return path
 
 
+@pytest.fixture(autouse=True)
+def outside_the_syncback_window(monkeypatch):
+    """A move into the Library checks the real clock; tests run at a fixed 05:20 local, whatever the hour."""
+    monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 11, 24, 5, 20).astimezone())
+
+
 @pytest.fixture
 def env(tmp_path):
     home, root, state = tmp_path / "home", tmp_path / "backup", tmp_path / "state"
@@ -54,8 +60,10 @@ def env(tmp_path):
            make_db(home / ".local/state/opencode-companion/chatgpt-switch.sqlite3", rows=5),
            make_db(home / ".local/state/opencode-companion/usage.sqlite", rows=80),
            make_db(home / ".local/state/opencode-companion/claude-headless/host.sqlite3", rows=120)]
-    cfg = {key: value for key, value in REAL_CONFIG.items()}
-    cfg.update(home=str(home), local_root=str(root), state_dir=str(state), groups=json.loads(json.dumps(REAL_CONFIG["groups"])))
+    # Groups A-F on this fake home; never the real Library (the lenv fixture adds G-J and a fake Library).
+    cfg = {key: value for key, value in REAL_CONFIG.items() if key != "library_root"}
+    cfg.update(home=str(home), local_root=str(root), state_dir=str(state),
+               groups={g: v for g, v in json.loads(json.dumps(REAL_CONFIG["groups"])).items() if g in "ABCDEF"})
     cfg["groups"]["C"]["full_shards"] = 2
     path = tmp_path / "backup.json"
     path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -445,7 +453,7 @@ def test_the_real_config_loads_and_names_both_roots():
     cfg = ob.load_config()
     assert cfg["local_root"] == "/mnt/e/WSL-Backup" and cfg["library_credentials"] == "none"
     assert cfg["library_root"].endswith("ManagerLibrary/system-backup")
-    assert list(cfg["groups"]) == ["A", "B", "C", "D", "E", "F"]
+    assert list(cfg["groups"]) == ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
     assert [ob.group_tiers(cfg["groups"][g]) for g in "AEF"] == [["15m", "daily"], ["6h"], ["6h"]]
     assert cfg["groups"]["E"]["retention"] == {"6h": 4, "daily": 7}
     assert cfg["groups"]["F"]["retention"] == {"6h": 4, "daily": 7, "weekly": 4}
@@ -600,3 +608,416 @@ def test_a_big_file_is_compressed_in_parallel_into_one_readable_gzip(tmp_path):
     assert out["sha256"] == hashlib.sha256(raw).hexdigest() and out["bytes"] == len(raw)
     with pytest.raises(FileExistsError):
         ob.gzip_file(source, tmp_path / "big.bin.gz", 1, cfg)  # never overwrites
+
+
+# ---------------------------------------------------------------- leg 4: G, H, I, J and the Library
+
+SECRETS = {
+    "claude": "sk-ant-oat01-planted-access-0001",
+    "service": "svcpassword-planted-0002-xyz",
+    "opencode_json": "ocjsonbearer-planted-0003-abc",
+    "mcp": "mcpbearer-planted-0004-defg",
+    "credential": "sk-or-v1-planted-credential-0005",
+    "broker": "brokertoken-planted-0006-ghij",
+    "tunnel": "tunnelsecret-planted-0007-klmn",
+    "account": "account-access-planted-0008-op",
+}
+PEM_LINES = ["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB", "AAAAMwAAAAtzc2gtZWQyNTUxOQAAACBplanted0009",
+             "QyNTUxOQAAACBplantedprivatekeylastline0010"]
+
+
+def git(cwd, *args):
+    import subprocess
+    subprocess.run(["/usr/bin/git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
+                   check=True, capture_output=True)
+
+
+@pytest.fixture
+def lenv(env, tmp_path, monkeypatch):
+    """env plus groups G-J on fake Windows, /etc and repository folders, a fake Library with neighbours, and a
+    secret planted in every source."""
+    s = SECRETS
+    home = env.home
+    write(home / ".claude/.credentials.json", json.dumps({"claudeAiOauth": {"accessToken": s["claude"],
+                                                                             "refreshToken": "refresh-planted-0099"}}))
+    write(home / ".config/opencode/service.json", json.dumps({"port": 4096, "password": s["service"]}))
+    write(home / ".config/opencode/opencode.json", json.dumps({"mcp": {"workflowy": {"headers": {
+        "Authorization": "Bearer " + s["opencode_json"]}}}}))
+    write(home / ".ssh/id_test", "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(PEM_LINES) +
+          "\n-----END OPENSSH PRIVATE KEY-----\n")
+    write(home / ".claude/projects/p0/leak.jsonl", json.dumps({"tool_output": f"{s['claude']} {s['service']} "
+                                                                              f"{s['credential']} {s['broker']}"}) + "\n")
+    write(home / ".local/state/opencode-companion/claude-headless/1111/g000001/mcp.json",
+          json.dumps({"mcpServers": {"workflowy": {"headers": {"Authorization": "Bearer " + s["mcp"]}}}}))
+    db = env.dbs[0]
+    db.executescript("""
+        CREATE TABLE credential (id TEXT, integration_id TEXT, value TEXT);
+        CREATE TABLE account (id TEXT, access_token TEXT, refresh_token TEXT);
+        CREATE TABLE control_account (email TEXT, access_token TEXT, refresh_token TEXT);
+        CREATE TABLE account_state (id INTEGER, active_account_id TEXT);
+        CREATE TABLE kv (key TEXT, value TEXT);""")
+    db.execute("INSERT INTO credential VALUES ('c1', 'openrouter', ?)", (json.dumps({"type": "api", "key": s["credential"]}),))
+    db.execute("INSERT INTO account VALUES ('a1', ?, 'refresh-acct-planted-0011')", (s["account"],))
+    db.execute("INSERT INTO account_state VALUES (1, 'a1')")
+    db.execute("INSERT INTO kv VALUES ('printed', ?)", (f"an agent printed {s['credential']} here",))
+    db.execute("INSERT INTO t(body) VALUES (?)", (f"and {s['service']} in a message",))
+    db.commit()
+    daemon = tmp_path / "winlocal" / "workflowy-mcp"
+    write(daemon / "archive_folder.json", '{"archive_folder": "E:\\\\x"}')
+    write(daemon / "broker_token", s["broker"] + "\n")
+    write(daemon / "nexus_backups/20261104-174109- TEST export one-0b024e.json",
+          json.dumps({"nodes": [{"nm": "subtree", "no": "a key " + s["credential"]}]}))
+    write(daemon / "nexus_backups/20261110-042156- TEST export two-54e36d.json", json.dumps({"nodes": [{"nm": "two"}]}))
+    snapshot = write(daemon / "nodes_export_cache/20261124-020924-1_pid1_nodes_export_snapshot.json",
+                     json.dumps({"nodes": [{"id": i, "nm": f"node {i}", "no": "x" * 50} for i in range(200)] +
+                                [{"id": "k", "nm": "keys", "no": "pasted " + s["service"]}]}))
+    write(daemon / "cartographer_jobs/.coherence/b2c63e70/manifest.json",
+          json.dumps({"base_snapshot_path": str(snapshot), "updated_at": "2026-11-24T07:09:24Z"}))
+    write(daemon / "cartographer_jobs/.invocations/job-1.json", "{}")
+    etc = tmp_path / "etc"
+    write(etc / "cloudflared/config.yml", "tunnel: 7a4c91e2\ncredentials-file: /etc/cloudflared/7a4c91e2.json\n")
+    write(etc / "cloudflared/7a4c91e2.json", json.dumps({"AccountTag": "acct", "TunnelSecret": s["tunnel"]}))
+    rootonly = write(etc / "sudoers.d/90-test", "daniel347x ALL=(ALL) NOPASSWD: ALL\n")
+    rootonly.chmod(0)
+    write(etc / "wsl.conf", "[boot]\nsystemd=true\n")
+    sudo_calls = []
+    monkeypatch.setattr(ob, "_sudo_read", lambda path: sudo_calls.append(str(path)) or
+                        b"daniel347x ALL=(ALL) NOPASSWD: ALL\n")
+    repo_local = write(tmp_path / "__repos/opencode-companion/scripts/.oc_config.json", '{"manager": 323}')
+    checkout = home / "ssh-mcp"
+    write(checkout / "a.txt", "one\n")
+    git(checkout, "init", "-q")
+    git(checkout, "add", "a.txt")
+    git(checkout, "commit", "-q", "-m", "one")
+    write(checkout / "a.txt", f"one\nchanged with {s['tunnel']}\n")
+    write(checkout / "untracked.txt", "new file\n")
+    version = home / ".local/share/claude/versions/2.1.330"
+    version.parent.mkdir(parents=True)
+    version.write_bytes(os.urandom(50_000))
+    known_good = home / ".local/state/opencode-companion/claude-code-known-good/2.1.330"
+    known_good.parent.mkdir(parents=True)
+    os.link(version, known_good)
+    library = tmp_path / "ManagerLibrary"
+    for neighbour in ("history", "usage-db", "workflowy", "app-marks"):
+        write(library / neighbour / "keep.json", f'{{"{neighbour}": true}}')
+    groups = json.loads(json.dumps(REAL_CONFIG["groups"]))
+    cfg = {k: v for k, v in env.cfg.items() if k != "_path"}
+    cfg["groups"] = dict(cfg["groups"])
+    cfg["groups"]["G"] = dict(groups["G"], root=str(daemon))
+    cfg["groups"]["H"] = dict(groups["H"], root=str(daemon))
+    cfg["groups"]["I"] = dict(groups["I"], commands={"echo-version": ["/bin/echo", "v1.2.3"]}, path=["/usr/bin", "/bin"],
+                              etc=[str(etc / "cloudflared/config.yml"), str(etc / "cloudflared/7a4c91e2.json"),
+                                   str(rootonly), str(etc / "wsl.conf")], repo_local=[str(repo_local)],
+                              checkouts=["ssh-mcp", "oc-worktrees/*"], library={"omit": ["*etc/cloudflared/*.json"]})
+    cfg["groups"]["J"] = groups["J"]
+    cfg.update(library_root=str(library / "system-backup"), scan_workers=2)
+    path = tmp_path / "backup-lenv.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    cfg = ob.load_config(path)
+    ob.init(cfg)
+    fields = dict(vars(env))
+    fields.update(cfg=cfg, daemon=daemon, etc=etc, library=library, lib=library / "system-backup", snapshot=snapshot,
+                  sudo_calls=sudo_calls, checkout=checkout)
+    yield SimpleNamespace(**fields)
+    rootonly.chmod(0o600)
+    (daemon / "cartographer_jobs").chmod(0o755)
+
+
+def library_run(env, minutes, expect=0, **kwargs):
+    code, entry = ob.run_library(env.cfg, now=T0 + timedelta(minutes=minutes), **kwargs)
+    assert code == expect, entry
+    return entry
+
+
+def every_library_byte(lib):
+    """Each Library file's bytes, decompressed when gzipped (a tar.gz decompresses to its members' bytes)."""
+    for path in sorted(lib.rglob("*")):
+        if path.is_file():
+            data = path.read_bytes()
+            yield path, gzip.decompress(data) if path.name.endswith(".gz") else data
+
+
+def tree_fingerprint(*roots):
+    out = {}
+    for root in roots:
+        for path in sorted(Path(root).rglob("*")):
+            if path.is_file() and not path.name.endswith("-shm") and os.access(path, os.R_OK):
+                out[str(path)] = (path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest())
+    return out
+
+
+def prepare(env):
+    run(env, "daily", 0)
+    run(env, "1h", 3)
+    run(env, "6h", 5)
+
+
+def test_the_library_set_carries_no_credential_and_lands_whole_under_new_names(lenv):
+    neighbours = tree_fingerprint(*(lenv.library / n for n in ("history", "usage-db", "workflowy", "app-marks")))
+    prepare(lenv)
+    entry = library_run(lenv, 10)
+    assert entry["outcome"] == "ok" and entry["secrets"]["known"] >= len(SECRETS)
+    names = sorted(p.relative_to(lenv.lib).as_posix() for p in lenv.lib.rglob("*") if p.is_dir())
+    assert names == ["daily", "daily/20261124T1025Z-library", "exports", "exports/20261124T1025Z-exports", "weekly",
+                     "weekly/20261124T1025Z-weekly-host", "weekly/20261124T1025Z-weekly-transcripts"]
+    daily = lenv.lib / "daily/20261124T1025Z-library"
+    assert sorted(p.name for p in daily.iterdir()) == ["A.tar.gz", "B.sqlite3.gz", "C-manifest.json.gz", "C.tar.gz",
+                                                       "G.json.gz", "H.tar.gz", "I.tar.gz", "receipt.json"]
+    for path, data in every_library_byte(lenv.lib):  # the exact-value search over every Library byte
+        for label, value in SECRETS.items():
+            assert value.encode() not in data, f"{label} reached {path}"
+        for line in PEM_LINES:
+            assert line.encode() not in data, f"the private key reached {path}"
+    a = tar_names(daily / "A.tar.gz")
+    assert ".claude/.credentials.json" not in a and ".config/opencode/service.json" not in a and ".ssh/id_test" not in a
+    assert ".config/opencode/opencode.json" in a and ".claude.json" in a  # kept, its bearer header masked
+    assert tar_names(daily / "H.tar.gz") == ["archive_folder.json"]  # no broker_token; exports go on their own
+    i = tar_names(daily / "I.tar.gz")
+    assert not any(n.endswith("cloudflared/7a4c91e2.json") for n in i) and any(n.endswith("cloudflared/config.yml") for n in i)
+    assert any(n.endswith("sudoers.d/90-test") for n in i) and lenv.sudo_calls, "a root-only file is read through sudo"
+    weekly_c = lenv.lib / "weekly/20261124T1025Z-weekly-transcripts"
+    c_members = [n for f in sorted(weekly_c.glob("C-*.tar.gz")) for n in tar_names(f)]
+    assert any(n.endswith("g000001/mcp.json") for n in c_members), "mcp.json goes in, its token masked"
+    receipt_items = json.loads((daily / "receipt.json").read_text())["items"]
+    assert receipt_items["B"]["emptied"] == {"credential": 1, "account": 1, "control_account": 0, "account_state": 1}
+    assert all(i["status"] == "ok" for i in receipt_items.values())
+    side = lenv.tmp / "b-from-library.sqlite3"
+    side.write_bytes(gzip.decompress((daily / "B.sqlite3.gz").read_bytes()))
+    with sqlite3.connect(side) as copy:
+        assert copy.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert [copy.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in
+                ("credential", "account", "control_account", "account_state")] == [0, 0, 0, 0]
+        assert copy.execute("SELECT count(*) FROM t").fetchone()[0] == 51, "only secrets were masked, no row lost"
+    host = lenv.lib / "weekly/20261124T1025Z-weekly-host"
+    assert json.loads((host / "receipt.json").read_text())["items"]["F"]["clean"] is True
+    exports = json.loads((lenv.lib / "exports/20261124T1025Z-exports/receipt.json").read_text())["items"]["H"]
+    assert exports["new"] == 2
+    assert tree_fingerprint(*(lenv.library / n for n in ("history", "usage-db", "workflowy", "app-marks"))) == neighbours
+    assert [p.name for p in (lenv.root / ob.LIBRARY_STAGE).iterdir()] == [], "nothing is left in staging"
+    assert [p.name for p in (lenv.state / "stage").iterdir()] == [ob.MARKER]
+    later = library_run(lenv, 24 * 60 + 10)  # the next day: the changed files only, no export twice
+    nxt = lenv.lib / "daily/20261125T1025Z-library"
+    assert later["outcome"] == "ok" and nxt.is_dir() and not (lenv.lib / "exports/20261125T1025Z-exports").exists()
+    assert json.loads((nxt / "receipt.json").read_text())["items"]["C"]["changed"] == 0
+
+
+def test_library_dry_run_builds_and_checks_but_moves_nothing(lenv):
+    prepare(lenv)
+    entry = library_run(lenv, 10, dry_run=True)
+    assert entry["outcome"] == "ok" and entry["moved"] == [] and len(entry["sets"]) == 4
+    assert [p for p in lenv.lib.rglob("*") if p.is_file() and p.name != ob.MARKER] == []
+    assert [p.name for p in (lenv.root / ob.LIBRARY_STAGE).iterdir()] == []
+    assert not (lenv.root / "receipts/library-last-run.json").exists()
+
+
+def test_the_library_never_overwrites_and_refuses_without_its_marker(lenv):
+    prepare(lenv)
+    taken = write(lenv.lib / "daily/20261124T1025Z-library/receipt.json", '{"someone": "else"}')
+    before = taken.read_bytes()
+    entry = library_run(lenv, 10, expect=ob.EXIT_FAILED)
+    assert "already exists" in entry["error"] and taken.read_bytes() == before
+    assert sorted(p.name for p in taken.parent.iterdir()) == ["receipt.json"]
+    (lenv.lib / ob.MARKER).rename(lenv.tmp / "library-marker-aside.json")
+    snapshot_before = tree_fingerprint(lenv.lib)
+    entry = library_run(lenv, 20, expect=ob.EXIT_FAILED)
+    assert "missing" in entry["error"] and tree_fingerprint(lenv.lib) == snapshot_before
+    report = ob.status_report(lenv.cfg)
+    assert report["state"] == "red" and any(p.startswith("Library:") for p in report["problems"])
+
+
+def test_the_library_refuses_syncback_s_window_at_the_start_and_before_each_move_in(lenv, monkeypatch):
+    prepare(lenv)
+    inside = datetime(2026, 11, 24, 8, 50).astimezone().astimezone(timezone.utc)
+    code, entry = ob.run_library(lenv.cfg, now=inside)
+    assert code == 0 and entry["outcome"] == "refused" and entry["expected"]
+    assert not list((lenv.lib / "daily").iterdir())
+    monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 11, 24, 8, 46).astimezone())
+    entry = library_run(lenv, 10)  # started at 05:25, but the move-in lands at 08:46
+    assert entry["outcome"] == "refused" and entry["moved"] == [] and "window" in entry["reason"]
+    assert not [p for p in lenv.lib.rglob("*") if p.is_file() and p.name != ob.MARKER]
+    report = ob.status_report(lenv.cfg)
+    assert any("no daily set" in p for p in report["problems"]), "a day without a Library copy still shows"
+    last = json.loads((lenv.root / "receipts/library-last-run.json").read_text())
+    assert last["outcome"] == "refused" and not (lenv.root / "receipts/library-last-failure.json").exists()
+    monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 11, 24, 9, 20).astimezone())
+    assert ob.library_due(lenv.cfg, datetime(2026, 11, 24, 9, 20).astimezone())  # the hourly catch-up takes it
+    assert not ob.library_due(lenv.cfg, datetime(2026, 11, 24, 9, 0).astimezone())
+    code, entry = ob.run_snapshot(lenv.cfg, "1h", now=T0 + timedelta(minutes=250), library="catch-up")
+    assert code == 0 and entry["library"]["outcome"] == "ok"
+    assert not ob.library_due(lenv.cfg, datetime(2026, 11, 24, 10, 5).astimezone())
+
+
+def library_sets(days, start=datetime(2026, 10, 1, 10, 25, tzinfo=timezone.utc)):
+    daily = [{"name": f"{start + timedelta(days=d):%Y%m%dT%H%MZ}-library", "at": start + timedelta(days=d),
+              "label": None, "receipt": {"items": {}}, "path": None} for d in range(days)]
+    weekly = [{"name": f"{start + timedelta(days=d):%Y%m%dT%H%MZ}-weekly-{label}", "at": start + timedelta(days=d),
+               "label": label, "receipt": {"items": {}}, "path": None}
+              for d in range(0, days, 7) for label in ("host", "transcripts")]
+    return daily, weekly
+
+
+def test_library_rotation_keeps_14_daily_the_first_of_each_month_and_4_weekly():
+    daily, weekly = library_sets(60)  # 1 Oct - 29 Nov
+    plan = ob.plan_library_thinning(daily, weekly, {"library_retention": {"daily": 14, "weekly": 4},
+                                                    "max_removals_per_run": 10_000}, tz=timezone.utc)
+    kept = [s["name"] for s in daily + weekly if s["name"] in plan["keep"]]
+    kept_daily = [n for n in kept if n.endswith("-library")]
+    assert len(kept_daily) == 14 + 2  # the newest 14 days, plus the 1st of October and of November (outside them)
+    assert {"20261001T1025Z-library", "20261101T1025Z-library"} <= set(kept_daily)
+    assert sum(n.endswith("-weekly-host") for n in kept) == 4 and sum(n.endswith("-weekly-transcripts") for n in kept) == 4
+    assert len(plan["remove"]) == len(daily) + len(weekly) - len(kept)
+    few, few_weekly = library_sets(14)
+    assert ob.plan_library_thinning(few, few_weekly[:2], {}, tz=timezone.utc)["remove"] == []  # the floors
+    capped = ob.plan_library_thinning(daily, weekly, {}, tz=timezone.utc)
+    assert len(capped["remove"]) == 4 and capped["deferred"]
+    unreadable = [dict(s, receipt=None) if i == 3 else s for i, s in enumerate(daily)]
+    assert daily[3]["name"] in ob.plan_library_thinning(unreadable, weekly, {}, tz=timezone.utc)["keep"]
+
+
+def test_library_rotation_deletes_only_through_the_guard_and_a_refused_delete_is_retried(lenv, monkeypatch):
+    prepare(lenv)
+    for day in range(20):  # twenty old daily sets of the tool's own, in October
+        folder = lenv.lib / "daily" / f"{datetime(2026, 10, 2, 10, 25) + timedelta(days=day):%Y%m%dT%H%MZ}-library"
+        write(folder / "receipt.json", json.dumps({"finished_at": "2026-10-02T10:30:00Z"}))
+        write(folder / "A.tar.gz", "x")
+    foreign = write(lenv.lib / "daily/not-ours/notes.txt", "keep")
+    real_unlink = os.unlink
+
+    def busy(path, *a, **k):  # SyncBack holds the first file the rotation touches
+        if str(path).endswith("20261003T1025Z-library/A.tar.gz"):
+            raise PermissionError(13, "the file is open in another program")
+        return real_unlink(path, *a, **k)
+
+    monkeypatch.setattr(ob.os, "unlink", busy)
+    entry = library_run(lenv, 10)
+    assert entry["outcome"] == "ok" and len(entry["thinning"]["removed"]) == 3
+    assert any("retried at the next run" in p for p in entry["problems"])
+    monkeypatch.setattr(ob.os, "unlink", real_unlink)
+    entry = library_run(lenv, 70, weekly=False)
+    assert "20261003T1025Z-library" in entry["thinning"]["removed"]
+    assert foreign.exists() and (lenv.lib / "daily/20261002T1025Z-library").exists(), "the first of October stays"
+
+
+def test_g_copies_the_snapshot_the_manifest_names_and_a_vanished_one_is_a_warning(lenv):
+    (lenv.daemon / "cartographer_jobs").chmod(0o311)  # listing it would fail: only .coherence/*/manifest.json is read
+    entry = run(lenv, "1h", 0)
+    assert entry["snapshots"] == ["20261124T1015Z-1h-nodes"]
+    folder = lenv.root / "snapshots/20261124T1015Z-1h-nodes"
+    assert gzip.decompress((folder / "G.json.gz").read_bytes()) == lenv.snapshot.read_bytes()
+    assert receipt(lenv, folder.name)["groups"]["G"]["nodes"] == 201
+    side = lenv.tmp / "restore-g"
+    assert ob.restore_group(lenv.cfg, "G", folder.name, str(side))["parses"]
+    manifest = lenv.daemon / "cartographer_jobs/.coherence/b2c63e70/manifest.json"
+    manifest.write_text(json.dumps({"base_snapshot_path": str(lenv.snapshot.with_name("gone.json"))}))
+    entry = run(lenv, "1h", 60)
+    assert entry["warnings"] and entry["thinning"]["skipped"] and "vanished" in entry["warnings"][0]
+    entry = run(lenv, "1h", 120, expect=ob.EXIT_FAILED)
+    assert any("twice in a row" in f for f in entry["failures"])
+    assert ob.windows_to_wsl(r"C:\Users\userx\AppData\Local\workflowy-mcp\nodes_export_cache\x.json") == \
+        "/mnt/c/Users/userx/AppData/Local/workflowy-mcp/nodes_export_cache/x.json"
+
+
+def test_g_keeps_24_hourly_14_daily_and_8_weekly():
+    snaps, moment = [], datetime(2026, 9, 1, 0, 5, tzinfo=timezone.utc)
+    while moment < datetime(2026, 11, 24, tzinfo=timezone.utc):
+        snaps.append({"name": f"{moment:%Y%m%dT%H%MZ}-1h-nodes", "at": moment, "tier": "1h", "label": "nodes",
+                      "receipt": {"groups": {"G": {"status": "ok"}}, "depends_on": []}, "path": None})
+        moment += timedelta(hours=1)
+    plan = ob.plan_thinning(snaps, {"groups": REAL_CONFIG["groups"], "max_removals_per_run": 10 ** 6}, tz=timezone.utc)
+    reasons = [r for s in snaps for r in plan["keep"].get(s["name"], [])]
+    assert (sum(r.startswith("G hourly") for r in reasons), sum(r.startswith("G daily") for r in reasons),
+            sum(r.startswith("G weekly") for r in reasons)) == (24, 14, 8)
+
+
+def test_j_is_copied_once_per_new_version_and_keeps_2(lenv):
+    entry = run(lenv, "daily", 0)
+    assert entry["snapshots"] == ["20261124T1015Z-daily", "20261124T1015Z-daily-claude"]
+    with tarfile.open(lenv.root / "snapshots/20261124T1015Z-daily-claude/J.tar.gz", "r:gz") as tar:
+        members = {m.name: m for m in tar.getmembers() if not m.isdir()}
+    assert members[".local/share/claude/versions/2.1.330"].isfile()
+    assert members[".local/state/opencode-companion/claude-code-known-good/2.1.330"].islnk(), "one copy, one link"
+    entry = run(lenv, "daily", 24 * 60)
+    assert entry["snapshots"] == ["20261125T1015Z-daily"], "unchanged: no second copy"
+    j = receipt(lenv, "20261125T1015Z-daily")["groups"]["J"]
+    assert j["mode"] == "unchanged" and j["copy_in"] == "20261124T1015Z-daily-claude"
+    assert "20261124T1015Z-daily-claude" not in receipt(lenv, "20261125T1015Z-daily")["depends_on"]
+    side = lenv.tmp / "restore-j"
+    assert ob.restore_group(lenv.cfg, "J", "20261125T1015Z-daily", str(side))["files"] == 1
+    assert os.path.samefile(side / ".local/share/claude/versions/2.1.330",
+                            side / ".local/state/opencode-companion/claude-code-known-good/2.1.330")
+    for day, version in ((2, "2.1.331"), (3, "2.1.332")):
+        (lenv.home / f".local/share/claude/versions/{version}").write_bytes(os.urandom(1000))
+        run(lenv, "daily", day * 24 * 60)
+    plan = ob.plan_thinning(ob.list_snapshots(lenv.root), dict(lenv.cfg, max_removals_per_run=100))
+    claude = [n for n in sorted(plan["keep"]) if n.endswith("-daily-claude")]
+    assert claude == ["20261126T1015Z-daily-claude", "20261127T1015Z-daily-claude"]
+
+
+def test_i_records_manifests_etc_repo_local_files_and_uncommitted_patches(lenv):
+    index_before = (lenv.checkout / ".git/index").stat().st_mtime_ns
+    entry = run(lenv, "daily", 0)
+    got = receipt(lenv, entry["snapshots"][0])["groups"]["I"]
+    assert got["status"] == "ok" and all(v == "ok" for v in got["items"].values()), got
+    with tarfile.open(lenv.root / "snapshots" / entry["snapshots"][0] / "I.tar.gz", "r:gz") as tar:
+        names = tar.getnames()
+        assert tar.extractfile("manifests/echo-version.txt").read().endswith(b"v1.2.3\n")
+        assert b"changed with" in tar.extractfile("checkouts/ssh-mcp/diff.patch").read()
+        assert tar.extractfile("checkouts/ssh-mcp/untracked/untracked.txt").read() == b"new file\n"
+    assert "repo-local/opencode-companion/scripts/.oc_config.json" in names and "index.json" in names
+    assert (lenv.checkout / ".git/index").stat().st_mtime_ns == index_before, "git --no-optional-locks wrote nothing"
+
+
+def test_every_source_is_only_read_the_daemon_folder_included(lenv):
+    roots = (lenv.home, lenv.daemon, lenv.etc, lenv.tmp / "__repos")
+    before = tree_fingerprint(*roots)
+    prepare(lenv)
+    library_run(lenv, 10)
+    assert tree_fingerprint(*roots) == before
+
+
+def test_library_credentials_clear_carries_the_same_items_as_they_are(lenv):
+    cfg = dict(lenv.cfg, library_credentials="clear")
+    lenv.cfg = cfg
+    prepare(lenv)
+    entry = library_run(lenv, 10)
+    assert entry["outcome"] == "ok" and entry["credentials"] == "clear"
+    daily = lenv.lib / "daily/20261124T1025Z-library"
+    assert ".claude/.credentials.json" in tar_names(daily / "A.tar.gz")
+    assert "broker_token" in tar_names(daily / "H.tar.gz")
+    assert SECRETS["credential"].encode() in gzip.decompress((daily / "B.sqlite3.gz").read_bytes())
+
+
+def test_status_shows_the_library_and_new_groups_and_goes_red_a_day_later(lenv):
+    prepare(lenv)
+    run(lenv, "15m", 15)
+    library_run(lenv, 16)
+    finished = json.loads((lenv.root / "receipts/last-success.json").read_text())["finished_at"]
+    now = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) + timedelta(minutes=5)
+    report = ob.status_report(lenv.cfg, now=now)
+    assert report["state"] == "ok", report["problems"]
+    assert set(report["groups"]) == set("ABCDEFGHIJ")
+    assert report["groups"]["G"]["stale_limit_minutes"] == 150 and report["groups"]["H"]["stale_limit_minutes"] == 1560
+    lib = report["library"]
+    assert lib["daily"]["count"] == 1 and lib["weekly"]["host"]["count"] == 1 and lib["exports"]["files"] == 2
+    assert "Library" in ob.render_status(report)
+    late = ob.status_report(lenv.cfg, now=now + timedelta(hours=27))
+    assert any("no daily set" in p for p in late["problems"])
+
+
+def test_units_render_the_hourly_unit_and_the_daily_library_job(env):
+    rendered = ob.render_units(env.cfg)
+    assert "OnCalendar=*-*-* *:05:00" in rendered["wsl-backup-1h.timer"]
+    assert "backup run --tier 1h --library-catch-up" in rendered["wsl-backup-1h.service"]
+    assert "backup run --tier daily --library" in rendered["wsl-backup-daily.service"]
+    assert not any("@" in text for text in rendered.values())
+    sudoers = (ob.HERE / "sudoers" / "91-wsl-backup").read_text()
+    rule = [line for line in sudoers.splitlines() if line and not line.startswith("#")]
+    assert len(rule) == 1 and "*" not in rule[0] and rule[0].count("/usr/bin/cat /etc/") == 2
+
+
+def test_new_tier_and_set_names_are_only_the_tool_s_own():
+    assert ob.SNAPSHOT_RE.fullmatch("20261124T1005Z-1h-nodes") and ob.TMP_RE.fullmatch(".tmp-20261124T1025Z-library-12")
+    assert ob.LIBRARY_DAILY_RE.fullmatch("20261124T1025Z-library")
+    assert ob.LIBRARY_WEEKLY_RE.fullmatch("20261124T1025Z-weekly-host")
+    for bad in ("history", "usage-db", "20261124T1025Z-library-x", "workflowy", "20261124T1025Z-weekly-other"):
+        assert not ob.LIBRARY_DAILY_RE.fullmatch(bad) and not ob.LIBRARY_WEEKLY_RE.fullmatch(bad)

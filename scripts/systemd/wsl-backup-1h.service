@@ -1,0 +1,17 @@
+[Unit]
+Description=WSL backup: the hourly copy of the Workflowy nodes cache into /mnt/e/WSL-Backup (opencode-companion oc.sh backup, plan [ap:UT4IK9])
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Group G every hour; then the Library job only when today's set is missing (a 05:15 run refused inside SyncBack's
+# 08:45-09:15 window, or a missed day), never inside that window.
+ExecStart=/bin/bash "@OC_SH@" backup run --tier 1h --library-catch-up
+TimeoutStartSec=3600
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
