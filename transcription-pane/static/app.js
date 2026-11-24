@@ -1617,13 +1617,14 @@ async function refine(mode, passage, chainFocus) {
   return outcome;
 }
 
+// 🧱 The desktop structure pass (startStructure) and the wait before a Send (sendGate).
+let structure = null, sendGate = null;
 // @beacon[
 //   id=opc-pane@desktopStructure,
 //   slice_labels=opc-pane,
 //   kind=ast,
 //   comment=The desktop's 🧱 background structure pass on the main box's drafts (structure-pass.js opcStructure.lane and gate, as /m's phoneStructure; Leg 10): a pass follows a region Refine (a selection or After ---) that applied, about 9 s later once nothing runs on that draft (busy: its Refine, a Send in flight, a bound or Reply Send waiting, or a receipt awaited); a whole-box Refine triggers none. Its request is the main Refine's own: provider, model, parts (a saved system prompt included) and the same conversation context (buildContext, never refreshContext, which repaints the context line), then STRUCTURE MODE, with its own deadline and its cost in the Refine total. An applied pass keeps the caret, flashes the box and offers ↶ in #structure; Send (its button and keys) and RA&S's Send wait there for a pass running on their draft, with Send now and ✕ Cancel send. startStructure(clock) builds the lane and the gate (a test passes its clock).,
 // ]
-let structure = null, sendGate = null;
 function startStructure(clock = {}) {
   structure = globalThis.opcStructure && globalThis.opcRefineCore ? opcStructure.lane({ active: () => drafts ? drafts.activeId() : null,
     text: draftText, busy: structureBusy, write: structureWrite, request: structureRequest, applied: structureApplied,
