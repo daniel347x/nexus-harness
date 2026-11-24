@@ -5236,7 +5236,11 @@ Finish and send, or Send pressed meanwhile, waits for it ("Structuring the draft
 leaves "🧱 what changed · ↶" above it (↶: the text from before the pass, chunks added since kept). Its prompt is the
 normal Refine's system prompt (a saved override too), the conversation, then the fixed `REFINE_STRUCTURE_*` of
 `refine-defaults.js`, so its prefix is cached as Refine's is; the standard Refine request is unchanged
-(`tests/structure-pass.test.cjs`, a golden recorded from main). Browser-only: a `/m` reload. The button is
+(`tests/structure-pass.test.cjs`, a golden recorded from main). Browser-only: a `/m` reload. On the desktop (Leg 10)
+the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
+whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
+send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop
+reload). The button is
 the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
 while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
 send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,

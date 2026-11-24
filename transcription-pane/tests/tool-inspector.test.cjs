@@ -557,8 +557,9 @@ test('global Send and Refine shortcuts are blocked only while inspector/divider 
   const start = app.indexOf("  document.addEventListener('keydown', (e) => {");
   const end = app.indexOf('\n  });', start) + 6;
   let handler, sends = 0, refines = 0;
+  // The Send keys send through sendWithStructure (Leg 10: a Send waits for a 🧱 structure pass running on its draft).
   vm.runInNewContext(__u13Reader+'\n'+app.slice(start, end), { document: { addEventListener: (_, f) => { handler = f; } },
-    send: () => sends++, refine: () => refines++ });
+    sendWithStructure: () => sends++, refine: () => refines++ });
   const keys = [{ key: 'Enter', ctrlKey: true }, { key: 'Enter', ctrlKey: true, altKey: true, shiftKey: true },
     { key: 'F11', shiftKey: true }, { key: 'F4' }, { key: 'r', altKey: true }];
   for (const scoped of [true, false]) for (const key of keys) {
