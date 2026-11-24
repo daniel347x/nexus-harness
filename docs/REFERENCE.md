@@ -1205,11 +1205,15 @@ files' states; a file is `dormant` until the cache sees the root gone, then `act
 read, but a seal archived with its program cannot be undone.
 
 `oc-archive-daily.timer` is the only scheduled owner. It runs `oc.sh archive_daily --apply` at **19:00 UTC**
-(2 PM Eastern standard time, 3 PM daylight time), once a day with no catch-up runs. Install or refresh the user
-units from the primary checkout with `bash scripts/oc.sh archive_schedule --install`; stop future runs with
-`systemctl --user disable --now oc-archive-daily.timer`. The service needs the Windows Workflowy daemon and may
-need a connected tab. It writes the usual `~/.local/state/opencode-companion/archive/daily/daily-‹UTC›Z.json`
-receipt and logs to `journalctl --user -u oc-archive-daily.service`.
+(2 PM Eastern standard time, 3 PM daylight time), once a day with no catch-up runs. It is a **system** unit in
+`/etc/systemd/system` running as the installing user (User, Group, HOME), like the backup and History-capture
+timers, so a lost home cannot take it. Install it, or refresh it after a unit change, from the primary checkout
+with `bash scripts/oc.sh archive_schedule --install` (as the user, not root: it calls `sudo -n` itself; rewrites a
+unit only when its text changed; keeps the slot clock; disables, never deletes, an old user-unit copy). Stop
+future runs with `sudo systemctl disable --now oc-archive-daily.timer`. The service needs the Windows Workflowy
+daemon and may need a connected tab; a run longer than 20 hours is stopped. It writes the usual
+`~/.local/state/opencode-companion/archive/daily/daily-‹UTC›Z.json` receipt and logs to
+`journalctl -u oc-archive-daily.service`.
 
 A missed slot, failure, actionable hold or seal warning sends one notice through the Manager-on-duty route.
 Ordinary quick-program age holds do not alert. If delivery cannot be confirmed, the notice waits in

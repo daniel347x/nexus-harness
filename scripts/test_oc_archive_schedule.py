@@ -34,27 +34,78 @@ def fixture_receipt(folder, **fields):
     return receipt
 
 
-def test_installer_uses_repo_units_and_never_resets_slot_on_reinstall(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
-    state, units = tmp_path / "schedule", tmp_path / "units"
-    assert schedule.install(state, units, clock(22, 20)) == 0
+class FakeSudo:
+    """subprocess.run for the installer: `sudo -n tee PATH` writes PATH, every call is recorded, nothing runs."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append(argv)
+        if argv[:3] == ["sudo", "-n", "tee"]:
+            Path(argv[3]).write_text(kw["input"], encoding="utf-8")
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+
+def test_installer_writes_system_units_through_sudo_and_never_resets_slot_on_reinstall(tmp_path, monkeypatch):
+    fake = FakeSudo()
+    monkeypatch.setattr(schedule.subprocess, "run", fake)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    state, units = tmp_path / "schedule", tmp_path / "etc-systemd-system"
+    units.mkdir()
+    assert schedule.install(state, units, clock(22, 20), user="dan", home="/home/dan") == 0
     installed = {f.name: (f.read_text(), f.stat().st_mtime_ns) for f in units.iterdir()}
     initial = schedule.read_json(state / "slot.json")
-    assert schedule.install(state, units, clock(25)) == 0
+    first = list(fake.calls)
+    assert schedule.install(state, units, clock(25), user="dan", home="/home/dan") == 0
     assert {f.name: (f.read_text(), f.stat().st_mtime_ns) for f in units.iterdir()} == installed
     assert schedule.read_json(state / "slot.json") == initial == {"next_due": "2026-11-23"}
     service = installed["oc-archive-daily.service"][0]
     assert f'ExecStart=/bin/bash "{schedule.LAUNCHER}" archive_schedule --apply\n' in service
-    assert "Type=exec\n" in service and "ExitType=cgroup\n" in service
-    assert "PrivateTmp=" not in service and "Restart=" not in service
+    assert "User=dan\n" in service and "Group=dan\n" in service and "Environment=HOME=/home/dan\n" in service
+    assert "Type=exec\n" in service and "ExitType=cgroup\n" in service and "RuntimeMaxSec=" in service
+    assert "@" not in service.replace("@beacon", "") and "PrivateTmp=" not in service and "Restart=" not in service
     timer = installed["oc-archive-daily.timer"][0]
     assert [line for line in timer.splitlines() if line.startswith("On")] == [
         f"OnCalendar=*-*-* {schedule.SLOT_UTC:%H:%M:%S} UTC"]
     assert "Persistent=false\n" in timer and "WantedBy=timers.target\n" in timer
-    assert [argv for argv, _ in calls] == [
-        ["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "oc-archive-daily.timer"],
-    ] * 2
+    tees = [argv for argv in first if argv[:3] == ["sudo", "-n", "tee"]]
+    assert sorted(argv[3] for argv in tees) == sorted(str(units / name) for name in installed)
+    enable = [["sudo", "-n", "systemctl", "daemon-reload"],
+              ["sudo", "-n", "systemctl", "enable", "--now", "oc-archive-daily.timer"]]
+    assert [argv for argv in first if "systemctl" in argv and "list-timers" not in argv] == enable
+    second = fake.calls[len(first):]
+    assert not [argv for argv in second if "tee" in argv or "chmod" in argv]  # unchanged text is never rewritten
+    assert [argv for argv in second if "systemctl" in argv and "list-timers" not in argv] == enable
+    assert not any("--user" in argv for argv in fake.calls)
+
+
+def test_installer_disables_an_old_user_timer_and_refuses_root(tmp_path, monkeypatch):
+    fake = FakeSudo()
+    monkeypatch.setattr(schedule.subprocess, "run", fake)
+    old = tmp_path / "config" / "systemd" / "user" / "oc-archive-daily.timer"
+    old.parent.mkdir(parents=True)
+    old.write_text("[Timer]\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    units = tmp_path / "units"
+    units.mkdir()
+    assert schedule.install(tmp_path / "schedule", units, clock(), user="dan", home="/home/dan") == 0
+    assert ["systemctl", "--user", "disable", "--now", "oc-archive-daily.timer"] in fake.calls
+    assert old.exists()  # disabled, never deleted
+    monkeypatch.setattr(schedule.os, "geteuid", lambda: 0)
+    with pytest.raises(RuntimeError, match="not as root"):
+        schedule.install(tmp_path / "schedule", units, clock())
+
+
+def test_a_refused_sudo_stops_the_install_with_its_reason(tmp_path, monkeypatch):
+    def refused(argv, **kw):
+        return type("Done", (), {"returncode": 1, "stdout": "", "stderr": "sudo: a password is required"})()
+
+    monkeypatch.setattr(schedule.subprocess, "run", refused)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (tmp_path / "units").mkdir()
+    with pytest.raises(RuntimeError, match="a password is required"):
+        schedule.install(tmp_path / "schedule", tmp_path / "units", clock(), user="dan", home="/home/dan")
 
 
 def test_clean_run_is_silent_even_with_normal_age_holds(tmp_path, monkeypatch):
@@ -108,7 +159,7 @@ def test_failure_of_exact_archive_child_is_retained_and_shown_at_manager_start(t
     capsys.readouterr()
     assert schedule.main(["--pending"]) == 0
     text = capsys.readouterr().out
-    assert "Workflowy daemon is unreachable" in text and "journalctl --user -u oc-archive-daily.service" in text
+    assert "Workflowy daemon is unreachable" in text and "journalctl -u oc-archive-daily.service" in text
     assert schedule.main(["--ack", "2026-11-23"]) == 0
     assert schedule.main(["--pending"]) == 0
     assert not capsys.readouterr().out and notice.is_file()

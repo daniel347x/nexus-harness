@@ -16,6 +16,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 LAUNCHER = HERE / "oc.sh"
 UNIT = "oc-archive-daily"
+UNIT_DIR = Path("/etc/systemd/system")
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
 RECEIPT_LINE = re.compile(r" report (.+/daily-\d{8}T\d{6}Z\.json)$")
@@ -47,22 +48,55 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def install(folder, unit_dir, now):
-    """Install repository-owned unit text and keep the first installation's clock on a repeat install."""
-    unit_dir.mkdir(parents=True, exist_ok=True)
+def sudo(*command, input_text=None):
+    """One non-interactive sudo call (Dan's passwordless rule); a refusal names the command and stops the install."""
+    done = subprocess.run(["sudo", "-n", *command], input=input_text, capture_output=True, text=True, timeout=120)
+    if done.returncode != 0:
+        raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout or '').strip()[:300]}")
+    return done.stdout
+
+
+def render_units(user, home):
+    """The repository's unit text with the launcher (systemd-escaped), the user and the home filled in."""
     launcher = str(LAUNCHER).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
-    for suffix in ("service", "timer"):
-        name = f"{UNIT}.{suffix}"
-        content = (HERE / "systemd" / name).read_text(encoding="utf-8").replace("@OC_SH@", launcher)
+    return {name: (HERE / "systemd" / name).read_text(encoding="utf-8")
+            .replace("@OC_SH@", launcher).replace("@USER@", user).replace("@HOME@", home)
+            for name in (f"{UNIT}.service", f"{UNIT}.timer")}
+
+
+# @beacon[
+#   id=oc-archive-schedule@install,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=oc.sh archive_schedule --install: the repository's units as SYSTEM units in /etc/systemd/system through sudo -n (User/Group/HOME of the installing user, like the backup and History-capture timers), rewritten only when their text changed, then daemon-reload and enable --now. Idempotent; keeps the first install's slot clock; an old systemd user copy is disabled (never deleted) so the slot never runs twice.,
+# ]
+def install(folder, unit_dir, now, *, user=None, home=None):
+    """Install the system units, run as the installing user; keep the first installation's clock on a repeat."""
+    if os.geteuid() == 0 and user is None:
+        raise RuntimeError("run --install as the user the archive runs as (it uses sudo -n itself), not as root")
+    import pwd
+    user = user or pwd.getpwuid(os.getuid()).pw_name
+    home = home or str(Path.home())
+    for name, content in render_units(user, home).items():
         target = unit_dir / name
-        if not target.exists() or target.read_text(encoding="utf-8") != content:
-            target.write_text(content, encoding="utf-8")
+        current = target.read_text(encoding="utf-8") if target.exists() else None
+        if current != content:
+            sudo("tee", str(target), input_text=content)
+            sudo("chmod", "0644", str(target))
+            print(f"installed {target}")
     state = folder / "slot.json"
     if not state.exists():
         first_due = now.date() + (DAY if now.timetz() >= SLOT_UTC else timedelta(0))
         write_json(state, {"next_due": first_due.isoformat()})
-    for command in (["daemon-reload"], ["enable", "--now", f"{UNIT}.timer"]):
-        subprocess.run(["systemctl", "--user", *command], check=True, timeout=60)
+    legacy = Path(os.environ.get("XDG_CONFIG_HOME") or Path(home) / ".config") / "systemd/user" / f"{UNIT}.timer"
+    if legacy.exists():
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"{UNIT}.timer"], timeout=60)
+        print(f"disabled the old user timer; its files stay until removed by hand: {legacy.parent}/{UNIT}.*")
+    sudo("systemctl", "daemon-reload")
+    sudo("systemctl", "enable", "--now", f"{UNIT}.timer")
+    shown = subprocess.run(["systemctl", "list-timers", "--all", f"{UNIT}.timer"], capture_output=True, text=True,
+                           timeout=60)
+    print((shown.stdout or shown.stderr or "").strip())
     return 0
 
 
@@ -140,7 +174,7 @@ def notice_text(notice, path):
     issues = notice["issues"]
     bullets = "\n".join(f"- {notice_value(line, 200)}" for line in issues[:3])
     extra = f"\n- {len(issues) - 3} more in the local notice." if len(issues) > 3 else ""
-    evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl --user -u {UNIT}.service"
+    evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl -u {UNIT}.service"
     return (f"Daily archive needs attention · {notice['day']} UTC\n{bullets}{extra}\n\n"
             f"{MANAGER_ACTION}\n{evidence}\nNotice: {path}")
 
@@ -240,13 +274,14 @@ def scheduled_run(folder, now):
 #   id=oc-archive-schedule@main,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Install the systemd user units through oc.sh, run the timer's archive slot or preview without writes, and let the next Manager read and acknowledge notices that were not admitted.,
+#   comment=Install the systemd system units through oc.sh (sudo -n), run the timer's archive slot or preview without writes, and let the next Manager read and acknowledge notices that were not admitted.,
 # ]
 def main(argv=None):
     """Dispatch installation, a dry run, the systemd service's apply or local Manager notice operations."""
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--install", action="store_true", help="install and enable the systemd user timer")
+    mode.add_argument("--install", action="store_true",
+                      help="install or refresh the system timer in /etc/systemd/system (sudo -n; idempotent)")
     mode.add_argument("--apply", action="store_true", help="run the current scheduled UTC slot (systemd service)")
     mode.add_argument("--pending", action="store_true", help="show undelivered and unacknowledged notices")
     mode.add_argument("--ack", type=date.fromisoformat, metavar="YYYY-MM-DD", help="mark a retained notice read")
@@ -255,8 +290,7 @@ def main(argv=None):
     folder, now = schedule_dir(), datetime.now(timezone.utc)
     try:
         if args.install:
-            config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-            return install(folder, config / "systemd/user", now)
+            return install(folder, UNIT_DIR, now)
         if args.apply:
             return scheduled_run(folder, now)
         if args.pending:
