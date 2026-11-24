@@ -140,8 +140,11 @@ def gather(run: box.Run) -> dict:
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["gather"]:
+        from replay_box import inside
         for name in argv[1:]:
-            print(name, json.dumps(gather(box.Run(name)), ensure_ascii=False))
+            run = box.Run(name)
+            write_private(run.out / "git-diff.patch", inside.git_diff(run))    # read again, in the box's own view
+            print(name, json.dumps(gather(run), ensure_ascii=False))
         return 0
     ap = argparse.ArgumentParser(prog="box.sh option1")
     ap.add_argument("--arm", required=True, choices=sorted(ARMS))

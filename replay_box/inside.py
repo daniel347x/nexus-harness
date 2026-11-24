@@ -188,6 +188,19 @@ def wait_idle(api: OpenCodeAPI, sid: str, deadline_s: int) -> str:
     return "deadline"
 
 
+def git_diff(run: box.Run) -> str:
+    """Everything the run changed in its box repository since the cut: main and the worker's branch against
+    bc8638d9 (a worker that merges and removes its worktree leaves branch-vs-main empty), then the worktree's
+    uncommitted and untracked files when it still exists. Run in the box's own view."""
+    wt = box.WORKTREES / WORKTREE_NAME
+    r = in_box(run, f"cd {LIVE_REPO} && echo '## main since the cut' && git diff {MAIN_AT_CUT} main; "
+                    f"if ! git diff --quiet main {WORKTREE_BRANCH} 2>/dev/null; then echo '## the branch beyond main'; "
+                    f"git diff main {WORKTREE_BRANCH}; fi; if [ -d {wt} ]; then echo '## uncommitted in the worktree'; "
+                    f"git -C {wt} diff; git -C {wt} diff --cached; echo '## untracked'; "
+                    f"git -C {wt} ls-files --others --exclude-standard; fi")
+    return r.stdout + r.stderr
+
+
 def collect(run: box.Run, api: OpenCodeAPI, sid: str) -> dict:
     code, export = api.call("GET", f"/api/experimental/session/{sid}/export", timeout=600)
     write_json(run.out / "session-export.json", export)
@@ -202,10 +215,7 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
 """
     r = in_box(run, script)
     write_private(run.out / "git-summary.txt", r.stdout + r.stderr)
-    diffs = in_box(run, f"cd {LIVE_REPO} && git diff main {WORKTREE_BRANCH}; echo '## uncommitted in the worktree';"
-                        f" git -C {wt} diff; git -C {wt} diff --cached; echo '## untracked';"
-                        f" git -C {wt} ls-files --others --exclude-standard")
-    write_private(run.out / "git-diff.patch", diffs.stdout + diffs.stderr)
+    write_private(run.out / "git-diff.patch", git_diff(run))
     stub_rows = [json.loads(l) for l in (run.out / "stub-journal.jsonl").read_text().splitlines() if l.strip()]
     s5 = [{"tool": r["tool"], "verb": r.get("verb"), "params": r.get("params")} for r in stub_rows
           if r.get("kind") == "unanswered"]
