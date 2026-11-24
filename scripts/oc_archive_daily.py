@@ -364,7 +364,8 @@ def export_line(row):
 
 async def daily(args):
     started = datetime.now(timezone.utc)
-    report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": []}
+    report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": [],
+              "selected": bool(args.program or args.export_only or args.sealed_only)}  # not a whole run
     async with Workflowy() as wf:
         if not (args.export_only or args.sealed_only):
             programs = args.program or await discover(wf, report["programs"])

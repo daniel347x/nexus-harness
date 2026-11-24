@@ -286,3 +286,14 @@ def test_one_program_reads_a_healthy_quick_program_as_quick_never_as_a_state_fai
     assert not any("ConductorState" in h for h in result.get("holds") or [])
     if outcome == "held":
         assert result["holds"][0].startswith("quick program records do not parse") and alerts.hold_class(result) == "error"
+
+
+def test_status_reads_the_newest_whole_run_never_a_chosen_program_run(tmp_path):
+    folder = tmp_path / "daily" / "schedule"
+    write_slot(folder, "2026-11-25")
+    (tmp_path / "daily" / "daily-20261124T114105Z.json").write_text(json.dumps(
+        {"apply": True, "programs": [row("[ap:BIG001]", holds=["no keep list recorded"], size=23 * MIB)]}))
+    (tmp_path / "daily" / "daily-20261124T120815Z.json").write_text(json.dumps(
+        {"apply": False, "selected": True, "programs": [row("[ap:ONE001]", holds=["x does not parse"], size=0)]}))
+    state = alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
+    assert "held 23.0 MiB in 1 programs" in state["line"] and "daily-20261124T114105Z" in state["details"][-1]

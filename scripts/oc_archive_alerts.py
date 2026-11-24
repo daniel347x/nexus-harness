@@ -307,14 +307,18 @@ def last_due(now):
     return slot if now >= slot + SLOT_GRACE else slot - timedelta(days=1)
 
 
-def newest_receipt(daily_dir, apply=None, limit=12):
-    """The newest daily-*.json receipt (an apply one when apply=True), reading at most `limit` files."""
+def newest_receipt(daily_dir, apply=None, limit=30):
+    """The newest whole-run daily-*.json receipt (an apply one when apply=True; never a --program run), reading at
+    most `limit` files."""
     names = sorted((p for p in daily_dir.glob("daily-*Z.json")), reverse=True)[:limit]
     for path in names:
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if report.get("selected") or (len(report.get("programs") or []) <= 1 and "selected" not in report
+                                      and not report.get("apply")):
+            continue  # a run on chosen programs says nothing about the pile-up
         if apply is None or report.get("apply") is apply:
             return path, report
     return None, None
@@ -364,7 +368,9 @@ def status(folder, now=None, *, systemctl=_systemctl):
                if not (p.with_suffix(".admitted").exists() or p.with_suffix(".seen").exists())]
     if notices:
         problems.append(f"{len(notices)} archive notice(s) never reached a Manager: oc.sh archive_schedule --pending")
-    receipt, report = newest_receipt(folder.parent)
+    receipt, report = newest_receipt(folder.parent, apply=True)
+    if report is None:
+        receipt, report = newest_receipt(folder.parent)
     summary = held_summary(report) if report else ""
     if report:
         details.append(f"newest receipt {receipt.name} ({'apply' if report.get('apply') else 'dry run'}): "
