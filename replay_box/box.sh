@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# The sealed replay box's one launcher (the A/B replay of the transcription study; plan [ap:H3GWHC]).
+#   bash replay_box/box.sh preserve                  copy the study's conversations into the kit (read-only)
+#   bash replay_box/box.sh kit build|check           build or recheck the replay kit
+#   bash replay_box/box.sh prove ...                 the box's proofs (negative tests, first-request diff)
+#   bash replay_box/box.sh option1 --arm A --run N   one Option-1 replay (add --dry for a dry run)
+#   bash replay_box/box.sh option2 --from RUN        the chained Option-2 replay of the Conductor's close
+# It picks a Python that has the MCP SDK (the stub needs it), as scripts/run_tests.sh does.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+PY="${REPLAY_PY:-}"
+if [[ -z "$PY" ]]; then
+    for candidate in "$HOME/.local/share/opencode-companion/test-venv/bin/python" \
+        /mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python python3; do
+        if "$candidate" -c 'import mcp, uvicorn, starlette' >/dev/null 2>&1; then PY="$candidate"; break; fi
+    done
+fi
+[[ -n "$PY" ]] || { echo "box.sh: no Python with mcp, uvicorn and starlette" >&2; exit 2; }
+verb="${1:-}"; shift || true
+case "$verb" in
+    preserve) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.preserve "$@" ;;
+    kit) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.kit "$@" ;;
+    prove) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.prove "$@" ;;
+    option1) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.option1 "$@" ;;
+    option2) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.option2 "$@" ;;
+    inside) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.inside "$@" ;;
+    stub) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.stub "$@" ;;
+    *) sed -n '2,8p' "$0"; exit 2 ;;
+esac
