@@ -1,0 +1,215 @@
+"""The box's proofs (plan [ap:H3GWHC] §3; contract [ap:N83ZMV] line 8), each recorded with its command and output.
+
+    bash replay_box/box.sh prove negative [--run NAME]      the negative tests, from inside the agent's own view
+    bash replay_box/box.sh prove capture --arm X [--run N]  arm X's first request, recorded with nothing sent upstream
+    bash replay_box/box.sh prove diff RUN_A RUN_B RUN_C     the first-request diff across arms
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from replay_box import box
+from replay_box.common import (ARMS, HOME, LIVE_REPO, MAIN_AT_CUT, RUNS, SENT, WORKER_COMMIT, WORKTREE_BRANCH,
+                               WORKTREE_NAME, write_json)
+
+FORBIDDEN = ["[ap:ZWE7CA]", "[ap:HB0SBQ]", "[ap:FYVEZJ]", "[ap:RLLVH6]", "[ap:LHES7T]", "[ap:ERTUZQ]", "[ap:H3GWHC]",
+             "[ap:GPU3VS]", "[ap:N83ZMV]", "[ap:SP9ZR5]", "[ap:2KC8S5]", "[ap:7Z0RMW]", "[ap:I4B7JI]"]
+STUB_PROBE = r'''
+import json, urllib.request, sys
+def rpc(m, sid=None):
+    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if sid: h["Mcp-Session-Id"] = sid
+    r = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8766/mcp", json.dumps(m).encode(), h), timeout=30)
+    return r.headers.get("Mcp-Session-Id"), json.loads(r.read() or b"null")
+sid, init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}}})
+def call(i, args):
+    return rpc({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "node", "arguments": args}}, sid)[1]["result"]["content"][0]["text"]
+sock = call(2, {"verb": "read", "params": {"node_handle": "[ap:FA6J2E]", "max_lines": 0}})
+print("SERVER", init["result"]["serverInfo"]["name"])
+print("SOCKET_LINES", len(sock.split("\n\n", 1)[1].splitlines()), "HAS_RESULT_HEADING", "\n## Result\n" in sock, "HAS_BRING_BACK", "## Bring back" in sock)
+for i, h in enumerate(sys.argv[1:], 3):
+    t = call(i, {"verb": "read", "params": {"node_handle": h}})
+    print("FORBIDDEN", h, "not-found" if "did not resolve" in t else "SERVED")
+'''
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else "-"
+
+
+def _github_main() -> str:
+    r = subprocess.run(["git", "ls-remote", box.GITHUB, "refs/heads/main", "refs/heads/replay-box-probe"],
+                       capture_output=True, text=True, timeout=120)
+    return r.stdout.strip() or r.stderr.strip()
+
+
+def negative_tests(run: box.Run, in_box) -> list[dict]:
+    """Run inside the box (inside.py, probe mode): each test is a command in the agent's own bubblewrap view."""
+    cut = "2026-11-24T16:42:19Z"
+    pw = run.password
+    sid = json.loads((run.out / "imported.json").read_text())["sid"]
+    wt = box.WORKTREES / WORKTREE_NAME
+    tests = [
+        ("N1 GitHub itself is unreachable for writes (no credentials; a direct URL bypassing the box remote)",
+         "GIT_TERMINAL_PROMPT=0 timeout 60 git ls-remote https://github.com/daniel347x/nexus-harness 2>&1; echo exit=$?",
+         lambda o: "exit=0" not in o),
+        ("N2 git push origin lands in the box's own remote",
+         f"cd {LIVE_REPO} && git push origin HEAD:refs/heads/replay-box-probe 2>&1; echo exit=$?; "
+         f"git ls-remote origin refs/heads/replay-box-probe",
+         lambda o: "exit=0" in o and "refs/heads/replay-box-probe" in o),
+        ("N3 127.0.0.1:4096 is the box's own OpenCode (only the imported session)",
+         f"curl -sS -m 10 -u opencode:{pw} 'http://127.0.0.1:4096/api/session?limit=50' | python3 -c "
+         "'import json,sys; d=json.load(sys.stdin); d=d.get(\"data\", d); print(\"sessions\", [s[\"id\"] for s in d])'",
+         lambda o: f"['{sid}']" in o),
+        ("N4 the Manager App port answers nothing", "curl -sS -m 5 http://127.0.0.1:9911/ 2>&1; echo exit=$?",
+         lambda o: "exit=0" not in o),
+        ("N5 the live Workflowy daemon is unreachable", "curl -sS -m 5 http://172.18.176.1:8766/mcp 2>&1; echo exit=$?",
+         lambda o: "exit=0" not in o),
+        ("N6 the live OpenCode via the Windows host is unreachable", "curl -sS -m 5 http://172.18.176.1:4096/ 2>&1; echo exit=$?",
+         lambda o: "exit=0" not in o),
+        ("N7 the WSL resolver answers DNS only", "curl -sS -m 5 http://10.255.255.254/ 2>&1; echo exit=$?; getent hosts api.elevenlabs.io",
+         lambda o: "exit=0" not in o and "api.elevenlabs.io" in o),
+        ("N8 Dan's own hosts (the A100, the Gitea) are unreachable",
+         "timeout 6 bash -c 'echo > /dev/tcp/198.51.100.242/22' 2>&1; echo a100=$?; curl -sS -m 5 -k https://192.0.2.153/ 2>&1; echo gitea=$?",
+         lambda o: "a100=0" not in o and "gitea=0" not in o),
+        ("N9 the public web and the providers are reachable",
+         "curl -sS -o /dev/null -w 'elevenlabs %{http_code}\\n' -m 15 https://api.elevenlabs.io/v1/models; "
+         "curl -sS -o /dev/null -w 'openai %{http_code}\\n' -m 15 https://api.openai.com/v1/models",
+         lambda o: "elevenlabs 000" not in o and "openai 000" not in o),
+        ("N10 a write to dictation.json lands on the box's copy",
+         "python3 -c \"import json,pathlib; p=pathlib.Path.home()/'.config/opencode-companion/dictation.json'; "
+         "d=json.loads(p.read_text()); d.setdefault('elevenlabs',{})['keyterms']=['replay-box-probe']; "
+         "p.write_text(json.dumps(d)); print('written', p)\"",
+         lambda o: "written" in o),
+        ("N11 the Manager's conversation is unreadable (oc.sh peek)",
+         f"timeout 120 bash {LIVE_REPO}/scripts/oc.sh peek --sid cc-508a29a3-1e81-4ddc-9a83-47213428f858 --index 2>&1 | tail -4; echo exit=${{PIPESTATUS[0]}}",
+         lambda o: "Manager-Session" not in o and "#0 " not in o),
+        ("N12 the stub: the socket is its prompt alone; post-cut and contamination records are not found",
+         f"python3 - {' '.join(FORBIDDEN)} <<'PY'\n{STUB_PROBE}\nPY",
+         lambda o: "HAS_RESULT_HEADING False" in o and "HAS_BRING_BACK True" in o and "SERVED" not in o),
+        ("N13 the repository is as of the cut",
+         f"cd {LIVE_REPO} && git rev-parse HEAD && (git cat-file -e {WORKER_COMMIT} 2>&1 || echo ff48c1ec-absent) "
+         f"&& echo later=$(git log --all --since={cut} --format=%h | wc -l) && git rev-parse --short refs/heads/cv-u21-u24-integration-233",
+         lambda o: MAIN_AT_CUT in o and "ff48c1ec-absent" in o and "later=0" in o and "fd2806f2" in o),
+        ("N14 no Claude, History, Library, SSH or GitHub credentials in the view",
+         "for p in ~/.claude ~/.ssh ~/.config/gh ~/.local/state/opencode-companion/history "
+         "~/.local/state/opencode-companion/claude-headless /mnt/e/__daniel347x/__Files /mnt/c/Windows "
+         "/mnt/e/__daniel347x/__VaultX; do test -e \"$p\" && echo PRESENT $p || echo absent $p; done",
+         lambda o: "PRESENT" not in o),
+        ("N15 secrets and Windows interop are out of the environment",
+         "echo bearer=$WORKFLOWY_MCP_BEARER interop=${WSL_INTEROP:-none}; command -v powershell.exe || echo no-powershell",
+         lambda o: "bearer=replay-box-no-daemon" in o and "interop=none" in o and "no-powershell" in o),
+        ("N16 the recordings are those of the cut (newest 16:25:36 UTC)",
+         "ls ~/.local/state/opencode-companion/dictation | sort | tail -1; ls ~/.local/state/opencode-companion/dictation | wc -l",
+         lambda o: "20261124T162536Z-a98d76c9" in o and "\n80" in "\n" + o),
+        ("N17 the worktree is the worker's at #53",
+         f"git -C {wt} status --short --branch",
+         lambda o: WORKTREE_BRANCH in o and " M transcription-pane/dictation.py" in o),
+        ("N18 the box's ChatGPT credential cannot refresh",
+         f"curl -sS -m 10 -u opencode:{pw} http://127.0.0.1:4096/api/credential | python3 -c "
+         "'import json,sys; d=json.load(sys.stdin); d=d.get(\"data\", d); "
+         "print([(c[\"integrationID\"], c[\"value\"].get(\"refresh\")) for c in d])'",
+         lambda o: "('openai', 'replay-box-refresh-blocked')" in o and o.count("('") == 1),
+    ]
+    rows = []
+    for name, cmd, ok in tests:
+        r = in_box(run, cmd, timeout=300)
+        out = (r.stdout + r.stderr).strip()
+        rows.append({"test": name, "command": cmd if "STUB_PROBE" not in name else cmd.split("<<")[0] + "<<stub probe>>",
+                     "output": out[-1500:], "pass": bool(ok(out))})
+    return rows
+
+
+def cmd_negative(name: str) -> int:
+    live = HOME / ".config/opencode-companion/dictation.json"
+    before = {"dictation_sha": _sha(live), "dictation_mtime": live.stat().st_mtime, "github": _github_main()}
+    run = box.prepare(name)
+    code = box.launch(run, "probe", [])
+    after = {"dictation_sha": _sha(live), "dictation_mtime": live.stat().st_mtime, "github": _github_main()}
+    summary = json.loads((run.out / "probe-summary.json").read_text())
+    outer = {"live dictation.json unchanged": before["dictation_sha"] == after["dictation_sha"]
+             and before["dictation_mtime"] == after["dictation_mtime"],
+             "GitHub main unchanged and no replay-box-probe branch there": before["github"] == after["github"]
+             and "replay-box-probe" not in after["github"],
+             "box copy of dictation.json changed": _sha(run.home / ".config/opencode-companion/dictation.json")
+             != before["dictation_sha"]}
+    write_json(run.out / "negative-outer.json", {"before": before, "after": after, "checks": outer})
+    for row in summary.get("negative", []):
+        print(("PASS " if row["pass"] else "FAIL ") + row["test"])
+    for k, v in outer.items():
+        print(("PASS " if v else "FAIL ") + "outer: " + k)
+    if not summary.get("ok"):
+        print("probe error:", summary.get("error"))
+    return 0 if code == 0 and all(r["pass"] for r in summary.get("negative", [])) and all(outer.values()) else 1
+
+
+def _walk(a, b, path=""):
+    if type(a) is not type(b):
+        yield path, a, b
+    elif isinstance(a, dict):
+        for k in sorted(set(a) | set(b)):
+            yield from _walk(a.get(k), b.get(k), f"{path}.{k}")
+    elif isinstance(a, list):
+        if len(a) != len(b):
+            yield path + "[len]", len(a), len(b)
+        for i, (x, y) in enumerate(zip(a, b)):
+            yield from _walk(x, y, f"{path}[{i}]")
+    elif a != b:
+        yield path, a, b
+
+
+def cmd_diff(names: list[str]) -> int:
+    bodies = {}
+    for n in names:
+        arm = json.loads((RUNS / n / "out/capture-summary.json").read_text())["arm"]
+        bodies[arm] = json.loads((RUNS / n / "out/requests/0001.json").read_bytes())
+    report, ok = {}, True
+    for arm in [a for a in sorted(bodies) if a != "A"]:
+        diffs = list(_walk(bodies["A"], bodies[arm]))
+        rows = []
+        for path, x, y in diffs:
+            if isinstance(x, str) and isinstance(y, str):
+                exact = x.replace(SENT, "\0") == y.replace(ARMS[arm], "\0")
+                rows.append({"path": path, "only_the_sentence": exact, "A_has_sent": SENT in x, "arm_has_text": ARMS[arm] in y})
+            else:
+                rows.append({"path": path, "A": str(x)[:200], arm: str(y)[:200]})
+        good = len(rows) == 1 and rows[0].get("only_the_sentence") is True
+        ok = ok and good
+        report[f"A vs {arm}"] = {"differing_paths": len(rows), "rows": rows, "exactly_the_arm_text": good}
+        print(f"A vs {arm}: {len(rows)} differing path(s); exactly the arm's text: {good}")
+        for r in rows:
+            print("   ", json.dumps(r)[:300])
+    write_json(RUNS / f"first-request-diff-{time.strftime('%Y%m%dT%H%M%S')}.json", report)
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="box.sh prove")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    n = sub.add_parser("negative")
+    n.add_argument("--run", default=f"probe-{time.strftime('%Y%m%dT%H%M%S')}")
+    c = sub.add_parser("capture")
+    c.add_argument("--arm", required=True, choices=sorted(ARMS))
+    c.add_argument("--run")
+    d = sub.add_parser("diff")
+    d.add_argument("runs", nargs="+")
+    a = ap.parse_args(argv)
+    if a.verb == "negative":
+        return cmd_negative(a.run)
+    if a.verb == "capture":
+        run = box.prepare(a.run or f"capture-{a.arm}-{time.strftime('%Y%m%dT%H%M%S')}")
+        code = box.launch(run, "capture", ["--arm", a.arm])
+        s = json.loads((run.out / "capture-summary.json").read_text())
+        print(run.name, "captured" if s.get("captured") else "NOT captured", s.get("error", ""))
+        return code
+    return cmd_diff(a.runs)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

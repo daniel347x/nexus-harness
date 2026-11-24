@@ -413,10 +413,14 @@ def build_stub(report: dict) -> None:
             continue
         header, _, note = ftext.partition("\n\n")
         modified = int(mod.group(1)) if mod else None
+        head_lines = [l for l in htext.split("\n\n", 1)[0].splitlines() if not l.startswith(ARCHIVE_BANNER)]
+        created = re.search(r"created (\d+)", htext)
+        uuid8 = re.search(r"· ([0-9a-f]{8})\s*$", head_lines[1]) if len(head_lines) > 1 else None
         entry = {"header": header, "note": note, "modified": modified, "archived_now": archived,
-                 "point_read_head": htext.split("\n\n", 1)[0]}
+                 "created": int(created.group(1)) if created else None, "uuid8": uuid8.group(1) if uuid8 else None,
+                 "point_read_head": "\n".join(head_lines).replace("📦 ", "")}
         if h == "[ap:FA6J2E]":
-            entry["note"] = note.split("\n## Result", 1)[0].rstrip("\n") + "\n"
+            entry["note"] = re.split(r"(?m)^## Result$", note, maxsplit=1)[0].rstrip("\n") + "\n"
             entry["header"] = re.sub(r" · Leg 1 · done", "", header).replace("📦 ", "")
             entry["frozen_as"] = "the prompt alone (lines before ## Result), title as dispatched"
         elif modified and modified > CUT_EPOCH:
