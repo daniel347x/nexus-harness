@@ -1456,8 +1456,9 @@ proxy's relay marker. Commands, flags, exits, state and evidence forms:
 Workflowy nodes cache hourly, the Windows-side items daily) into `E:\WSL-Backup\`, and a daily credential-free set
 into the Manager Library: `status`, `verify`, `restore` (a side folder, or `--in-place` for the databases), the
 alarms and the install are in [`docs/backup.md`](backup.md); History's own 15-minute capture is in
-[`docs/session-history.md`](session-history.md). How the backups, the delete guard and the sentinel tripwire fit
-together, and what to do after a trip or a loss: Workflowy [ap:SDSOWU].
+[`docs/session-history.md`](session-history.md). The sentinel tripwire (`oc.sh tripwire`, live in `halt` on WSL and
+E:), every check it runs and what to do after a trip: [`docs/tripwire.md`](tripwire.md). How the backups, the delete
+guard and the tripwire fit together, and what to do after a loss: Workflowy [ap:SDSOWU].
 
 ## What does NOT live here
 

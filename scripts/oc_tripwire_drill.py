@@ -4,10 +4,12 @@
 The watcher runs from this checkout against a drill config. Its process universe is the drill's own tree (scope_pid),
 its timers are a dry run, its Claude host and OpenCode server are fakes the drill starts, and it sends no steer.
 Test sentinels sit on ext4 (/tmp/opencode/sentinel-tripwire-drill/RUN) and on /mnt/e (the scratch folder). The
-trip MOVES a test sentinel aside, never deletes one. A dummy tree stands in for the agents, the services and two
-deleters; nothing in it deletes anything. --popup shows the real pop-up once, titled DRILL. It proves: move → freeze
-time; who was frozen, exempted and named; the interrupts; the messages; that resume restores it all; and that an E:
-sentinel raises no event.
+trip MOVES a test sentinel aside, never deletes one. A dummy tree stands in for the agents, the services and the
+deleters; nothing in it deletes anything. The E: phase runs a real Windows watcher, oc_tripwire_watch.ps1, on the
+drill's own config and files (C:\\tmp\\sentinel-tripwire\\RUN), its trip command the drill's, never the live one.
+--popup shows the real pop-up once (the first E: trip), titled DRILL. It proves: move → freeze time; who was
+frozen, exempted and named; the interrupts; the messages; that resume restores it all; and that an E: move, from WSL
+and from Windows, trips the halt through the Windows watcher.
 """
 from __future__ import annotations
 
@@ -166,7 +168,7 @@ def wait_for(predicate, timeout: float, step: float = 0.05):
 #   id=oc-tripwire@drill,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire drill`: builds test sentinels (ext4 and /mnt/e), a fake Claude host and OpenCode server and a dummy agent/service/deleter tree, runs the real watcher from this checkout scoped to that tree, trips it by MOVING a sentinel aside, then checks move→freeze time, frozen/exempt/named, interrupts, both messages (drill and real-trip sample), the History halt flag, resume (refusal, then --kill-culprits), and that an E: move raises no event. Writes report.json/md; deletes nothing.,
+#   comment=`oc.sh tripwire drill`: builds test sentinels (ext4 and /mnt/e), a fake Claude host and OpenCode server and a dummy agent/service/deleter tree, runs the real watcher from this checkout scoped to that tree, trips it by MOVING a sentinel aside, then checks move→freeze time, frozen/exempt/named, interrupts, both messages (drill and real-trip sample), the History halt flag, resume (refusal, then --kill-culprits); then the E: phase: a real Windows watcher on the drill's own config sees a move made from WSL and one made in Windows, each freezing the dummy tree and naming the E: deleter, with resume --force and --kill-culprits. Writes report.json/md; deletes nothing.,
 # ]
 def main(popup_once: bool = False) -> int:
     run = tw.stamp()
