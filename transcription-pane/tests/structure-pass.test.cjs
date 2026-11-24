@@ -602,9 +602,9 @@ test('the structure request: the normal mode\'s own system prompt (an override t
   assert.equal(bare.anthropicUser.filter(b => b.cache_control).length, 1, 'without a conversation, STRUCTURE MODE still caches with the system prompt');
 });
 
-// The structure request without `between` (the main box, desktop and /m), hashed; recorded on main 327cbd14 (Leg 16's
+// The structure request without `between` (the main box, desktop and /m), hashed; recorded on main 0d56626c (Leg 17's
 // STRUCTURE MODE) before Leg 15's `between`.
-const STRUCTURE_GOLDEN = { history: '8f91c7e8876f1dbb', bare: '433e4fab5d2604e4' };
+const STRUCTURE_GOLDEN = { history: '6a4f78cea43e2e06', bare: 'ef575800b747ccfa' };
 test('the structure request with a box\'s own context (Leg 15): the turn or the noted item and the chat after it, then STRUCTURE MODE last, all in the cached prefix; without it, byte for byte what it was', () => {
   const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];
   let end = 0; const historyBoundaries = turns.map((t, i) => ({ id: 'm' + i, end: end += (i ? 7 : 0) + t.length }));
