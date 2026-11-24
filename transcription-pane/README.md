@@ -5198,13 +5198,15 @@ but reach the draft **strictly in the order recorded, one at a time** (`deliverD
 the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
 as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
 that Refine is through. **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
-`phoneStructure`): about 9 s after a chunk lands, with no chunk, Refine or Send running on that draft and at least 250
-new characters since the last pass (10 passes a draft at most, one at a time, never restarted), one call reviews the
+`phoneStructure`): about 9 s after a chunk lands, with no chunk, Refine or Send running on that draft (a recording is
+none of these: passes run while 🎙 keeps recording) and at least 250 new characters since the last pass (10 passes a
+draft at most, one at a time, never restarted; a draft cleared or replaced by hand counts afresh), one call reviews the
 whole draft and answers a JSON list of anchored edits (headings, paragraph merges and breaks, formatting, emoji, a
 short term fix). Each is applied only where its passage is still found exactly once, and only if a word check in code
 finds his words unchanged (heading and emoji-only lines, line breaks, list and Markdown marks, punctuation and case
 aside; a fix may change at most 4 words, 3 a pass); a pass that comes back while a chunk is on its way waits for that
-chunk's Refine, so neither parks the other. 🎙 Finish runs a final pass; Finish and send, or Send pressed meanwhile,
+chunk's Refine, so neither parks the other. Words become text only at a tap, so a long untapped stretch is structured
+only once it is tapped in (Leg 7). 🎙 Finish runs a final pass; Finish and send, or Send pressed meanwhile,
 waits for it ("Structuring the draft … ~N s", **Send now**). A pass that changed the draft flashes the box violet and
 leaves "🧱 what changed · ↶" above it (↶: the text from before the pass, chunks added since kept). Its prompt is the
 normal Refine's system prompt (a saved override too), the conversation, then the fixed `REFINE_STRUCTURE_*` of
@@ -6142,10 +6144,12 @@ selected Manager; `phone-no-microphone.test.cjs` that no script the page or its 
 browser audio and timers) 🎙's chunks on each tap, strict order (a slow first transcription still lands first, one
 Refine at a time), the one button beside the box by state (⌨ · ⏸ · ▶), no hold while recording, paused a tap on ⏹
 being Finish and send and its hold menu (Finish and send only once all are in and refined, Finish sending nothing,
-Cancel; the hold's own lift choosing nothing), a failed chunk kept in its place and resent, the held microphone and each release, and the worklet's
-16 kHz capture with pause and flush; `structure-pass.test.cjs` the structure pass's word check, anchors and skips, edits
-on a draft that changed after the pass read it, ↶, its triggers and cap, the final pass with Send's wait and Send now,
-a pass never applying while a chunk's Refine runs, and the standard Refine request byte for byte as before;
+Cancel; the hold's own lift choosing nothing), a failed chunk kept in its place and resent, the held microphone and
+each release, and the worklet's 16 kHz capture with pause and flush; `structure-pass.test.cjs` the structure pass's
+word check, anchors and skips, edits on a draft that changed after the pass read it, ↶, its triggers and cap, a draft
+cleared by hand counting afresh, the final pass with Send's wait and Send now, a pass never applying while a chunk's
+Refine runs, with the real 🎙 a pass while it records and a long untapped chunk left to the final pass, and the
+standard Refine request byte for byte as before;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
 failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
