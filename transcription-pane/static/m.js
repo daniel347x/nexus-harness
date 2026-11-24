@@ -123,6 +123,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
   const jobs=new Map();
   let structure=null, chunking=0;  // the 🧱 structure lane (phoneStructure) and the chunks on their way in (deliverDictated)
+  let dictation=null, sendGate=null;  // 🎙 (dictation.js), and the wait before a Send with its ✕ Cancel send (opcStructure.gate)
 
   // quiet: a routine Refine/Send progress note (data-toast="quiet"). No note pops up, quiet or not: status-toast.js keeps
   // each in the hidden status node and ⋯ → Status messages, an error marking ⋯ red; the box shows a Send (sendCue).
@@ -201,15 +202,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       return await paneActivity('refine',()=>phoneRefine('refine'))();
     } finally { chunking--; structure?.landed(key); }
   }
-  // 🎙's Finish and send (paused, a tap on ⏹ or the hold menu's item), once every chunk is in and refined: the final
-  // structure pass (Send waits for it; Send now ends the wait), then the ordinary Send of that draft.
-  async function sendDictated(id) { await structureWait(id,structure?.finalPass(id)); return paneActivity('send',()=>phoneSend(false,id))(); }
+  // 🎙's Finish and send (paused, a tap on 📤 beside the box or the hold menu's item), once every chunk is in and refined:
+  // the final structure pass (Send waits for it; Send now ends the wait; ✕ Cancel send ends it with nothing sent), then the
+  // ordinary Send of that draft.
+  function sendDictated(id) { const send=paneActivity('send',()=>phoneSend(false,id)); return sendGate ? sendGate.dictated(id,send) : send(); }
+  // ✕ Cancel send (#m-send-cancel, in the box's column where 📤 or ⌨ sat; sendGate) while a Send waits: first 🎙's last
+  // chunks (dictation.js options.pending: its cancelSend makes the finish a plain Finish), then the final structure pass.
+  const SENDING_TEXT='📤 Sends once the last chunk is in and refined …';
+  function dictationPending(id, on) {
+    sendGate?.chunks(id,on,()=>dictation?.cancelSend());
+    if (on) structureBar(SENDING_TEXT);
+    else if ($('structure')?.querySelector('.m-structure-text')?.textContent === SENDING_TEXT) structureBar('');
+  }
 
   // @beacon[
   //   id=opc-pane@phoneStructure,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's 🧱 background structure pass (structure-pass.js opcStructure.lane) on the main box's drafts: busy while a chunk is on its way in (deliverDictated), a Refine runs on that draft (jobs) or a Send is in flight, so a pass neither reads nor edits the draft then and a chunk's own Refine never parks; each landed chunk schedules an idle pass; 🎙 Finish runs the final pass (Finish and send and a Send pressed meanwhile wait for it in the #m-structure bar, ~N s, with Send now); its request is the normal Refine's settings, parts (a saved system prompt included) and Manager context plus the fixed STRUCTURE MODE (structureRequest); an applied pass flashes the box and offers ↶ in the bar (structureApplied).,
+  //   comment=The phone's 🧱 background structure pass (structure-pass.js opcStructure.lane) on the main box's drafts: busy while a chunk is on its way in (deliverDictated), a Refine runs on that draft (jobs) or a Send is in flight, so a pass neither reads nor edits the draft then and a chunk's own Refine never parks; each landed chunk schedules an idle pass; every 🎙 finish runs the final pass, whatever the length (Finish and send and a Send pressed meanwhile wait for it in the #m-structure bar, ~N s, with Send now, and ✕ Cancel send beside the box ends the wait with nothing sent); its request is the normal Refine's settings, parts (a saved system prompt included) and Manager context plus the fixed STRUCTURE MODE (structureRequest); an applied pass flashes the box and offers ↶ in the bar (structureApplied).,
   // ]
   function phoneStructure() {
     return opcStructure.lane({ active:()=>drafts ? drafts.activeId() : null, text:draftText, busy:structureBusy, write:structureWrite,
@@ -249,23 +259,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     setTimeout(()=>box.classList.remove('m-structured'),1600);
     structureBar('🧱 '+info.summary,{undo:true});
   }
-  // Send waits for the pass on its draft (the final one at Finish and send, or one running when Send is pressed): the bar
-  // says so with the time left, and Send now ends the wait (the pass is dropped: nothing lands on a draft being sent).
-  async function structureWait(id, pass=null) {
-    const held=pass ? null : structure?.hold(id), wait=pass || held?.wait;
-    if (!wait) return;
-    const started=Date.now(), left=()=>Math.max(1,Math.round(((held?.left ?? structure.estimate())-(Date.now()-started))/1000));
-    let now; const skip=new Promise(done=>{ now=()=>done('now'); });
-    const paint=()=>structureBar('🧱 Structuring the draft … ~'+left()+' s',{now});
-    paint(); const ticker=setInterval(paint,1000); structureWait.now=now;  // a second Send tap meanwhile is Send now
-    try { if (await Promise.race([Promise.resolve(wait).then(()=>'done'),skip]) === 'now') structure?.forget(id); }
-    finally { clearInterval(ticker); structureWait.now=null; structureBar(''); }
-  }
-  async function sendWithStructure() {
-    if (structureWait.now) return structureWait.now();
-    await structureWait(drafts ? drafts.activeId() : null);
-    return phoneSend();
-  }
+  // The row's Send waits for the pass on its draft (one running when Send is pressed: sendGate shows the time left with Send
+  // now and ✕ Cancel send; a second Send tap meanwhile is Send now), then sends.
+  function sendWithStructure() { return sendGate ? sendGate.send(drafts ? drafts.activeId() : null,()=>phoneSend()) : phoneSend(); }
   // ---- The draft a Refine or Send was started on, wherever the box is now (drafts.js); without drafts, the one box.
   function draftText(id) { return !drafts || id === drafts.activeId() ? $('draft').value : drafts.get(id)?.text ?? null; }
   function draftRev(id) { return drafts ? drafts.get(id)?.rev ?? -1 : state.draftRevision; }
@@ -6211,21 +6207,26 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('kbd').addEventListener('pointerup',event=>{ if (event.pointerType !== 'mouse') thumbStrip?.resume(event); });
     $('kbd').addEventListener('click',event=>thumbStrip?.resume(event));
     $('kbd-hide').addEventListener('click',()=>$('draft').blur());
-    // 🎙, the big square beside the pills (dictation.js): this page's own microphone, no keyboard needed; each tap while
-    // recording sends a chunk that lands, in order, at the end of the draft the recording began on and goes on to Refine
-    // (deliverDictated). Beside the box one button by the state: ⌨, or ⏸ while recording (it pauses), ▶ while paused.
-    // Paused, 🎙 is a stop (⏹): a tap is Finish and send (sendDictated); a press and hold opens its finish menu (Finish and
-    // send · Finish, nothing sent · Cancel). Its press, like ⌨'s, never takes the focus.
+    // 🎙, the big square beside the pills (dictation.js): this page's own microphone, no keyboard needed. Since Leg 8 it
+    // starts, pauses (⏸: the chunk so far goes) and resumes (▶). Beside the box one button by the state: ⌨; ⏎ while
+    // recording (sends a chunk that lands, in order, at the end of the draft the recording began on and goes on to Refine:
+    // deliverDictated); 📤 while paused (a tap is Finish and send: sendDictated; a press and hold opens its finish menu:
+    // Finish and send · Finish, nothing sent · Cancel). No press takes the focus, as ⌨'s doesn't.
     // 🧱 The background structure pass on the main box (phoneStructure): idle passes after landed chunks, the final pass at
-    // 🎙 Finish (Finish and send and Send wait for it in #m-structure, with Send now), ↶ for the last pass.
+    // every 🎙 finish (Finish and send and Send wait for it in #m-structure, with Send now), ↶ for the last pass; while a
+    // Send waits, ✕ Cancel send beside the box (sendGate, structure-pass.js opcStructure.gate).
     structure=globalThis.opcStructure && globalThis.opcRefineCore ? phoneStructure() : null;
     $('structure-undo')?.addEventListener('click',()=>{
       const id=drafts ? drafts.activeId() : null;
       if (!structure?.undo(id)) notice('🧱 ↶ no longer applies: the draft changed above what the pass edited.',true);
       structureBar('');
     });
-    if (globalThis.opcDictation && $('mic')) opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
-      deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
+    sendGate=structure ? opcStructure.gate({lane:structure,bar:structureBar,say:text=>notice(text,false,'status',true),
+      show:pending=>{ const x=$('send-cancel'); if (x) x.hidden=!pending; }}) : null;
+    $('send-cancel')?.addEventListener('pointerdown',event=>event.preventDefault());  // the draft keeps its focus
+    $('send-cancel')?.addEventListener('click',()=>void sendGate?.cancel());
+    if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
+      deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
       ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       pauseButton:$('mic-pause'),keyboardButton:$('kbd')});
     else if ($('mic')) $('mic').hidden=true;

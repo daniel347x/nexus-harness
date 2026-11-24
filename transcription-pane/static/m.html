@@ -201,14 +201,15 @@
             <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; m.js switches the box). At the row's right end
                  the selected Manager's chip (m.js renderTarget), outside Chat or while Chat shows another session: a tap goes to Chat. -->
             <!-- The pills row and drafts.js's Delete / Restore row (inserted right after #m-chips-row), with 🎙 beside them: one
-                 square as tall as both (dictation.js, mounted by m.js). Each tap while recording sends a chunk; ⏸ beside the box
-                 pauses; paused, 🎙 is a stop (⏹, a tap finishes and sends) and a press and hold opens the finish menu (#m-mic-menu). -->
+                 square as tall as both (dictation.js, mounted by m.js). It starts a recording, then pauses (⏸) and resumes (▶);
+                 beside the box ⏎ sends each chunk while recording, and 📤 finishes and sends while paused (a press and hold
+                 there opens the finish menu, #m-mic-menu). -->
             <div id="m-pills-block">
               <div id="m-chips-row">
                 <div id="m-drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
                 <button id="m-target" type="button" class="m-manager" hidden></button>
               </div>
-              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" aria-controls="m-mic-menu" aria-label="Dictate" title="Dictate">🎙</button>
+              <button id="m-mic" type="button" data-state="idle" aria-pressed="false" aria-label="Dictate" title="Dictate">🎙</button>
             </div>
             <!-- 🧱 The background structure pass (structure-pass.js, m.js phoneStructure): "Structuring the draft … ~N s" with
                  Send now while a Send waits for it, or what the last pass changed with ↶; hidden otherwise. -->
@@ -217,9 +218,12 @@
               <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
               <!-- The box's reserved right column (the room it always keeps for the thumb strip and its one big button, as wide
                    as 🎙 above it): one button by the state. ⌨ with nothing recording and the keyboard down (the caret at the
-                   end, then the keyboard), ⏸ while a 🎙 recording is on (the chunk so far goes, recording waits), ▶ while paused
-                   (dictation.js shows one of them); ⌄ with the keyboard up outside Chat (hide it). m.js wireThumbStrip. -->
-              <button id="m-mic-pause" type="button" hidden aria-label="Pause" title="Pause">⏸</button>
+                   end, then the keyboard), ⏎ while a 🎙 recording is on (this chunk goes, recording goes on), 📤 while paused
+                   (Finish and send; held, the finish menu) (dictation.js shows one of them); ✕ while a Send waits for 🎙's last
+                   chunks or the final structure pass (m.js sendPending: Cancel send); ⌄ with the keyboard up outside Chat
+                   (hide it). m.js wireThumbStrip. -->
+              <button id="m-mic-pause" type="button" hidden aria-haspopup="menu" aria-expanded="false" aria-controls="m-mic-menu" aria-label="Send this chunk" title="Send this chunk">⏎</button>
+              <button id="m-send-cancel" type="button" hidden aria-label="Cancel send: nothing is sent; the draft stays" title="Cancel send: nothing is sent; the draft stays">✕</button>
               <div id="m-mic-menu" role="menu" aria-label="Finish dictating" hidden>
                 <button id="m-mic-finish-send" type="button" role="menuitem">Finish and send<small>The last chunk goes in like the others, then Send once every chunk is in and refined</small></button>
                 <button id="m-mic-finish" type="button" role="menuitem">Finish<small>The same; nothing is sent</small></button>

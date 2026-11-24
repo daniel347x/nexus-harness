@@ -403,21 +403,23 @@ body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky
 #m-target { flex: 0 1 auto; max-width: 48%; height: 30px; gap: 5px; padding: 0 10px; font-size: 13px; border-color: #91baff; background-color: #283d5b; }
 #m-target .m-name { min-width: 0; }
 /* The box's reserved right column (#m-draft's right padding: --m-slot, as wide as 🎙 above it, plus its gap), holding ONE
-   big button chosen by the state (Leg 4, dictation.js shows which): ⌨ with nothing recording and the keyboard down (the
-   caret at the end, then the keyboard), ⏸ while a recording is on, ▶ while it is paused, each as wide as 🎙 and as tall as
-   the box allows; ⌄ while the keyboard is up outside Chat (the dock, below). In Chat with the keyboard up the column gives
-   the strip its room (the box narrows by exactly that, so the text never rewraps) and keeps a narrower ⏸ / ▶; the maximized
+   big button chosen by the state (Leg 4, dictation.js shows which; Leg 8's roles): ⌨ with nothing recording and the
+   keyboard down (the caret at the end, then the keyboard), ⏎ while a recording is on (send this chunk), 📤 while it is
+   paused (Finish and send), ✕ while a Send waits (m.js sendPending: Cancel send), each as wide as 🎙 and as tall as the box
+   allows; ⌄ while the keyboard is up outside Chat (the dock, below). In Chat with the keyboard up the column gives the strip
+   its room (the box narrows by exactly that, so the text never rewraps) and keeps a narrower ⏎ / 📤 / ✕; the maximized
    text box has its own margin instead. */
 #m-composer { --m-slot: calc(var(--m-mic-side, 86px) + 10px); }
-:is(#m-kbd, #m-kbd-hide, #m-mic-pause) { position: absolute; z-index: 1; right: 2px; top: 2px; width: calc(var(--m-mic-side, 86px) - 2px);
+:is(#m-kbd, #m-kbd-hide, #m-mic-pause, #m-send-cancel) { position: absolute; z-index: 1; right: 2px; top: 2px; width: calc(var(--m-mic-side, 86px) - 2px);
   height: min(calc(var(--m-mic-side, 86px) - 2px), calc(100% - 4px)); padding: 0; display: grid; place-items: center;
   font-size: 34px; line-height: 1; border-radius: 12px; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 #m-kbd, #m-kbd-hide { color: var(--dim); }
 #m-kbd-hide { display: none; }
 body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-hide) { display: none; }
-/* 🎙 (dictation.js): this page's own microphone, each tap while recording a chunk; paused, a stop (⏹: a tap finishes and
-   sends, a press and hold opens its finish menu, #m-mic-menu, RA&S's kind, above the box). Its face is the recording's only sign:
-   red with the time since the last chunk, ⏹ on slate while paused, amber (…) while a finish waits, ↻.
+/* 🎙 (dictation.js): this page's own microphone. Since Leg 8 it starts a recording, then pauses (⏸: the chunk so far goes)
+   and resumes (▶); the button beside the box sends each chunk (⏎) and, paused, finishes and sends (📤; a press and hold
+   opens its finish menu, #m-mic-menu, RA&S's kind, just above it). Its face is the recording's sign: red ⏸ while it
+   records, ▶ on slate while paused, amber (…) while a finish waits, ↻.
    Leg 3: 🎙 is a big square beside the two rows above the box (the pills row and drafts.js's Delete / Restore row, which
    give up their right side; the pills scroll sideways), as tall as both, so a thumb finds it without looking. */
 #m-pills-block { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; row-gap: 6px; align-items: center; }
@@ -425,18 +427,25 @@ body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-h
 #m-mic { grid-column: 2; grid-row: 1 / span 2; align-self: start; position: relative; width: var(--m-mic-side, 86px); height: var(--m-mic-side, 86px);
   padding: 0; display: grid; place-items: center; font-size: 34px; line-height: 1; border-radius: 14px; color: var(--dim);
   -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; font-variant-numeric: tabular-nums; }
-#m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; font-size: 22px; font-weight: 700; }
+#m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; }
 #m-mic[data-state="paused"] { color: #fff; background: #455a64; border-color: #b0bec5; font-size: 30px; }
-/* ⏸ / ▶ in the box's reserved column in ⌨'s place, only while a recording is on (dictation.js sets hidden). */
+/* ⏎ / 📤 in the box's reserved column in ⌨'s place, only while a recording is on (dictation.js sets hidden); ⏎ carries the
+   time since the last chunk under it (data-clock). ✕ (m.js sendPending: Cancel send) takes the column while a Send waits. */
 #m-mic-pause { color: #fff; border-color: #b0bec5; background: #37474f; }
-/* In Chat with the keyboard up (the strip beside the box) the column is narrower by the strip's room: so is ⏸ / ▶. Outside
-   Chat (the dock) the column keeps its width and ⌄ stays in it, under ⏸ / ▶ while a recording is on (both keyboard-up only). */
-body[data-thumb="on"]:not(.m-maximized) #m-mic-pause { width: calc(var(--m-mic-side, 86px) - 2px - (var(--m-shell-right) - var(--m-page-right))); }
-body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-mic-pause { width: calc(var(--m-mic-side, 86px) - 2px); }
-body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft-row:has(> #m-mic-pause:not([hidden])) #m-mic-pause { height: calc(100% - 46px); }
-body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft-row:has(> #m-mic-pause:not([hidden])) #m-kbd-hide { top: auto; bottom: 2px; height: 38px; font-size: 24px; }
-/* The maximized text box: ⏸ / ▶ over the top of its thumb margin. */
-#m-composer.m-maximized-panel #m-mic-pause { right: 0; top: 0; width: 44px; height: min(var(--m-mic-side, 86px), 100%); font-size: 26px; }
+#m-mic-pause[data-state="recording"] { border-color: #ff8a80; }
+#m-mic-pause[data-clock], #m-send-cancel { align-content: center; row-gap: 3px; }
+#m-mic-pause[data-clock]::after { content: attr(data-clock); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+#m-send-cancel { z-index: 2; color: #fff; border-color: #ff8a80; background: #6d2323; }
+#m-send-cancel::after { content: "Cancel send"; font-size: 11.5px; font-weight: 700; line-height: 1.1; text-align: center; }
+#m-draft-row:has(> #m-send-cancel:not([hidden])) #m-kbd { display: none; }
+/* In Chat with the keyboard up (the strip beside the box) the column is narrower by the strip's room: so is ⏎ / 📤 / ✕.
+   Outside Chat (the dock) the column keeps its width and ⌄ stays in it, under ⏎ / 📤 / ✕ while one shows (keyboard-up only). */
+body[data-thumb="on"]:not(.m-maximized) :is(#m-mic-pause, #m-send-cancel) { width: calc(var(--m-mic-side, 86px) - 2px - (var(--m-shell-right) - var(--m-page-right))); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) :is(#m-mic-pause, #m-send-cancel) { width: calc(var(--m-mic-side, 86px) - 2px); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft-row:has(> :is(#m-mic-pause, #m-send-cancel):not([hidden])) :is(#m-mic-pause, #m-send-cancel) { height: calc(100% - 46px); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft-row:has(> :is(#m-mic-pause, #m-send-cancel):not([hidden])) #m-kbd-hide { top: auto; bottom: 2px; height: 38px; font-size: 24px; }
+/* The maximized text box: ⏎ / 📤 / ✕ over the top of its thumb margin. */
+#m-composer.m-maximized-panel :is(#m-mic-pause, #m-send-cancel) { right: 0; top: 0; width: 44px; height: min(var(--m-mic-side, 86px), 100%); font-size: 26px; }
 #m-mic:is([data-state="starting"], [data-state="finishing"]) { color: #ffd54f; border-color: #ffd54f; animation: m-mic-pulse .9s ease-in-out infinite alternate; }
 /* Chunks still on their way (transcribing or waiting their turn for the draft and Refine): a small count on the button. */
 #m-mic[data-pending]::after { content: attr(data-pending); position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 3px;

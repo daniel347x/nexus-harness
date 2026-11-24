@@ -14,7 +14,8 @@
 //     lines, line breaks, list markers, Markdown marks, punctuation and case; only an op 'fix' may change one span of at
 //     most FIX_MAX_WORDS words each way (at most MAX_FIXES per pass): a misheard AP-ID or symbol name.
 // Anything else is skipped and counted. Applied edits keep the caret; one ↶ restores the text from before the last pass
-// (chunks appended since are kept).
+// (chunks appended since are kept). The gate is the wait before a Send that this lane's passes cause, with Send now and
+// ✕ Cancel send (Leg 8).
 (function () {
   'use strict';
   const MIN_FIND_WORDS = 4;             // an anchor shorter than this is too likely to be ambiguous or to drift
@@ -25,6 +26,7 @@
   const MAX_PASSES = 10;                // idle passes per draft (the final pass is never refused by it)
   const POLL_MS = 300;                  // how often a returned pass checks whether the chunk lane is idle again
   const HEAD = 64;                      // a draft no longer starting with these characters of the last pass's text was replaced
+  const GUARD_MS = 500;                 // ✕ Cancel send ignores a press this soon after it appeared (gate)
   const KINDS = new Set(['heading', 'paragraph', 'format', 'emoji', 'fix']);
 
   // ---- The wording guard
@@ -257,6 +259,50 @@
       estimate, forget, tick };
   }
 
-  globalThis.opcStructure = Object.freeze({ lane, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,
-    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS });
+  // @beacon[
+  //   id=opc-pane@opcStructure.gate,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The wait before a Send (m.js on /m), over one lane: 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send tap meanwhile is Send now) show their wait (o.bar 'Structuring the draft … ~N s' with Send now) and ✕ Cancel send (o.show(pending)), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes the finish a plain Finish). Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
+  // ]
+  function gate(o) {
+    const timers = o.timers || globalThis, now = o.now || (() => Date.now());
+    let pending = null, sendNow = null;
+    function show(p) { pending = p ? { ...p, since: pending && pending.id === p.id ? pending.since : now() } : null; o.show?.(pending); }
+    // Resolves 'done' (the pass landed, or there was none to wait for), 'now' (Send now) or 'cancel' (✕ Cancel send).
+    async function wait(id, pass = null) {
+      const held = pass ? null : o.lane.hold(id), until = pass || held?.wait;
+      if (!until) return 'done';
+      const started = now(), left = () => Math.max(1, Math.round(((held?.left ?? o.lane.estimate()) - (now() - started)) / 1000));
+      let skipNow, skipCancel; const skip = new Promise(done => { skipNow = () => done('now'); skipCancel = () => done('cancel'); });
+      const paint = () => o.bar?.('🧱 Structuring the draft … ~' + left() + ' s', { now: skipNow });
+      paint(); const ticker = timers.setInterval(paint, 1000); sendNow = skipNow;
+      show({ id, phase: 'structure', cancel: skipCancel });
+      try {
+        const how = await Promise.race([Promise.resolve(until).then(() => 'done'), skip]);
+        if (how === 'now') o.lane.forget(id);
+        if (how === 'cancel') o.say?.('📤 Send cancelled: nothing was sent; the draft stays, and its structure pass still lands.');
+        return how;
+      } finally { timers.clearInterval(ticker); sendNow = null; o.bar?.(''); if (pending?.phase === 'structure') show(null); }
+    }
+    // 🎙's Finish and send, once every chunk is in and refined: the final pass over the whole draft, then send().
+    async function dictated(id, send) {
+      const how = await wait(id, o.lane.finalPass(id));
+      if (pending?.phase === 'chunks') show(null);  // the last chunks' wait, when no pass needed waiting for
+      return how === 'cancel' ? 'cancelled' : send();
+    }
+    // The row's Send of draft `id`: after a pass running on it (a second tap meanwhile is Send now).
+    async function sendDraft(id, send) {
+      if (sendNow) { sendNow(); return 'now'; }
+      return await wait(id) === 'cancel' ? 'cancelled' : send();
+    }
+    // 🎙's Finish and send while its last chunks come in (dictation.js options.pending): ✕ calls `cancel` (its cancelSend).
+    function chunks(id, on, cancel) { if (on) show({ id, phase: 'chunks', cancel }); else if (pending?.phase === 'chunks') show(null); }
+    // ✕ pressed: cancel the waiting Send, unless it appeared only just now.
+    function cancel() { const p = pending; if (!p || now() - p.since < GUARD_MS) return false; p.cancel(); return true; }
+    return { dictated, send: sendDraft, chunks, cancel, pending: () => pending, waiting: () => !!sendNow };
+  }
+
+  globalThis.opcStructure = Object.freeze({ lane, gate, request, plan, apply, undo, parseOps, words, compare, locate, summary, emojiOnly,
+    IDLE_MS, MIN_NEW, MAX_PASSES, MAX_OPS, FIX_MAX_WORDS, MAX_FIXES, MIN_FIND_WORDS, GUARD_MS });
 })();

@@ -4,9 +4,10 @@
 // the pass started, ↶, the lane's triggers (idle time, new settled text, one pass in flight, rescheduling, the per-draft
 // cap, a draft cleared by hand counting afresh), the final pass with Send's hold and Send now, and the hazard: a pass never
 // applies while a chunk's Refine runs, so that Refine (which applies only to the text it started on) never parks. With the
-// real 🎙 (dictation.js) wired as m.js wires it: a pass runs while the microphone keeps recording, and what Dan saw (a long
-// untapped chunk is audio, not text, until the tap). Also: the standard Refine request is byte for byte what main sent
-// before Leg 5, and the structure request carries the normal mode's own system prompt.
+// real 🎙 (dictation.js) wired as m.js wires it: a pass runs while the microphone keeps recording, what Dan saw (a long
+// untapped chunk is audio, not text, until the tap), one final pass at every finish whatever the length, and the gate
+// before a Send (opcStructure.gate: ✕ Cancel send in its three paths, nothing sent). Also: the standard Refine request is
+// byte for byte what main sent before Leg 5, and the structure request carries the normal mode's own system prompt.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -249,7 +250,7 @@ test('a draft cleared or replaced by hand, then dictated into again, counts its 
 const refined = text => text.replace(/ um\b/g, '');
 function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
   let clock = 0, node = null;
-  const timers = [], log = { requests: [], applied: [], delivered: [], parked: [], sends: [], gum: 0 };
+  const timers = [], log = { requests: [], applied: [], delivered: [], parked: [], sends: [], gum: 0, bars: [] };
   const api = {
     setTimeout: (fn, ms) => { const t = { fn, at: clock + ms, once: true }; timers.push(t); return t; },
     clearTimeout: t => { if (t) t.cleared = true; },
@@ -299,6 +300,11 @@ function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
       });
     },
     applied: (id, info) => log.applied.push({ at: clock, recording: r.recorder.state(), final: info.final }), say: () => {} });
+  // The wait before a Send, as m.js wires it (sendGate): its bar and its ✕ Cancel send (r.shown), Send through send().
+  r.gate = S.gate({ lane: r.lane, timers: api, now: () => clock, bar: text => { if (text) log.bars.push(text); }, show: p => { r.shown = !!p; }, say: () => {} });
+  const sent = () => { log.sends.push({ at: clock, draft: r.draft }); return 'sent'; };
+  r.rowSend = () => r.gate.send('d1', sent);  // the row's Send (sendWithStructure)
+  r.x = () => r.gate.cancel();               // a press on ✕ Cancel send
   async function deliver(text, id) {  // m.js deliverDictated
     r.chunking++;
     try {
@@ -309,15 +315,20 @@ function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
       r.draft = started.slice(0, started.length - text.length) + refined(text); return 'applied';
     } finally { r.chunking--; r.lane.landed(id); }
   }
-  const button = element(), pause = element();
-  r.recorder = dctx.opcDictation.create({ button, pauseButton: pause, deliver, draftId: () => 'd1',
-    finished: id => void r.lane.finalPass(id),
-    send: async id => { await r.lane.finalPass(id); log.sends.push({ at: clock, draft: r.draft }); },
+  const button = element(), pause = element(), root = Object.assign(element(), { hidden: true, contains: () => false });
+  r.menu = { root, finish: element(), send: element(), cancel: element() };
+  r.recorder = dctx.opcDictation.create({ button, pauseButton: pause, deliver, draftId: () => 'd1', menu: r.menu,
+    finished: id => void r.lane.finalPass(id),                                   // every finish that sends nothing
+    send: id => r.gate.dictated(id, sent),                                       // sendDictated
+    pending: (id, on) => r.gate.chunks(id, on, () => r.recorder.cancelSend()),  // dictationPending
     timers: api, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
     fetch: async () => { const next = said.shift() || { text: 'more words', ms: 1000 }; await later(next.ms);
       return { ok: true, status: 200, json: async () => ({ text: next.text, seconds: 1 }) }; } });
   const press = async el => { el.fire('pointerdown'); el.fire('pointerup'); el.fire('click'); await settle(); };
-  r.tap = () => press(button); r.pauseTap = () => press(pause);
+  // The big button (start · ⏸ · ▶); the one beside the box (⏎ a chunk · 📤 Finish and send; held, the finish menu).
+  r.tap = () => press(button); r.side = () => press(pause);
+  r.sideHold = async () => { pause.fire('pointerdown'); await advance(600); pause.fire('pointerup'); pause.fire('click'); await settle(); };
+  r.choose = async item => { root.fire('pointerdown'); item.fire('click'); await settle(); };
   r.talk = seconds => { node.port.onmessage?.({ data: { rate: 16000 } }); node.port.onmessage?.({ data: new Int16Array(16000 * seconds) }); };
   return r;
 }
@@ -326,7 +337,7 @@ test('while 🎙 keeps recording, a pass runs about 9 s after a chunk lands and 
   const first = long(6) + ' um', second = long(5) + ' um';
   const r = recordingRig({ transcripts: [{ text: first, ms: 1500 }, { text: second, ms: 1500 }], passes: [{ ms: 3000, ops: headingOp }] });
   await r.tap(); r.talk(5); await r.advance(5000);
-  await r.tap();                                                         // chunk 1
+  await r.side();                                                        // ⏎: chunk 1
   for (let s = 0; s < 60; s++) { r.talk(1); await r.advance(1000); }   // he keeps talking for a minute
   assert.equal(r.recorder.state(), 'recording');
   const landed = r.log.delivered[0].at + r.refineMs, pass = r.log.requests[0];
@@ -335,7 +346,7 @@ test('while 🎙 keeps recording, a pass runs about 9 s after a chunk lands and 
   assert.ok(pass.at >= landed + S.IDLE_MS && pass.at < landed + S.IDLE_MS + 1000, 'about 9 s after chunk 1 landed and was refined');
   assert.equal(pass.text, refined(first), 'it read the settled text: chunk 1, refined');
   assert.equal(r.log.applied.length, 1); assert.equal(r.log.applied[0].recording, 'recording', 'and its edits landed while recording');
-  await r.tap(); await r.advance(4000);                                 // chunk 2: the minute's words
+  await r.side(); await r.advance(4000);                                // ⏎: chunk 2, the minute's words
   assert.deepEqual(r.log.parked, [], 'no chunk Refine found its draft changed under it');
   assert.equal(r.draft, '## Topic\n\n' + refined(first) + '\n\n' + refined(second), 'chunk 2 lands after the structured text, in order, refined');
   await r.advance(S.IDLE_MS + 1000);
@@ -347,9 +358,9 @@ test('a chunk tapped while a pass is out lands and is refined first; the pass th
   const first = long(6) + ' um', second = long(2) + ' um';
   const r = recordingRig({ refineMs: 5000, transcripts: [{ text: first, ms: 1000 }, { text: second, ms: 1000 }], passes: [{ ms: 4000, ops: headingOp }] });
   await r.tap(); r.talk(4); await r.advance(4000);
-  await r.tap();                                                         // chunk 1
+  await r.side();                                                        // ⏎: chunk 1
   while (!r.log.requests.length) { r.talk(1); await r.advance(1000); }  // until the pass starts
-  r.talk(1); await r.tap();                                              // chunk 2, while the pass is out
+  r.talk(1); await r.side();                                             // ⏎: chunk 2, while the pass is out
   await r.advance(8000);
   assert.equal(r.log.applied.length, 1);
   assert.equal(r.log.applied[0].at, r.log.delivered[1].at + r.refineMs, 'held while chunk 2 refined, applied the moment it landed');
@@ -362,12 +373,12 @@ test('what Dan saw: short opening sentences, then a minute in one chunk: until t
   const opening = 'Okay, testing the structure pass now um', minute = long(8) + ' um';
   const r = recordingRig({ transcripts: [{ text: opening, ms: 1000 }, { text: minute, ms: 2500 }], passes: [{ ms: 4000, ops: headingOp }] });
   await r.tap(); r.talk(3); await r.advance(3000);
-  await r.tap();                                                         // the opening: one short chunk
+  await r.side();                                                        // ⏎: the opening, one short chunk
   for (let s = 0; s < 60; s++) { r.talk(1); await r.advance(1000); }   // then a minute, untapped
   assert.ok(refined(opening).length < S.MIN_NEW);
   assert.equal(r.log.requests.length, 0, 'no pass: the only settled text is the short opening; the minute is not text yet');
-  await r.pauseTap();                                                    // ⏸: the minute goes as one chunk
-  await r.tap();                                                         // ⏹: Finish and send
+  await r.tap();                                                         // ⏸: the minute goes as one chunk
+  await r.side();                                                        // 📤: Finish and send
   await r.advance(20000);
   assert.equal(r.log.requests.length, 1, 'one pass: the final one');
   assert.equal(r.log.requests[0].text, refined(opening) + '\n\n' + refined(minute), 'over the whole draft, once the minute is in and refined');
@@ -376,6 +387,76 @@ test('what Dan saw: short opening sentences, then a minute in one chunk: until t
   await r.tap();
   assert.equal(r.recorder.state(), 'recording');
   assert.equal(r.log.gum, 1, 'Finish and send, the final pass and the Send keep the held microphone: the next recording opens no new one');
+});
+
+test('every finish ends in one final pass, whatever the length: a short dictation ended with the hold menu\'s Finish gets it, and a plain Send afterwards sends at once with no further pass', async () => {
+  const short = 'A short note for Dan um';
+  const r = recordingRig({ transcripts: [{ text: short, ms: 1000 }],
+    passes: [{ ms: 3000, ops: [{ op: 'format', find: 'A short note for Dan', replace: '**A short note for Dan**' }] }] });
+  await r.tap(); r.talk(2); await r.advance(2000);
+  await r.tap();                                                         // ⏸: the only chunk goes
+  await r.sideHold(); await r.choose(r.menu.finish);                     // the hold menu's Finish: nothing sent
+  await r.advance(8000);
+  assert.ok(refined(short).length < S.MIN_NEW);
+  assert.equal(r.log.requests.length, 1, 'the final pass ran on a draft under the 250-character minimum');
+  assert.equal(r.log.requests[0].text, refined(short));
+  assert.equal(r.log.applied.length, 1); assert.equal(r.log.applied[0].final, true);
+  assert.equal(r.log.sends.length, 0, 'Finish sends nothing');
+  assert.equal(await r.rowSend(), 'sent', 'a plain Send afterwards sends at once');
+  assert.equal(r.log.requests.length, 1, 'with no further pass or Refine');
+  assert.equal(r.log.sends[0].draft, '**A short note for Dan**');
+});
+
+test('✕ Cancel send in each of its three paths: nothing is sent, the draft stays, the chunks still land in order, and the final pass still lands', async () => {
+  const first = long(3) + ' um', last = long(3) + ' um';
+  // 1 · 📤 tapped while paused, cancelled while its last chunks still come in: a plain Finish from there.
+  const a = recordingRig({ refineMs: 3000, transcripts: [{ text: first, ms: 500 }, { text: last, ms: 500 }], passes: [{ ms: 4000, ops: headingOp }] });
+  await a.tap(); a.talk(3); await a.advance(3000);
+  await a.side();                                                        // ⏎: chunk 1
+  a.talk(3); await a.tap();                                              // ⏸: chunk 2
+  await a.side();                                                        // 📤: Finish and send, both chunks still out
+  assert.equal(a.shown, true, '✕ shows while the last chunks come in');
+  assert.equal(a.x(), false, 'a press in its first moments is the tapping finger\'s own: ignored');
+  await a.advance(S.GUARD_MS);
+  assert.equal(a.x(), true); assert.equal(a.shown, false);
+  await a.advance(20000);
+  assert.deepEqual(a.log.delivered.map(d => d.text), [first, last], 'the chunks still land, in order');
+  assert.deepEqual(a.log.parked, []);
+  assert.equal(a.log.sends.length, 0, 'nothing sent');
+  assert.equal(a.log.requests.length, 1, 'the final pass still ran, as at a plain Finish');
+  assert.equal(a.draft, '## Topic\n\n' + refined(first) + '\n\n' + refined(last), 'and landed: the draft stays, structured');
+  // 1 again, cancelled while the final pass holds the Send.
+  const b = recordingRig({ transcripts: [{ text: first, ms: 500 }], passes: [{ ms: 5000, ops: headingOp }] });
+  await b.tap(); b.talk(3); await b.advance(3000);
+  await b.tap(); await b.side();                                         // ⏸, then 📤
+  await b.advance(3000);
+  assert.equal(b.log.requests.length, 1); assert.equal(b.shown, true, '✕ shows while the final pass holds the Send');
+  assert.ok(b.log.bars.some(text => /Structuring the draft/.test(text)));
+  assert.equal(b.x(), true);
+  await b.advance(6000);
+  assert.equal(b.log.sends.length, 0, 'nothing sent'); assert.equal(b.shown, false);
+  assert.ok(b.draft.startsWith('## Topic\n\n'), 'the pass still landed');
+  // 2 · the hold menu's Finish and send, cancelled while the final pass holds it.
+  const c = recordingRig({ transcripts: [{ text: first, ms: 500 }], passes: [{ ms: 5000, ops: headingOp }] });
+  await c.tap(); c.talk(3); await c.advance(3000);
+  await c.tap(); await c.sideHold(); await c.choose(c.menu.send);
+  await c.advance(3000);
+  assert.equal(c.shown, true); assert.equal(c.x(), true);
+  await c.advance(6000);
+  assert.equal(c.log.sends.length, 0); assert.ok(c.draft.startsWith('## Topic\n\n'));
+  // 3 · the row's Send, pressed while the final pass of a plain Finish runs, cancelled.
+  const d = recordingRig({ transcripts: [{ text: first, ms: 500 }], passes: [{ ms: 5000, ops: headingOp }] });
+  await d.tap(); d.talk(3); await d.advance(3000);
+  await d.tap(); await d.sideHold(); await d.choose(d.menu.finish);
+  await d.advance(3000);
+  const send = d.rowSend(); await settle();
+  assert.equal(d.shown, true, 'the Send waits for the pass, ✕ beside it');
+  await d.advance(S.GUARD_MS);
+  assert.equal(d.x(), true);
+  assert.equal(await send, 'cancelled');
+  await d.advance(6000);
+  assert.equal(d.log.sends.length, 0); assert.ok(d.draft.startsWith('## Topic\n\n'), 'the pass still landed');
+  assert.equal(await d.rowSend(), 'sent', 'and a Send now goes at once');
 });
 
 // The standard Refine's exact request (built request and HTTP body), hashed; recorded on main c453bfa0 before Leg 5.
