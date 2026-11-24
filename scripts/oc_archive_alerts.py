@@ -230,18 +230,51 @@ def clears(row):
         return "its Conductor records a live keep_writable"
     if "no keep list" in text or "no ConductorState" in text:
         return "its Conductor records keep_writable; finished: archive_cut --finished, or it leaves with its session"
-    return "see the receipt"
+    if still_large(row):
+        return ("read its plan (oc.sh archive_cut HANDLE, a dry run): a keep list naming whole folders, or finished "
+                "pieces without close evidence, keeps it whole")
+    return "read this program's log in the receipt"
 
 
+def surfaced(report):
+    """Every program the Manager must hear about by name: held, failed or still large, errors first, then by size."""
+    rows = [r for r in report.get("programs") or () if hold_class(r) or still_large(r)]
+    return sorted(rows, key=lambda r: (hold_class(r) != "error", not hold_class(r), -(r.get("tree_bytes") or 0)))
+
+
+HINT = "This is a hint. It might not be correct."
+
+
+def still_large(row):
+    """A program the run left large: nothing cut, or a cut that moved little (under a tenth, or under 1 MiB), while
+    LARGE_BYTES or more remains in Workflowy. Dan counts it as a failure to archive ([ap:32YZXP])."""
+    remaining, moved = row.get("tree_bytes"), row.get("moved_bytes") or 0
+    return (row.get("outcome") in ("cut", "nothing_to_cut", "quick", "would_cut") and remaining is not None
+            and remaining >= LARGE_BYTES and moved < max(MIB, remaining / 10))
+
+
+# @beacon[
+#   id=oc-archive-alerts@program_issue,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One named line per program the daily must surface (held, failed or still large): its title and handle, archived and remaining Workflowy size, its cause or 'cause unknown', the owner, then the fix as a hint labelled 'This is a hint. It might not be correct.' unless it is certain (a parse error, whose exact verified repairs oc.sh records_check prints).,
+# ]
 def program_issue(row, extra=""):
-    """One alert line: short title, handle, Workflowy size, reason and what clears it."""
+    """The Manager's line for one program: what, how big (archived · remaining), why, owner, then the hint."""
     title = (row.get("title") or "").split(" · ", 1)[-1]
-    title = title if len(title) <= 34 else title[:33] + "…"
-    size = mib(row["tree_bytes"]) if row.get("tree_bytes") is not None else "size unknown"
-    why = "; ".join(row.get("holds") or ()) or row.get("error") or row.get("outcome", "")
-    why = why if len(why) <= 150 else why[:149] + "…"
+    title = title if len(title) <= 60 else title[:59] + "…"
+    remaining = mib(row["tree_bytes"]) if row.get("tree_bytes") is not None else "size unknown"
+    archived = mib(row.get("moved_bytes"))
+    why = "; ".join(row.get("holds") or ()) or row.get("error") or ""
+    if not why and still_large(row):
+        why = (f"still large after this run ({row.get('outcome', '').replace('_', ' ')}, "
+               f"{mib(row.get('eligible'))} eligible)")
+    why = why or f"{row.get('outcome', 'not archived').replace('_', ' ')}: cause unknown"
     owner = owner_short(row.get("owner"))
-    return f"{title} {row.get('program')} · {size}{extra} · {why} → {clears(row)}" + (f" · {owner}" if owner else "")
+    hint = clears(row)
+    certain = "not parse" in why and "records_check" in hint  # the helper's repairs are re-parsed, so certain
+    return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
+            + (f" · {owner}" if owner else "") + f" · Fix: {hint}" + ("" if certain else f" ({HINT})"))
 
 
 def held_rows(report):
@@ -252,11 +285,15 @@ def held_rows(report):
 def held_summary(report):
     """'held 63.2 MiB in 13 programs (5 need a fix)' from a receipt's program rows; '' when nothing is held."""
     rows = held_rows(report)
-    if not rows:
+    large = [r for r in report.get("programs") or () if not hold_class(r) and still_large(r)]
+    if not rows and not large:
         return ""
     errors = sum(hold_class(r) == "error" for r in rows)
     total = sum(r.get("tree_bytes") or 0 for r in rows)
-    return f"held {mib(total)} in {len(rows)} programs" + (f" ({errors} need a fix)" if errors else "")
+    text = f"held {mib(total)} in {len(rows)} programs" + (f" ({errors} need a fix)" if errors else "")
+    if large:
+        text += f"; {len(large)} more still large ({mib(sum(r.get('tree_bytes') or 0 for r in large))})"
+    return text
 
 
 def write_json(path, value):
@@ -270,10 +307,10 @@ def write_json(path, value):
 #   id=oc-archive-alerts@standing_holds,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Per scheduled run: rewrites schedule/holds.json with exactly the currently held programs (first seen, class, Workflowy size, reason; bounded, never a log) and returns one alert line per record-class hold of LARGE_BYTES or more held STANDING_SECONDS or longer. Error-class holds alert through report_issues on every run.,
+#   comment=Per scheduled run: rewrites schedule/holds.json with exactly the currently held programs (first seen, class, Workflowy size, reason; bounded, never a log) for --status. Every held program is named in the notice itself (report_issues, Dan's ruling [ap:32YZXP]), so this adds only the 'held N days' line for a large record hold standing a day or more.,
 # ]
 def standing_holds(report, folder, now):
-    """Alert lines for large programs held about a day; keeps schedule/holds.json current."""
+    """'held N days' lines for large programs held about a day; keeps schedule/holds.json current."""
     path = folder / "holds.json"
     try:
         previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -287,7 +324,9 @@ def standing_holds(report, folder, now):
         held_for = now - datetime.fromisoformat(first)
         if (hold_class(row) == "record" and (row.get("tree_bytes") or 0) >= LARGE_BYTES
                 and held_for.total_seconds() >= STANDING_SECONDS):
-            issues.append(program_issue(row, f", held {held_for.days or 1} day{'s' if held_for.days > 1 else ''}"))
+            days = held_for.days or 1
+            issues.append(f"{row['program']} has been held since {first[:10]} ({days} day{'s' if days > 1 else ''}), "
+                          f"{mib(row.get('tree_bytes'))} still in Workflowy")
     write_json(path, current)
     return issues
 

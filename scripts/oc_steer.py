@@ -201,6 +201,7 @@ ALLOCATOR_SENDER = "Seat allocator"
 TRIPWIRE_SENDER = "Sentinel tripwire"   # oc_tripwire's trip message: to the current primary itself, never batched
 TRIPWIRE_CAP = 8000         # characters of a trip message (Dan's ruling [ap:9P73OJ] is quoted in it whole)
 INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
+ARCHIVE_CAP = 200_000       # the daily archive's notice names every held program whole (Dan's ruling [ap:32YZXP])
 INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
@@ -1249,7 +1250,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by an automated caller. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs and the inbox and allocator's own routes are unchanged; --tripwire speaks as Sentinel tripwire straight to the current primary (never the inbox's batch), up to TRIPWIRE_CAP. Inbox batches carry no reply route and may run to INBOX_CAP. Report exact admission to any on_delivered hook.,
+#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by an automated caller. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs and the inbox and allocator's own routes are unchanged; --tripwire speaks as Sentinel tripwire straight to the current primary (never the inbox's batch), up to TRIPWIRE_CAP. Inbox batches carry no reply route and may run to INBOX_CAP. The daily archive's notice (args.archive_notice) may run to ARCHIVE_CAP, to the Manager on duty or the inbox. Report exact admission to any on_delivered hook.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
@@ -1328,7 +1329,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         return refused(f"{caller_label} never rules a Manager, so send it as a message (--asks): rulings come from "
                        "Dan, through a Manager", tid)
     from_inbox = not fixed and kind == "inbox"
-    cap = TRIPWIRE_CAP if tripwire else INBOX_CAP if from_inbox else MANAGER_CAP
+    cap = (TRIPWIRE_CAP if tripwire else ARCHIVE_CAP if getattr(args, "archive_notice", False)
+           else INBOX_CAP if from_inbox else MANAGER_CAP)
     if non and len(text) > cap:
         return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
                        f"{cap:,}: put the detail in a node and pass its handle", tid)
@@ -1429,9 +1431,10 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     if non and args.rules:
         return refused(f"{label} never rules a Manager, so send it as a message (--asks): rulings come from Dan, "
                        "through a Manager")
-    if non and len(text) > MANAGER_CAP:
+    cap = ARCHIVE_CAP if getattr(args, "archive_notice", False) else MANAGER_CAP
+    if non and len(text) > cap:
         return refused(f"the message is {len(text):,} characters, and one from {label} to the Manager on duty is at "
-                       f"most {MANAGER_CAP:,}: put the detail in a node and pass its handle")
+                       f"most {cap:,}: put the detail in a node and pass its handle")
     if note:
         print(note)
     if allocator:

@@ -199,7 +199,7 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
     assert "too young" not in issues and "no development artifacts list" not in issues
     assert len(attempts) == 1
     text = schedule.notice_text(record, path)
-    assert str(receipt) in text and str(path) in text and len(text) < oc_steer.MANAGER_CAP
+    assert str(receipt) in text and str(path) in text and len(text) < oc_steer.ARCHIVE_CAP  # never cropped below it ([ap:32YZXP])
 
 
 def test_preview_does_not_claim_a_slot_or_notify(tmp_path, monkeypatch):
@@ -297,3 +297,43 @@ def test_only_a_known_young_clock_makes_an_age_hold(seal_fixture):
     unknown, = seal_fixture_run(seal_fixture)["quick_seals"]
     assert "hold_kind" not in unknown and "modification clock" in unknown["why"]
     assert "modification clock" in schedule.report_issues(batch(quick_seals=[unknown]))[0]
+
+
+@pytest.mark.parametrize("route", ["online", "inbox"])
+def test_a_long_notice_naming_every_program_reaches_the_manager_or_the_inbox_whole(tmp_path, monkeypatch, route):
+    """Dan's ruling [ap:32YZXP]: every program that is not archiving reaches the Manager or the inbox by name,
+    never cropped to the first few (the old 1,500-character cap would have refused this notice)."""
+    issues = [f"Program {n} [ap:P{n:05}] · archived 0.0 MiB · remaining {n}.0 MiB · no keep list recorded · "
+              f"Fix: its Conductor records keep_writable (This is a hint. It might not be correct.)" for n in range(60)]
+    path = schedule.notice_path(tmp_path, clock().date())
+    schedule.write_json(path, {"day": "2026-11-23", "receipt": None, "summary": "held 1770.0 MiB in 60 programs",
+                               "issues": issues})
+    calls, manager = [], "ses_primary"
+    convs = {manager: {"id": manager, "numbers": ["320"], "backend": "opencode",
+                       "title": "Manager-Session-320", "active_at": 1}}
+    inbox = {"status": "covering", "session": "ses_inbox", "title": "Inbox fixture", "page": "[ap:INBOX1]"}
+
+    async def directory(*, who, env):
+        return oc_managers.assemble((320, {"uuid": "primary-dock"}), [], convs, {"opencode": True}, who,
+                                    notes=[], inbox=inbox if route == "inbox" else None)
+
+    def send(sid, message, *, delivery, metadata):
+        calls.append((sid, message))
+        return 200, {"id": "msg_fixture"}
+
+    async def no_record(*a, **kwargs):
+        return None
+
+    monkeypatch.setattr(oc_managers, "manager_state", directory)
+    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "320"})
+    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": sid, "title": sid} for sid in (manager, "ses_inbox")])
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_steer, "oc_prompt", send)
+    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"exact {mid}"))
+    monkeypatch.setattr(oc_steer, "record_steer", no_record)
+    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox")
+    assert asyncio.run(schedule.deliver_notice(path)) == 0
+    (sid, message), = calls
+    assert sid == ("ses_inbox" if route == "inbox" else manager)
+    assert all(f"[ap:P{n:05}]" in message for n in range(60)) and "more in the local notice" not in message
+    assert len(message) > oc_steer.MANAGER_CAP and "[ap:G5MLJR]" in message and not schedule.pending(path)

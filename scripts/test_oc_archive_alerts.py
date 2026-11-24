@@ -111,7 +111,9 @@ def test_classes_summary_and_issue_lines():
     assert [r["program"] for r in alerts.held_rows(report)] == ["[ap:ERR001]", "[ap:FAIL01]", "[ap:REC001]"]
     assert alerts.held_summary(report) == "held 37.0 MiB in 3 programs (2 need a fix)"
     line = alerts.program_issue(rows[0])
-    assert "[ap:ERR001] · 13.0 MiB · ConductorState" in line and "records_check" in line
+    assert "[ap:ERR001] · archived 0.0 MiB · remaining 13.0 MiB · ConductorState" in line and "records_check" in line
+    assert alerts.HINT not in line  # a parse repair is certain: records_check re-parses it
+    assert alerts.HINT in alerts.program_issue(rows[1]) and "cause unknown" in alerts.program_issue(row("[ap:UNK001]"))
 
 
 def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
@@ -121,33 +123,34 @@ def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
                            row("[ap:ERR001]", holds=["ConductorState does not parse"], size=13 * MIB)]}
     assert alerts.standing_holds(report, tmp_path, NOW - timedelta(days=1)) == []
     issues = alerts.standing_holds(report, tmp_path, NOW)
-    assert len(issues) == 1 and "[ap:BIG001] · 23.0 MiB, held 1 day" in issues[0]
+    assert len(issues) == 1 and "[ap:BIG001] has been held since" in issues[0] and "(1 day)" in issues[0]
     state = json.loads((tmp_path / "holds.json").read_text())
     assert set(state) == {"[ap:BIG001]", "[ap:SMALL1]", "[ap:ERR001]"}
     assert alerts.standing_holds({"programs": [row("[ap:CLEAN1]", outcome="cut")]}, tmp_path, NOW) == []
     assert json.loads((tmp_path / "holds.json").read_text()) == {}  # bounded: only what is held now
 
 
-def test_report_issues_alert_error_holds_with_size_but_not_record_holds():
+def test_report_issues_name_every_held_program_errors_first():
     report = {"apply": True, "archives": [],
               "programs": [row("[ap:ERR001]", holds=["keep handles that do not resolve: URQYRN not found"],
                                size=4 * MIB, title="MCI"),
                            row("[ap:REC001]", holds=["no keep list recorded (keep_writable absent or null)"],
                                size=24 * MIB)]}
     issues = schedule.report_issues(report)
-    assert len(issues) == 1 and issues[0].startswith("MCI [ap:ERR001] · 4.0 MiB · keep handles")
+    assert len(issues) == 2 and issues[0].startswith("MCI [ap:ERR001] · archived 0.0 MiB · remaining 4.0 MiB")
+    assert "[ap:REC001]" in issues[1] and alerts.HINT in issues[1]  # every held program is named (ruling 32YZXP)
 
 
-def test_notice_fits_the_steer_cap_and_leads_with_the_pile_up(tmp_path):
+def test_the_notice_is_never_cropped_and_leads_with_the_pile_up(tmp_path):
     issues = [f"Program number {n} [ap:ERR{n:03}] · 13.0 MiB · ConductorState [ap:S{n:05}] does not parse: "
               f"expected <block end>, but found '<scalar>' at note line 71 → its Conductor repairs that YAML line"
               for n in range(12)]
     notice = {"day": "2026-11-24", "receipt": str(tmp_path / "daily-20261124T190001Z.json"),
               "summary": "held 63.2 MiB in 13 programs (5 need a fix)", "issues": issues}
     text = schedule.notice_text(notice, tmp_path / "notices" / "2026-11-24.json")
-    assert len(text) < oc_steer.MANAGER_CAP
     assert "In Workflowy: held 63.2 MiB in 13 programs (5 need a fix)." in text
-    assert "[ap:ERR000]" in text and "more in the local notice." in text
+    assert all(f"[ap:ERR{n:03}]" in text for n in range(12)) and "more in the local notice" not in text
+    assert len(text) > oc_steer.MANAGER_CAP and len(text) < oc_steer.ARCHIVE_CAP and "[ap:G5MLJR]" in text
 
 
 def fake_systemctl(enabled="enabled", result="success", active="inactive"):
@@ -245,11 +248,11 @@ def test_show_repair_reads_the_newest_receipt_that_planned_the_program(tmp_path,
     assert schedule.show_repair(folder, "[ap:NOPE00]") == 1
 
 
-def test_the_notice_carries_the_one_steer_relay_command(tmp_path):
+def test_the_notice_carries_the_managers_standing_authority(tmp_path):
     notice = {"day": "2026-11-24", "receipt": None, "summary": "held 1.0 MiB in 1 programs (1 need a fix)",
               "issues": ["Backup build [ap:XBGJFE] · 0.3 MiB · quick program records do not parse → repair"]}
     text = schedule.notice_text(notice, tmp_path / "n.json")
-    assert schedule.RELAY.format(handle="[ap:X]") in text and len(text) < oc_steer.MANAGER_CAP
+    assert "standing ruling [ap:G5MLJR]" in text and "[ap:XBGJFE]" in text
 
 
 def test_a_missing_conductor_state_is_a_record_hold_never_a_parse_failure():
@@ -257,7 +260,8 @@ def test_a_missing_conductor_state_is_a_record_hold_never_a_parse_failure():
                                         "no keep list recorded (keep_writable absent or null)"], size=5 * MIB)
     broken = row("[ap:FULL02]", holds=["ConductorState [ap:S] does not parse: x at note line 3"], size=MIB)
     assert alerts.hold_class(missing) == "record" and alerts.hold_class(broken) == "error"
-    assert schedule.report_issues({"apply": True, "archives": [], "programs": [missing]}) == []
+    named, = schedule.report_issues({"apply": True, "archives": [], "programs": [missing]})
+    assert "[ap:FULL01]" in named and "ConductorState does not parse" not in named
 
 
 class SizeOnlyWorkflowy:
@@ -297,3 +301,20 @@ def test_status_reads_the_newest_whole_run_never_a_chosen_program_run(tmp_path):
         {"apply": False, "selected": True, "programs": [row("[ap:ONE001]", holds=["x does not parse"], size=0)]}))
     state = alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
     assert "held 23.0 MiB in 1 programs" in state["line"] and "daily-20261124T114105Z" in state["details"][-1]
+
+
+@pytest.mark.parametrize("case", ["error hold", "record hold", "unknown cause", "failed", "small cut, still large",
+                                  "nothing to cut, still large"])
+def test_every_failure_to_archive_is_named_with_both_sizes(case):
+    rows = {"error hold": row("[ap:CASE01]", holds=["ConductorState [ap:S] does not parse: x at note line 3"], size=MIB),
+            "record hold": row("[ap:CASE01]", holds=["no keep list recorded"], size=MIB // 2),
+            "unknown cause": row("[ap:CASE01]", holds=[], size=MIB),
+            "failed": row("[ap:CASE01]", outcome="error", size=None) | {"error": "RuntimeError: scry timed out"},
+            "small cut, still large": row("[ap:CASE01]", outcome="cut", size=20 * MIB) | {
+                "moved_bytes": MIB // 4, "moved": 1, "planned": 1},
+            "nothing to cut, still large": row("[ap:CASE01]", outcome="nothing_to_cut", size=18 * MIB)}
+    issues = schedule.report_issues({"apply": True, "archives": [], "programs": [rows[case]]})
+    named = [line for line in issues if "[ap:CASE01]" in line]
+    assert len(named) == 1 and "archived " in named[0] and "remaining " in named[0]
+    assert ("cause unknown" in named[0]) == (case == "unknown cause")
+    assert alerts.still_large(row("[ap:OK0001]", outcome="cut", size=20 * MIB) | {"moved_bytes": 6 * MIB}) is False

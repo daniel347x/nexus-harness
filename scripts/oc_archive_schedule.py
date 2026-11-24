@@ -22,10 +22,12 @@ UNIT_DIR = Path("/etc/systemd/system")
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
 RECEIPT_LINE = re.compile(r" report (.+/daily-\d{8}T\d{6}Z\.json)$")
-MANAGER_ACTION = ("Read the receipt or journal, fix any unavailable dependency, and relay program holds to their "
-                  "Conductors. The next daily slot retries the archive work; no check-in run is needed.")
-NOTICE_BUDGET = 1450  # under oc_steer.MANAGER_CAP (1500): detail goes by path
-RELAY = 'oc.sh archive_schedule --repair "{handle}" | oc.sh steer "{handle}" --asks --file -'
+MANAGER_ACTION = ("You fix these under Dan's standing ruling [ap:G5MLJR]: edit any record (a ConductorState or any "
+                  "Anchor Point, its Conductor alive or dead), or forklift an Opus 5.5 program to do it; halt only "
+                  "when a fix is dangerous or ambiguous. The next daily slot (19:00 UTC) archives what is then clean; "
+                  "no check-in run is needed. Per program: oc.sh records_check HANDLE lists every parse error with "
+                  "its exact repair; oc.sh archive_daily --program HANDLE (a dry run) shows its plan.")
+NOTICE_BUDGET = 200_000  # oc_steer.ARCHIVE_CAP: the notice is never cropped below this (Dan's ruling [ap:32YZXP])
 
 
 def schedule_dir():
@@ -127,7 +129,7 @@ def run_archive(apply):
 #   id=oc-archive-schedule@report_issues,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=The alertable outcomes of one apply receipt: every error-class program hold or failure (records that do not parse, keep handles no node carries, an exception) as one line with its Workflowy size, reason and fix; archive, seal and catalog failures as before. Record-class holds (no keep list, history list) are left to oc_archive_alerts.standing_holds (large and held about a day); the ordinary quick-seal age hold stays silent.,
+#   comment=The alertable outcomes of one apply receipt (Dan's ruling [ap:32YZXP]): every held, failed or still-large program by name, each with archived and remaining size, cause or 'cause unknown' and a labelled hint (oc_archive_alerts.program_issue); then archive, seal and catalog failures as before. Only the ordinary quick-seal age hold stays silent.,
 # ]
 def report_issues(report):
     """Read the existing batch outcomes, not logs or exit status alone; only the ordinary quiet-age hold is silent."""
@@ -136,7 +138,7 @@ def report_issues(report):
     clean = {"archives": {"archived", "gone"}, "sealed_programs": {"archived", "included"},
              "quick_seals": {"sealed"}, "programs": {"cut", "nothing_to_cut", "quick"}}
     states = report.get("archive_states") or {}
-    issues = [alerts.program_issue(row) for row in alerts.held_rows(report) if alerts.hold_class(row) == "error"]
+    issues = [alerts.program_issue(row) for row in alerts.surfaced(report)]  # every held, failed or still-large one
     if states.get("_error"):
         issues.append(f"Archive catalog: {states['_error']}")
     for section, expected in clean.items():
@@ -144,8 +146,8 @@ def report_issues(report):
             outcome = row["outcome"]
             name = " ".join(filter(None, (row.get("title"), row.get("program"), row.get("dock")))) or "Archive batch"
             age_hold = section == "quick_seals" and outcome == "held" and row.get("hold_kind") == "age"
-            if section == "programs" and alerts.hold_class(row):
-                pass  # error holds are listed first, above; record holds alert only when large and standing
+            if section == "programs" and (alerts.hold_class(row) or alerts.still_large(row)):
+                pass  # already named, first, above
             elif outcome not in expected and not age_hold:
                 detail = row.get("why") or row.get("error") or "; ".join(row.get("holds") or [])
                 issues.append(f"{name}: {outcome.replace('_', ' ')}" + (f" — {detail}" if detail else ""))
@@ -228,19 +230,16 @@ def show_pending(folder):
 
 
 def notice_text(notice, path):
-    """The Manager's message: the pile-up headline, as many issue lines as fit the steer cap, then the evidence."""
-    from claude_headless.manager_notice import notice_value
-
+    """The Manager's message: the pile-up headline, EVERY issue line whole, Dan's standing authority, the evidence.
+    Never cropped below NOTICE_BUDGET (about 200,000 characters, Dan's ruling [ap:32YZXP])."""
     issues = notice["issues"]
     evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl -u {UNIT}.service"
-    head = f"Daily archive needs attention · {notice['day']} UTC" + \
-           (f"\nIn Workflowy: {notice['summary']}." if notice.get("summary") else "")
-    relay = "\nRelay each program's fix to its Conductor in one steer: " + RELAY.format(handle="[ap:X]") \
-        if any(re.search(r"\[ap:[A-Z0-9]{6}\] · ", line) for line in issues) else ""
-    tail = f"{relay}\n\n{MANAGER_ACTION}\n{evidence}\nNotice: {path}"
-    shown, budget = [], NOTICE_BUDGET - len(head) - len(tail) - 60
+    head = f"Daily archive needs attention · {notice['day']} UTC · {len(issues)} item{'s' if len(issues) != 1 else ''}" \
+        + (f"\nIn Workflowy: {notice['summary']}." if notice.get("summary") else "")
+    tail = f"\n\n{MANAGER_ACTION}\n{evidence}\nNotice: {path}"
+    shown, budget = [], NOTICE_BUDGET - len(head) - len(tail) - 80
     for line in issues:
-        bullet = f"\n- {notice_value(line, 240)}"
+        bullet = "\n- " + " ".join(str(line).split())
         if len(bullet) > budget:
             break
         shown.append(bullet)
@@ -279,6 +278,7 @@ async def deliver_notice(path):
     state = local_duty(await oc_managers.manager_state(who=who, env={}))
     args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
     args.live_recipient_only = True
+    args.archive_notice = True  # the whole notice, up to oc_steer.ARCHIVE_CAP, to the Manager on duty or the inbox
 
     def admitted(receipt):
         # The live send can succeed even when recording the steer in Workflowy fails.

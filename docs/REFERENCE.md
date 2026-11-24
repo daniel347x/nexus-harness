@@ -1221,22 +1221,26 @@ further line the same repair must fix; keep-list words such as `RESULT` after a 
 prose, never as a missing handle) and its owner (the newest registry row and whether a steer reaches it now). A
 healthy quick program given with `--program` reads as quick, never planned as a full one.
 
-One notice per scheduled run goes through the Manager-on-duty route (`oc.sh steer --manager --asks`), headed by
-the held total, when there is a missed slot, a failure, a seal warning, an **error-class hold** (records that do
-not parse, keep handles no node carries, an exception: every run) or a **standing pile-up** (a record-class hold,
-no keep list or a list read from history, of 4 MiB or more held about a day: `daily/schedule/holds.json` keeps
-exactly the programs held now). Ordinary quick-program age holds and small record holds do not alert. The fix goes
-to the owning Conductor in one steer: `oc.sh archive_schedule --repair "[ap:X]" | oc.sh steer "[ap:X]" --asks --file -`
-(what is wrong, where, the repair, and the read-only check `oc.sh archive_daily --program "[ap:X]"`); an owner
-the host cannot reach needs a successor Conductor first. The next daily run reads the repaired records again.
+**Surfacing comes first** (Dan's ruling [ap:32YZXP]). One notice per scheduled run goes to the Manager on duty
+or the inbox (`oc.sh steer --manager --asks`, never cropped below about 200,000 characters, `oc_steer.ARCHIVE_CAP`)
+and names **every held, failed or still-large program**, each with its archived and remaining size and its cause,
+or "cause unknown": a hold of any size, an exception, a cut that moved little (under a tenth, or under 1 MiB) while
+4 MiB or more remains, or nothing to cut while large. It also carries missed slots, archive and seal failures and
+seal warnings; only the ordinary quick-program age hold is silent. Fixes are hints, labelled *"This is a hint. It
+might not be correct."* unless certain (a parse repair from `records_check` is re-parsed, so certain). The Manager
+fixes under Dan's standing ruling [ap:G5MLJR] (any record, live or dead Conductor, or a forklifted Opus 5.5
+program; halt only when a fix is dangerous or ambiguous), and the notice says so. `daily/schedule/holds.json`
+keeps exactly the programs held now, with the day each was first held (a large one held a day or more gets a
+"held since" line). `oc.sh archive_schedule --repair "[ap:X]"` prints one program's reasons and hints. The next
+daily run reads the repaired records again.
 
 **Do a program's records parse?** `oc.sh records_check "[ap:PROG]"` (read-only; `--note HANDLE` adds a note,
 `--json`) checks every YAML block of the root note (program_interface, policy/quick_state) and of its live
 ConductorState, and prints every error with its note line, its cause and the exact repair as unique old → new
 text for one targeted `node.edit`. A parser stops at its first error, so the check applies each known repair in
 memory (an invalid `\` escape in double quotes, an apostrophe in single quotes) and parses again, listing every
-line the same round must fix. Exit 0 parses, 1 errors, 2 unreadable. The daily's parse holds use it, and the
-repair instruction names it.
+line the same round must fix. Exit 0 parses, 1 errors, 2 unreadable. The daily's parse holds use it.
+
 If delivery cannot be confirmed, the notice waits in `daily/schedule/notices/`: the next Manager runs
 `oc.sh archive_schedule --pending` at startup and uses `--ack YYYY-MM-DD` after reading it. Do not reintroduce a
 check-in run.
