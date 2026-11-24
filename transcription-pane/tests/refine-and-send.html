@@ -18,7 +18,7 @@
   try{
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'rs'};await until(()=>window.deviceApplied==='rs','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,toastCss,...scripts]=await Promise.all(['m.html', 'm.css', 'status-toast.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'status-toast.js', 'opencode-manager.js', 'conversation-reader.js', 'm.js'].map(read));
+    const [html,css,toastCss,...scripts]=await Promise.all(['m.html', 'm.css', 'status-toast.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'structure-pass.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'status-toast.js', 'opencode-manager.js', 'conversation-reader.js', 'm.js'].map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const fx=window.rsFixture={errors:[],requests:[],unknown:[],calls:[],wake:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,
       intentPosts:[],sendPosts:[],ops:new Map(),seq:0,witnessBump:false,
@@ -313,9 +313,9 @@
       fx.claudeAck=false;await edit('An earlier Send, still unresolved');rs().click();await sleep(30);const opened=!el('refine-choices').hidden;el('send').click();
       await until(()=>fx.claudePosts.at(-1)?.original==='An earlier Send, still unresolved','the held Send');await settle();
       const posts=fx.claudePosts.length;await edit('The next thought, raw');let n=fx.calls.length;el('ras-break').click();await sleep(150);
-      record('a then Send choice in Refine…’s menu, opened before an earlier Send went out, runs nothing while that Send is unresolved',
-        opened&&el('refine-choices').hidden&&fx.calls.length===n&&fx.claudePosts.length===posts&&box.value==='The next thought, raw');
-      rs().click();await sleep(150);
+      record('a then Send choice in Refine…’s menu, opened before an earlier Send went out, is dimmed and inert (the menu stays open) while that Send is unresolved',
+        opened&&!el('refine-choices').hidden&&fx.calls.length===n&&fx.claudePosts.length===posts&&box.value==='The next thought, raw');
+      await sleep(150);
       record('an earlier Send unresolved: Refine…’s then Send choices share Send’s hold (dimmed, running nothing), so no Refine is paid for a Send that would be refused; Refine alone stays available',
         el('send').disabled&&el('ras-refine').disabled&&el('ras-break').disabled&&el('structure-send').disabled&&!rs().disabled&&!el('refine-choices').hidden&&!el('refine').disabled&&fx.calls.length===n&&fx.claudePosts.length===posts);
       rs().click();await sleep(30);
