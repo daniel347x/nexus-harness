@@ -67,8 +67,9 @@ if ($Run) {
                           problems = $problems; notified = $notified; notify_error = $notifyError; dry_run = [bool]$DryRun }
     try {
         $receipts = Join-Path $Root 'receipts'
-        if (Test-Path -LiteralPath $receipts) {
-            $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $receipts 'watchdog-last.json') -Encoding UTF8
+        if (Test-Path -LiteralPath $receipts) {  # UTF-8 without a byte-order mark, so any JSON reader takes it
+            [IO.File]::WriteAllText((Join-Path $receipts 'watchdog-last.json'), ($record | ConvertTo-Json),
+                                    (New-Object Text.UTF8Encoding $false))
         }
     } catch { }
     "$verdict$(if ($problems.Count) { ': ' + ($problems -join ' · ') })"

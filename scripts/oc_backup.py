@@ -1326,7 +1326,7 @@ def restore_group(cfg, group, snapshot, to):
     gcfg = cfg["groups"].get(group)
     if not result or result.get("status") != "ok" or not gcfg:
         raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
-    dest.mkdir()
+    dest.mkdir(parents=True)
     out = {"group": group, "snapshot": snapshot, "to": str(dest)}
     if gcfg["kind"] == "sqlite":
         holder = result.get("held_in") or snapshot
