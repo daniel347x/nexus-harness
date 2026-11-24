@@ -29,7 +29,7 @@ and moves each folder into ManagerLibrary\\system-backup under a new name, never
 SyncBack's 08:45-09:15 window; weekly it adds the host database and the full transcripts.
 
 Deletes: thinning and the tool's own leftovers only, each through guarded_delete: inside a marked root,
-path-resolved, name-checked, with flat snapshot folders and a private Git check workspace. Sources are only read.
+path-resolved, name-checked, with flat snapshot folders and private Git staging workspaces. Sources are only read.
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ import tarfile
 import time
 import urllib.parse
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -208,7 +208,7 @@ def _snapshot_zones(root, marker_id):
 
 def zones(cfg, library=False):
     """Where the tool deletes: thinned snapshots, crashed runs' temporary folders, staging copies, the Library's
-    staging folders and private Git check workspaces; with library=True also the Library's daily and weekly sets
+    staging folders and private Git workspaces; with library=True also the Library's daily and weekly sets
     (never its exports)."""
     root = check_root(cfg["local_root"], LOCAL_ID, cfg)
     stage = check_root(stage_dir(cfg), STAGE_ID, cfg)
@@ -232,10 +232,10 @@ def zones(cfg, library=False):
 #   id=backup@guarded_delete,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Guards 2 and 3: the tool's one delete. Checks the marked root again and refuses empty or relative paths, symlinks, wrong containers and foreign names. Snapshot folders hold only the tool's own flat files; only its disposable Git check workspace on the Linux stage is removed as a tree.,
+#   comment=Guards 2 and 3: the tool's one delete. Checks the marked root again and refuses empty or relative paths, symlinks, wrong containers and foreign names. Snapshot folders hold only the tool's own flat files; only its disposable Git staging workspaces on the Linux disk are removed as trees.,
 # ]
 def guarded_delete(path, zone, cfg):
-    """Delete a named backup artifact or private Git check workspace inside its marked zone."""
+    """Delete a named backup artifact or private Git staging workspace inside its marked zone."""
     if path is None or not str(path).strip() or str(path).strip() in (".", "..", "/"):
         raise GuardError("refusing to delete an empty path")
     if not os.path.isabs(str(path)):
@@ -642,7 +642,7 @@ def _last_good_path(cfg, rel):
 
 
 def _pack_members(job):
-    """Write one new tar.gz, reporting its checksum, members and any short or changed reads."""
+    """Write one tar.gz of members (new file, never overwritten): returns its checksum and what each file held."""
     out_path, level, members = job
     stats, errors, short, raw_bytes, count = {}, [], [], 0, 0
     with open(out_path, "xb") as raw:
@@ -681,10 +681,6 @@ def _pack_members(job):
                     if not stat.S_ISREG(st.st_mode):
                         errors.append([member["rel"], "no longer a regular file"])
                         continue
-                    stamp = member.get("stamp")
-                    if stamp and stamp != _file_stamp(st):
-                        errors.append([member["rel"], "changed before reading"])
-                        continue
                     staged = member.get("staged")
                     mtime_ns = member["mtime_ns"] if staged else st.st_mtime_ns
                     info.size, info.mtime = st.st_size, mtime_ns / 1e9
@@ -694,8 +690,6 @@ def _pack_members(job):
                     tar.addfile(info, reader)
                     if reader.short:
                         short.append(member["rel"])
-                    if stamp and stamp != _file_stamp(os.fstat(handle.fileno())):
-                        errors.append([member["rel"], "changed while reading"])
                 stats[member["rel"]] = [st.st_size, mtime_ns]
                 raw_bytes += st.st_size
                 count += 1
@@ -1169,32 +1163,75 @@ def _git_excluded(rel, patterns):
                for i, part in enumerate(parts, 1))
 
 
-def _git_admin_members(repo):
-    """Witness the common store, including every linked admin directory, but not Git's transient locks."""
+def _git_admin_members(repo, *, objects=False):
+    """Read the object inventory separately from the small, mutable Git metadata."""
     def skip(rel):
         name = Path(rel).name
-        return name.endswith(".lock") or name in ("gc.pid", "OC-SENTINEL-DO-NOT-DELETE", "+OC-SENTINEL-DO-NOT-DELETE") \
+        return (not objects and rel == ".git/objects") or name.endswith(".lock") \
+            or name in ("gc.pid", "OC-SENTINEL-DO-NOT-DELETE", "+OC-SENTINEL-DO-NOT-DELETE") \
             or (rel.startswith(".git/objects/") and name.startswith("tmp_"))
 
-    tree = walk_tree(repo, [".git"], skip, stable=True)
+    tree = walk_tree(repo, [".git/objects" if objects else ".git"], skip, stable=True)
     has_head = ".git/HEAD" in tree["files"] or any(m["rel"] == ".git/HEAD" for m in tree["links"])
-    if tree["unreadable"] or tree["absent"] or not tree["dirs"] or not has_head:
+    if tree["unreadable"] or tree["absent"] or not tree["dirs"] or (not objects and not has_head):
         raise SnapshotError(f"{repo.name}: the common Git directory moved or could not be fully read")
     return sorted((dict(m, rel="git" + m["rel"][4:]) for m in
                    tree["dirs"] + tree["links"] + list(tree["files"].values())), key=lambda m: m["rel"])
 
 
-def _git_worktree_changes(cfg, gcfg, repo, path, roots, excluded_roots, allow_ignored, slot):
-    """Get one checkout's index location and non-ignored work in progress without writing to Git."""
+@contextlib.contextmanager
+def _git_workspace(cfg, stage):
+    scratch = stage.container / f"K-{os.getpid()}-{secrets.token_hex(4)}.git-check"
+    scratch.mkdir(mode=0o700)
+    try:
+        yield scratch
+    finally:
+        guarded_delete(scratch, stage, cfg)
+
+
+def _git_external_object_pointer(rel):
+    return rel in ("git/objects/info/alternates", "git/objects/info/http-alternates") or (
+        rel.startswith("git/objects/pack/") and rel.endswith(".promisor"))
+
+
+def _stage_git_members(members, workspace):
+    """Capture stable file bytes locally; later working edits cannot invalidate a file already copied."""
+    out = []
+    for m in members:
+        rel, kind = m["rel"], m["t"]
+        # Preserve these files in the archive without letting a check borrow live or remote objects.
+        dest = workspace / ("object-pointers" if _git_external_object_pointer(rel) else "") / rel
+        if kind == "dir":
+            dest.mkdir(parents=True, exist_ok=True)
+        elif kind == "link":
+            if not rel.startswith("changes/"):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not (dest.parent / m["link"]).resolve().is_relative_to(workspace):
+                    raise SnapshotError(f"{rel}: Git admin link leaves the copied store")
+                dest.symlink_to(m["link"])
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(m["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as source, dest.open("xb") as target:
+                if _file_stamp(os.fstat(source.fileno())) != m["stamp"]:
+                    raise SnapshotError(f"{rel}: changed before it could be staged")
+                shutil.copyfileobj(source, target, length=1 << 20)
+                if target.tell() != m["size"] or _file_stamp(os.fstat(source.fileno())) != m["stamp"]:
+                    raise SnapshotError(f"{rel}: changed while being staged")
+            m = dict(m, path=str(dest), staged=True)
+        out.append(m)
+    return out
+
+
+def _git_worktree_changes(cfg, gcfg, repo, path, admin, workspace, roots, excluded_roots, allow_ignored, slot):
+    """Measure live files against the already captured index and HEAD, not an index that can move under the scan."""
     rel = next((path.relative_to(root) for root in roots if path.is_relative_to(root)), Path(path.name))
     patterns = gcfg.get("exclude", [])
     record = {"path": str(path), "state": "missing"}
     if _git_excluded(rel, patterns) or any(path.is_relative_to(root) for root in excluded_roots):
         return dict(record, state="excluded"), []
     dotgit = path / ".git"
-    if path == repo:
-        admin = "."
-    else:
+    if admin != ".":
         try:
             line = dotgit.read_bytes().rstrip(b"\r\n") if not dotgit.is_symlink() and dotgit.is_file() else b""
         except FileNotFoundError:
@@ -1202,27 +1239,30 @@ def _git_worktree_changes(cfg, gcfg, repo, path, roots, excluded_roots, allow_ig
         if not line.startswith(b"gitdir: "):
             return record, []
         target = (path / windows_to_wsl(os.fsdecode(line[8:]))).resolve()
-        if target.parent != repo / ".git" / "worktrees" or not target.is_dir():
+        if target != repo / ".git" / admin:
             return record, []
-        admin = f"worktrees/{target.name}"
+    elif not dotgit.is_dir() or dotgit.is_symlink():
+        return record, []
 
     # A repository's clean filter can write (for example Git LFS). Read the working bytes, not its filtered output.
+    source_index = (f"--git-dir={workspace / 'git' / admin}", f"--work-tree={path}")
     keys = _git_read(cfg, gcfg, path, "config", "--null", "--name-only", "--get-regexp",
-                     r"^filter\..*\.(process|clean)$", allowed=(0, 1))
+                     r"^filter\..*\.(process|clean)$", options=source_index, allowed=(0, 1))
     filters = sorted({os.fsdecode(k).rsplit(".", 1)[0] for k in keys.split(b"\0") if k})
     options = [v for base in filters for v in
                ("-c", base + ".process=", "-c", base + ".clean=", "-c", base + ".required=false")]
     status = _git_read(cfg, gcfg, path, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no",
-                       "--ignore-submodules=all", options=options)
+                       "--ignore-submodules=all", options=(*source_index, *options))
     tracked = {os.fsdecode(row[3:]): row[:2].decode("ascii") for row in status.split(b"\0") if row}
     tracked = {rel: xy for rel, xy in tracked.items() if not _git_excluded(rel, patterns)}
     ignore_options = [f"--exclude={'/' if '/' in p else ''}{p}" for p in patterns]
-    others = _git_read(cfg, gcfg, path, "ls-files", "-z", "--others", "--exclude-standard", *ignore_options)
+    others = _git_read(cfg, gcfg, path, "ls-files", "-z", "--others", "--exclude-standard", *ignore_options,
+                       options=source_index)
     untracked = {os.fsdecode(rel) for rel in others.split(b"\0") if rel and not rel.endswith(b"/")}
     ignored = {rel for rel in allow_ignored.get(path, [])
                if Path(rel).parts and not Path(rel).is_absolute() and ".." not in Path(rel).parts
                and not _git_excluded(rel, patterns)
-               and _git_read(cfg, gcfg, path, "check-ignore", "--", "./" + rel, allowed=(0, 1))}
+               and _git_read(cfg, gcfg, path, "check-ignore", "--", "./" + rel, options=source_index, allowed=(0, 1))}
     overlay = f"changes/{slot}"
     members, removed, captured = [], [], []
     for rel in sorted({rel for rel, xy in tracked.items() if xy[1] != " "} | untracked | ignored):
@@ -1250,14 +1290,30 @@ def _git_worktree_changes(cfg, gcfg, repo, path, roots, excluded_roots, allow_ig
     return record, members
 
 
-def _git_checkout_members(cfg, gcfg, repo, roots, excluded_roots, allow_ignored, pool):
-    listed = _git_read(cfg, gcfg, repo, "worktree", "list", "--porcelain", "-z")
-    paths = [_git_path(cfg, os.fsdecode(row[9:])) for row in listed.split(b"\0") if row.startswith(b"worktree ")]
-    if repo not in paths:
-        raise SnapshotError(f"{repo.name}: git did not list its primary checkout")
-    jobs = [pool.submit(_git_worktree_changes, cfg, gcfg, repo, path, roots, excluded_roots, allow_ignored, slot)
-            for slot, path in enumerate(paths)]
+def _git_checkout_members(cfg, gcfg, repo, workspace, roots, excluded_roots, allow_ignored, pool):
+    # The staged registrations and indexes describe the same Git copy, even if another worktree is added later.
+    registrations = [(repo, ".")]
+    registry = workspace / "git/worktrees"
+    for entry in sorted(registry.iterdir()) if registry.is_dir() else []:
+        pointer = entry / "gitdir"
+        if pointer.is_file():
+            admin = f"worktrees/{entry.name}"
+            original = repo / ".git" / admin / windows_to_wsl(os.fsdecode(pointer.read_bytes().rstrip(b"\r\n")))
+            registrations.append((original.parent.resolve(), admin))
+
+    def capture(slot, path, admin):
+        for attempt in range(2):
+            try:
+                record, members = _git_worktree_changes(cfg, gcfg, repo, path, admin, workspace, roots,
+                                                         excluded_roots, allow_ignored, slot)
+                return record, _stage_git_members(members, workspace / f"work-{attempt}")
+            except (OSError, SnapshotError):
+                if attempt:
+                    raise
+
+    jobs = [pool.submit(capture, slot, path, admin) for slot, (path, admin) in enumerate(registrations)]
     records, members = [], []
+    wait(jobs)  # every reader is finished before an error can close its workspace
     for job in jobs:
         record, files = job.result()
         records.append(record)
@@ -1280,9 +1336,7 @@ def _unpack_git_archive(path, dest, *, check_only=False):
                     if member.isfile():
                         counts["files"] += 1
                         counts["raw_bytes"] += member.size
-                    if check_only and (member.name.startswith("changes/") or
-                                       member.name == "git/objects/info/alternates" or
-                                       (member.name.startswith("git/objects/pack/") and member.name.endswith(".promisor"))):
+                    if check_only and (member.name.startswith("changes/") or _git_external_object_pointer(member.name)):
                         continue  # check the objects actually in this archive, without a source disk or remote
                     yield member
             tar.extractall(dest, members=selected(), filter=filter_member)
@@ -1294,29 +1348,28 @@ def _unpack_git_archive(path, dest, *, check_only=False):
     return manifest, counts
 
 
-def _check_git_archive(cfg, gcfg, path, stage, packed, *, full):
-    scratch = stage.container / f"K-{os.getpid()}-{secrets.token_hex(4)}.git-check"
-    scratch.mkdir(mode=0o700)
-    try:
+def _git_fsck(cfg, gcfg, scratch, *, full):
+    _git_read(cfg, gcfg, scratch, "fsck", "--full" if full else "--connectivity-only", "--no-dangling", "--no-progress",
+              options=(f"--git-dir={scratch / 'git'}", f"--work-tree={scratch}"))
+
+
+def _check_git_archive(cfg, gcfg, path, stage, packed):
+    with _git_workspace(cfg, stage) as scratch:
         manifest, counts = _unpack_git_archive(path, scratch, check_only=True)
         if any(counts[key] != packed[key] for key in counts):
             raise SnapshotError(f"{path.name}: its member sizes or counts differ from the receipt")
-        git_dir = scratch / "git"
-        _git_read(cfg, gcfg, scratch, "fsck", "--full" if full else "--connectivity-only", "--no-dangling", "--no-progress",
-                  options=(f"--git-dir={git_dir}", f"--work-tree={scratch}"))
+        _git_fsck(cfg, gcfg, scratch, full=True)
         return manifest
-    finally:
-        guarded_delete(scratch, stage, cfg)
 
 
 # @beacon[
 #   id=backup@pack_git_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Group K: discovers ordinary clones directly under configured parent folders, walks each common Git store once per copy and collects tracked changes and selected untracked files from registered worktrees. Witnesses both sides of each pack, retries a changed repo and checks Git connectivity on the staged archive before publication. One flat tar per repo; never a checkout copy or a source write.,
+#   comment=Group K: discovers ordinary clones, stages objects before the witnessed Git metadata and checks connectivity offline. Reads and stages each live worktree against that captured index, so a later commit does not invalidate the copy. Retries changed reads and packs one archive per repo; never a checkout copy or a source write.,
 # ]
 def pack_git_group(cfg, name, gcfg, tmpdir, zones_, earlier):
-    """Pack each local Git store and its worktree changes, retrying and checking each repository independently."""
+    """Stage Git data and changes independently for each repository, then pack the captured files."""
     started = time.monotonic()
     roots = sorted({_git_path(cfg, path) for path in gcfg.get("roots", [])})
     excluded_roots = [_git_path(cfg, path) for path in gcfg.get("exclude_worktree_roots", [])]
@@ -1342,19 +1395,21 @@ def pack_git_group(cfg, name, gcfg, tmpdir, zones_, earlier):
             target = tmpdir / f"{name}-{slot}.tar.gz"
             for attempt in range(2):
                 try:
-                    admin = _git_admin_members(repo)
-                    records, work = _git_checkout_members(cfg, gcfg, repo, roots, excluded_roots, allow_ignored, pool)
-                    index = _bytes_member("index.json", json.dumps({"repository": str(repo), "worktrees": records},
-                                                                  indent=1).encode())
-                    pack = _pack_members((target, gcfg.get("level", 1), [*admin, *work, index]))
-                    if pack["errors"] or pack["short"]:
-                        raise SnapshotError(f"{repo.name}: a source read changed or failed: "
-                                            f"{(pack['errors'] or pack['short'])[0]}")
-                    if (records, work) != _git_checkout_members(cfg, gcfg, repo, roots, excluded_roots,
-                                                                 allow_ignored, pool) or admin != _git_admin_members(repo):
-                        raise SnapshotError(f"{repo.name}: its Git store or working changes moved during the copy")
+                    with _git_workspace(cfg, zones_["git-check"]) as workspace:
+                        objects = _stage_git_members(_git_admin_members(repo, objects=True), workspace)
+                        admin = _git_admin_members(repo)
+                        metadata = _stage_git_members(admin, workspace)
+                        if admin != _git_admin_members(repo):
+                            raise SnapshotError("Git metadata moved while being staged")
+                        _git_fsck(cfg, gcfg, workspace, full=False)
+                        records, work = _git_checkout_members(cfg, gcfg, repo, workspace, roots, excluded_roots,
+                                                               allow_ignored, pool)
+                        index = _bytes_member("index.json", json.dumps({"repository": str(repo), "worktrees": records},
+                                                                      indent=1).encode())
+                        pack = _pack_members((target, gcfg.get("level", 1), [*objects, *metadata, *work, index]))
+                        if pack["errors"] or pack["short"]:
+                            raise SnapshotError(f"a staged member could not be read: {(pack['errors'] or pack['short'])[0]}")
                     packed = {k: pack[k] for k in ("file", "bytes", "sha256", "files", "raw_bytes")}
-                    _check_git_archive(cfg, gcfg, target, zones_["git-check"], packed, full=False)
                     result["repositories"][str(repo)] = {
                         "file": target.name, "worktrees": len(records),
                         "dirty": sum(r["state"] == "changed" for r in records),
@@ -3808,7 +3863,7 @@ def _verify_git_group(cfg, gcfg, folder, entry, stage):
         name = item["file"]
         if not GIT_PACK_RE.fullmatch(name):
             raise SnapshotError(f"{name}: not a Git archive name")
-        manifest = _check_git_archive(cfg, gcfg, folder / name, stage, item, full=True)
+        manifest = _check_git_archive(cfg, gcfg, folder / name, stage, item)
         if manifest.get("repository") != by_file[name]:
             raise SnapshotError(f"{name}: its repository differs from the receipt")
     return {"repositories": len(by_file), "fsck": "ok"}

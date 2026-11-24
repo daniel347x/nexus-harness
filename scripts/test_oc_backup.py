@@ -1206,32 +1206,54 @@ def test_git_restores_refs_stashes_index_and_working_bytes_without_junk(gitenv):
 def test_git_does_not_run_clean_filters_and_retries_a_moved_ref(gitenv, monkeypatch):
     env = gitenv
     repo = env.repo
-    env.cfg["groups"]["C"]["full_shards"] = 1  # this test wraps the packer in the current process
     write(repo / ".gitattributes", "*.txt filter=canary\n")
     marker = env.tmp / "clean-filter-ran"
     git(repo, "config", "filter.canary.clean", f"touch '{marker}'; cat")
     git(repo, "config", "filter.canary.required", "true")
     write(repo / "edit.txt", "updated working bytes\n")
-    pack = ob._pack_members
-    packed = 0
+    stage = ob._stage_git_members
+    captures = 0
 
-    def move_after_pack(job):
-        nonlocal packed
-        result = pack(job)
-        if ob.GIT_PACK_RE.fullmatch(Path(job[0]).name):
-            packed += 1
-            if packed == 1:
+    def move_after_staging(members, workspace):
+        nonlocal captures
+        result = stage(members, workspace)
+        if any(m["rel"] == "git/HEAD" for m in members):
+            captures += 1
+            if captures == 1:
                 git(repo, "branch", "new-during-copy")
         return result
 
-    monkeypatch.setattr(ob, "_pack_members", move_after_pack)
+    monkeypatch.setattr(ob, "_stage_git_members", move_after_staging)
     snap, group = git_copy(env)
-    assert packed == 2 and group["repositories"][str(repo)]["attempts"] == 2
+    assert captures == 2 and group["repositories"][str(repo)]["attempts"] == 2
     assert not marker.exists()
     dest = env.tmp / "after-change"
     ob.restore_group(env.cfg, "K", snap, dest, repository=repo.name)
     assert (dest / "git/refs/heads/new-during-copy").read_bytes() == git(repo, "rev-parse", "HEAD")
     assert (dest / "changes/0/edit.txt").read_bytes() == b"updated working bytes\n"
+
+
+def test_git_working_overlay_uses_the_captured_index_during_a_live_commit(gitenv, monkeypatch):
+    env = gitenv
+    repo = env.repo
+    old_head = git(repo, "rev-parse", "HEAD")
+    capture = ob._git_checkout_members
+
+    def advance_live_index_and_head(*args):
+        write(repo / "edit.txt", "written and committed after the Git store was captured\n")
+        git(repo, "add", "edit.txt")
+        git(repo, "commit", "-qm", "Concurrent commit")
+        return capture(*args)
+
+    monkeypatch.setattr(ob, "_git_checkout_members", advance_live_index_and_head)
+    snap, group = git_copy(env)
+    assert group["repositories"][str(repo)]["attempts"] == 1
+    dest = env.tmp / "restored-captured-index"
+    ob.restore_group(env.cfg, "K", snap, dest, repository=repo.name)
+    admin = f"--git-dir={dest / 'git'}"
+    assert git(dest, admin, "rev-parse", "HEAD") == old_head != git(repo, "rev-parse", "HEAD")
+    assert git(dest, admin, "cat-file", "blob", ":edit.txt") == b"base\n"
+    assert (dest / "changes/0/edit.txt").read_bytes() == (repo / "edit.txt").read_bytes()
 
 
 def test_git_verify_runs_fsck_even_if_the_archive_checksum_matches(gitenv):

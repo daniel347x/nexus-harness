@@ -49,9 +49,10 @@ of removals. Staged bytes are already in Git. Excludes cover dependencies, build
 `exclude_worktree_roots` skips registered checkouts below named paths. `allow_ignored` defaults to `{}`; to add an
 ignored file, map its absolute checkout path to a list of exact relative file names. It does not override excludes.
 The three named companion settings remain in I. Git is read without optional locks, clean filters or fetching.
-K checks the store and change inventory before and after packing, retries a repo that moved, and checks object
-connectivity on the copy before publishing. It does not heal missing Git objects from a remote. A previously
-captured clone that disappears from a configured parent trips the existing missing-source alarm.
+K stages objects before the mutable Git metadata on the Linux disk, retries changed reads and checks object
+connectivity before publishing. It captures each checkout's overlay against the saved index, so a live commit
+after staging does not invalidate unrelated work or hide edits from the overlay. It does not heal missing objects
+from a remote. A previously captured clone that disappears from a configured parent trips the missing-source alarm.
 
 ## Where it goes
 
@@ -152,7 +153,7 @@ A Library set unpacks the same way by hand (`tar -xzf`, `gunzip`); its logins mu
 Group I's `windows-startup/` holds the five AutoHotkey `.lnk` files in both copies. After reinstalling AutoHotkey v1
 and restoring the scripts to `E:\__daniel347x\__Workspaces\AHK\`, copy those links to `shell:startup` on Windows.
 
-**Git recovery (K).** Give the `…-daily-git` name from `status` or `snapshots/`:
+**Git recovery (K).** Give the `…-daily-git` name from `status --json` or `snapshots/`:
 
 ```bash
 bash …/oc.sh backup restore K --from 20261124T1015Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo
@@ -194,6 +195,6 @@ it as `/etc/sudoers.d/91-wsl-backup` (no dot in the name, or sudo ignores it), `
 
 The tool deletes only through `guarded_delete`: inside a root holding its marker (`.oc-backup-root.json`), the
 resolved path directly in `snapshots\`, `.tmp\`, `.staging-library\`, the staging folder or the Library's `daily\` and
-`weekly\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only its disposable
-Git check workspace under the marked Linux stage is removed as a tree. It never deletes symlinks, a root, `/`, the
+`weekly\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only disposable
+Git workspaces under the marked Linux stage are removed as trees. It never deletes symlinks, a root, `/`, the
 home, a drive or Library exports. Nothing it reads from a source is written.
