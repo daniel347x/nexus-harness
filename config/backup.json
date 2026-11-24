@@ -393,6 +393,57 @@
       "retention": {
         "newest": 2
       }
+    },
+    "K": {
+      "title": "local Git stores and working changes",
+      "kind": "git",
+      "tiers": ["daily"],
+      "folder": "git",
+      "level": 1,
+      "retention": {
+        "newest": 1,
+        "daily": 14,
+        "weekly": 4
+      },
+      "roots": [
+        "/mnt/e/__daniel347x/__Dan_Root/__repos"
+      ],
+      "exclude": [
+        ".git",
+        "oc-scratch",
+        "tmp",
+        "node_modules",
+        "bower_components",
+        "build",
+        "dist",
+        "out",
+        "target",
+        "coverage",
+        "cache",
+        "caches",
+        ".cache",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".runs",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".parcel-cache",
+        ".venv*",
+        "venv",
+        ".tox",
+        ".nox",
+        ".phrase-fixture-check"
+      ],
+      "exclude_worktree_roots": [
+        "~/tmp",
+        "/tmp",
+        "/mnt/c/tmp"
+      ],
+      "allow_ignored": {},
+      "second_root": null
     }
   },
   "gzip_workers": 8,

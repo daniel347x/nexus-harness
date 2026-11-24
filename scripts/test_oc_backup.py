@@ -454,11 +454,14 @@ def test_the_real_config_loads_and_names_both_roots():
     cfg = ob.load_config()
     assert cfg["local_root"] == "/mnt/e/WSL-Backup" and cfg["library_credentials"] == "none"
     assert cfg["library_root"].endswith("ManagerLibrary/system-backup")
-    assert list(cfg["groups"]) == ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+    assert list(cfg["groups"]) == list("ABCDEFGHIJK")
     assert [ob.group_tiers(cfg["groups"][g]) for g in "AEF"] == [["15m", "daily"], ["6h"], ["6h"]]
     assert cfg["groups"]["E"]["retention"] == {"6h": 4, "daily": 7}
     assert cfg["groups"]["F"]["retention"] == {"6h": 4, "daily": 7, "weekly": 4}
     assert cfg["groups"]["F"]["source"].endswith("claude-headless/host.sqlite3")
+    assert cfg["groups"]["K"]["tiers"] == ["daily"]
+    assert cfg["groups"]["K"]["retention"] == {"newest": 1, "daily": 14, "weekly": 4}
+    assert cfg["groups"]["K"]["allow_ignored"] == {} and cfg["groups"]["K"]["second_root"] is None
     assert {Path(path).name for path in cfg["groups"]["I"]["windows_startup_links"]} == {
         "AHK - MoveAllWindowsToCurrentMonitor.lnk",
         "AHK - NotesDirQuickOpen.lnk",
@@ -636,8 +639,8 @@ PEM_LINES = ["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB", "AAAAMwAAAA
 
 def git(cwd, *args):
     import subprocess
-    subprocess.run(["/usr/bin/git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
-                   check=True, capture_output=True)
+    return subprocess.run(["/usr/bin/git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
+                          check=True, capture_output=True).stdout
 
 
 @pytest.fixture
@@ -1119,6 +1122,177 @@ def three_runs(env):
     run(env, "daily", 0)
     run(env, "6h", 5)
     return run(env, "15m", 15)
+
+
+@pytest.fixture
+def gitenv(env):
+    parent = env.tmp / "repositories"
+    repo = parent / "project"
+    write(repo / ".gitignore", "*.local\n")
+    write(repo / "edit.txt", "base\n")
+    write(repo / "delete.txt", "base\n")
+    write(repo / "unchanged.txt", "base\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "Base")
+    env.cfg["groups"]["K"] = dict(REAL_CONFIG["groups"]["K"], roots=[str(parent)], exclude_worktree_roots=[])
+    return SimpleNamespace(**vars(env), repo=repo, parent=parent)
+
+
+def git_copy(env, minutes=0, expect=0):
+    result = run(env, "daily", minutes, expect=expect)
+    snap = next(s for s in result["snapshots"] if s.endswith("-daily-git"))
+    return snap, receipt(env, snap)["groups"]["K"]
+
+
+def test_git_restores_refs_stashes_index_and_working_bytes_without_junk(gitenv):
+    env = gitenv
+    repo = env.repo
+    for msg in ("first stash", "second stash"):
+        write(repo / "edit.txt", msg)
+        git(repo, "stash", "push", "-qm", msg)
+    git(repo, "branch", "never-pushed")
+    git(repo, "pack-refs", "--all")
+    linked = env.tmp / "linked-elsewhere"
+    scratch = env.parent / "oc-scratch" / "linked-junk"
+    git(repo, "worktree", "add", "-qb", "other", str(linked))
+    git(repo, "worktree", "add", "-qb", "scratch", str(scratch))
+    write(scratch / "do-not-copy.txt", "disposable")
+    write(repo / "edit.txt", "staged\n")
+    git(repo, "add", "edit.txt")
+    write(repo / "edit.txt", "working\n")
+    (repo / "delete.txt").unlink()
+    work_file = linked / "binary\nname.bin"
+    work_file.write_bytes(b"\0\1\xff")
+    (linked / "outer-link").symlink_to(repo / "unchanged.txt")
+    write(repo / "wanted.local", "explicitly wanted")
+    write(repo / "private.local", "not wanted")
+    write(linked / "wanted.local", "not wanted outside the named checkout")
+    write(repo / "node_modules/dependency.txt", "generated")
+    write(repo / "tmp/junk.txt", "generated")
+    write(repo / ".git/index.lock", "transaction in progress")
+    write(repo / ".git/+OC-SENTINEL-DO-NOT-DELETE", "unrelated marker")
+    env.cfg["groups"]["K"]["allow_ignored"] = {str(repo): ["wanted.local", "unchanged.txt"]}
+
+    before = tree_fingerprint(repo, linked, scratch)
+    snap, group = git_copy(env)
+    assert group["repositories"][str(repo)]["dirty"] == 2 and len(group["packed"]) == 1
+    assert group["repositories"][str(repo)]["worktrees"] == 3
+    assert "K" not in receipt(env, snap.removesuffix("-git"))["groups"]
+    assert verify(env, snapshot=snap)["checks"]["K"]["fsck"] == "ok"
+    assert staged_left(env) == []
+    dest = env.tmp / "side-restore"
+    ob.restore_group(env.cfg, "K", snap, dest, repository=repo.name)
+    admin = f"--git-dir={dest / 'git'}"
+    assert git(dest, admin, "show-ref") == git(repo, "show-ref")
+    assert git(dest, admin, "stash", "list") == git(repo, "stash", "list") != b""
+    assert git(dest, admin, "cat-file", "blob", ":edit.txt") == b"staged\n"
+    assert (dest / "git/logs/refs/stash").read_bytes() == (repo / ".git/logs/refs/stash").read_bytes()
+    records = {r["path"]: r for r in json.loads((dest / "index.json").read_text())["worktrees"]}
+    assert records[str(repo)]["removed"] == ["delete.txt"]
+    assert records[str(scratch)]["state"] == "excluded"
+    main = dest / records[str(repo)]["overlay"]
+    side = dest / records[str(linked)]["overlay"]
+    assert (main / "edit.txt").read_bytes() == b"working\n"
+    assert (main / "wanted.local").read_text() == "explicitly wanted"
+    assert sorted(p.name for p in main.iterdir()) == ["edit.txt", "wanted.local"]
+    assert (side / work_file.name).read_bytes() == b"\0\1\xff"
+    assert (side / "outer-link").readlink() == repo / "unchanged.txt"
+    assert (dest / "git" / records[str(linked)]["admin"] / "index").is_file()
+    assert not (dest / "git/index.lock").exists() and not (dest / "git/+OC-SENTINEL-DO-NOT-DELETE").exists()
+    assert tree_fingerprint(repo, linked, scratch) == before
+
+
+def test_git_does_not_run_clean_filters_and_retries_a_moved_ref(gitenv, monkeypatch):
+    env = gitenv
+    repo = env.repo
+    env.cfg["groups"]["C"]["full_shards"] = 1  # this test wraps the packer in the current process
+    write(repo / ".gitattributes", "*.txt filter=canary\n")
+    marker = env.tmp / "clean-filter-ran"
+    git(repo, "config", "filter.canary.clean", f"touch '{marker}'; cat")
+    git(repo, "config", "filter.canary.required", "true")
+    write(repo / "edit.txt", "updated working bytes\n")
+    pack = ob._pack_members
+    packed = 0
+
+    def move_after_pack(job):
+        nonlocal packed
+        result = pack(job)
+        if ob.GIT_PACK_RE.fullmatch(Path(job[0]).name):
+            packed += 1
+            if packed == 1:
+                git(repo, "branch", "new-during-copy")
+        return result
+
+    monkeypatch.setattr(ob, "_pack_members", move_after_pack)
+    snap, group = git_copy(env)
+    assert packed == 2 and group["repositories"][str(repo)]["attempts"] == 2
+    assert not marker.exists()
+    dest = env.tmp / "after-change"
+    ob.restore_group(env.cfg, "K", snap, dest, repository=repo.name)
+    assert (dest / "git/refs/heads/new-during-copy").read_bytes() == git(repo, "rev-parse", "HEAD")
+    assert (dest / "changes/0/edit.txt").read_bytes() == b"updated working bytes\n"
+
+
+def test_git_verify_runs_fsck_even_if_the_archive_checksum_matches(gitenv):
+    env = gitenv
+    snap, group = git_copy(env)
+    filename = group["packed"][0]["file"]
+    oid = git(env.repo, "rev-parse", "HEAD").decode().strip()
+    member = f"git/objects/{oid[:2]}/{oid[2:]}"
+    archive = env.root / "snapshots" / snap / filename
+    rewrite_packed(env, snap, filename, retar(archive, lambda n, b: b"!" + b[1:] if n == member else b))
+    checks = verify(env, expect=ob.EXIT_FAILED, snapshot=snap)["checks"]
+    assert checks["checksums"]["status"] == "ok"
+    assert checks["K"]["status"] == "failed" and "git fsck" in checks["K"]["error"]
+    assert staged_left(env) == []
+
+
+def test_git_disappearance_latches_the_existing_alarm_and_keeps_the_copy(gitenv):
+    env = gitenv
+    first, _ = git_copy(env)
+    env.repo.rename(env.tmp / "removed-from-source")
+    later, _ = git_copy(env, 24 * 60, expect=ob.EXIT_ALARM)
+    alarms = receipt(env, later)["alarms"]
+    assert any(a["kind"] == "missing" and a["source"] == str(env.repo) for a in alarms)
+    assert (env.root / "snapshots" / first / "K-0.tar.gz").is_file()
+
+
+def test_git_versions_keep_four_weeklies_and_fourteen_dailies(gitenv):
+    rows = []
+    for days in range(70):
+        at = T0 + timedelta(days=days)
+        rows.append({"name": at.strftime(ob.STAMP) + "-daily-git", "tier": "daily", "at": at, "label": "git",
+                     "receipt": {"groups": {"K": {"status": "ok"}}}})
+    plan = ob.plan_thinning(rows, gitenv.cfg, tz=timezone.utc)
+    assert all(row["name"] in plan["keep"] for row in rows[-14:])
+    assert sum(any("K weekly" in why for why in reasons) for reasons in plan["keep"].values()) == 4
+    assert len(plan["keep"]) <= 18 and plan["remove"]
+
+
+def test_git_second_disk_has_its_own_snapshots_and_restores_without_the_local_root(gitenv):
+    env = gitenv
+    cfg = env.cfg["groups"]["K"]
+    second = env.tmp / "second-disk"
+    assert cfg["second_root"] is None and not second.exists()
+    cfg.update(second_root=str(second), retention={"newest": 1, "daily": 1})
+    ob.init(env.cfg)
+    first, _ = git_copy(env)
+    assert (second / "snapshots" / first / "K-0.tar.gz").is_file()
+    write(env.repo / "edit.txt", "independent recovery\n")
+    latest, _ = git_copy(env, 24 * 60)
+    assert not (second / "snapshots" / first).exists()
+    second_archive = second / "snapshots" / latest / "K-0.tar.gz"
+    assert sha(second_archive) == sha(env.root / "snapshots" / latest / second_archive.name)
+    run(env, "6h", 24 * 60 + 5)
+    report = ob.status_report(env.cfg)
+    assert report["state"] == "ok", report["problems"]
+    assert report["groups"]["K"]["repositories"] == 1 and report["git_second_disk"]["snapshot"] == latest
+    assert verify(env)["checks"]["K"]["fsck"] == "ok"
+    env.root.rename(env.tmp / "unavailable-primary")
+    dest = env.tmp / "from-second"
+    ob.restore_group(env.cfg, "K", latest, dest, repository="project", second_disk=True)
+    assert (dest / "changes/0/edit.txt").read_bytes() == b"independent recovery\n"
 
 
 def test_verify_proves_every_kind_of_copy_and_writes_its_receipt(env):

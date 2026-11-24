@@ -1,8 +1,8 @@
 # The WSL backup
 
-`oc.sh backup` (`scripts/oc_backup.py`, settings in `config/backup.json`) backs up WSL home data every 15 minutes,
-plus selected Windows files at the cadences below, into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`), on another disk
-outside the home, never uploaded. The separate daily set goes to the Manager Library (SyncBack → `D:` at 09:00 →
+`oc.sh backup` (`scripts/oc_backup.py`, settings in `config/backup.json`) backs up WSL home data, selected Windows
+files and local Git work into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`), outside the home and not uploaded.
+The separate daily set goes to the Manager Library (SyncBack → `D:` at 09:00 →
 Backblaze); Backblaze's direct coverage of C: is separate from this job. Why and what: the backup plan [ap:UT4IK9].
 Check it all with one command:
 
@@ -30,7 +30,8 @@ never listed). In the daily base, **H** the daemon's `archive_folder.json`, `bro
 lists, `/etc` pieces (the two root-only files through the one narrow sudo rule, below), the repositories' ignored local
 files, five AutoHotkey Startup shortcuts, and each named home checkout's HEAD, status, uncommitted diff and small
 untracked files (`git --no-optional-locks`). **J** the Claude Code binaries, only when their version changes (a
-hard-linked copy is stored once). The daemon's Windows folder, `/etc`, the repositories and the home are only read.
+hard-linked copy is stored once). **K** saves local Git stores and checkout changes daily at 05:15. The daemon's
+Windows folder, `/etc`, the repositories and the home are only read.
 
 A database is copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage` (Linux disk), checked
 with `quick_check`, then compressed (a big one by parallel workers, into one gzip file `gunzip` reads as usual): never
@@ -39,20 +40,41 @@ spare) is refused, and that is a failure at once. Symlinks are stored as
 symlinks, never followed. `~/.claude.json` and the other files rewritten whole must parse, else one retry, else the
 last good copy is packed (twice in a row is a failure).
 
+**Git data (K).** `groups.K.roots` lists the parent directories whose immediate children are ordinary clones
+(a real `.git` directory). One archive per clone contains its common Git store with refs, reflogs, objects,
+stashes, staging indexes and linked worktree metadata. Registered checkouts, including ones outside those parents,
+add only Git-reported changes: working bytes for unstaged changes and non-ignored untracked files, plus a list
+of removals. Staged bytes are already in Git. Excludes cover dependencies, builds, caches, `tmp` and `oc-scratch`;
+`exclude` matches a name anywhere or a slash-containing pattern relative to the checkout, and
+`exclude_worktree_roots` skips registered checkouts below named paths. `allow_ignored` defaults to `{}`; to add an
+ignored file, map its absolute checkout path to a list of exact relative file names. It does not override excludes.
+The three named companion settings remain in I. Git is read without optional locks, clean filters or fetching.
+K checks the store and change inventory before and after packing, retries a repo that moved, and checks object
+connectivity on the copy before publishing. It does not heal missing Git objects from a remote. A previously
+captured clone that disappears from a configured parent trips the existing missing-source alarm.
+
 ## Where it goes
 
 `E:\WSL-Backup\snapshots\YYYYMMDDTHHMMZ-15m|daily\`: one folder per run, each a restore point with its base: `A.tar.gz`,
 `B.sqlite3.gz`, `C.tar.gz` (or `C-0…7.tar.gz` in a base) with `C-manifest.json.gz`, `D.sqlite3.gz` when it changed,
 and `receipt.json` (bytes, files, seconds and the checksum of every file, anything skipped and why). A 6-hour run
 writes `YYYYMMDDTHHMMZ-6h-usage\E.sqlite3.gz` and `…-6h-host\F.sqlite3.gz`, each with its receipt.
-G writes `…-1h-nodes\G.json.gz`, J `…-daily-claude\J.tar.gz` (a daily base whose J is unchanged names that folder);
-H and I sit in the daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failure.json`,
+G writes `…-1h-nodes\G.json.gz`, J `…-daily-claude\J.tar.gz` (a daily base whose J is unchanged names that folder),
+and K `…-daily-git\K-‹number›.tar.gz` (the receipt lists each original repo and its archive). H and I sit in the
+daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failure.json`,
 `runs.jsonl` (rotated at 512 KB), the Library's `library-last-run.json` (and `-success`, `-failure`), the verify's
 `verify-last-run.json` (and `-success`, `-failure`; `verify-one-…` for one snapshot) and, while an alarm is latched,
 `ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily, 8 weekly
 and 12 monthly, plus any snapshot a kept one depends on; E keeps its newest 4 and the first of each of 7 days, F the
-same plus the first of each of 4 weeks, G its newest 24 and the first of each of 14 days and 8 weeks, J its newest 2
+same plus the first of each of 4 weeks, G its newest 24 and the first of each of 14 days and 8 weeks, J its
+newest 2, and K the first copy of each of 14 days and 4 weeks, plus the newest if different
 (`oc.sh backup prune --dry-run` shows why).
+
+**Second disk for K (off by default).** To protect against loss of E:, set `groups.K.second_root` in
+`config/backup.json` from `null` to `"/mnt/d/WSL-Git-Backup"` and run `oc.sh backup init` once. The next daily
+run copies K's archives there with the same checksums and independent dated retention. It is outside
+SyncBack's `D:\Backup` mirror. **Backblaze watches D:** and may upload the copies, including private code.
+K does not enter the Manager Library. With the setting left at `null`, K stays on E: and cannot survive loss of E:.
 
 ## The Library copy (daily, credential-free)
 
@@ -83,10 +105,12 @@ it never fails a run, turns `status` red or shows the App's box. With `clear` th
 
 `oc.sh backup verify` (Sunday 05:45, `wsl-backup-weekly.timer`; by hand any time, about 7 minutes) checks every
 packed file's checksum in every local snapshot and Library set, and that every C delta finds its base. Then it
-proves each group's newest copy reads back: the tars streamed, never unpacked to disk (every file read through, every
+proves each group's newest copy reads back: ordinary tars streamed (every file read through, every
 `.json` and transcript line parsed, counts and sizes against the receipt and C's manifest); each database unpacked
 into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_check`ed, then removed through the
-guard; G parsed. The Library's newest daily set, weekly transcripts and host copy and every export get the same (a
+guard; G parsed; and K's newest Git stores unpacked one at a time for offline `git fsck --full`. K's working files
+are checked as bytes, not parsed. If the second disk is enabled, its retained checksums are checked too.
+The Library's newest daily set, weekly transcripts and host copy and every export get the same (a
 secret in a copy is never a finding). `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
 thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
 and fails the second time. Receipt: `receipts\verify-last-run.json`; `status` shows the last verify and turns red when
@@ -95,7 +119,7 @@ it failed or none has passed for 8 days.
 ## Schedules and alarms
 
 System units, not user units: `wsl-backup-15m.timer` (every 15 minutes), `wsl-backup-1h.timer` (:05, G, and the
-Library catch-up), `wsl-backup-6h.timer`, `wsl-backup-daily.timer` (05:15, then the Library) and
+Library catch-up), `wsl-backup-6h.timer`, `wsl-backup-daily.timer` (05:15, including K, then the Library) and
 `wsl-backup-weekly.timer` (Sunday 05:45, `verify`), in `/etc/systemd/system`, running as `daniel347x` at idle I/O
 priority.
 `journalctl -u 'wsl-backup-*'` shows one line per run. A run exits 1 when it failed and 3 when an alarm is latched;
@@ -116,7 +140,7 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 
 ## Restore
 
-Into a new side folder (every group, A-J):
+Into a new side folder (every group, A–K):
 
 ```bash
 bash …/oc.sh backup restore B --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-b   # unpacks and quick_checks
@@ -127,6 +151,24 @@ G comes back as the daemon's snapshot file (`restore G --from …-1h-nodes`), J 
 A Library set unpacks the same way by hand (`tar -xzf`, `gunzip`); its logins must be signed in again (plan §6.3).
 Group I's `windows-startup/` holds the five AutoHotkey `.lnk` files in both copies. After reinstalling AutoHotkey v1
 and restoring the scripts to `E:\__daniel347x\__Workspaces\AHK\`, copy those links to `shell:startup` on Windows.
+
+**Git recovery (K).** Give the `…-daily-git` name from `status` or `snapshots/`:
+
+```bash
+bash …/oc.sh backup restore K --from 20261124T1015Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo
+```
+
+Use the original absolute path if the name is ambiguous; omit `--repo` for all repositories in numbered side
+folders. Each contains `git/` (the saved store), `index.json` (original checkout paths, relative Git admin
+directories, overlays and removals), and `changes/` for working overlays. From the side folder, inspect
+`git --git-dir="$PWD/git" branch` or `git --git-dir="$PWD/git" stash list`. To reconstruct working files, make an
+empty side checkout and run `git --git-dir="$PWD/git" --work-tree=/absolute/side/checkout checkout-index --all`.
+For a linked checkout, use `git/<admin>` from the manifest instead of `git`. Remove only the listed `removed`
+paths from that side checkout and copy its listed overlay over the recovered index files. Keep the saved Git store
+for reflogs and staging state; its worktree pointers are the original paths, not registered side checkouts.
+Do not run worktree repair against those pointers. For loss of E: with the second disk enabled, use a companion
+checkout on a surviving disk, set the same `second_root`, get the date from that disk's `snapshots/`, and add
+`--second-disk` to the restore command. No E: snapshot is needed.
 
 **A database back in place** (B, D, E, F): `restore B --from SNAPSHOT --in-place`. It refuses while the owner runs
 (any process holding the file or its `-wal`/`-shm` open, or B's OpenCode on 4096, D's App on 9911, History's lock or
@@ -139,7 +181,7 @@ missing or shorter files; logins: keep mode 600, which the tar records, not `/mn
 ## Install (once per machine)
 
 ```bash
-bash …/oc.sh backup init               # E:\WSL-Backup, the Library root, their markers; /var/lib/wsl-backup (sudo)
+bash …/oc.sh backup init               # marked destinations and /var/lib/wsl-backup (sudo)
 bash …/oc.sh backup units --install    # the system units (sudo); bare `units` shows them
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'E:\__daniel347x\__Dan_Root\__repos\opencode-companion\scripts\windows\wsl_backup_watchdog.ps1' -Install
 ```
@@ -152,5 +194,6 @@ it as `/etc/sudoers.d/91-wsl-backup` (no dot in the name, or sudo ignores it), `
 
 The tool deletes only through `guarded_delete`: inside a root holding its marker (`.oc-backup-root.json`), the
 resolved path directly in `snapshots\`, `.tmp\`, `.staging-library\`, the staging folder or the Library's `daily\` and
-`weekly\`, a name of its own pattern, and a folder of its own flat files only; never a symlink, a root, `/`, the home
-or a drive, never the Library's other folders, never `exports\`. Nothing it reads is ever written.
+`weekly\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only its disposable
+Git check workspace under the marked Linux stage is removed as a tree. It never deletes symlinks, a root, `/`, the
+home, a drive or Library exports. Nothing it reads from a source is written.
