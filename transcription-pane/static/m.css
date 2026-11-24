@@ -402,18 +402,23 @@ body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky
 #m-chips-row:not(:has(> :not([hidden]))) { display: none; }
 #m-target { flex: 0 1 auto; max-width: 48%; height: 30px; gap: 5px; padding: 0 10px; font-size: 13px; border-color: #91baff; background-color: #283d5b; }
 #m-target .m-name { min-width: 0; }
-/* The box's reserved right column (#m-draft's right padding, the room it always keeps for the thumb strip): ⌨ while the
-   keyboard is down (the caret at the end, then the keyboard), ⌄ while it is up outside Chat (the dock, below). In Chat with
-   the keyboard up the strip covers the column, as before; the maximized text box has its own margin instead. */
-#m-kbd, #m-kbd-hide { position: absolute; z-index: 1; right: 6px; bottom: 6px; width: 40px; height: 40px; padding: 0; display: grid; place-items: center;
-  font-size: 21px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+/* The box's reserved right column (#m-draft's right padding: --m-slot, as wide as 🎙 above it, plus its gap), holding ONE
+   big button chosen by the state (Leg 4, dictation.js shows which): ⌨ with nothing recording and the keyboard down (the
+   caret at the end, then the keyboard), ⏸ while a recording is on, ▶ while it is paused, each as wide as 🎙 and as tall as
+   the box allows; ⌄ while the keyboard is up outside Chat (the dock, below). In Chat with the keyboard up the column gives
+   the strip its room (the box narrows by exactly that, so the text never rewraps) and keeps a narrower ⏸ / ▶; the maximized
+   text box has its own margin instead. */
+#m-composer { --m-slot: calc(var(--m-mic-side, 86px) + 10px); }
+:is(#m-kbd, #m-kbd-hide, #m-mic-pause) { position: absolute; z-index: 1; right: 2px; top: 2px; width: calc(var(--m-mic-side, 86px) - 2px);
+  height: min(calc(var(--m-mic-side, 86px) - 2px), calc(100% - 4px)); padding: 0; display: grid; place-items: center;
+  font-size: 34px; line-height: 1; border-radius: 12px; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+#m-kbd, #m-kbd-hide { color: var(--dim); }
 #m-kbd-hide { display: none; }
 body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-hide) { display: none; }
-/* 🎙 (dictation.js) at the top of the same column, above ⌨: this page's own microphone, each tap while recording a chunk,
-   a press and hold its finish menu (#m-mic-menu, RA&S's kind, above the box). Idle, it shows where ⌨ does (keyboard down);
-   recording, finishing or holding a failed chunk it shows everywhere, so it can always be stopped or retried. Its face is
-   the recording's only sign: red with the time since the last chunk, amber (…) while a finish waits, ↻. */
-/* Leg 3: 🎙 is a big square beside the two rows above the box (the pills row and drafts.js's Delete / Restore row, which
+/* 🎙 (dictation.js): this page's own microphone, each tap while recording a chunk; paused, a stop (⏹: a tap finishes, a
+   press and hold opens its finish menu, #m-mic-menu, RA&S's kind, above the box). Its face is the recording's only sign:
+   red with the time since the last chunk, ⏹ on slate while paused, amber (…) while a finish waits, ↻.
+   Leg 3: 🎙 is a big square beside the two rows above the box (the pills row and drafts.js's Delete / Restore row, which
    give up their right side; the pills scroll sideways), as tall as both, so a thumb finds it without looking. */
 #m-pills-block { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; row-gap: 6px; align-items: center; }
 #m-pills-block > :not(#m-mic) { grid-column: 1; min-width: 0; }
@@ -422,10 +427,16 @@ body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-h
   -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; font-variant-numeric: tabular-nums; }
 #m-mic[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; font-size: 22px; font-weight: 700; }
 #m-mic[data-state="paused"] { color: #fff; background: #455a64; border-color: #b0bec5; font-size: 30px; }
-/* ⏸ / ▶ where 🎙 sat, at the top of the box's reserved column, only while a recording is on (dictation.js sets hidden). */
-#m-mic-pause { position: absolute; z-index: 1; right: 6px; top: 3px; width: 40px; height: 33px; padding: 0; display: grid; place-items: center;
-  font-size: 18px; line-height: 1; border-radius: 9px; color: #fff; border-color: #b0bec5; background: #37474f;
-  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+/* ⏸ / ▶ in the box's reserved column in ⌨'s place, only while a recording is on (dictation.js sets hidden). */
+#m-mic-pause { color: #fff; border-color: #b0bec5; background: #37474f; }
+/* In Chat with the keyboard up (the strip beside the box) the column is narrower by the strip's room: so is ⏸ / ▶. Outside
+   Chat (the dock) the column keeps its width and ⌄ stays in it, under ⏸ / ▶ while a recording is on (both keyboard-up only). */
+body[data-thumb="on"]:not(.m-maximized) #m-mic-pause { width: calc(var(--m-mic-side, 86px) - 2px - (var(--m-shell-right) - var(--m-page-right))); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-mic-pause { width: calc(var(--m-mic-side, 86px) - 2px); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft-row:has(> #m-mic-pause:not([hidden])) #m-mic-pause { height: calc(100% - 46px); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft-row:has(> #m-mic-pause:not([hidden])) #m-kbd-hide { top: auto; bottom: 2px; height: 38px; font-size: 24px; }
+/* The maximized text box: ⏸ / ▶ over the top of its thumb margin. */
+#m-composer.m-maximized-panel #m-mic-pause { right: 0; top: 0; width: 44px; height: min(var(--m-mic-side, 86px), 100%); font-size: 26px; }
 #m-mic:is([data-state="starting"], [data-state="finishing"]) { color: #ffd54f; border-color: #ffd54f; animation: m-mic-pulse .9s ease-in-out infinite alternate; }
 /* Chunks still on their way (transcribing or waiting their turn for the draft and Refine): a small count on the button. */
 #m-mic[data-pending]::after { content: attr(data-pending); position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 3px;
@@ -433,12 +444,14 @@ body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-h
 #m-mic[data-state="failed"] { color: #ff8a80; border-color: #ff8a80; font-size: 20px; }
 @keyframes m-mic-pulse { to { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { #m-mic { animation: none; } }
-/* Its text column is the same with the keyboard shell on or off: outside the shell its right padding holds the room
-   the shell's strip takes (--m-shell-right less --m-page-right), so a tap that opens the keyboard never rewraps the
-   text under the finger, whenever the browser places the caret. The maximized editor has its own margin instead. */
-#m-draft { display: block; height: 96px; min-height: 76px; max-height: 38vh; max-height: 38svh; padding: 8px calc(10px + var(--m-shell-right) - var(--m-page-right)) 8px 10px;
+/* Its text column is the same with the keyboard shell on or off: outside the shell its right padding (--m-slot, the
+   reserved column) holds the room the shell's strip takes (--m-shell-right less --m-page-right) as well, and gives it up
+   when the strip comes, so a tap that opens the keyboard never rewraps the text under the finger, whenever the browser
+   places the caret. The maximized editor has its own margin instead. */
+#m-draft { display: block; height: 96px; min-height: 76px; max-height: 38vh; max-height: 38svh; padding: 8px var(--m-slot) 8px 10px;
   line-height: 1.4; resize: none; border-radius: 10px; transition: border-color .25s, box-shadow .25s; }
-body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel #m-draft { padding-right: 10px; }
+body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-slot) - (var(--m-shell-right) - var(--m-page-right))); }
+#m-composer.m-maximized-panel #m-draft { padding-right: 10px; }
 #m-draft:focus { outline: none; border-color: #91baff; }
 /* Phone, portrait or landscape: three lines, with the full draft scrolling INSIDE. Never key this off visualViewport
    height: opening an iPad keyboard must not turn its growing editor into a phone editor. Maximize remains unrestricted. */
@@ -627,7 +640,7 @@ body[data-thumb="on"]:not(.m-maximized) #m-thumb[data-pressed="true"] { backgrou
    8 px, published by fit()), so as the keyboard opens it shrinks from its bottom and the frame's top line stays put. The views
    row stays in the scroller above it, off screen at home as in Chat. */
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-page { padding-right: var(--m-page-right); }
-body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft { padding-right: calc(10px + var(--m-shell-right) - var(--m-page-right)); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft { padding-right: var(--m-slot); }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-thumb { display: none; }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-kbd-hide { display: grid; }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) :is(#m-programs, #m-glimpse, #m-context, #m-starred) {
