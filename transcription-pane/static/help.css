@@ -96,6 +96,19 @@
 .opc-help-overlay [data-cat="ib-relay"] { --c: #f58fb5; }
 .opc-help-overlay [data-cat="ib-you"] { --c: #e6c65c; }
 .opc-help-overlay [data-cat="ib-record"] { --c: #b79bff; }
+/* The Conductors tab's categories. An entry is always one of the first three, so its colour says which mode it holds
+   in: a quick program's, a full program's, or both. Then: what you or the Manager do, a page or a record, a command or
+   code, a limit or a failure. Its organizing table sets a quick program beside a full one, so its three answer columns
+   share the width evenly. */
+.opc-help-overlay [data-cat="cd-quick"] { --c: #5fd39a; }
+.opc-help-overlay [data-cat="cd-full"] { --c: #b79bff; }
+.opc-help-overlay [data-cat="cd-both"] { --c: #6fb1ff; }
+.opc-help-overlay [data-cat="cd-you"] { --c: #f5a55c; }
+.opc-help-overlay [data-cat="cd-record"] { --c: #e6c65c; }
+.opc-help-overlay [data-cat="cd-code"] { --c: #4fd0e0; }
+.opc-help-overlay [data-cat="cd-limit"] { --c: #f58fb5; }
+.opc-help-glance[data-tab="conductors"] .opc-help-kinds thead th:nth-child(1) { width: 19%; }
+.opc-help-glance[data-tab="conductors"] .opc-help-kinds thead th:nth-child(n+2) { width: 27%; }
 .opc-help-toc { flex: 0 0 244px; overflow-y: auto; padding: 10px 8px 12px; border-right: 1px solid var(--h-line); background: var(--h-sunk); }
 .opc-help-toc-sec { display: flex; flex-direction: column; gap: 1px; width: 100%; padding: 7px 10px; border-radius: 8px; }
 .opc-help-toc-sec b { font-size: 15px; font-weight: 700; }

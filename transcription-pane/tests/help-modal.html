@@ -10,7 +10,11 @@
 // to a section or an entry, a worked example shown as written and recomputed), the inbox tab (its own organizing table,
 // contents and sections, the reply grammar and relay labels, its bell, halt bar, hourly check-in and App history route
 // as landed), the program shapes tab (its own organizing table, contents and sections: each shape's agents with their
-// seats and the page or code that sets each, its flow sketches kept to one line a line on the phone), the Glossary and
+// seats and the page or code that sets each, its flow sketches kept to one line a line on the phone), the Conductors tab
+// (its own organizing table: seven questions, a quick program beside a full one; contents and sections; the start
+// messages word for word as the launcher composes them, the one deciding field, the two ways a Conductor continues, the
+// labels, the next worker's check and the three ways a worker fills up, every number named with its owner; and no link
+// into the program shapes tab: it is a pass of its own), the Glossary and
 // its terms' definitions, on the desktop (wide) and at phone width. Each tab's
 // At a glance choice survives close/reopen and actual document reloads, independently even when tabs share a table.
 (async()=>{
@@ -59,8 +63,8 @@
       JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
       content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
       content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: five tabs, the kinds, the allocator, the inbox, the program shapes, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
+    check('content: six tabs, the kinds, the allocator, the inbox, the program shapes, the Conductors, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,conductors,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
       kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
       kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
@@ -391,6 +395,119 @@
         'series author','pre-screen','consolidator','test analyst','planner','heavy path','brief template','cast','outage order','thinking level'].every(t=>terms.has(t))&&
       /Not the Manager's fork/.test(terms.get('pre-pass fork').text)&&/Not the inbox's relay/.test(terms.get('relay series').text)&&
       /the program shapes tab/.test(content.checked)&&/64LSA4/.test(content.checked)&&/6614fce6/.test(content.checked));
+    // ---- The Conductors tab: how a Conductor works, a pass of its own (Dan, Manager-Session-325: written without reference
+    // to the program shapes tab, and linking into none of its sections). The pins hold the start messages to the launcher's
+    // own words (oc_launch.compose_ignition and compose_quick_ignition on main at d11e1d39), the one deciding field, the
+    // two ways a Conductor continues, the labels, the next worker's check and the three ways a worker fills up; and they
+    // keep every number named with the page or code that owns it (CONTEXT_PROFILES, CAST) instead of frozen here.
+    const cdTab=content.tabs.find(t=>t.id==='conductors')||{sections:[],glance:{rows:[],columns:[],why:[]},columns:[]};
+    const cdSec=id=>cdTab.sections.find(s=>s.id===id)||{items:[],lead:[]},cdAll=cdTab.sections.flatMap(entriesOf),cdEnt=id=>JSON.stringify(cdAll.find(e=>e.id===id)||{});
+    const cdCode=id=>cdSec(id).items.filter(i=>i.code).flatMap(i=>i.code),cdTables=id=>cdSec(id).items.filter(i=>i.table).map(i=>i.table);
+    const cdEveryEntry=content.tabs.flatMap(t=>(t.sections||[]).flatMap(entriesOf)).map(e=>e.id),cdText=JSON.stringify(cdTab);
+    const cdLinks=[...cdText.matchAll(/\{\{([\w-]+)(?:\/([\w-]+))?\|/g)].map(m=>m[1]);
+    check('conductors: a tab of its own, the last before the Glossary, titled 🎼 Conductors, its rows answering in plain words · exactly · who does it; its own organizing table: a Conductor in seven questions, each answered for a quick program, for a full program and for both, each opening its section, and four things to hold on to; its ids are its own, and no entry id is used twice in any tab',
+      cdTab.title==='🎼 Conductors'&&cdTab.columns.join('|')==='In plain words|Exactly|Who does it'&&cdTab.jump===true&&content.tabs.indexOf(cdTab)===content.tabs.length-2&&
+      cdTab.glance.columns.join('|')==='The question|In a quick program|In a full program|The same in both'&&
+      cdTab.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='1 · Quick or full?>cd-modes|2 · How does it start?>cd-start|3 · How does it continue?>cd-continue|4 · How do you reach it?>cd-reach|5 · Who writes the prompts?>cd-prompts|6 · Who works next?>cd-next|7 · How full is it?>cd-context'&&
+      cdTab.glance.rows.every(r=>r.cells.length===3&&r.cells.every(c=>c&&c.replace(/[*`]|\[\[[^|\]]*\||\[\[|\]\]/g,'').length<=120))&&cdTab.glance.why.length===4&&
+      has(cdTab.glance.why.join(' '),/never does the work/,/outlives every conversation/,/Scripts start things; pages hold the rules/,/No number lives here/)&&
+      cdTab.sections.every(s=>s.id.startsWith('cd-'))&&cdAll.every(e=>e.id.startsWith('cd-'))&&new Set(cdEveryEntry).size===cdEveryEntry.length&&
+      new Set(content.tabs.flatMap(t=>(t.sections||[]).map(s=>s.id))).size===content.tabs.reduce((n,t)=>n+(t.sections||[]).length,0));
+    check('conductors: its sections put the seven questions in order between the big picture and one shape start to finish, then one aside ('+cdTab.sections.map(s=>s.id).join(' · ')+'); each of the seven opens with its short answer in bold; every entry has a category that names its mode (quick, full or both), a name, the three cells (the third saying who does it) and its fields in pairs, the last of them Where it is written, naming a page or the code ('+cdAll.length+' entries)',
+      cdTab.sections.map(s=>s.id).join(' ')==='cd-how cd-modes cd-start cd-continue cd-reach cd-prompts cd-next cd-context cd-shape cd-pages'&&
+      cdTab.sections.slice(0,9).every(s=>!s.aside)&&cdTab.sections.slice(9).every(s=>s.aside)&&cdTab.sections.slice(0,9).every(s=>/^\*\*[^*]+\*\*/.test(s.lead[0]))&&cdAll.length>=24&&
+      cdAll.every(e=>e.id&&e.name&&e.in&&e.lives&&e.back&&['cd-quick','cd-full','cd-both'].includes(e.cat)&&(e.fields||[]).length>=1&&
+        e.fields.every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])&&e.fields.at(-1)[0]==='Where it is written'&&/\[ap:[A-Z0-9]{6}\]|`scripts\/|AGENTS\.md/.test(e.fields.at(-1)[1]))&&
+      cdAll.every(e=>/^\*\*(You|The Manager|A script|The Conductor|A prompt author|A worker|The worker|Every agent|Code)\*\*/.test(e.back))&&
+      has(cdSec('cd-how').lead.join(' '),/the agent that owns a program/,/does none of the work itself/,/-001, -002, -003/)&&(cdSec('cd-how').cards||[]).length===3&&
+      has(JSON.stringify(cdSec('cd-how')),/edits no code/,/Green rows are a quick program's, violet rows a full program's, blue rows hold in both/)&&cdTables('cd-how')[0].rows.length===10);
+    check('conductors: two modes, decided by one field that a script reads (profile: quick, exact; a root that cannot be read launches nothing); the two side by side; promotion in place by the Conductor without asking, never for a second worker alone; a done quick program still takes a follow-up; the Jobs tab\'s quick-program entry linked, not repeated',
+      has(cdSec('cd-modes').lead.join(' '),/one of two modes: quick or full/,/\*\*promoted\*\* in place/)&&(cdSec('cd-modes').cards||[]).length===3&&
+      entriesOf(cdSec('cd-modes')).map(e=>e.id).join(' ')==='cd-m-field cd-m-promote'&&
+      has(cdEnt('cd-m-field'),/`profile: quick`/,/has no such field/,/No launch at all/,/`quick_policy` in `scripts\/oc_common\.py`/,/in lower case/)&&
+      (()=>{const t=cdTables('cd-modes')[0];return !!t&&t.columns.join('|')==='|⚡ Quick program|🧭 Full program'&&t.rows.length===8&&t.rows.every(r=>r.length===3&&r.every(Boolean));})()&&
+      has(cdEnt('cd-m-promote'),/profile: minimal/,/quick_history/,/Never for a second worker alone/,/without asking you or the Manager/,/the quick page's own estimate/)&&
+      has(JSON.stringify(cdSec('cd-modes').items.filter(i=>i.note)),/is not closed to you/,/\{\{cd-reach\/cd-r-followup\|/,/\{\{jobs\/quick-program\|/));
+    check('conductors: it starts from one short fixed message that a script writes, shown word for word in its four forms (a full program seeded and resuming, with its Brief and model line; a quick program and its resume, naming the job); then its reads: three for a quick Conductor, the core and the records for a full one; started by hand is the fallback',
+      has(cdSec('cd-start').lead.join(' '),/that a script writes\. No agent writes it/,/\[\[INIT\]\]/,/\[\[quick page\]\]/)&&
+      (()=>{const full=(verb,n)=>'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. '+verb+' [ap:ROOT]. Registry session number '+n+'. human_present: false. Brief: [ap:BRIEF]. Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code.',
+        quick=(verb,n)=>'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. '+verb+' [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number '+n+'. human_present: false.';
+        return cdCode('cd-start').filter(l=>!l.startsWith('# ')).join('\n')===[full('Seeded program at','001'),full('Resuming from','004'),quick('Quick program at','001'),quick('Resuming quick program at','002')].join('\n');})()&&
+      entriesOf(cdSec('cd-start')).map(e=>e.id).join(' ')==='cd-s-message cd-s-quick cd-s-full cd-s-hand'&&
+      has(cdEnt('cd-s-message'),/A signpost, not a prompt/,/`compose_ignition`, `compose_quick_ignition` and `_ignition_stamp` in `scripts\/oc_launch\.py`/,/It is never extra permission/,/A quick program gets neither/)&&
+      has(cdEnt('cd-s-quick'),/One parallel batch of three reads/,/No INIT/,/never starts a worker while one may still be running/)&&
+      has(cdEnt('cd-s-full'),/About fifteen pages/,/it classifies, it never asks you/,/INIT \[ap:QE4RXD\]: §2/)&&
+      has(cdEnt('cd-s-hand'),/You are the CONDUCTOR\. Read \[ap:QE4RXD\] and follow it\./,/the fallback, not the usual way/));
+    check('conductors: it continues in two built-in ways, side by side (the Conductor seats its successor; the Manager starts one: the same start message, the model and Briefs chosen, nothing copied by default); the baton; a quick program\'s state and successor; a Conductor that died left nothing; and the one open point marked Not settled, stating the page\'s rule without choosing',
+      has(cdSec('cd-continue').lead.join(' '),/both are built in/,/What differs is what the new Conductor has to pick up/)&&
+      (()=>{const t=cdTables('cd-continue')[0];return !!t&&t.columns.join('|')==='|The Conductor seats its successor|The Manager starts a successor'&&t.rows.length===7&&
+        /^`oc_self_resume\.sh "\[ap:ROOT\]"`$/.test(t.rows[1][1])&&/--resume --authority/.test(t.rows[1][2])&&t.rows[2][2]==='The same.';})()&&
+      entriesOf(cdSec('cd-continue')).map(e=>e.id).join(' ')==='cd-c-self cd-c-baton cd-c-manager cd-c-quick'&&
+      has(cdEnt('cd-c-self'),/oc_self_resume\.sh/,/authority and Briefs, and nothing more/,/lifts no halt/,/does not prove that nothing was launched/)&&
+      has(cdEnt('cd-c-baton'),/handoff:/,/chat_only_notes/,/resume_sentence/,/reads this block first/)&&
+      has(cdEnt('cd-c-manager'),/A built-in path, not a workaround/,/oc\.sh launch \\"\[ap:ROOT\]\\" --resume/,/copies nothing/,/has no default model/)&&
+      has(cdEnt('cd-c-quick'),/Resuming quick program at/,/closes its row and stops/)&&!/The Manager\*\* (launches|starts)|The Conductor\*\* (launches|seats)/.test(cdEnt('cd-c-quick'))&&
+      (()=>{const marks=cdTab.sections.flatMap(s=>s.items.filter(i=>i.mark)),mine=cdSec('cd-continue').items.filter(i=>i.mark);
+        return marks.length===1&&mine.length===1&&mine[0].mark==='Not settled'&&has(mine[0].note,/Who starts a quick Conductor's successor/,/It does not say by whom/,/yours to rule/,/does not choose/);})()&&
+      /Who launches the successor is not settled/.test(cdEnt('cd-x-quick'))&&/A Conductor that died wrote no baton/.test(JSON.stringify(cdSec('cd-continue'))));
+    check('conductors: reaching it: a Brief (full programs; named per session, never inherited), a steer and what each opening label means, a follow-up (written under the job, taken once, a new leg even on a done program), and how it asks back (a message with its recommendation, 1,500 characters by the side channel\'s rule, a halt as the last resort); a worker\'s question; the Jobs and inbox entries linked',
+      has(cdSec('cd-reach').lead.join(' '),/three ways to tell a Conductor something, and one way it asks back/,/never a new ruling/)&&(cdSec('cd-reach').cards||[]).length===3&&
+      entriesOf(cdSec('cd-reach')).map(e=>e.id).join(' ')==='cd-r-brief cd-r-steer cd-r-followup cd-r-asks cd-r-worker'&&
+      has(cdEnt('cd-r-brief'),/📨 Brief · ‹program› · ‹for -NNN \| standing› · rev N/,/Named per session, never inherited/,/Workers never read it/,/Has no Brief/)&&
+      has(cdEnt('cd-r-steer'),/a Brief by other means/,/--rules --file/,/--asks --file/,/never from a flag/,/never invents a ruling of yours/)&&
+      (()=>{const t=cdTables('cd-reach')[0];return !!t&&t.columns.join('|')==='The message opens|Who is speaking|How the Conductor takes it'&&t.rows.length===8&&t.rows.every(r=>r.length===3&&r.every(Boolean))&&
+        has(t.rows.map(r=>r[0]).join('\n'),/`Dan rules: … \(relayed by Manager-Session-NNN\)`/,/`Manager-Session-NNN writes: …`/,/`Manager-Session-NNN rules, under \[ap:X\]: …`/,/via Inbox-NNN, not Dan/,/`Question from worker on \[ap:S\] \(not Dan\)\.`/,/🎛️ ALLOCATOR ·/);})()&&
+      has(cdEnt('cd-r-followup'),/`↪ Follow-up · ‹what›`/,/`follow-up \[ap:F\]: ‹your words›`/,/`⚖️ DECISION · follow-up · on \[ap:F\] · Dan via ‹Manager›`/,/never taken twice/,/it reopens the program/,/however close its subject/)&&
+      (cdAll.find(e=>e.id==='cd-r-asks')||{}).cmd==='oc.sh steer --manager --asks --file …'&&
+      has(cdEnt('cd-r-asks'),/A message, not a call that waits/,/THE SIDE CHANNEL \[ap:RIXJ62\], which owns the 1,500 characters/,/The 30 minutes are the quick page's/,/never sends the question twice/)&&
+      has(cdEnt('cd-r-worker'),/Question from worker on \[ap:S\] \(not Dan\)\./,/--max 540 --when-idle 300/)&&
+      has(cdText,/\{\{messages\/steer\|/,/\{\{messages\/steer-manager\|/,/\{\{questions\/ask\|/,/\{\{jobs\/follow-up\|/,/\{\{ib-reaches\|/,/\{\{ib-relay\|/,/\{\{al-obeys\|/));
+    check('conductors: who writes the prompts: three writers (a prompt author by default, the Conductor, the Manager) and your rule for skipping the author; the pre-pass reads once and holds only what its forks\' targets may see, its fixed message as the script sends it; a fork writes one prompt and never does the job, its message as sent; a full program\'s full assignment, a quick program\'s boom-fed author, a spec author',
+      has(cdSec('cd-prompts').lead.join(' '),/three possible writers/,/\[\[pre-pass\]\]/,/done \*\*once\*\*/)&&(cdSec('cd-prompts').cards||[]).length===3&&
+      (()=>{const t=cdTables('cd-prompts')[0];return !!t&&t.columns.join('|')==='Who writes it|When|What the worker gets'&&t.rows.length===3&&/^\*\*A prompt author\*\*, the default$/.test(t.rows[0][0]);})()&&
+      /Your rule for skipping the author/.test(JSON.stringify(cdSec('cd-prompts').items.filter(i=>i.note)))&&
+      entriesOf(cdSec('cd-prompts')).map(e=>e.id).join(' ')==='cd-p-prepass cd-p-fork cd-p-full cd-p-quick cd-p-spec'&&
+      has(cdEnt('cd-p-prepass'),/It never writes a prompt/,/You are a LEAD SEAT \(session ‹id›\) in program \[ap:ROOT\], started fresh: there is no seat base, so nothing comes before this message; your role and your instructions are in your socket\./,
+        /Read \[ap:6EKDRI\], then read \[ap:PREPASS\] and follow it exactly\./,/holds only what its forks' targets may see/,/`dispatch_prompt` and `PLAN_THEN_READ` in `scripts\/oc_seat\.py`/)&&
+      has(cdEnt('cd-p-fork'),/You are a FORK \(session ‹id›\) of ‹pre-pass id› in program \[ap:ROOT\]\. Everything above this message is ‹pre-pass id›'s conversation/,/--- your socket's note, as of your start ---/,
+        /never the previous author/,/It never steers, rules or starts the worker/,/`fork_claude_prompt` in `scripts\/oc_seat\.py`/)&&
+      has(cdEnt('cd-p-full'),/`prompt_for`/,/about three or more: the template's figure/)&&
+      has(cdEnt('cd-p-quick'),/BOOM-FED AUTHOR \[ap:A1WY8J\]/,/`Prompt by Conductor -NNN for \[ap:‹request›\]`/,/the boom stands in for one/,/by the page's own figure/)&&has(cdEnt('cd-p-spec'),/Not usually/,/the prompt is the contract/));
+    check('conductors: the next worker in a quick program: the same one if the work is on its ground and --check-only exits 0, else a fresh one (exit 3), one note per piece; the three ways a worker fills up, each with what it leaves and what follows (continues, PARTIAL, the Context used up line word for word); partials are okay; a second worker never makes the program a full one',
+      has(cdSec('cd-next').lead.join(' '),/one main worker at a time, but as many in turn as the job needs/,/never makes the program a full one/)&&
+      has(cdCode('cd-next').join('\n'),/--check-only/,/# exit 0, room/,/# exit 3, at or past its target/,/⚖️ DISPATCHED · RESULT · ‹job› · Leg 2 · ‹agent›/,/land_by 70%/,/oc_seat\.sh wait ‹worker id› --max 3000/)&&
+      entriesOf(cdSec('cd-next')).map(e=>e.id).join(' ')==='cd-n-resume cd-n-fresh cd-n-declines'&&
+      has(cdEnt('cd-n-resume'),/FOLLOW-UP from your conductor/,/Exit 0 is not a promise/,/`cmd_resume`, `cmd_resume_claude` and `follow_up_prompt` in `scripts\/oc_seat\.py`/,/never tells the Conductor to use it/)&&
+      has(cdEnt('cd-n-fresh'),/You are a QUICK WORKER/,/Still one at a time/,/`quick_prompt` in `scripts\/oc_seat\.py`/)&&
+      (()=>{const t=cdTables('cd-next')[0];return !!t&&t.columns.join('|')==='What happened|What the worker leaves|What the Conductor does next'&&t.rows.length===3&&
+        /marked `continues`/.test(t.rows[0][1])&&/^`## PARTIAL` in that same note/.test(t.rows[1][1])&&/^No new note\./.test(t.rows[1][2])&&
+        t.rows[2][1].includes('`⛔ Context used up: no room for useful progress plus landing (‹N›%, target ‹T›%). Start a fresh worker on this socket.`')&&/takes that same note/.test(t.rows[2][2]);})()&&
+      /partials are totally okay/.test(JSON.stringify(cdSec('cd-next').items.filter(i=>i.note)))&&/None is the rule/.test(JSON.stringify(cdSec('cd-next').items.filter(i=>i.text))));
+    check('conductors: context: one tool with no arguments, measuring the last completed call; three targets by role; the numbers owned by one table in the code (CONTEXT_PROFILES, mirrored on CAST), today\'s rows given as examples only; when a full Conductor, a quick one and a worker each stop; what you can see, and where',
+      has(cdSec('cd-context').lead.join(' '),/`context_status`, called with no arguments/,/A target, not a wall/,/nobody is ever told a percentage in a prompt/)&&
+      entriesOf(cdSec('cd-context')).map(e=>e.id).join(' ')==='cd-x-status cd-x-targets cd-x-full cd-x-quick cd-x-worker'&&
+      has(cdEnt('cd-x-status'),/The last completed model call/,/not the sum of all calls/,/Unknown is never read as zero/,/`plugins\/context-status\.ts`/,/`scripts\/claude_context_mcp\.py`/)&&
+      has(cdEnt('cd-x-targets'),/`CONTEXT_PROFILES`/,/Today's rows, as examples only/,/The table is the truth, not this line/,/CAST \[ap:DDXU5A\] mirrors it/,/the larger of 0\.70 and its own `handoff`/)&&
+      has(cdEnt('cd-x-full'),/Only the first two seat a successor/,/errs toward handing off early/)&&has(cdEnt('cd-x-quick'),/Its load is small/,/registry close/)&&
+      (()=>{const t=cdTables('cd-context')[0];return !!t&&t.columns.join('|')==='Where|What it shows|Of whom'&&t.rows.length===6&&/--check-only/.test(t.rows[4][0])&&/No such gauge is documented on a Conductor/.test(t.rows[1][2]);})()&&
+      // no percentage or fraction of a window is stated outside the two places that name the table as its owner
+      cdAll.filter(e=>!['cd-x-targets','cd-x-status','cd-c-baton'].includes(e.id)).every(e=>!/\b0\.[5-9]\d?\b|\b[5-9]\d%/.test(JSON.stringify(e).replace(/land_by 70%|below about 0\.3/g,''))));
+    check('conductors: one shape start to finish, an implementation sequence (the start message, a pre-pass, an author fork per leg, legs that continue, a consolidator at about three, no audit unless allowed, the handoff along the way) and who chose each piece; then the aside: pages, commands, where each number lives (each with its owner), code',
+      has(cdSec('cd-shape').lead.join(' '),/The simplest full program/,/\[\[implementation sequence\]\]/,/\[\[spine\]\]/)&&!entriesOf(cdSec('cd-shape')).length&&
+      has(cdCode('cd-shape').join('\n'),/Seeded program at \[ap:ROOT\]/,/--lead --pre-pass/,/fork --base ‹pre-pass id›/,/Leg 1 · continues/,/Leg 3 · done/,/once results reach about three/,/oc_self_resume\.sh "\[ap:ROOT\]"/)&&
+      (()=>{const t=cdTables('cd-shape')[0];return !!t&&t.columns.join('|')==='Piece|What it does|Who chose it'&&t.rows.length===7&&t.rows.every(r=>/^\*\*(You|The Conductor|The worker)/.test(r[2]));})()&&
+      has(JSON.stringify(cdSec('cd-shape').items.filter(i=>i.note)),/A spec-first variant/,/Other shapes are outside this tab/,/Universal Brief Template \[ap:CDRDBM\]/)&&
+      !entriesOf(cdSec('cd-pages')).length&&cdTables('cd-pages').length===2&&cdSec('cd-pages').items.filter(i=>i.list).length===2&&
+      (()=>{const t=cdTables('cd-pages').find(x=>x.columns[0]==='The number or default');return !!t&&t.rows.length>=8&&t.rows.every(r=>r.length===2&&/\[ap:[A-Z0-9]{6}\]/.test(r[1]));})()&&
+      cdSec('cd-pages').items.filter(i=>i.list)[0].list.length>=12&&cdSec('cd-pages').items.filter(i=>i.list)[0].list.every(x=>/\[ap:[A-Z0-9]{6}\]/.test(x[0])));
+    check('conductors: a pass of its own: it links into the kinds, allocator and inbox tabs ('+cdLinks.length+' links) and into no section of the program shapes tab; its Glossary terms; never a receipt; checked names the tab and its commit; the stale lines it leans on corrected (Full program, Policy, Continuation; a quick program\'s next request; the Follow-up\'s refusal naming the table that owns its numbers)',
+      (()=>{const of=id=>new Set((content.tabs.find(t=>t.id===id)||{sections:[]}).sections.map(s=>s.id)),shapeIds=of('shapes');
+        return cdLinks.length>=40&&!cdLinks.some(id=>shapeIds.has(id))&&['kinds','allocator','inbox'].every(id=>cdLinks.some(l=>of(id).has(l)));})()&&
+      ['start message','ignition','init','quick page','profile','handoff','baton','self-resume','successor','context target','land_by','context_status','halt','human_present','boom-fed author',
+        'conductor report','follow-up request','spine','implementation sequence','seal'].every(t=>terms.has(t))&&/plugins\/context-status\.ts/.test(terms.get('context target').text)&&
+      !/receipt/i.test(cdText)&&/the Conductors tab/.test(content.checked)&&/d11e1d39/.test(content.checked)&&/without reference to the program shapes tab/.test(content.checked)&&
+      /whichever pieces the work needs/.test(terms.get('full program').text)&&!/how many further workers/.test(terms.get('policy').text)&&/the same worker if it has room/.test(terms.get('continuation').text)&&
+      has(said('follow-up'),/`CONTEXT_PROFILES` in `plugins\/context-status\.ts`/,/it does take your next request/)&&/even when it is done/.test(said('quick-program'))&&!/takes no second job: start a new one|takes no second job\. Start a new one/.test(everything));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -425,8 +542,8 @@
     check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
       rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
       /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
-    check('desktop: five tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line, the last inside the bar',tabs().length===5&&tabs()[0].getAttribute('aria-selected')==='true'&&
-      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='🧭 Program shapes'&&tabs()[4].textContent==='Glossary'&&
+    check('desktop: six tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line, the last inside the bar',tabs().length===6&&tabs()[0].getAttribute('aria-selected')==='true'&&
+      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='🧭 Program shapes'&&tabs()[4].textContent==='🎼 Conductors'&&tabs()[5].textContent==='Glossary'&&
       tabs().slice(1).every(t=>t.getAttribute('aria-selected')==='false')&&new Set(tabs().map(t=>Math.round(rect(t).top))).size===1&&
       rect(tabs().at(-1)).right<=rect(q('.opc-help-tabs')).right);
     const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec',pane());
@@ -643,11 +760,53 @@
       (dw.managerHelp.show('ps-full','ps-f-author'),scurrent()==='ps-full'&&entry('ps-f-author').open)&&
       (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(sglance())&&tabs()[0].getAttribute('aria-selected')==='true'));
 
-    // ---- the Glossary
+    // ---- the Conductors tab: its own organizing table, contents and sections; a link into another tab, and back; the
+    // other tabs left as they were
     tabs()[4].click();await sleep(10);
+    const cdp=()=>q('.opc-help-kinds-pane[data-tab="conductors"]'),cdg=()=>q('.opc-help-glance[data-tab="conductors"]'),cdsecs=()=>qa('.opc-help-toc-sec',cdp());
+    const cdcur=()=>cdsecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),cdmain=()=>q('.opc-help-main',cdp());
+    check('desktop: the Conductors tab shows its own organizing table in place of the others (seven questions, a row each, a quick program beside a full one in columns of one width, every row in view without scrolling the table, the bar naming it, four things to hold on to), its own contents ('+cdsecs().length+' sections, the aside under a rule), How a Conductor works on show first with its three cards, its sketch shown as written and its two headings as chips; no row of the table marked',
+      tabs()[4].getAttribute('aria-selected')==='true'&&shown(cdp())&&!shown(pane())&&!shown(ap())&&!shown(ip())&&shown(cdg())&&!shown(glance())&&!shown(aglance())&&!shown(iglance())&&
+      rect(cdg()).bottom<=rect(q('.opc-help-tabs')).top+1&&
+      qa('tbody tr',cdg()).map(r=>r.querySelector('th button').textContent).join('|')==='1 · Quick or full?|2 · How does it start?|3 · How does it continue?|4 · How do you reach it?|5 · Who writes the prompts?|6 · Who works next?|7 · How full is it?'&&
+      qa('thead th',cdg()).map(t=>t.textContent).join('|')===cdTab.glance.columns.join('|')&&/seven questions/.test(q('.opc-help-glance-toggle').textContent)&&
+      (()=>{const w=qa('thead th',cdg()).slice(1).map(t=>rect(t).width);return Math.max(...w)-Math.min(...w)<2;})()&&rect(qa('tbody tr',cdg()).at(-1)).bottom<=rect(cdg()).bottom+1&&
+      qa('li',q('.opc-help-why',cdg())).length===4&&cdsecs().length===cdTab.sections.length&&qa('.opc-help-toc-rule',cdp()).length===1&&cdcur()==='cd-how'&&
+      qa('.opc-help-page',cdp()).filter(shown).length===1&&shown(pageOf('cd-how'))&&!qa('tbody tr',cdg()).some(r=>r.classList.contains('opc-help-here'))&&
+      qa('.opc-help-card',pageOf('cd-how')).length===3&&q('.opc-help-run',pageOf('cd-how')).tagName==='PRE'&&/^# 1 · you ask the Manager for a job/.test(q('.opc-help-run',pageOf('cd-how')).textContent)&&
+      qa('.opc-help-jump button',pageOf('cd-how')).map(b=>b.textContent).join('|')==='One program, start to finish|Who does what');
+    q('th button',qa('tbody tr',cdg())[2]).click();await sleep(10);
+    check('desktop: a row of its table (how does it continue?) opens How it continues, marks only its row and lists its entries in the contents; its rows line up under the tab\'s own three columns; its one open point carries the Not settled badge',
+      cdcur()==='cd-continue'&&shown(pageOf('cd-continue'))&&!shown(pageOf('cd-how'))&&qa('tbody tr',cdg()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,true,false,false,false,false'&&
+      qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',cdp()).length===entriesOf(cdSec('cd-continue')).length&&
+      qa('.opc-help-cols span',pageOf('cd-continue')).slice(1).map(c=>c.textContent).join('|')===cdTab.columns.join('|')&&cdmain().scrollTop===0&&
+      qa('.opc-help-note[data-mark]',cdp()).length===1&&q('.opc-help-note[data-mark="not-settled"] .opc-help-mark',pageOf('cd-continue')).textContent==='Not settled');
+    const cdself=entry('cd-c-self');q('summary',cdself).click();await sleep(10);
+    check('desktop: a Conductors entry opens to its reasons, then the command, then the labelled details ending on Where it is written, the fine print folded; a colour to each mode: a quick program\'s rows, a full program\'s, and those that hold in both',
+      cdself.open&&qa('.opc-help-brief .opc-help-block h4',cdself).map(h=>h.textContent).join('|')==='In order|What the successor inherits, and what it does not'&&qa('.opc-help-fields dt',cdself)[0].textContent==='The command'&&
+      /oc_self_resume\.sh "\[ap:ROOT\]"/.test(q('.opc-help-run',cdself).textContent)&&qa('.opc-help-fields dt',cdself).at(-1).textContent==='Where it is written'&&!q('.opc-help-fine',cdself).open&&
+      colour('cd-c-self')===colour('cd-c-baton')&&new Set(['cd-c-self','cd-c-quick','cd-c-manager'].map(colour)).size===3&&
+      colour('cd-c-quick')===colour('cd-s-quick')&&colour('cd-c-manager')===colour('cd-s-message')&&colour('cd-c-self')===colour('cd-s-full'));
+    cdsecs()[0].click();await sleep(10);
+    const cdgo=qa('.opc-help-go',pageOf('cd-how'));
+    check('desktop: How a Conductor works links down ('+cdgo.length+' links); a link opens its section in place and marks its row; a link into the Jobs tab opens that tab and its entry, and show() comes back, an entry opened; nothing in the Conductors tab is left as a raw asterisk or a raw link; the page never widens',
+      cdgo.length>=7&&cdgo.every(a=>a.tagName==='A'&&a.dataset.go)&&
+      (()=>{const a=cdgo.find(l=>l.dataset.go==='cd-prompts'&&!l.dataset.entry);if(!a)return false;a.click();
+        return cdcur()==='cd-prompts'&&qa('tbody tr',cdg())[4].classList.contains('opc-help-here');})()&&
+      (()=>{const text=[cdp(),cdg()].map(n=>{const c=n.cloneNode(true);c.querySelectorAll('code, pre').forEach(x=>x.remove());return c.textContent;}).join('\n');
+        return !/\*/.test(text)&&!/\{\{|\}\}/.test(text);})()&&
+      cdmain().scrollWidth<=cdmain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1&&
+      (()=>{dw.managerHelp.show('cd-modes');const a=q('.opc-help-go[data-go="jobs"][data-entry="quick-program"]',pageOf('cd-modes'));if(!a)return false;a.click();
+        const ok=shown(pane())&&!shown(cdp())&&current()==='jobs'&&entry('quick-program').open&&shown(glance())&&!shown(cdg())&&tabs()[0].getAttribute('aria-selected')==='true';
+        entry('quick-program').open=false;return ok;})()&&
+      (dw.managerHelp.show('cd-context','cd-x-targets'),shown(cdp())&&cdcur()==='cd-context'&&entry('cd-x-targets').open&&shown(cdg())&&tabs()[4].getAttribute('aria-selected')==='true')&&
+      (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(cdg())&&tabs()[0].getAttribute('aria-selected')==='true'));
+
+    // ---- the Glossary
+    tabs()[5].click();await sleep(10);
     const gp=()=>q('.opc-help-glossary'),gterms=()=>qa('.opc-help-gloss-term',gp()).filter(shown);
     const count=gloss.glossary.reduce((n,g)=>n+g.terms.length,0);
-    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[4].getAttribute('aria-selected')==='true'&&shown(gp())&&
+    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[5].getAttribute('aria-selected')==='true'&&shown(gp())&&
       !shown(pane())&&shown(glance())&&gterms().length===count&&count>=40&&qa('.opc-help-gloss-group h3',gp()).length===gloss.glossary.length&&
       new Set(gterms().map(t=>Math.round(rect(t).left))).size>=2&&gterms().some(t=>q('dt',t).textContent==='Job'));
     const find=q('.opc-help-find',gp()),type=async v=>{find.value=v;find.dispatchEvent(new dw.Event('input',{bubbles:true}));await sleep(10);};
@@ -695,7 +854,7 @@
     check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
       pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
       pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===3);
-    check('phone: then the five tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===5&&
+    check('phone: then the six tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===6&&
       pq('.opc-help-tabs').scrollWidth>pq('.opc-help-tabs').clientWidth&&new Set(pqa('[role="tab"]').map(t=>Math.round(rect(t).top))).size===1&&pbody.scrollWidth<=pbody.clientWidth+1&&
       rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set([...pq('.opc-help-toc').querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&
       !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
@@ -777,6 +936,22 @@
     }
     await width(390);
     pqa('[role="tab"]')[4].click();await sleep(10);
+    const pcd=pq('.opc-help-kinds-pane[data-tab="conductors"]'),pcg=pq('.opc-help-glance[data-tab="conductors"]'),pcrow=pcg.querySelector('tbody tr'),pchow=pcd.querySelector('.opc-help-page[data-section="cd-how"]');
+    check('phone: the Conductors tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, How a Conductor works under them with its headings as a second row of chips kept in view, its sketch wrapping inside the screen, nothing wider than the screen',
+      shown(pcd)&&shown(pcg)&&!shown(pq('.opc-help-glance'))&&pw.getComputedStyle(pcrow).display==='block'&&pw.getComputedStyle(pcrow.cells[1],'::before').content==='"In a quick program"'&&
+      pw.getComputedStyle(pcrow.cells[3],'::before').content==='"The same in both"'&&[...pcrow.cells].every(inside)&&
+      new Set([...pcd.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pchow)&&
+      pw.getComputedStyle(pchow.querySelector('.opc-help-jump')).position==='sticky'&&
+      [...pchow.querySelectorAll('.opc-help-text, .opc-help-card, .opc-help-table td, .opc-help-note, .opc-help-more, .opc-help-run')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
+      pbody.scrollWidth<=pbody.clientWidth+1);
+    [...pcd.querySelectorAll('.opc-help-toc-sec')].find(s=>s.dataset.section==='cd-next').click();await sleep(10);
+    const pcnext=pcd.querySelector('.opc-help-page[data-section="cd-next"]'),pcn=pcnext.querySelector('#opc-help-e-cd-n-resume'),pcncells=[...pcn.querySelectorAll('summary .opc-help-cell')];
+    check('phone: The next worker: its worked sequence wraps inside the screen, each row\'s cells stack under its name with the tab\'s own labels, the three ways a worker fills up are cards; nothing wider than the screen',
+      shown(pcnext)&&!shown(pchow)&&rect(pcncells[0]).top>=rect(pcn.querySelector('.opc-help-name')).bottom-1&&rect(pcncells[2]).top>=rect(pcncells[1]).bottom-1&&
+      pcncells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"In plain words"|"Exactly"|"Who does it"'&&
+      pw.getComputedStyle(pcnext.querySelector('.opc-help-table tbody tr')).display==='block'&&
+      [...pcnext.querySelectorAll('details.opc-help-entry, .opc-help-card, .opc-help-run, .opc-help-table td, .opc-help-note')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&pbody.scrollWidth<=pbody.clientWidth+1);
+    pqa('[role="tab"]')[5].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     const soft=()=>pw.getComputedStyle(pq('.opc-help-gloss-term dd')).color,dim=soft();

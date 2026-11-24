@@ -31,7 +31,15 @@
 //            borrow the inbox's colour names (help.css has none of its own yet): `ib-in` the front end, `ib-answer` the
 //            legs, `ib-sort` the back end, `ib-record` support, `ib-relay` the DeepSeek and relay notes, `ib-batch` a
 //            script, `ib-you` a page.
-//   tabs[4]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
+//   tabs[4]  the Conductors: a fifth tab of sections, the same shape, with its own `glance` (a Conductor in seven
+//            questions, each answered for a quick program, for a full program and for both) and its own three `columns`
+//            (in plain words · exactly · who does it). Nine sections, then one aside; its section and entry ids start
+//            `cd-`; its `jump: true` works as the allocator's. Its categories are its own (help.css): `cd-quick` a quick
+//            program's, `cd-full` a full program's, `cd-both` what holds in both (an entry is always one of those three);
+//            `cd-you` what you or the Manager do, `cd-record` a page or a record, `cd-code` a command or code, `cd-limit`
+//            a limit or a failure. Every entry's last field is `Where it is written`: the page and the code that own the
+//            rule. It is a pass of its own: it links into the kinds, allocator and inbox tabs, never into tabs[3].
+//   tabs[5]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
 // `code` and `run` lines are shown raw: no `code`, **bold** or [[term]] markup inside them.
 // Lists of lines are paragraphs, a line starting "- " a bullet. Text takes `code`, **bold**, *italic*, [[term]] (or
 // [[term|shown]]): a Glossary term, defined on hover or tap; and {{id|words}} (or {{id/entry|words}}): a link to that
@@ -59,7 +67,15 @@ window.opcHelpContent = {
     + '2026-11-23 · the program shapes tab (🧭 Program shapes) written against the live pages: the Universal Brief Template [ap:CDRDBM], '
     + 'its DeepSeek variant [ap:64LSA4], PRE-PASS AND FORKS, SEATS §4c, PROMPT AUTHOR, SPEC AUTHOR, UNIT SPEC, SPEC AUDITOR, READINESS READING, '
     + 'FINDINGS AUDITOR and ADJUDICATOR §2a, RELAY SERIES [ap:L3WEGW] with its guidance and LEG IN A SERIES, CAST and the seat ladders; '
-    + 'and against `scripts/oc_relay.py` and `scripts/oc_seat.py` on `main` at `6614fce6`.',
+    + 'and against `scripts/oc_relay.py` and `scripts/oc_seat.py` on `main` at `6614fce6`.'
+    + ' 2026-11-24 · the Conductors tab (🎼 Conductors) written against the live pages: ⚡ QUICK PROGRAM [ap:XUWU84], INIT [ap:QE4RXD], '
+    + 'the Handoff module [ap:Q7LJJB], the ConductorState schema [ap:U0PDIS], the Program Interface [ap:O2QNOF], CONTEXT REGIME [ap:EZ6JGQ], '
+    + 'the Universal Brief Template [ap:CDRDBM], SEATS §4c [ap:H7FOFB], PRE-PASS AND FORKS [ap:EVN89Y], the prompt-author guidance [ap:24DKOF], '
+    + 'BOOM-FED AUTHOR [ap:A1WY8J], FOLLOW-UP ON AN EXISTING SEAT [ap:BQP053] and THE SIDE CHANNEL [ap:RIXJ62]; and against `scripts/oc_launch.py`, '
+    + '`oc_seat.py`, `oc_common.py`, `oc_steer.py`, `oc_self_resume.sh`, `claude_headless/seat_prompt.py` and `plugins/context-status.ts` on `main` at `d11e1d39`. '
+    + 'It was written as a fresh pass of its own, without reference to the program shapes tab (Dan, Manager-Session-325); with it, three Glossary lines '
+    + '(*Full program*, *Policy*, *Continuation*) and three lines of the Jobs tab\'s fine print (a quick program\'s next request, twice; the Follow-up\'s context refusal, '
+    + 'which now names the table that owns its numbers) were corrected.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -281,7 +297,7 @@ window.opcHelpContent = {
               '- `--authority` carries your launch words: who asked for it, in which session, and when.',
               '- `--row CODE` is required: the job\'s kind of work, for the usage records, which the Conductor passes on to the workers it starts.',
               '- A worker asks its Conductor with `oc.sh ask "[ap:PROG]" --when-idle 300` (a Conductor in the middle of a turn is waited for, up to five minutes). The Conductor asks the Manager with `oc.sh steer --manager --asks`.',
-              '- A quick program that is done takes no second job: start a new one.',
+              '- A quick program takes no second job: a new job is a new program. Your next request to the same program is a follow-up, which continues it as a new leg, even when it is done.',
               '- Code: `scripts/oc_quick.py`; the bell\'s result line is `quick_result` in `scripts/oc_seat.py`; the procedure is ⚡ QUICK PROGRAM [ap:XUWU84].',
             ],
           },
@@ -344,10 +360,10 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Refused for a busy agent: wait for it first.',
-              '- Refused (exit 3) for an agent at or past its context target: 65% of its window for Claude and most models, 70% for GPT-6, 90% for Grok. It says not to resume that agent, and to start a fresh one with the rest of the work as its task. `--force` sends anyway.',
+              '- Refused (exit 3) for an agent at or past its context target, its model\'s `land_by` in the one table of targets (`CONTEXT_PROFILES` in `plugins/context-status.ts`, mirrored on CAST [ap:DDXU5A]): today 65% of its window for Claude and most models, 70% for GPT-6, 90% for Grok. It says not to resume that agent, and to start a fresh one with the rest of the work as its task. `--force` sends anyway.',
               '- Refused for a Manager conversation, and for a conversation already [[trimmed]] to History (it is simply not found).',
               '- Without `--no-wait` the call itself waits, up to 540 s, and prints the final message\'s last 1,500 characters.',
-              '- A quick program that is done takes no second job. Start a new one.',
+              '- A quick program takes no second job, but it does take your next request, as a new leg, even when it is done: the Manager writes it under the job and steers the program\'s Conductor.',
               '- Code: `scripts/oc_seat.py` (`cmd_resume`, `follow_up_prompt`); the agent\'s side is FOLLOW-UP ON AN EXISTING SEAT [ap:BQP053].',
             ],
           },
@@ -3766,6 +3782,1176 @@ window.opcHelpContent = {
       },
     ],
   }, {
+    id: 'conductors',
+    title: '🎼 Conductors',
+    columns: ['In plain words', 'Exactly', 'Who does it'],
+    jump: true,
+    glance: {
+      title: 'At a glance',
+      sub: 'a Conductor in seven questions, a quick program beside a full one',
+      columns: ['The question', 'In a quick program', 'In a full program', 'The same in both'],
+      rows: [
+        {section: 'cd-modes', kind: '1 · Quick or full?', sub: 'two modes, and promotion', cells: [
+          '**One bounded job**, one worker at a time, light records. You judge the result.',
+          '**The whole procedure**, with the pieces the work needs: parallel workers, a spec, audits.',
+          'One field on the [[program root|root]] decides, and a script reads it. A quick program can be **promoted** in place.',
+        ]},
+        {section: 'cd-start', kind: '2 · How does it start?', sub: 'one short message, then its reads', cells: [
+          '*Follow the quick page; here is the program and its job.* Three reads, and it is ready.',
+          '*Follow INIT; here is the program*, its Briefs and its model. The core pages, then the records.',
+          'A **script** writes the message, never an agent. It only points: rules on pages, state in the program.',
+        ]},
+        {section: 'cd-continue', kind: '3 · How does it continue?', sub: 'itself, or the Manager', cells: [
+          'Its state is one block on the root. A successor reads it and asks: where does the program stand?',
+          'At its target it writes a **baton**, publishes its report, and seats its own successor.',
+          'The Conductor seats its successor, or the Manager starts one. **The same start message either way.**',
+        ]},
+        {section: 'cd-reach', kind: '4 · How do you reach it?', sub: 'and how it asks back', cells: [
+          'The **job** is its assignment. Your next request is a **follow-up**: a new leg, even when it is done.',
+          '**Briefs:** your words for the start of a session, written down by the Manager.',
+          'A **steer** lands in its conversation, labelled with its true sender. Unsure, it **asks the Manager**.',
+        ]},
+        {section: 'cd-prompts', kind: '5 · Who writes the prompts?', sub: 'the reading pass and its forks', cells: [
+          'The job is the first prompt. Later: the Conductor, or a fork of one small reading pass.',
+          'A reading pass (a [[pre-pass]]) reads once. A fresh fork of it writes each worker\'s prompt.',
+          'Three writers: the Conductor, the Manager, or a **prompt author**. The worker reads its prompt, and little else.',
+        ]},
+        {section: 'cd-next', kind: '6 · Who works next?', sub: 'the same worker, or a fresh one', cells: [
+          'The same worker if it has room, else a fresh one. One note per piece.',
+          'The same choice, plus a consolidator once results multiply.',
+          'A full worker is never pushed: a clean stop says `continues`; an interrupted piece keeps `PARTIAL`.',
+        ]},
+        {section: 'cd-context', kind: '7 · How full is it?', sub: 'context, targets, the handoff', cells: [
+          'Its load is small. Told to hand off, it saves its state, closes its row and stops.',
+          'It checks after every worker and before every start. At its target, it hands off.',
+          'One tool, `context_status`: how full, and its own target. **A target, not a wall.**',
+        ]},
+      ],
+      whyTitle: 'What to hold on to',
+      why: [
+        '**A Conductor conducts; it never does the work.** It starts workers, reads what they bring back and decides what is next. {{cd-how|How a Conductor works}}',
+        '**The program outlives every conversation.** The next Conductor carries on from the records, so nothing that matters may live only in a conversation. {{cd-continue|How it continues}}',
+        '**Scripts start things; pages hold the rules.** The start message is fixed words that only point, whoever starts the Conductor. {{cd-start|How it starts}}',
+        '**No number lives here.** Every target, default and limit belongs to a page or to the code, named beside it. {{cd-pages|Pages, commands and code}}',
+      ],
+    },
+    sections: [
+      {
+        id: 'cd-how',
+        title: 'How a Conductor works',
+        sub: 'the big picture, in plain words',
+        lead: [
+          '**A Conductor is the agent that owns a program.** It does none of the work itself. It starts workers, reads what they bring back, and decides what happens next, until the job is done or it needs you.',
+          'A Conductor lives in a conversation, and every conversation ends: it fills up, it finishes, or it dies. The program does not end with it. The next Conductor picks the program up from its records, under the next number: -001, -002, -003.',
+          'This tab answers seven questions about that, in the order of the table above. Each section opens with the short answer. The rows under it open to the details, the exact words, and the page that holds the rule.',
+        ],
+        cards: [
+          {cat: 'cd-both', title: 'What a Conductor does', lines: [
+            'Starts each worker and waits for it. Reads its result. Decides the next step, and records it. Sees that every worker gets a good prompt: it writes one itself, or has a prompt author write it. Keeps the program\'s state current, so that a successor can carry on.',
+          ]},
+          {cat: 'cd-limit', title: 'What it never does', lines: [
+            'The work itself: a Conductor edits no code. It never changes what you asked for, never makes a decision that is yours, and never runs beside a second Conductor of the same program.',
+          ]},
+          {cat: 'cd-you', title: 'What you do', lines: [
+            'Say what you want, to the Manager. Answer the question a halted program asks. Judge the result. You never have to start a Conductor, feed it or watch how full it is: scripts and the Conductor do that.',
+          ]},
+        ],
+        items: [
+          {group: 'One program, start to finish', sub: 'a quick program, the simplest case', cat: 'cd-quick'},
+          {code: [
+            '# 1 · you ask the Manager for a job; a forklift (a copy of that conversation) writes it down and launches it',
+            'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route scouted --row CODE --authority "‹your words›" --purpose "…"',
+            '# 2 · the script makes the program\'s root and its job note, then starts Conductor -001 with one fixed message',
+            'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number 001. human_present: false.',
+            '# 3 · the Conductor reads those three, then each Project Map\'s rules; it prepares the first prompt and starts one worker',
+            '#     (on the fresh and fork routes the launch has already started that worker, and the job note is its prompt)',
+            'oc_seat.sh quick --agent ‹worker agent› --socket "[ap:JOB]" --program "[ap:ROOT]" --row CODE --no-wait',
+            '# 4 · it waits in the background with its turn ended, so that a message from you still reaches it at once',
+            'oc_seat.sh wait ‹worker id› --max 3000',
+            '# 5 · the worker writes its Result into the job note; the Conductor reads it and decides',
+            '#     done: it writes the program\'s state and its card, closes its row and stops',
+            '#     continues: a new note for the next piece, and the next worker (the same one, if it has room)',
+            '#     it needs you: it asks the Manager first; with no answer, it halts on one question',
+          ]},
+          {group: 'Who does what', sub: 'you, the Manager, a script, the Conductor, a worker', cat: 'cd-both'},
+          {table: {
+            columns: ['What', 'Who', 'How'],
+            rows: [
+              ['Saying what the program is for, and judging what comes back', '**You**', 'To the Manager, in your own words. Your launch words are kept on the program as its authority.'],
+              ['Writing the job (quick) or the seed and the Briefs (full), and launching', '**The Manager**, usually through a forklift', '`oc.sh quick` for a quick program; `oc.sh launch` for a full one. {{jobs/forklift|Forklift}}'],
+              ['The start message, the session\'s number and title, binding its id', '**A script**', 'Fixed words, no model. {{cd-start|How it starts}}'],
+              ['Reading in, and deciding each next step', '**The Conductor**', 'By the page its start message names.'],
+              ['Each worker\'s prompt', '**The Conductor**, the Manager, or a prompt author', '{{cd-prompts|Who writes the prompts}}'],
+              ['The work', '**A worker**', 'It reads its prompt, works, and writes its `## Result` where the prompt says.'],
+              ['Choosing who does the next piece', '**The Conductor**', 'The same worker if it has room, else a fresh one. {{cd-next|The next worker}}'],
+              ['Watching its own context, and handing off', '**The Conductor**', '`context_status`, then the handoff. {{cd-context|Context}}'],
+              ['Starting the next Conductor', '**The Conductor** itself, or **the Manager**', '{{cd-continue|How it continues}}'],
+              ['A decision only you can make', '**You**, through the Manager', 'The Conductor asks the Manager first, and halts only what needs the answer. {{cd-reach|Reaching it}}'],
+            ],
+          }},
+          {note: '**Quick or full: every row in this tab says which, by its colour.** Green rows are a quick program\'s, violet rows a full program\'s, blue rows hold in both. The third column always says who does it: you, the Manager, a script, the Conductor, a prompt author or a worker. And every opened row ends with *Where it is written*: the page, and the code, that own the rule.'},
+        ],
+      },
+      {
+        id: 'cd-modes',
+        title: 'Two modes',
+        sub: 'quick, full, and promotion',
+        lead: [
+          '**A Conductor runs a program in one of two modes: quick or full.** A quick program is one bounded job with light records. A full program is the whole procedure, with whichever pieces the work needs. One field on the program\'s root says which, and a script reads it: the Conductor never has to work out which mode it is in.',
+          'A quick program that turns out to need more is **promoted** in place by its own Conductor: the same root, the same job, the same results. Only the procedure and its records change.',
+        ],
+        cards: [
+          {cat: 'cd-quick', title: '⚡ A quick program', lines: [
+            'One bounded job. One worker at a time, as many in turn as the job needs. Its settings and its state are two small blocks in the root\'s note. No independent audit: you or the Manager judge the result. Its whole procedure is one page.',
+          ]},
+          {cat: 'cd-full', title: '🧭 A full program', lines: [
+            'Work that needs the full procedure: several workers side by side, a specification to agree before code, independent audits, or roles that must not see each other\'s work. It keeps a state record of its own, and the Manager speaks to it through Briefs.',
+          ]},
+          {cat: 'cd-both', title: '⬆ Promotion', lines: [
+            'When a quick job would be served better by workers in parallel or a locked contract, its Conductor switches the root to the full procedure itself, without asking. A second worker alone never promotes a program.',
+          ]},
+        ],
+        items: [
+          {group: 'What decides the mode', cat: 'cd-both'},
+          {
+            id: 'cd-m-field', cat: 'cd-both', name: 'The one deciding field', toc: 'The deciding field',
+            in: 'One setting in the root\'s note says "this is a quick program". Everything else follows from it.',
+            lives: '`profile: quick`, the first line of the root\'s [[policy|`policy:`]] block. Exactly that word: any other value, or none, is a full program.',
+            back: '**A script** reads it at every launch, before it writes the start message.',
+            brief: [
+              {title: 'Why one field', lines: [
+                'The launch script reads the root\'s note first and looks at this one field. `quick`: it sends the quick start message. Anything else: the full one. So the Conductor is told which page to follow before it has read a word, and who started it (the Manager, a forklift, or the outgoing Conductor) changes nothing.',
+              ]},
+              {title: 'What it is not', lines: [
+                'Not the root\'s title, not the ⚡ in it, and not a flag in the Conductor\'s state record: [[ConductorState]] has no such field. While a program is quick it has no ConductorState at all. Its state is the [[quick_state|`quick_state`]] block beside the policy.',
+              ]},
+            ],
+            runLabel: 'How it is written (a quick program\'s root note, shortened)',
+            run: [
+              'policy:',
+              '  profile: quick',
+              '  job: "[ap:JOB]"',
+              '  route: scouted',
+              '  maps: ["[ap:MAP]"]',
+              '  worker: quick-opus55-xhigh',
+              '  row: "IMPL.primary"',
+              '  authority: "Dan, Manager-Session-NNN, ‹date› — \'‹your words›\'"',
+              '# and beside it, where the program stands',
+              'quick_state:',
+              '  state: running',
+              '  active_socket: "[ap:JOB]"',
+              '  worker_sessions: ["cc-…"]',
+              '  result: null',
+              '  question: null',
+              '  record: "‹one short paragraph: what ran, and what came of it›"',
+            ],
+            fields: [
+              ['A root that is not quick', 'Gets the full start message, and its Conductor reads INIT. That is also what a promoted program is.'],
+              ['A root that cannot be read', 'No launch at all: the script stops before it reserves a number or creates a session.'],
+              ['Started by hand', 'A Conductor that is handed INIT and lands on a quick root is sent to the quick page by INIT\'s opening lines. {{cd-start/cd-s-hand|Started by hand}}'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Its StageConfiguration*; the catalogue of settings [ap:QZHOPS], *Quick programs*. Code: `quick_policy` in `scripts/oc_common.py`, read by `run` in `scripts/oc_launch.py`.'],
+            ],
+            fine: [
+              '- The comparison is exact: `quick`, in lower case, after trimming spaces. `Quick` or `quik` is not a quick program.',
+              '- `oc.sh launch --quick` only asserts that the root is one: it refuses a root whose policy does not say so.',
+            ],
+          },
+          {group: 'The two, side by side', cat: 'cd-both'},
+          {table: {
+            columns: ['', '⚡ Quick program', '🧭 Full program'],
+            rows: [
+              ['**What it is for**', 'One bounded job whose result you or the Manager can judge directly.', 'Work that needs units or waves, a specification to lock, independent audits, or roles kept blind to each other.'],
+              ['**Its procedure**', 'One page: ⚡ QUICK PROGRAM [ap:XUWU84].', 'INIT [ap:QE4RXD], and the Toolkit pages it names.'],
+              ['**Workers**', 'One primary worker at a time, as many in turn as the job needs. Support beside it (a prompt author, helpers) is supplied unasked.', 'As many as the work needs, side by side where it splits. The same support, plus a consolidator once results multiply.'],
+              ['**Its assignment**', 'The job note: the contract, the first worker\'s prompt and the place of its result, in one.', 'Its [[SkyView]] and its [[Brief|Briefs]]; a specification when one is written.'],
+              ['**Its state**', '[[quick_state|`quick_state`]], a block in the root\'s note.', '[[ConductorState]], an Anchor Point of its own under the root.'],
+              ['**Checking the work**', 'No independent audit. You or the Manager judge it.', 'An audit only if you allowed one, at the bar you set.'],
+              ['**Its start**', 'Three reads, then each Project Map\'s standing rules.', 'About fifteen core pages, then the program\'s records. {{cd-start|How it starts}}'],
+              ['**When its Conductor is full**', 'It saves its state, closes its row and stops.', 'It writes a baton and seats its own successor. {{cd-continue|How it continues}}'],
+            ],
+          }},
+          {group: 'Promotion', sub: 'a quick program becomes a full one, in place', cat: 'cd-quick'},
+          {
+            id: 'cd-m-promote', cat: 'cd-quick', name: 'Promotion to the full procedure', toc: 'Promotion',
+            in: 'The job has outgrown one worker at a time: its Conductor turns the program into a full one, where it stands.',
+            lives: 'One edit of the root\'s note: `profile: quick` becomes an ordinary profile (normally `profile: minimal`), and [[quick_state|`quick_state`]] becomes `quick_history`. From that edit on, every start of this root is a full start.',
+            back: '**The Conductor**, without asking you or the Manager.',
+            brief: [
+              {title: 'When', lines: [
+                'When the same job, its contract and writes unchanged, would be served better by workers in parallel, or by the full procedure\'s stricter record: several pieces to track, a contract worth writing down and locking, an audit. A worker\'s Result says whether the rest of the work splits, and the Conductor weighs that at every return.',
+                '**Never for a second worker alone.** A quick program runs as many workers in turn as it needs.',
+              ]},
+              {title: 'Why it does not ask', lines: [
+                'Nothing of yours changes. The job stays one contract with one result for you to judge. Your scope, your writes, your choice of worker and your no-audit all carry over. Only the procedure and its records change, and those are the Conductor\'s. It asks only when one of your decisions would have to change.',
+              ]},
+              {title: 'What you see', lines: [
+                'A DECISION under the root, with a short For the human page saying why. The root is renamed from `⚡ QUICK PROGRAM · …` to `PROGRAM · …`, and its first line says that INIT now governs.',
+              ]},
+            ],
+            runLabel: 'The five steps, in order',
+            run: [
+              '# 1 · the DECISION, beneath the root, with its For the human child',
+              '⚖️ DECISION · promote to the full procedure · on [ap:‹what showed it›] · conductor · ‹why, in a line›',
+              '# 2 · a ConductorState beneath the root: what is in flight, the last decision, the next step',
+              '# 3 · the switch: one edit of the root note',
+              'policy:        profile: quick   becomes   profile: minimal, unless the work needs more     (job, maps and authority carried over)',
+              'quick_state:   becomes   quick_history:   with   state: promoted',
+              '# 4 · the root is retitled:   ⚡ QUICK PROGRAM · ‹title›   becomes   PROGRAM · ‹title›',
+              '# 5 · continue here if there is room for the full start-up reads; otherwise hand over to a successor, which starts under INIT',
+            ],
+            fields: [
+              ['What carries over', 'The job, as contract and Brief. Every landed Result, in order. Your decisions: scope, writes, the worker, no audit you did not allow, and your or the Manager\'s judgment of the result.'],
+              ['What a promoted program is', 'Usually still small. `profile: minimal` is the full procedure in its smallest shape: one worker, one report, your acceptance. It grows only if the work needs more.'],
+              ['Continue or hand over', 'If the Conductor has room for a full Conductor\'s start-up reads (about 200K tokens, the quick page\'s own estimate) and for the work ahead, it does those reads and carries on. Otherwise it runs the self-resume script, and its successor starts as a full program\'s Conductor.'],
+              ['Half done', 'A promotion found half done is finished first, by whichever Conductor finds it.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*; INIT [ap:QE4RXD], its opening lines; the catalogue of settings [ap:QZHOPS] for `profile: minimal`.'],
+            ],
+            fine: [
+              '- Parallel pieces after a promotion are Result sockets at the root, never units: a unit would add its own closure, and your acceptance before dependent work.',
+              '- A doorbell that waits on the promoting Conductor rings when it stops, which can be before the work is done. {{edges|Edge cases}}',
+            ],
+          },
+          {note: '**A quick program that is done is not closed to you.** Your next request to it is a follow-up: it continues the same program as a new leg, whether the program is running, halted or done. {{cd-reach/cd-r-followup|A follow-up}}'},
+          {note: 'How a quick program is launched, its three routes and its doorbell are in the Jobs tab: {{jobs/quick-program|Quick program}}.'},
+        ],
+      },
+      {
+        id: 'cd-start',
+        title: 'How it starts',
+        sub: 'one short message, then its reads',
+        lead: [
+          '**Every Conductor starts from one short, fixed [[start message|message]] that a script writes. No agent writes it.** It says which page to follow ([[INIT]] for a full program, the [[quick page]] for a quick one) and which program this is. It carries no instructions of its own: the instructions live on pages, and the state lives in the program.',
+          'What the Conductor reads next depends on the mode. A quick Conductor reads three things and is ready. A full Conductor reads the core of the Toolkit, then the program\'s own records.',
+        ],
+        cards: [
+          {cat: 'cd-quick', title: 'A quick program\'s start', lines: [
+            '*Follow the quick page. Quick program at ‹root›; its job is ‹job›. Read all three, in one batch.*',
+            'Three reads, then each Project Map\'s standing rules. Nothing else until a piece of the work calls for it.',
+          ]},
+          {cat: 'cd-full', title: 'A full program\'s start', lines: [
+            '*Follow INIT. Seeded program at ‹root›* (later: *Resuming from ‹root›*), then its Briefs and its model.',
+            'About fifteen core pages in one batch, then the root, its state record, the SkyView and its Briefs.',
+          ]},
+        ],
+        items: [
+          {group: 'The start message', sub: 'the scripts and the Toolkit call it the ignition', cat: 'cd-both'},
+          {code: [
+            '# a full program, its first session',
+            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Seeded program at [ap:ROOT]. Registry session number 001. human_present: false. Brief: [ap:BRIEF]. Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code.',
+            '# a full program, a later session',
+            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:ROOT]. Registry session number 004. human_present: false. Brief: [ap:BRIEF]. Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code.',
+            '# a quick program, its first session',
+            'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number 001. human_present: false.',
+            '# a quick program, a later session',
+            'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Resuming quick program at [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number 002. human_present: false.',
+          ]},
+          {
+            id: 'cd-s-message', cat: 'cd-both', name: 'The start message',
+            in: 'A signpost, not a prompt: who you are, which page to follow, which program.',
+            lives: 'Fixed words with four slots: the page, the program, the session\'s number, and whether a person is present. A full program\'s adds its Briefs and its model; a quick program\'s adds the job.',
+            back: '**A script** composes and sends it. No agent, and no model.',
+            brief: [
+              {title: 'Why so short', lines: [
+                'Everything a Conductor needs is already written down: how to conduct, on the Toolkit\'s pages; what this program is and where it stands, in the program. So the message only has to point. A longer one would be a second copy of the instructions, and the two would drift apart.',
+              ]},
+              {title: 'The same words, whoever starts it', lines: [
+                'The Manager launching a program, a forklift, or a Conductor seating its own successor: all go through the same script, which writes the same message for the same root. Only the session\'s number and, for a full program, the Briefs and the model line can differ. {{cd-continue|How it continues}}',
+              ]},
+            ],
+            fields: [
+              ['The page', 'INIT [ap:QE4RXD] for a full program; ⚡ QUICK PROGRAM [ap:XUWU84] for a quick one. The script picks it from the root\'s one deciding field. {{cd-modes/cd-m-field|The one deciding field}}'],
+              ['The verb', '*Seeded program at* for a full program\'s first session, *Resuming from* for every later one; *Quick program at* and *Resuming quick program at* for a quick one.'],
+              ['The number', 'The session\'s number in the program\'s [[registry]], three digits: 001, 002 and so on. It is in the session\'s title too, `[ap:ROOT]-002`. A number is never used twice.'],
+              ['`human_present`', 'Whether a person is in the conversation. A script start says `false`: the Conductor asks no start-up questions, publishes its status and proceeds on the authority it already has. It is never extra permission: a real question for you still stops the piece that needs it.'],
+              ['Briefs and the model', 'Full programs only. `Brief: [ap:X].` names what this session reads first (`Briefs:` for several). `Your model: … harness: …` tells the Conductor which model it runs on, because one core page has a different version for some models (a DeepSeek or Grok Conductor reads its own block in place of the usual page on its authority).'],
+              ['A quick program gets neither', 'Its job note stands in for the Brief, so a Brief passed at launch is not sent, and the script says so.'],
+              ['Where it is written', 'Code: `compose_ignition`, `compose_quick_ignition` and `_ignition_stamp` in `scripts/oc_launch.py`. The pages: INIT [ap:QE4RXD], *Your model* and §3; ⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*.'],
+            ],
+            fine: [
+              '- The model line is left out when the script cannot tell the model\'s family; the Conductor then reads the ordinary core.',
+              '- After its reads, the Conductor acknowledges its number with `oc.sh registry activate "[ap:ROOT]" --number N`. On a scripted start it never allocates a number itself.',
+              '- A Conductor\'s standing instructions (its system prompt) are the same in both modes: they say only that the start message names the page to follow.',
+            ],
+          },
+          {group: 'What it reads next', sub: 'three reads, or the core and the records', cat: 'cd-both'},
+          {
+            id: 'cd-s-quick', cat: 'cd-quick', name: 'A quick Conductor\'s reads', toc: 'Quick: three reads',
+            in: 'Three things, at once: the quick page, the program\'s root, and the job. Then the rules at the top of each Project Map.',
+            lives: 'One parallel batch of three reads; then the root note, and only that, of every map the program names. No INIT, no state record of its own, no Briefs.',
+            back: '**The Conductor**, as its start message tells it.',
+            brief: [
+              {title: 'What each one gives it', lines: [
+                '- **The quick page:** the whole procedure for this mode.',
+                '- **The root:** the program\'s settings (its [[policy]]) and where it stands ([[quick_state|`quick_state`]]).',
+                '- **The job:** what you asked for. Its note is the contract, the first worker\'s prompt and the place of its result.',
+                '- **Each Project Map\'s root note:** its standing rules, which bind the prompts the Conductor writes, the models it may start and its test plans.',
+              ]},
+              {title: 'What it reads later, only when it uses the piece', lines: [
+                'The guidance for a prompt author, a reading pass, a test analyst or a planner, the first time it uses one. A job that needs no support reads nothing more.',
+              ]},
+            ],
+            fields: [
+              ['Then, before it starts anything', 'It checks where the program stands: sealed (it stops), done (a follow-up still owed reopens it), halted (is the question answered?), running (is a worker still at work?). It never starts a worker while one may still be running.'],
+              ['The goal', 'Elapsed time, from your go to useful work. Few reads are the means, not the point: the context and the checks the job really needs stay in.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*, and its step 1.'],
+            ],
+            fine: [
+              '- A start message that names no job: the Conductor reads the root, then the job its policy names.',
+              '- The root keeps only the live rows of the registry. Closed rows are in an archive that a Conductor never loads at start.',
+            ],
+          },
+          {
+            id: 'cd-s-full', cat: 'cd-full', name: 'A full Conductor\'s reads', toc: 'Full: the core, the records',
+            in: 'First how to conduct: the core pages of the Toolkit. Then this program: its root, its state, what it is for, and its Briefs.',
+            lives: 'INIT, then three parallel batches: the core with the root; the state record, the settings, the SkyView and the Briefs; then only what the next step needs.',
+            back: '**The Conductor**, by INIT\'s list of required reads.',
+            brief: [
+              {title: 'The three batches', lines: [
+                '- **The core, with the root.** About fifteen pages every Conductor reads at every start: its role, the universal rules, the shape of its state record, the context rules, its authority, how to start workers and what to do when one returns, the contract with the Manager, how to report to you. With them: the program\'s root, its children by title, and every Brief the start message names.',
+                '- **The program.** Its state record ([[ConductorState]]), its settings, its [[SkyView]], and any Brief on its own row not yet read.',
+                '- **Only what applies.** The scopes still open, the pages the outgoing Conductor listed for it, the contract the next step needs.',
+              ]},
+              {title: 'Every other page waits for its act', lines: [
+                'The Toolkit is far larger than the core. A recipe, or the guidance for one role, is read the first time the session uses it, never up front.',
+              ]},
+            ],
+            fields: [
+              ['Then, before it starts anything', 'It checks the program\'s seal, works out what kind of start this is (new, seeded or a resume: it classifies, it never asks you), reconciles every worker that was in flight, and reports: where we are, what is in flight, what it proposes next.'],
+              ['On a resume', 'It reads the handoff block of the state record first: the outgoing Conductor\'s baton. {{cd-continue/cd-c-baton|The baton}}'],
+              ['How much', 'About 200K tokens, by the quick page\'s own estimate of INIT\'s required reads.'],
+              ['Where it is written', 'INIT [ap:QE4RXD]: §2 (the reads; the core is its step 2), §3 (the kind of start) and §5 (a resume).'],
+            ],
+            fine: [
+              '- A full Conductor never loads the role manuals: it cites them by handle in a worker\'s assignment.',
+              '- No handoff block on a resume means the outgoing Conductor died: the new one rebuilds from the records, and says so in its report.',
+            ],
+          },
+          {
+            id: 'cd-s-hand', cat: 'cd-both', small: true, name: 'Started by hand',
+            in: 'You can still start a Conductor yourself, with one sentence. It is the fallback, not the usual way.',
+            lives: '`You are the CONDUCTOR. Read [ap:QE4RXD] and follow it.` With `Resuming from [ap:ROOT].` added, it resumes that program.',
+            back: '**You**, in a new conversation, and only when a script could not.',
+            fields: [
+              ['On a quick root', 'INIT\'s opening lines send it to the quick page: before the full reads, it checks whether the root\'s policy says `profile: quick`.'],
+              ['Naming itself', 'A hand-started Conductor registers and titles its own session, unasked.'],
+              ['Where it is written', 'INIT [ap:QE4RXD], its opening lines and §3; the Handoff module [ap:Q7LJJB] §6, *The one sentence*.'],
+            ],
+          },
+          {note: '**The start message is the same for a Manager launch and for a self-resume.** What differs between them is what the new Conductor has to pick up: {{cd-continue|How it continues}}.'},
+        ],
+      },
+      {
+        id: 'cd-continue',
+        title: 'How it continues',
+        sub: 'itself, or the Manager',
+        lead: [
+          '**A Conductor\'s conversation ends; the program goes on.** The next Conductor gets the next number and the same kind of start message. There are two ways to start it, and both are built in: the outgoing Conductor seats its own successor, or the Manager starts one.',
+          '**The start message is the same either way. What differs is what the new Conductor has to pick up.** In a planned handoff the outgoing one writes down where it stopped. If it died first, the new one rebuilds from the records. That gap, not a worse opening message, is the real weakness.',
+        ],
+        cards: [
+          {cat: 'cd-full', title: 'It seats its own successor', lines: [
+            'At its [[context target]], a full program\'s Conductor saves a [[baton]], publishes its report and runs one script: a [[self-resume]]. The [[successor]] gets the same model, and the Briefs and authority of the outgoing row.',
+          ]},
+          {cat: 'cd-you', title: 'The Manager starts one', lines: [
+            'Whenever there is a reason to continue and no live Conductor: your follow-up to a program that stopped, a Conductor that died, a handoff that failed. The Manager chooses the model and the Briefs; nothing is copied by default.',
+          ]},
+          {cat: 'cd-both', title: 'Either way', lines: [
+            'One Conductor at a time. The next number in the registry. The same start message for the same root. What the new one knows comes from the records, not from the old conversation.',
+          ]},
+        ],
+        items: [
+          {group: 'Side by side', cat: 'cd-both'},
+          {table: {
+            columns: ['', 'The Conductor seats its successor', 'The Manager starts a successor'],
+            rows: [
+              ['**When**', 'At its context target, or when you say "hand off".', 'A reason to continue and no live Conductor: a follow-up, a death, a failed handoff.'],
+              ['**The command**', '`oc_self_resume.sh "[ap:ROOT]"`', '`oc.sh launch "[ap:ROOT]" --resume --authority "…" --model … --variant …`'],
+              ['**The start message**', 'The script\'s, for this root.', 'The same.'],
+              ['**The model**', 'The outgoing Conductor\'s own, read from its row.', 'Chosen by the Manager: the launch has no default model.'],
+              ['**Briefs and authority**', 'Carried forward from the outgoing row, and nothing more.', 'Whatever the Manager lists for the new row: the old Brief, a fresh one, both, or none.'],
+              ['**What it picks up**', 'A baton written a moment ago.', 'Whatever the last Conductor saved. Nothing, if it died: the new one rebuilds from the records, and says so.'],
+              ['**The old row**', 'Closed and moved to the registry\'s archive once the successor is bound.', 'The launch refuses while another Conductor of the program may still be running.'],
+            ],
+          }},
+          {group: 'A full program', cat: 'cd-full'},
+          {
+            id: 'cd-c-self', cat: 'cd-full', name: 'It seats its own successor', toc: 'Self-resume', cmd: 'oc_self_resume.sh "[ap:ROOT]"',
+            in: 'At its context target the Conductor hands the program to a fresh conversation of itself.',
+            lives: 'It overwrites its state record with a [[baton|handoff block]], publishes its [[Conductor Report]], then runs one script, which starts session NNN+1 and sends it the start message.',
+            back: '**The Conductor**; a script does the launch.',
+            brief: [
+              {title: 'In order', lines: [
+                '- **The baton.** It overwrites its state record with a handoff block: why it stopped, where, what is still running, any question you have not answered, anything said only in chat, and the next step.',
+                '- **Its report.** It publishes this session\'s Conductor Report, with a short For the human page, and links it in the registry.',
+                '- **The script.** It runs `oc_self_resume.sh`. The script writes the next row, creates the session on the same model and thinking level, sends the start message, binds the new id, and closes the old row.',
+                '- **Its last words.** *"State saved … Successor seated … nothing to paste."* Then it stops.',
+              ]},
+              {title: 'What the successor inherits, and what it does not', lines: [
+                'The outgoing row\'s authority and Briefs, and nothing more. A self-resume grants no new permission, changes no setting and lifts no halt: a question you have not answered travels with the baton.',
+              ]},
+            ],
+            run: [
+              '# the outgoing Conductor, from its own turn',
+              'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_self_resume.sh "[ap:ROOT]"',
+              '# it is oc.sh launch --self-resume;  add  --brief "[ap:X]"  only when the Manager left a fresh Brief for the next round',
+            ],
+            fields: [
+              ['If the script fails', 'A failure does not prove that nothing was launched. The Conductor looks at what the script did before anything else, and reconciles a successor that exists instead of replacing it. Only once it has established that none was created does it print the one sentence for you to paste.'],
+              ['One at a time', 'The script treats the newest bound row as the caller, which may be busy. Any other busy row of the program refuses the launch.'],
+              ['Where it is written', 'The Handoff module [ap:Q7LJJB], §1 to §5; the Program Interface [ap:O2QNOF] §1. Code: `scripts/oc_self_resume.sh`, which runs `scripts/oc_launch.py` with `--self-resume`.'],
+            ],
+            fine: [
+              '- A halt that ends the session, or the final stop, is not a context handoff: the Conductor closes its own row and seats nobody.',
+              '- A doorbell on the outgoing Conductor rings at this stop, while the program goes on. {{edges|Edge cases}}',
+              '- A wait of the old Conductor\'s that rings afterwards wakes it once: it says that its successor owns that worker, and stops.',
+            ],
+          },
+          {
+            id: 'cd-c-baton', cat: 'cd-full', name: 'The baton',
+            in: 'What the outgoing Conductor writes down so that the next one can carry on without the old conversation.',
+            lives: 'The `handoff:` block of its [[ConductorState]]: why it stopped, where, what is still running, any question you have not answered, what was said only in chat, and the next step.',
+            back: '**The Conductor**, as its last act before it seats its successor.',
+            runLabel: 'How it is written',
+            run: [
+              'handoff:',
+              '  reason: "context 0.71 ≥ 0.70"            # or "human requested"',
+              '  stopped_at: "‹what was just recorded, with its handle›"',
+              '  in_flight_note: "‹per worker still running: expected to land, or suspected failed›"',
+              '  pending_halt: "‹the question you have not yet answered›"',
+              '  chat_only_notes: "‹anything said this session that is not yet in Workflowy›"',
+              '  next_step: "‹the exact next start or decision, in one line›"',
+              '  next_reads: ["[ap:…]"]                    # optional: pages the successor\'s first acts will need',
+              '  resume_sentence: "You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:ROOT]."',
+              '  successor: {number: NNN, …}               # written once the script has launched it',
+            ],
+            fields: [
+              ['Why it matters', 'The next Conductor reads this block first. Everything else it needs is in the records; this is the part that would otherwise live only in the old conversation.'],
+              ['Said only in chat', '`chat_only_notes` is the net for what you said, or the Conductor learned, that is written nowhere else: nothing may slip through a conversation.'],
+              ['The rest of the state record', 'Every worker still in flight (with its socket and its session id, entered before the worker is started), the scopes still open, the last decision, the next step, and its own context reading.'],
+              ['Where it is written', 'The Handoff module [ap:Q7LJJB] §1; the ConductorState schema [ap:U0PDIS].'],
+            ],
+          },
+          {
+            id: 'cd-c-manager', cat: 'cd-both', name: 'The Manager starts a successor', toc: 'A Manager-started successor', cmd: 'oc.sh launch "[ap:ROOT]" --resume',
+            in: 'A built-in path, not a workaround: whenever a program should continue and no Conductor of it is live.',
+            lives: 'The Manager reserves the next row, names the Briefs that row reads and chooses the model. The script sends the same start message: *Resuming from ‹root›*.',
+            back: '**The Manager**, on your word or under what you already authorized.',
+            brief: [
+              {title: 'When it happens', lines: [
+                '- **You ask more of a program that has stopped.** Its Conductor finished and closed out; your next request needs a new one.',
+                '- **A Conductor died,** or its handoff failed before a successor was seated.',
+                '- **A halted program\'s Conductor cannot continue,** and your answer needs someone to act on it.',
+              ]},
+              {title: 'What is not automatic', lines: [
+                'A self-resume copies the outgoing row\'s Briefs and model. A Manager launch copies nothing: the Manager lists the Briefs for the new row (the old one, a fresh one, both or none) and names the model. That is a choice each time, and it is where your newest words get in.',
+              ]},
+            ],
+            run: [
+              '# a full program',
+              'oc.sh launch "[ap:ROOT]" --resume --authority "‹your words›" --model anthropic/claude-opus-5-5 --variant xhigh --brief "[ap:BRIEF]"',
+              '# a quick program: the same command; the script sees that the root is quick and sends the quick start message',
+              'oc.sh launch "[ap:ROOT]" --resume --authority "‹your words›" --model anthropic/claude-opus-5-5 --variant xhigh',
+            ],
+            fields: [
+              ['What the new one picks up', 'Whatever the last Conductor saved: its baton, or a quick program\'s `quick_state`. If the old one died before writing it, the new one rebuilds from the records (every worker start is a socket, every ruling a DECISION) and says so in its report.'],
+              ['One at a time', 'The launch refuses while another Conductor of the program may still be running, on either backend.'],
+              ['Where it is written', 'MANAGING PROGRAMS FROM HERE [ap:8Z49BK], its status table and its section on Briefs; the Program Interface [ap:O2QNOF] §6 and §6b; ⚡ QUICK PROGRAM [ap:XUWU84], *Later, from any session*. Code: `run` in `scripts/oc_launch.py`.'],
+            ],
+            fine: [
+              '- `--model` is required on every launch except a self-resume: the script has no default model.',
+              '- The model shown is the quick page\'s own example for the default Claude Conductor. CAST [ap:DDXU5A] holds the current choices.',
+            ],
+          },
+          {group: 'A quick program', cat: 'cd-quick'},
+          {
+            id: 'cd-c-quick', cat: 'cd-quick', name: 'A quick program\'s successor', toc: 'Quick: state, then a successor',
+            in: 'Its baton is small: one block on the root. A successor reads it and begins by asking where the program stands.',
+            lives: 'The outgoing Conductor writes [[quick_state|`quick_state`]], closes its row and stops. The successor gets *Resuming quick program at ‹root›; its job is ‹job›* and starts at step 1 of the quick page.',
+            back: '**The Conductor** saves its state; the successor is launched with `--resume`.',
+            brief: [
+              {title: 'What the block holds', lines: [
+                'Whether the program is running, done or halted; the note of the piece now in hand; every worker session it started, ids copied; the support it ran (a reading pass, its author forks); the newest Result; the one question for you, when halted; and a short record of what ran.',
+              ]},
+              {title: 'Why that is enough', lines: [
+                'A quick Conductor\'s load is small and its work is one job. The job note, the notes of the later pieces and their Results are the history. `quick_state` only points into them.',
+              ]},
+            ],
+            fields: [
+              ['The usual reason for a successor', 'Not a full context: a quick Conductor rarely fills up. It is your next request to a program whose Conductor has finished and closed out. {{cd-reach/cd-r-followup|A follow-up}}'],
+              ['After a crash', 'The successor compares the notes and the recorded sessions with what is really running, and never starts a worker while one may still be at work.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]: *For the Conductor* step 1, *Context*, and *Later, from any session*.'],
+            ],
+          },
+          {mark: 'Not settled', note: '**Who starts a quick Conductor\'s successor when its context is full.** The quick page says: save `quick_state`, close your row and stop; *"a successor is launched with `oc_launch --resume`"*. It does not say by whom. A Claude Conductor\'s own standing instructions, the same in both modes, tell it to seat its successor itself with the self-resume script. The launch script accepts either on a quick root and sends the same quick start message. Which is meant is yours to rule: this Help states the page\'s rule and does not choose.'},
+          {group: 'When the old one left nothing', cat: 'cd-limit'},
+          {note: '**A Conductor that died wrote no baton.** The next one finds no handoff block. It rebuilds where the program stands from the records themselves (every worker start is a socket, every ruling a DECISION, every Result is in its note), and says so in its report. Nothing that was written down is lost; what lived only in the dead conversation is. That is why a Conductor records before it acts: a worker is entered in its state before it is started.'},
+        ],
+      },
+      {
+        id: 'cd-reach',
+        title: 'Reaching it',
+        sub: 'Briefs, steers and follow-ups',
+        lead: [
+          '**There are three ways to tell a Conductor something, and one way it asks back.** A Brief is your words for the start of a session, written down. A steer drops a message into its conversation while it works. A follow-up is your next request to a quick program. And a Conductor that is unsure **asks the Manager** instead of stopping, and carries on with whatever does not depend on the answer.',
+          'Every message says who really sent it. A Conductor acts on *Dan rules:* as your ruling. It takes the Manager\'s own words as words: a question, information or an answer, never a new ruling.',
+        ],
+        cards: [
+          {cat: 'cd-full', title: '📨 A Brief', lines: [
+            'The talk you would have with the Conductor at the start of its session, written down by the Manager. It weighs exactly as much as you speaking. Full programs only: in a quick program the job note plays that part.',
+          ]},
+          {cat: 'cd-both', title: '📨 A steer', lines: [
+            'A message put straight into its conversation, labelled with its true sender. A busy Conductor reads it at its next step. It is a Brief by other means.',
+          ]},
+          {cat: 'cd-quick', title: '↪ A follow-up', lines: [
+            'Your next request to a quick program you name, whether it is running, halted or done. Written down first, then sent. It becomes a new leg, never a second job.',
+          ]},
+        ],
+        items: [
+          {group: 'From you, through the Manager', cat: 'cd-you'},
+          {
+            id: 'cd-r-brief', cat: 'cd-full', name: '📨 A Brief',
+            in: 'What the Manager tells the Conductor at the start of a session, on your behalf: what matters now, what to do first, what has changed.',
+            lives: 'An ordinary Anchor Point at the program\'s root, `📨 Brief · ‹program› · ‹for -NNN | standing› · rev N`. The session\'s row in the [[registry]] lists the Briefs it reads, and the start message names them.',
+            back: '**The Manager** writes it, normally in your words; the Conductor reads it before its first worker.',
+            brief: [
+              {title: 'What it is', lines: [
+                'A durable stand-in for a conversation. Free prose: two sentences or two pages. One for a single session, or a standing one reused across several. A program can have none.',
+              ]},
+              {title: 'How much it weighs', lines: [
+                'As much as you speaking. The Conductor follows its instructions and takes the freedom it grants. Where it overrides a default of the Toolkit, the override wins. A change it makes to the program\'s settings is still recorded as a DECISION. No Brief can invent a consent you did not give.',
+              ]},
+              {title: 'Named per session, never inherited', lines: [
+                'Each Conductor reads the Briefs its own row lists. A Brief on an earlier row is history it may look at, not an instruction it owes. So when the Manager starts a successor, it decides again what that one reads. A self-resume carries the outgoing row\'s list forward.',
+              ]},
+            ],
+            fields: [
+              ['What it can hand over', 'Instructions for the Conductor itself; additions for particular workers (a clause, an attachment); and the shape of the program, as a short *Pieces* block that the Conductor may reshape as the work unfolds.'],
+              ['Workers never read it', 'A Brief is for the Conductor. What a worker needs from it, the Conductor (or a prompt author) puts into that worker\'s prompt.'],
+              ['A quick program', 'Has no Brief: the job note is its assignment, and a Brief passed at launch is not sent.'],
+              ['Where it is written', 'The Program Interface [ap:O2QNOF] §6b; the Universal Brief Template [ap:CDRDBM], *The Pieces block*; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], its section on Briefs.'],
+            ],
+          },
+          {
+            id: 'cd-r-steer', cat: 'cd-both', name: '📨 A steer', cmd: 'oc.sh steer "[ap:ROOT]" --rules --file …',
+            in: 'A message into the Conductor\'s conversation while it works: a ruling, a correction, an answer, a piece of news.',
+            lives: 'It opens with a [[label]] naming its true sender. `Dan rules:` is your ruling, relayed. `Manager-Session-NNN writes:` is the Manager\'s own words, never a ruling.',
+            back: '**The Manager** sends it; a script stamps the label from the sender\'s own session, never from a flag.',
+            brief: [
+              {title: 'What the Conductor does with it', lines: [
+                'It treats a steer as a Brief by other means: the same weight, the same limits. It notes in its state that a steer arrived and what it did with it. A change to the program\'s settings still becomes a DECISION.',
+              ]},
+              {title: 'When it is read', lines: [
+                'A busy Conductor reads a steer at its next step. A Claude Conductor in the middle of one long-running command reads it when that command ends. That is why a Conductor waits on its workers in the background, with its turn ended: your message then reaches it at once.',
+              ]},
+            ],
+            run: [
+              '# your ruling, relayed by the Manager to the program\'s current Conductor',
+              'oc.sh steer "[ap:ROOT]" --rules --file steer.md',
+              '# anything that is not a ruling: a question, an answer, a piece of news',
+              'oc.sh steer "[ap:ROOT]" --asks --file steer.md',
+              '# held until the Conductor\'s current turn has ended, with a copy kept in the program\'s working notes',
+              'oc.sh steer "[ap:ROOT]" --rules --queue --record --file steer.md',
+            ],
+            fields: [
+              ['What comes back', 'A [[delivery confirmation]], never an answer. If the Conductor has something to say, it sends a message of its own.'],
+              ['How you rule', 'You talk to the Manager. It drafts the message in chat; you say *"send it"*; it goes out as `Dan rules: …`. The Manager never invents a ruling of yours.'],
+              ['Where it is written', 'The Program Interface [ap:O2QNOF] §6b; THE SIDE CHANNEL [ap:RIXJ62], *The labels*. Code: `compose` and `voice` in `scripts/oc_steer.py`. In the Jobs tab: {{messages/steer|Steer}}.'],
+            ],
+            fine: [
+              '- You can also steer one of its workers directly (`--sid ‹id›`). That guides how the worker does its job, never what the job is: scope and contract change only through the Conductor.',
+            ],
+          },
+          {table: {
+            columns: ['The message opens', 'Who is speaking', 'How the Conductor takes it'],
+            rows: [
+              ['`Dan rules: … (relayed by Manager-Session-NNN)`', 'You. The Manager passes your ruling on.', 'As your ruling: authority, which it records.'],
+              ['`Dan writes: …`', 'You, from your own terminal.', 'Your words: information, a question or an answer.'],
+              ['`Manager-Session-NNN writes: …`', 'The Manager, in its own name.', 'A question, information or an answer. Never a new ruling.'],
+              ['`Manager-Session-NNN rules, under [ap:X]: …`', 'The Manager, under a delegation you recorded at that handle.', 'A ruling, within that delegation.'],
+              ['`… (from Manager-Session-NNN via Inbox-NNN, not Dan; …)`', 'The Manager. The inbox agent only carried it.', 'As the Manager\'s own words. {{ib-relay|What each program receives}}'],
+              ['`Inbox-NNN rules, under [ap:9YT8P2]: …`', 'The inbox agent, on a halt that its halt bar clearly answers.', 'A ruling under your standing permission. You or the Manager may override it.'],
+              ['`Question from worker on [ap:S] (not Dan).`', 'One of its own workers, asking.', 'It answers at once, in chat.'],
+              ['`Seat allocator writes: 🎛️ ALLOCATOR · …`', 'Your seat allocator.', 'Not a Brief: a line it obeys from its next start. {{al-obeys|How programs obey}}'],
+            ],
+          }},
+          {
+            id: 'cd-r-followup', cat: 'cd-quick', name: '↪ A follow-up', tag: 'your next request to a quick program',
+            in: 'You ask more of a quick program that already exists. It continues that program; it does not start a new one.',
+            lives: 'The Manager writes `↪ Follow-up · ‹what›` under the job, your words verbatim, then steers the Conductor: `follow-up [ap:F]: ‹your words›`. The Conductor takes it once and runs it as a new leg.',
+            back: '**You** ask; the Manager writes it down and delivers it; the Conductor runs it.',
+            brief: [
+              {title: 'Written down first', lines: [
+                'The note under the job is the request\'s identity from then on. It holds your words whether or not a Conductor is awake to hear them: the message is only the bell.',
+              ]},
+              {title: 'Running, halted or done', lines: [
+                '- **Running:** the Conductor reads it at its next step. It waits behind the piece now in progress: one primary worker at a time.',
+                '- **Done:** it reopens the program. If no Conductor is live, the Manager starts a successor, with your words as its authority.',
+                '- **Halted:** it waits behind the open question, unless your words answer it. The Manager shows you the question too.',
+              ]},
+              {title: 'Taken once', lines: [
+                'The Conductor records `⚖️ DECISION · follow-up · on [ap:F] · Dan via ‹Manager›`, quoting you: that is your word on scope and writes. A follow-up that a DECISION already cites is never taken twice, however often it arrives.',
+              ]},
+            ],
+            fields: [
+              ['Not a second job, not a promotion', 'A request you make of a program is a follow-up. A request you did not make of it is a new job, however close its subject.'],
+              ['A sealed program', 'A [[seal|sealed]] program takes none until you reopen it: 🔓 Unseal in the App, or `oc.sh seal "[ap:ROOT]" --reopen`.'],
+              ['Not the Follow-up of the Jobs tab', 'There, a follow-up is one more message to an idle agent (`oc.sh seat resume`). That is a tool a Conductor may use to run your request. {{jobs/follow-up|Follow-up}} · {{cd-next|The next worker}}'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups: Dan\'s next request*.'],
+            ],
+            fine: [
+              '- A full program has no follow-up notes. More work for it is a new Brief or a steer, and a Manager-started successor when no Conductor is live. {{cd-continue/cd-c-manager|The Manager starts a successor}}',
+              '- When a follow-up changes what the program is for, the Manager rewrites the Purpose on its 📇 Card.',
+            ],
+          },
+          {group: 'From it, to the Manager and to you', cat: 'cd-both'},
+          {
+            id: 'cd-r-asks', cat: 'cd-both', name: '🙋 It asks the Manager', cmd: 'oc.sh steer --manager --asks --file …',
+            in: 'A Conductor that is unsure asks instead of [[HALT|halting]], and keeps working on whatever does not depend on the answer.',
+            lives: 'A message, not a call that waits: the question and its own recommendation, at most 1,500 characters. The answer comes back as a steer.',
+            back: '**The Conductor** asks; the Manager answers, or brings the question to you.',
+            brief: [
+              {title: 'Why a message, and not a question that waits', lines: [
+                'The answer may need you, and that can take a while. So the Conductor does not hold its turn open. It gets a delivery confirmation, carries on with the rest, and is woken by the steer that brings the answer.',
+              ]},
+              {title: 'What the Manager may answer', lines: [
+                'Anything your launch words or a standing delegation already cover. A decision that is new and yours it never invents: it tells the Conductor to carry on with the rest, and brings you the question, drafted for your *"send it"*.',
+              ]},
+              {title: 'And if nobody answers', lines: [
+                'A quick program\'s Conductor with nothing else to do sets a 30-minute timer and ends its turn. No answer by then, or an answer that keeps the question for you: it halts, with the one question and its recommendation. It never sends the question twice.',
+              ]},
+            ],
+            fields: [
+              ['Where the question goes', 'To the Manager on duty. While the [[inbox agent]] covers, to the inbox, which batches it for the Manager. {{ib-reaches|What reaches it}}'],
+              ['What is not a question', 'A write the job already grants. And a small worry: the Conductor just says it in its messages and its record, where the boom reads it, and you or the Manager may answer by steer.'],
+              ['A halt', 'The last resort. In a full program only the piece that needs the answer stops, and the rest goes on.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], step 5; INIT [ap:QE4RXD] §3; THE SIDE CHANNEL [ap:RIXJ62], which owns the 1,500 characters. The 30 minutes are the quick page\'s. In the Jobs tab: {{messages/steer-manager|An agent asks the Manager}}.'],
+            ],
+          },
+          {
+            id: 'cd-r-worker', cat: 'cd-both', small: true, name: '💬 A worker asks it', cmd: 'oc.sh ask "[ap:ROOT]" --max 540 --when-idle 300',
+            in: 'A worker with a question for its Conductor asks, and waits for the answer.',
+            lives: 'It arrives as `Question from worker on [ap:S] (not Dan).`, only between the Conductor\'s turns, never into one. The Conductor answers at once, in chat, in a few sentences.',
+            back: '**A worker** asks; the Conductor answers.',
+            fields: [
+              ['An answer that changes the contract', 'Is a ruling: the Conductor records it like any other.'],
+              ['A question only you can answer', 'The Conductor tells the worker to carry on with the rest, and asks the Manager itself.'],
+              ['Where it is written', 'The Program Interface [ap:O2QNOF] §6c; ⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*. In the Jobs tab: {{questions/ask|Ask}}.'],
+            ],
+          },
+        ],
+      },
+      {
+        id: 'cd-prompts',
+        title: 'Who writes the prompts',
+        sub: 'the reading pass and its forks',
+        lead: [
+          '**A worker starts with almost nothing: one prompt. Who writes that prompt is one of the Conductor\'s most important choices.** There are three possible writers: the Conductor itself, the Manager, or a **prompt author**, an agent whose whole job is to read what the worker would have read and write its prompt.',
+          'A prompt author does not start cold each time. The heavy reading is done **once**, by a reading pass called a [[pre-pass]], which then stops. Each new prompt is written by a fresh **fork** of that finished reading: a copy that already holds the background and is told, by a note of its own, exactly whose prompt to write.',
+        ],
+        cards: [
+          {cat: 'cd-both', title: '1 · The pre-pass reads once', lines: [
+            'A session reads the background (what the program is for, the manuals, the Project Map\'s rules and gotchas, the list of code topics), says what it read, and stops. It writes no prompt.',
+          ]},
+          {cat: 'cd-both', title: '2 · A fork writes one prompt', lines: [
+            'For each worker, the Conductor forks the finished reading into a new session and gives it a note: whose prompt, for which agent, and what is new since. The fork writes the worker\'s whole prompt.',
+          ]},
+          {cat: 'cd-both', title: '3 · The Conductor checks, then starts', lines: [
+            'It reads the prompt (purpose, gotchas, contract, test plan, writes), fixes a small slip, and starts the worker on it. The worker runs light: its prompt, and little else.',
+          ]},
+        ],
+        items: [
+          {group: 'The three writers', cat: 'cd-both'},
+          {table: {
+            columns: ['Who writes it', 'When', 'What the worker gets'],
+            rows: [
+              ['**A prompt author**, the default', 'Whenever choosing the right material is real work: the worker would miss something important without reconnaissance.', 'A whole prompt, from an agent that read what the worker would have read. It carries the two things a light worker loses first: the purpose and the gotchas.'],
+              ['**The Conductor**', 'A narrow job whose prompt is obviously sound without reconnaissance. Also when it resumes a worker that already knows the ground.', 'A prompt the Conductor writes, carrying what a full assignment would have, earlier results included.'],
+              ['**The Manager**', 'It already wrote the worker\'s prompt as an Anchor Point of its own, and named it in the Brief. In a quick program, the job note itself is the first prompt.', 'That prompt, by handle, with whatever has changed since.'],
+            ],
+          }},
+          {note: '**Your rule for skipping the author:** *"If it\'s truly something where the prompt can obviously be written by a smart frontier model without doing a bunch of reconnaissance ahead of time that consumes tokens, then the Conductor should just write the prompt, or the manager can even pass through the prompt."* It is quoted in the Universal Brief Template [ap:CDRDBM] §2.'},
+          {group: 'The pre-pass', sub: 'the reading, done once', cat: 'cd-both'},
+          {
+            id: 'cd-p-prepass', cat: 'cd-both', name: 'The pre-pass', cmd: 'oc_seat.sh dispatch --lead --pre-pass',
+            in: 'One session does the heavy background reading, writes down what it read, and stops. It never writes a prompt.',
+            lives: 'Its own prompt is a small reading assignment in its socket, written by the Conductor. A script starts it with a fixed message: read the standing worker instructions, then your socket; plan your reading, then read.',
+            back: '**The Conductor** writes its reading assignment; a script starts it.',
+            brief: [
+              {title: 'Why read once', lines: [
+                'Reading is the expensive part of writing a good prompt. Done once and then copied, it lets every prompt author start warm: it holds the background already, and spends its effort on this one worker\'s prompt.',
+              ]},
+              {title: 'What it reads, and how that is chosen', lines: [
+                'The Conductor chooses the reading and who it will serve together: the program\'s purpose and strategy, its contracts, the manuals its forks will write by, the Project Map with its rules and gotchas, the documentation, the list of code topics.',
+                '**The rule that decides:** a pre-pass holds only what its forks\' targets may see. *"Don\'t use a pre-pass if it already has, in what it\'s loaded up, material that should not be available to the target worker."* Telling the author not to pass it on is not enough: *"We don\'t even want the author of the prompt to have that material in mind."* So an auditor\'s prompt author is forked from a clean pre-pass, made before any results existed.',
+              ]},
+              {title: 'Its own prompt, in two parts', lines: [
+                '**The fixed part,** from the script: who it is, that nothing comes before this message, and to read the standing worker instructions and then its socket.',
+                '**The written part,** in its socket, from the Conductor: a short assignment naming what to read, that it is a pre-pass which will be forked, which jobs its forks will do, and that it writes no prompt itself.',
+              ]},
+            ],
+            runLabel: 'The fixed message a pre-pass receives',
+            run: [
+              'You are a LEAD SEAT (session ‹id›) in program [ap:ROOT], started fresh: there is no seat base, so nothing comes before this message; your role and your instructions are in your socket.',
+              'Read [ap:6EKDRI], then read [ap:PREPASS] and follow it exactly.',
+              '# [ap:6EKDRI] is the Primary Worker Clause: the standing instructions every program worker reads',
+              '# then one more paragraph, PLAN, THEN READ: write your reading list first, with a reason for each read, then make every read in one go',
+            ],
+            fields: [
+              ['How many', 'One pre-pass may serve several units and several kinds of fork (prompt authors, a consolidator, a planner) when they share the background. A different model, different background, or material a target may not see: a new one. Which pre-pass each fork uses is the Conductor\'s judgment, every time.'],
+              ['Its model', 'A fork keeps its pre-pass\'s model, and may change thinking level. The worker it writes for need not share that model: one Opus author can write one prompt for workers on Opus, Fable and Astra alike.'],
+              ['Adding to it', 'New background that a later job needs is added on purpose (`oc_seat.sh resume ‹id› --extend`), or a new pre-pass is made. Results are never added to it: each fork reads them as that job\'s own reading.'],
+              ['Where it is written', 'SEATS [ap:H7FOFB] §4c; PRE-PASS AND FORKS [ap:EVN89Y]; the Universal Brief Template [ap:CDRDBM] §1. Code: `dispatch_prompt` and `PLAN_THEN_READ` in `scripts/oc_seat.py`.'],
+            ],
+            fine: [
+              '- A pre-pass is an ordinary lead seat whose role is reconnaissance, on the cast agent of the roles it serves. It is not a quick worker, and not a copy of the Manager.',
+              '- A pre-pass cannot be sent more work by mistake: `resume` refuses it unless `--extend` says the extension is on purpose.',
+              '- The Conductor waits for it to finish before it forks it, and leaves room in it for one job\'s reading.',
+            ],
+          },
+          {
+            id: 'cd-p-fork', cat: 'cd-both', name: 'A fork of it: the prompt author', toc: 'The prompt author', cmd: 'oc_seat.sh fork --base ‹pre-pass id› --socket "[ap:AUTHOR]"',
+            in: 'A fresh copy of the finished reading, given one job by a note of its own: write this worker\'s whole prompt.',
+            lives: 'It inherits the pre-pass\'s whole conversation, tool results included. Its one new message says: all of that is already read, and its task is not yours; your job is the note of your own socket. The note is included in the message.',
+            back: '**The Conductor** writes the note and forks; a prompt author writes the prompt.',
+            brief: [
+              {title: 'What the fork is told', lines: [
+                'The Conductor\'s note says exactly whose prompt to write, for which agent, what work that worker is to do, and what the fork must catch up on first: the latest results, and any ruling since. The reading it inherited is orientation; the note is the leading edge.',
+              ]},
+              {title: 'What it writes', lines: [
+                'The worker\'s whole prompt, into the worker\'s socket: the purpose and your definition of done, the gotchas that bear on this job, the contract by handle, a checked starting map for code, the test plan, what the worker may write, and where its result goes. Then it reports in its own socket: what it read, and what the Conductor must settle before it starts the worker.',
+              ]},
+              {title: 'What it never does', lines: [
+                'The worker\'s job. It writes no code plan and judges nothing in advance. It never steers, rules or starts the worker: the Conductor does that.',
+              ]},
+            ],
+            runLabel: 'The message a fork receives, after the pre-pass\'s whole conversation',
+            run: [
+              'You are a FORK (session ‹id›) of ‹pre-pass id› in program [ap:ROOT]. Everything above this message is ‹pre-pass id›\'s conversation: its reading and its work, carried into this session. Treat it as already read, and do not continue the base\'s own task. The base\'s socket [ap:PREPASS] is not yours to write. Your job is the note of [ap:AUTHOR]: read it in full now and follow it exactly.',
+              '--- your socket\'s note, as of your start ---',
+              '‹the Conductor\'s assignment: whose prompt, for which agent, the latest results, the rulings since›',
+              '--- end of your socket\'s note ---',
+              'Read it again only if you have reason to think it has changed.',
+              'It is your assignment and your authority, and it says where your report goes.',
+              '# then PLAN, THEN READ, as for the pre-pass',
+            ],
+            fields: [
+              ['A new fork for each job', 'Every new prompt forks the pre-pass afresh, never the previous author: each starts from the clean reading, not from another job\'s work. Only finishing or correcting the same prompt resumes the same fork.'],
+              ['The Conductor\'s check', 'Before it starts the worker it reads the prompt: purpose, definition of done, gotchas, contract and writes, test plan, read restrictions, the starting map, the output asked for. A small slip it fixes itself; a real gap goes back to that fork.'],
+              ['A cheaper worker', 'Before a worker on a cheaper model than the author (always before DeepSeek), one fresh session on the worker\'s own model reads the prompt and says what it would have to guess, and the author amends it. That is a [[readiness reading]].'],
+              ['Where it is written', 'The prompt-author guidance [ap:24DKOF]; SEATS [ap:H7FOFB] §4c; the author\'s manual [ap:IULRU4]. Code: `fork_claude_prompt` in `scripts/oc_seat.py`.'],
+            ],
+            fine: [
+              '- The two traps the guidance names: a prompt that is an assignment form in prose (every handle, every clause, the Project Map "for reference"), and an author that does the job.',
+              '- The Conductor hands these workers no Project Map, SkyView or master specification: the author decides what reaches them, and an implementer gets the purpose distilled.',
+            ],
+          },
+          {group: 'In each mode', sub: 'the same idea, with different paperwork', cat: 'cd-both'},
+          {
+            id: 'cd-p-full', cat: 'cd-full', name: 'In a full program: the worker\'s full assignment', toc: 'Full: the full assignment',
+            in: 'The Conductor first composes everything the worker is owed, then hands that to the author as the thing to turn into a prompt.',
+            lives: 'The worker\'s complete assignment (contract, inputs, permitted history, writes, the bar, forbidden reads, the test plan) goes into the author\'s socket as `prompt_for`, never into the worker\'s note. With it: the current running record, and any new rulings.',
+            back: '**The Conductor** composes it; a prompt author turns it into the prompt.',
+            fields: [
+              ['Two records', 'What the worker was owed, and what it was told. Neither changes the program\'s gates or grants.'],
+              ['Its history', 'Without a consolidator, every earlier result reaches the author. Once results multiply (about three or more: the template\'s figure), a [[consolidator]] keeps one running record, and the author reads that.'],
+              ['Where it is written', 'The prompt-author guidance [ap:24DKOF], *Each assignment*; the Universal Brief Template [ap:CDRDBM] §2 and §6.'],
+            ],
+          },
+          {
+            id: 'cd-p-quick', cat: 'cd-quick', name: 'In a quick program: the boom-fed author', toc: 'Quick: the boom-fed author',
+            in: 'The job note is the first prompt. For a later worker, a fork of the program\'s one small reading pass writes the prompt.',
+            lives: 'One pre-pass per program reads only what stays true from one piece to the next. Each author fork is given the request, the latest leg and the rulings since, and may ask the [[boom]] about older history.',
+            back: '**The Conductor** starts both; a prompt author writes the prompt.',
+            brief: [
+              {title: 'What the quick pre-pass reads', lines: [
+                'Only what cannot go stale between legs: the job, above its Result; the SkyView, if the job names one; the parts of the author\'s manual its forks write by; each Project Map at its levels, with its rules and gotchas; for code, the list of topics, by name and description only.',
+                'No later leg, no Result, no code, no boom answer: those change, and each fork reads them live.',
+              ]},
+              {title: 'What a fork is given', lines: [
+                'Plain prose, not a full program\'s forms: your request verbatim, with its handle; the worker\'s own note and its agent; the latest leg (its prompt and its Result) and every ruling since; the test plan; what the leg may write.',
+              ]},
+              {title: 'The boom, by the author\'s judgment', lines: [
+                '- **No boom** when its inputs say it all: a direct follow-on, a program of two or three legs.',
+                '- **The standing account** for the story of a long program.',
+                '- **A question** when the request reaches past the latest leg: about 12 to 25 minutes, by the page\'s own figure.',
+                'A quick program has no consolidator: the boom stands in for one.',
+              ]},
+            ],
+            fields: [
+              ['The first worker', 'On the fresh and fork routes the job note is its prompt, and it is already running when the Conductor reads in. On the scouted route the Conductor prepares it: its own findings added to the job, or a prompt author\'s instructions appended.'],
+              ['Every leg\'s prompt opens', '`Prompt by Conductor -NNN for [ap:‹request›]`, or `Prompt by [ap:‹author socket›] for [ap:‹request›]`: who wrote it, and for which request.'],
+              ['When the Conductor writes it itself', 'When it resumes the worker that already knows the ground, and for a narrow request whose prompt is obviously sound. {{cd-next|The next worker}}'],
+              ['Where it is written', 'BOOM-FED AUTHOR [ap:A1WY8J]; ⚡ QUICK PROGRAM [ap:XUWU84], *Support* and *The next worker*.'],
+            ],
+            fine: [
+              '- The quick pre-pass runs on a cast agent (`opus55-xhigh` on the page), never a `quick-` one, and lands below about 0.3 of its window, so that its forks have room.',
+              '- An author never pastes a boom answer in as the prompt: it cites the records the answer led it to.',
+            ],
+          },
+          {
+            id: 'cd-p-spec', cat: 'cd-full', small: true, name: 'A spec author',
+            in: 'Optional. Brought in when a contract must be agreed before code, or the work breaks into pieces whose edges need defining.',
+            lives: 'Without one, the prompt author plays its part: the prompt is the contract. With one, it writes a [[spec]], which is reviewed and locked before code.',
+            back: '**The Conductor** decides, as the work unfolds; a spec author writes it.',
+            fields: [
+              ['Is it a fork of the pre-pass?', 'Not usually. A spec author is a worker, and its own prompt is written like any other worker\'s. The one that is itself a fork of the pre-pass is the series author of a relay series, which keeps one job for a whole unit: outside this tab.'],
+              ['Your words on it', '*"Many, many programs don\'t have specifications; they\'re just prompts explaining what you want to get done… and that\'s okay."*'],
+              ['Where it is written', 'The Universal Brief Template [ap:CDRDBM] §3; SEATS [ap:H7FOFB] §4c for the series author.'],
+            ],
+          },
+        ],
+      },
+      {
+        id: 'cd-next',
+        title: 'The next worker',
+        sub: 'the same one, or a fresh one',
+        lead: [
+          '**A quick program runs one main worker at a time, but as many in turn as the job needs.** More work arrives in two ways: your [[follow-up request|follow-up]], or a worker that finishes a clean piece and says there is more. Either way the Conductor makes a new note for the piece, then chooses who does it.',
+          '**The same worker, if it has room; otherwise a fresh one.** A worker that is full is never pushed. And a second worker never makes the program a full one.',
+        ],
+        cards: [
+          {cat: 'cd-quick', title: 'The same worker, resumed', lines: [
+            'When the work is on its ground and a check shows it has room. The Conductor writes the new piece\'s prompt itself and sends it into the same conversation. No warm-up, and nothing read twice.',
+          ]},
+          {cat: 'cd-quick', title: 'A fresh worker', lines: [
+            'When the old one is at its target or gone, or the work is not on its ground. A prompt author writes its prompt, or the Conductor does for a narrow piece. It starts knowing only that prompt.',
+          ]},
+          {cat: 'cd-both', title: 'One note per piece', lines: [
+            'Each piece of work has a note of its own, with its own prompt and its own Result. One note per piece does not mean one conversation per piece: the same worker can serve several.',
+          ]},
+        ],
+        items: [
+          {group: 'One piece to the next', sub: 'what the Conductor does, in order', cat: 'cd-quick'},
+          {code: [
+            '# 1 · more work arrives: your follow-up, or a Result that says "continues"',
+            '# 2 · a new note for the piece, beside the job, under the program\'s root',
+            '⚖️ DISPATCHED · RESULT · ‹job› · Leg 2 · ‹agent›',
+            '# 3 · is the work on the current worker\'s ground? then check its room; this sends nothing',
+            'oc_seat.sh resume ‹worker id› --socket "[ap:LEG]" --check-only',
+            '# a real reading: 43% used, against a landing target of 70%',
+            '🧮 ses_… · seat · quick-sol62-fast-max|openai/gpt-6.2-sol-fast · context 374,498 / 872,000 tokens = 43% (land_by 70%)',
+            '# exit 0, room: the Conductor writes the piece\'s prompt and resumes that same conversation',
+            'oc_seat.sh resume ‹worker id› --socket "[ap:LEG]" --no-wait',
+            '# exit 3, at or past its target: a fresh worker instead, its prompt written by a boom-fed author',
+            'oc_seat.sh quick --agent ‹worker agent› --socket "[ap:LEG]" --program "[ap:ROOT]" --row CODE --no-wait',
+            '# 4 · either way, it waits in the background by the worker\'s id, with its turn ended',
+            'oc_seat.sh wait ‹worker id› --max 3000',
+          ]},
+          {group: 'Choosing who does it', cat: 'cd-quick'},
+          {
+            id: 'cd-n-resume', cat: 'cd-quick', name: 'Resume the same worker', toc: 'The same worker', cmd: 'oc_seat.sh resume ‹id› --socket "[ap:LEG]"',
+            in: 'The worker that did the last piece does the next one, in its own conversation, keeping everything it read and did.',
+            lives: 'Two conditions: the work is on its ground (the Conductor\'s judgment), and `--check-only` exits 0 (its room, against its own landing target). Then the Conductor writes the piece\'s prompt and resumes it there.',
+            back: '**The Conductor** judges and writes the prompt; a script checks the room and sends.',
+            brief: [
+              {title: 'Why this comes first', lines: [
+                'The worker already holds the ground: the code it read, what it changed, and why. A short prompt is enough, and nothing is read twice.',
+              ]},
+              {title: 'The prompt it writes', lines: [
+                'Complete by reference, so that a fresh worker could take it over if this one cannot: your request verbatim, with its handle; *your previous leg\'s prompt still binds where unchanged*; every ruling or answer since, by handle; and where the Result goes.',
+              ]},
+              {title: 'The message the worker gets', lines: [
+                'Fixed words from the script, pointing at the new note: *"FOLLOW-UP from your conductor … Your earlier work is above; the socket named here is this run\'s instruction. First … check your context with context_status. Then read your current socket … and follow it."* So the worker checks its own room too, before it begins.',
+              ]},
+            ],
+            fields: [
+              ['What the check measures', 'That worker\'s conversation, not the Conductor\'s: the size of its last completed call, against its model\'s landing target. {{cd-context/cd-x-targets|The targets}}'],
+              ['Exit 0 is not a promise', 'It is a look before the send, not a guarantee. The worker checks again itself, and may still decline. {{cd-next/cd-n-declines|It declines}}'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *The next worker*, step 1. Code: `cmd_resume`, `cmd_resume_claude` and `follow_up_prompt` in `scripts/oc_seat.py`. The worker\'s side: FOLLOW-UP ON AN EXISTING SEAT [ap:BQP053]. In the Jobs tab: {{jobs/follow-up|Follow-up}}.'],
+            ],
+            fine: [
+              '- A busy worker is refused: a follow-up goes only to an idle one.',
+              '- `--force` sends past the target. The quick procedure never tells the Conductor to use it.',
+              '- On OpenCode the refusal reads *"Fork a fresh seat with the continuation as its task"*. In a quick program that means: start the right replacement. It never means a copy of the full worker.',
+            ],
+          },
+          {
+            id: 'cd-n-fresh', cat: 'cd-quick', name: 'A fresh worker', cmd: 'oc_seat.sh quick --agent ‹agent› --socket "[ap:LEG]" --program "[ap:ROOT]"',
+            in: 'A new conversation takes the next piece, knowing only what its prompt tells it.',
+            lives: 'By default its prompt is written by a [[boom-fed author]]: a fork of the program\'s one small reading pass. For a narrow piece whose prompt is obviously sound, the Conductor writes it.',
+            back: '**A prompt author**, or the Conductor, writes the prompt; the Conductor starts the worker.',
+            brief: [
+              {title: 'When', lines: [
+                'The old worker is at or past its target (the check exits 3). Its conversation is gone. Or the next piece is not on its ground.',
+              ]},
+              {title: 'What the new worker receives', lines: [
+                'One fixed message: *"You are a QUICK WORKER … Your socket is ‹leg›: its note is your prompt. Read it in full and follow it"*, and the program\'s Project Maps to render before it acts. Nothing of the old worker\'s conversation, and nothing of the author\'s.',
+              ]},
+            ],
+            fields: [
+              ['The author', 'Reads the latest leg and the rulings since, and may ask the boom about older history. {{cd-prompts/cd-p-quick|The boom-fed author}}'],
+              ['Still one at a time', 'A new session is not a new program, and not a second job. It never runs beside the old worker.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]: *The next worker*, steps 2 and 3, and step 3 of *For the Conductor* (start a worker). Code: `quick_prompt` in `scripts/oc_seat.py`.'],
+            ],
+            fine: [
+              '- If the reading pass cannot start (the Claude quota, or the limit on Claude seats), the Conductor writes that piece\'s prompt itself this once, as fully as an author would, and says so in its record.',
+            ],
+          },
+          {group: 'When a worker fills up', sub: 'three different things; the work stays in place', cat: 'cd-limit'},
+          {table: {
+            columns: ['What happened', 'What the worker leaves', 'What the Conductor does next'],
+            rows: [
+              ['**It reached its target with a clean piece done, and more to do.**', 'A `## Result` in its note, marked `continues`: what is done, what is left, the exact next step.', 'A new note for the rest. The same worker only if it still has room; usually a fresh one.'],
+              ['**It was interrupted in the middle of a piece.**', '`## PARTIAL` in that same note: what landed, what is uncommitted, where exactly it stopped.', 'No new note. The same piece is finished in the same note: by the same worker if it can continue, else by a replacement.'],
+              ['**It was handed a piece, and has no room even to make useful progress.**', 'One line in the note: `⛔ Context used up: no room for useful progress plus landing (‹N›%, target ‹T›%). Start a fresh worker on this socket.`', 'A fresh worker takes that same note. The prompt and every Result stay as they are; an author appends a supplement beneath, if the prompt\'s references will not serve a newcomer.'],
+            ],
+          }},
+          {note: '**Stopping at the target with work left is a good outcome, never a failure.** Your words: *"The Conductor should allow, and let the implementers know, that partials are totally okay."* A worker never cuts scope to finish: it commits what it has, and writes what is done, what is left and the exact next step.'},
+          {
+            id: 'cd-n-declines', cat: 'cd-quick', small: true, name: 'It declines: no room',
+            in: 'A resumed worker that finds no room says so in the note it was handed, and stops. Nothing is lost.',
+            lives: 'It declines only when there is no room for useful progress and landing, never because it cannot finish the whole piece. Then it writes the one line: `⛔ Context used up: …`.',
+            back: '**The worker**, from its own reading of `context_status`.',
+            fields: [
+              ['Where it is written', 'FOLLOW-UP ON AN EXISTING SEAT [ap:BQP053] §1; ⚡ QUICK PROGRAM [ap:XUWU84], *The next worker*, step 1.'],
+            ],
+          },
+          {group: 'In a full program', sub: 'the same choice, and three more', cat: 'cd-full'},
+          {text: [
+            'Between pieces, the next prompt gets its history in one of five ways, and the Conductor chooses each time: the same worker, resumed with a short prompt; a fresh author fork of the same pre-pass, given every earlier result; a fresh pre-pass, when the old one is full, stale, or holds what the next worker may not see; a fresh worker that reads for itself; or a [[consolidator]] first, once results have multiplied. None is the rule. Your words: *"The Conductor can just decide as it wants, or the manager can decide as it wants."* It is written in the Universal Brief Template [ap:CDRDBM] §5.',
+          ]},
+        ],
+      },
+      {
+        id: 'cd-context',
+        title: 'Context',
+        sub: 'how full, its target, the handoff',
+        lead: [
+          '**Every agent can ask "how full am I?" with one tool, `context_status`, called with no arguments.** It knows who is calling: its model and its role. It answers with a measured size, and that agent\'s own [[context target|target]].',
+          '**A target, not a wall.** Past its target an agent takes on nothing new: it finishes the thing in hand, then lands or [[handoff|hands off]]. So nobody is ever told a percentage in a prompt: every agent looks its own up.',
+        ],
+        cards: [
+          {cat: 'cd-both', title: 'What is measured', lines: [
+            'The size of the conversation as of the agent\'s last completed model call: what that call read. A measurement, never a guess, and never a running total of everything spent.',
+          ]},
+          {cat: 'cd-both', title: 'Three targets, by role', lines: [
+            'A Conductor hands off at its `conductor` target. A Manager hands off at `handoff`. A worker lands at `land_by`. Each is a share of the model\'s real window.',
+          ]},
+          {cat: 'cd-record', title: 'One table holds the numbers', lines: [
+            '`CONTEXT_PROFILES` in `plugins/context-status.ts`, one row per model family. CAST mirrors it. This Help names the table, and never freezes its numbers.',
+          ]},
+        ],
+        items: [
+          {group: 'The tool', cat: 'cd-both'},
+          {
+            id: 'cd-x-status', cat: 'cd-both', name: '`context_status`', toc: 'context_status',
+            in: 'One question, no arguments: how full is my conversation, and where is my own target?',
+            lives: 'It returns the tokens in use, the true window, the share used, the room left, and a verdict against the caller\'s own target, with the model and the role it worked from.',
+            back: '**Every agent** calls it for itself; code works out the answer.',
+            brief: [
+              {title: 'What it measures', lines: [
+                'The last completed model call. On Claude Code: what that call read, cached or not. On OpenCode: the newest finished message\'s total, as OpenCode itself measures it. Either way it is one call\'s size, not the sum of all calls.',
+                'So it is a moment old: a tool result that has only just come back is not in it yet. That is why an agent checks before a large read, not after.',
+              ]},
+              {title: 'How it knows the target', lines: [
+                'From the caller\'s own session: which model it runs on, and what it is (a Conductor, a Manager\'s own conversation, a worker). It matches the model against one table and takes the share for that role.',
+              ]},
+            ],
+            runLabel: 'What it returns on Claude Code (shortened; the reading is an example)',
+            run: [
+              'role: conductor',
+              'profile: {name: "Claude Opus 5.5", conductor: 0.7, handoff: 0.6, land_by: 0.65}',
+              'window_tokens: 1000000',
+              'occupancy_tokens: 420000',
+              'fraction_used: 0.42',
+              'target: {fraction: 0.7, tokens: 700000, crossed: false}',
+              'advice: "OK: below target as of the previous model call; check again before large loads or new work."',
+              'profile_authority: "plugins/context-status.ts via oc_common.context_profile/profile_target"',
+            ],
+            fields: [
+              ['When it is called', 'A Conductor: after every worker returns, and before every new start. A worker: early, after each major step, and before any large read.'],
+              ['If the answer is "unknown"', 'There is no completed call yet. Unknown is never read as zero.'],
+              ['An override, rarely', 'A target stamped on one session at its launch (`--target 0.40`) wins over the table for that session. A program can also record a handoff threshold of its own, by DECISION.'],
+              ['Where it is written', 'CONTEXT REGIME [ap:EZ6JGQ]. Code: `plugins/context-status.ts` on OpenCode; `scripts/claude_context_mcp.py` on Claude Code, which reads the same table through `context_profile` and `profile_target` in `scripts/oc_common.py`.'],
+            ],
+            fine: [
+              '- On Claude Code the tool is `mcp__context__context_status`, and the conversation is never compacted. On OpenCode, compaction near the true limit is a safety net, not a plan.',
+              '- It is bound to the session that calls it, and cannot be pointed at another agent. To read a worker\'s room from outside, a Conductor uses the resume check. {{cd-next/cd-n-resume|Resume the same worker}}',
+            ],
+          },
+          {
+            id: 'cd-x-targets', cat: 'cd-both', name: 'The targets',
+            in: 'How full is "full enough to take on nothing more": a share of the window, set per model and per role.',
+            lives: 'One table, `CONTEXT_PROFILES`. Each model family has a row: `conductor`, `handoff`, `land_by`, and its real window where the catalogue\'s is wrong. The first row that matches wins; the last row is the fallback.',
+            back: '**Code** holds the numbers; you set them, by ruling.',
+            brief: [
+              {title: 'The three, in words', lines: [
+                '- **`conductor`:** where a Conductor hands off. A row that leaves it out gets the larger of 0.70 and its own `handoff`.',
+                '- **`handoff`:** where a Manager\'s own conversation hands off.',
+                '- **`land_by`:** where a worker stops taking on new work and lands: its Result, or a clean stop with the rest named.',
+              ]},
+              {title: 'Today\'s rows, as examples only', lines: [
+                'On the day this was checked: Claude and most models `0.70 · 0.60 · 0.65`; GPT-6 `0.70 · 0.65 · 0.70`, on a window of 872,000 tokens for GPT-6.2; Grok 4 `0.90` for every role, on a window already cut to 500,000.',
+                '**The table is the truth, not this line.** Open it, or CAST, for the current values.',
+              ]},
+            ],
+            fields: [
+              ['Why they differ', 'GPT hands off and lands a little later: the table\'s own note says that its readable-prose rule, not an earlier cutoff, is what keeps its long-context prose readable. Grok runs close to a window that its provider already caps where it is still reliable.'],
+              ['Never in a prompt', 'A worker is never told a percentage. It calls the tool and gets its own.'],
+              ['Where it is written', '`CONTEXT_PROFILES` in `plugins/context-status.ts`: the one machine-readable home, a block of plain data between two `context-profiles` markers. CAST [ap:DDXU5A] mirrors it: the code is changed first. The rule in words: CONTEXT REGIME [ap:EZ6JGQ].'],
+            ],
+          },
+          {group: 'When each one stops', cat: 'cd-both'},
+          {
+            id: 'cd-x-full', cat: 'cd-full', name: 'A full program\'s Conductor', toc: 'Full: the handoff',
+            in: 'At its target it stops opening new work, records where it is, and hands the program to a successor.',
+            lives: 'It finishes recording the current step (going a little over for that is fine), starts no new worker, then follows the Handoff module: the baton, its report, the self-resume script.',
+            back: '**The Conductor**, on its own reading. You can also say "hand off" at any time.',
+            fields: [
+              ['What it records', 'In its state record: the share used, the target it resolved, and where that target came from (the model\'s row, a stamp at launch, the program\'s settings, or you).'],
+              ['If the tool is unavailable', 'It estimates from what it has read, and errs toward handing off early.'],
+              ['Four reasons a session ends', 'Its context target; you say "hand off"; a halt that ends the session; or the final stop, the work done. Only the first two seat a successor.'],
+              ['Where it is written', 'CONTEXT REGIME [ap:EZ6JGQ], *Your budget*; the Handoff module [ap:Q7LJJB]. {{cd-continue/cd-c-self|It seats its own successor}}'],
+            ],
+          },
+          {
+            id: 'cd-x-quick', cat: 'cd-quick', name: 'A quick program\'s Conductor', toc: 'Quick: save and stop',
+            in: 'Its load is small, so this is rare. Told to hand off, it saves the program\'s state, closes its row and stops.',
+            lives: 'It writes [[quick_state|`quick_state`]], runs `oc.sh registry close "[ap:ROOT]" --number N`, and stops. A successor is launched with `--resume`, and starts at step 1 of the quick page.',
+            back: '**The Conductor** saves and stops. Who launches the successor is not settled.',
+            fields: [
+              ['Why rare', 'It reads three notes at its start, and waits in the background while its workers work. Most quick Conductors finish long before their target.'],
+              ['The open point', '{{cd-continue|How it continues}} marks it *Not settled*.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Context*.'],
+            ],
+          },
+          {
+            id: 'cd-x-worker', cat: 'cd-both', small: true, name: 'A worker',
+            in: 'At its landing target it takes on nothing new, finishes the piece in hand and writes its Result, saying what remains.',
+            lives: 'A clean stop is a Result marked `continues`. Only an interruption inside a piece leaves `PARTIAL`.',
+            back: '**The worker**, from its own reading of `context_status`.',
+            fields: [
+              ['Where it is written', 'A worker\'s own standing instructions (for a quick worker, §7 of its `AGENTS.md`). {{cd-next|The next worker}}'],
+            ],
+          },
+          {group: 'What you can see', cat: 'cd-you'},
+          {table: {
+            columns: ['Where', 'What it shows', 'Of whom'],
+            rows: [
+              ['The App: the small pie at the left of a conversation\'s status bar', 'The share of the window used by that session\'s last completed call: green, then orange, then red, with the exact figures on hover.', 'The conversation on screen. The App\'s manual documents it for Managers, for subagents and for ended sessions.'],
+              ['The App: the small gauge on a Manager\'s row and badge', 'Live: a pie in a green ring, "live · 42% context" on hover. Closed: a gray ring, with the last share.', 'Claude Managers. No such gauge is documented on a Conductor\'s or a worker\'s row.'],
+              ['The phone: Context', 'One line per live Claude Manager (its gauge, its percent, current / allowed), then your subscriptions.', 'Managers. The rest of that page is your plans\' quotas, not a conversation\'s window.'],
+              ['A full Conductor\'s state record', 'The share it last recorded, its target, and where the target came from.', 'That Conductor.'],
+              ['`oc_seat.sh resume ‹id› --socket "[ap:S]" --check-only`', 'One line: that session\'s tokens, its window, the share used and its landing target. It sends nothing.', 'Any worker, from outside.'],
+              ['`oc.sh telemetry`', 'Context and time, phase by phase.', 'A program or a session, after the fact.'],
+            ],
+          }},
+          {note: '**Two different things are called "context" in the App.** A conversation\'s context is how full one agent\'s window is: this section. Your subscriptions\' quotas are how much of a plan\'s week is spent: the allocator\'s subject. {{al-reading|The reading}}'},
+        ],
+      },
+      {
+        id: 'cd-shape',
+        title: 'One shape, start to finish',
+        sub: 'an implementation sequence',
+        lead: [
+          '**The simplest full program: you say what to build, in pieces, and the Conductor supplies everything around the builders.** One implementer works at a time. When it stops with work left, the next one carries on. It is called an [[implementation sequence]], and it puts every section of this tab to work.',
+          'You give the [[spine]]: the work you are thinking about. The Conductor adds the support, unasked: a reading pass, prompt authors, helpers, and a consolidator once results multiply. No audit unless you allowed one.',
+        ],
+        items: [
+          {group: 'The sequence', sub: 'an example: the words are the scripts\', the program made up', cat: 'cd-full'},
+          {code: [
+            '# 1 · you say what to build; a forklift writes the program\'s seed and a Brief, and launches Conductor -001',
+            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Seeded program at [ap:ROOT]. Registry session number 001. human_present: false. Brief: [ap:BRIEF]. Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code.',
+            '# 2 · it reads the core, the root, the SkyView and its Brief, accepts the seed, and proceeds at the first step you authorized',
+            '# 3 · a pre-pass reads the background once, says what it read, and stops',
+            'oc_seat.sh dispatch --agent ‹author agent› --lead --pre-pass --socket "[ap:PREPASS]" --program "[ap:ROOT]" --variant ‹level› --no-wait',
+            '# 4 · a fork of it writes implementer 1\'s whole prompt; the Conductor checks it, then starts the implementer',
+            'oc_seat.sh fork --base ‹pre-pass id› --socket "[ap:AUTHOR-1]" --no-wait',
+            'oc_seat.sh quick --agent ‹implementer agent› --socket "[ap:LEG-1]" --program "[ap:ROOT]" --no-wait',
+            '# 5 · the implementer builds in its own worktree and stops at its target with work left:  Leg 1 · continues',
+            '# 6 · a new fork of the same pre-pass, given Leg 1\'s Result, writes the next prompt; implementer 2 carries on:  Leg 2 · continues',
+            '# 7 · once results reach about three, a consolidator keeps one running record, and the next author reads that',
+            '# 8 · the last piece lands:  Leg 3 · done.  An audit runs only if you allowed one',
+            '# 9 · the Conductor writes its report and the program\'s card, closes its row and stops',
+            '# and whenever a Conductor reaches its context target along the way:',
+            'baton  →  Conductor Report  →  oc_self_resume.sh "[ap:ROOT]"  →  Conductor -002:  Resuming from [ap:ROOT]',
+          ]},
+          {group: 'Who is who', sub: 'the spine is yours; the support is the Conductor\'s', cat: 'cd-full'},
+          {table: {
+            columns: ['Piece', 'What it does', 'Who chose it'],
+            rows: [
+              ['**The implementers:** the spine', 'Build, one leg at a time, each in its own git worktree and branch. The Conductor merges the work.', '**You:** what to build, in which pieces, on which models.'],
+              ['**The pre-pass**', 'Reads the background once. Every author starts from it.', '**The Conductor**, unasked.'],
+              ['**Prompt authors**', 'One fork per leg: the implementer\'s whole prompt.', '**The Conductor**, unasked: recommended before every worker.'],
+              ['**Helpers**', 'Legwork for a worker: a sweep, a batch of reads, a test run. Each worker starts its own.', '**The worker.** The model is the current helper choice on CAST.'],
+              ['**A consolidator**', 'One running record once results multiply, so that the next author need not read every Result.', '**The Conductor**, only when results reach about three.'],
+              ['**A test analyst**', 'Reads where the test time went, and rewrites the hot list for the next prompts.', '**The Conductor:** by default above two implementers.'],
+              ['**An audit**', 'An independent check of the finished work.', '**You:** none unless you allowed one.'],
+            ],
+          }},
+          {note: '**A spec-first variant** puts one more piece in front: a spec author writes the contract, it is reviewed and locked, and only then does the first implementer start. It is for work where a contract must be agreed before code. Other shapes are outside this tab.'},
+          {note: '**Where it is written:** the Universal Brief Template [ap:CDRDBM]: *The Pieces block* (a spine, the usual), §4 (implementers; partials are expected), §5 and §6 (history between pieces; the consolidator) and §7 (the test analyst). PRE-PASS AND FORKS [ap:EVN89Y]. The spec-first variant: SPEC-FIRST SINGLE UNIT [ap:J5H71G].'},
+        ],
+      },
+      {
+        id: 'cd-pages',
+        aside: true,
+        title: 'Pages, commands and code',
+        sub: 'where each rule and number lives',
+        items: [
+          {group: 'Pages', cat: 'cd-record'},
+          {list: [
+            ['⚡ QUICK PROGRAM [ap:XUWU84]', 'A quick program\'s whole procedure, for the Manager and the Conductor: the routes, the job, follow-ups, the Conductor\'s six steps, the next worker, promotion, context.'],
+            ['INIT [ap:QE4RXD]', 'What every full program\'s Conductor reads first: the required reads, the kind of start, the steps of a resume.'],
+            ['The Handoff module [ap:Q7LJJB]', 'How a full Conductor\'s session ends: the baton, its report, seating its successor, the one sentence to paste.'],
+            ['The ConductorState schema [ap:U0PDIS]', 'A full program\'s state record: what it holds, and when it is updated.'],
+            ['The Program Interface [ap:O2QNOF]', 'The contract between the Manager and a Conductor: the registry (§6), Briefs (§6b), steers to workers and workers\' questions (§6c).'],
+            ['CONTEXT REGIME [ap:EZ6JGQ]', 'The context rules: `context_status`, the targets by role, when a Conductor hands off.'],
+            ['The Universal Brief Template [ap:CDRDBM]', 'The program as pieces: quick or full, the spine and the support, prompt authors, implementers and partials, the consolidator.'],
+            ['SEATS [ap:H7FOFB] §4c · PRE-PASS AND FORKS [ap:EVN89Y]', 'The pre-pass and its forks: what it reads, how it is chosen, the commands.'],
+            ['The prompt-author guidance [ap:24DKOF] · BOOM-FED AUTHOR [ap:A1WY8J]', 'How a Conductor commissions a prompt and checks it, in a full program and in a quick one.'],
+            ['FOLLOW-UP ON AN EXISTING SEAT [ap:BQP053]', 'A resumed worker\'s side: check the room, read the new note, report there.'],
+            ['THE SIDE CHANNEL [ap:RIXJ62]', 'Steers and asks: the sender labels, who may reach whom, where each is recorded.'],
+            ['MANAGING PROGRAMS FROM HERE [ap:8Z49BK]', 'The Manager\'s side: launching, the status table, Briefs, answering a Conductor.'],
+            ['CAST [ap:DDXU5A]', 'Every registered agent and its model: the default seats, the helper choice, and the mirror of the context targets.'],
+          ]},
+          {group: 'Commands', cat: 'cd-code'},
+          {table: {
+            columns: ['Command', 'What it does', 'Who runs it'],
+            rows: [
+              ['`oc.sh quick …`', 'Makes a quick program (its root, card and job) and starts its Conductor; on the fresh and fork routes, its first worker too.', 'The Manager, usually through a forklift'],
+              ['`oc.sh launch "[ap:ROOT]" --seeded | --resume …`', 'Starts a Conductor on an existing root: reserves the row, creates the session, sends the start message, binds its id.', 'The Manager'],
+              ['`oc_self_resume.sh "[ap:ROOT]"`', 'The same launch, by the outgoing Conductor, for its own successor.', 'The Conductor'],
+              ['`oc.sh registry activate | close | read "[ap:ROOT]" --number N`', 'A Conductor acknowledges its row, closes it at a stop, or reads one row.', 'The Conductor'],
+              ['`oc_seat.sh quick | dispatch | fork | resume | wait | info`', 'Start a quick worker, a program worker or a pre-pass; fork a pre-pass; resume an idle worker; wait on a session; look at one.', 'The Conductor'],
+              ['`oc.sh steer "[ap:ROOT]" --rules | --asks --file F`', 'A message into the Conductor\'s conversation.', 'The Manager'],
+              ['`oc.sh steer --manager --asks --file F`', 'A question to the Manager on duty.', 'The Conductor; a worker'],
+              ['`oc.sh ask "[ap:ROOT]" --max 540 --when-idle 300`', 'A worker\'s question to its Conductor, which waits for the answer.', 'A worker'],
+              ['`oc.sh card "[ap:ROOT]" --result "…"`', 'Writes the Result and Owed on the program\'s 📇 Card, at a done or halted stop.', 'The Conductor'],
+              ['`context_status`', 'How full the caller is, and its own target. A tool, not a command.', 'Every agent'],
+            ],
+          }},
+          {group: 'Where each number lives', sub: 'this Help names the owner; it is never the owner', cat: 'cd-record'},
+          {table: {
+            columns: ['The number or default', 'Its owner'],
+            rows: [
+              ['Context targets by model and role, and each model\'s real window', '`CONTEXT_PROFILES` in `plugins/context-status.ts`; mirrored on CAST [ap:DDXU5A].'],
+              ['Which model a Conductor, a worker, a prompt author or a helper runs on by default', 'CAST [ap:DDXU5A]. A quick launch\'s own fallbacks: ⚡ QUICK PROGRAM [ap:XUWU84], *For the Manager*, and `scripts/oc_quick.py`.'],
+              ['A consolidator at about three results; a test analyst above two implementers', 'The Universal Brief Template [ap:CDRDBM]: *The Pieces block*, §6 and §7.'],
+              ['A question to a Manager: at most 1,500 characters', 'THE SIDE CHANNEL [ap:RIXJ62], *Who may reach whom*.'],
+              ['A quick Conductor\'s 30-minute timer while it waits for an answer', '⚡ QUICK PROGRAM [ap:XUWU84], step 5.'],
+              ['A worker\'s question: `--max 540 --when-idle 300`', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; the Program Interface [ap:O2QNOF] §6c.'],
+              ['Waits: `--max 540` in the foreground, `--max 3000` in the background', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; SEATS [ap:H7FOFB] §7.'],
+              ['About 200K tokens for a full Conductor\'s start-up reads', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*, step 5: an estimate, not a limit.'],
+              ['A quick pre-pass lands below about 0.3 of its window; a question to the boom takes about 12 to 25 minutes', 'BOOM-FED AUTHOR [ap:A1WY8J] §1 and §2.'],
+            ],
+          }},
+          {group: 'Code', cat: 'cd-code'},
+          {list: [
+            ['`scripts/oc_launch.py`', '`run` (a launch, a resume, a self-resume); `compose_ignition`, `compose_quick_ignition` and `_ignition_stamp` (the start message).'],
+            ['`scripts/oc_common.py`', '`quick_policy` (the one deciding field); `context_profiles`, `context_profile`, `profile_target` and `context_role` (the targets, read from the plugin\'s table).'],
+            ['`scripts/oc_quick.py`', 'A quick program\'s birth: its root note (`root_note_text`), its job and its launch.'],
+            ['`scripts/oc_self_resume.sh`', 'The wrapper a Conductor runs to seat its successor.'],
+            ['`scripts/oc_seat.py`', '`dispatch_prompt` (a fresh seat, and a pre-pass), `fork_claude_prompt` (a fork of a pre-pass), `quick_prompt` (a quick worker), `follow_up_prompt`, `cmd_resume` and `cmd_resume_claude` (the resume, and its check of the room).'],
+            ['`scripts/oc_steer.py`', '`compose` and `voice` (the labels); `run_manager` (a question to the Manager).'],
+            ['`plugins/context-status.ts` · `scripts/claude_context_mcp.py`', 'The `context_status` tool on OpenCode and on Claude Code, and the one table of targets.'],
+            ['`scripts/claude_headless/seat_prompt.py`', '`NATIVE_CONDUCTOR_RUNTIME`: what a Claude Conductor is told about its harness, the same in both modes.'],
+            ['`agents/agent/conductor.md`', 'An OpenCode Conductor\'s standing instructions.'],
+          ]},
+        ],
+      },
+    ],
+  }, {
     id: 'glossary',
     title: 'Glossary',
     intro: 'Every internal word the entries use. A dotted underline anywhere in Help is one of these: point at it, or tap it.',
@@ -3807,17 +4993,17 @@ window.opcHelpContent = {
         {term: 'Subagent', also: ['manager-quick'], text: 'A worker run as a child of the Manager\'s own conversation, through the Manager\'s own subagent tool (`Agent`, on Claude Code). `manager-quick` is the one the Manager uses, and only when you ask for a subagent.'},
         {term: 'Program', text: 'Work owned by a Conductor, with a root of its own in Workflowy that holds its records. It outlives any one conversation and is listed among the programs.'},
         {term: 'Quick program', text: 'The simplest program: one bounded job, a Conductor, and one worker at a time.'},
-        {term: 'Full program', text: 'A program run by the whole procedure: units grouped in waves, specifications, independent audits, a Navigator.'},
+        {term: 'Full program', text: 'A program run by the whole procedure, with whichever pieces the work needs: several workers side by side, units grouped in waves, a specification, independent audits, a Navigator. It can also be small: a promoted quick program is usually one worker and one report.'},
         {term: 'Conductor', text: 'The agent that owns a program: it starts the workers, reads their results and decides what happens next. Its successive conversations are numbered -001, -002 and so on.'},
         {term: 'Program root', also: ['root'], text: 'The program\'s home in Workflowy. Its note holds the registry and the program\'s settings; its results sit beneath it.'},
         {term: 'Registry', text: 'The list of a program\'s Conductor sessions, kept in the root\'s note: one row per session, with its number, id and state.'},
         {term: 'ConductorState', text: 'A full program\'s state record, kept by its Conductor: what is in flight, the last decision, the next step.'},
         {term: '`quick_state`', also: ['quick_state'], text: 'A quick program\'s state record, in its root\'s note: running, done or halted; its workers; the newest Result; and, when halted, the one question for you.'},
-        {term: 'Policy', also: ['StageConfiguration'], text: 'A program\'s settings, in its root\'s note. A quick program\'s holds its job, route, Project Maps, worker agent and how many further workers it may start. Its formal name is StageConfiguration. The allocator reads a program\'s cast here, with its Brief, and never binds a seat the program rules out.'},
+        {term: 'Policy', also: ['StageConfiguration'], text: 'A program\'s settings, in its root\'s note. A quick program\'s holds its profile (`quick`), its job, route, Project Maps and worker agent; it has no cap on how many workers it may start in turn. Its formal name is StageConfiguration. The allocator reads a program\'s cast here, with its Brief, and never binds a seat the program rules out.'},
         {term: '📇 Card', also: ['Card'], text: 'A program\'s summary for you, shown in the App: its Purpose, its Result, and what is Owed.'},
         {term: 'SkyView', text: 'A program\'s page on what you want from it: what you are trying to get, how you will use the result, and at what scale.'},
         {term: 'Brief', also: ['Briefs', 'current Briefs'], text: 'A program\'s written assignment for its Conductor. Each Conductor\'s row in the registry lists the Briefs it works from; the current Briefs are the current Conductor\'s.'},
-        {term: 'Continuation', also: ['leg', 'continuation leg'], text: 'A leg is one stretch of work on a job by one worker. When a quick program\'s worker stops with more to do, its Conductor starts a continuation leg: the next worker, on a new socket.'},
+        {term: 'Continuation', also: ['leg', 'continuation leg'], text: 'A leg is one stretch of work on a job by one worker. When a quick program\'s worker stops with more to do, its Conductor starts a continuation leg on a new socket: the same worker if it has room, else a fresh one.'},
         {term: 'Promotion', text: 'A quick program\'s Conductor turning it, in place, into a full program, when the work would be better split or needs the full procedure.'},
         {term: 'Program worker', also: ['dispatch'], text: 'A worker a Conductor starts inside its program, with `oc.sh seat dispatch`.'},
         {term: 'Follow-up', also: ['resume'], text: 'One more message to an idle agent in its own conversation (`oc.sh seat resume`), pointing it at a new socket. The agent keeps what it knows.'},
@@ -3968,6 +5154,26 @@ window.opcHelpContent = {
         {term: 'CAST', text: 'The page of every registered agent and its model, [ap:DDXU5A]: the helper default and its outage order, the DeepSeek routes, and where DeepSeek may implement: a relay series\' step-down legs (under RELAY SERIES), or a program you name for it (under the DeepSeek template\'s guardrails).'},
         {term: 'Outage order', also: ['fallback', 'fallbacks'], text: 'The seats tried next, in order, when one fails to start or is refused (an outage, a quota, a 402). CAST names them, for helpers and for DeepSeek.'},
         {term: 'Thinking level', also: ['level', 'levels'], text: 'How hard a model thinks: low, medium, high, xhigh or max. The agent name carries it: `quick-sol62-high` is GPT-6.2 Sol at high.'},
+      ]},
+      {title: 'Conductors', terms: [
+        {term: 'Start message', also: ['start messages', 'ignition'], text: 'The one short, fixed message a script sends to begin a Conductor\'s conversation: which page to follow, which program, the session\'s number, and for a quick program its job. The scripts and the Toolkit call it the ignition.'},
+        {term: 'INIT', also: ['Conductor initialization'], text: 'The page a full program\'s Conductor reads first, at every start: [ap:QE4RXD]. It lists the required reads, works out what kind of start this is, and gives the steps of a resume.'},
+        {term: 'Quick page', also: ['the quick page'], text: '⚡ QUICK PROGRAM [ap:XUWU84]: the one page that is a quick program\'s whole procedure, read by the Manager before it launches one and by its Conductor at every start, in place of INIT.'},
+        {term: 'Profile', also: ['profile: quick', 'profile: minimal'], text: 'The first setting of a program\'s policy, which fixes its mode. `profile: quick` is a quick program. A promoted program is usually `profile: minimal`: the full procedure in its smallest shape, one worker and one report.'},
+        {term: 'Handoff', also: ['hand off', 'hands off', 'handing off', 'Handoff module'], text: 'A Conductor ending its conversation so that a successor can carry on: it saves the baton, publishes its report and, in a full program, seats its successor. Its procedure is the Handoff module [ap:Q7LJJB].'},
+        {term: 'Baton', also: ['the baton', 'handoff block'], text: 'What a stopping Conductor leaves for the next: in a full program, the `handoff:` block of its ConductorState (why it stopped, where, what is still running, any question you have not answered, what was said only in chat, the next step); in a quick program, its `quick_state`.'},
+        {term: 'Self-resume', also: ['self-resumes', 'oc_self_resume.sh'], text: 'A Conductor starting its own successor with one script, `oc_self_resume.sh`: the next number in the registry, its own model, and its row\'s Briefs and authority carried forward.'},
+        {term: 'Successor', also: ['successors', 'predecessor'], text: 'The next Conductor conversation of the same program, under the next number in its registry. One Conductor runs a program at a time.'},
+        {term: 'Context target', also: ['context targets', 'target', 'targets', 'land_by', 'landing target'], text: 'The share of its real window at which an agent takes on nothing new: a Conductor hands off at its `conductor` target, a Manager at `handoff`, a worker lands at `land_by`. Set per model in `CONTEXT_PROFILES` (`plugins/context-status.ts`) and mirrored on CAST. A target, not a wall.'},
+        {term: '`context_status`', text: 'The tool every agent calls, with no arguments, to learn how full its conversation is and where its own target lies. It measures the agent\'s last completed model call, and knows the caller\'s model and role.'},
+        {term: 'HALT', also: ['halts', 'halted'], text: 'A Conductor stopping a piece of work, or its program, on a question only you can answer. It asks the Manager first, and halts only what needs the answer. A halted quick program shows its one question on its card.'},
+        {term: '`human_present`', text: 'A setting on each Conductor start: whether a person is in the conversation. Scripts set it false: no start-up questions, the status published, the work continued on existing authority. It is never extra permission.'},
+        {term: 'Boom-fed author', also: ['boom-fed authors'], text: 'In a quick program, the prompt author for every new worker after the first: a fork of the program\'s one small pre-pass, given the request and the latest leg, which may ask the boom about older history. It stands in for a consolidator.'},
+        {term: 'Conductor Report', also: ['Conductor Reports'], text: 'The report a full program\'s Conductor publishes when its numbered session ends: what ran and what changed, with a short For the human page beneath it, linked from its row in the registry.'},
+        {term: 'Follow-up request', also: ['follow-up requests', '↪ Follow-up'], text: 'Your next request to an existing quick program, written down under its job as `↪ Follow-up · …` and steered to its Conductor, which runs it as a new leg. Not the Follow-up of the Jobs tab, which is one more message to an idle agent.'},
+        {term: 'Spine', also: ['support', 'assisting agents'], text: 'The spine is the work you are thinking about, usually the implementers. The support is what makes it succeed (a pre-pass, prompt authors, helpers, a consolidator), supplied by the Conductor without being asked.'},
+        {term: 'Implementation sequence', text: 'The simplest full program: one implementer after another on one job, each leg\'s prompt written by a new fork of the same pre-pass.'},
+        {term: 'Seal', also: ['sealed', 'unseal', 'Program Seal'], text: 'Closing a program for good, from the App or with `oc.sh seal`. A sealed program runs nothing and takes no follow-up until you reopen it.'},
       ]},
     ],
   }],

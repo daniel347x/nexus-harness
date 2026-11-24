@@ -37,7 +37,7 @@ At its top, always, the organizing table (*At a glance*): the selected tab's own
 `window.opcHelpContent.glance` when it has none. It folds into the bar; each tab remembers its own open or folded
 choice in this browser across closes and page reloads (`pane_help_glance_v1`), on desktop and `/m`.
 Untouched tabs start unfolded; separate browsers keep separate choices.
-Five tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
+Six tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
 - **Jobs · Questions · Messages** (`id: 'kinds'`, `sections`): a table of contents beside one section (Jobs, Questions or
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
@@ -61,6 +61,16 @@ Five tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js
   sketch (a `code` item) and names every agent at its front end, its legs and its back end, support included. Its own
   `glance` sets out the four shapes by front end · legs · back end; its row `columns` are *What it does · Its default
   seat · Where that is set*. Its categories borrow the inbox's colour names.
+- **🎼 Conductors** (`id: 'conductors'`, `sections`): how a Conductor works, for its human: the big picture (what a
+  Conductor does and never does, one quick program start to finish, who does what), then seven questions, each answered
+  for a quick program, a full program and both: two modes and promotion; how it starts (the start message word for word,
+  then its reads); how it continues (it seats its own successor, or the Manager starts one; the baton); reaching it
+  (Briefs, steers and their labels, follow-ups, how it asks back); who writes the prompts (the pre-pass and its forks);
+  the next worker (resume or fresh, and a worker that fills up); context (`context_status`, the targets, the handoff);
+  then one shape start to finish (an implementation sequence), and an aside of pages, commands, where each number lives,
+  and code. Its own `glance` is those seven questions, a quick program beside a full one; its row `columns` are *In plain
+  words · Exactly · Who does it*; an entry's colour names its mode, and its last field is always *Where it is written*.
+  It is a pass of its own: it links into the first three tabs, never into Program shapes.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for every tab, with a box that narrows them. A `[[term]]`
   anywhere in the content is dotted and shows its definition on hover or tap.
 
@@ -82,7 +92,13 @@ its Glossary terms and `checked` current too. The inbox tab describes the inbox 
 its Standing agents history) the same way. The program shapes tab describes the shapes as installed: a change to the
 Universal Brief Template [ap:CDRDBM], its DeepSeek variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW] and its guidance,
 PRE-PASS AND FORKS, READINESS READING, CAST, the seat ladders or the relay's code (`oc_relay.py`) updates that tab, its
-Glossary terms and `checked` too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+Glossary terms and `checked` too. The Conductors tab describes how a Conductor is started, continued, reached and
+handed off as built: a change to ⚡ QUICK PROGRAM [ap:XUWU84], INIT [ap:QE4RXD], the Handoff module [ap:Q7LJJB], the
+Program Interface [ap:O2QNOF] (the registry, Briefs), CONTEXT REGIME [ap:EZ6JGQ], SEATS §4c, the prompt-author guidance
+[ap:24DKOF] or BOOM-FED AUTHOR [ap:A1WY8J], or to the code behind them (`oc_launch.py`'s start messages, `oc_seat.py`'s
+dispatch, fork, quick and follow-up messages and its resume check, `oc_self_resume.sh`, `plugins/context-status.ts`),
+updates that tab, its Glossary terms and `checked` too; the test pins its start messages to the launcher's own words.
+Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
