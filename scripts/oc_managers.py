@@ -802,6 +802,8 @@ def render(state: dict) -> str:
         import oc_inbox_agent
         lines.append("Inbox: " + oc_inbox_agent.line({"title": None, "page": None, "host": None, **agent}))
     lines.extend(f"⚠️  {login['warning']}" for login in state.get("claude_logins", []) if login.get("warning"))
+    if state.get("archive"):
+        lines.append(f"Archive: {state['archive']['line']} (oc.sh archive_schedule --status)")
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -813,14 +815,25 @@ def render(state: dict) -> str:
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
     return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "claude_logins", "caller",
-                                  "may_steer", "notes") if k in state}
+                                  "may_steer", "notes", "archive") if k in state}
+
+
+def archive_health() -> dict | None:
+    """The daily archive's own health (oc_archive_alerts.status: timer, newest due slot, waiting notices, what is
+    held), read from systemd and local files only; None when it cannot be read, never a failure of this listing."""
+    try:
+        import oc_archive_alerts
+        import oc_archive_schedule
+        return oc_archive_alerts.status(oc_archive_schedule.schedule_dir())
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # @beacon[
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing and coverage, Allocator and Inbox lines and current Claude sign-in warnings. JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing and coverage, Allocator and Inbox lines, current Claude sign-in warnings and the daily archive's health (the Archive line: a dead or failed timer, a missed slot, the held pile-up). JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
@@ -839,6 +852,7 @@ def main(argv=None) -> int:
     state = asyncio.run(manager_state(session=a.session))
     from claude_headless.accounts import login_statuses
     state["claude_logins"] = login_statuses()
+    state["archive"] = archive_health()
     print(json.dumps(public(state), ensure_ascii=False, indent=2) if a.json else render(state))
     return 0 if state["current"] else 1
 

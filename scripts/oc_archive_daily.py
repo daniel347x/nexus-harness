@@ -37,8 +37,12 @@ import re
 import sys
 import tempfile
 
+import html
+
+import oc_archive_alerts as alerts
 import oc_archive_cut as cut
 from oc_archive_inventory import InventoryIncomplete
+from oc_common import quick_policy
 from oc_archive_sealed import archive_batch
 from oc_view import Workflowy
 
@@ -92,17 +96,19 @@ async def place_unfound_keeps(wf, root, warnings):
 #   id=oc-archive-daily@plan_holds,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Why an unattended run must not apply a plan: unreadable ConductorState, no live keep list (absent, null or read from history), an ambiguous keep handle or one the inventory cannot find that is not a live node outside the program root (such a node is only a warning: it can never be in the cut), a parent cycle, or any keep override.,
+#   comment=Why an unattended run must not apply a plan: unreadable ConductorState (named with its YAML error when the caller found it), no live keep list (absent, null or read from history), an ambiguous keep handle or one the inventory cannot find that is not a live node outside the program root (such a node is only a warning: it can never be in the cut) and is not a description word (oc_archive_alerts.prose_keep_tokens), a parent cycle, or any keep override.,
 # ]
-def plan_holds(plan, placed=None):
+def plan_holds(plan, placed=None, *, prose=(), state_reason=None):
     """Reasons an unattended run leaves this plan for a person; empty means clean.
 
     placed (place_unfound_keeps) settles keep handles the inventory could not find: a live node
-    outside the program root never holds; one under the root, only archived, or nowhere still does.
+    outside the program root never holds; one under the root, only archived, or nowhere still does,
+    unless `prose` names it a description word ('RESULT' after a handle, a git hash). state_reason
+    replaces the bare 'ConductorState does not parse' with where and why.
     """
     warnings, holds, placed = plan.get("warnings") or [], [], placed or {}
     if any(w.startswith("conductor_state_missing_or_malformed") for w in warnings):
-        holds.append("ConductorState does not parse")
+        holds.append(state_reason or "ConductorState does not parse")
     if plan.get("keep_source") is None:
         holds.append("no keep list recorded (keep_writable absent or null)")
     elif plan.get("keep_source") != "live":
@@ -113,7 +119,7 @@ def plan_holds(plan, placed=None):
             text = w.split(": ", 1)[1]
             handle = text.split(" ", 1)[0]
             where = (placed.get(handle) or {}).get("where")
-            if where != "outside":
+            if where != "outside" and handle not in prose:
                 unresolved.append(PLACED_TEXT[where].format(handle) if where in PLACED_TEXT else text)
     if unresolved:
         holds.append("keep handles that do not resolve: " + "; ".join(unresolved))
@@ -153,19 +159,39 @@ async def discover(wf, failures):
             if row.get("kind") == "full" and not row.get("archived") and not row.get("error")]
 
 
+# @beacon[
+#   id=oc-archive-daily@one_program,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One unsealed full program: plan and cut it when clean; a quick program whose root records do not parse is held as such (never planned as a full program); a held or failed program carries its Workflowy size (tree_bytes) and the exact reason (the ConductorState YAML error and line, keep-list words read as prose).,
+# ]
 async def one_program(wf, program, args):
     """Plan and cut a clean program; report an all-kept recheck as held, not a cut."""
     log, row = io.StringIO(), {"program": program}
     try:
         with redirect_stdout(log):
             root, parent, rows, interface, state = await cut.read_program(wf, program)
+        row["title"] = cut.title(root)
+        misread = alerts.quick_records_error(interface, root.get("note"))
+        if misread:
+            row.update(outcome="held", eligible=0, kept=0, holds=[misread], folders=[], outside=[], keep_placed={},
+                       moves=0, owner=alerts.owner_probe(interface))
+            raise _Held
+        if quick_policy(html.unescape(root.get("note") or "")):
+            row.update(outcome="quick", eligible=0, kept=0, holds=[], moves=0)  # sealed and archived whole, never cut
+            raise _Held
+        with redirect_stdout(log):
             plan = cut.plan_cut(root, rows, interface, state)
             plan["warnings"] = root.get("_read_warnings", []) + plan["warnings"]
             cut.print_plan(plan)
         placed = await place_unfound_keeps(wf, root, plan["warnings"])
-        row.update(title=cut.title(root), eligible=plan["summary"]["eligible"]["bytes"],
-                   kept=plan["summary"]["kept"]["bytes"], holds=plan_holds(plan, placed), folders=folder_notes(plan),
-                   outside=outside_notes(placed), keep_placed=placed, moves=len(plan["program"]) + len(plan["working"]))
+        prose = alerts.prose_keep_tokens(plan.get("keep_nodes"), placed)
+        unread = any(w.startswith("conductor_state_missing_or_malformed") for w in plan["warnings"])
+        row.update(eligible=plan["summary"]["eligible"]["bytes"], kept=plan["summary"]["kept"]["bytes"],
+                   holds=plan_holds(plan, placed, prose=prose,
+                                    state_reason=alerts.state_parse_reason(rows, root["id"]) if unread else None),
+                   folders=folder_notes(plan), outside=outside_notes(placed), keep_placed=placed,
+                   keep_prose=sorted(prose), moves=len(plan["program"]) + len(plan["working"]))
         if row["holds"]:
             row["outcome"] = "held"
         elif not row["moves"] or row["eligible"] < args.min_mib * MIB:
@@ -181,10 +207,19 @@ async def one_program(wf, program, args):
                 row.update(outcome="cut", dock=receipt["dock_ap"] or receipt["dock"])
             else:
                 row.update(outcome="held", holds=["all planned subtrees were kept by current evidence"])
+        if row["outcome"] == "held":
+            row["owner"] = alerts.owner_probe(interface)
+    except _Held:
+        pass
     except (InventoryIncomplete, ValueError, RuntimeError, KeyError, OSError) as error:
         row.update(outcome="error", error=f"{type(error).__name__}: {str(error)[:300]}")
+    row["tree_bytes"] = await alerts.tree_bytes(wf, program)
     row["log"] = log.getvalue()
     return row
+
+
+class _Held(Exception):
+    """one_program's early exit once the row already says why the program is held."""
 
 
 def pending_cuts(events):
@@ -298,10 +333,18 @@ def line_for(row):
         text = f"would cut {row['moves']} subtrees, {mib(row['eligible'])}"
     elif out == "nothing_to_cut":
         text = f"nothing to cut ({mib(row['eligible'])} eligible)"
+    elif out == "quick":
+        text = "a quick program whose records parse: sealed and archived whole when done, never cut"
     elif out == "held":
-        text = f"held ({mib(row['eligible'])} eligible): " + "; ".join(row["holds"])
+        size = f"{mib(row['tree_bytes'])} in Workflowy, " if row.get("tree_bytes") is not None else ""
+        text = f"held ({size}{mib(row['eligible'])} eligible): " + "; ".join(row["holds"])
     else:
-        text = "error: " + row.get("error", "")
+        size = f" ({mib(row['tree_bytes'])} in Workflowy)" if row.get("tree_bytes") is not None else ""
+        text = f"error{size}: " + row.get("error", "")
+    if row.get("keep_prose"):
+        text += " · keep-list words read as prose, not handles: " + ", ".join(row["keep_prose"])
+    if row.get("owner"):
+        text += f" · {alerts.owner_short(row['owner'])}"
     if row.get("outside"):
         text += " · ⚠️ keep list names a node outside the program (never in the cut): " + "; ".join(row["outside"])
     if row.get("folders"):
@@ -341,8 +384,9 @@ async def daily(args):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
     mode = "" if args.apply else "DRY RUN · "
+    held = alerts.held_summary(report)
     print(f"📦 {mode}{len(report['programs'])} programs planned · {mib(cut_bytes)} cut · {archived} pieces archived · "
-          f"{report['sealed_summary']}report {path}", flush=True)
+          f"{report['sealed_summary']}{held + ' · ' if held else ''}report {path}", flush=True)
     return 0
 
 

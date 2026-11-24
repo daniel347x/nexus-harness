@@ -743,6 +743,7 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
                 target["nodes"] += entry["nodes"]
                 target["bytes"] += entry["bytes"]
     return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"],
+            "keep_nodes": list((keep or {}).get("nodes") or []),  # the entries as written, for the daily's hold reasons
             "keep_overrides": overrides,
             "number": int(newest.get("number") or 0), "finished": finished, "program": [e for e in moves if e["level"] == "program"],
             "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays,

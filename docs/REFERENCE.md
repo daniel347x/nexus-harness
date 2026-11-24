@@ -1215,11 +1215,28 @@ daemon and may need a connected tab; a run longer than 20 hours is stopped. It w
 `~/.local/state/opencode-companion/archive/daily/daily-‹UTC›Z.json` receipt and logs to
 `journalctl -u oc-archive-daily.service`.
 
-A missed slot, failure, actionable hold or seal warning sends one notice through the Manager-on-duty route.
-Ordinary quick-program age holds do not alert. If delivery cannot be confirmed, the notice waits in
-`daily/schedule/notices/`: the next Manager runs `oc.sh archive_schedule --pending` at startup and uses
-`--ack YYYY-MM-DD` after reading it. Read the receipt or journal, fix a missing dependency or relay a program
-hold to its Conductor, then let the next daily slot retry. Do not reintroduce a check-in run.
+Every run prints and records each held or failed program with its Workflowy size (`tree_bytes`, the `tree:`
+metric), its exact reason (a ConductorState or quick-root YAML error names the node, the note line and every
+further line the same repair must fix; keep-list words such as `RESULT` after a handle, or a git hash, are read as
+prose, never as a missing handle) and its owner (the newest registry row and whether a steer reaches it now). A
+healthy quick program given with `--program` reads as quick, never planned as a full one.
+
+One notice per scheduled run goes through the Manager-on-duty route (`oc.sh steer --manager --asks`), headed by
+the held total, when there is a missed slot, a failure, a seal warning, an **error-class hold** (records that do
+not parse, keep handles no node carries, an exception: every run) or a **standing pile-up** (a record-class hold,
+no keep list or a list read from history, of 4 MiB or more held about a day: `daily/schedule/holds.json` keeps
+exactly the programs held now). Ordinary quick-program age holds and small record holds do not alert. The fix goes
+to the owning Conductor in one steer: `oc.sh archive_schedule --repair "[ap:X]" | oc.sh steer "[ap:X]" --asks --file -`
+(what is wrong, where, the repair, and the read-only check `oc.sh archive_daily --program "[ap:X]"`); an owner
+the host cannot reach needs a successor Conductor first. The next daily run reads the repaired records again.
+If delivery cannot be confirmed, the notice waits in `daily/schedule/notices/`: the next Manager runs
+`oc.sh archive_schedule --pending` at startup and uses `--ack YYYY-MM-DD` after reading it. Do not reintroduce a
+check-in run.
+
+**Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
+system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
+ran (3 hours' grace), any notice that never reached a Manager, and what is held. `oc.sh managers` prints the same
+verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
 `--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`

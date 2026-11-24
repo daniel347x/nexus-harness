@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""What the daily archive holds, why, how big, and whether archiving is working at all.
+
+Helpers for `oc_archive_daily` (one program: its size in Workflowy and the exact reason it is held),
+`oc_archive_schedule` (one run: which holds alert the Manager on duty) and `status()` (is the timer installed, did
+its last slot run, what is piling up), which `oc.sh archive_schedule --status` prints and `oc.sh managers` shows as
+its Archive line. Everything here only reads: a program's records are never edited; a hold says what its
+Conductor must fix.
+
+Alert classes: an **error** hold (records that do not parse, a keep handle no node carries, a parent cycle, an
+exception) alerts on every scheduled run; a **record** hold (no keep list, a list read only from history, an
+override) alerts only when the program is large (LARGE_BYTES) and has been held about a day (STANDING_SECONDS).
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta, timezone
+import html
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+MIB = 1024 * 1024
+LARGE_BYTES = 4 * MIB
+STANDING_SECONDS = 20 * 3600     # a hold first seen at yesterday's slot counts at today's
+SLOT_UTC = time(19, tzinfo=timezone.utc)
+SLOT_GRACE = timedelta(hours=3)  # a slot not claimed this long after 19:00 UTC was missed
+UNIT = "oc-archive-daily"
+ERROR_HOLDS = ("ConductorState", "no ConductorState", "quick program records", "keep handles that do not resolve",
+               "parent-pointer cycle")
+FENCE = re.compile(r"```(?:yaml|yml)?\s*\n(.*?)```", re.S)
+AP_SHAPE = re.compile(r"[A-Za-z0-9]{6}")
+UUID_SHAPE = re.compile(r"[a-f0-9]{8,32}", re.I)
+HANDLE_BEFORE = re.compile(r"\[ap:[A-Za-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9-]+)?(?![\w-])", re.I)
+COMPACT = re.compile(r"\s*[A-Z0-9]{3,}(?:[\s,;]+[A-Z0-9]{3,})*\s*")
+
+
+def mib(n):
+    return f"{(n or 0) / MIB:.1f} MiB"
+
+
+def yaml_errors(note, key):
+    """Each fenced YAML block holding `key:` that does not parse, as 'problem at note line N (line text…)'."""
+    import yaml
+    errors = []
+    for match in FENCE.finditer(note or ""):
+        body = match.group(1)
+        if not re.search(rf"^\s*{re.escape(key)}\s*:", body, re.M):
+            continue
+        try:
+            yaml.safe_load(body)
+        except yaml.YAMLError as error:
+            mark = getattr(error, "problem_mark", None)
+            lines = body.splitlines()
+            line = note[:match.start(1)].count("\n") + mark.line + 1 if mark else None
+            text = lines[mark.line].strip()[:60] if mark and mark.line < len(lines) else ""
+            problem = getattr(error, "problem", None) or str(error).splitlines()[0]
+            offset = note[:match.start(1)].count("\n") + 1
+            later = [offset + i for i in _later_errors(lines, mark.line, problem)] if mark else []
+            errors.append(problem + (f" at note line {line}" if line else "") + (f" ({text}…)" if text else "")
+                          + (f"; after that repair the same problem at note line{'s' if len(later) > 1 else ''} "
+                             + ", ".join(map(str, later)) if later else ""))
+    return errors
+
+
+def _simulated_fix(text, problem):
+    """The stated repair applied to one line in memory (never written): None when it is not a known mistake."""
+    if "escape character" in problem:
+        return text.replace("\\", "\\\\")
+    head, sep, value = text.partition(": '")
+    if "found '<scalar>'" in problem and sep and value.rstrip().endswith("'"):
+        body = value.rstrip()[:-1]
+        return head + sep + body.replace("''", "'").replace("'", "''") + "'"
+    return None
+
+
+def _later_errors(lines, first, problem, rounds=10):
+    """Exact further error lines (0-based): repeat the stated repair in memory and re-parse, so one round of edits
+    can fix every line the parser would stop at, never a pattern guess."""
+    import yaml
+    lines, found, at = list(lines), [], first
+    for _ in range(rounds):
+        fixed = _simulated_fix(lines[at], problem)
+        if fixed is None or fixed == lines[at]:
+            break
+        lines[at] = fixed
+        try:
+            yaml.safe_load("\n".join(lines))
+            break
+        except yaml.YAMLError as error:
+            mark = getattr(error, "problem_mark", None)
+            nxt = getattr(error, "problem", None) or ""
+            if mark is None or mark.line == at or nxt != problem:
+                break
+            found.append(mark.line)
+            at = mark.line
+    return found
+
+
+def quick_records_error(interface, root_note):
+    """A quick program whose root policy/quick_state block does not parse reads as a full program: say why."""
+    text = html.unescape(root_note or "")
+    seed = (interface or {}).get("seed") if isinstance(interface, dict) else None
+    marked = str((seed or {}).get("kind") or "") == "quick" or re.search(r"^\s*profile\s*:\s*quick\b", text, re.M)
+    if not marked:
+        return None
+    from oc_common import quick_policy
+    if quick_policy(text):
+        return None
+    errors = yaml_errors(text, "policy")
+    return ("quick program records do not parse (root note policy/quick_state: "
+            + (errors[0] if errors else "no policy block with profile: quick") + ")")
+
+
+def state_parse_reason(rows, root_id):
+    """Why ConductorState does not decode: the first root child holding `conductor_state:` and its YAML error."""
+    from oc_archive_inventory import leading_ap
+    found = []
+    for row in rows:
+        note = row.get("note") or ""
+        if row.get("parent_id") != root_id or not re.search(r"^\s*conductor_state\s*:", note, re.M):
+            continue
+        ap = leading_ap(row.get("name") or "")
+        found.append((f"[ap:{ap[1]}]" if ap else str(row.get("id") or row.get("uuid") or "")[:8],
+                      yaml_errors(note, "conductor_state")))
+    bad = next(((handle, errors[0]) for handle, errors in found if errors), None)
+    if bad:
+        return f"ConductorState {bad[0]} does not parse: {bad[1]}"
+    if not found:
+        return "no ConductorState record under the root"
+    return "ConductorState does not parse"
+
+
+def _prose_in(entry, token):
+    """True when `token` is a description word in this keep entry, never a handle the Conductor meant."""
+    if re.search(rf"(?:\[ap:|ap:|\[){re.escape(token)}\]?", entry, re.I) or COMPACT.fullmatch(entry):
+        return False
+    first = re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", entry)
+    if first is None or re.fullmatch(r"\s*(?:subtree\(\s*)?", entry[:first.start()]):
+        return False  # absent, or the entry's leading atom
+    if not (AP_SHAPE.fullmatch(token) or UUID_SHAPE.fullmatch(token)):
+        return True   # cannot name any node: not six base36 characters, not a UUID prefix (a git hash, a word)
+    return token.isalpha() and token.isupper() and bool(HANDLE_BEFORE.search(entry[:first.start()]))
+
+
+# @beacon[
+#   id=oc-archive-alerts@prose_keep_tokens,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Keep-list tokens the daily reads as description words, never a hold: no node anywhere carries them, and in every entry they appear in they are bare (no [ap:] spelling), not the entry's leading atom, not in a compact handle list, and either cannot be a handle at all (a 7-character git hash) or are an all-letters UPPERCASE word after the entry's handle (RESULT, PREFIX, LOCKED). A typo in a handle still holds.,
+# ]
+def prose_keep_tokens(keep_nodes, placed):
+    """{token} from `placed` (oc_archive_daily.place_unfound_keeps) that are words in the keep entries."""
+    words = set()
+    for token, where in (placed or {}).items():
+        if (where or {}).get("where") != "nowhere":
+            continue
+        entries = [e for e in keep_nodes or () if isinstance(e, str)
+                   and re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", e)]
+        if entries and all(_prose_in(entry, token) for entry in entries):
+            words.add(token)
+    return words
+
+
+async def tree_bytes(wf, handle):
+    """The Workflowy `tree:` metric of a node (title + note bytes of it and every descendant), or None."""
+    try:
+        reply = json.loads(await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full",
+                                                                "metrics": True, "markers": False}))
+        return int((((reply.get("rows") or [{}])[-1]).get("metrics") or {})["subtree_bytes"])
+    except Exception:  # noqa: BLE001 — a size is evidence for the report, never a reason to fail the run
+        return None
+
+
+_OPENCODE = {}
+
+
+def _opencode_ids():
+    if "ids" not in _OPENCODE:
+        try:
+            import oc_steer
+            _OPENCODE["ids"] = {s.get("id") for s in oc_steer.oc_sessions()}
+        except Exception:  # noqa: BLE001 — unknown, never 'gone'
+            _OPENCODE["ids"] = None
+    return _OPENCODE["ids"]
+
+
+# @beacon[
+#   id=oc-archive-alerts@owner_probe,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Who must repair a held program's records and whether a steer reaches it now: the newest bound registry row (its current Conductor) and the Claude host's own Send gate (oc_steer.claude_gate: open, steer, wait, resume when its process ended, refuse) or OpenCode's session list. Read-only, no wait on a host restart; unknown is never 'gone'.,
+# ]
+def owner_probe(interface):
+    """{'conductor': '-NNN', 'backend', 'session', 'reach': open|steer|wait|resume|refuse|gone|none|unknown, 'why'}."""
+    from oc_common import row_backend, row_binding, row_session_id
+    rows = [r for r in ((interface or {}).get("sessions") or []) if isinstance(r, dict) and row_binding(r)]
+    if not rows:
+        return {"conductor": None, "reach": "none", "why": "no Conductor is bound in its registry"}
+    row = max(rows, key=lambda r: int(r.get("number") or 0))
+    sid, backend = row_session_id(row), row_backend(row)
+    out = {"conductor": f"-{int(row.get('number') or 0):03d}", "backend": backend, "session": sid}
+    try:
+        if backend == "claude":
+            import oc_backend
+            import oc_claude
+            from oc_steer import claude_gate
+            host = oc_claude.connect(require_seats=False, wait=False)
+            record = host.call("state", execution_id=oc_backend.resolve_claude_id(sid, host), wait=False)
+            out["reach"], out["why"] = claude_gate(record)
+        else:
+            ids = _opencode_ids()
+            out["reach"], out["why"] = (("unknown", "OpenCode did not answer") if ids is None else
+                                        ("open", "its OpenCode session exists") if sid in ids else
+                                        ("gone", "its OpenCode session no longer exists"))
+    except Exception as error:  # noqa: BLE001
+        out["reach"], out["why"] = "unknown", f"could not ask: {' '.join(str(error).split())[:120]}"
+    return out
+
+
+def owner_short(owner):
+    """'owner -234 · alive' / 'owner -234 · process ended: a steer resumes it' / 'owner -234 · NOT REACHABLE …'."""
+    if not owner:
+        return ""
+    if not owner.get("conductor"):
+        return "owner: no Conductor bound"
+    reach = owner.get("reach")
+    state = ("alive" if reach in ("open", "steer", "wait") else
+             "process ended: a steer resumes it first" if reach == "resume" else
+             "reach unknown" if reach == "unknown" else "NOT REACHABLE: seat a successor")
+    return f"owner {owner['conductor']} · {state}"
+
+
+def cause_hint(problem):
+    """(cause, the concrete repair) for a YAML problem text."""
+    if "unknown escape character" in problem:
+        return ("a backslash inside a double-quoted value (a Windows path, \\w, \\) …)",
+                "write each backslash twice (\\\\), or put that value in single quotes")
+    if "found '<scalar>'" in problem or "block end" in problem:
+        return ("text goes on after a quoted value has ended: usually an apostrophe inside a single-quoted value",
+                "write that apostrophe twice ('') inside the value, or put the value in double quotes")
+    if "mapping values are not allowed" in problem:
+        return ("a ': ' inside an unquoted value", "put that value in quotes")
+    return ("malformed YAML", "correct that line so the block parses")
+
+
+def repair_text(row):
+    """The ready-to-send instruction for the program's own Conductor: what is wrong, where, the repair, the check."""
+    holds = row.get("holds") or []
+    program, size = row.get("program"), mib(row.get("tree_bytes")) if row.get("tree_bytes") is not None else "?"
+    lines = [f"The daily archive holds your program {row.get('title') or ''} {program} ({size} in Workflowy): "
+             "its records need a repair only you, its Conductor, should make."]
+    for hold in holds:
+        lines.append(f"What is wrong: {hold}.")
+        if "not parse" in hold:
+            cause, fix = cause_hint(hold)
+            where = "the root note's policy/quick_state block" if hold.startswith("quick program") else "that note"
+            lines.append(f"Cause: {cause}. Repair: one targeted edit of {where}, at the line named: {fix}. "
+                         "Change nothing else.")
+        elif "do not resolve" in hold:
+            lines.append("Repair: in ConductorState keep_writable, correct each handle named (or remove the entry): "
+                         "no node carries it, so the daily cannot place it.")
+        elif "no keep list" in hold or "read from history" in hold or "no ConductorState" in hold:
+            lines.append("Repair: record keep_writable in your live ConductorState (written: the time, nodes: the "
+                         "existing nodes your next wave still writes to). If the program is finished, tell the "
+                         "Manager instead: it is cut with archive_cut --finished, or leaves with its session.")
+    lines.append(f'Check (read-only): oc.sh archive_daily --program "{program}" must no longer show this hold. The '
+                 "next daily run (19:00 UTC) then archives what is finished.")
+    return "\n".join(lines)
+
+
+def hold_class(row):
+    """'error' (needs a fix, alerts every run), 'record' (alerts only large and standing) or None (not held)."""
+    if row.get("outcome") == "error":
+        return "error"
+    if row.get("outcome") != "held":
+        return None
+    return "error" if any(str(h).startswith(ERROR_HOLDS) for h in row.get("holds") or ()) else "record"
+
+
+def clears(row):
+    """What would clear this hold, in a few words."""
+    text = " ".join(row.get("holds") or ()) or row.get("error") or ""
+    if row.get("outcome") == "error":
+        return "read the receipt; the next slot retries"
+    if text.startswith("quick program records"):
+        return "its Conductor repairs the root note's quick_state YAML"
+    if "not parse" in text:
+        return "its Conductor repairs that YAML line"
+    if "do not resolve" in text:
+        return "its Conductor corrects those keep_writable entries"
+    if "read from history" in text:
+        return "its Conductor records a live keep_writable"
+    if "no keep list" in text:
+        return "its Conductor records keep_writable; finished: archive_cut --finished, or it leaves with its session"
+    return "see the receipt"
+
+
+def program_issue(row, extra=""):
+    """One alert line: short title, handle, Workflowy size, reason and what clears it."""
+    title = (row.get("title") or "").split(" · ", 1)[-1]
+    title = title if len(title) <= 34 else title[:33] + "…"
+    size = mib(row["tree_bytes"]) if row.get("tree_bytes") is not None else "size unknown"
+    why = "; ".join(row.get("holds") or ()) or row.get("error") or row.get("outcome", "")
+    why = why if len(why) <= 150 else why[:149] + "…"
+    owner = owner_short(row.get("owner"))
+    return f"{title} {row.get('program')} · {size}{extra} · {why} → {clears(row)}" + (f" · {owner}" if owner else "")
+
+
+def held_rows(report):
+    rows = [r for r in report.get("programs") or () if hold_class(r)]
+    return sorted(rows, key=lambda r: (hold_class(r) != "error", -(r.get("tree_bytes") or 0)))
+
+
+def held_summary(report):
+    """'held 63.2 MiB in 13 programs (5 need a fix)' from a receipt's program rows; '' when nothing is held."""
+    rows = held_rows(report)
+    if not rows:
+        return ""
+    errors = sum(hold_class(r) == "error" for r in rows)
+    total = sum(r.get("tree_bytes") or 0 for r in rows)
+    return f"held {mib(total)} in {len(rows)} programs" + (f" ({errors} need a fix)" if errors else "")
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+# @beacon[
+#   id=oc-archive-alerts@standing_holds,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Per scheduled run: rewrites schedule/holds.json with exactly the currently held programs (first seen, class, Workflowy size, reason; bounded, never a log) and returns one alert line per record-class hold of LARGE_BYTES or more held STANDING_SECONDS or longer. Error-class holds alert through report_issues on every run.,
+# ]
+def standing_holds(report, folder, now):
+    """Alert lines for large programs held about a day; keeps schedule/holds.json current."""
+    path = folder / "holds.json"
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError):
+        previous = {}
+    current, issues = {}, []
+    for row in held_rows(report):
+        first = (previous.get(row["program"]) or {}).get("first_held") or now.isoformat()
+        current[row["program"]] = {"first_held": first, "class": hold_class(row), "tree_bytes": row.get("tree_bytes"),
+                                   "title": row.get("title"), "why": "; ".join(row.get("holds") or ()) or row.get("error")}
+        held_for = now - datetime.fromisoformat(first)
+        if (hold_class(row) == "record" and (row.get("tree_bytes") or 0) >= LARGE_BYTES
+                and held_for.total_seconds() >= STANDING_SECONDS):
+            issues.append(program_issue(row, f", held {held_for.days or 1} day{'s' if held_for.days > 1 else ''}"))
+    write_json(path, current)
+    return issues
+
+
+def _systemctl(*args):
+    try:
+        done = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL)
+        return done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def last_due(now):
+    """The newest 19:00 UTC slot whose grace has passed: by then the timer must have claimed it."""
+    slot = datetime.combine(now.date(), SLOT_UTC)
+    return slot if now >= slot + SLOT_GRACE else slot - timedelta(days=1)
+
+
+def newest_receipt(daily_dir, apply=None, limit=12):
+    """The newest daily-*.json receipt (an apply one when apply=True), reading at most `limit` files."""
+    names = sorted((p for p in daily_dir.glob("daily-*Z.json")), reverse=True)[:limit]
+    for path in names:
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if apply is None or report.get("apply") is apply:
+            return path, report
+    return None, None
+
+
+# @beacon[
+#   id=oc-archive-alerts@status,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Is archiving working? Read-only, from systemd and local files: the system timer installed and enabled, its next run, the last service result, whether the newest due 19:00 UTC slot was claimed (slot.json), notices still waiting, and the pile-up held in the newest receipt. One plain line (oc.sh managers' Archive line) plus details; ok False on any of them.,
+# ]
+def status(folder, now=None, *, systemctl=_systemctl):
+    """{'ok', 'line', 'problems', 'details'} for `oc.sh archive_schedule --status` and `oc.sh managers`."""
+    now = now or datetime.now(timezone.utc)
+    problems, details = [], []
+    enabled = systemctl("is-enabled", f"{UNIT}.timer")
+    if enabled is None:
+        problems.append("systemd did not answer about the archive timer")
+    elif enabled != "enabled":
+        problems.append(f"the archive timer is {enabled or 'not installed'}: oc.sh archive_schedule --install")
+    shown = systemctl("show", f"{UNIT}.timer", "-p", "NextElapseUSecRealtime") or ""
+    following = shown.partition("=")[2].strip()
+    if following:
+        details.append(f"next run {following}")
+    service = dict(line.split("=", 1) for line in (systemctl("show", f"{UNIT}.service", "-p", "Result", "-p",
+                   "ExecMainStatus", "-p", "ExecMainExitTimestamp") or "").splitlines() if "=" in line)
+    if service.get("ExecMainExitTimestamp") and service.get("Result") not in (None, "success"):
+        problems.append(f"the last run failed ({service.get('Result')}, exit {service.get('ExecMainStatus')}, "
+                        f"{service['ExecMainExitTimestamp']}): journalctl -u {UNIT}.service")
+    slot_path = folder / "slot.json"
+    try:
+        slot = json.loads(slot_path.read_text(encoding="utf-8"))
+        due = date.fromisoformat(slot["next_due"])
+    except (OSError, ValueError, KeyError, TypeError):
+        slot, due = None, None
+        problems.append(f"no slot state ({slot_path}): the timer was never installed here or its state was lost")
+    expected = last_due(now)
+    if due is not None and due <= expected.date():
+        problems.append(f"the {expected:%Y-%m-%d} 19:00 UTC slot did not run (next due {due}): the timer did not "
+                        f"fire or failed before starting")
+    if slot and slot.get("running"):
+        if systemctl("is-active", f"{UNIT}.service") in ("active", "activating"):
+            details.append(f"the {slot['running']} slot is running now")
+        else:
+            problems.append(f"the {slot['running']} slot ended without a recorded result")
+    notices = [p for p in (folder / "notices").glob("*.json")
+               if not (p.with_suffix(".admitted").exists() or p.with_suffix(".seen").exists())]
+    if notices:
+        problems.append(f"{len(notices)} archive notice(s) never reached a Manager: oc.sh archive_schedule --pending")
+    receipt, report = newest_receipt(folder.parent)
+    summary = held_summary(report) if report else ""
+    if report:
+        details.append(f"newest receipt {receipt.name} ({'apply' if report.get('apply') else 'dry run'}): "
+                       + (summary or "nothing held"))
+    head = "⚠️ " + "; ".join(problems) if problems else "✅ daily timer on, the newest due slot ran"
+    line = " · ".join([head] + [d for d in details if d.startswith("next run")] + ([summary] if summary else []))
+    return {"ok": not problems, "line": line, "problems": problems, "details": details,
+            "receipt": str(receipt) if receipt else None}

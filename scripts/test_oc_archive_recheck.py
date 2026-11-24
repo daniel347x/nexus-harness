@@ -193,7 +193,7 @@ def test_daily_all_kept_rechecks_are_held_without_a_pending_export():
     assert "dock" not in result
     assert not A.ledger_path().exists()
     assert asyncio.run(D.export_pending(wf, True)) == ([], {})
-    assert events == []
+    assert [verb for verb, _ in events] == ["ancestors"]  # only the held program's size read: no write, no export
 
 
 def test_daily_empty_plan_never_calls_apply_even_with_zero_minimum():

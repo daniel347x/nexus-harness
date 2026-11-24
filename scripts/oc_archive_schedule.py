@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 
+import oc_archive_alerts as alerts
+
 HERE = Path(__file__).resolve().parent
 LAUNCHER = HERE / "oc.sh"
 UNIT = "oc-archive-daily"
@@ -22,6 +24,8 @@ DAY = timedelta(days=1)
 RECEIPT_LINE = re.compile(r" report (.+/daily-\d{8}T\d{6}Z\.json)$")
 MANAGER_ACTION = ("Read the receipt or journal, fix any unavailable dependency, and relay program holds to their "
                   "Conductors. The next daily slot retries the archive work; no check-in run is needed.")
+NOTICE_BUDGET = 1450  # under oc_steer.MANAGER_CAP (1500): detail goes by path
+RELAY = 'oc.sh archive_schedule --repair "{handle}" | oc.sh steer "{handle}" --asks --file -'
 
 
 def schedule_dir():
@@ -119,14 +123,20 @@ def run_archive(apply):
         return child.wait(), receipt, last
 
 
+# @beacon[
+#   id=oc-archive-schedule@report_issues,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=The alertable outcomes of one apply receipt: every error-class program hold or failure (records that do not parse, keep handles no node carries, an exception) as one line with its Workflowy size, reason and fix; archive, seal and catalog failures as before. Record-class holds (no keep list, history list) are left to oc_archive_alerts.standing_holds (large and held about a day); the ordinary quick-seal age hold stays silent.,
+# ]
 def report_issues(report):
     """Read the existing batch outcomes, not logs or exit status alone; only the ordinary quiet-age hold is silent."""
     if report.get("apply") is not True or any(not isinstance(report.get(key), list) for key in ("programs", "archives")):
         raise ValueError("not an apply receipt from archive_daily")
     clean = {"archives": {"archived", "gone"}, "sealed_programs": {"archived", "included"},
-             "quick_seals": {"sealed"}, "programs": {"cut", "nothing_to_cut"}}
+             "quick_seals": {"sealed"}, "programs": {"cut", "nothing_to_cut", "quick"}}
     states = report.get("archive_states") or {}
-    issues = []
+    issues = [alerts.program_issue(row) for row in alerts.held_rows(report) if alerts.hold_class(row) == "error"]
     if states.get("_error"):
         issues.append(f"Archive catalog: {states['_error']}")
     for section, expected in clean.items():
@@ -134,7 +144,9 @@ def report_issues(report):
             outcome = row["outcome"]
             name = " ".join(filter(None, (row.get("title"), row.get("program"), row.get("dock")))) or "Archive batch"
             age_hold = section == "quick_seals" and outcome == "held" and row.get("hold_kind") == "age"
-            if outcome not in expected and not age_hold:
+            if section == "programs" and alerts.hold_class(row):
+                pass  # error holds are listed first, above; record holds alert only when large and standing
+            elif outcome not in expected and not age_hold:
                 detail = row.get("why") or row.get("error") or "; ".join(row.get("holds") or [])
                 issues.append(f"{name}: {outcome.replace('_', ' ')}" + (f" — {detail}" if detail else ""))
             if outcome == "cut" and row["moved"] < row["planned"]:
@@ -155,6 +167,53 @@ def notice_path(folder, day):
     return folder / "notices" / f"{day}.json"
 
 
+# @beacon[
+#   id=oc-archive-schedule@show_repair,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=oc.sh archive_schedule --repair HANDLE: the ready-to-send instruction for a held program's own Conductor (what is wrong, where, the concrete repair, the read-only check), from the newest receipt that planned it, for one steer (pipe to oc.sh steer HANDLE --file -). Exit 1 when no receipt holds the program.,
+# ]
+def show_repair(folder, handle):
+    """Print the repair for `handle` from the newest receipt (apply or dry run) that planned it."""
+    core = re.sub(r"^(?:\[ap:|ap:|\[)|\]$", "", handle.strip(), flags=re.I).upper()
+    for path in sorted(folder.parent.glob("daily-*Z.json"), reverse=True)[:30]:
+        try:
+            rows = read_json(path).get("programs") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        row = next((r for r in rows if r.get("program") == f"[ap:{core}]"), None)
+        if row is None:
+            continue
+        if not alerts.hold_class(row):
+            print(f"[ap:{core}] is not held in {path.name} ({row.get('outcome')}): nothing to repair", file=sys.stderr)
+            return 1
+        print(alerts.repair_text(row))
+        print(f"(from {path.name}; {alerts.owner_short(row.get('owner')) or 'owner not probed'})", file=sys.stderr)
+        return 0
+    print(f"no daily receipt planned [ap:{core}]: run oc.sh archive_daily --program \"[ap:{core}]\" first",
+          file=sys.stderr)
+    return 1
+
+
+def show_status(folder, now):
+    """Print whether archiving works, then each problem and detail; exit 1 when anything needs attention."""
+    state = alerts.status(folder, now)
+    print(f"Archive: {state['line']}")
+    for line in state["problems"]:
+        print(f"  ⚠️  {line}")
+    for line in state["details"]:
+        print(f"  {line}")
+    holds = folder / "holds.json"
+    if holds.exists():
+        try:
+            for program, entry in sorted(read_json(holds).items(), key=lambda kv: -(kv[1].get("tree_bytes") or 0)):
+                print(f"  held since {entry.get('first_held', '?')[:10]} · {alerts.mib(entry.get('tree_bytes'))} · "
+                      f"{program} {(entry.get('title') or '')[:50]} · {entry.get('why') or ''}"[:300])
+        except (OSError, ValueError, AttributeError):
+            print(f"  (holds file unreadable: {holds})")
+    return 0 if state["ok"] else 1
+
+
 def pending(path):
     return not (path.with_suffix(".admitted").exists() or path.with_suffix(".seen").exists())
 
@@ -169,14 +228,25 @@ def show_pending(folder):
 
 
 def notice_text(notice, path):
+    """The Manager's message: the pile-up headline, as many issue lines as fit the steer cap, then the evidence."""
     from claude_headless.manager_notice import notice_value
 
     issues = notice["issues"]
-    bullets = "\n".join(f"- {notice_value(line, 200)}" for line in issues[:3])
-    extra = f"\n- {len(issues) - 3} more in the local notice." if len(issues) > 3 else ""
     evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl -u {UNIT}.service"
-    return (f"Daily archive needs attention · {notice['day']} UTC\n{bullets}{extra}\n\n"
-            f"{MANAGER_ACTION}\n{evidence}\nNotice: {path}")
+    head = f"Daily archive needs attention · {notice['day']} UTC" + \
+           (f"\nIn Workflowy: {notice['summary']}." if notice.get("summary") else "")
+    relay = "\nRelay each program's fix to its Conductor in one steer: " + RELAY.format(handle="[ap:X]") \
+        if any(re.search(r"\[ap:[A-Z0-9]{6}\] · ", line) for line in issues) else ""
+    tail = f"{relay}\n\n{MANAGER_ACTION}\n{evidence}\nNotice: {path}"
+    shown, budget = [], NOTICE_BUDGET - len(head) - len(tail) - 60
+    for line in issues:
+        bullet = f"\n- {notice_value(line, 240)}"
+        if len(bullet) > budget:
+            break
+        shown.append(bullet)
+        budget -= len(bullet)
+    extra = f"\n- {len(issues) - len(shown)} more in the local notice." if len(issues) > len(shown) else ""
+    return head + "".join(shown) + extra + tail
 
 
 def local_duty(state):
@@ -223,7 +293,7 @@ async def deliver_notice(path):
 #   id=oc-archive-schedule@scheduled_run,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Claims one UTC slot for the systemd service and runs the existing locked archive command. Records missed slots or actionable batch issues and attempts one Manager notice; no archive retries or notice on an ordinary clean run.,
+#   comment=Claims one UTC slot for the systemd service and runs the existing locked archive command. Records missed slots, actionable batch issues (error-class holds with size and reason) and standing pile-ups (a large program held about a day), and attempts one Manager notice headed by the held total; no archive retries or notice on an ordinary clean run.,
 # ]
 def scheduled_run(folder, now):
     """Run the current slot only; a killed process leaves its attempted date for the next slot to report."""
@@ -242,14 +312,17 @@ def scheduled_run(folder, now):
         issues.append(f"Missed archive slot{'s' if due != end else ''}: {dates} UTC; no catch-up apply was run.")
     state = {"next_due": (today + DAY).isoformat(), "running": today.isoformat()}
     write_json(state_path, state)
-    receipt = None
+    receipt, summary = None, ""
     try:
         code, receipt, last = run_archive(apply=True)
         if code:
             status = f"exit {code}" if code > 0 else f"signal {-code}"
             issues.append(f"archive_daily stopped with {status}" + (f": {last}" if last else "."))
         if receipt:
-            issues.extend(report_issues(read_json(receipt)))
+            report = read_json(receipt)
+            issues.extend(report_issues(report))
+            issues.extend(alerts.standing_holds(report, folder, now))
+            summary = alerts.held_summary(report)
         elif not code:
             raise ValueError("archive_daily returned no batch receipt")
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -257,7 +330,8 @@ def scheduled_run(folder, now):
         issues.append(f"Archive command or receipt failed: {error}")
     path = notice_path(folder, today)
     if issues:
-        write_json(path, {"day": today.isoformat(), "receipt": str(receipt) if receipt else None, "issues": issues})
+        write_json(path, {"day": today.isoformat(), "receipt": str(receipt) if receipt else None,
+                          "summary": summary, "issues": issues})
     write_json(state_path, {"next_due": state["next_due"]})
     if issues:
         print(f"Archive notice: {path}", flush=True)
@@ -274,7 +348,7 @@ def scheduled_run(folder, now):
 #   id=oc-archive-schedule@main,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Install the systemd system units through oc.sh (sudo -n), run the timer's archive slot or preview without writes, and let the next Manager read and acknowledge notices that were not admitted.,
+#   comment=Install the systemd system units through oc.sh (sudo -n), run the timer's archive slot or preview without writes, say whether archiving works (--status: the timer, the newest due slot, waiting notices, the held pile-up; exit 1 on a problem), and let the next Manager read and acknowledge notices that were not admitted.,
 # ]
 def main(argv=None):
     """Dispatch installation, a dry run, the systemd service's apply or local Manager notice operations."""
@@ -283,6 +357,10 @@ def main(argv=None):
     mode.add_argument("--install", action="store_true",
                       help="install or refresh the system timer in /etc/systemd/system (sudo -n; idempotent)")
     mode.add_argument("--apply", action="store_true", help="run the current scheduled UTC slot (systemd service)")
+    mode.add_argument("--status", action="store_true",
+                      help="is archiving working? the timer, the newest due slot, waiting notices, what is held")
+    mode.add_argument("--repair", metavar="HANDLE",
+                      help="print the ready-to-send repair for a held program's Conductor (pipe it to oc.sh steer)")
     mode.add_argument("--pending", action="store_true", help="show undelivered and unacknowledged notices")
     mode.add_argument("--ack", type=date.fromisoformat, metavar="YYYY-MM-DD", help="mark a retained notice read")
     mode.add_argument("--deliver", type=date.fromisoformat, help=argparse.SUPPRESS)
@@ -293,6 +371,10 @@ def main(argv=None):
             return install(folder, UNIT_DIR, now)
         if args.apply:
             return scheduled_run(folder, now)
+        if args.status:
+            return show_status(folder, now)
+        if args.repair:
+            return show_repair(folder, args.repair)
         if args.pending:
             return show_pending(folder)
         if args.ack:
