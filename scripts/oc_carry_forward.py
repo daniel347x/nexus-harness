@@ -713,8 +713,26 @@ def choose_file(stem, from_id, now):
     raise Stop(f"archive file names for {stem} are all taken in {folder}")
 
 
+async def as_local_dock(wf, node_id):
+    """Make the container a local Anchor Dock (a no-op when it already is one), before anything moves into it. The
+    daily archive cut lists a program root's siblings with anchor.dock.peek on the root's parent
+    (oc_archive_cut.peek), which refuses a plain node: every program carried into a plain container would be held
+    whole by the daily, run after run."""
+    again = "nothing more was moved; run again: it finds the container by its name"
+    try:
+        reply = await wf.call("anchor", "dock.promote", {"node_handle": node_id, "local": True})
+    except Exception as error:  # noqa: BLE001
+        raise Stop(f"the container {short(node_id)} could not be made a local Anchor Dock "
+                   f"({sealed.error_line(error)[:160]}); {again}") from None
+    data = note_json(reply)
+    if not data or data.get("success") is False:
+        raise Stop(f"the container {short(node_id)} could not be made a local Anchor Dock ({str(reply)[:200]}); "
+                   f"{again}")
+
+
 async def container(wf, to_id, from_id, span, now, receipt):
-    """The one container inside --to, found again by its name's (‹from uuid8›) on a re-run, else created."""
+    """The one container inside --to, found again by its name's (‹from uuid8›) on a re-run, else created; either
+    way a local Anchor Dock, so the daily archive cut can work on the programs carried into it."""
     from oc_common import cached_children
     marker = f"({short(from_id)})"
     _, kids = await cached_children(wf, to_id)
@@ -722,6 +740,7 @@ async def container(wf, to_id, from_id, span, now, receipt):
     if len(found) > 1:
         raise Stop(f"{len(found)} containers named {marker} inside --to: cannot tell which to use. {WHO_FIXES}")
     if found:
+        await as_local_dock(wf, found[0]["uuid"])
         return found[0]["uuid"], "reused"
     name = f"📦 Carried forward from {span} · {now:%Y-%m-%d} {marker}"
     content = (f"Carried forward by `oc.sh carry_forward --from {short(from_id)} --to {short(to_id)} --apply` on "
@@ -741,6 +760,7 @@ async def container(wf, to_id, from_id, span, now, receipt):
     node = await status.read_root(wf, handle)
     if node["error"] or not node.get("id"):
         raise Stop(f"the new container {handle} cannot be read back ({node.get('detail')}); nothing moved. Run again")
+    await as_local_dock(wf, node["id"])
     return node["id"], "created"
 
 

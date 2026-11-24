@@ -40,7 +40,8 @@ class Workflowy:
 
     def __init__(self, folder):
         self.folder = folder
-        self.nodes, self.gone, self.calls = {}, {}, []
+        self.nodes, self.gone, self.calls, self.docks = {}, {}, [], set()
+        self.promote_reply = None
         self.pages = {cf.RESIDUE: ("📌 RESIDUE", RESIDUE_NOTE), "[ap:QHUADA]": ("🎛️ BOARD", BOARD_NOTE)}
         self.on_capture = lambda: None
         self.on_archive_export = lambda: None
@@ -112,6 +113,11 @@ class Workflowy:
             self.add("box", f"[ap:CNTNR1] {params['name']}", self.resolve(params["parent_handle"]), params["content"])
             self.on_capture()
             return json.dumps({"success": True, "ap_id": "[ap:CNTNR1]"})
+        if verb == "dock.promote":
+            if self.promote_reply:
+                return json.dumps(self.promote_reply)
+            self.docks.add(self.resolve(params["node_handle"]))
+            return json.dumps({"success": True, "operation": "anchor.dock.promote"})
         if verb == "move":
             self.nodes[params["node_handle"]]["parent_id"] = self.resolve(params["parent_handle"])
             return json.dumps({"success": True, "operation": "node.move"})
@@ -250,7 +256,7 @@ def test_dry_run_plans_both_lists_with_reasons_and_writes_nothing(env, capsys):
     assert "⚠️ ON THE BOARD" in text and "owes Dan: Dan: try it." in text
     assert "Residue line 4 points at [ap:RESPGE]" in text and "the keep list of" in text
     assert "not Finished: No result recorded" in text
-    assert not {"move", "delete", "cache.refresh", "point.capture"} & set(env.wf.ops())
+    assert not {"move", "delete", "cache.refresh", "point.capture", "dock.promote"} & set(env.wf.ops())
     assert files(env) == [] and not list(env.wf.folder.iterdir())   # the witness export's folder is gone too
 
 
@@ -405,7 +411,7 @@ def test_protected_node_inside_stops_before_any_write(env, ident, name, parent):
     env.pages.append({"id": "300-a", "uuid": "page-a", "state": "open"})
     env.wf.add(ident, name, parent)
     assert run(env) == 1
-    assert not {"move", "delete", "point.capture"} & set(env.wf.ops())
+    assert not {"move", "delete", "point.capture", "dock.promote"} & set(env.wf.ops())
 
 
 def test_to_inside_from_stops(env):
@@ -461,6 +467,9 @@ def test_apply_moves_into_one_container_then_archives_the_block(env, capsys):
     wf = env.wf
     assert all(wf.nodes[i]["parent_id"] == "box" for i in ("live", "owes", "nested", "untagged", "respage", "tether"))
     assert wf.nodes["box"]["parent_id"] == PRIMARY and wf.nodes["livest"]["parent_id"] == "live"
+    # The container is a local Anchor Dock before anything moves in: the daily cut peeks a root's parent as a Dock.
+    assert wf.docks == {"box"} and ("anchor", "dock.promote", {"node_handle": "box", "local": True}) in wf.calls
+    assert wf.ops().index("dock.promote") < wf.ops().index("move")
     assert "block" in wf.gone and "done" in wf.gone and "record" in wf.gone
     assert files(env) == ["manager-sessions-300-301.json"]
     exported = json.loads((wf.folder / "manager-sessions-300-301.json").read_text())["nodes"]
@@ -556,7 +565,27 @@ def test_rerun_after_an_interruption_reuses_the_container_and_skips_done_moves(e
     env.wf.refresh = {"success": True}
     captures = env.wf.ops().count("point.capture")
     assert run(env, apply=True) == 0
-    assert env.wf.ops().count("point.capture") == captures and "block" in env.wf.gone
+    assert env.wf.ops().count("point.capture") == captures and "block" in env.wf.gone and env.wf.docks == {"box"}
+
+
+def test_a_container_left_by_a_lost_capture_reply_is_reused_and_made_a_dock(env):
+    def lose_reply():
+        env.wf.on_capture = lambda: None
+        raise RuntimeError("Workflowy SDK session closed before its reply")   # made, reply lost
+
+    env.wf.on_capture = lose_reply
+    assert apply_after_dry_run(env) == 1
+    assert "box" in env.wf.nodes and not env.wf.docks and "move" not in env.wf.ops()
+    assert run(env, apply=True) == 0
+    assert env.wf.ops().count("point.capture") == 1 and env.wf.docks == {"box"}
+    assert env.wf.nodes["live"]["parent_id"] == "box" and "block" in env.wf.gone
+
+
+def test_container_that_cannot_become_a_dock_stops_before_any_move(env):
+    env.wf.promote_reply = {"success": False, "error": "refused"}
+    assert apply_after_dry_run(env) == 1
+    assert "move" not in env.wf.ops() and "delete" not in env.wf.ops() and "block" in env.wf.nodes
+    assert "could not be made a local Anchor Dock" in receipt(env, dry=False)["stop"]
 
 
 def test_root_gone_mid_run_is_a_normal_outcome(env):
