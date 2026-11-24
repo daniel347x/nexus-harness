@@ -29,6 +29,7 @@ from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, 
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
+from .delete_guard import check as check_delete
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
 from . import adoption, channels
@@ -53,7 +54,8 @@ INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': 'Bash|Grep|Glob', 'hookCallbackId
                                     'timeout': 3600}]}
 """The host's own SDK hook, registered by every launch's initialize: Claude Code then sends every Bash, Grep
 and Glob call (auto-approved ones included) as a hook_callback with the folder its shell stands in, before
-any permission check (NativeSession.hook_callback, docs/root-search-guard.md). A later initialize without
+any permission check (NativeSession.hook_callback: the root-search guard, docs/root-search-guard.md, and on
+Bash the delete guard, docs/delete-guard.md). A later initialize without
 `hooks` (the collector's readback) keeps it; one with `hooks` replaces it. Callback hooks are not settings:
 the effective-settings readback carries none. The host answers at once while present; the one-hour callback
 budget lets the generation wait through a host gap. A host that stopped answering for `timeout` (3600 s)
@@ -1635,7 +1637,7 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-#   comment=Answers lexical permissions and merges an exact cached decision's original Workflowy association before enqueue without resetting live state; fresh calls use the sole capability-probed injector and non-Workflowy/root-search behavior is unchanged.,
+#   comment=Answers lexical permissions and merges an exact cached decision's original Workflowy association before enqueue without resetting live state; fresh calls use the sole capability-probed injector. A call the PreToolUse hook never answered is still judged for a root search and, if Bash, by the delete guard (folder unknown).,
     # ]
     def permission(self, event, text, cursor, *, workflowy_capability=None):
         """Replay exact decisions only after associating their original invocation with this observer."""
@@ -1657,7 +1659,12 @@ class NativeSession:
                                      glob_honours_gitignore=self.record.get('glob_honours_gitignore') is True)
                    if request.get('subtype') == 'can_use_tool'
                    and request.get('tool_use_id') not in self.root_search_hooked else None)
-        behavior = 'deny' if refusal else 'allow'
+        # The delete guard (docs/delete-guard.md) judges a Bash call the hook never answered, the folder unknown.
+        deleting = (self.delete_guard(request.get('input'), None)
+                    if not refusal and request.get('subtype') == 'can_use_tool' and request.get('tool_name') == 'Bash'
+                    and request.get('tool_use_id') not in self.root_search_hooked else None)
+        denial = refusal.message if refusal else (deleting.message if deleting and deleting.deny else None)
+        behavior = 'deny' if denial else 'allow'
         self.host.supervisor.incident(self.record, 'permission_request', source_cursor=cursor,
             mids=sorted(self.pending), detail={'request_id': rid, 'request_raw': member_raw(text, 'request'),
                 'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
@@ -1716,9 +1723,9 @@ class NativeSession:
                     'recovery': 'read_back_before_retry'}}
                 invocation['state'] = 'resolved'
                 behavior = 'deny'
-        if refusal:
+        if denial:
             response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
-                json.dumps(rid) + ',"response":{"behavior":"deny","message":' + json.dumps(refusal.message) + '}}}')
+                json.dumps(rid) + ',"response":{"behavior":"deny","message":' + json.dumps(denial) + '}}}')
         elif recovery_error:
             response_raw = json.dumps({'type': 'control_response', 'response': {'subtype': 'success',
                 'request_id': rid, 'response': {'behavior': 'deny', 'message': json.dumps(recovery_error)}}})
@@ -1740,7 +1747,8 @@ class NativeSession:
                 'behavior': behavior, 'response_raw': response_raw,
                 **({'workflowy_invocation': invocation, 'updated_input_raw': updated_input_raw} if invocation else {}),
                 **({'workflowy_recovery_error': recovery_error} if recovery_error else {}),
-                **({'root_search': refusal.record()} if refusal else {})}
+                **({'root_search': refusal.record()} if refusal else {}),
+                **({'delete_guard': deleting.record} if deleting else {})}
         self.store.permission(self.sid, self.generation, rid, body)
         if not input_present:
             self.event('permission_input_absent', {'request_id': rid, 'frame_cursor': cursor,
@@ -1749,7 +1757,8 @@ class NativeSession:
         self.event('permission_decision', {'request_id': rid, 'behavior': behavior,
                     'tool_name': body['tool_name'], 'tool_use_id': body['tool_use_id'],
                     'request_cursor': cursor, 'reason': body['reason'],
-                    **({'root_search': refusal.record()} if refusal else {})})
+                    **({'root_search': refusal.record()} if refusal else {}),
+                    **({'delete_guard': deleting.record} if deleting else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
 
     # @beacon[
@@ -1790,7 +1799,7 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answers every native hook_callback at once (the PreToolUse hook the host registers at initialize, so every Bash/Grep/Glob call reaches it, auto-approved ones included): denies a root search with its message, judged from the folder Claude Code reports (unknown while another main-thread Bash runs, and for the rest of a turn adopted mid-way); anything else gets no opinion. Journaled with the permissions; duplicate request IDs replay. Each answer feeds the generation's witness; a judged callback with no folder is flagged.,
+    #   comment=Answers every native hook_callback at once (the PreToolUse hook the host registers at initialize, so every Bash/Grep/Glob call reaches it, auto-approved ones included): denies a root search with its message, judged from the folder Claude Code reports (unknown while another main-thread Bash runs, and for the rest of a turn adopted mid-way); then runs the delete guard on every Bash call (deny in enforce; its record journaled either way); anything else gets no opinion. Journaled with the permissions; duplicate request IDs replay. Each answer feeds the generation's witness; a judged callback with no folder is flagged.,
     # ]
     def hook_callback(self, event, text, cursor):
         request = event.get('request', {})
@@ -1817,7 +1826,7 @@ class NativeSession:
                          {'request_id': rid, 'duplicate': True})
             return
         tool_use_id = request.get('tool_use_id') or hook_input.get('tool_use_id')
-        refusal = cwd = None
+        refusal = cwd = deleting = None
         judged = (request.get('callback_id') == ROOT_SEARCH_HOOK
                   and hook_input.get('hook_event_name') == 'PreToolUse')
         others_running = bool(self.bash_in_flight - {tool_use_id}) or self.adopted_turn
@@ -1829,25 +1838,29 @@ class NativeSession:
                 cwd = None
             refusal = judge_root_search(hook_input.get('tool_name'), hook_input.get('tool_input'), cwd, shell_cwd=cwd,
                                         glob_honours_gitignore=self.record.get('glob_honours_gitignore') is True)
-        behavior = 'deny' if refusal else 'no_opinion'
+            if not refusal and hook_input.get('tool_name') == 'Bash':
+                deleting = self.delete_guard(hook_input.get('tool_input'), cwd)  # docs/delete-guard.md
+        denial = refusal.message if refusal else (deleting.message if deleting and deleting.deny else None)
+        behavior = 'deny' if denial else 'no_opinion'
         if judged and isinstance(tool_use_id, str):
             self.root_search_hooked[tool_use_id] = behavior
             if len(self.root_search_hooked) > 1024:
                 self.root_search_hooked.pop(next(iter(self.root_search_hooked)))
         answer = ({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                          'permissionDecisionReason': refusal.message}} if refusal else {})
+                                          'permissionDecisionReason': denial}} if denial else {})
         response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
                         json.dumps(rid) + ',"response":' + json.dumps(answer) + '}}')
+        records = {**({'root_search': refusal.record()} if refusal else {}),
+                   **({'delete_guard': deleting.record} if deleting else {})}
         body = {'request_id': rid, 'request_cursor': cursor, 'decision_generation': self.generation,
                 'request_raw': member_raw(text, 'request'), 'kind': 'hook_callback',
                 'callback_id': request.get('callback_id'), 'tool_name': hook_input.get('tool_name'),
                 'tool_use_id': tool_use_id, 'hook_cwd': hook_input.get('cwd'), 'cwd_known': cwd is not None,
-                'behavior': behavior, 'response_raw': response_raw,
-                **({'root_search': refusal.record()} if refusal else {})}
+                'behavior': behavior, 'response_raw': response_raw, **records}
         self.store.permission(self.sid, self.generation, rid, body)
         self.event('hook_decision', {'request_id': rid, 'behavior': behavior, 'callback_id': body['callback_id'],
                    'tool_name': body['tool_name'], 'tool_use_id': tool_use_id, 'request_cursor': cursor,
-                   'cwd_known': body['cwd_known'], **({'root_search': refusal.record()} if refusal else {})})
+                   'cwd_known': body['cwd_known'], **records})
         if not judged:
             self.event('hook_callback_unknown', {'request_id': rid, 'frame_cursor': cursor,
                        'callback_id': request.get('callback_id')})
@@ -1856,6 +1869,26 @@ class NativeSession:
                                      tool_use_id=tool_use_id, condition='cwd_missing' if (
                                          not isinstance(hook_input.get('cwd'), str) and not others_running) else None)
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    # @beacon[
+    #   id=opc@NativeSession.delete_guard,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=The Claude side of the delete guard (docs/delete-guard.md): one Bash call's command, its folder (None when unknown) and the session's identity (cc- id, role, labels for the reviewer) through delete_guard.check; returns its Decision (deny in enforce) or None. A failure here is an event, never a broken hook answer.,
+    # ]
+    def delete_guard(self, tool_input, cwd):
+        command = tool_input.get('command') if isinstance(tool_input, dict) else None
+        if not isinstance(command, str):
+            return None
+        labels = self.record.get('labels') if isinstance(self.record.get('labels'), dict) else {}
+        context = {'role': self.record.get('role'), 'model': self.record.get('model'),
+                   **{key: labels[key] for key in ('title', 'kind', 'quick', 'manager_session', 'conductor', 'program',
+                                                   'socket', 'seat_base') if labels.get(key) is not None}}
+        try:
+            return check_delete(command, cwd, session='cc-' + self.sid, backend='claude', context=context)
+        except Exception as error:  # delete_guard.check already turns its own failures into refusals
+            self.event('delete_guard_error', {'failure': type(error).__name__})
+            return None
 
     def fork_notice_witness(self, event, cursor):
         """The outcome check on the fork notice fix: a task notice before a freshly forked process's first input can only

@@ -1212,18 +1212,19 @@ generation's record says whether its settings env makes Glob honour `.gitignore`
 keeps its stored settings), and Glob is judged by it.
 
 **The root-search hook.** Every launch's `initialize` registers one SDK hook,
-`{"PreToolUse":[{"matcher":"Bash|Grep|Glob","hookCallbackIds":["root-search-guard"],"timeout":30}]}`
+`{"PreToolUse":[{"matcher":"Bash|Grep|Glob","hookCallbackIds":["root-search-guard"],"timeout":3600}]}`
 (`INITIALIZE_HOOKS`), so Claude Code sends every Bash, Grep and Glob call, including those it would
 approve itself, as a `hook_callback` before any permission check, carrying the folder its shell
-stands in (`cwd`). The host answers each one at once: a root search gets
+stands in (`cwd`). The host answers each one at once: a root search, or on Bash a delete the
+[delete guard](delete-guard.md) refuses in enforce, gets
 `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"…"}}`,
 which Claude Code shows the model as the tool's error; anything else gets `{}` (no opinion: the
 normal permission path follows, and does not judge that call again). Each answer is journaled in the
 permissions table (`kind: "hook_callback"`, `behavior: "deny"` or `"no_opinion"`, `hook_cwd`,
 `cwd_known`) with a `hook_decision` event; duplicate request IDs replay. Callback hooks are not
 settings: the effective-settings readback carries none, and the collector's readback `initialize`
-(no `hooks` key) keeps them. Nothing hangs on the hook: a host that stopped answering for its 30 s
-`timeout` would make each Bash, Grep and Glob call fail with Claude Code's "PreToolUse hook did not
+(no `hooks` key) keeps them. Nothing hangs on the hook: a host that stopped answering for its
+`timeout` (3600 s) would make each Bash, Grep and Glob call fail with Claude Code's "PreToolUse hook did not
 respond before its timeout" error (the call does not run; the turn goes on).
 
 **Its witness.** The hook rests on undocumented Claude Code behaviour, so each generation checks it

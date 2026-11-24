@@ -1,0 +1,15 @@
+{
+  "_doc": "The delete guard's repository defaults (docs/delete-guard.md). The live switch is `oc.sh delete_guard mode off|shadow|enforce` (~/.local/state/opencode-companion/delete-guard/mode.json), read on every call; it outranks `mode` here. The reviewer is Claude only, never GPT.",
+  "mode": "off",
+  "allow_window_minutes": 15,
+  "deny_hold_hours": 24,
+  "review_in_shadow": true,
+  "max_reviews_per_hour": 20,
+  "review_stale_minutes": 10,
+  "review_timeout_seconds": 300,
+  "reviewer": [
+    {"model": "claude-opus-5-5", "effort": "max"},
+    {"model": "claude-opus-5-5", "effort": "xhigh"}
+  ],
+  "log_max_bytes": 1000000
+}

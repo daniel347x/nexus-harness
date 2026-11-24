@@ -55,7 +55,8 @@ if [ "$_OC_NAME" = "archive_schedule" ] && [ "${1:-}" != "--deliver" ]; then _OC
 
 # These commands use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
 # backup and tripwire are among them on purpose: both must run when the daemon, the venvs or ~/.config are gone.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ]; then
+# delete_guard too: its switch must work, and a refused agent's `wait` must answer, whatever else is down.
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ]; then
   _OC_FAST_PY="${OC_PY:-python3}"
   if [ "$_OC_NAME" = "allocator" ] && [ -z "${OC_PY:-}" ] && [ -x "$HOME/.local/share/opencode-companion/allocator-venv/bin/python" ]; then
     _OC_FAST_PY="$HOME/.local/share/opencode-companion/allocator-venv/bin/python"

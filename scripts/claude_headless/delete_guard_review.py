@@ -1,0 +1,162 @@
+"""The delete guard's reviewing agent (docs/delete-guard.md, "The reviewer").
+
+A refusal starts `oc_delete_guard.py review RID` as its own process (delete_guard.spawn_review). It asks one
+deciding Claude model, never GPT (the `deciding` seat ladder: Opus 5.5 at max effort, then xhigh), whether that
+exact command may run, and writes ALLOW or DENY into the review record. ALLOW lets the same command (same text,
+same folder, same session) through once when the agent runs it again within the window; DENY, no answer, a
+failure or a timeout leaves it refused.
+
+The model runs as a one-shot `claude -p` on the host's pinned binary and the selected Max login (the host's own
+environment sanitizer and account selection), with no tools, no MCP servers, no settings sources and no saved
+session: it reads the command as text and can do nothing else.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from . import delete_guard as guard
+
+SYSTEM = """You are the delete guard's reviewer in Dan's agent harness. An AI agent ran a shell command that \
+deletes something recursively. A text guard refused it because it could not prove that every target lies inside \
+the agent's own scratch, temp or worktree folders. You decide whether this exact command may run when the agent \
+runs it again. You have no tools: judge the text only, and never rewrite the command.
+
+Why the guard exists: on 2026-11-23 an agent ran `HOME="$(mktemp -d …)" python3 probe.py; rc=$?; rm -rf "$HOME"`. \
+A prefix assignment applies only to its own command, so `rm -rf "$HOME"` deleted the real home folder. Most \
+refusals, though, are ordinary cleanups the guard cannot resolve without running anything: `shutil.rmtree(p)` of a \
+temp folder in a Python heredoc, `rm -rf "$(dirname "$X")"` of a folder the same command made, a loop over a \
+scratch listing.
+
+The places an agent may delete in: …/__repos/oc-scratch/<project>/<anything> (scratch), /tmp/<x>, /mnt/c/tmp/<x>, \
+/var/tmp/<x>, a folder made by mktemp in the same command, linked git worktrees (`git worktree remove`, \
+…/__repos/oc-worktrees/<x>, .codenomad/worktrees/<x>), ~/.cache/<x>, and build output inside a repository \
+(node_modules, __pycache__, dist, build, .pytest_cache …).
+
+Answer ALLOW only when you are confident, from the text alone, that every path the command can delete is the \
+agent's own scratch, temporary, test or build output, something it or this very command created and nobody else \
+needs, and that no variable (empty or set elsewhere), glob, `cd`, prefix assignment, loop or command substitution \
+can make it reach anything else.
+
+Answer DENY when it could reach the home folder or any folder directly in it (~/.config, ~/.local, ~/.claude, \
+~/backups …), a drive or a folder at a drive's top (/mnt/e/…, /mnt/c/…), a whole repository or anything in a \
+repository's primary checkout other than build output, the quick-worker instructions folder, backups \
+(E:\\WSL-Backup), Claude, OpenCode or Workflowy state, another agent's files, or anything you cannot pin down. \
+When in doubt, DENY: a wrong DENY costs the agent a minute; a wrong ALLOW can destroy Dan's data.
+
+Reply with exactly one JSON object and nothing else: {"verdict": "ALLOW" or "DENY", "reason": "<one or two \
+sentences the agent can act on>"}"""
+
+
+def prompt(record):
+    """The reviewer's one message: the command, its folder, the guard's reason and targets, and whose it is."""
+    context = record.get('context') or {}
+    refusal = record.get('refusal') or {}
+    lines = [
+        'The refused command (exactly as the agent wrote it; token-shaped strings masked):',
+        '<command>', guard.mask(record.get('command') or ''), '</command>',
+        '',
+        f"The folder its shell starts in: {record.get('cwd') or 'unknown'}",
+        f"The guard's reason: `{refusal.get('form')} {refusal.get('target')}`: {refusal.get('reason')}",
+        f"Where the guard resolved the target: {', '.join(refusal.get('paths') or []) or 'unresolved'}",
+        f"Backend: {record.get('backend')}; session: {record.get('session')}",
+    ]
+    for key in ('role', 'program', 'title', 'socket', 'agent', 'kind', 'launcher', 'row', 'parent_seat'):
+        if context.get(key):
+            lines.append(f'{key}: {str(context[key])[:300]}')
+    lines.append('')
+    lines.append('May this exact command run? Answer with the JSON object only.')
+    return '\n'.join(lines)
+
+
+VERDICT_RX = re.compile(r'\{[^{}]*"verdict"\s*:\s*"(ALLOW|DENY)"[^{}]*\}', re.S)
+
+
+def parse_verdict(text):
+    """(verdict, reason) from the model's reply, or None when it gave no clear answer (which keeps it refused)."""
+    found = None
+    for match in VERDICT_RX.finditer(text or ''):
+        found = match
+    if not found:
+        return None
+    try:
+        value = json.loads(found.group(0))
+        return value['verdict'], str(value.get('reason') or '').strip()[:600]
+    except (ValueError, KeyError, TypeError):
+        return found.group(1), ''
+
+
+def claude_run(message, model, effort, timeout):
+    """One tool-less `claude -p` turn on the pinned binary and the selected login; returns its reply text."""
+    from .launch import CLI, sanitize_environment
+    from .accounts import account_environment, selected_account
+    env, _removed = sanitize_environment(dict(os.environ))
+    env = account_environment(env, selected_account())
+    argv = [CLI, '-p', '--output-format', 'json', '--model', model, '--effort', effort, '--tools', '',
+            '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt', SYSTEM]
+    done = subprocess.run(argv, input=message, capture_output=True, text=True, timeout=timeout, env=env,
+                          cwd=str(guard.ensure_dir(guard.state_dir())))
+    if done.returncode != 0:
+        raise RuntimeError(f'claude exited {done.returncode}: {(done.stderr or done.stdout or "")[-300:]}')
+    try:
+        reply = json.loads(done.stdout)
+    except ValueError:
+        return done.stdout
+    if reply.get('is_error'):
+        raise RuntimeError('claude reported an error: ' + str(reply.get('result'))[:300])
+    return str(reply.get('result') or '')
+
+
+# @beacon[
+#   id=opc@delete_guard_review.review,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The delete guard's reviewer for one pending review record: asks the deciding Claude ladder (Opus 5.5 max, then xhigh; never GPT) through a tool-less claude -p whether that exact command may run, and records ALLOW (lets the identical re-run through once within the window) or DENY; no answer, a failure or the timeout records failed, which keeps it refused.,
+# ]
+def review(review_id, *, runner=None):
+    """Decide one pending review and write the verdict into its record; returns the record."""
+    path = guard.review_path(review_id)
+    record = guard.read_json(path)
+    if not record or record.get('state') != 'pending':
+        return record
+    conf = guard.settings()
+    runner = runner or claude_run
+    message = prompt(record)
+    deadline = time.monotonic() + float(conf['review_timeout_seconds'])
+    attempts, outcome = [], None
+    for rung in conf['reviewer']:
+        model, effort = rung.get('model'), rung.get('effort')
+        if not isinstance(model, str) or not model.startswith('claude-'):
+            attempts.append({'model': model, 'error': 'not a Claude model: the reviewer is Claude, never GPT'})
+            continue
+        left = deadline - time.monotonic()
+        if left <= 5:
+            break
+        try:
+            parsed = parse_verdict(runner(message, model, effort, left))
+        except subprocess.TimeoutExpired:
+            attempts.append({'model': model, 'effort': effort, 'error': 'timeout'})
+            break
+        except Exception as error:  # an unavailable rung: try the next one
+            attempts.append({'model': model, 'effort': effort, 'error': f'{type(error).__name__}: {error}'[:300]})
+            continue
+        if parsed is None:
+            attempts.append({'model': model, 'effort': effort, 'error': 'no verdict in the reply'})
+            outcome = None
+            break
+        outcome = {'verdict': parsed[0], 'reason': parsed[1], 'model': model, 'effort': effort}
+        break
+    current = guard.read_json(path) or record
+    if current.get('key') != record.get('key') or current.get('requested_at') != record.get('requested_at'):
+        return current  # superseded by a newer request for the same command
+    state = {'ALLOW': 'allow', 'DENY': 'deny'}.get((outcome or {}).get('verdict'), 'failed')
+    decided = {**current, 'state': state, 'decided_at': guard.now_ms(), 'verdict': outcome, 'attempts': attempts}
+    guard.write_json(path, decided)
+    guard.log_event({'event': 'verdict', 'review': review_id, 'state': state, 'mode': current.get('mode'),
+                     'backend': current.get('backend'), 'session': current.get('session'),
+                     'reason': (outcome or {}).get('reason') or (attempts[-1].get('error') if attempts else None),
+                     'model': (outcome or {}).get('model'), 'effort': (outcome or {}).get('effort'),
+                     'command': guard.mask(current.get('command') or '')[:400]}, conf)
+    return decided

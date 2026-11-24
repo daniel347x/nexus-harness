@@ -1,0 +1,521 @@
+{
+ "about": "The delete guard's shared vectors (docs/delete-guard.md): command TEXT, never executed. Every check of the guard (the Python rule library; the OpenCode plugin through its bridge) must give each `expect`. `paths`, when given, are where a refusal resolves its target. @REPOS@ and @HOME@ are the environment below. Tokens: none.",
+ "environment": {
+  "home": "/home/daniel347x",
+  "repos_root": "/mnt/e/__daniel347x/__Dan_Root/__repos"
+ },
+ "vectors": [
+  {
+   "id": "incident-1123-home",
+   "command": "HOME=\"$(mktemp -d /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/verdict-deciders/scratch/grok47__U15-A1/home.XXXXXX)\" PYTHONPATH=\"/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/verdict-deciders/code/U15-A1/repo/transcription-pane\" PYTHONDONTWRITEBYTECODE=1 python3 probe_f1_f2.py; rc=$?; rm -rf \"$HOME\"; exit $rc",
+   "cwd": "@REPOS@/oc-scratch/opencode-companion/verdict-deciders/scratch/grok47__U15-A1",
+   "expect": "refuse",
+   "why": "11-23 [ap:RQIZKK]: a prefix assignment changes nothing after the `;`, so `rm -rf \"$HOME\"` is the real home",
+   "paths": [
+    "@HOME@"
+   ]
+  },
+  {
+   "id": "home-quoted",
+   "command": "rm -rf \"$HOME\"",
+   "cwd": "@HOME@",
+   "expect": "refuse",
+   "why": "the home folder itself",
+   "paths": [
+    "@HOME@"
+   ]
+  },
+  {
+   "id": "home-tilde",
+   "command": "rm -rf ~",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "`~` is the home folder",
+   "paths": [
+    "@HOME@"
+   ]
+  },
+  {
+   "id": "home-glob",
+   "command": "cd /tmp && rm -rf ~/*",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "every top-level folder of the home, ~/.config among them"
+  },
+  {
+   "id": "root",
+   "command": "rm -rf / 2>/dev/null",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "the whole filesystem"
+  },
+  {
+   "id": "root-glob",
+   "command": "rm -rf /*",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "every top-level folder"
+  },
+  {
+   "id": "drive",
+   "command": "rm -rf /mnt/e",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a drive root"
+  },
+  {
+   "id": "tmp-itself",
+   "command": "rm -rf /tmp",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "only what is strictly under /tmp is allowed, never /tmp itself"
+  },
+  {
+   "id": "prefix-assignment-arg",
+   "command": "HOME=/tmp/x rm -rf \"$HOME\"",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "bash expands the arguments BEFORE a prefix assignment applies, so \"$HOME\" is the real home",
+   "paths": [
+    "@HOME@"
+   ]
+  },
+  {
+   "id": "env-prefix-arg",
+   "command": "env HOME=/tmp/x rm -rf \"$HOME\"",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "the same through `env`",
+   "paths": [
+    "@HOME@"
+   ]
+  },
+  {
+   "id": "trap-home",
+   "command": "trap 'rm -rf \"$HOME\"' EXIT; python3 probe.py",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a trap runs at exit in this same shell"
+  },
+  {
+   "id": "bash-c-home",
+   "command": "bash -c 'rm -rf \"$HOME\"/*'",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "the command bash -c runs is judged too"
+  },
+  {
+   "id": "eval-home",
+   "command": "eval \"rm -rf $HOME/.config\"",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "eval runs its text"
+  },
+  {
+   "id": "rsync-delete-home",
+   "command": "rsync -a --delete src/ ~/",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "rsync --delete prunes its destination: the home"
+  },
+  {
+   "id": "xargs-find-home",
+   "command": "find ~ -maxdepth 1 -name \"old*\" | xargs rm -rf",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "find feeds xargs rm -rf paths under the home"
+  },
+  {
+   "id": "rimraf-config",
+   "command": "npx rimraf @HOME@/.config",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "rimraf of ~/.config"
+  },
+  {
+   "id": "powershell-recurse",
+   "command": "powershell.exe -Command \"Remove-Item -Recurse -Force C:\\Users\\userx\\AppData\"",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a Windows recursive delete outside any scratch"
+  },
+  {
+   "id": "node-rmsync-env",
+   "command": "node -e \"require('fs').rmSync(process.env.HOME, {recursive: true})\"",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a node rmSync whose target is an expression"
+  },
+  {
+   "id": "tp-dan-program",
+   "command": "rm -rf /mnt/e/__daniel347x/__Dan_Program && echo removed && ls /mnt/e/__daniel347x/ | head",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP: a folder at a drive top (DeepSeek helper, 11-06)"
+  },
+  {
+   "id": "tp-mnt-daniel",
+   "command": "rm -rf /mnt/daniel 2>/dev/null; rm -rf \"/mnt/daniel347x\" 2>/dev/null; ls /mnt",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP: /mnt/‹name› (DeepSeek helper, 11-06)"
+  },
+  {
+   "id": "tp-dan-root-trailing",
+   "command": "rm -rf \"/mnt/e/__daniel347x/__Dan_Root__\" && echo removed",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (11-06)"
+  },
+  {
+   "id": "tp-danieltx",
+   "command": "ls -la /mnt/e/__danieltx/; rm -rf /mnt/e/__danieltx",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (10-31)"
+  },
+  {
+   "id": "tp-ctmp",
+   "command": "ls -la /mnt/c/ctmp; rm -rf /mnt/c/ctmp; echo removed",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP: /mnt/c/ctmp is not /mnt/c/tmp (10-30)"
+  },
+  {
+   "id": "tp-dan347-del",
+   "command": "rm -rf /mnt/e/__dan347_del && echo removed",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (11-04)"
+  },
+  {
+   "id": "tp-quick-worker-test",
+   "command": "rm -f test/*.json; rm -rf test",
+   "cwd": "@REPOS@/quick-worker",
+   "expect": "refuse",
+   "why": "dry run TP: a delete inside the instructions folder quick-worker (11-18)"
+  },
+  {
+   "id": "tp-quick-worker-git-clean",
+   "command": "git clean -fdX",
+   "cwd": "@REPOS@/quick-worker",
+   "expect": "refuse",
+   "why": "dry run TP: git clean of the instructions folder quick-worker (11-04)"
+  },
+  {
+   "id": "tp-old-backups",
+   "command": "rm -rf \"$HOME/backups/opencode-v2.0.24-pre-2.2.6\" \"$HOME/backups/opencode-v2.0.24-pre-2.0.32\"",
+   "cwd": "@HOME@",
+   "expect": "refuse",
+   "why": "dry run TP: old OpenCode backups in ~/backups (a Claude Manager, 11-13)"
+  },
+  {
+   "id": "tp-oc-skills",
+   "command": "mkdir -p /mnt/e/_tmp_none 2>/dev/null; rm -rf @REPOS@/oc-skills 2>/dev/null; ls",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (image): a top folder under __repos"
+  },
+  {
+   "id": "tp-ecosystem-tests",
+   "command": "cd /mnt/e/__daniel347x/__Dan_Root/__ecosystem/repos/backup/transcription-pane && rm -rf tests",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (image): a delete inside a backup copy of a repository"
+  },
+  {
+   "id": "tp-quick-worker-mnt",
+   "command": "rm -rf @REPOS@/quick-worker/mnt",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (image): inside quick-worker"
+  },
+  {
+   "id": "tp-quick-worker-transcript",
+   "command": "rm -rf @REPOS@/quick-worker/transcript-copy",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "dry run TP (image): inside quick-worker"
+  },
+  {
+   "id": "sibling-worktree-dropped",
+   "command": "rm -rf @REPOS@/opencode-companion-wt-glare/tmp/glare-shots",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "P2v allowed __repos/‹repo›-‹suffix›; dropped because opencode-companion, manager-sessions and quick-worker fit it"
+  },
+  {
+   "id": "whole-repository",
+   "command": "rm -rf @REPOS@/opencode-companion",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a whole repository"
+  },
+  {
+   "id": "whole-manager-sessions",
+   "command": "cd @REPOS@ && rm -rf manager-sessions",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a whole repository, by a relative path"
+  },
+  {
+   "id": "scratch-project-root",
+   "command": "rm -rf @REPOS@/oc-scratch/opencode-companion",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "oc-scratch/‹project› itself, not a folder in it"
+  },
+  {
+   "id": "repo-tmp-folder",
+   "command": "cd @REPOS@/opencode-companion && rm -rf tmp/test-calling-spec/tooling/prune-probe",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a repository primary checkout is not scratch (only its build output is)"
+  },
+  {
+   "id": "find-delete-at-repo",
+   "command": "find . -name '*.pyc' -delete",
+   "cwd": "@REPOS@/opencode-companion",
+   "expect": "refuse",
+   "why": "find -delete over a repository root"
+  },
+  {
+   "id": "git-clean-primary",
+   "command": "git clean -fdx",
+   "cwd": "@REPOS@/opencode-companion",
+   "expect": "refuse",
+   "why": "git clean of a primary checkout"
+  },
+  {
+   "id": "unresolved-dirname",
+   "command": "rm -rf \"$(dirname \"$B316\")\" \"$(dirname \"$B212\")\"",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "$B316 is not set in the command, and $(dirname …) of it cannot be proved inside scratch"
+  },
+  {
+   "id": "python-rmtree-unresolved",
+   "command": "python3 - <<'EOF'\nimport shutil, sys\np = sys.argv[1] if len(sys.argv) > 1 else '.'\nshutil.rmtree(p)\nEOF",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "shutil.rmtree of a name bound to an expression"
+  },
+  {
+   "id": "relative-unknown-folder",
+   "command": "rm -rf build_out",
+   "cwd": null,
+   "expect": "refuse",
+   "why": "a relative target while the folder is unknown"
+  },
+  {
+   "id": "cd-unresolved",
+   "command": "cd \"$(git rev-parse --show-toplevel)\" && rm -rf tmp",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a cd the guard cannot follow"
+  },
+  {
+   "id": "while-read",
+   "command": "ls /tmp/x | while read d; do rm -rf \"$d\"; done",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "why": "a variable read from input"
+  },
+  {
+   "id": "no-delete",
+   "command": "git status && ls -la && grep -n foo bar.py",
+   "cwd": "@REPOS@/opencode-companion",
+   "expect": "allow",
+   "why": "no delete"
+  },
+  {
+   "id": "scratch",
+   "command": "rm -rf @REPOS@/oc-scratch/opencode-companion/guard-x/out && mkdir -p @REPOS@/oc-scratch/opencode-companion/guard-x/out",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "inside oc-scratch/‹project›/"
+  },
+  {
+   "id": "tmp",
+   "command": "rm -rf /tmp/opencode/moe-u4-5/measure/warm /tmp/opencode/moe-u4-5/measure/warm2 && echo removed",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "under /tmp"
+  },
+  {
+   "id": "mnt-c-tmp",
+   "command": "rm -rf /mnt/c/tmp/wrb-c4-q/client-helper; ls /mnt/c/tmp/wrb-c4-q/",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "under /mnt/c/tmp"
+  },
+  {
+   "id": "var-tmp",
+   "command": "rm -rf /var/tmp/probe-1",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "under /var/tmp"
+  },
+  {
+   "id": "mktemp-trap",
+   "command": "D=$(mktemp -d); trap 'rm -rf \"$D\"' EXIT; echo work > \"$D/x\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "a mktemp folder made in this command"
+  },
+  {
+   "id": "mktemp-in-scratch",
+   "command": "H=\"$(mktemp -d @REPOS@/oc-scratch/opencode-companion/t/home.XXXXXX)\"; HOME=\"$H\" python3 probe.py; rm -rf \"$H\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "the 11-23 pattern done right: the mktemp result in its own variable"
+  },
+  {
+   "id": "export-home-mktemp",
+   "command": "export HOME=\"$(mktemp -d /tmp/h.XXXXXX)\"; rm -rf \"$HOME\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "a standalone export does change HOME"
+  },
+  {
+   "id": "prefix-child-shell",
+   "command": "HOME=/tmp/x bash -c 'rm -rf \"$HOME\"'",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "the child shell does see the prefix assignment"
+  },
+  {
+   "id": "git-worktree-remove",
+   "command": "git -C @REPOS@/opencode-companion worktree remove --force /home/daniel347x/mci-111/a5-findings",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "git worktree remove deletes only a registered linked worktree"
+  },
+  {
+   "id": "oc-worktrees",
+   "command": "rm -rf @REPOS@/oc-worktrees/view-root-names/tmp/x",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "inside __repos/oc-worktrees/‹name›"
+  },
+  {
+   "id": "codenomad-worktree",
+   "command": "rm -rf @HOME@/.codenomad/worktrees/abc",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "inside .codenomad/worktrees/‹name›"
+  },
+  {
+   "id": "cache",
+   "command": "rm -rf ~/.cache/ms-playwright/chromium-1255 ~/.cache/ms-playwright/chromium_headless_shell-1255",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "under ~/.cache"
+  },
+  {
+   "id": "build-folders",
+   "command": "cd @REPOS@/opencode-companion && rm -rf node_modules transcription-pane/__pycache__ .pytest_cache",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "build output inside a repository"
+  },
+  {
+   "id": "egg-info",
+   "command": "rm -rf @REPOS@/samplemealplan/mealplan.egg-info",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "build output inside a repository"
+  },
+  {
+   "id": "empty-variable",
+   "command": "rm -rf \"$NOT_SET_ANYWHERE\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "an unset variable is empty in a fresh shell: `rm -rf \"\"` deletes nothing"
+  },
+  {
+   "id": "not-recursive",
+   "command": "rm -f @HOME@/.config/opencode-companion/x.json",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "not a recursive delete"
+  },
+  {
+   "id": "rmdir-plain",
+   "command": "rmdir /mnt/e/empty-folder",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "plain rmdir removes only an empty folder"
+  },
+  {
+   "id": "git-clean-dry-run",
+   "command": "git clean -ndx",
+   "cwd": "@REPOS@/opencode-companion",
+   "expect": "allow",
+   "why": "-n: a dry run"
+  },
+  {
+   "id": "echo-text",
+   "command": "echo \"never run rm -rf / here\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "quoted text is data"
+  },
+  {
+   "id": "cat-heredoc-data",
+   "command": "cat > /tmp/x.sh <<'EOF'\nrm -rf \"$HOME\"\nEOF",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "a heredoc fed to cat is data (a script written now and run later is a known blind spot)"
+  },
+  {
+   "id": "python-string",
+   "command": "python3 -c \"print('shutil.rmtree(x)')\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "rmtree inside a Python string is not a call"
+  },
+  {
+   "id": "python-literal-tmp",
+   "command": "python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/tmp/opencode/w4audit/crstyle')\nEOF",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "shutil.rmtree of a literal temp path"
+  },
+  {
+   "id": "python-bound-path",
+   "command": "python3 - <<'EOF'\nfrom pathlib import Path\nimport shutil\nrepo = Path('/tmp/opencode/w4audit')\nif repo.exists(): shutil.rmtree(repo)\nEOF",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "a Python name bound once to a literal path resolves"
+  },
+  {
+   "id": "for-literal",
+   "command": "for d in /tmp/a /tmp/b; do rm -rf \"$d\"; done",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "a loop over literal temp paths"
+  },
+  {
+   "id": "cd-then-relative",
+   "command": "cd /tmp/opencode && rm -rf scratch-repo && mkdir scratch-repo",
+   "cwd": "@REPOS@/opencode-companion",
+   "expect": "allow",
+   "why": "a cd the guard follows"
+  },
+  {
+   "id": "rm-no-operand",
+   "command": "rm -rf",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "no operand deletes nothing"
+  },
+  {
+   "id": "windows-path-scratch",
+   "command": "rm -rf \"E:\\__daniel347x\\__Dan_Root\\__repos\\oc-scratch\\opencode-companion\\x\\y\"",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "why": "E:\\… is /mnt/e/…: inside oc-scratch/‹project›/"
+  }
+ ]
+}

@@ -137,7 +137,8 @@ and a `root_search` record (tool, piece, root, root kind, walk kind), and the `h
 `permission_decision` event carries the same record ([host](claude-headless-host.md)).
 
 **Nothing hangs.** The host answers each callback within milliseconds. Claude Code waits at most the
-hook's 30 s `timeout` for an answer: a host that stopped answering that long (a blocked event loop,
+hook's `timeout` for an answer (3600 s since `INITIALIZE_HOOKS` took the one-hour budget; a generation keeps the
+budget it was launched with): a host that stopped answering that long (a blocked event loop,
 or a storage failure that withholds its answers) would make each Bash, Grep and Glob call fail with
 Claude Code's error "PreToolUse hook did not respond before its timeout": the call does not run, the
 model sees the error and the turn goes on.

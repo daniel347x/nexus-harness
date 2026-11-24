@@ -191,6 +191,7 @@ I'm Daniel Nissenbaum: an ex-principal at Microsoft (five years), an individual 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md): the operator reference (the previous README): the Manager CLI, seats, forks and forklifts, doorbells, telemetry.
 - [`docs/claude-headless-host.md`](docs/claude-headless-host.md) and [`docs/claude-headless-manager.md`](docs/claude-headless-manager.md): the Claude Code host and the headless Manager.
 - [`docs/server-lifecycle.md`](docs/server-lifecycle.md): what the OpenCode restart does, step by step.
+- The guards on every agent shell call: [`docs/root-search-guard.md`](docs/root-search-guard.md) (whole-tree searches from a root) and [`docs/delete-guard.md`](docs/delete-guard.md) (recursive deletes outside scratch, with a reviewing agent and one switch: `oc.sh delete_guard mode`).
 - [`transcription-pane/README.md`](transcription-pane/README.md): the Manager App, part by part.
 - [`docs/readme/README.md`](docs/readme/README.md): how this page's screenshots are made.
 - [NEXUS](https://github.com/daniel347x/workflowy-nexus): the Workflowy tooling underneath.
