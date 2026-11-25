@@ -8,7 +8,7 @@ Checks below are for the machine you are setting up, not commands to install or 
 | Requirement | Used by | Check |
 |---|---|---|
 | Windows with WSL 2, an Ubuntu distribution with systemd, and Windows interop | Both runtimes, system and user timers, and launching Windows tools from WSL | `wsl.exe --list --verbose` shows the intended distribution at version 2; verify PID 1 in the install guide |
-| Windows PowerShell 5.1 and Task Scheduler | The sign-in task, the backup watchdog, and the Windows tripwire watcher | In `powershell.exe`, `Get-Command Get-ScheduledTask` |
+| Windows PowerShell 5.1, Task Scheduler and `conhost.exe` | The sign-in task and the backup and tripwire watchers; the watchers use `conhost --headless` | In `powershell.exe`, `Get-Command Get-ScheduledTask,conhost.exe` |
 | PowerShell 7 (`pwsh.exe`) | NEXUS setup and the daemon launch from the reboot script | From WSL, `pwsh.exe --version` |
 | Git for Windows and Windows `uv` | NEXUS's Windows deployment installer; it provisions its own base Python and environment | In PowerShell 7, `Get-Command git,uv` |
 | Chrome, a Workflowy account and the unpacked NEXUS GLIMPSE extension | Broker tab connection, live Workflowy tools, and the Manager App browser | In NEXUS, `system.broker.status` shows the signed-in Workflowy endpoint |
@@ -42,8 +42,11 @@ sudo -n apt-get install -y ca-certificates curl gh git iproute2 jq python3 ripgr
 | `xz-utils` | Unpack the official WSL Node `.tar.xz` | `xz --version` |
 
 Keep the normal Ubuntu base: `bash`, `coreutils`, `findutils`, `grep`, `sed`,
-`mawk` or another `awk`, `tar`, `gzip`, `procps`, and `util-linux` (`flock`).
-Check with `command -v bash sha256sum find grep sed awk tar gzip ps flock`.
+`mawk` or another `awk`, `tar`, `gzip`, `procps`, `tzdata`, and `util-linux`.
+The [connection setting](docs/install.md) uses `sysctl` from `procps`;
+`tzdata` supplies the local timer schedules, and `util-linux` supplies `flock`
+and `setsid`. Check with `command -v bash sha256sum find grep sed awk tar gzip ps sysctl flock setsid`
+and `test -r /usr/share/zoneinfo/UTC`.
 The distro also supplies `systemd`, `systemctl`, `loginctl` and `sudo`; check
 `systemctl --user list-timers --all` and `sudo -n true` after step 2 of the guide.
 The tripwire uses Linux inotify directly through libc, not `inotify-tools`.
@@ -71,12 +74,15 @@ inputs, not packages. The [install guide](docs/install.md) puts them in order.
 | Requirement if used | Used by | Check |
 |---|---|---|
 | `ssh-mcp` from WSL npm, A100 profile and permitted SSH key; `openssh-client` for direct shell SSH | The A100 MCP and direct remote work, not local Manager operation | OpenCode reports the `ssh-gpu1` MCP connected (setup checklist [ap:MESGYS] row 4) |
-| WSL `cloudflared` and the matching Cloudflare Access application | A second phone door, separate from Tailscale | `systemctl is-active cloudflared` |
+| WSL `cloudflared`, Ubuntu `python3-jwt` and `python3-cryptography`, and the matching Cloudflare Access application | A second phone door, separate from Tailscale; the App validates Access tokens using PyJWT with RSA support in its system Python | `systemctl is-active cloudflared && /usr/bin/python3 -c 'from jwt.algorithms import RSAAlgorithm'` |
 | SyncBack Pro and Backblaze on Windows | Dan's separate off-machine copy of the Manager Library; not installed by the WSL backup | Check the latest Library mirror and upload in those apps ([ap:SDSOWU]) |
 | ElevenLabs API access | Manager App dictation and Read Aloud; local chat does not depend on it | Try a short dictation and Read Aloud in the App after adding the keys |
 | Git for Windows and Windows Python for optional local commit hooks | Optional repo-specific pre-commit hooks, not the Engine Room delete guard | `python --version` in Windows |
 | `bubblewrap`, `passt`, `nftables` in WSL | The A/B replay box only | `command -v bwrap pasta nft` |
 
-Development and diagnostics are not runtime prerequisites. Use
-[`scripts/run_tests.sh`](scripts/run_tests.sh) for companion Python tests;
-the App's [browser checks](transcription-pane/README.md#checks) have their own driver.
+Development and diagnostics are not runtime prerequisites. The existing
+`oc.sh allocator setup` (if using the local solver) and
+[`scripts/run_tests.sh --setup`](scripts/run_tests.sh) (for companion tests)
+use Ubuntu's `python3-venv`; check `python3 -m venv --help`. They manage their
+own dependencies, not a replacement for `.venv-wsl`. The App's
+[browser checks](transcription-pane/README.md#checks) have their own driver.

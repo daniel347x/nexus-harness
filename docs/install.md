@@ -12,7 +12,8 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
 1. **Windows · install WSL and desktop tools.** Install WSL and Ubuntu
    (`wsl.exe --install -d Ubuntu` from an elevated PowerShell if WSL is absent;
    follow Windows' reboot prompt). The known base is Ubuntu 24.04. Open
-   Ubuntu once and create the WSL user.
+   Ubuntu once and create the WSL user. The stock layout uses `daniel347x`:
+   the Claude host's binary and the backup's home paths refer to that user.
    Install the Windows tools in [Requirements](../REQUIREMENTS.md#windows).
    Use the same Windows login for Chrome, NEXUS and the scheduled tasks.
    **Check:** `wsl.exe --list --verbose` lists `Ubuntu` as version `2`.
@@ -54,7 +55,16 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    **Check:** `gh auth status --hostname github.com` and the checkout checks in
    [Requirements](../REQUIREMENTS.md#wsl-runtimes-and-checkouts).
 
-4. **Windows · install and connect NEXUS.** Follow the NEXUS checkout's
+4. **WSL · install the dead-connection setting.** Run
+   `oc net_sysctl --install` as the setup user. It uses `sudo -n`, writes
+   and applies the maintained WSL drop-in, and needs no restart. It bounds
+   dead network connections, not silent model turns. This command uses
+   system Python and does not need either runtime or the NEXUS SDK.
+   **Check:** `oc net_sysctl --status` exits 0 when the file and live setting
+   are in place. See [Dead connections](REFERENCE.md#dead-connections-ocsh-net_sysctl)
+   and checklist [ap:MESGYS] row 17.
+
+5. **Windows · install and connect NEXUS.** Follow the NEXUS checkout's
    `docs/DEPLOYMENT.md` (*First adoption* and *Start when no daemon is running*):
    set up the Workflowy API key using that page's supported source. It must be
    available to the same Windows user at subsequent sign-ins too. In
@@ -67,7 +77,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    `system.broker.status` shows the real Workflowy tab. See [ap:60JURN] and
    [ap:P3M192].
 
-5. **WSL · install the runtimes and the existing SDK environment.** Follow
+6. **WSL · install the runtimes and the existing SDK environment.** Follow
    [Requirements](../REQUIREMENTS.md#wsl-runtimes-and-checkouts), setup checklist
    [ap:MESGYS] rows 1 and 5, and Claude setup [ap:O85CA0]. Put
    `~/.local/bin` and `~/.opencode/bin` on the login shell's PATH, ahead of
@@ -91,13 +101,17 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    `.venv` from WSL or start a second daemon. **Check:** use the runtime and
    Node platform checks in [Requirements](../REQUIREMENTS.md#wsl-runtimes-and-checkouts).
 
-6. **Both · set machine-specific paths and storage before starting services.**
+7. **Both · set machine-specific paths and storage before starting services.**
    In `config/opencode.json`, verify the `workflowy` MCP URL is the Windows
    address **as reached from WSL**, and its `{file:…}` reference points at the
    actual Windows user's `broker_token`. Check the WSL gateway with
    `ip route show default` for NAT; don't copy yesterday's IP or Windows profile
    name. If using A100, check that MCP's WSL command and profile too. The master
    config lives in the repo, not the installed OpenCode copy ([ap:LDBMXC] §2).
+   The Claude host has its own default Windows token-file path in
+   `scripts/claude_headless/launch.py`. If that path does not match, use its
+   supported `WORKFLOWY_MCP_BEARER` override in the host's launch environment,
+   without printing or committing the token.
    Prepare the Manager Library on E:, with distinct `history` and `workflowy`
    destinations. Verify `config/session-history.json`, the GLIMPSE extension's
    **Options → Archive folder**, and the user, home and backup roots in
@@ -106,11 +120,11 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    component settings, not just a different working directory. For a move,
    restore the Library and marks as in [ap:83WM6D], not over a fresh ★ store.
    Only if there has never been a star store, run `oc marks cutover --fresh-start`
-   after the CLI can reach NEXUS (step 7) and before starting the App.
+   after the CLI can reach NEXUS (step 8) and before starting the App.
    **Check:** the configured folders are the intended actual destinations;
    NEXUS `system.archives.list` reads the intended Workflowy archive folder.
 
-7. **WSL · first OpenCode service and proxy start.** From the companion root,
+8. **WSL · first OpenCode service and proxy start.** From the companion root,
    in a WSL login shell, run `bash scripts/restart_oc_server.sh` **for the cold
    first start, when neither OpenCode nor the proxy is running**. It probes the
    master config, installs the worker instructions, plugins and agents, and
@@ -125,7 +139,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    `oc delete_guard status` shows `enforce`. Never print the service password
    or the raw credential endpoint.
 
-8. **WSL and browser · sign in and bind the accounts.** For OpenCode, use
+9. **WSL and browser · sign in and bind the accounts.** For OpenCode, use
    `opencode auth login` and the provider methods in [ap:6OR1G0]. Retrieve
    required keys from the local Keys Dock (`a01027c6`), not from the repo.
    Use **Sign in with ChatGPT** for OpenCode and the private-server procedure
@@ -139,21 +153,21 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    **Check:** `opencode auth list`, `claude auth status`, and
    `oc usage --provider chatgpt --list-accounts` if using those meters.
 
-9. **WSL · Claude host and Manager App.** Run `bash scripts/claude_host.sh start`
-   and check `printf '{}' | bash scripts/claude_host.sh call health`.
-   For the phone, set up Tailscale in Windows
-   (`tailscale serve --bg http://127.0.0.1:9911`) and join the phone to the
-   tailnet. Set the actual Serve origin and login in
-   `~/.config/opencode-companion/pane-remote.json` before starting the App.
-   The optional Cloudflare door has its own setup. See [ap:UPYN76],
-   [ap:JIE6CI] and the [App guide](../transcription-pane/README.md#remote-manager-app-access-through-tailscale-serve-optional-off-by-default).
-   For voice features set the ElevenLabs keys as in checklist row 16. Run
-   `bash transcription-pane/start.sh`; the History sweep is built into the App,
-   not a separate scheduled task. **Check:** the host returns health, the
-   desktop App answers at `http://127.0.0.1:9911`, and `/m` opens on the phone
-   if configured.
+10. **WSL · Claude host and Manager App.** Run `bash scripts/claude_host.sh start`
+    and check `printf '{}' | bash scripts/claude_host.sh call health`.
+    For the phone, set up Tailscale in Windows
+    (`tailscale serve --bg http://127.0.0.1:9911`) and join the phone to the
+    tailnet. Set the actual Serve origin and login in
+    `~/.config/opencode-companion/pane-remote.json` before starting the App.
+    The optional Cloudflare door has its own setup. See [ap:UPYN76],
+    [ap:JIE6CI] and the [App guide](../transcription-pane/README.md#remote-manager-app-access-through-tailscale-serve-optional-off-by-default).
+    For voice features set the ElevenLabs keys as in checklist row 16. Run
+    `bash transcription-pane/start.sh`; the History sweep is built into the App,
+    not a separate scheduled task. **Check:** the host returns health, the
+    desktop App answers at `http://127.0.0.1:9911`, and `/m` opens on the phone
+    if configured.
 
-10. **WSL · system and user timers.** First install the validated
+11. **WSL · system and user timers.** First install the validated
     `91-wsl-backup` sudoers rule from [Backup → Install](backup.md#install-once-per-machine)
     for the setup user and applicable local paths. Run these as that user:
 
@@ -174,12 +188,12 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     (`oc backup status` for the backup).
     Configure the separate SyncBack/Backblaze copy only if used ([ap:SDSOWU]).
 
-11. **WSL · per-session memory cap and its watcher.** Pending the memory-cap
+12. **WSL · per-session memory cap and its watcher.** Pending the memory-cap
     program's installer and activation steps [ap:X67R0V]. Use its setup
     checklist row and checks once landed; the system OOM setting in step 2
     is not the per-session cap.
 
-12. **Both · sentinel tripwire.** Follow [Tripwire → First-time setup](tripwire.md#first-time-setup-on-a-fresh-machine).
+13. **Both · sentinel tripwire.** Follow [Tripwire → First-time setup](tripwire.md#first-time-setup-on-a-fresh-machine).
     Check that the configured watch folders actually exist. The stock list
     includes extra Claude account homes and `samplemealplan/.git`; do not make
     fake repositories or account homes. If you need a different list on a
@@ -194,7 +208,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     re-registers the Windows task. **Check:** `oc tripwire status` ends
     *All sentinels present and watched.*
 
-13. **Windows · watchdog and enabled sign-in task.** From the companion root
+14. **Windows · watchdog and enabled sign-in task.** From the companion root
     in Windows PowerShell 5.1, as your normal Windows user:
 
     ```powershell
@@ -210,7 +224,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     invocation, not a machine-wide policy change. **Check:** each script's
     `-Status`; the sign-in task reads `Ready` ([ap:OPEHD6]).
 
-14. **Both · put the Engine Room to work.** The sign-in task runs
+15. **Both · put the Engine Room to work.** The sign-in task runs
     `bash scripts/start_after_reboot.sh` one minute after Windows sign-in
     ([ap:5BMTLI]); run it by hand on the new machine if you want the standing
     seats before the next sign-in. It starts the missing services and recovers
