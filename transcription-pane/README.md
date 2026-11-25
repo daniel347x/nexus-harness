@@ -4091,7 +4091,8 @@ a sheet over the whole page; Close or Escape returns to everything as it was. Th
 `/tokens` (↗ own tab), and a link may carry a view: `/tokens?view={"preset":"7d","programs":[{"key":"[ap:CORE]","label":"…"}],"dim":"line"}`.
   It reads the usage ledger (`usage.sqlite`, `docs/usage-db.md`) and nothing else; it never writes.
 - **Pick a window and programs:** presets (1 h … 30 d, Today, Yesterday, All, each Claude login's week), ‹ ›, zoom out, exact
-  times, or drag across the timeline to zoom (↶ back). A preset ends at the ledger's newest build, shown as *Ledger through
+  times, the overview strip (the last 90 days: drag across it, or click, to set the window), or drag across the timeline to
+  zoom (↶ back). A preset ends at the ledger's newest build, shown as *Ledger through
   ‹time› · N min old*. **All programs · All quick · All full**, or pick programs by title or handle (each with its shape, its
   tokens in the window and its lifetime total, which is never added to a window). A click on a table row looks inside it: a
   program becomes the selection split by line, any other row becomes a filter and the split moves one level down.

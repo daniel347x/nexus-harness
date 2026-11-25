@@ -46,6 +46,10 @@ html[data-embedded="true"] #tk-top h1 { display: none; }
 .tk-classbar { display: flex; height: 5px; border-radius: 3px; overflow: hidden; margin-top: 3px; min-width: 12ch; }
 .tk-h { margin: 6px 0 2px; font-size: 12px; font-weight: 600; color: var(--dim); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .tk-chart { position: relative; min-width: 0; }
+.tk-over { position: relative; min-width: 0; }
+.tk-over[hidden] { display: none; }
+.tk-overcanvas { display: block; max-width: 100%; touch-action: pan-y; cursor: crosshair; }
+.tk-over .tk-brush { bottom: 13px; }
 .tk-chartlabel { color: var(--dim); font-size: 11px; min-height: 2px; }
 .tk-canvas { display: block; max-width: 100%; touch-action: pan-y; }
 .tk-brush { position: absolute; top: 0; bottom: 22px; background: rgba(90, 169, 255, .18); border: 1px solid var(--blue); pointer-events: none; }

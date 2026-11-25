@@ -9,7 +9,7 @@
 // output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
 const opcTokens = (() => {
   const C = globalThis.opcTokensCore;
-  const STORE = 'opc_tokens_v1', STALE_SECONDS = 16 * 60;
+  const STORE = 'opc_tokens_v1', STALE_SECONDS = 16 * 60, OVERVIEW = {last: 90 * 86400, bucket: 21600};
   const INK = '#c9d4e3', DIM = '#8794a8', GRID = '#273041', BG = '#11151c';
   const FONT = '12px system-ui, -apple-system, "Segoe UI", sans-serif';
   const DEFAULTS = {preset: '24h', custom: null, mode: 'window', bucket: 'auto', programs: 'all', dim: 'program', dim2: '', filters: {},
@@ -58,7 +58,8 @@ const opcTokens = (() => {
     try { Object.assign(state, JSON.parse(storage?.getItem(STORE) || '{}')); } catch (_) { /* unreadable choices: the defaults */ }
     if (options.initial && typeof options.initial === 'object') Object.assign(state, options.initial);   // a link's own view (tokens.html?view=…)
     if (typeof state.filters !== 'object' || !state.filters) state.filters = {};
-    const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
+    const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0},
+      over: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
     const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0};
     let seq = 0;
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
@@ -68,7 +69,7 @@ const opcTokens = (() => {
 
     host.classList.add('tk');
     const root = {};
-    for (const name of ['bar', 'sel', 'ctl', 'status', 'totals', 'timeline', 'breakdown', 'lines', 'hist', 'about']) host.append(root[name] = el(name === 'status' ? 'div' : 'section', 'tk-' + name));
+    for (const name of ['bar', 'over', 'sel', 'ctl', 'status', 'totals', 'timeline', 'breakdown', 'lines', 'hist', 'about']) host.append(root[name] = el(name === 'status' ? 'div' : 'section', 'tk-' + name));
     root.status.setAttribute('role', 'status');
     const tip = el('div', 'tk-tip'); tip.hidden = true; host.append(tip);
 
@@ -96,6 +97,8 @@ const opcTokens = (() => {
     }
     async function load() {
       const good = await ask('main', C.buildRequest(state, windowOf()));
+      // The overview strip: the last 90 days in six-hour bars, read once per ledger build.
+      if (good && slots.over.answer?.asOf !== slots.main.answer.asOf && !slots.over.pending) ask('over', {schemaVersion: C.SCHEMA, last: OVERVIEW.last, bucket: OVERVIEW.bucket, mode: 'window', programs: 'all', groupBy: ['family'], measure: 'tokens', top: 12});
       if (good && state.compare && slots.main.answer) {
         const w = C.compareWindow(slots.main.answer.window, state.compare);
         await ask('other', C.buildRequest({...state, lines: false, hist: false}, w, {bucket: slots.main.answer.bucket.seconds}));
@@ -161,6 +164,41 @@ const opcTokens = (() => {
       for (const size of ['auto', ...C.BUCKETS]) { const o = el('option', null, size === 'auto' ? 'bucket: auto' + (a ? ' (' + C.fmtBucket(a.bucket.seconds) + ')' : '') : C.fmtBucket(size)); o.value = size; bucket.append(o); }
       bucket.value = String(state.bucket); bucket.addEventListener('change', () => set({bucket: bucket.value === 'auto' ? 'auto' : Number(bucket.value)}));
       box.append(mode, bucket);
+    }
+    // ---- the overview strip: ninety days at a glance, the window marked on it; drag across it (or click) to set the window
+    function paintOver() {
+      const o = slots.over.answer, a = slots.main.answer, box = root.over; box.hidden = !o;
+      if (!o) return;
+      if (!box.firstChild) {
+        const canvas = el('canvas', 'tk-overcanvas'), brush = el('div', 'tk-brush'); brush.hidden = true; canvas.dataset.chart = 'overview';
+        canvas.title = 'The last 90 days of the ledger, all programs. Drag across it to set the window; a click moves the window there.';
+        box.append(canvas, brush);
+        let down = null;
+        const x = event => event.clientX - canvas.getBoundingClientRect().left;
+        canvas.addEventListener('pointerdown', event => { down = x(event); try { canvas.setPointerCapture?.(event.pointerId); } catch (_) { /* still drags inside the canvas */ } });
+        canvas.addEventListener('pointermove', event => { if (down === null) return; const p = x(event); brush.hidden = false; brush.style.left = Math.min(down, p) + 'px'; brush.style.width = Math.abs(p - down) + 'px'; });
+        canvas.addEventListener('pointerup', event => {
+          const geo = ui.geometry.over, start = down, p = x(event); down = null; brush.hidden = true;
+          if (!geo || start === null) return;
+          const t = px => geo.t0 + Math.max(0, Math.min(geo.n, Math.round(px / geo.bw))) * geo.size;
+          if (Math.abs(p - start) >= 6) { const from = t(Math.min(start, p)), to = t(Math.max(start, p)); if (to > from) setWindow(from, to); return; }
+          const w = slots.main.answer?.window; if (!w) return;
+          const span = w.to - w.from, mid = geo.t0 + (p / geo.bw) * geo.size; setWindow(mid - span / 2, mid + span / 2);
+        });
+      }
+      const canvas = box.firstChild, width = Math.max(320, box.clientWidth), height = 44, plot = height - 13, ctx = prep(canvas, width, height);
+      const st = C.stack(o.series, 'tokens', state.noCache), n = o.bucket.count, bw = width / n, most = st.max || 1, t0 = o.bucket.t0, size = o.bucket.seconds;
+      ctx.fillStyle = '#3d5a80';
+      for (let i = 0; i < n; i++) if (st.totals[i] > 0) { const h = Math.max(1, (plot - 2) * st.totals[i] / most); ctx.fillRect(i * bw, plot - h, Math.max(bw - 0.4, 0.6), h); }
+      ctx.fillStyle = DIM; ctx.textAlign = 'center'; ctx.font = '11px system-ui, sans-serif';
+      for (const tick of C.timeTicks(t0, t0 + n * size, Math.max(3, Math.floor(width / 120)))) ctx.fillText(tick.label, Math.min(width - 18, Math.max(18, (tick.at - t0) / size * bw)), height - 6);
+      if (a) {
+        const x0 = Math.max(0, (a.window.from - t0) / size * bw), x1 = Math.min(width, (a.window.to - t0) / size * bw);
+        ctx.fillStyle = 'rgba(90,169,255,.22)'; ctx.strokeStyle = '#5aa9ff'; ctx.lineWidth = 1;
+        if (x1 > 0 && x0 < width) { ctx.fillRect(x0, 0, Math.max(3, x1 - x0), plot); ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0 - 1), plot - 1); }
+      }
+      ui.geometry.over = {bw, n, t0, size, width};
+      canvas.setAttribute('aria-label', 'Overview: ' + n + ' buckets of ' + C.fmtBucket(size) + ' up to ' + C.fmtClock(o.window.to) + ', the window marked');
     }
     function paintSel() {
       const a = slots.main.answer, box = root.sel; box.textContent = '';
@@ -651,11 +689,11 @@ const opcTokens = (() => {
     }
 
     function paint() {
-      paintBar(); paintSel(); paintCtl(); paintStatus(); paintTotals(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); paintAbout();
+      paintBar(); paintOver(); paintSel(); paintCtl(); paintStatus(); paintTotals(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); paintAbout();
       host.dataset.ready = slots.main.answer ? 'true' : 'false';
     }
     let resizeTimer = 0;
-    const onResize = () => { win.clearTimeout(resizeTimer); resizeTimer = win.setTimeout(() => { if (slots.main.answer) { paintTimeline(); paintBreakdown(); paintLines(); paintHist(); } }, 120); };
+    const onResize = () => { win.clearTimeout(resizeTimer); resizeTimer = win.setTimeout(() => { if (slots.main.answer) { paintOver(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); } }, 120); };
     win.addEventListener('resize', onResize);
     // Read again when the page is looked at again and its answer is older than a build: on demand, never a poller.
     const onShow = () => { if (doc.visibilityState !== 'hidden' && slots.main.answer && !slots.main.pending && now() - slots.main.answer.asOf > STALE_SECONDS && clock() - slots.main.at > 60) load(); };

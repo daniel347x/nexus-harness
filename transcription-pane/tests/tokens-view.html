@@ -43,7 +43,13 @@
     check('the timeline is painted, 360 thirty-second buckets wide, with one legend entry per series',painted(tl)&&d.api.ui.geometry.main.n===360&&d.all('.tk-timeline .tk-legend .tk-litem').length===A.all.series.length&&/360 buckets of 30 s/.test(tl.getAttribute('aria-label')));
     check('the breakdown: bars painted, one table row per program or lane plus the total, lanes as their own rows',painted(d.q('canvas[data-chart="bars"]'))&&d.all('.tk-table tr.tk-row').length===A.all.rows.length&&
       !!d.q('tr[data-key="lane:unattributed"]')&&!!d.q('tr[data-key="lane:managers"]')&&/Total of this selection/.test(d.text('.tk-total'))&&d.text('.tk-total td:nth-child(2)')==='23');
-    // ---- hover: the bucket's own contributors
+    // ---- the overview strip: ninety days, read once, dragged to set the window
+    const over=d.q('canvas[data-chart="overview"]'),og=d.api.ui.geometry.over;
+    check('the overview strip is read once for the build (90 days, six-hour bars), painted, with the window marked',same(d.asked[1],{schemaVersion:1,last:7776000,bucket:21600,mode:'window',programs:'all',groupBy:['family'],measure:'tokens',top:12})&&
+      d.asked.length===2&&painted(over)&&/the window marked/.test(over.getAttribute('aria-label')));
+    point(over,'pointerdown',10*og.bw,10);point(over,'pointermove',50*og.bw,10);point(over,'pointerup',50*og.bw,10);await sleep(10);
+    check('dragging across the overview strip sets the window on its bucket grid, and the strip is not read again',d.last().from===og.t0+10*og.size&&d.last().to===og.t0+50*og.size&&d.asked.filter(b=>b.last===7776000).length===1);
+    d.all('.tk-bar .tk-chip').find(b=>b.textContent==='↶ back').click();await sleep(10);
     const geo=d.api.ui.geometry.main,busy=geo.stack.totals.findIndex(v=>v>0);
     point(tl,'pointermove',geo.m.l+(busy+0.5)*geo.bw,60);
     check('hovering a bucket names its time, its series and the sessions with the most tokens ['+d.text('.tk-tip').slice(0,90)+']',!d.q('.tk-tip').hidden&&/Most tokens in this bucket/.test(d.text('.tk-tip'))&&d.all('.tk-tip .tk-tiprow').length>=2);
@@ -125,6 +131,7 @@
     {const linked=document.createElement('div');linked.style.width='900px';document.body.append(linked);const asked=[];
       opcTokens.mount(linked,{transport:b=>{asked.push(b);return Promise.resolve(good(pick(b)));},clock:()=>NOW,storage:null,initial:{preset:'7d',programs:[{key:FULL,label:'The full fixture'}],dim:'line'}});await sleep(10);
       check('a link\'s own view is what the pane asks for first',asked[0].last===604800&&same(asked[0].programs,[FULL])&&same(asked[0].groupBy,['line'])&&asked[0].lines===true);linked.remove();}
+    check('the overview strip was read once in the whole session',d.asked.filter(b=>b.last===7776000).length===1);
     check('the choices are remembered for the next opening',JSON.parse(d.api.state&&JSON.stringify(d.api.state)).preset==='24h'&&d.api.state.hist===true);
     // ================================================================ the phone-wide host
     const frame=document.getElementById('phone');
