@@ -467,7 +467,7 @@ prompt-only: `oc.sh ask` and `steer` do not refuse it. `--wait-on` takes the fla
 byte for byte, take its run id (JSON `detail.summary.update.runId`, or `build.runId` when `cache.focusMatched`), wait
 with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure wait: 0 ready, 4 failed, 2 still building), then
 take the text of the entry whose `account.runId` is RUN (`jq -j .account.text`), never `summary.text`, which carries a
-fallback label or the live messages.
+fallback label or the live messages. The JSON receipt example requires `jq` in WSL (`sudo apt-get install -y jq`).
 
 **Immediate display and the common background owner.** Without `--wait`, a verbose request displays its requested account first,
 else a labelled fallback: for the standing account, the newest standing account (an earlier boom version's accounts
