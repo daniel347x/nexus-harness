@@ -39,3 +39,9 @@ The side-channel probe compares the native addition and first steer with the arc
 Once the Conductor opens scoring, run `limited 6300s bash replay_box/box.sh option3 --arm A --run A3-1`, then B, C and the next round, using the corresponding arm in the run name. Keep at most five boxes running. `--dry` labels a pilot never counted. The box uses a 90-minute worker deadline; if a run reaches it, keep its evidence and ask the Conductor before retrying. Use a new name for any approved rerun.
 
 `runs/<run>/out/` has the run label and summary, transcript, scripted Conductor journal, helper exports, S5 lists, request bodies and the Option 1 `grader/` packet shape. Never run Git on a run folder from outside the box. Follow [ap:PWMH6K] for the Piece 6 runbook, including the inputs to keep fixed and the blind packet handoff.
+
+## The model A/B at the 11:42 cut
+
+`models.py` replays the same cut on other models ([ap:LE090B]). The worker's history up to the cut is rebuilt once without thinking: no reasoning part and no provider-native field. Every arm imports that one file, sets the session's model to its own and delivers #54 verbatim. Run it in a scratch root of its own: `REPLAY_ROOT=…/oc-scratch/opencode-companion/model-ab-1142`, with a copy of the late-cut kit and the box grant. `box.sh models kit` writes the rebuilt history and stages the Anthropic and Go keys. The box's OpenCode holds placeholders, and its proxy sends the real key to each host.
+
+`box.sh models capture --arm A --run N` records an arm's first request with every route closed. `box.sh models diff` compares two captures: raw bytes within one wire format, and history, system text and tools across formats. `box.sh models run --arm A --run N` runs one arm, `--dry` for a run never counted. Its `out/usage.json` gives calls, tokens and the API value. Keep one refresher running for the GPT arms.

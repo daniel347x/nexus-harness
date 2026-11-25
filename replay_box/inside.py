@@ -8,6 +8,8 @@ runs) and drives one mode:
   option1   deliver arm X's #54 for real; wait for idle; collect the run's outputs
   option2   (the Claude stage) see option2.py
   probe3, capture3, option3  start with the job's original empty session and repository, not a worktree or history
+  capturem, optionm  the model A/B (models.py): the rebuilt history without thinking, the arm's model, #54 verbatim;
+            every route's request bodies recorded, provider keys sent by the proxy
 Everything it starts is stopped on exit.
 """
 from __future__ import annotations
@@ -100,7 +102,7 @@ git -C {wt} status --short
 
 
 def start_services(run: box.Run, *, capture_only: bool, arm: str | None = None,
-                   opening_fixture: bool = False) -> OpenCodeAPI:
+                   opening_fixture: bool = False, models: bool = False) -> OpenCodeAPI:
     if run.option3:
         from replay_box.option3 import start_stub
         start_stub(run, arm or "A", start)
@@ -111,11 +113,14 @@ def start_services(run: box.Run, *, capture_only: bool, arm: str | None = None,
     penv["XDG_STATE_HOME"] = str(run.out / "proxy-state")
     bearer = KIT / "secrets/box-chatgpt-access"
     go_key = run.kit / "secrets/go-key"
+    keys = run.out / "provider-keys.json"
     start("proxy", [PY, "-m", "replay_box.proxy_run", "--proxy-dir", str(KIT / "proxy"), "--capture",
                      str(run.out / "requests"), *(["--capture-only"] if capture_only else []),
-                     *(["--all-offline"] if run.option3 and capture_only else []),
+                     *(["--all-offline"] if (run.option3 or models) and capture_only else []),
                      *(["--opening-fixture", str(run.kit / "launch.json")] if opening_fixture else []),
                      *(["--go-key-file", str(go_key)] if run.option3 and go_key.is_file() and not capture_only else []),
+                     *(["--record-all"] if models else []),
+                     *(["--provider-keys", str(keys)] if models and keys.is_file() and not capture_only else []),
                      *(["--bearer-file", str(bearer)] if bearer.exists() else [])], run, penv)
     wait_port(8766)
     wait_port(4097)
@@ -278,22 +283,30 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
 #   id=oc-replay-box@inside.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Starts the isolated services and supervises both OpenCode cuts; the job-start modes include the offline side-channel and helper launch proof.,
+#   comment=Starts the isolated services and supervises both OpenCode cuts; the job-start modes include the offline side-channel and helper launch proof; the model A/B modes import the rebuilt history under the arm's model and deliver #54 verbatim.,
 # ]
 def main(argv=None) -> int:
-    """Supervise both OpenCode cuts, including the job-start side-channel proof, and stop the private services."""
+    """Supervise both OpenCode cuts, including the job-start side-channel proof and the model A/B, and stop the
+    private services."""
     ap = argparse.ArgumentParser(prog="inside")
     ap.add_argument("--run", required=True)
     ap.add_argument("--mode", required=True,
-                    choices=("probe", "capture", "option1", "probe3", "capture3", "script3", "option3"))
+                    choices=("probe", "capture", "option1", "probe3", "capture3", "script3", "option3",
+                             "capturem", "optionm"))
     ap.add_argument("--arm", choices=sorted(ARMS))
+    ap.add_argument("--model-arm", help="the model A/B's arm (models.MODEL_ARMS)")
     ap.add_argument("--deadline", type=int, default=5400)
     ap.add_argument("--opening-reference", action="store_true")
     a = ap.parse_args(argv)
+    models_mode = a.mode in ("capturem", "optionm")
+    if models_mode and not a.model_arm:
+        ap.error("--model-arm is required for the model A/B modes")
     if a.opening_reference and a.mode != "capture3":
         ap.error("--opening-reference requires an offline Option 3 capture")
     run = box.Run(a.run, option3=a.mode.endswith("3"))
     summary: dict = {"run": a.run, "mode": a.mode, "arm": a.arm, "started": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
+    if models_mode:
+        summary["model_arm"] = a.model_arm
     try:
         summary.update(network(run))
         if run.option3:
@@ -305,11 +318,17 @@ def main(argv=None) -> int:
             write_json(run.out / "start-branches.json", dict(r.split() for r in refs.stdout.splitlines()))
         elif not (run.worktrees / WORKTREE_NAME).exists():
             summary.update(setup_worktree(run))
-        api = start_services(run, capture_only=a.mode in ("capture", "probe", "capture3", "probe3", "script3"),
-                             arm=a.arm, opening_fixture=a.mode == "capture3")
+        if models_mode:
+            from replay_box import models
+            models.write_provider_keys(run)
+        api = start_services(run, capture_only=a.mode in ("capture", "probe", "capture3", "probe3", "script3",
+                                                          "capturem"),
+                             arm=a.arm, opening_fixture=a.mode == "capture3", models=models_mode)
         if run.option3:
             launch = read_json(run.kit / "launch.json")
             sid = option3.start_session(run, api, launch, capture=a.mode == "capture3", reference=a.opening_reference)
+        elif models_mode:
+            sid = models.import_rebuilt(run, api, a.model_arm)
         else:
             sid = import_all(run, api)
         summary["sid"] = sid
@@ -342,6 +361,15 @@ def main(argv=None) -> int:
             summary["captured"] = (run.out / "requests/0001.json").exists()
         elif a.mode == "option3":
             summary.update(option3.run_worker(run, api, sid, a.arm, launch, a.deadline))
+        elif a.mode == "capturem":
+            summary["delivered"] = deliver(api, sid, "A")       # #54 verbatim: arm A is the steer as sent
+            summary["captured"] = models.await_first_request(run, 300)
+            api.call("POST", f"/api/session/{sid}/interrupt")
+            summary["first_request"] = models.first_model_request(run)
+        elif a.mode == "optionm":
+            summary["delivered"] = deliver(api, sid, "A")
+            summary["outcome"] = wait_idle(api, sid, a.deadline)
+            summary.update(collect(run, api, sid))
         else:
             summary["delivered"] = deliver(api, sid, a.arm)
             summary["outcome"] = wait_idle(api, sid, a.deadline)
