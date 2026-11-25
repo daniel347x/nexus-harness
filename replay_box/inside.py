@@ -175,9 +175,16 @@ def deliver(api: OpenCodeAPI, sid: str, arm: str) -> dict:
 
 
 def wait_idle(api: OpenCodeAPI, sid: str, deadline_s: int) -> str:
+    """Wait for the worker to go idle, up to the deadline. A blocking wait that outlives its 600 s socket timeout
+    means the worker is still busy: only that TimeoutError is caught, and the loop checks and waits again. Anything
+    else still ends the run as a box failure: a refused connection raises from the wait itself, and a hung server
+    from the 30 s checks that follow it."""
     end = time.time() + deadline_s
     while time.time() < end:
-        api.call("POST", f"/api/experimental/session/{sid}/wait", timeout=min(600, max(10, end - time.time())))
+        try:
+            api.call("POST", f"/api/experimental/session/{sid}/wait", timeout=min(600, max(10, end - time.time())))
+        except TimeoutError:
+            pass
         _, active = api.call("GET", "/api/session/active", timeout=30)
         _, inbox = api.call("GET", f"/api/session/{sid}/inbox", timeout=30)
         msgs = api.messages(sid)
