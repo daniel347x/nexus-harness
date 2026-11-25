@@ -247,3 +247,59 @@ test('U09 History: metadata beside a tool-ended answer is not an entry, a reply 
     {text:'Claude isMeta record\nlabelled detail',isMeta:true,originKind:'unknown',time:1800,...(history==='opencode'?{turnEnd:'succeeded'}:{})}
   ]));
 });
+
+test('U24: projected answer keeps its read witness past metadata and receipt', () => {
+  const asset = path.join(__dirname, '../static/conversation-row.js');
+  assert.ok(fs.existsSync(asset), 'interface absent: conversation-row.js');
+  const {projectEvent} = require(asset);
+  assert.equal(typeof projectEvent, 'function', 'interface absent: projectEvent export');
+  const reads = {available:true, isRead:() => false};
+  const realAnswer = 'Genuine answer 🌱';
+  const key = 'item:claude:cc-fixture@projected-answer';
+  const stamp = {key, ref:'projected-ref'};
+  const call = {block:1, id:'toolu_read', callRef:'call-read', name:'Read', status:'stored'};
+  const user = {kind:'user', semanticKind:'user', text:'Question', time:1600};
+  const metadata = [
+    {kind:'assistant', isMeta:true, semanticKind:'meta', originKind:'future-part', text:'**Recorded detail**', time:1800},
+    {kind:'user', isMeta:true, semanticKind:'meta', originKind:'replay', text:'**Replay detail**', time:1900}
+  ];
+  const receipt = {subtype:'success', is_error:false};
+  const end = {kind:'result', semanticKind:'receipt', text:realAnswer, time:2000, receipt};
+  function project(input, backend, history, outline = false) {
+    return input.map(({text, kind, semanticKind, isMeta, originKind, ...event}, seq) => {
+      const hasProse = (semanticKind === 'user' || semanticKind === 'assistant') && !!text;
+      const names = {uuid:'u24-row-'+seq, recordRef:'r24-'+seq, seq, kind, isMeta, text, textBytes:Buffer.byteLength(text)};
+      const facts = projectEvent(outline ? {...names, ...event,
+        calls:event.calls?.map(({id, block, name, star})=>({id, block, name, star}))} :
+        {...names, ...event, rowId:names.uuid, semanticKind, originKind, prose:{availability:'stored', hasProse}}, {backend, history});
+      return {...facts.round, seq, shown:facts.round.content};
+    });
+  }
+  const partial = {kind:'assistant', semanticKind:'assistant', text:'Genuine', partial:true, time:1699, calls:[call]};
+  const final = {...partial, partial:false, text:realAnswer, time:1700, star:stamp};
+  const live = fixture();
+  const liveOptions = {history:null, end:true, reads};
+  let state = live.read(project([user, partial], 'claude', false), liveOptions);
+  assert.equal(state.rounds.length, 0);
+  assert.equal(state.live.reply.uuid, 'u24-row-1');
+  const liveItems = project([user, final, ...metadata, end], 'claude', false);
+  state = live.read(liveItems, liveOptions);
+  assert.deepEqual(plain(state.rounds.map(e=>[e.info.readKey, e.info.readTime, e.info.reply.head])), [[key, 1700, realAnswer]]);
+  assert.deepEqual(plain(state.rounds.flatMap(e=>e.info.you.map(m=>m.seq))), [0]);
+  assert.deepEqual(liveItems.at(-1).receipt, receipt);
+  assert.equal(liveItems.at(-1).star, null);
+  assert.equal(live.lib.unread(liveItems, {reads}), 1);
+  for (const backend of ['claude', 'opencode']) for (const marker of [null, 'succeeded']) {
+    const earlier = {...final,text:'An earlier genuine reply',time:1650,star:{key:'item:claude:cc-fixture@earlier',ref:'earlier-ref'}};
+    const archived = [user, earlier, {...final, ...(marker ? {turnEnd:marker} : {})}, ...metadata];
+    const full = project(archived, backend, true);
+    const lean = project(archived, backend, true, true); // Compare the read facts, not History transport support for lean.
+    for (const items of [full, lean]) {
+      const view = fixture().read(items, {history:backend, end:true, reads});
+      assert.deepEqual(plain(view.rounds.map(e=>[e.info.readKey, e.info.readTime])), [[earlier.star.key, 1650], [key, 1700]]);
+      assert.deepEqual(plain(view.rounds.flatMap(e=>e.info.you.map(m=>m.seq))), [0]);
+      assert.equal(items[2].turnEnd, marker);
+      assert.equal(items.some(item=>item.kind==='result' || item.receipt), false);
+    }
+  }
+});

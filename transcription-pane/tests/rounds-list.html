@@ -397,7 +397,7 @@
     }finally{w.confirm=realConfirm;}
   };
   try {
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, handleLinks, glareCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'handle-links.js', 'glare.css'].map(read));
     // ================================================================ the phone (/m)
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

@@ -10,7 +10,7 @@
   const uuid8=n=>n+n+n+n+n+n+n+n+'-'+n+n+n+n+'-4'+n+n+n+'-8'+n+n+n+'-'+n.repeat(12);
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
-    const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
+    const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text();
     const [html,css,marked,purify,markdown,defaults,core,refineSettings,conversationReader,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),read('refine-settings.js'),
       read('conversation-reader.js'),read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),

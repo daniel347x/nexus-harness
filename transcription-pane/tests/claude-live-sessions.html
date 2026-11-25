@@ -6,7 +6,7 @@
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,label)=>{for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw new Error(label+' did not settle');};
   try{
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const [html, conversationReader, conversation, viewer, css, index, inspector]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'index.html', 'tool-inspector.js'].map(read));
     const js=conversation+'\n'+viewer;
     const reading=await read('tool-reading.js');
@@ -194,6 +194,200 @@
        check('actual selected child follows appended transcript events without target authority or context spill',el('history-events').textContent.includes('Native child final')&&api.state.target===null&&w.fixture.messages.length===0);
        check('no live transport/error and no private profile used',w.fixture.errors.length===0&&liveFixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}
+  const w24=document.getElementById('history').contentWindow,f24=w24.fixture;
+  const d24=w24.document, viewport24=d24.getElementById('history-viewport');
+  async function u24(name,body){
+    const check=(detail,passed,failureKind='behavioral red')=>results.push({
+      name:'U24: '+name+' · '+detail,passed:!!passed,...(passed?{}:{failureKind})
+    });
+    if(!f24?.api){check('viewer did not initialize',false,'unperformed');return;}
+    const hasProjection=typeof w24.opcConversationRow?.projectEvent==='function';
+    check('projection export',hasProjection,'interface absent');
+    try{await body(check,f24.api,hasProjection);}catch(error){check(String(error.stack || error),false,'unperformed');}
+    finally{w24.getSelection().removeAllRanges();f24.api.flushRepaints();}
+  }
+  const utf8Bytes=text=>new TextEncoder().encode(text).length;
+  const row24=(seq,text,fields={})=>({seq,uuid:'u24live'+seq,recordRef:'r24live'+seq,rowId:'u24live'+seq,
+    kind:'assistant',scope:'main',status:'stored',partial:false,text,textBytes:typeof text==='string'?utf8Bytes(text):null,
+    calls:[],thinking:[],orphanResults:[],semanticKind:'assistant',prose:{availability:'stored',hasProse:!!text},...fields});
+  const stamp24=(id,ref)=>({key:'item:claude:cc-native-uuid@'+id,ref});
+  const call24=(fields={})=>({block:0,id:'toolu24',name:'Read',callRef:'c24',status:'stored',
+    inputBytes:40,outputBytes:0,previewData:f24.descriptor('exact tool input'),...fields});
+  const open24=async(api,rows,extra={},session=f24.host)=>{
+    f24.eventQueue=[];f24.data=f24.page(rows,extra);
+    await api.browse(session,null,null,{readOnly:true});
+    api.setFollow(false,{byScroll:true});
+  };
+  const arrive24=async(api,rows,over={})=>{
+    f24.data=f24.page(rows,{sessionRef:api.state.session.sessionRef,scopeRef:api.state.scope.scopeRef,fileEpoch:api.state.epoch,...over});
+    return api.page(api.state.delta,'delta');
+  };
+  const hold24=node=>{
+    const selection=w24.getSelection(),range=d24.createRange();
+    range.selectNodeContents(node);selection.removeAllRanges();selection.addRange(range);
+    return {selection,anchor:selection.anchorNode,focus:selection.focusNode,start:selection.anchorOffset,end:selection.focusOffset,words:selection.toString()};
+  };
+  const still24=h=>h.selection.anchorNode===h.anchor&&h.selection.focusNode===h.focus&&
+    h.selection.anchorOffset===h.start&&h.selection.focusOffset===h.end&&h.selection.toString()===h.words;
+  await u24('a neighboring tool cannot launder an unlinked result or empty user row',async(check,api,hasProjection)=>{
+    const display={kind:'user',semanticKind:'user',prose:{availability:'stored',hasProse:false}};
+    const absent=row24(1,'',display),zero=row24(2,'',{...display,toolResults:0}),positive=row24(3,'',{...display,toolResults:2});
+    const orphan=row24(4,'',{...display,toolResults:1,orphanResults:['missing-native-id']});
+    const prefix=row24(0,'Ordinary prior words');
+    const carrier=row24(0,'',{semanticKind:'toolCarrier',calls:[call24(),call24({block:1,id:'other-id',callRef:'other-ref'})]});
+    const silent=r=>r.node.classList.contains('event-silent');
+    await open24(api,[prefix,absent,zero,positive,orphan]);
+    const first=silent(api.state.rows.get(absent.rowId));
+    await open24(api,[carrier,absent,zero,positive,orphan]);
+    const rows=[absent,zero,positive,orphan].map(e=>api.state.rows.get(e.rowId)),joined=api.state.rows.get(carrier.rowId);
+    check('the same missing count folds identically with or without a carrier',first&&silent(rows[0]));
+    check('explicit zero flags, positive count folds, and orphan id is still labelled',!silent(rows[1])&&
+      rows[1].node.classList.contains('event-flagged')&&silent(rows[2])&&!silent(rows[3])&&rows[3].node.textContent.includes('Orphan tool results: missing-native-id'));
+    check('no Inspect on the result rows and native call witnesses remain distinct',rows.every(r=>r.calls.length===0)&&
+      joined.calls[0].callRef==='c24'&&joined.calls[1].callRef==='other-ref'&&joined.calls[0].node!==joined.calls[1].node);
+    if(hasProjection)check('the unattested fold itself fabricates no linkage',rows[0].facts.display.silent===true&&rows[0].facts.callItems.length===0);
+  });
+  await u24('selected partial settles facts and receipt before the prose repaints',async(check,api,hasProjection)=>{
+    const partial=row24(0,'Readable partial 🌱',{partial:true,calls:[call24({status:'not-final-fragment',outputBytes:null})]});
+    const stamp=stamp24('final-msg','final-item-ref'),callStamp=stamp24('final-msg/toolu24','final-call-item-ref');
+    const final={...partial,uuid:'u24-native-final',rowId:'u24-native-final',partial:false,
+      text:'Complete reply version one',textBytes:26,star:stamp,time:1700,model:'claude-opus-5-5',effort:'high',
+      calls:[call24({star:callStamp,outputBytes:72})]};
+    const latest={...final,text:'Complete reply version two',textBytes:26};
+    const receipt=row24(1,final.text,{kind:'result',semanticKind:'receipt',prose:{availability:'stored',hasProse:false},
+      receipt:{subtype:'success',is_error:false,usage:{input_tokens:17,cache_read_input_tokens:0}}});
+    await open24(api,[partial]);
+    const row=api.state.rows.get(partial.rowId), article=row.node,prose=row.prose,button=row.calls[0].node;
+    const held=hold24(prose),offset=()=>article.getBoundingClientRect().top-viewport24.getBoundingClientRect().top,top=offset();
+    check('streaming reply carries no premature item or call stamp',!row.facts.star&&!api.callStar('c24')&&held.words===partial.text);
+    await arrive24(api,[receipt],{eventUpdates:[final],change:'append'});
+    check('the held desktop facts settle with exact native item, model, effort and time',
+      row.facts.partial===false&&row.facts.uuid===final.uuid&&row.facts.star?.ref===stamp.ref&&
+      row.facts.model===final.model&&row.facts.effort===final.effort&&row.facts.time===final.time);
+    const inspected=api.callStar('c24');
+    check('the existing inspector-facing getter reads the new stamp before paint',inspected?.key===callStamp.key&&inspected?.ref===callStamp.ref);
+    const result=api.state.rows.get(receipt.rowId);
+    check('this patch publishes a distinct compact receipt without duplicating answer text',result?.result?.textContent.includes('End of turn · success')&&
+      result.result.textContent.includes('cache read 0')&&!result.node.textContent.includes(final.text));
+    const facts=api.state.roundItems.find(item=>item.uuid===final.uuid);
+    check('the rounds feed already knows the answer stamp and distinct receipt',facts?.star?.key===stamp.key&&facts.partial===false&&
+      api.state.roundItems.some(item=>item.uuid===receipt.uuid&&item.receipt?.subtype==='success'&&!item.star));
+    await arrive24(api,[],{eventUpdates:[latest],change:'append'});
+    check('range endpoints, words, body, tool and reading place are still held',still24(held)&&prose.textContent===partial.text&&
+      row.node===article&&row.prose===prose&&row.calls[0].node===button&&row.deferred&&Math.abs(offset()-top)<1);
+    if(hasProjection)check('the second accepted update is current without replacing the selection',row.facts.prose.source===latest.text);
+    held.selection.removeAllRanges();api.flushRepaints();
+    check('release paints only the latest body without duplicate row or tool',prose.textContent===latest.text&&!row.deferred&&row.calls[0].node===button&&
+      api.state.rows.get(partial.rowId)===row&&api.state.rows.size===2&&api.conversationSnapshot().accounting.heldBytes===0);
+  });
+  await u24('selected thinking and body limit report current availability without erasing held words',async(check,api,hasProjection)=>{
+    const initial=row24(0,'A stored body',{star:stamp24('body-msg','body-item-ref'),calls:[call24()],
+      thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'Selectable thinking',textBytes:19}]});
+    await open24(api,[initial]);
+    const row=api.state.rows.get(initial.rowId),block=row.thinking[0];
+    block.node.open=true;
+    const requests=f24.requests.length,think=hold24(block.body);
+    const omitted={...initial,thinking:[{blockIndex:0,availability:'omitted',streaming:false,text:null,textBytes:19}]};
+    await arrive24(api,[],{eventUpdates:[omitted]});
+    check('selection keeps the same open disclosure and old thinking',still24(think)&&block.node.open&&row.thinking[0]===block&&row.deferred);
+    if(hasProjection)check('omitted thinking is current with no readable body',row.facts.thinkingBlocks[0]?.availability==='omitted'&&
+      row.facts.thinkingBlocks[0].readable===false&&row.facts.thinkingBlocks[0].bytes===19&&!Object.hasOwn(row.facts.thinkingBlocks[0],'text'));
+    think.selection.removeAllRanges();api.flushRepaints();
+    check('release preserves disclosure identity and labels omission',row.thinking[0]===block&&block.node.open&&
+      /omitted/.test(block.summary.textContent)&&!block.body.textContent.includes('Selectable thinking'));
+    const prose=hold24(row.prose),tool=row.calls[0].node;
+    const {previewData,...limitedCall}=initial.calls[0];
+    const limited={...omitted,status:'response-limit',text:null,textBytes:9000000,bodyBytes:9000400,limitBytes:8388608,
+      prose:{availability:'unavailable',hasProse:true},calls:[limitedCall]};
+    await arrive24(api,[],{eventUpdates:[limited]});
+    check('stored words and the same mounted tool are still held',still24(prose)&&row.prose.textContent===initial.text&&row.calls[0].node===tool&&row.deferred);
+    if(hasProjection)check('current unavailable prose keeps count and both identities without offering a body',
+      row.facts.prose.availability==='unavailable'&&row.facts.prose.hasProse===true&&row.facts.prose.source===null&&row.facts.prose.bytes===9000000&&
+      row.facts.star?.key===initial.star.key&&row.facts.callItems[0]?.callRef==='c24'&&row.facts.display.copy===false);
+    prose.selection.removeAllRanges();api.flushRepaints();
+    check('release labels the limit and never copies the placeholder as source',/unavailable.*response-limit/i.test(row.prose.textContent)&&
+      row.copy.hidden&&row.copySource===null&&row.calls[0].node===tool&&row.thinking[0]===block);
+    check('no projection-triggered body fetch or write',!f24.requests.slice(requests).some(([url,options])=>
+      /tool-record|\/inspect|\/send/.test(String(url))||options?.method==='POST'));
+  });
+  await u24('a nonresident replacement cannot publish a projected ghost',async(check,api,hasProjection)=>{
+    const resident=row24(99,'Resident partial',{partial:true,calls:[call24({status:'not-final-fragment',outputBytes:null})]});
+    const ghost=row24(98,'Nonresident replacement',{star:stamp24('ghost','ghost-ref')});
+    const final={...resident,text:'Resident final',textBytes:14,partial:false,star:stamp24('resident','resident-ref')};
+    await open24(api,[resident]);
+    const row=api.state.rows.get(resident.rowId);
+    await arrive24(api,[],{eventUpdates:[final,ghost],summaryUpdates:[
+      {recordRef:resident.recordRef,block:0,id:'toolu24',status:'stored',outputBytes:7},
+      {recordRef:resident.recordRef,block:0,id:'wrong-id',status:'error',outputBytes:99}
+    ]});
+    check('only resident replacement and exact call summary applied',api.state.rows.get(resident.rowId)===row&&
+      row.prose.textContent==='Resident final'&&row.calls[0].status==='stored'&&
+      row.calls[0].node.textContent.includes('Out stored: '+w24.opcToolText.size(7)));
+    check('nonresident update has no row, round item or item witness',api.state.rows.size===1&&
+      !api.state.rows.has(ghost.rowId)&&api.state.roundItems.every(item=>item.uuid!==ghost.uuid&&item.star?.key!==ghost.star.key));
+    if(hasProjection)check('current facts only reflect the matched native slot',row.facts.callItems[0].outputBytes===7&&row.facts.callItems[0].status==='stored');
+    f24.data=f24.page([{...ghost,text:'Ordinary earlier page',textBytes:21}]);
+    await api.page({fromSeq:98},'older');
+    check('ordinary earlier page establishes its own row in contiguous order',
+      api.state.rows.get(ghost.rowId)?.prose.textContent==='Ordinary earlier page'&&
+      api.state.order.join(',')===[ghost.rowId,resident.rowId].join(',')&&api.state.rows.get(resident.rowId)===row);
+  });
+  await u24('late facts cannot cross a pane epoch or generation change',async(check,api,hasProjection)=>{
+    const initial=row24(0,'Last good words',{star:stamp24('last-good','good-ref')});
+    await open24(api,[initial]);
+    let old=api.state.rows.get(initial.rowId);
+    f24.data=f24.page('not a page');
+    await api.page(api.state.delta,'delta');
+    check('invalid envelope is an unavailable read with the exact last good row',api.conversationSnapshot().status==='unavailable'&&
+      /unavailable|reconnect/i.test(d24.getElementById('history-status').textContent)&&api.state.rows.get(initial.rowId)===old&&old.prose.textContent===initial.text);
+    await open24(api,[initial]);old=api.state.rows.get(initial.rowId);
+    const held=hold24(old.prose),originalFetch=w24.fetch;
+    let release,captured=false;
+    const late=row24(0,'Departed replacement',{star:stamp24('stale','stale-ref')});
+    w24.fetch=(url,options)=>{
+      if(!captured&&String(url).startsWith('/api/claude/events?')&&String(url).includes('cursor=')){
+        captured=true;
+        return new Promise(resolve=>{release=()=>resolve(new w24.Response(JSON.stringify(f24.page([],{
+          change:'append',eventUpdates:[late]
+        }))));}); // Deliberately delivers even if the old signal was aborted.
+      }
+      return originalFetch(url,options);
+    };
+    const pending=api.page(api.state.delta,'delta');
+    try{
+      await until(()=>release,'U24 departing read captured');
+      const fresh=row24(0,'Different scope and epoch',{scope:'agent:next',star:stamp24('new-view','new-ref')});
+      const other={...f24.host,uuid:'other-native',sessionRef:'next-session',executionId:'cc-other',generation:3,
+        scopes:[{label:'agent:next',scopeRef:'next-scope'}]};
+      const rebound={sessionRef:'next-session',scopeRef:'next-scope',fileEpoch:'next-epoch',targetRef:null,generation:3};
+      f24.data=f24.page([fresh],rebound);await api.browse(other,null,null,{readOnly:true});
+      const current=api.state.rows.get(fresh.rowId);
+      release();release=null;await pending;
+      check('the late old payload and its highlight cannot cross the new binding',api.state.epoch==='next-epoch'&&
+        api.conversationSnapshot().observation.actualView.generation===3&&!old.node.isConnected&&current!==old&&
+        api.state.rows.get(fresh.rowId)===current&&current.prose.textContent===fresh.text&&
+        current.facts.star?.key===fresh.star.key&&!current.node.contains(held.selection.anchorNode));
+      if(hasProjection)check('current semantic source is only the new view',current.facts.prose.source===fresh.text);
+      const same={...fresh,text:'Same durable row in the next generation',textBytes:39};
+      await arrive24(api,[],{generation:4,eventUpdates:[same]});
+      check('generation observation alone neither renames nor discards matching durable prose',api.state.rows.get(fresh.rowId)===current&&
+        api.state.epoch==='next-epoch'&&current.prose.textContent===same.text&&api.conversationSnapshot().observation.actualView.generation===4);
+    }finally{w24.fetch=originalFetch;if(release)release();await pending;}
+  });
+  await u24('desktop adapters retain recorded roles and existing readers',async(check,api)=>{
+    const fake={...f24.host,role:'unknown',title:'Manager',nativeInput:true};
+    const archive={storeRef:'history',key:'opencode:ses_fixture_worker',archivedBackend:'opencode',role:'Manager',manager:null,targetRef:null};
+    check('read eligibility is the recorded role, not the title or Send',api.managerConversation(f24.host)&&
+      !api.managerConversation(fake)&&!api.managerConversation({...fake,role:'worker'})&&api.managerConversation(archive));
+    const child={...f24.host,sessionRef:'child-u24',uuid:'child-u24',role:'subagent',parentUuid:f24.host.uuid,
+      scopes:[{label:'agent:test',scopeRef:'child-scope24'}]};
+    const prompt=row24(0,'A child prompt',{kind:'user',semanticKind:'user',scope:'agent:test'});
+    const answer=row24(1,'Answer',{scope:'agent:test',model:'claude-opus-5-5',effort:'high',time:1763830000.5});
+    await open24(api,[prompt,answer],{sessionRef:child.sessionRef,scopeRef:'child-scope24',targetRef:null},child);
+    const user=api.state.rows.get(prompt.rowId),assistant=api.state.rows.get(answer.rowId);
+    check('recorded child prompt and its own model, effort and time are retained',user.role.textContent==='Prompt'&&
+      assistant.model.textContent==='(Opus 5.5 · high)'&&assistant.time===answer.time&&api.state.target===null&&!api.managerConversation(child));
+  });
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);document.body.dataset.testPassed=String(results.every(x=>x.passed));
 })();
 </script>

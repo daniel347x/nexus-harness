@@ -12,7 +12,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   window.fixtures={};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];

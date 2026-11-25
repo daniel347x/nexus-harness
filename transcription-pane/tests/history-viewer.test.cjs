@@ -6,7 +6,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const conversationSource=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
+const conversationSource=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');})();
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
@@ -159,21 +159,23 @@ test('📦 its tool bars are previews with no Inspect; a childKey opens the arch
   assert.deepEqual(f.live(),[]);
 });
 
-test('📦 paging is the viewer’s own: older by fromSeq, newer by cursor + fileEpoch; a 409 stale-epoch resyncs in place by position with no list read',async()=>{
+test('📦 Earlier and First use the same epoch and retain the History tail; a 409 still resyncs without a list read',async()=>{
   const hist=world(),f=fixture(hist);
   await f.api.browse(clone(seat));await f.flush();
+  const tail=resident(f).at(-1).node;
   await f.api.loadOlder();await f.flush();
   assert.deepEqual(hist.reads.at(-1),{key:KEY,fileEpoch:'h_e1',fromSeq:'50'},'older: the rows just above, by position, with the epoch');
   assert.equal(seqs(f)[0],50);
-  await f.api.fromStart(0);await f.flush();
-  assert.deepEqual(hist.reads.at(-1),{key:KEY,fromSeq:'0'},'⤒ First reads position 0 explicitly (a null cursor is the newest page here)');
-  assert.equal(f.api.state.next,'c_100');
-  await f.api.loadNewer();await f.flush();
-  assert.deepEqual(hist.reads.at(-1),{key:KEY,fileEpoch:'h_e1',cursor:'c_100'},'newer: the server cursor with its fileEpoch, never with fromSeq');
-  assert.ok(seqs(f).includes(199));
+  await f.api.toFirst();await f.flush();
+  assert.deepEqual(hist.reads.at(-1),{key:KEY,fileEpoch:'h_e1',fromSeq:'0'},'⤒ First reaches zero without re-opening');
+  assert.equal(resident(f).at(-1).node,tail);
+  assert.deepEqual(seqs(f),Array.from({length:250},(_,i)=>i));
+  const beforeLatest=hist.reads.length;
+  await f.api.latest();await f.flush();
+  assert.equal(hist.reads.length,beforeLatest,'terminal History Latest uses neither a history page nor a delta');
   // The conversation is archived again (a new body): the old epoch answers 409 and the viewer resyncs the same key by position.
   const atNow=f.requests.length,onScreen=seqs(f);hist.convs[KEY].epoch='h_e2';
-  await f.api.loadNewer();await f.flush();
+  await f.api.page({fromSeq:0},'forward');await f.flush();
   assert.ok(f.api.state.resync,'409 stale-epoch starts the existing resync');
   const from=hist.reads.length;
   await f.api.resync();await f.flush();
@@ -185,6 +187,15 @@ test('📦 paging is the viewer’s own: older by fromSeq, newer by cursor + fil
   assert.deepEqual(f.live(),[]);
 });
 
+test('📦 chronological pages continue through the issued History cursor and epoch',async()=>{
+  const hist=world(),handle=hist.handle;
+  hist.handle=url=>handle(url.startsWith('/api/history/events') && !url.includes('fileEpoch') ? url+'&fromSeq=0' : url);
+  const f=fixture(hist);await f.api.browse(clone(seat));
+  await f.api.loadNewer();
+  assert.deepEqual(hist.reads.at(-1),{key:KEY,fileEpoch:'h_e1',cursor:'c_100'});
+  assert.deepEqual(seqs(f),Array.from({length:200},(_,i)=>i));
+});
+
 test('Chain 2 W1 desktop History paints each split reply part and reaches the remaining pages',async()=>{
   const hist=world(),f=fixture(hist),turns=hist.convs[KEY].turns;
   const parts=[[199,'Before the tool result'],[200,'After the tool result']];
@@ -194,8 +205,7 @@ test('Chain 2 W1 desktop History paints each split reply part and reaches the re
   });
   await f.api.browse(clone(seat));await f.flush();
   assert.equal(resident(f).find(row=>row.seq===200)?.prose.textContent,parts[1][1]);
-  await f.api.fromStart();await f.flush();
-  await f.api.loadNewer();await f.flush();
+  await f.api.toFirst();await f.flush();
   const first=resident(f).find(row=>row.seq===199);
   assert.equal(first?.prose.textContent,parts[0][1]);
   await f.api.latest();await f.flush();
