@@ -117,7 +117,8 @@ launch() {
   [[ -n "${old:-}" ]] && handoff=(--handoff-pid "$old")
   before="$(listener_inodes)"
   ready=$(mktemp "$STATE/proxy-ready.XXXXXX")
-  OC_PROXY_READY_FILE="$ready" setsid nohup python3 "$HERE/oc_payload_proxy.py" --port "$PORT" "${handoff[@]}" \
+  OC_PROXY_READY_FILE="$ready" setsid nohup python3 "$HERE/../scripts/memory_cap_host.py" \
+    python3 "$HERE/oc_payload_proxy.py" --port "$PORT" "${handoff[@]}" \
     9>&- </dev/null >>"$LOGF" 2>&1 &
   NEW=$!
   while alive "$NEW"; do

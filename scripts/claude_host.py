@@ -12,6 +12,7 @@ from claude_headless.client import Client, required_call
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT, owner_lock, witness
 from claude_headless.store import private_dir
 from claude_headless.host_start import start_admission
+from memory_cap_host import host_argv
 
 # `call` is the operator's explicit request. These verbs only read host state, so they keep the one fast attempt
 # §10.3 gives a status/observer; every other verb is an explicit control and waits before its single send.
@@ -28,7 +29,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Maintained host start/serve: holds existing host.lock across Popen by inherited FD, retains operation/start identity before reconstruction and returns start_requested only; the exact file-first client never drives a terminal, keeps status verbs on one fast attempt and sends an explicit control once after the shared required wait (§10.3).,
+#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. Retains operation and start identity before reconstruction and returns start_requested only. The client retains exact read and control admission.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -63,14 +64,14 @@ def main():
             try:
                 with (root / 'service.log').open('ab') as log:
                     (root / 'service.log').chmod(0o600)
-                    process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                    process = subprocess.Popen(host_argv([sys.executable, str(Path(__file__).resolve()),
                         '--socket-path', str(args.socket_path), '--state-root', str(root),
                         '--silence-threshold', str(args.silence_threshold),
                         '--collection-threshold', str(args.collection_threshold),
                         '--collection-cadence', str(args.collection_cadence),
                         '--_host-lock-fd', str(lock_fd),
                         *(['--operation-id', args.operation_id] if args.operation_id else []),
-                        *(['--start-token', args.start_token] if args.start_token else []), 'serve'],
+                        *(['--start-token', args.start_token] if args.start_token else []), 'serve']),
                         pass_fds=(lock_fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             finally:
                 # Close, NOT LOCK_UN: the child's inherited open-file description keeps
