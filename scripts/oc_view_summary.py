@@ -324,21 +324,25 @@ THREAD_ASKERS = "Each was asked by Dan, unless it is marked as asked by the prog
 #   id=oc-view-summary@thread_block,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); a prompt author's question is marked as asked by it; a question no longer stored is recorded as missing.,
+#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); a prompt author's question is marked as asked by it; an older question whose cache entry was swept is read from its slim record; one in neither is recorded as missing.,
 # ]
-def thread_block(entries, related) -> dict:
+def thread_block(entries, related, records=None) -> dict:
     """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
 
     Nothing is dropped here: the route budget counts them, and the owner's ceiling (_tool_ceiling) drops the oldest
-    only as its last step. An earlier question no longer stored is recorded as missing. `text` is "" when nothing
-    is attached; `dropped` is always empty here (the ceiling fills it)."""
+    only as its last step. A key with no stored entry is read from `records` ({key: slim record}: an older question
+    the gatherer attached, whose cache entry was swept); one in neither is recorded as missing. `text` is "" when
+    nothing is attached; `dropped` is always empty here (the ceiling fills it)."""
     from oc_view_cache import _usable, effective_hint, opus_tokens
     rows, missing = [], []
     for key in related:
-        entry = entries.get(key)
+        entry, record = entries.get(key), (records or {}).get(key)
         if _usable(entry) and effective_hint(entry.get("hint")) is not None:
             rows.append({"key": key, "hint": effective_hint(entry["hint"]), "at": entry["account"].get("at"),
                          "text": entry["account"]["text"], "author": bool(entry.get("promptAuthor"))})
+        elif isinstance(record, dict) and record.get("answer") and effective_hint(record.get("question")) is not None:
+            rows.append({"key": key, "hint": effective_hint(record["question"]), "at": record.get("answeredAt"),
+                         "text": record["answer"], "author": (record.get("asker") or {}).get("kind") == "prompt_author"})
         else:
             missing.append(key)
     head = [THREAD_HEAD, THREAD_ASKERS] if any(row["author"] for row in rows) else [THREAD_HEAD]
@@ -370,16 +374,40 @@ def elided_block(rows) -> str:
                         *sections])
 
 
+def _net_line(row) -> str:
+    """One safety-net line: `earlier N` · when it was answered · the question's first 200 characters · the answer's
+    size · the path of its whole text."""
+    return (f"- `earlier {row['n']}` · answered {_asked(row['at'])} · "
+            + (f"asked by {AUTHOR_ASKER} · " if row.get("promptAuthor") else "")
+            + json.dumps(row["question"][:200] + ("…" if len(row["question"]) > 200 else ""), ensure_ascii=False)
+            + f" · {row['characters'] if isinstance(row.get('characters'), int) else len(row['text']):,} characters"
+            + f" · {row['path']}")
+
+
 def safety_net_lines(rows) -> str:
     """The safety net tool mode's gatherer is shown beside the combiner's choice: SAFETY_NET_HEAD, the bar, then one
     line per earlier question the combiner did not attach (rows as elided_block's): `earlier N` · when it was answered
     · the question's first 200 characters · the answer's size · the path of its whole text; "" when there are none."""
-    lines = [f"- `earlier {row['n']}` · answered {_asked(row['at'])} · "
-             + (f"asked by {AUTHOR_ASKER} · " if row.get("promptAuthor") else "")
-             + json.dumps(row["question"][:200] + ("…" if len(row["question"]) > 200 else ""), ensure_ascii=False)
-             + f" · {len(row['text']):,} characters · {row['path']}" for row in rows]
+    lines = [_net_line(row) for row in rows]
     askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
     return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, *askers, "\n".join(lines)]) if lines else ""
+
+
+# The older questions (contract [ap:NO3P6I] §1.6): beyond the newest ten the combiner reads, up to OLDER_QUESTIONS of the
+# program's slim records, one line each, for the gatherer alone.
+OLDER_HEAD = """## Older questions about this program
+The program's older questions, beyond the newest ones the follow-up combiner reads, oldest first, one line each: its
+number, when it was answered, the question's first 200 characters, the answer's size, the path of its whole text and
+its permanent record. Open one when what you read shows it may bear on the new question; attach it, by the bar, with
+one manifest line `earlier N`, and the answering agent gets its whole answer."""
+
+
+def older_lines(rows, *, bar=True) -> str:
+    """OLDER_HEAD, the bar unless a block above already carries it (`bar`), then one safety-net line per older slim
+    record (rows as safety_net_lines', with "record", its path) ending ` · record ‹path›`; "" when there are none."""
+    lines = [_net_line(row) + f" · record {row['record']}" for row in rows]
+    askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
+    return "\n\n".join([OLDER_HEAD, *([COMBINER_BAR] if bar else []), *askers, "\n".join(lines)]) if lines else ""
 
 
 COVERAGE_EXAMPLES = 5
@@ -505,7 +533,7 @@ def summary_wire(result: dict | None) -> dict:
            "cached": bool(result.get("cached")) if ready else False, "model": result.get("model"),
            "effort": result.get("effort"), "seconds": result.get("seconds"), "usage": result.get("usage") or {},
            "error": result.get("error")}
-    for key in ("mode", "coverage", "notes", "build"):
+    for key in ("mode", "coverage", "notes", "build", "kept"):
         if key in result:
             out[key] = result[key]
     if "cache" in result:
@@ -624,6 +652,8 @@ def summary_lines(result: dict) -> list[str]:
                          + "; ".join(json.dumps(brief(row.get("hint") or "", 100), ensure_ascii=False) for row in attached)
                          + (f" ({dropped} older dropped for size)" if dropped else ""))
         lines.extend("   " + line for line in (result.get("text") or "").split("\n"))
+    for row in result.get("kept") or []:  # --keep-under: `🧾 Answer [ap:…] under [ap:S]`, or one ⚠️ line each
+        lines.append("   " + row["line"])
     for note in result.get("notes") or []:
         lines.append("   (" + note + ")")
     if update:
@@ -659,16 +689,17 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner. Passes collected standing receipts through on the second look after a wait. A question is always a tool question: resolves answering agent, helper and gatherer once (flag, environment twin, default) under the no-Chinese rule; passes its size, check and combiner models and standalone flag, and its --prompt-author only when set. A waiting caller attaches no marker AP.,
+#   comment=Returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner. Passes collected standing receipts through on the second look after a wait. A question is always a tool question: resolves answering agent, helper and gatherer once (flag, environment twin, default) under the no-Chinese rule; passes its size, check and combiner models and standalone flag, and its --prompt-author and --keep-under only when set. A waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
                    answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None,
-                   prompt_author=False) -> dict:
+                   prompt_author=False, keep_under=None) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up).
     `collected` carries standing receipts that the caller has already waited on. `prompt_author` (--prompt-author)
-    reaches observe only when set, so every other call is as it was.
+    and `keep_under` (--keep-under: the answer node's targets) reach observe only when set, so every other call is
+    as it was.
 
     A question (a nonblank `hint`) is always asked in tool mode ([ap:GMOCN3] §2.1, §10; [ap:UZA2ED] §4): `tools`
     (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) sets its size, the default size when absent;
@@ -700,7 +731,8 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
                                       json_mode=json_mode or wait, research_agent=agent, standalone=standalone,
                                       no_chinese=no_chinese, **extra,
                                       **({"collected": collected} if collected else {}),
-                                      **({"prompt_author": True} if prompt_author and extra else {}))
+                                      **({"prompt_author": True} if prompt_author and extra else {}),
+                                      **({"keep_under": list(keep_under)} if keep_under and extra else {}))
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

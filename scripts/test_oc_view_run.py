@@ -849,7 +849,9 @@ def observe_standalone(cache, hint, *, now=10000):
                      combiner=lambda *a, **k: pytest.fail("--standalone makes no selector call"))
 
 
-def test_a_standalone_question_makes_no_selector_call_and_no_later_follow_up_attaches_it(tools_env):
+def test_a_legacy_standalone_receipt_makes_no_selector_call_and_its_answer_joins_the_shared_history(tools_env):
+    """Only a legacy --standalone receipt (on --wait-on) still carries the mark into observe: no selector call, its
+    plain key. B1 (Dan: "no standalone mode"): its stored answer is an earlier question like any other."""
     cache = tools_env.cache
     seed(cache)
     dans, _ = seed(cache, hint="What happened in leg 2?", at=9000)
@@ -868,7 +870,7 @@ def test_a_standalone_question_makes_no_selector_call_and_no_later_follow_up_att
         offered.append([row["key"] for row in candidates])
         return [row["key"] for row in candidates]  # attach everything it is offered
     later = observe_question(cache, "Following up on that: why?", combiner=combiner, now=11002)
-    assert offered == [[dans]] and later["update"]["thread"]["related"] == [dans]
+    assert offered == [[dans, key]] and later["update"]["thread"]["related"] == [dans, key]
 
 
 def test_a_standalone_account_stays_standalone_only_while_every_ask_was():
