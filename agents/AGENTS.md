@@ -128,6 +128,8 @@ function renderRow(record) {
 6. **Never a mutation and its confirming read in the same parallel batch.** Write, wait for the acknowledgement, then read. Same for a file edit and the command that tests it.
 7. **Large outputs and long commands:** write big notes and files in parts (first write, then appends), and pass an explicit `timeout` on every command that may run long.
 8. **Never loop `map.refresh`.** A Cartographer refresh is one governed, account-wide job; firing it repeatedly has locked the human out of his Workflowy account. Never re-fire because the map still looks stale; poll `system(verb='job.status', params={})` instead. It is the conductor's job, once per unit, not a worker's.
+9. **A frozen page refuses writes.** A write refused with `frozen_target` changed nothing: the page is marked `#frozen`, finished. If the page is yours and its work continues, unfreeze it with a reason (`oc.sh unfreeze "[ap:X]" --reason "…"`, or `node.unfreeze`), then write. Otherwise leave it and continue in a new page that cites it. Never unfreeze history an accepted record covers. A page that will still be written is pinned (`oc.sh pin "[ap:X]" --reason "…"`), and a pinned page cannot be frozen.
+10. **Known edges:** `anchor.dock.update` on a frozen Dock is refused even for a local or favorite toggle; `point.touch` on a frozen page is refused; moving a nested frozen root out of an outer frozen page makes the outer root's `freeze.verify` answer `changed`; a hand edit not yet refreshed makes another-tag write on that frozen page look like a rename, so it is refused (the safe direction).
 
 ### How a worker finishes
 

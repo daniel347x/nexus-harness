@@ -6627,6 +6627,16 @@ window.opcHelpContent = {
             ],
           },
           {note: '**Why archive it anyway: size, and independence.** A long program piles up thousands of nodes and tens of megabytes, and every refresh of the Workflowy daemon\'s cache pays for every node. An archive file takes them out of the document, and gives the program a copy on your own disk.'},
+          {group: 'The frozen state', sub: 'finished pages, and safe to archive', cat: 'ab-archive'},
+          {note: '**A page marked `#frozen` is finished.** Its whole subtree stays in place, readable, with its handle, and the Workflowy daemon refuses every write to it: nothing is written, and the refusal is `frozen_target`. If the page is yours and its work continues, unfreeze it with a reason; otherwise leave it and carry on in a new page that cites it. A page that will still be written is pinned instead, and a pinned page cannot be frozen. The archive cut moves only frozen pages that have waited out the window.'},
+          {list: [
+            ['`oc.sh freeze "[ap:X]" … --basis CODE`', 'Freezes finished pages. The basis code says why they are finished: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once` or `backfill`. Only the finished pages inside a program\'s `📁 Working notes` or `📚 Doctrine pointers` container: never the container itself.'],
+            ['`oc.sh unfreeze "[ap:X]" … --reason "…"`', 'Reopens a page whose work continues, with the reason. A node that is only inside a frozen page is refused, naming the root to unfreeze.'],
+            ['`oc.sh frozen "[ap:PROG]" [--json]`', 'The program\'s frozen roots, each with the complete work days it has waited, its pins, its release and the work-day evidence.'],
+            ['`oc.sh pin "[ap:X]" … --reason "…"` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
+            ['`oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`', 'Your word only (or the Manager\'s on your standing word), never a sweep, timer or Conductor: a program that is not running empties after the grace.'],
+          ]},
+          {mark: 'Today', note: '**The daily archive stays halted until Dan turns it back on.**'},
           {group: 'Stage 1 · The cut', cat: 'ab-archive'},
           {
             id: 'ab-y-cut', cat: 'ab-archive', name: 'The cut', cmd: 'oc.sh archive_cut "[ap:PROG]"',
