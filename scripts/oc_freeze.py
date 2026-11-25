@@ -438,6 +438,105 @@ async def program_facts(wf, program, rows, root_id, *, journal="frozen"):
     return facts
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Live sessions (§8.3, rev 3)
+# ---------------------------------------------------------------------------------------------------------------
+
+# Background work the Claude host records for a session (claude_headless/settlement.settlement_blockers' holds).
+BACKGROUND_FIELDS = ("background_tasks", "background_unsettled", "native_wake_pending", "pending_recovery",
+                     "native_queued_turns", "pending_native_requests", "native_retry_active")
+UNCLEAR_STATES = ("ownership_unknown", "unknown", "infrastructure_error")
+
+
+def claude_in_flight(record):
+    """§8.3 from the Claude host record's own fields → 'turn running' | 'input unanswered' | 'background work
+    pending' | 'unclear', or None when its last turn landed with nothing pending (asleep or not). Never oc_engage's
+    word: an exited process keeps its unanswered input, and a due wake-up turn is background work."""
+    native = record.get("native_session_state")
+    if record.get("state") in ("launching", "initializing") or (
+            native in ("running", "requires_action") and record.get("primary_turn_open") is not False):
+        return "turn running"
+    if record.get("pending_message_uuids"):
+        return "input unanswered"
+    if any(record.get(key) for key in BACKGROUND_FIELDS):
+        return "background work pending"
+    if record.get("state") in UNCLEAR_STATES or record.get("owner") == "unknown":
+        return "unclear"
+    return None
+
+
+def _metadata(session):
+    meta = session.get("metadata")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+# @beacon[
+#   id=oc-freeze@live_sessions,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program (its program or program_core label, or a parent chain from its registry sessions) read field by field (claude_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3).,
+# ]
+def live_sessions(program, registry=()):
+    """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes'} for one program."""
+    import time as _time
+    from oc_binding import row_binding
+    from oc_common import ap_core
+    core, notes, out, readable = ap_core(program) or program, [], [], True
+    bound = [row_binding(row) for row in registry or ()]
+    try:
+        import oc_claude
+        from claude_headless.client import list_all
+        host = oc_claude.connect(require_seats=False, wait=False)
+        records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
+    except Exception as error:  # noqa: BLE001 - an unread host is unclear, never idle
+        readable = False
+        notes.append(f"the Claude host does not answer ({' '.join(str(error).split())[:160]}): its sessions are unclear")
+        records = []
+    known = {sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode")}
+    mine, grew = {}, True
+    while grew:  # a helper's parent may itself be a seat found in this pass
+        grew = False
+        for record in records:
+            eid, labels = record.get("execution_id"), record.get("labels") or {}
+            if eid in mine or record.get("role") == "Manager":
+                continue
+            if (eid in known or ap_core(str(record.get("program") or "")) == core or labels.get("program_core") == core
+                    or record.get("parent") in known or record.get("owning_conductor") in known):
+                mine[eid] = record
+                known.add(eid)
+                grew = True
+    for eid, record in mine.items():
+        why = claude_in_flight(record)
+        out.append({"id": eid, "backend": "claude", "role": record.get("role"), "socket": record.get("socket"),
+                    "live": why is not None, "why": why or "landed, nothing pending"})
+    try:
+        from oc_view_now import session_status, window_inventory
+        window = window_inventory(_time.time() * 1000, programs=(program,))
+        opencode = [s for s in window.sessions if str(s.get("id", "")).startswith("ses_")
+                    and (program in str(s.get("title") or "") or program in json.dumps(_metadata(s))
+                         or s.get("id") in known)]
+        for sid in [sid for backend, sid in (b for b in bound if b) if backend == "opencode"]:
+            if sid not in {s.get("id") for s in opencode}:
+                opencode.append({"id": sid})
+        for session in opencode:
+            state = session_status(window, session["id"])
+            why = {"busy": "turn running", "bg-wait": "background work pending", None: "unclear"}.get(
+                state, None if state == "idle" else "unclear")
+            out.append({"id": session["id"], "backend": "opencode", "role": _metadata(session).get("kind"),
+                        "socket": _metadata(session).get("socket"), "live": why is not None,
+                        "why": why or "landed, nothing pending"})
+        notes.extend(window.notes)
+    except Exception as error:  # noqa: BLE001
+        readable = False
+        notes.append(f"OpenCode sessions unreadable ({' '.join(str(error).split())[:160]}): its sessions are unclear")
+    return {"readable": readable, "sessions": out, "notes": notes}
+
+
 async def read_rows(wf, program):
     """The program's inventory: one complete scry, read the way the cut reads it (ids, parents, names, tags, times)."""
     from oc_archive_cut import scry_source  # the cut owns the scry transport and its file cleanup

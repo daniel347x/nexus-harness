@@ -32,6 +32,7 @@ from oc_archive_inventory import WORKING, title
 from oc_archive_inventory import unix_time as timestamp
 from oc_registry import ARCHIVE_KEY, POINTER, read_registry, registry_in_inventory, state_record
 from oc_freeze import fixture_marks, is_working_notes
+from oc_freeze_sweep import close_evidence
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 
@@ -342,105 +343,6 @@ def own_record(note, key):
         if prefix and re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",prefix[-1].strip(),re.I):
             return None
     return decode_record(bare_note,key)
-
-
-# @beacon[
-#   id=oc-archive-cut@close_evidence,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Finds own accepted FINAL and Result close lineages, C1 typed root records and root audit Docks with one settled verdict child, then write-once records at any depth: prog-steer/prog-closed tag families and finished Navigator sockets, each at its own latest record time; child subtrees count in close time and later non-lineage edits retain candidates.,
-# ]
-def close_evidence(rows, index, members, root_id=None, warnings=None):
-    """LG2 and C1 record-role evidence, never node-title or written-date proof.
-
-    Then, at any depth, records written once: a node whose own tags carry the
-    `prog-steer` family (exchange_record, C-6 §6.5 kind 4) or the `prog-closed`
-    family (declared_closed), and a `prog-navigator` socket whose note ends with
-    its role's `Steer:` line beside its `For the human →` pointer (the Navigator
-    manual's finished shape). Their lineage is their own subtree and close_at its
-    latest record time; with no record time there is no closure (record_time_missing).
-    """
-    gates = {r["id"]: own_record(r.get("note"), "gate_record") for r in rows}
-    final_scopes, closures = {}, {}
-    for row in rows:
-        gate = gates[row["id"]] or {}
-        if (gate.get("artifact"), gate.get("kind"), gate.get("status")) != ("Consolidation", "FINAL", "accepted"):
-            continue
-        scope_value = (gate.get("covers") or {}).get("scope") if isinstance(gate.get("covers"), dict) else None
-        tokens = handles(scope_value if scope_value is not None else gate.get("scope"))
-        scope = index.resolve(tokens[0]) if tokens else None
-        if scope:
-            final_scopes.setdefault(scope["id"], []).append(row["id"])
-
-    def lineage(terminal):
-        selected = {terminal}
-        gate = gates.get(terminal) or {}
-        accepted, covers = gate.get("accepted"), gate.get("covers")
-        links = [accepted.get("decision") if isinstance(accepted, dict) else None,
-                 covers.get("rows") if isinstance(covers, dict) else None, gate.get("sources"), gate.get("evidence")]
-        def linked_handles(value):
-            if isinstance(value, dict):
-                return [h for v in value.values() for h in linked_handles(v)]
-            if isinstance(value, list):
-                return [h for v in value for h in linked_handles(v)]
-            return handles(value)
-        for field in links:
-            for token in linked_handles(field):
-                record = index.resolve(token)
-                if record and (gates.get(record["id"]) or {}).get("artifact") == "Decision":
-                    selected.add(record["id"])
-        return set().union(*(members.get(i, {i}) for i in selected))
-
-    def evidence(terminal, kind):
-        ids = lineage(terminal) if kind == "accepted_final" else members[terminal]
-        times = [record_time(index.rows[i]) for i in ids if i in index.rows and record_time(index.rows[i]) is not None]
-        return {"terminal": terminal, "kind": kind, "lineage": sorted(ids), "close_at": max(times) if times else None}
-
-    for scope, finals in final_scopes.items():
-        candidates = [evidence(i, "accepted_final") for i in finals]
-        closures[scope] = max(candidates, key=lambda c: (c["close_at"] if c["close_at"] is not None else -1, c["terminal"]))
-    for row in rows:
-        if row["id"] not in closures and completed_result(row.get("note")):
-            closures[row["id"]] = evidence(row["id"], "completed_result")
-    for row in rows:
-        identifier = row["id"]
-        if root_id is None or row.get("parent_id") != root_id or identifier in closures:
-            continue
-        if root_id in final_scopes:  # root children are already FINAL-covered
-            continue
-        if row.get("is_dock"):
-            verdicts = [r for r in rows if r.get("parent_id") == identifier and
-                        (gates[r["id"]] or {}).get("verdict") in ("GO","AMEND","NO-GO","REVISE","UPHOLD")]
-            if len(verdicts) == 1:
-                terminal = verdicts[0]["id"]
-                ids = members[terminal]
-                times = [record_time(index.rows[i]) for i in ids if record_time(index.rows[i]) is not None]
-                closures[identifier] = {"terminal":terminal,"kind":"closed_audit_dock","lineage":sorted(ids),"close_at":max(times) if times else None}
-            continue
-        artifact = (gates[identifier] or {}).get("artifact")
-        kind = "typed_gate_record" if artifact in ("Decision","Verdict","Result","Consolidation","Handoff") else None
-        for key in ("conductor_report","program_seal"):
-            if kind is None and own_record(row.get("note"),key) is not None:
-                kind = key
-        if kind:
-            closures[identifier] = evidence(identifier,kind)
-    for row in rows:
-        identifier = row["id"]
-        if identifier in closures:
-            continue
-        families = {str(t).lstrip("#").split("--")[0] for t in row.get("tags") or ()}
-        kind = next((k for family, k in TAG_CLOSURES if family in families), None)
-        if kind is None and "prog-navigator" in families and navigator_finished(row.get("note")):
-            kind = "navigator_account"
-        if kind is None:
-            continue
-        closure = evidence(identifier, kind)
-        if closure["close_at"] is None:
-            if warnings is not None:
-                warnings.append(f"record_time_missing: {identifier} ({kind}): no closure")
-            continue
-        closures[identifier] = closure
-    return closures, final_scopes
 
 
 def navigator_finished(note):
