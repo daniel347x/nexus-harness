@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The restart script's own logic, with no server, no service and no network: what it installs (copy-only, the
 previous opencode.json kept), which probe log lines fail the config check, and which providers need the proxy.
-Linux only (the script locks with fcntl). Run: python3 -m pytest scripts/test_opencode_server.py -q
+Linux only (the script locks with fcntl). Run: bash scripts/run_tests.sh scripts/test_opencode_server.py
 """
 import io
 import json
@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -22,8 +23,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opencode_server as s  # noqa: E402
 import build_manager_gpt_agent  # noqa: E402
 import build_manager_quick_agent  # noqa: E402
+import memory_cap_host  # noqa: E402
 import oc_restart  # noqa: E402
-import service_env  # noqa: E402
+
+
+CALLER_CGROUPS = {
+    False: '/init.scope',
+    True: ('/engine.slice/engine-room.slice/engine-room-tools.slice/'
+           'engine-room-tools-opencode_ses_fixture.slice/oc-mem-00000000000000000000000000000000.scope'),
+}
+HOST_WRAPPER = Path(__file__).resolve().with_name('memory_cap_host.py')
+
+
+def expected_service_argv(verb, *args, capped):
+    """Exact worktree command, independent of the implementation's argv builder."""
+    command = [str(s.BINARY), 'service', verb, *args]
+    return [sys.executable, str(HOST_WRAPPER), *command] if capped else command
 
 
 class InstallTests(unittest.TestCase):
@@ -239,15 +254,16 @@ class CleanEnvironmentTests(unittest.TestCase):
                 'CC_CONTEXT_BINDING': 'fake-binding', 'CLAUDE_CODE_MESSAGING_TOKEN': 'fake-token', 'CLAUDE_PID': '999999',
                 'AI_AGENT': 'claude-code_fake_agent', 'OPENCODE_SESSION_ID': 'ses_fake'}
     KEPT = {'ANTHROPIC_API_KEY': 'sk-fake', 'OPENAI_API_KEY': 'sk-fake', 'HTTPS_PROXY': 'http://proxy:1',
-            'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '128000', 'UV_PROJECT_ENVIRONMENT': '.venv-caller'}
+            'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '128000', 'UV_PROJECT_ENVIRONMENT': '.venv-caller',
+            'PATH': '/fixture/bin:/usr/bin:/bin'}
     ROUTED = {'providers': {'anthropic': {'settings': {'baseURL': 'http://127.0.0.1:4097/v1'}}}}
 
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.dict(os.environ, {**self.IDENTITY, **self.KEPT}))
-        for name in set(service_env.SESSION_IDENTITY_ENV) - set(self.IDENTITY):  # whatever the runner's shell carries
-            os.environ.pop(name, None)
+        self.stack.enter_context(patch.dict(os.environ, {**self.IDENTITY, **self.KEPT}, clear=True))
+        self.stack.enter_context(patch.object(s, 'BINARY', Path('/fixture/bin/opencode')))
+        self.stack.enter_context(patch.object(memory_cap_host, 'cgroup', return_value=CALLER_CGROUPS[False]))
         self.calls = []
 
         def run(cmd, **kwargs):
@@ -271,23 +287,28 @@ class CleanEnvironmentTests(unittest.TestCase):
     def test_every_service_and_proxy_command_runs_without_the_callers_session_identity(self):
         for warm, ticket, last in ((False, False, 'restart'), (False, True, 'start'), (True, True, 'start'),
                                    (True, False, 'start')):
-            with self.subTest(warm=warm, ticket=ticket):
-                out = self.replace(warm=warm, ticket=ticket)
-                commands = [cmd[-1] if cmd[0] == 'bash' else ' '.join(cmd[1:3]) for cmd, _ in self.calls]
-                self.assertEqual(commands, ([] if warm else ['restart']) + ['service get', 'service set', 'service set',
-                                                                             'service set', f'service {last}'])
-                if not warm:
-                    self.assertTrue(self.calls[0][0][1].endswith('proxy/oc_payload_proxy.sh'))
-                for cmd, env in self.calls:
-                    self.assertIsNotNone(env, cmd)
-                    self.assertFalse(set(self.IDENTITY) & set(env), cmd)
-                    self.assertEqual({k: env.get(k) for k in self.KEPT}, self.KEPT, cmd)
-                    self.assertEqual(env.get('PATH'), os.environ.get('PATH'))
-                lines = [line for line in out.splitlines() if line.startswith('Environment:')]
-                self.assertEqual(lines, ["Environment: the caller's session identity is not passed to the service or "
-                                         "the proxy (CLAUDECODE, CLAUDE_CODE_MESSAGING_TOKEN, CLAUDE_CODE_SESSION_ID, "
-                                         "CLAUDE_PID, CC_CONTEXT_EXECUTION_ID, CC_CONTEXT_BINDING, AI_AGENT, "
-                                         "OPENCODE_SESSION_ID)."])
+            for capped, group in CALLER_CGROUPS.items():
+                with self.subTest(warm=warm, ticket=ticket, capped=capped), \
+                     patch.object(memory_cap_host, 'cgroup', return_value=group):
+                    out = self.replace(warm=warm, ticket=ticket)
+                    # The proxy shell wraps its own new listener; the settings read cannot launch a host.
+                    proxy = ['bash', str(s.REPO / 'proxy/oc_payload_proxy.sh'), 'restart']
+                    expected = ([] if warm else [proxy]) + [
+                        expected_service_argv('get', capped=False),
+                        expected_service_argv('set', 'hostname', s.HOSTNAME, capped=capped),
+                        expected_service_argv('set', 'port', str(s.PORT), capped=capped),
+                        expected_service_argv('set', 'env', 'UV_PROJECT_ENVIRONMENT',
+                                              s.SERVICE_ENV['UV_PROJECT_ENVIRONMENT'], capped=capped),
+                        expected_service_argv(last, capped=capped),
+                    ]
+                    self.assertEqual([cmd for cmd, _ in self.calls], expected)
+                    for cmd, env in self.calls:
+                        self.assertEqual(env, self.KEPT, cmd)
+                    lines = [line for line in out.splitlines() if line.startswith('Environment:')]
+                    self.assertEqual(lines, [
+                        "Environment: the caller's session identity is not passed to the service or "
+                        "the proxy (CLAUDECODE, CLAUDE_CODE_MESSAGING_TOKEN, CLAUDE_CODE_SESSION_ID, "
+                        "CLAUDE_PID, CC_CONTEXT_EXECUTION_ID, CC_CONTEXT_BINDING, AI_AGENT, OPENCODE_SESSION_ID)."])
 
     def test_a_caller_without_session_identity_gets_no_environment_line(self):
         for name in self.IDENTITY:
@@ -297,10 +318,30 @@ class CleanEnvironmentTests(unittest.TestCase):
         self.assertTrue(all(env == dict(os.environ) for _, env in self.calls))
 
 
+def both_caller_placements(test):
+    @wraps(test)
+    def check(self):
+        with self.subTest(capped=False):
+            test(self)
+        # The first run can install files and consume mock observations. Rebuild,
+        # rather than reuse, its temporary checkout, recordings, and fake service.
+        self.stack.close()
+        with self.subTest(capped=True):
+            self._setup_fixture(capped=True)
+            test(self)
+
+    return check
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
+        self._setup_fixture(capped=False)
+
+    def _setup_fixture(self, *, capped):
+        self.capped = capped
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(memory_cap_host, 'cgroup', return_value=CALLER_CGROUPS[capped]))
         temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.repo, self.config, self.home = temp / 'repo', temp / 'config', temp / 'home'
         for directory in ('config', 'plugins', 'agents/agent'):
@@ -463,18 +504,24 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(self.invoke(*args), 0)
         return out.getvalue()
 
+    def assert_service_argv(self, verb):
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0], expected_service_argv(verb, capped=self.capped))
+
+    @both_caller_placements
     def test_default_restart_without_a_handoff_keeps_todays_service_proxy_and_readiness_sequence(self):
         order = []
         stop = self.guarded_setup(order)
         out = self.invoke_out()
         self.assertEqual(order, ['daemon', 'probe', 'busy check', 'install', 'proxy', ('handoff', 123), 'settings',
                                  'restart', ('sweep', 'restart')])
-        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'restart'])
+        self.assert_service_argv('restart')
         stop.assert_not_called()
         self.assertIn('Restart path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled', out)
         self.assertNotIn('Warm', out)
         self.reload.assert_not_called()
 
+    @both_caller_placements
     def test_default_restart_hands_idle_sessions_shells_over_proxy_first_ticket_last(self):
         order = []
         self.guarded_setup(order)
@@ -486,11 +533,12 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(order, ['daemon', 'probe', 'busy check', 'install', 'proxy', ('handoff', 123), 'jobs',
                                  ('stop', 'Restart'), 'settings', ('publish', record), 'start',
                                  ('report', {'sh_a', 'sh_b'}), ('sweep', 'restart')])
-        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assert_service_argv('start')
         self.assertIn('Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs '
                       '(2 background job(s) among them); they keep running.', out)
         self.assertNotIn('Warm', out)
 
+    @both_caller_placements
     def test_default_restart_whose_ticket_cannot_be_published_starts_the_stopped_service_without_it(self):
         order = []
         stop = self.guarded_setup(order)
@@ -499,7 +547,7 @@ class LifecycleTests(unittest.TestCase):
         self.publish.return_value = 'the PTY handoff ticket expired before the start'
         out = self.invoke_out()
         stop.assert_called_once_with(123, 'Restart')
-        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assert_service_argv('start')
         self.assertIn('Restart path: no PTY handoff (the PTY handoff ticket expired before the start)', out)
         self.report.assert_not_called()
 
@@ -546,6 +594,7 @@ class LifecycleTests(unittest.TestCase):
                 stop.assert_not_called()
                 self.assertFalse((self.config / 'plugins').exists())
 
+    @both_caller_placements
     def test_warm_proceeds_with_workers_and_idle_manager_and_keeps_proxy_untouched(self):
         sessions = {'ses_worker': {'agent': 'quick-sol61-fast-xhigh'},
                     'ses_subagent': {'agent': 'manager-quick', 'parentID': 'ses_idle_manager'},
@@ -553,7 +602,7 @@ class LifecycleTests(unittest.TestCase):
         stop = self.warm_setup(sessions)  # idle Manager absent from /active; Claude Managers never appear here
         self.assertEqual(self.invoke('--warm'), 0)
         stop.assert_called_once_with(123, 'Warm')
-        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assert_service_argv('start')
         self.restart_only['oc_status'].assert_not_called()
         self.restart_only['restart_proxy'].assert_not_called()
         self.reload.assert_not_called()
@@ -579,6 +628,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('Warm path: PTY handoff.', out.getvalue())
         self.assertIn('(2 background job(s) among them)', out.getvalue())
 
+    @both_caller_placements
     def test_warm_without_a_handoff_takes_todays_path_and_says_why(self):
         self.warm_setup({})
         out = io.StringIO()
@@ -587,11 +637,12 @@ class LifecycleTests(unittest.TestCase):
         self.publish.assert_not_called()
         self.jobs.assert_not_called()
         self.report.assert_not_called()
-        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assert_service_argv('start')
         self.assertIn('Warm path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled',
                       out.getvalue())
         self.strands.assert_called_once_with('warm restart')
 
+    @both_caller_placements
     def test_warm_handoff_whose_ticket_cannot_be_published_falls_back(self):
         self.warm_setup({})
         self.handoff.return_value = ({'expiresAt': 1}, 'PTY handoff prepared')
@@ -601,7 +652,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(self.invoke('--warm'), 0)
         self.assertIn('Warm path: no PTY handoff (the PTY handoff ticket expired before the start)', out.getvalue())
         self.report.assert_not_called()
-        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assert_service_argv('start')
 
     def test_manager_check_only_never_probes_or_installs(self):
         self.warm_setup({})
