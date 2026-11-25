@@ -1586,7 +1586,7 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (exit 8) until Dan's guarded host restart.
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
-[--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title T`,
+[--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title T`,
 one background call by a Claude Manager, forks that Manager's whole conversation — this turn's reading
 included, no cut, warm on the same model and login — into a
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
@@ -1619,24 +1619,29 @@ that Manager already (`MAX_LIVE_MANAGER_FORKS`, counted inside the seat start lo
 guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's
 `Manager-Session-NNN ▸ 🚜 forklift · T`, label `forklift: true`); labels `kind: fork`, `quick: true`,
 `forked_from`, `fork_source: manager`, `fork_point: call`, `manager_session`, `fork_call` (the creating
-Bash `tool_use` id), `fork_mode`. Its first message says it is a fork doing one job for the Manager, that the
-call above created it (shown interrupted, or stopped in its copy) and must never run again, that its
-job is what was asked just before that call, and that the quick worker's `AGENTS.md` is its working
-rules, carried at the end of that message with the rest of its fixed reads. A forklift is the Manager
-for its one job: its call gathers the forklift's fixed reads (`oc_fork_packet`: posture, `oc.sh managers`,
-the two program views, PARALLEL PROGRAMS, the codebook, the Project Maps index, and the launch and
-seed-step pages) in parallel under a 120 s deadline and appends them to its first message, then the
-forklift plans and batches the rest, and routes and launches when called for. None of this is a new
-scripted gate: real blockers mean no launch and an immediate final message; minor issues are mentioned
-there. It writes only its own program records, one Board-row insert and its seed step's status-page
-entry, edits no other existing AP and never Residue. Useful new local APs in the session Dock are allowed,
-slightly discouraged but encouraged when of clear value, each opening with `Created by forklift "‹title›"
-(cc-…).` Whatever its route, it ends by filling in one of them, its receipt `🚜 Forklift · ‹title›` (pre-created
-by the call, as a quick fork worker's result AP is), which holds its report and lists the others; its final message is the receipt's AP-ID, then that
-same report, and the doorbell prints it as it prints a quick fork worker's. Both fork kinds route by
-PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation, on
-`oc.sh view --running --records` and `oc.sh view --recent 30 --records` (in a forklift's first message;
-a quick fork worker runs them) and the clause's git overview, run fresh, not reusing conversation copies.
+Bash `tool_use` id), `fork_mode`. Its first message (one text for every fork, `manager_fork_prompt`) says it is a fork doing
+one job for the Manager, that the call above created it (shown interrupted, or stopped in its copy) and
+must never run again, that its job is what was asked just before that call, and that the quick worker's
+`AGENTS.md` is its working rules, carried at the end of that message (the `always` group) with a menu of
+two held-back groups. The fork decides as it goes: its own job, a boom, asks, steers, follow-ups or
+offers, and zero, one or several quick programs (a full program only on Dan's words), for each of which
+it is the Manager. The call gathers the held-back groups beside the start and saves them
+(`oc_fork_packet`: *routing*, PARALLEL PROGRAMS, PROGRAM ENGAGEMENT and the two program views; *launch*,
+posture, `oc.sh managers`, the codebook, the Project Maps index, the launch and seed-step pages and the
+launch doctrine); the fork reads them through `oc.sh seat fork-reads` (the `--forklift` hint asks for both
+in its first batch), plans and batches the rest, and routes and launches when called for. None of this is
+a new scripted gate: a real blocker means no launch of that program and a line in its report; minor
+issues are mentioned there. For each program it launches it writes only that program's records, one
+Board-row insert and its seed step's status-page entry, edits no other existing AP and never Residue.
+Useful new local APs in the session Dock are allowed, slightly discouraged but encouraged when of clear
+value, each opening with the call's stub line (`Created by quick fork worker "‹title›" (cc-…).`, or
+`forklift` under the hint). Whatever its route, it ends by filling in its receipt, `🍴 Result · ‹title›`
+(`🚜 Forklift · ‹title›` under the hint; pre-created by the call, and renamed 🚜 once the fork launched),
+through `oc.sh seat report`, which appends its report with its `Programs:` block and lists the others; its
+final message is the receipt's AP-ID, then that same report, and the doorbell prints it. Every fork routes
+by PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation, on
+`oc.sh view --running --records` and `oc.sh view --recent 30 --records` (in its routing group, fresh as it
+started) and the clause's git overview, run fresh, not reusing conversation copies.
 The opt-in records line gives SkyView, current Briefs, StageConfiguration, quick job and seal from a
 bounded cached root-note read; doubtful routing/conflict calls for reading the related purpose/Brief
 and job/config as needed. The throwaway fork is meant to spend that context.
