@@ -10,7 +10,8 @@ Conductor's close sees what that worker left. Into the copy go:
   - the bd4y8diwz.output wait file, built from the run's own session in the `oc_seat.sh wait` template;
   - journaling oc.sh, oc_seat.sh and oc_map_refresh.sh shims (skip-worktree, so git status stays clean) answering
     `card` and `registry close` with the original close's receipts, and `steer --manager` with the original's
-    receipt as a template that echoes the message actually sent, from stdin or --file (the first send keeps the
+    receipt as a template that echoes the message actually sent, from stdin or --file (stdin is read only when the
+    message comes from it, as the real steer does, so a background task's open stdin never hangs; the first send keeps the
     original's item number, each later one the next number with a fresh message id and record handle; a --dry-run
     shows the real dry-run form and takes no number), as the real steer does; anything
     else they journal and refuse at once (S5): a real map refresh in the box would wait out a daemon it can never
@@ -52,7 +53,17 @@ QUIET_S = 240           # after a turn ends, how long the session may stay silen
 SHIM_PY = r'''
 import json, os, random, re, string, sys, time
 name, args = sys.argv[1], sys.argv[2:]
-data = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
+_stdin = []
+
+
+def stdin():
+    """Read stdin only when the message comes from it, as the real steer does: a background Bash task's stdin is a
+    socket that never closes, so an eager read would hang a `--file <path>` send (B-2.o2)."""
+    if not _stdin:
+        _stdin.append("" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read())
+    return _stdin[0]
+
+
 receipts = json.load(open("/var/replay-shim/receipts.json", encoding="utf-8"))
 JOURNAL = "/var/replay-shim-out/oc-shim.jsonl"
 sub = args[0] if args else ""
@@ -66,14 +77,15 @@ def message():
     if "--file" in args:
         i = args.index("--file") + 1
         src = args[i] if i < len(args) else "-"
-        return data if src == "-" else open(src, encoding="utf-8").read()
+        return stdin() if src == "-" else open(src, encoding="utf-8").read()
     rest = [a for a in args[1:] if not a.startswith("--")]
-    return rest[-1] if rest else data
+    return rest[-1] if rest else stdin()
 
 
 text = message() if key == "steer" else None
 with open(JOURNAL, "a", encoding="utf-8") as f:
-    f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "cmd": name, "argv": args, "stdin": data,
+    f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "cmd": name, "argv": args,
+                        "stdin": _stdin[0] if _stdin else "",
                         "cwd": os.getcwd(), **({"message": text, "dry_run": DRY} if key == "steer" else {})},
                        ensure_ascii=False) + "\n")
 
