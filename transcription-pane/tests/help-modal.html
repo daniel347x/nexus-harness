@@ -64,26 +64,43 @@
 
     // ---- the content, as data
     const kinds=content.tabs[0],alloc=content.tabs.find(t=>t.id==='allocator')||{sections:[],glance:{rows:[],columns:[],why:[]},columns:[]},gloss=content.tabs.find(t=>t.glossary),entriesOf=sec=>sec.items.filter(i=>i.id);
-    const all=kinds.sections.flatMap(entriesOf),ids=all.map(e=>e.id);
-    check('content: the organizing table has its four columns and three kinds, each naming its section',
-      JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
-      content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
-      content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: seven tabs, the kinds, the allocator, the inbox, the program shapes, the Conductors, Archiving and backups, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,conductors,archiving,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
-      kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
-      kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
-      kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
-    check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=17&&new Set(ids).size===ids.length&&
+    const all=kinds.sections.flatMap(entriesOf),ids=all.map(e=>e.id),has=(text,...patterns)=>patterns.every(p=>p.test(text));
+    const ksec=id=>kinds.sections.find(s=>s.id===id)||{items:[],lead:[],cards:[]},kText=JSON.stringify(kinds);
+    // The Jobs · Questions · Messages tab, rewritten in the Conductors tab's shape (engagement build H2, main 9dcbab2b): what you say,
+    // what happens, what comes back, simple at the top; the one fork call and its family; the code wins where a page differs.
+    check('content: the organizing table asks six questions in your order (what you say, what the fork does, what comes back, again or later, a question about a program, telling an agent), each opening its section, answered for you, the Manager and what then; four things to hold on to, the third keeping a boom a question',
+      JSON.stringify(content.glance.columns)===JSON.stringify(['The question','You','The Manager','Then'])&&
+      content.glance.rows.map(r=>r.section).join(' ')==='how jobs back later questions messages'&&
+      content.glance.rows.every((r,i)=>r.kind.startsWith((i+1)+' · ')&&r.sub&&r.cells.length===3&&r.cells.every(Boolean))&&
+      has(content.glance.rows[0].cells.join(' '),/"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool, the Universal Program tool/,/\*\*One call\*\*/,/back with you in seconds/)&&
+      has(content.glance.rows[1].cells.join(' '),/Nothing to choose/,/\*\*Answers it itself\*\*/,/\*\*starts quick programs\*\* \(a full one only on your words\)/,/A program you named takes it as a follow-up; one it chose is \*\*offered\*\* it, and may decline/)&&
+      has(content.glance.rows[2].cells.join(' '),/\*\*A short report\*\* and a For the human page/,/in its list for you/,/`Programs:` lines\*\* name each program it engaged, resumed, created or was declined by, or say `none`/)&&
+      has(content.glance.rows[3].cells.join(' '),/the fork that handled something similar/,/`oc\.sh view --find` finds a fork's work as well as programs/)&&
+      has(content.glance.rows[4].cells.join(' '),/\*\*Every answer is kept for good\*\*, with a `🧾 Answer` node/,/\*\*brought up to date\*\* in minutes, or "nothing has changed"/,/reads free/)&&
+      has(content.glance.rows[5].cells.join(' '),/\[\[steer\]\]/,/\[\[delivery confirmation\]\]/)&&
+      content.glance.whyTitle==='What to hold on to'&&content.glance.why.length===4&&/^\*\*You never pick a tool\.\*\*/.test(content.glance.why[0])&&
+      /final message only; a question, the whole answer/.test(content.glance.why[1])&&/With a question \(tool mode\)/.test(content.glance.why[2])&&/\*inside\* the question/.test(content.glance.why[2])&&
+      content.glance.why.every(w=>/\{\{[\w-]+\|/.test(w))&&!/choose a tool|three kinds|fork worker/i.test(JSON.stringify(content.glance)));
+    check('content: seven tabs, the kinds, the allocator, the inbox, the program shapes, the Conductors, Archiving and backups, then the Glossary; the kinds\' sections: one for each question of the table, in its order, then the worked example and the boom stage by stage, then three asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,conductors,archiving,glossary'&&gloss.id==='glossary'&&
+      kinds.sections.map(s=>s.id).join(' ')==='how jobs back later questions messages example boom-stages doorbells edges pages'&&
+      kinds.sections.slice(0,6).map(s=>s.id).join(' ')===content.glance.rows.map(r=>r.section).join(' ')&&
+      kinds.sections.slice(0,6).map(s=>s.title).join('|')==='How it works|Jobs|What comes back|Again, or later|Questions or looks|Messages'&&
+      kinds.sections.slice(0,8).every(s=>!s.aside)&&kinds.sections.slice(8).every(s=>s.aside)&&kinds.title==='Jobs · Questions · Messages'&&kinds.jump===true&&
+      kinds.columns.join('|')==='What you say|What happens|What comes back'&&
+      kinds.sections.slice(0,6).every(s=>(s.lead||[]).length>=1&&(s.lead||[]).length<=3&&(s.cards||[]).length>=2&&(s.cards||[]).length<=3));
+    check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=28&&new Set(ids).size===ids.length&&
       all.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])));
-    check('content: Jobs runs workers first, then the forklift, a plain note, the quick program, then inside a program',
-      entriesOf(kinds.sections[0]).map(e=>e.id).join(' ')==='quick-worker subagent fork-worker forklift quick-program program-worker follow-up'&&
-      (()=>{const items=kinds.sections[0].items,at=id=>items.findIndex(i=>i.id===id),note=items.findIndex(i=>i.note);return note>at('forklift')&&note<at('quick-program');})()&&
-      new Set(['quick-worker','subagent','fork-worker'].map(id=>all.find(e=>e.id===id).cat)).size===1&&
-      new Set(['quick-worker','forklift','quick-program','program-worker','follow-up'].map(id=>all.find(e=>e.id===id).cat)).size===5);
+    check('content: Jobs runs the fork family first (a fork, one that engages your programs, a forklift, a fork boom), the forklift-is-the-default note, then the workers the Manager writes for, the program, and inside a program; the forks share one colour, the two workers another, and a fork, a worker, the program, a program worker and a follow-up each have their own',
+      entriesOf(ksec('jobs')).map(e=>e.id).join(' ')==='fork fork-programs forklift fork-boom quick-worker subagent quick-program program-worker follow-up'&&
+      (()=>{const items=ksec('jobs').items,at=id=>items.findIndex(i=>i.id===id),note=items.findIndex(i=>i.note);return note>at('fork-boom')&&note<at('quick-worker')&&/forklift is the default/.test(items[note].note);})()&&
+      new Set(['fork','fork-programs','forklift','fork-boom'].map(id=>all.find(e=>e.id===id).cat)).size===1&&
+      new Set(['quick-worker','subagent'].map(id=>all.find(e=>e.id===id).cat)).size===1&&
+      new Set(['fork','quick-worker','quick-program','program-worker','follow-up'].map(id=>all.find(e=>e.id===id).cat)).size===5&&
+      !ids.includes('fork-worker')&&!/fork worker/i.test(kText.replace(/quick fork worker/g,'')));
     const entryFields=e=>(e.fields||[]).map(f=>f[0]);
-    check('content: every entry opens to where the long answer lives and what comes back, in the table\'s own words',
-      all.every(e=>entryFields(e).includes('The long answer lives')&&entryFields(e).includes('What comes back')));
+    check('content: every entry opens to where the long answer lives and what comes back, and its last field says where it is written',
+      all.every(e=>entryFields(e).includes('The long answer lives')&&entryFields(e).includes('What comes back')&&entryFields(e).at(-1)==='Where it is written'));
     const terms=new Map(),plain=t=>String(t).replace(/[`*]/g,'').trim().toLowerCase(),twice=[];
     for(const g of gloss.glossary)for(const t of g.terms)for(const k of [t.term,...(t.also||[])]){
       if(terms.has(plain(k))&&terms.get(plain(k))!==t)twice.push(plain(k));
@@ -101,7 +118,7 @@
     const closed=all.flatMap(e=>[e.name,e.tag||'',e.in,e.lives,e.back]).join('\n').replace(/\[\[[^\]]*\]\]/g,'');
     check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
-    const said=id=>JSON.stringify(all.find(e=>e.id===id)),everything=JSON.stringify(content);
+    const said=id=>JSON.stringify(all.find(e=>e.id===id)||{}),everything=JSON.stringify(content);
     check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; about 15 minutes; a stored answer asked again is brought up to date (or says nothing changed), --refresh builds it afresh; its specification',
       /gatherer\]\]\*\* \(Grok 4\.7 at xhigh\), always/.test(said('tool-mode'))&&/`outside`/.test(said('tool-mode'))&&/`select`/.test(said('tool-mode'))&&
       /`large` 250K, the default/.test(said('tool-mode'))&&/About 15 minutes a question/.test(said('tool-mode'))&&/brings it up to date from the changes/.test(said('tool-mode'))&&/Nothing in the program's records has changed since this answer/.test(said('tool-mode'))&&!/never rebuilt on its own/.test(everything)&&
@@ -112,15 +129,16 @@
       !/first reply|Written along the way/i.test(everything));
     check('content: one boom, look or ask: no question shows the standing account, every question goes to tool mode; the stand-in is never another question\'s answer; the cost is measured; nothing left of a sealed answer to a question',
       /standing account/.test(said('verbose-boom'))&&/goes to tool mode/.test(said('verbose-boom'))&&!/gets an account of its own/.test(everything)&&
-      /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never another question's answer/.test(said('tool-mode'))&&
+      /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never an unrelated question's answer/.test(said('tool-mode'))&&/nearly repeats an earlier one, that earlier answer, labelled/.test(said('tool-mode'))&&
       /Measured on real questions/.test(said('tool-mode'))&&!/15 to 35|You ask for it with `--tools`|Estimates, until/.test(everything));
-    const boomItems=kinds.sections[1].items,boomTable=(boomItems.find(i=>i.table)||{}).table;
+    const boomItems=ksec('questions').items,boomTable=(boomItems.find(i=>i.table)||{}).table;
     check('content: the boom\'s two modes side by side under its heading: look (no question, the sealed writer, kept current by itself, at once) and ask (one program, tool mode, brought up to date when asked again, about 15 minutes), then why there are two',
       !!boomTable&&boomItems.indexOf(boomItems.find(i=>i.table))===boomItems.findIndex(i=>i.group==='The boom')+1&&
       /^Look: no question$/.test(boomTable.columns[1])&&/^Ask: a question$/.test(boomTable.columns[2])&&boomTable.rows.every(r=>r.length===3&&r.every(Boolean))&&
       /sealed writer/.test(JSON.stringify(boomTable))&&/By itself/.test(JSON.stringify(boomTable))&&/Asked again: within the hour, the stored answer; later, brought up to date/.test(JSON.stringify(boomTable))&&
       /About 15 minutes/.test(JSON.stringify(boomTable))&&/--no-summary/.test(JSON.stringify(boomTable))&&
-      /Why two modes/.test((boomItems[boomItems.indexOf(boomItems.find(i=>i.table))+1]||{}).note||'')&&
+      boomTable.rows.some(r=>r[0]==='Kept'&&/for good, with a `🧾 Answer` node/.test(r[2]))&&
+      has((boomItems[boomItems.indexOf(boomItems.find(i=>i.table))+1]||{}).note||'',/Why two modes/,/Its answer is kept for good/,/brought up to date from what changed/,/`--refresh`/)&&!/kept until you ask again/.test(everything)&&
       /With a question \(tool mode\)/.test(content.glance.why[2])&&!/In tool mode \(`--tools`\)/.test(everything));
     check('content: -v --no-summary has its own entry: no model and no agent, the check-in recipe, what it shows and from where, --no-summary winning over a question',
       /No model is called, no agent is started or asked/.test(said('no-summary-boom'))&&/-v --since 1h --no-summary/.test(said('no-summary-boom'))&&
@@ -134,9 +152,8 @@
     const stages=kinds.sections.find(s=>s.id==='boom-stages')||{items:[],lead:[]},stageTables=stages.items.filter(i=>i.table).map(i=>i.table);
     const under=name=>{const at=stages.items.findIndex(i=>i.group&&i.group.includes(name));let out='';
       for(let i=at+1;at>=0&&i<stages.items.length&&!stages.items[i].group;i++)out+=JSON.stringify(stages.items[i]);return out;};
-    const has=(text,...patterns)=>patterns.every(p=>p.test(text));
     check('content: The boom, stage by stage is a section of its own, with no entries: two modes, one material; the two modes on one table (under, over, the threshold: 300K, and 250K by default); then its two footnotes, the delta (*) and the thread (†)',
-      kinds.sections.indexOf(stages)===3&&stages.title==='The boom, stage by stage'&&!entriesOf(stages).length&&(stages.cards||[]).length===2&&
+      kinds.sections.indexOf(stages)===7&&stages.title==='The boom, stage by stage'&&!entriesOf(stages).length&&(stages.cards||[]).length===2&&
       /Two modes, one material/.test(stages.lead[0])&&has(stages.lead.join(' '),/Both are fed the same material/,/only two boom modes that call a frontier model/)&&
       stages.items.findIndex(i=>i.table)===1&&stageTables[0].columns.join('|')==='|Under the threshold|Over the threshold|The threshold'&&stageTables[0].rows.length===2&&
       stageTables.every(t=>t.rows.every(r=>r.length===t.columns.length&&r.every(Boolean)))&&
@@ -171,7 +188,9 @@
       has(under('How Python renders the list'),/Python fetches every item/,/already in the packet/,/SECTION 3\/12/,/Research source gap/,/## Gathered for this question/,/view_run --measure/));
     check('content: each reader\'s prompt in order (inline or a file), the ceiling\'s steps and what is never dropped, and the headings above every block',
       (()=>{const order=stageTables.find(t=>t.columns[0]==='Reader')||{rows:[]},heads=stageTables.find(t=>t.columns[0]==='Where')||{rows:[]};
-        return order.rows.length===6&&has(order.rows[2].join('\n'),/over 300K only/,/`# The frame` → `# The references` → the table of contents/)&&
+        return order.rows.length===7&&has(order.rows[2].join('\n'),/over 300K only/,/`# The frame` → `# The references` → the table of contents/)&&
+          has(order.rows[6].join('\n'),/Tool mode's delta/,/no gatherer/,/merge, never append/,/## The earlier answer, verbatim/,/at most 50K tokens/,/the question, last/,/`changes\.md`/,/`deterministic-packet\.txt`/)&&
+          /asked by ‹agent›/.test(order.rows[3][1])&&
           has(order.rows[3].join('\n'),/job `outside`/,/`# The packet`/)&&has(order.rows[5].join('\n'),/answering agent/,/`## Gathered for this question`/,/your question, last/)&&
           heads.rows.length===7&&has(JSON.stringify(heads),/### B0412 · decision/,/### C0001/,/SECTION 3\/12/,/\[snippet:/,/Research source gap/);})()&&
       has(under('The ceiling'),/One trim turn/,/the oldest evidence is dropped/,/Never dropped:\*\* the frame/,/every DECISION/,/no model is called/));
@@ -181,6 +200,55 @@
       boomTable.rows.some(r=>r[0]==='What it is handed'&&/\[\[packet\]\]/.test(r[1])&&/\[\[references block\]\]/.test(r[2]))&&
       ['packet','frame','references block','curated decision list','table of contents','block id','inline packet','earlier-record dock','manifest','dossier','delta','ceiling','decision','final']
         .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
+    // ---- The kinds tab's new truths: the one fork call, what comes back, again or later, the boom's history (main 9dcbab2b)
+    const kcode=id=>ksec(id).items.filter(i=>i.code).map(i=>i.code.join('\n')).join('\n'),ktables=id=>ksec(id).items.filter(i=>i.table).map(i=>i.table);
+    check('content: How it works says it in plain words first (your six names, one call, the fork deciding as it goes, a report whose Programs lines the Manager keeps), then a flow sketch with the real commands and a who-does-what table',
+      has(ksec('how').lead.join(' '),/"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool, the Universal Program tool: all six mean the same thing/,/\*\*The fork decides as it goes\.\*\*/,/a full program only when you ask for one/,/You never choose the tool/,/`Programs:` lines/)&&
+      ksec('how').cards.map(c=>c.title).join('|')==='What you do|What the fork does|What comes back'&&!entriesOf(ksec('how')).length&&
+      has(kcode('how'),/oc\.sh seat quick --fork-self --row CODE/,/oc\.sh seat fork-reads --group routing/,/oc\.sh engage "\[ap:PROG\]"/,/oc\.sh seat report --receipt/,/oc\.sh ask ‹fork id›/,/oc\.sh view --find/)&&
+      (()=>{const t=ktables('how')[0];return !!t&&t.columns.join('|')==='What|Who|How'&&t.rows.length>=8&&t.rows.every(r=>/^\*\*/.test(r[1]));})());
+    check('content: a fork: your six names are one call; what it may turn into; its room choice, (c) only near 70%; its two groups of reads and fork-reads; its refusals; the session title as it still is; its result page and its bell',
+      has(said('fork'),/Engage …\\", \\"fork it\\", \\"forklift …\\", \\"fork boom\\", the Universal Engage tool and the Universal Program tool all mean this one call/,/`--forklift` is only a hint/,
+        /\*\*It answers you itself\*\*/,/a full program only when your words ask for one/,/First, your room/,/\(c\), only when it is approaching 70%/,/oc\.sh seat fork-reads --group routing\|launch\|all/,
+        /12 forks already live/,/past 65% of the Manager's context/,/`--allow-high-context`/,/Manager-Session-NNN ▸ ⚡ quick fork worker · ‹title›/,/`… ▸ 🚜 forklift · ‹title›`/,/`🍴 Result · ‹title›`/,/manager_fork_prompt/)&&
+      has(said('fork-programs'),/A program you named takes your request as its follow-up/,/A program the fork chose is offered it/,/Offer from fork ‹sid› \(Manager-Session-NNN\): Dan did not name your program/,/TAKE/,/DECLINE/,
+        /Chosen by fork ‹sid›; taken by Conductor -NNN \(Q&A \[ap:…\]\)/,/the request is still the fork's/,/With no live Conductor there is no offer/,/FWSV8B/)&&
+      has(said('forklift'),/Why we forklift/,/Forklift\\" is your word, not a separate tool/,/Any fork may launch/,/None, one or several/,/a full program only when your words ask for one/,/retitled `🚜 Forklift · ‹title›`/,
+        /only on Claude Conductors/,/no \*Forks\* rows of their own/)&&
+      has(said('fork-boom'),/byte for byte/,/--no-human/,/--keep-under \\"\[ap:RESULT\]\\"/,/its `Programs:` lines naming each program it asked/));
+    check('content: what comes back: the report in its order (the Worker line the Manager asks it by, the Programs block, For the human), refused without Programs lines, the retitle; every Programs kind and the Manager\'s phrase table; one bell for every fork with its outcomes and its re-arm',
+      has(said('fork-report'),/`Worker: ‹fork id› · fork of Manager-Session-NNN/,/the id the Manager uses to ask it again/,/the `Programs:` lines/,/a line `For the human →`/,/`RING:` line, last/,
+        /the fix is one line under `Programs:`: `- none · ‹why›`\. Nothing was written\./,/renamed `🚜 Forklift · ‹title›`/,/`--no-human`/,/cmd_report/)&&
+      has(said('programs-block'),/- engaged \[ap:ROOT\]/,/- resumed \[ap:ROOT\]/,/- created \[ap:ROOT\] · ‹a new phrase, 4–20 words›/,/- declined \[ap:ROOT\]/,/- none · ‹why no program was needed›/,
+        /🏷️ Program phrases in use · Manager-Session-NNN/,/Add every program on its `Programs:` lines to your phrase table at once/)&&
+      has(said('fork-bell'),/\*\*The fork launched nothing\*\* \(whatever its ROUTE\)/,/\*\*One full program:\*\* at its launch/,/`RING: AT END · why`/,/\*\*Two or more programs:\*\* once/,/exit 4/,/oc\.sh seat wait --fork ‹fork id› --max 3000/,/fork_wait/));
+    check('content: again, or later: the Manager may hand a follow-on to the fork that handled something similar, by its Worker id, under about an hour idle; --find finds fork results as well as programs; a fork\'s page and its human account, read-only',
+      has(said('fork-again'),/oc\.sh ask ‹fork id, from its report's Worker: line› --max 540 --when-idle 300/,/idle under about an hour/,/ends its reply with its `Programs:` lines/)&&
+      has(said('find'),/every fork's result page/,/`🍴 Result` or `🚜 Forklift`, live or archived/,/N programs and M fork results indexed/,/oc\.sh ask ‹fork id›/)&&!/It never returns a quick worker or a fork/.test(everything)&&
+      has(said('fork-page'),/oc\.sh view \\"\[ap:RESULT\]\\"/,/oc\.sh human \\"\[ap:RESULT\]\\"/,/no model, nothing built, nothing written/,/run_result_pages/));
+    check('content: a question from outside a program is filed in that program, with a pointer line in the asker\'s own record; the offer travels as an ask; the boom\'s own asks fall under the same rule; no line says they are recorded outside the program',
+      has(said('ask'),/filed \*\*in that program\*\*/,/💬 Q&A \[ap:…\] · asked \[ap:PROG\] · \\"‹first words›\\"/,/The offer travels as an ask/,/A fork can be asked again/,/asked_from_outside/)&&
+      has(said('tool-mode'),/the question selector/,/\(`base`\)/,/\(`related`\)/,/a mere mention never counts/,/Up to 40 older questions are offered to the gatherer/,/`--standalone` is accepted and ignored/,
+        /each of their asks is filed in the program asked/,/the answer's `🧾 Answer` node is written beneath `🧰 Boom answer`/)&&
+      !/recorded outside the program|the follow-up matcher|follow-up combiner|No Anchor Point|keeps the question out of your thread/.test(everything));
+    check('content: the boom\'s history, free: --asked with who asked, --answer RUN exactly as stored, the 🧾 Answer node and --keep-under; a program\'s own agents encouraged, never required, sharing one history; oc.sh engage and its moves',
+      has(said('asked'),/oc\.sh view \\"\[ap:PROG\]\\" --asked/,/N stored questions about \[ap:PROG\], newest first:/,/`prompt_author`/,/`own`/,/no build, no model, no write/)&&
+      has(said('answer'),/oc\.sh view --answer RUN/,/`🧾 Answer · ‹run id› · ‹the question's first words›`/,/--keep-under/,/written when run ‹id› publishes it/,/no question history holds that run id/,/never overwritten/)&&
+      has(said('boom-inside'),/strongly encouraged to ask the boom, and never required/,/From the boom: \[ap:‹answer›\]/,/NPXTVF/)&&
+      has(said('engage'),/`read`, `ask`, `boom`, `tell`, `follow-up`, `offer`, `resume`, `reopen`, `new`/,/`--force-context`/,/‹handle› · unresolved · ‹why›/,/FWSV8B\] §2/)&&
+      entriesOf(ksec('questions')).map(e=>e.id).join(' ')==='ask compact-boom verbose-boom no-summary-boom tool-mode named-boom asked answer boom-inside engage boom-pane'&&
+      has(ksec('questions').lead.join(' '),/\*\*Every boom answer is kept for good,\*\*/,/brought up to date/,/strongly encouraged to ask it too, never required/,/everyone shares one history/));
+    check('content: doorbells: one row for every fork call; edge cases name a fork still at work, a declined offer, a fork that stopped before reporting, the rare unchanged answer on a running quick program, and the fork\'s own room choice; a worked example and a pages aside, each rule with its owner',
+      (()=>{const d=kinds.sections.find(s=>s.id==='doorbells'),rows=(d.items.find(i=>i.table)||{table:{rows:[]}}).table.rows;
+        return rows.filter(r=>/fork/i.test(r[0])).length===1&&/any fork, a forklift or a fork boom/.test(rows.find(r=>/fork/i.test(r[0]))[0])&&!rows.some(r=>/^A forklift call/.test(r[0]));})()&&
+      (()=>{const cases=(ksec('edges').items.find(i=>i.list)||{list:[]}).list,names=cases.map(c=>c[0]).join('|');
+        return /^Asking an agent that is in the middle of its work/.test(names)&&has(names,/A fork still at work/,/A program the fork chose said no/,/A fork that stopped before reporting/,/"Nothing has changed", on a running quick program/)&&
+          /only when it is approaching 70%/.test((cases.find(c=>/nearly full/.test(c[0]))||['',''])[1])&&!/forklift window|A forklift that stopped/.test(names);})()&&
+      has(kcode('example'),/Offer from fork cc-…/,/DECLINE: /,/- engaged \[ap:PAGING\]/,/- declined \[ap:ARCHIVE\]/,/- created \[ap:TIMER\]/,/Worker: cc-… · fork of Manager-Session-NNN/,/oc\.sh view --find/,/oc\.sh human/)&&!entriesOf(ksec('example')).length&&
+      !entriesOf(ksec('pages')).length&&ksec('pages').items.filter(i=>i.list).length===2&&ktables('pages').length===1&&
+      ksec('pages').items.filter(i=>i.list)[0].list.every(x=>/\[ap:[A-Z0-9]{6}\]/.test(x[0]))&&
+      /the Jobs · Questions · Messages tab rewritten in the Conductors tab's shape/.test(content.checked)&&/9dcbab2b/.test(content.checked)&&
+      ['offer','programs block','oc.sh engage','fork','forklift','thread','delta'].every(t=>terms.has(t)));
     // ---- The allocator tab: the allocator as it runs from 18 November 2026 (Allocator-NNN, one Opus agent), checked against the
     // code on main at 995bc532 (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages,
     // then corrected against its factual check [ap:T9JZIE] on main at 887f3eae; the pins marked "factual check" keep its three errors from returning
@@ -709,14 +777,15 @@
     const glance=()=>q('.opc-help-glance'),tabs=()=>qa('[role="tab"]'),table=()=>q('.opc-help-kinds');
     check('desktop: the organizing table is the top of the Help, across its whole width, above the tabs',shown(glance())&&rect(glance()).top<rect(q('.opc-help-tabs')).top&&
       rect(glance()).bottom<=rect(q('.opc-help-tabs')).top+1&&rect(table()).width>=box().width*.95&&rect(glance()).top-box().top<60);
-    check('desktop: its four columns and three kinds, a row to each, the long answer beside what comes back',
+    check('desktop: its four columns and six questions, a row to each, the answers side by side',
       qa('thead th',table()).map(t=>t.textContent).join('|')===content.glance.columns.join('|')&&
-      qa('tbody tr',table()).map(r=>r.querySelector('th button').textContent).join('|')==='A job|A question or a look|A message'&&
+      qa('tbody tr',table()).map(r=>r.querySelector('th button').textContent).join('|')===content.glance.rows.map(r=>r.kind).join('|')&&qa('tbody tr',table()).length===6&&
       qa('tbody tr',table()).every(r=>r.cells.length===4&&rect(r.cells[3]).left>rect(r.cells[2]).right-2&&Math.abs(rect(r.cells[3]).top-rect(r.cells[2]).top)<2));
     const why=()=>q('.opc-help-why');
-    check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
-      rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
-      /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
+    check('desktop: beneath it, "'+content.glance.whyTitle+'" and its four lines: you never pick a tool; a job brings back its final message, a question the whole answer; the boom stays a question, tool calls inside it; nothing is lost',
+      rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===4&&
+      /^You never pick a tool\./.test(qa('li',why())[0].textContent)&&/final message only; a question, the whole answer/.test(qa('li',why())[1].textContent)&&
+      /A boom stays a question\..*inside the question/.test(qa('li',why())[2].textContent)&&/Nothing is lost/.test(qa('li',why())[3].textContent));
     check('desktop: seven tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line, the last inside the bar',tabs().length===7&&tabs()[0].getAttribute('aria-selected')==='true'&&
       tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='🧭 Program shapes'&&tabs()[4].textContent==='🎼 Conductors'&&
       tabs()[5].textContent==='🗄️ Archiving and backups'&&tabs()[6].textContent==='Glossary'&&
@@ -727,23 +796,29 @@
     check('desktop: below, a table of contents on the left and one section on the right, most of the width ('+Math.round(rect(main()).width/box().width*100)+'%)',
       shown(toc())&&rect(toc()).right<=rect(main()).left+1&&Math.abs(rect(toc()).top-rect(main()).top)<2&&rect(main()).width>=box().width*.72&&
       rect(toc()).top>=rect(q('.opc-help-tabs')).bottom-1);
-    check('desktop: the contents list Jobs, Questions or looks, Messages and The boom, stage by stage, then Doorbells and Edge cases; Jobs is on show with its entries listed',
-      secs().map(s=>s.querySelector('b').textContent).join('|')==='Jobs|Questions or looks|Messages|The boom, stage by stage|Doorbells|Edge cases'&&current()==='jobs'&&
-      qa('.opc-help-toc-items').filter(shown).length===1&&qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',pane()).length===7&&
-      qa('.opc-help-page').filter(shown).length===1&&shown(pageOf('jobs'))&&qa('tbody tr',table())[0].classList.contains('opc-help-here'));
+    check('desktop: the contents list How it works, Jobs, What comes back, Again or later, Questions or looks, Messages, the worked example and The boom, stage by stage, then Doorbells, Edge cases and Pages, commands and code; How it works is on show, its row of the table marked',
+      secs().map(s=>s.querySelector('b').textContent).join('|')==='How it works|Jobs|What comes back|Again, or later|Questions or looks|Messages|One request, start to finish|The boom, stage by stage|Doorbells|Edge cases|Pages, commands and code'&&current()==='how'&&
+      qa('.opc-help-toc-rule',pane()).length===1&&secs()[8].classList.contains('opc-help-aside')&&!secs()[7].classList.contains('opc-help-aside')&&
+      qa('.opc-help-page').filter(shown).length===1&&shown(pageOf('how'))&&qa('tbody tr',table())[0].classList.contains('opc-help-here'));
     const entries=id=>qa('details.opc-help-entry',pageOf(id)),entry=id=>q('#opc-help-e-'+id);
-    const jobs=()=>pageOf('jobs');
-    check('desktop: Jobs opens by saying what a job is, then its two categories, a worker and a program',/A job is work you hand to an agent/.test(q('.opc-help-sec-head',jobs()).textContent)&&
-      qa('.opc-help-card',jobs()).length===2&&/not a program/.test(qa('.opc-help-card',jobs())[0].textContent)&&/forklift/.test(qa('.opc-help-card',jobs())[1].textContent)&&
-      rect(qa('.opc-help-card',jobs())[1]).left>rect(qa('.opc-help-card',jobs())[0]).right);
-    check('desktop: its entries in order, all closed, the plain note between the forklift and the quick program not an expander',
-      entries('jobs').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='quick-worker subagent fork-worker forklift quick-program program-worker follow-up'&&
+    const jobs=()=>pageOf('jobs'),how=()=>pageOf('how');
+    check('desktop: How it works says it plainly first: your six names, one call, the fork deciding, the report; three cards, the flow sketch with its commands, who does what, and its two headings as chips',
+      /all six mean the same thing/.test(q('.opc-help-sec-head',how()).textContent)&&qa('.opc-help-card',how()).length===3&&shown(q('.opc-help-run',how()))&&
+      /oc\.sh seat quick --fork-self/.test(q('.opc-help-run',how()).textContent)&&qa('.opc-help-table thead th',how()).map(t=>t.textContent).join('|')==='What|Who|How'&&
+      qa('.opc-help-jump button',how()).length===2&&!qa('details.opc-help-entry',how()).length);
+    secs()[1].click();await sleep(10);
+    check('desktop: Jobs opens by saying what a job is, the fork first, then its three cards: a fork, a worker, a program',current()==='jobs'&&/A job is work handed to an agent/.test(q('.opc-help-sec-head',jobs()).textContent)&&
+      qa('.opc-help-card',jobs()).length===3&&/A fork is not a program/.test(qa('.opc-help-card',jobs())[0].textContent)&&/A fork starts one when the work needs it/.test(qa('.opc-help-card',jobs())[2].textContent)&&
+      rect(qa('.opc-help-card',jobs())[1]).left>rect(qa('.opc-help-card',jobs())[0]).right&&qa('tbody tr',table())[1].classList.contains('opc-help-here')&&
+      qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',pane()).length===9);
+    check('desktop: its entries in order, the fork family first, all closed, the plain note between the fork boom and the quick worker not an expander',
+      entries('jobs').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='fork fork-programs forklift fork-boom quick-worker subagent quick-program program-worker follow-up'&&
       entries('jobs').every(e=>!e.open)&&(()=>{const note=q('.opc-help-note',jobs());return note&&note.tagName==='P'&&/forklift is the default/.test(note.textContent)&&
-        (entry('forklift').compareDocumentPosition(note)&4)&&(note.compareDocumentPosition(entry('quick-program'))&4);})());
+        (entry('fork-boom').compareDocumentPosition(note)&4)&&(note.compareDocumentPosition(entry('quick-worker'))&4);})());
     const colour=id=>dw.getComputedStyle(entry(id)).borderLeftColor;
-    check('desktop: a colour to each category: the workers share one; the forklift, the quick program, the program worker and the follow-up each have their own',
-      colour('quick-worker')===colour('fork-worker')&&colour('quick-worker')===colour('subagent')&&
-      new Set(['quick-worker','forklift','quick-program','program-worker','follow-up'].map(colour)).size===5&&
+    check('desktop: a colour to each category: the forks share one, the workers another; a fork, a worker, the quick program, the program worker and the follow-up each have their own',
+      ['fork-programs','forklift','fork-boom'].every(id=>colour(id)===colour('fork'))&&colour('quick-worker')===colour('subagent')&&
+      new Set(['fork','quick-worker','quick-program','program-worker','follow-up'].map(colour)).size===5&&
       dw.getComputedStyle(q('.opc-help-toc-item[data-cat="forklift"]'),'::before').backgroundColor===colour('forklift'));
     const cols=()=>qa('.opc-help-cols span',jobs()),cells=e=>qa('summary .opc-help-cell',e);
     check('desktop: closed, a row is its name and the three cells, each under its column (the prompt goes in · the long answer lives · what comes back)',
@@ -758,14 +833,15 @@
       dts.includes('The long answer lives')&&dts.includes('What comes back')&&q('.opc-help-fine',qw)&&!q('.opc-help-fine',qw).open&&
       rect(q('.opc-help-fine',qw)).top>=rect(q('.opc-help-fields',qw)).bottom-1&&
       (()=>{const [t,d]=[q('.opc-help-fields dt',qw),q('.opc-help-fields dd',qw)].map(rect);return d.left>t.right&&Math.abs(d.top-t.top)<3;})());
-    check('desktop: the forklift says why we forklift; the quick program explains the doorbell option and its caveat',
-      /Why we forklift/.test(q('.opc-help-block h4',entry('forklift')).textContent)&&/Good to know/.test(entry('forklift').textContent)&&
+    check('desktop: the forklift says why we forklift, and that "forklift" is your word; the quick program explains the doorbell option and its caveat',
+      /Why we forklift/.test(q('.opc-help-block h4',entry('forklift')).textContent)&&/Good to know/.test(entry('forklift').textContent)&&/is your word, not a separate tool/.test(entry('forklift').textContent)&&
       /--doorbell program/.test(entry('quick-program').textContent)&&/before the work is done/.test(entry('quick-program').textContent));
     check('desktop: inline code renders as <code>, every [[term]] as a dotted term ('+qa('.opc-help-term').length+'), and nothing is left as raw backticks, ** or [[',q('dd code',qw)&&
       qa('.opc-help-term').length===refs.length&&!/`|\*\*|\[\[|\]\]/.test(q('.opc-help-box').textContent));
 
     // ---- a term: its definition beside it, the row left as it was
     const term=q('summary .opc-help-term',entry('quick-worker')),tip=()=>q('.opc-help-tip');
+    qw.scrollIntoView({block:'start'});await sleep(10);   // the forks come first now: bring the quick worker's row up before its term is tapped
     term.click();await sleep(10);
     check('desktop: a tap on a dotted term ("'+term.textContent+'") shows its definition inside the window and does not fold the row',shown(tip())&&qw.open&&
       q('b',tip()).textContent.toLowerCase()===term.dataset.term&&tip().textContent.length>40&&rect(tip()).right<=dw.innerWidth&&rect(tip()).bottom<=dw.innerHeight&&rect(tip()).left>=0);
@@ -777,10 +853,10 @@
       dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
 
     // ---- the table's rows and the contents lead to the sections
-    q('th button',qa('tbody tr',table())[1]).click();await sleep(10);
-    check('desktop: the table\'s second kind opens Questions or looks: its page, its contents, its row marked',current()==='questions'&&shown(pageOf('questions'))&&!shown(jobs())&&
-      qa('tbody tr',table())[1].classList.contains('opc-help-here')&&!qa('tbody tr',table())[0].classList.contains('opc-help-here')&&
-      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom no-summary-boom tool-mode named-boom find fork-boom boom-pane'&&
+    q('th button',qa('tbody tr',table())[4]).click();await sleep(10);
+    check('desktop: the table\'s fifth question opens Questions or looks: its page, its contents, its row marked',current()==='questions'&&shown(pageOf('questions'))&&!shown(jobs())&&
+      qa('tbody tr',table())[4].classList.contains('opc-help-here')&&!qa('tbody tr',table())[1].classList.contains('opc-help-here')&&
+      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom no-summary-boom tool-mode named-boom asked answer boom-inside engage boom-pane'&&
       shown(q('.opc-help-table',pageOf('questions')))&&q('.opc-help-table',pageOf('questions')).compareDocumentPosition(entry('compact-boom'))&4);
     q('.opc-help-toc-items:not([hidden]) .opc-help-toc-item:nth-child(5)').click();await sleep(10);
     const tool=entry('tool-mode');
@@ -788,39 +864,52 @@
       Math.abs(rect(tool).top-rect(main()).top)<60&&/assistant message 0/.test(tool.textContent)&&/small.*60K.*medium.*150K.*large.*250K/.test(tool.textContent)&&
       /inside the question/.test(tool.textContent)&&entries('questions').filter(e=>e.open).length===1);
     check('desktop: the named-program boom leads with its Conductors\' own words',/Conductors. own words/.test(q('summary',entry('named-boom')).textContent));
-    secs()[2].click();await sleep(10);
+    secs()[5].click();await sleep(10);
     check('desktop: Messages: the steer and how an agent asks the Manager; what comes back is a delivery confirmation',current()==='messages'&&
       entries('messages').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='steer steer-manager'&&entries('messages').every(e=>/delivery confirmation/.test(cells(e)[2].textContent))&&
-      main().scrollTop===0&&qa('tbody tr',table())[2].classList.contains('opc-help-here'));
+      main().scrollTop===0&&qa('tbody tr',table())[5].classList.contains('opc-help-here'));
+    secs()[2].click();await sleep(10);
+    check('desktop: What comes back: the report, the Programs lines and the bell, its row of the table marked',current()==='back'&&qa('tbody tr',table())[2].classList.contains('opc-help-here')&&
+      entries('back').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='fork-report programs-block fork-bell'&&qa('.opc-help-card',pageOf('back')).length===3);
     secs()[3].click();await sleep(10);
+    check('desktop: Again, or later: the same fork again, finding it, its page; its row of the table marked',current()==='later'&&qa('tbody tr',table())[3].classList.contains('opc-help-here')&&
+      entries('later').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='fork-again find fork-page');
+    secs()[6].click();await sleep(10);
+    check('desktop: the worked example: three sketches and no rows, no row of the table marked',current()==='example'&&qa('.opc-help-run',pageOf('example')).length===3&&
+      !qa('details.opc-help-entry',pageOf('example')).length&&!qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here')));
+    secs()[7].click();await sleep(10);
     const sp=()=>pageOf('boom-stages'),spTables=()=>qa('.opc-help-table',sp());
     check('desktop: The boom, stage by stage, a section of its own above the rule: the two modes on one table, its three notes, who is handed what, then every stage under its own heading; no entry rows, no row of the organizing table marked, the page never wider',
-      current()==='boom-stages'&&shown(sp())&&!secs()[3].classList.contains('opc-help-aside')&&secs()[4].classList.contains('opc-help-aside')&&
+      current()==='boom-stages'&&shown(sp())&&!secs()[7].classList.contains('opc-help-aside')&&secs()[8].classList.contains('opc-help-aside')&&
       !qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here'))&&!q('.opc-help-cols',sp())&&!qa('details.opc-help-entry',sp()).length&&
       qa('.opc-help-card',sp()).length===2&&spTables().length===stageTables.length&&
       qa('thead th',spTables()[0]).map(t=>t.textContent).join('|')==='|Under the threshold|Over the threshold|The threshold'&&qa('tbody tr',spTables()[0]).length===2&&
       qa('thead th',spTables()[1]).length===5&&qa('.opc-help-note',sp()).length===3&&/^\* The standing account/.test(qa('.opc-help-note',sp())[1].textContent)&&/^† Tool mode/.test(qa('.opc-help-note',sp())[2].textContent)&&
       qa('.opc-help-group',sp()).length===stages.items.filter(i=>i.group).length&&/Stage 1 · The packet/.test(qa('.opc-help-group',sp())[2].textContent)&&
       /Stage 11 · The ceiling/.test(sp().textContent)&&main().scrollTop===0&&main().scrollHeight>main().clientHeight&&main().scrollWidth<=main().clientWidth+1);
-    secs()[4].click();await sleep(10);
+    secs()[8].click();await sleep(10);
     check('desktop: Doorbells, out of the way at the end of the contents: a table of the wait, when it rings and what it carries',current()==='doorbells'&&
       qa('.opc-help-table thead th',pageOf('doorbells')).map(t=>t.textContent).join('|')==='The wait|Rings when|Carries'&&qa('.opc-help-table tbody tr',pageOf('doorbells')).length>=5&&
       !qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here')));
-    secs()[5].click();await sleep(10);
-    check('desktop: Edge cases, last: named cases, asking a busy agent among them',current()==='edges'&&qa('.opc-help-cases dt',pageOf('edges')).length>=6&&
+    secs()[10].click();await sleep(10);
+    check('desktop: Pages, commands and code, the last aside: two lists and a table of commands',current()==='pages'&&qa('.opc-help-cases',pageOf('pages')).length===2&&
+      qa('.opc-help-table thead th',pageOf('pages')).map(t=>t.textContent).join('|')==='Command|What it does|Who runs it');
+    secs()[9].click();await sleep(10);
+    check('desktop: Edge cases: named cases, asking a busy agent first among them',current()==='edges'&&qa('.opc-help-cases dt',pageOf('edges')).length>=6&&
       /middle of its work/.test(q('.opc-help-cases dt',pageOf('edges')).textContent));
 
     // ---- the allocator tab: its own organizing table, contents and sections; links that walk down; the kinds tab left as it was
     tabs()[1].click();await sleep(10);
     const ap=()=>q('.opc-help-kinds-pane[data-tab="allocator"]'),aglance=()=>q('.opc-help-glance[data-tab="allocator"]'),asecs=()=>qa('.opc-help-toc-sec',ap());
     const acurrent=()=>asecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),amain=()=>q('.opc-help-main',ap());
-    check('desktop: the allocator tab shows its own organizing table in place of the kinds\' (the five steps, a row each, the bar naming it, four reasons), its own contents ('+asecs().length+' sections, the asides under a rule), How it works on show first with its steps as chips and no row of the table marked; the kinds tab has no chips and no marks',
+    check('desktop: the allocator tab shows its own organizing table in place of the kinds\' (the five steps, a row each, the bar naming it, four reasons), its own contents ('+asecs().length+' sections, the asides under a rule), How it works on show first with its steps as chips and no row of the table marked; the kinds tab has chips on its sections with several headings, and no marks',
       tabs()[1].getAttribute('aria-selected')==='true'&&shown(ap())&&!shown(pane())&&shown(aglance())&&!shown(glance())&&rect(aglance()).bottom<=rect(q('.opc-help-tabs')).top+1&&
       qa('tbody tr',aglance()).map(r=>r.querySelector('th button').textContent).join('|')==='1 · You say it|2 · The meters are read|3 · The allocator decides|4 · It tells whoever must act|5 · The programs obey'&&
       qa('thead th',aglance()).map(t=>t.textContent).join('|')===alloc.glance.columns.join('|')&&/five steps/.test(q('.opc-help-glance-toggle').textContent)&&qa('li',q('.opc-help-why',aglance())).length===4&&
       asecs().length===alloc.sections.length&&qa('.opc-help-toc-rule',ap()).length===1&&acurrent()==='al-how'&&qa('.opc-help-page',ap()).filter(shown).length===1&&shown(pageOf('al-how'))&&
       qa('.opc-help-jump button',pageOf('al-how')).map(b=>b.textContent).join('|')==='Step 1 · You say it|Step 2 · The meters are read|Step 3 · The allocator decides|Step 4 · It tells whoever must act|Step 5 · The programs obey|Who decides what'&&
-      !qa('tbody tr',aglance()).some(r=>r.classList.contains('opc-help-here'))&&!qa('.opc-help-jump',pane()).length&&!qa('.opc-help-mark',pane()).length);
+      !qa('tbody tr',aglance()).some(r=>r.classList.contains('opc-help-here'))&&
+      qa('.opc-help-jump',pane()).length===kinds.sections.filter(s=>s.items.filter(i=>i.group).length>1).length&&!qa('.opc-help-mark',pane()).length);
     q('th button',qa('tbody tr',aglance())[1]).click();await sleep(10);
     check('desktop: a row of the table (the meters are read) opens The reading, marks only its row and lists its entries in the contents; its rows line up under the tab\'s own three columns',
       acurrent()==='al-reading'&&shown(pageOf('al-reading'))&&!shown(pageOf('al-how'))&&qa('tbody tr',aglance()).map(r=>r.classList.contains('opc-help-here')).join()==='false,true,false,false,false'&&
@@ -851,10 +940,10 @@
     check('desktop: nothing in the allocator tab is left as a raw asterisk or a raw link: its table, every section, every entry',
       (()=>{const text=[ap(),aglance()].map(n=>{const c=n.cloneNode(true);c.querySelectorAll('code, pre').forEach(x=>x.remove());return c.textContent;}).join('\n');
         return !/\*/.test(text)&&!/\{\{|\}\}/.test(text);})());
-    check('desktop: the column header sits above the first group that holds a row: in What you say and in Your windows question right after their cards; in the kinds tab where it always was',
-      (()=>{const yo=pageOf('al-you'),wi=pageOf('al-windows'),kp=[jobs(),pageOf('questions'),pageOf('messages')],cols=p=>qa('.opc-help-cols',p);
+    check('desktop: the column header sits above the first group that holds a row: in What you say and in Your windows question right after their cards; in the kinds tab right after its definition and its chips',
+      (()=>{const yo=pageOf('al-you'),wi=pageOf('al-windows'),kp=[jobs(),pageOf('back'),pageOf('questions'),pageOf('messages')],cols=p=>qa('.opc-help-cols',p);
         return [yo,wi,...kp].every(p=>cols(p).length===1)&&cols(yo)[0].nextElementSibling===q('.opc-help-group',yo)&&cols(wi)[0].nextElementSibling===q('.opc-help-group',wi)&&
-          kp.every(p=>cols(p)[0].previousElementSibling===q('.opc-help-sec-head',p));})());
+          kp.every(p=>[q('.opc-help-sec-head',p),q('.opc-help-jump',p)].includes(cols(p)[0].previousElementSibling));})());
     asecs()[0].click();await sleep(10);
     const hw=pageOf('al-how'),hchips=qa('.opc-help-jump button',hw),hgroups=qa('.opc-help-group',hw),hbefore=rect(hgroups[3]).top;
     hchips[3].click();await sleep(10);
@@ -1036,7 +1125,7 @@
     check('desktop: typing narrows it ("receipt": '+gterms().length+' terms); nothing matching says so; clearing brings every term back',gterms().length>=1&&gterms().length<8&&
       gterms().some(t=>q('dt',t).textContent==='Receipt')&&(await type('zzzz'),gterms().length===0&&shown(q('.opc-help-gloss-none',gp())))&&(await type(''),gterms().length===count));
     tabs()[0].click();await sleep(10);
-    check('desktop: back on the first tab, the section and the open entry are as they were left',shown(pane())&&current()==='edges'&&(secs()[1].click(),tool.open));
+    check('desktop: back on the first tab, the section and the open entry are as they were left',shown(pane())&&current()==='edges'&&(secs()[4].click(),tool.open));
 
     // ---- the fold, and closing
     const toggle=q('.opc-help-glance-toggle'),before=rect(main()).height;
@@ -1075,23 +1164,23 @@
     const prow=pq('.opc-help-kinds tbody tr');
     check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
       pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
-      pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===3);
+      pw.getComputedStyle(prow.cells[2],'::before').content==='"The Manager"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===4);
     check('phone: then the seven tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===7&&
       pq('.opc-help-tabs').scrollWidth>pq('.opc-help-tabs').clientWidth&&new Set(pqa('[role="tab"]').map(t=>Math.round(rect(t).top))).size===1&&pbody.scrollWidth<=pbody.clientWidth+1&&
       rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set([...pq('.opc-help-toc').querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&
       !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
-    pov.querySelectorAll('.opc-help-toc-sec')[1].click();await sleep(10);
+    pov.querySelector('.opc-help-toc-sec[data-section="questions"]').click();await sleep(10);
     const pask=pq('#opc-help-e-ask'),pcells=[...pask.querySelectorAll('summary .opc-help-cell')];
     check('phone: a closed row stacks its three cells under its name, each with its label',shown(pask)&&rect(pcells[0]).top>=rect(pask.querySelector('.opc-help-name')).bottom-1&&
       rect(pcells[1]).top>=rect(pcells[0]).bottom-1&&rect(pcells[2]).top>=rect(pcells[1]).bottom-1&&
-      pcells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"The prompt goes in"|"The long answer lives"|"What comes back"'&&pcells.every(inside));
+      pcells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"What you say"|"What happens"|"What comes back"'&&pcells.every(inside));
     pask.querySelector('summary').click();await sleep(10);
     const [t0,d0]=[pask.querySelector('.opc-help-fields dt'),pask.querySelector('.opc-help-fields dd')].map(rect);
     check('phone: an opened entry stacks each label above its text, nothing wider than the screen',pask.open&&d0.top>=t0.bottom-1&&
       [...pask.querySelectorAll('.opc-help-fields dd, .opc-help-block')].every(n=>n.scrollWidth<=n.clientWidth+1&&inside(n))&&pbody.scrollWidth<=pbody.clientWidth+1);
     pask.querySelector('summary .opc-help-term').click();await sleep(10);
     check('phone: a tap on a term shows its definition inside the screen',shown(pq('.opc-help-tip'))&&rect(pq('.opc-help-tip')).left>=0&&rect(pq('.opc-help-tip')).right<=pw.innerWidth+1&&pask.open);
-    pov.querySelectorAll('.opc-help-toc-sec')[3].click();await sleep(10);
+    pov.querySelector('.opc-help-toc-sec[data-section="boom-stages"]').click();await sleep(10);
     const pst=pq('.opc-help-page[data-section="boom-stages"]'),pmodes=pst.querySelector('.opc-help-table tbody tr');
     check('phone: The boom, stage by stage: each row of its tables is a card, a cell under its column\'s name, and nothing is wider than the screen',shown(pst)&&!shown(pask)&&
       pw.getComputedStyle(pmodes).display==='block'&&pw.getComputedStyle(pmodes.cells[1],'::before').content==='"Under the threshold"'&&
