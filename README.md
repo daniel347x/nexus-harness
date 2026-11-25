@@ -147,28 +147,13 @@ Then change it to suit you. It is an outline.
 ## Install (preview)
 
 > [!NOTE]
-> NEXUS Harness runs every day on its author's machines, and installing it elsewhere is still being smoothed. The steps below describe what installation is expected to look like; they are not yet a tested path for others.
+> The guide follows the author's Windows and WSL layout. It is not yet a portable public bootstrap.
 
-**You need** [NEXUS](https://github.com/daniel347x/workflowy-nexus) with a Workflowy account, set up as its README describes; Windows with WSL (the harness runs in WSL, beside NEXUS on Windows); Python 3.10 or newer; Chrome; and Claude Code with a Claude Max subscription, or OpenCode, or both.
-
-**1 · Clone** this repository inside WSL:
-
-```bash
-git clone https://github.com/daniel347x/nexus-harness.git
-cd nexus-harness
-```
-
-
-
-**2 · Start a runtime.** For Claude Code, start the host: `bash scripts/claude_host.sh start`. For OpenCode, install this repository's configuration, plugins and agents, and restart its service: `bash scripts/restart_oc_server.sh`.
-
-**3 · Start the Manager App:** `bash transcription-pane/start.sh`, then open `http://127.0.0.1:9911`. On a phone, open `/m` over your own private network ([Tailscale](https://tailscale.com) works well).
-
-**4 · Load the skill.** Add the public Manager Sessions subtree to your Workflowy, press **+ New Manager** in the app, and send the one line above.
-
-**5 · Talk.** Say what you are working on. When something is ready to be built, say "forklift it".
-
-Details: [`docs/REFERENCE.md`](docs/REFERENCE.md) (every command) and [`transcription-pane/README.md`](transcription-pane/README.md) (the app, part by part).
+**Start with [Install the Engine Room](docs/install.md)** and use the root
+[requirements list](REQUIREMENTS.md) for both Windows and WSL. The guide orders
+the existing install commands and the attended steps, from WSL and the NEXUS
+Workflowy connection through the runtimes, account setup, backups, timers and
+Windows tasks. Opening the Manager App does not perform setup.
 
 ## Status and honest limits
 
