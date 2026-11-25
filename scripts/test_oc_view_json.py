@@ -1535,18 +1535,22 @@ def test_kinds_use_available_local_evidence_without_reading_records(world):
                       session("ses_title", "[ap:LEGACY]-001 · ⚡ Old quick program", NOW - HOUR),
                       session("ses_cache", "[ap:CACHED]-001 · ⚡ Promoted", NOW - HOUR, quick_program=True),
                       session("ses_policy", "[ap:POLICY]-002 · ⚡ Old name", NOW - HOUR, quick_program=True)]
+    # A fork is a forklift when it launched (a Conductor's launched_by names it, [ap:NO3P6I] §2.2), never by its title:
+    # the plain-titled fork launched a quick program; the hinted one launched nothing.
     world.claude = [
         session("cc-fork", "Manager-Session-300-b ▸ ⚡ quick fork worker · A job",
                 NOW - 2 * HOUR, quick=True, manager_session="300", kind="fork"),
         session("cc-lift", "Manager-Session-300-b ▸ 🚜 forklift · A launch",
                 NOW - 3 * HOUR, quick=True, manager_session="300", kind="fork"),
+        session("cc-launched", "[ap:LAUNCH]-001 · ⚡ Launched by the fork", NOW - HOUR, kind="conductor",
+                program="[ap:LAUNCH]", quick_program=True, launched_by="cc-fork"),
     ]
     snapshot = build(all=True)
     entries = {e["handle"]: e for e in N.snapshot_wire(snapshot)["entries"]}
     assert {h: e["programKind"] for h, e in entries.items()} == {
         "[ap:STAMPS]": "quick", "[ap:LEGACY]": "quick", "[ap:CACHED]": "full", "[ap:POLICY]": "full",
-        "cc-fork": "quick worker", "cc-lift": "forklift",
+        "[ap:LAUNCH]": "quick", "cc-fork": "forklift", "cc-lift": "quick worker",
     }
-    assert entries["cc-lift"]["kind"] == "job" and entries["cc-lift"]["agentCount"] is None
+    assert entries["cc-fork"]["kind"] == "job" and entries["cc-fork"]["agentCount"] is None
     assert entries["cc-lift"]["firstAtEt"] == "2027-01-14 23:00 ET"
     assert not world.records

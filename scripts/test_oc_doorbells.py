@@ -92,25 +92,29 @@ class Host:
 @pytest.mark.parametrize("command,kind,target", [
     ("bash /repo/scripts/oc.sh seat wait ses_quick --max 3000 2>&1 | tail -12", "seat wait", SEAT),
     ("timeout 3600 bash /repo/scripts/oc.sh seat wait --socket '[ap:JOB123]' --max 3000", "seat wait", "[ap:JOB123]"),
-    (f"bash oc_seat.sh wait --forklift {LIFT} --doorbell program --max 3000", "forklift wait", LIFT),
+    (f"bash oc_seat.sh wait --forklift {LIFT} --doorbell program --max 3000", "fork wait", LIFT),
+    # F1's re-arm for every fork: --fork (the flag may also follow the id).
+    (f"bash oc.sh seat wait --fork {LIFT} --max 3000", "fork wait", LIFT),
+    (f"bash oc.sh seat wait {LIFT} --fork --max 3000", "fork wait", LIFT),
     ("env TZ=UTC bash oc.sh timer 30m --label 'Quota check'", "timer", "30m --label Quota check"),
     ("bash -lc 'bash oc.sh seat wait ses_quick --max 3000'", "seat wait", SEAT),
     ("while true; do bash oc.sh seat wait ses_quick --max 3000; done", "seat wait", SEAT),
     ("python3 -X utf8 /repo/scripts/oc_seat.py wait ses_quick", "seat wait", SEAT),
     # A seat's own --session stamp may precede its subcommand (before and after the seat script mapping).
     ("bash oc.sh seat --session 227-a wait ses_quick --max 3000", "seat wait", SEAT),
-    ("timeout 3600 bash oc.sh seat --session=227-a wait --forklift " + LIFT, "forklift wait", LIFT),
+    ("timeout 3600 bash oc.sh seat --session=227-a wait --forklift " + LIFT, "fork wait", LIFT),
     ("python3 oc_seat.py --session 227-a wait ses_quick", "seat wait", SEAT),
     ("bash oc.sh seat --session 227-a wait --socket '[ap:JOB123]'", "seat wait", "[ap:JOB123]"),
 ])
 def test_commands(command, kind, target):
     call, = db.command_calls(command)
     assert (call["kind"], call["target"]) == (kind, target)
+    assert call.get("fork") == (target if kind == "fork wait" else None)
 
 
 def test_session_stamped_fork_call_and_timer_are_recognized():
     call, = db.command_calls("bash oc.sh seat --session 227-a quick --fork-self --forklift --title 'Fix it'")
-    assert (call["kind"], call["title"], call["fork_self"]) == ("forklift call", "Fix it", True)
+    assert (call["kind"], call["title"], call["fork_self"]) == ("fork call", "Fix it", True)   # the hint is no kind
     # An example inside quotes stays a mention, stamped or not.
     assert db.command_calls("echo 'oc.sh seat --session 227-a wait ses_x'") == []
 
@@ -187,7 +191,7 @@ def test_fork_call_joins_exact_tool_id_not_title_and_none_is_unwatched():
     r = record(background_tasks={"task": task("bash oc.sh seat quick --fork-self --title X")})
     rows = [r, fork]
     bells, _ = db.live_tasks(Host(rows), [M], scopes(*rows), rows)
-    assert bells[0]["targets"][0]["target"] == FORK
+    assert bells[0]["targets"][0]["target"] == bells[0]["targets"][0]["fork"] == FORK   # a fork's bell, no hint needed
     fork["labels"]["fork_call"] = "some-other-call"
     bells, _ = db.live_tasks(Host(rows), [M], scopes(*rows), rows)
     assert not bells[0]["targets"] and "not yet exposed" in bells[0]["description"]
@@ -197,10 +201,10 @@ def test_fork_call_joins_exact_tool_id_not_title_and_none_is_unwatched():
     assert not bells[0]["targets"]
 
 
-def test_forklift_program_coverage_never_follows_full_program_or_successor():
+def test_fork_program_coverage_never_follows_full_program_or_successor():
     s = session(COND, kind="conductor", program="[ap:PROG12]", launched_by=LIFT, quick_program=True)
     successor = session(NEXT, kind="conductor", program="[ap:PROG12]")
-    bell = {"targets": [{"target": LIFT, "forklift": LIFT, "mode": "launch"}]}
+    bell = {"targets": [{"target": LIFT, "fork": LIFT, "mode": "launch"}]}
     assert not db.covered(bell, s, [s, successor])
     bell["targets"][0]["mode"] = "program"
     rows = [{"id": COND, "quick": True, "ignited": False}]
@@ -216,33 +220,55 @@ def test_forklift_program_coverage_never_follows_full_program_or_successor():
     assert not db.covered(bell, s, [s])
     rows[0]["quick"] = True
     db.program_targets([bell], lambda _: ([*rows, {"id": "ses_second", "quick": True, "ignited": True}], None))
-    assert not db.covered(bell, s, [s])
+    assert not db.covered(bell, s, [s])   # two launches ring at the fork's end: no program coverage
+    db.program_targets([bell], lambda _: ([*rows, {"id": "ses_second", "quick": True, "ignited": False}], None))
+    assert db.covered(bell, s, [s])       # fork_wait counts ignited Conductors only
     assert "UNKNOWN" in db.program_targets([bell], lambda _: (rows, "backend unavailable"))[0]
 
 
+def test_program_coverage_asks_the_host_only_about_forks_the_listing_shows_launched():
+    """The doorbell listing joins launched_by over the sessions it holds first: a fork no Conductor names costs no
+    launched_conductors call (one host lookup per fork would be one per row)."""
+    ss = [session(FORK, kind="fork", forked_from=M),
+          session(COND, kind="conductor", program="[ap:PROG12]", launched_by=LIFT, quick_program=True),
+          session(SEAT, kind="seat", launched_by=FORK)]          # only a Conductor's launched_by counts
+    assert db.launched_by(ss) == {LIFT}
+    bells = [{"targets": [{"target": FORK, "fork": FORK, "mode": "auto"}]},
+             {"targets": [{"target": LIFT, "fork": LIFT, "mode": "auto"}]}]
+    asked = []
+    db.program_targets(bells, lambda fork: (asked.append(fork), ([{"id": COND, "quick": True, "ignited": True}], None))[1],
+                       db.launched_by(ss))
+    assert asked == [LIFT]
+    assert "program_target" not in bells[0]["targets"][0] and bells[1]["targets"][0]["program_target"] == COND
+
+
 @pytest.mark.parametrize("command,mode", [(f"bash oc.sh seat wait --forklift {LIFT} --max 3000", "auto"),
-                                          (f"bash oc.sh seat wait --forklift {LIFT} --doorbell launch", "launch"),
-                                          ("bash oc.sh seat quick --fork-self --forklift --title X", "auto")])
-def test_a_forklift_doorbell_defaults_to_auto_which_may_wait_for_its_quick_program(command, mode):
+                                          (f"bash oc.sh seat wait --fork {LIFT} --max 3000", "auto"),
+                                          (f"bash oc.sh seat wait --fork {LIFT} --doorbell launch", "launch"),
+                                          ("bash oc.sh seat quick --fork-self --forklift --title X", "auto"),
+                                          ("bash oc.sh seat quick --fork-self --title X", "auto")])
+def test_any_fork_doorbell_defaults_to_auto_which_may_wait_for_its_quick_program(command, mode):
+    """Since F1 every fork's bell may wait on the one quick program it launched, with or without the hint."""
     (call,) = db.command_calls(command)
     assert call["mode"] == mode
     s = session(COND, kind="conductor", program="[ap:PROG12]", launched_by=LIFT, quick_program=True)
-    bell = {"targets": [{"target": LIFT, "forklift": LIFT, "mode": mode}]}
+    bell = {"targets": [{"target": LIFT, "fork": LIFT, "mode": mode}]}
     db.program_targets([bell], lambda _: ([{"id": COND, "quick": True, "ignited": True}], None))
     assert db.covered(bell, s, [s]) is (mode == "auto")
 
 
-def test_a_watch_whose_stop_a_forklift_doorbell_claimed_says_so():
+def test_a_watch_whose_stop_a_fork_doorbell_claimed_says_so():
     s = session(FORK, kind="fork", forked_from=M)
     inbox = {"session": "ses_inbox1", "title": "Inbox-001", "bell": {"pid": 4242, "live": True},
              "watches": [{"key": COND, "program": "[ap:PROGQ1]", "target": COND, "state": "open", "waiting": True,
                           "claimed_by": LIFT}]}
     output = db.render([M], scopes(record()), [], [], [s], [], 165, [], inbox=inbox)
-    assert f"  [ap:PROGQ1] · {COND} · open · a wait holds it · its stop goes to forklift {LIFT}'s doorbell" in output
+    assert f"  [ap:PROGQ1] · {COND} · open · a wait holds it · its stop goes to fork {LIFT}'s doorbell" in output
 
 
 def test_started_both_backends_and_successors_excludes_program_workers_and_helpers():
-    ss = [session(FORK, kind="fork", forked_from=M), session(LIFT, kind="fork", forked_from=M, forklift=True),
+    # The hint decides nothing ([ap:NO3P6I] §2.2): FORK carries it and launched nothing; LIFT launched without it.
+    ss = [session(FORK, kind="fork", forked_from=M, forklift=True), session(LIFT, kind="fork", forked_from=M),
           session(COND, kind="conductor", launched_by=LIFT, program="[ap:PROG12]", quick_program=True),
           session(NEXT, kind="conductor", program="PROG12"),
           session(SEAT, kind="seat", quick=True, manager_session="226", socket="[ap:SOCK12]"),
@@ -251,18 +277,20 @@ def test_started_both_backends_and_successors_excludes_program_workers_and_helpe
           session("ses_worker", kind="seat", quick=True, manager_session="226", program="[ap:PROG12]")]
     found = db.started_sessions(ss, [M], {"226"}, {s["id"] for s in ss} - {COND}, set())
     assert {i["session"]["id"] for i in found} == {FORK, LIFT, NEXT, SEAT}
+    kinds = {i["session"]["id"]: i["kind"] for i in found}
+    assert (kinds[FORK], kinds[LIFT]) == ("fork", "forklift")
     bell = {"manager": M, "id": "t1", "targets": [{"target": "[ap:SOCK12]", "socket": True}],
             "task": {"started_at": 100}, "kind": "seat wait", "label": "", "note": ""}
     output = db.render([M], scopes(record()), [bell], found, ss, [], 165)
     assert output.startswith("1 doorbells live · 3 started sessions unwatched")
-    assert f"re-arm: oc.sh seat wait {FORK} --max 3000 --tail 20000" in output
-    assert f"re-arm: oc.sh seat wait --forklift {LIFT} --max 3000" in output
+    assert f"re-arm: oc.sh seat wait --fork {FORK} --max 3000" in output
+    assert f"re-arm: oc.sh seat wait --fork {LIFT} --max 3000" in output
     assert f"re-arm: oc.sh seat wait {NEXT} --max 3000" in output
     assert f"re-arm: oc.sh seat wait {SEAT}" not in output
 
 
 def test_label_selector_keeps_forks_and_their_programs_without_a_mapped_manager():
-    ss = [session(LIFT, kind="fork", forked_from=M, forklift=True, manager_session="226"),
+    ss = [session(LIFT, kind="fork", forked_from=M, manager_session="226"),
           session(COND, kind="conductor", launched_by=LIFT, program="[ap:PROG12]", quick_program=True)]
     found = db.started_sessions(ss, [], {"226"}, {LIFT, COND}, set(), label_scope=True)
     assert {i["session"]["id"] for i in found} == {LIFT, COND}
@@ -516,7 +544,7 @@ def test_opencode_foreground_fork_without_a_live_shell_is_unwatched_with_exact_r
     started = db.started_sessions(sessions, [OP], {"225-a"}, {OP_FORK}, set())
     output = db.render([OP], db.opencode_managers([manager]), [], started, sessions, [], 200)
     assert f"{OP_FORK} · fork · unwatched" in output
-    assert f"re-arm: oc.sh seat wait {OP_FORK} --max 3000 --tail 20000" in output
+    assert f"re-arm: oc.sh seat wait --fork {OP_FORK} --max 3000" in output
     assert "fork_mode foreground" in output
 
 
@@ -637,7 +665,7 @@ def test_unjoined_fork_call_leaves_the_fork_unwatched_with_the_exact_rearm():
     assert "1 doorbells live · 1 started session unwatched" in output
     assert f"{OP_FORK} · fork · unwatched" in output
     assert "fork id not yet exposed" in output
-    assert f"re-arm: oc.sh seat wait {OP_FORK} --max 3000 --tail 20000" in output
+    assert f"re-arm: oc.sh seat wait --fork {OP_FORK} --max 3000" in output
 
 
 def test_main_shows_an_opencode_fork_watched_by_its_background_call(monkeypatch, capsys):
@@ -667,7 +695,7 @@ def test_foreground_fork_call_shell_is_not_a_bell_even_while_it_runs():
     started = db.started_sessions(sessions, [OP], {"225-a"}, {OP_FORK}, set())
     output = db.render([OP], opened, bells, started, sessions, [], 200, bells)
     assert "1 doorbells live · 1 started session unwatched" in output
-    assert f"re-arm: oc.sh seat wait {OP_FORK} --max 3000 --tail 20000" in output
+    assert f"re-arm: oc.sh seat wait --fork {OP_FORK} --max 3000" in output
 
 
 def test_unsent_fork_launch_marker_has_the_same_grace_as_the_cap():

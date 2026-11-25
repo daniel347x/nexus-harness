@@ -264,15 +264,18 @@ def command_calls(command):
         if argv[:1] == ["timer"]:
             found.append({"kind": "timer", "target": " ".join(argv[1:])})
         elif argv[:2] == ["seat", "wait"]:
+            # A fork's bell: `wait --fork ID`, or the older spelling `--forklift ID` (one flag; the id may stand apart).
             args = argv[2:]
-            forklift, socket = option(args, "--forklift"), option(args, "--socket")
-            target = forklift or socket or next((a for a in args if SESSION_ID.fullmatch(a)), None)
-            found.append({"kind": "forklift wait" if forklift else "seat wait", "target": target,
-                          "socket": bool(socket), "forklift": forklift,
-                          "mode": option(args, "--doorbell", "auto")})
+            flag, socket = next((a for a in args if a in ("--fork", "--forklift")), None), option(args, "--socket")
+            named = option(args, flag) if flag else None
+            fork = (named if named and SESSION_ID.fullmatch(named)
+                    else next((a for a in args if SESSION_ID.fullmatch(a)), None)) if flag else None
+            target = fork or socket or next((a for a in args if SESSION_ID.fullmatch(a)), None)
+            found.append({"kind": "fork wait" if flag else "seat wait", "target": target,
+                          "socket": bool(socket), "fork": fork, "mode": option(args, "--doorbell", "auto")})
         elif argv[:2] == ["seat", "quick"] and "--fork-self" in argv:
-            found.append({"kind": "forklift call" if "--forklift" in argv else "fork call",
-                          "fork_self": True, "mode": option(argv, "--doorbell", "auto"),
+            # Every fork call is a fork's bell; --forklift is only the call's hint.
+            found.append({"kind": "fork call", "fork_self": True, "mode": option(argv, "--doorbell", "auto"),
                           "title": option(argv, "--title")})
     return found
 
@@ -325,9 +328,7 @@ def live_tasks(host, managers, scopes, records):
                 kinds.append(call["kind"])
                 if call.get("fork_self"):
                     if len(linked) == 1:
-                        call["target"] = linked[0]["execution_id"]
-                        if (linked[0].get("labels") or {}).get("forklift"):
-                            call["forklift"] = call["target"]
+                        call["target"] = call["fork"] = linked[0]["execution_id"]
                     else:
                         descriptions.append(f"{call.get('title') or '?'} (fork id not yet exposed)")
                 if call.get("target"):
@@ -451,12 +452,10 @@ def opencode_bells(managers, shells, sessions, *, tool_ids=None):
             if call.get("fork_self"):
                 fork = fork_for_call(call, manager, sessions, shell, tool_id)
                 if fork is not None:
-                    call["target"] = fork["id"]
+                    call["target"] = call["fork"] = fork["id"]
                     md = fork.get("metadata") if isinstance(fork.get("metadata"), dict) else {}
                     # A FOREGROUND call returns after the start: this shell is the start, not the bell.
                     foreground = md.get("fork_mode") == "foreground"
-                    if md.get("forklift"):
-                        call["forklift"] = call["target"]
                 else:
                     descriptions.append(f"{call.get('title') or '?'} (fork id not yet exposed)")
             if call.get("target"):
@@ -559,8 +558,8 @@ def normalize_targets(bells, host, records, sessions):
                             bell["note"] = f"target identity UNKNOWN: {target} (not an exact or unique prefix)"
                 except oc_backend.SeatError as e:
                     bell["note"] = "target identity UNKNOWN: " + plain(e)
-            if call.get("forklift"):
-                call["forklift"] = call["target"]
+            if call.get("fork"):
+                call["fork"] = call["target"]
 
 
 def opencode_live_forks(managers, sessions, now=None):
@@ -575,8 +574,9 @@ def started_sessions(sessions, managers, numbers, active, live_forks, all_manage
     forks = {s["id"]: s for s in sessions if (s.get("metadata") or {}).get("kind") == "fork"
              and ((s.get("metadata") or {}).get("forked_from") in managers or
                   (label_scope and number((s.get("metadata") or {}).get("manager_session")) in numbers))}
-    # Include current successors of programs a forklift launched, without claiming a bell follows a successor.
-    programs = {}
+    # A fork that launched (launched_by: a Conductor names it) is a forklift, whatever its hint. Include current
+    # successors of programs a fork launched, without claiming a bell follows a successor.
+    programs, launched = {}, launched_by(sessions)
     for s in sessions:
         md = s.get("metadata") or {}
         if md.get("launched_by") in forks and (md.get("kind") == "conductor" or s.get("role") == "conductor"):
@@ -598,7 +598,7 @@ def started_sessions(sessions, managers, numbers, active, live_forks, all_manage
         root = md.get("program") or md.get("program_core")
         key = str(root).removeprefix("[ap:").removesuffix("]").upper() if root else None
         if sid in forks:
-            kind = "forklift" if md.get("forklift") else "fork"
+            kind = "forklift" if sid in launched else "fork"
             via = md.get("forked_from") or f"Manager-Session-{md.get('manager_session')} stamp"
         elif (md.get("kind") == "conductor" or s.get("role") == "conductor") and key in programs:
             kind, via = ("quick program" if md.get("quick_program") else "full program"), programs[key]
@@ -631,27 +631,39 @@ def covered(bell, session, sessions):
     return False
 
 
-def program_targets(bells, lookup):
-    """Mirror forklift_wait's single, ignited quick-Conductor rule (an allocated record is not a launch) for a bell that
-    may wait for the program's stop: program, or auto (its forklift's RING line decides; a ring at the launch ends the
-    call, and with it this claim)."""
+def launched_by(sessions) -> set:
+    """Every session a Conductor in this listing names as its `launched_by` (contract [ap:NO3P6I] §2.2), joined over the
+    sessions already held: a fork outside it launched nothing the listing can see, so it needs no host lookup."""
+    return {md["launched_by"] for s in sessions
+            if (md := s.get("metadata") or {}).get("launched_by")
+            and (md.get("kind") == "conductor" or s.get("role") == "conductor")}
+
+
+def program_targets(bells, lookup, launched=None):
+    """Mirror oc_seat.fork_wait for any fork's bell in mode program or auto (auto: the fork's RING line decides; a ring
+    at the launch ends the call, and with it this claim): exactly one ignited Conductor, a quick program's, may be
+    waited on (an allocated record is not a launch); two or more ring at the fork's end, so they give no coverage.
+    `launched` (launched_by over the listing) limits the lookups to the forks that launched."""
     cache, notes = {}, []
     for bell in bells:
         for call in bell["targets"]:
-            if not call.get("forklift") or call.get("mode") not in ("program", "auto"):
+            if not call.get("fork") or call.get("mode") not in ("program", "auto"):
                 continue
             call.pop("program_target", None)
             target = call["target"]
+            if launched is not None and target not in launched:
+                continue
             if target not in cache:
                 try:
                     cache[target] = lookup(target)
                 except Exception as e:
                     cache[target] = ([], plain(e))
             rows, error = cache[target]
+            ignited = [r for r in rows if r.get("ignited")]
             if error:
-                notes.append(f"{target}: forklift program coverage UNKNOWN: {error}")
-            elif len(rows) == 1 and rows[0].get("quick") and rows[0].get("ignited"):
-                call["program_target"] = rows[0]["id"]
+                notes.append(f"{target}: fork program coverage UNKNOWN: {error}")
+            elif len(ignited) == 1 and ignited[0].get("quick"):
+                call["program_target"] = ignited[0]["id"]
     return list(dict.fromkeys(notes))
 
 
@@ -676,9 +688,9 @@ def queued_starts(candidates, active, read_inbox):
 
 def rearm(item):
     sid = item["session"]["id"]
-    if item["kind"] == "forklift":
-        return f"oc.sh seat wait --forklift {sid} --max 3000"
-    return f"oc.sh seat wait {sid} --max 3000" + (" --tail 20000" if item["kind"] == "fork" else "")
+    if item["kind"] in ("fork", "forklift"):
+        return f"oc.sh seat wait --fork {sid} --max 3000"   # every fork's bell (fork_wait), launched or not
+    return f"oc.sh seat wait {sid} --max 3000"
 
 
 def identity(s):
@@ -707,7 +719,7 @@ def inbox_lines(inbox: dict | None, by_id: dict) -> list[str]:
                         else "")
                      + (f" · rang {time.strftime('%H:%M', time.gmtime(w['rang_at']))} UTC ({w.get('kind')})"
                         if w.get("rang_at") else "")
-                     + (f" · its stop goes to forklift {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
+                     + (f" · its stop goes to fork {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
     return lines
 
 
@@ -888,7 +900,8 @@ def main(argv=None, *, environ=None):
         if host is not None:
             for eid in claude_managers:
                 live_forks |= {r["execution_id"] for r in live_manager_forks(host, eid, records)}
-        notes.extend(program_targets(coverage_bells, lambda fork: launched_conductors(fork, host=host)))
+        notes.extend(program_targets(coverage_bells, lambda fork: launched_conductors(fork, host=host),
+                                     launched_by(sessions)))
         candidates = started_sessions(sessions, managers, numbers, active, live_forks, args.all,
                                       args.session is not None, unknown=unknown)
         if active_oc is not None:

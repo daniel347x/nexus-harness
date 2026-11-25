@@ -53,7 +53,6 @@ EASTERN = ZoneInfo("America/New_York")
 GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
 TRIMMED = "📦 trimmed (in History)"   # a program whose conversations History says were all trimmed
 WINDOW_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mhd]?)\Z", re.I)
-FORKLIFT_TITLE = re.compile(r"^\s*Manager-Session-[0-9]{1,6}(?:-[A-Za-z])?\s*▸\s*🚜\s*forklift\s*·")
 
 
 def window_seconds(spec: str) -> float:
@@ -338,18 +337,35 @@ def program_kind(card=None, root=None, entry=None) -> str | None:
     return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
 
 
-def job_kind(lead) -> str:
-    """Mirror the Programs pane: Claude forklift titles get their own section, other jobs are quick workers."""
-    if lead and lead["id"].startswith("cc-") and FORKLIFT_TITLE.match(lead.get("title") or ""):
-        return "forklift"
-    return "quick worker"
+def launchers(sessions) -> set:
+    """Every session a Conductor in this snapshot names as its `launched_by` (contract [ap:NO3P6I] §2.2): an OpenCode
+    Conductor's metadata, a Claude Conductor's immutable host labels as this process's inventory read them
+    (oc_claude_view.host_record). A join over the sessions already held: no host call, and a label it cannot read
+    leaves its fork a quick worker."""
+    from oc_claude_view import host_record
+    found = set()
+    for s in sessions:
+        if not isinstance(s, dict):
+            continue
+        md, record = metadata(s), host_record(str(s.get("id") or "")) or {}
+        labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+        by = md.get("launched_by") or labels.get("launched_by")
+        if isinstance(by, str) and by and "conductor" in (md.get("kind"), labels.get("kind"), record.get("role")):
+            found.add(by)
+    return found
+
+
+def job_kind(lead, launched=frozenset()) -> str:
+    """Mirror the Programs pane: a Manager job that launched a program (a Conductor's launched_by names it, whatever
+    its title or --forklift hint) is a forklift; every other job is a quick worker."""
+    return "forklift" if lead and lead.get("id") in launched else "quick worker"
 
 
 # @beacon[
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=ViewEntries groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals and stars. Manager jobs get their pane kind and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
+#   comment=ViewEntries groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals and stars. Manager jobs get their pane kind (forklift when a Conductor in this snapshot names the job launched_by, never by title) and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
@@ -369,6 +385,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
         seals = {}
     inventory = ViewEntries(window.sessions)
     status = {sid: state for sid, state in window.status.items() if window.status_ok or sid.startswith("cc-")}
+    launched = launchers([*window.sessions, *window.claude])
     rows = []
     for e in inventory.job_recent:
         busy = [s for s in e.members if _busy(status.get(s["id"]))]
@@ -401,7 +418,8 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             job = e.key[0] == "job"
             rows.append(Row(e.key, "job" if job else "session", (lead or {}).get("id", ""), label,
                             "running" if busy else "finished", "", e.updated, busy, lead, None, e,
-                            first=first_activity(e.members) if job else None, program_kind=job_kind(lead) if job else None))
+                            first=first_activity(e.members) if job else None,
+                            program_kind=job_kind(lead, launched) if job else None))
     order = {"running": 0, "needs_you": 1, "finished": 2}
     rows.sort(key=lambda r: (order[r.group], -r.updated))
     return rows

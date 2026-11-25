@@ -996,10 +996,11 @@ nothing sent, exits 0 for a proven Manager. Other callers retain 2 not yet and 4
 ended-without-answer and UNKNOWN remain non-zero. Claude `steer --queue` at its known-busy deadline likewise exits
 0 for a Manager and 2 for other callers; a host gap remains 5. JSON and the Manager App's machine readers are unchanged.
 
-`oc.sh doorbells` lists the calling Manager's live background tasks and the forks,
-forklifts and top-level quick seats it started that are still running, plus programs its
-forklifts launched (both backends). Each start is **watched** or **unwatched**, with an exact
-re-arm command for the latter. Nothing is registered, stopped, sent or re-armed by listing.
+`oc.sh doorbells` lists the calling Manager's live background tasks and the forks
+and top-level quick seats it started that are still running, plus programs its
+forks launched (both backends); a fork shows as a forklift when a Conductor's `launched_by` names it, never by its
+title or hint. Each start is **watched** or **unwatched**, with an exact
+re-arm command for the latter (`oc.sh seat wait --fork ‹id›` for every fork). Nothing is registered, stopped, sent or re-armed by listing.
 `--manager ses_…` or `--manager cc-…` selects another conversation, `--session NNN` (or `NNN-x`) a Manager-Session label,
 and `--all` every Manager. Fresh seats carry only that numeric provenance stamp, not an
 exact creating-conversation id; the output says so. Unknown task targets/liveness, queued

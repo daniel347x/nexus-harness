@@ -308,3 +308,23 @@ def test_activity_stamps_match_eastern_dst_midnight_and_cross_years():
     assert N.activity_text(None, winter, compact=True) == "? → 2027-01-04 00:31 ET"
     assert N.activity_text(summer, None) == "2026-07-04 00:12 ET → ?"
     assert N.activity_text(0, float("nan")) == "dates unknown"
+
+
+def test_a_job_is_a_forklift_only_when_a_conductor_names_it_launched_by(monkeypatch):
+    """Contract [ap:NO3P6I] §2.2: launched = a Conductor's launched_by. OpenCode Conductors carry it in metadata; a Claude
+    Conductor's comes from the host labels the inventory already read (host_record), with no host call. The title and the
+    --forklift hint decide nothing."""
+    import oc_claude_view
+    records = {"cc-cond": {"role": "conductor", "labels": {"kind": "conductor", "launched_by": "cc-plain"}},
+               "cc-seat": {"role": "worker", "labels": {"kind": "seat", "launched_by": "cc-seatfork"}}}
+    monkeypatch.setattr(oc_claude_view, "host_record", records.get)
+    sessions = [session("cc-cond", "[ap:LAUNCH]-001 · ⚡ quick program", NOW, kind="conductor", program="[ap:LAUNCH]"),
+                session("cc-seat", "[ap:LAUNCH]-001 ▸ ⚡ quick worker · W", NOW, kind="seat"),
+                session("ses_cond", "[ap:OTHER1]-001 · PROGRAM · Other", NOW, kind="conductor", launched_by="ses_fork"),
+                session("ses_old", "[ap:OTHER2]-001 · PROGRAM · Unstamped", NOW), "not a session"]
+    launched = N.launchers(sessions)
+    assert launched == {"cc-plain", "ses_fork"}
+    assert N.job_kind({"id": "cc-plain", "title": "Manager-Session-300 ▸ ⚡ quick fork worker · Did it"}, launched) == "forklift"
+    assert N.job_kind({"id": "ses_fork", "title": "Manager-Session-300 ▸ ⚡ quick fork worker · Sol"}, launched) == "forklift"
+    assert N.job_kind({"id": "cc-hint", "title": "Manager-Session-300 ▸ 🚜 forklift · Nothing"}, launched) == "quick worker"
+    assert N.job_kind(None, launched) == "quick worker"

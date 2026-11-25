@@ -39,9 +39,9 @@ item (`B0007.2 → [ap:PROG]: …`, `B0007.3 (noted)`, `B0007 (hold)`); the tick
 conversation and sends each line, verbatim, under the primary's own label with "via Inbox-NNN" (oc_steer.voice,
 `relay`). A reply with no such line is asked about once, never guessed. While it covers, the programs the Manager
 launches are watched by its bell instead of the Manager's own doorbells. It logs each ring and holds it unless it is
-a repeat finish with no new information and the primary already answered the earlier ring. A forklift's doorbell
+a repeat finish with no new information and the primary already answered the earlier ring. A fork's doorbell
 waiting for its quick program's end claims that stop (claim): the bell records it as `claimed` (never batched), the
-doorbell takes it (`delivering`) and prints it with the forklift's report, and the stop is settled done only on a
+doorbell takes it (`delivering`) and prints it with the fork's report, and the stop is settled done only on a
 Manager-side receipt, that call's own notice in the Manager's conversation (settle_claims, oc_call_receipt); a
 claimant gone first, or a notice that cannot reach the Manager, leaves the stop to the batch. State and history live under
 ~/.local/state/opencode-companion/inbox-agent/ (state.json, log.jsonl). Design: [ap:4URETJ]; build [ap:257TAC].
@@ -81,7 +81,7 @@ TARGET = "0.3"
 OC_SH = Path(__file__).resolve().parent / "oc.sh"
 TOKEN = "📥"
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
-CLAIMED, DELIVERING = "claimed", "delivering"   # a stop held for a forklift's doorbell; taken by it, awaiting receipt
+CLAIMED, DELIVERING = "claimed", "delivering"   # a stop held for a fork's doorbell; taken by it, awaiting receipt
 FOR_CALL = (CLAIMED, DELIVERING)   # outside OPEN, so no batch (and no older inbox code) ever takes one
 RECEIPTS = 2                # a bell's capability: it holds claimed stops and settles them on the stop's own text (2)
 RECEIPT_WAIT = 2 * 3600.0   # a delivery still pending or unreadable this long after its call ended rides the batch
@@ -217,7 +217,7 @@ def _timer_alive(timer: dict | None) -> bool | None:
 
 
 def _claim_alive(claim: dict | None) -> bool | None:
-    """Whether a forklift doorbell's claim or delivery still has its process, by pid and start witness as a tick's:
+    """Whether a fork doorbell's claim or delivery still has its process, by pid and start witness as a tick's:
     False when it is gone or there is none; None when it cannot be told, which counts as alive (nothing it may still
     deliver is settled or batched)."""
     return _timer_alive(claim) if claim else False
@@ -232,7 +232,7 @@ def open_items(state: dict, session: str | None = None) -> list[dict]:
 
 def waiting(state: dict, session: str | None = None) -> list[dict]:
     """Held and urgent items not yet in a batch that is out with the primary: what the next batch carries (a stop
-    claimed by a forklift's doorbell is neither until settle_claims returns it)."""
+    claimed by a fork's doorbell is neither until settle_claims returns it)."""
     out_now = {n for b in (state.get("batches") or {}).values() if b.get("state") == "sent" for n in b.get("items", [])}
     return [i for i in open_items(state, session) if i["state"] in ("held", "urgent") and i["n"] not in out_now]
 
@@ -532,7 +532,7 @@ def _item(state: dict, n) -> dict:
     if item is None or item.get("state") == "sending":
         raise ValueError(f"no inbox item {n} (`oc.sh inbox_agent queue` lists the open ones)")
     if item.get("state") in FOR_CALL:
-        who = (item.get("claim") or item.get("delivery") or {}).get("fork") or "a forklift"
+        who = (item.get("claim") or item.get("delivery") or {}).get("fork") or "a fork"
         raise ValueError(f"item {n} is {item['state']} for {who}'s doorbell, which brings it to the Manager; if that "
                          "call ends first it returns to the batch by itself: leave it")
     return item
@@ -644,13 +644,13 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
 #   id=oc-inbox-agent@pending_relay,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A forklift that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay comes back to the Manager in a batch. Deduped by receipt. Not covering, or no inbox: nothing filed. Does not arm the tick; when the result says none runs, the caller wakes the inbox to arm its own.,
+#   comment=A fork that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay comes back to the Manager in a batch. Deduped by receipt. Not covering, or no inbox: nothing filed. Does not arm the tick; when the result says none runs, the caller wakes the inbox to arm its own.,
 # ]
 def pending_relay(receipt: str, text: str, *, program: str | None = None, recommends: str | None = None,
                   now: float | None = None, state_dir=None, band_reader=None) -> dict:
     """File one pending-relay item for the batch, or filed=False when no covering inbox can hold it.
 
-    The doorbell calls this after a forklift's STEERED pending report. A second call for the same
+    The doorbell calls this after a fork's STEERED pending report. A second call for the same
     receipt does not file again. wake=False: a script's item, not a wake of the inbox model."""
     now = time.time() if now is None else now
     receipt = " ".join(str(receipt or "").split())
@@ -665,6 +665,7 @@ def pending_relay(receipt: str, text: str, *, program: str | None = None, recomm
     if seen:
         return {"filed": False, "why": "already", "seen": seen, "key": key}
     owner = report["session"]
+    # sender "forklift" is the stored value for any fork's pending relay (kept: items already filed read the same).
     n = admit(session=owner, sender="forklift", sender_kind="pending-relay", program=program, reply=None,
               sid=None, verb="writes", under=None, text=text, now=now, state_dir=state_dir)
     arrived(n, now=now, state_dir=state_dir)
@@ -994,7 +995,7 @@ def tick(*, now_flag: bool = False, max_s: float = TICK_MAX, session: str | None
         if due is not None and due > clock():
             out(f"⏳ batch due {hhmm(due)} UTC: sleeping {int(due - clock())} s")
             sleep(max(0.0, due - clock()))
-        with contextlib.suppress(Exception):   # a forklift's stop that cannot reach the Manager rides this batch
+        with contextlib.suppress(Exception):   # a fork-claimed stop that cannot reach the Manager rides this batch
             settle_claims(state_dir=state_dir, now=clock())
         with transaction(state_dir) as st:
             st.setdefault("sessions", {}).setdefault(session, {})
@@ -1293,7 +1294,7 @@ def unwatch(handle: str, *, now: float | None = None, state_dir=None) -> dict:
 
 
 def watching(target: str, *, state: dict | None = None) -> dict | None:
-    """The open watch the covering inbox keeps on this session or program, or None (a forklift's doorbell then
+    """The open watch the covering inbox keeps on this session or program, or None (a fork's doorbell then
     waits on its program itself, as before)."""
     state = load() if state is None else state
     if status(state=state, check_host=False)["status"] not in ("covering", "starting"):
@@ -1674,7 +1675,7 @@ def _handover(w: dict, successor: str, now: float, state_dir=None) -> None:
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Hold a stop with its source links unless it is a closing receipt for the same verified quick Result and card already answered by the primary. A changed finish can add Owed and whole-sentence last words. Preserve check-in merging, atomic forklift claims for stops other than HALT, and the receipt pointer when a claimant is gone.,
+#   comment=Hold a stop with its source links unless it is a closing receipt for the same verified quick Result and card already answered by the primary. A changed finish can add Owed and whole-sentence last words. Preserve check-in merging, atomic fork-doorbell claims for stops other than HALT, and the receipt pointer when a claimant is gone.,
 # ]
 def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=None, band_reader=None,
          mark: str | None = None) -> tuple[int, bool, int | None]:
@@ -1732,8 +1733,8 @@ def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=Non
             log_event("done", state_dir=state_dir, now=now, n=n, note=note, repeat_of=prior["n"], batch=prior["batch"])
         else:
             summary = " ".join(str(facts["summary"] or "").split())
-            if claimable and (gone or {}).get("receipt"):   # its forklift's report never reached the Manager
-                summary += f" · its forklift's receipt {gone['receipt']} (that doorbell ended before this stop)"
+            if claimable and (gone or {}).get("receipt"):   # its fork's report never reached the Manager
+                summary += f" · its fork's receipt {gone['receipt']} (that doorbell ended before this stop)"
             taken = False
             if claimed:   # one transaction: the item is never `held` (batchable) while its claimant lives
                 with transaction(state_dir) as state:
@@ -1783,7 +1784,7 @@ def _answered_finish(state: dict, last: dict, item: dict, now: float) -> dict | 
 #   id=oc-inbox-agent@claim,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A forklift's doorbell (oc_seat.forklift_wait waiting for its quick program's stop) claims a watched program's next stop while the inbox covers or is starting and its live bell runs this code (RECEIPTS); the claim records the doorbell's process and its own call (oc_call_receipt.own_call). The bell still detects the stop and writes it `claimed`, which no batch takes. A rung stop still held and never batched is claimed at once; a newer claim replaces an older one (a re-armed doorbell). A HALT is never claimed: the halt bar stays the inbox's. A refused claim says why: the doorbell then rings as before.,
+#   comment=A fork's doorbell (oc_seat.fork_wait waiting for the one quick program it launched) claims a watched program's next stop while the inbox covers or is starting and its live bell runs this code (RECEIPTS); the claim records the doorbell's process and its own call (oc_call_receipt.own_call). The bell still detects the stop and writes it `claimed`, which no batch takes. A rung stop still held and never batched is claimed at once; a newer claim replaces an older one (a re-armed doorbell). A HALT is never claimed: the halt bar stays the inbox's. A refused claim says why: the doorbell then rings as before.,
 # ]
 def claim(handle: str, *, fork: str, call: dict | None = None, program: str | None = None,
           receipt: str | None = None, pid: int | None = None, now: float | None = None, state_dir=None) -> dict:
@@ -1798,6 +1799,7 @@ def claim(handle: str, *, fork: str, call: dict | None = None, program: str | No
     if int(bell_entry.get("receipts") or 0) < RECEIPTS or _timer_alive(bell_entry) is False:
         return {"claimed": False, "title": report.get("title"),
                 "why": "the inbox's bell does not hold claimed stops yet (none runs, or it started before this code)"}
+    # "by": "forklift" is the stored claim value (any fork's doorbell since F1); kept so in-flight claims read as before.
     mine = {"by": "forklift", "fork": fork, "receipt": receipt, "pid": pid, "witness": _witness(pid), "at": now,
             "call": call}
     with transaction(state_dir) as state:
@@ -1879,15 +1881,15 @@ def delivered_printed(n: int, *, pid: int | None = None, now: float | None = Non
 
 
 def _to_batch(state: dict, item: dict, now: float, why: str) -> None:
-    """A stop held for a forklift's doorbell returns to the batch: `held` again, under the current inbox when its own
-    stood down, its summary naming the forklift's receipt and why the doorbell did not bring it."""
+    """A stop held for a fork's doorbell returns to the batch: `held` again, under the current inbox when its own
+    stood down, its summary naming the fork's receipt and why the doorbell did not bring it."""
     gone = item.pop("claim", None) or item.get("delivery") or {}
     item.update(state="held", returned_at=now, returned_why=why, held_at=item.get("held_at") or now)
     record = (state.get("sessions") or {}).get(item.get("session")) or {}
     if state.get("current") and (record.get("stopped_at") or not record):
         item["session"] = state["current"]
     if gone.get("receipt"):
-        item["summary"] = (f"{item.get('summary') or ''} · its forklift's receipt {gone['receipt']} ({why})").strip(" ·")
+        item["summary"] = (f"{item.get('summary') or ''} · its fork's receipt {gone['receipt']} ({why})").strip(" ·")
 
 
 def release(key: str, *, pid: int | None = None, now: float | None = None, state_dir=None) -> dict:
@@ -1919,7 +1921,7 @@ def _receipt(call: dict, **kw) -> dict:
 
 
 def stop_marker(n: int) -> str:
-    """The text that opens and closes a forklift doorbell's report of stop N (oc_seat.inbox_claim_wait): its
+    """The text that opens and closes a fork doorbell's report of stop N (oc_seat.inbox_claim_wait): its
     receipt is this text in the Manager's conversation, never a bare completion notice."""
     return f"its program stopped ({TOKEN}{n})"
 
@@ -1970,7 +1972,7 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
             d["last_look"] = {"at": now, "verdict": seen["verdict"], "why": seen["why"]}
             if seen["verdict"] == "received" and d.get("printed_at"):
                 item.update(state="done", settled_at=now, delivered_by=d.get("fork"), receipt=seen.get("evidence"),
-                            note=f"delivered with its forklift's report by {d.get('fork')}'s doorbell; its notice "
+                            note=f"delivered with its fork's report by {d.get('fork')}'s doorbell; its notice "
                                  "is in the Manager's conversation")
                 out["settled"].append(n)
             elif seen["verdict"] in ("received", "lost") or now - ended >= RECEIPT_WAIT:
@@ -2007,7 +2009,7 @@ def _successor(conductor_of, w: dict) -> str | None:
 #   id=oc-inbox-agent@bell,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One background seat wait per open watch. Re-arm still running or UNKNOWN waits and follow a newer Conductor after the handover grace. Rewatch on new input. A changed stop rings even if the final words match; a verified repeat finish is logged and settled by ring without waking the inbox. A stop a forklift's doorbell claims is written claimed and left to it; every lap settle_claims settles deliveries on their Manager-side receipt and returns to the batch a claimed stop whose doorbell is gone or a delivery whose notice cannot reach the Manager. Its registration advertises RECEIPTS, the capability claim requires. Wake it only for a HALT or when items need a tick. Never two bells per inbox session.,
+#   comment=One background seat wait per open watch. Re-arm still running or UNKNOWN waits and follow a newer Conductor after the handover grace. Rewatch on new input. A changed stop rings even if the final words match; a verified repeat finish is logged and settled by ring without waking the inbox. A stop a fork's doorbell claims is written claimed and left to it; every lap settle_claims settles deliveries on their Manager-side receipt and returns to the batch a claimed stop whose doorbell is gone or a delivery whose notice cannot reach the Manager. Its registration advertises RECEIPTS, the capability claim requires. Wake it only for a HALT or when items need a tick. Never two bells per inbox session.,
 # ]
 def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=time.time, sleep=time.sleep,
          spawn=None, conductor_of=None, mark_of=None, facts_of=None, band_reader=None, ticking=None,
@@ -2126,7 +2128,7 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
                 moved = {"lapsed": [], "settled": [], "returned": []}
                 out(f"   (the claimed stops could not be settled this lap: {str(exc)[:160]})")
             for n in moved["settled"]:
-                out(f"🔔 {TOKEN}{n}: settled · its forklift's doorbell brought it to the Manager (receipt in the log)")
+                out(f"🔔 {TOKEN}{n}: settled · its fork's doorbell brought it to the Manager (receipt in the log)")
             back = moved["lapsed"] + moved["returned"]
             if rung or back:
                 after = load(state_dir)
@@ -2139,11 +2141,11 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
                     out(f"🔔 {TOKEN}{n} {facts['summary']}"
                         + (" · folded into the check-in's item for it" if folded else "")
                         + ("" if facts["kind"] in NEEDS_LOOK else
-                           f" · claimed by forklift {claims[n]}'s doorbell, which brings it to the Manager"
+                           f" · claimed by fork {claims[n]}'s doorbell, which brings it to the Manager"
                            if n in claims else f" · held for the batch{' due ' + hhmm(due) + ' UTC' if due else ''}"))
                 for n in back:
                     why = (((after.get("items") or {}).get(str(n)) or {}).get("returned_why") or "its doorbell ended")
-                    out(f"🔔 {TOKEN}{n}: a forklift doorbell's claimed stop returns to the batch ({why})"
+                    out(f"🔔 {TOKEN}{n}: a fork doorbell's claimed stop returns to the batch ({why})"
                         + (f" · due {hhmm(due)} UTC" if due else ""))
                 no_tick = bool(waiting(after, session)) and tick_live is not True
                 if halts or no_tick:
@@ -2242,27 +2244,27 @@ def render_event(e: dict) -> str:
     if ev == "handover":
         return f"{t} 🔁 {e.get('program')} handed over · {e.get('previous')} → {e.get('target')}"
     if ev == "claim":
-        return (f"{t} 🚜 forklift {e.get('fork')}'s doorbell claims the stop of {e.get('program') or e.get('target')}"
+        return (f"{t} 🚜 fork {e.get('fork')}'s doorbell claims the stop of {e.get('program') or e.get('target')}"
                 + (f" · {TOKEN}{e['item']} already rung" if e.get("item") else "")
                 + (f" · replacing {e['replaced']}'s" if e.get("replaced") else ""))
     if ev == CLAIMED:
-        return f"{t} 🚜 {e.get('n')} claimed for forklift {e.get('fork')}'s doorbell · {clip(e.get('summary'))}"
+        return f"{t} 🚜 {e.get('n')} claimed for fork {e.get('fork')}'s doorbell · {clip(e.get('summary'))}"
     if ev == DELIVERING:
-        return f"{t} 🚜 {e.get('n')} taken by forklift {e.get('fork')}'s doorbell · settled on its Manager-side receipt"
+        return f"{t} 🚜 {e.get('n')} taken by fork {e.get('fork')}'s doorbell · settled on its Manager-side receipt"
     if ev == "printed":
         return f"{t} 🚜 {e.get('n')}: the doorbell's whole report is in its output"
     if ev == "delivered":
         evidence = e.get("receipt") or {}
-        return (f"{t} 🚜 {e.get('n')} delivered to the Manager by forklift {e.get('fork')}'s doorbell"
+        return (f"{t} 🚜 {e.get('n')} delivered to the Manager by fork {e.get('fork')}'s doorbell"
                 + (f" · receipt {evidence.get('record') or 'message'} {evidence.get('uuid') or evidence.get('message')}"
                    if evidence else ""))
     if ev == "returned":
         return f"{t} 🚜 {e.get('n')} returns to the batch · {clip(e.get('why'))}"
     if ev == "unclaim":
-        return f"{t} 🚜 a forklift doorbell let go of {e.get('key')}" + (
+        return f"{t} 🚜 a fork's doorbell let go of {e.get('key')}" + (
             f" · {TOKEN}{e['item']} waits for the batch" if e.get("item") else "")
     if ev == "claim lapsed":
-        return f"{t} 🚜 {e.get('n')}: the forklift doorbell that claimed it is gone · it waits for the batch"
+        return f"{t} 🚜 {e.get('n')}: the fork's doorbell that claimed it is gone · it waits for the batch"
     if ev == "merged":
         return (f"{t} 🔗 {e.get('n')} one stop, one item · "
                 + (f"check-in finding {e.get('key')} is the doorbell's item" if e.get("by") == "check-in" else
@@ -2366,7 +2368,7 @@ def _nudge() -> None:
 
 
 def watch_line(result: dict) -> str:
-    """The one line a registration prints: the watch verb, `oc.sh quick` and a forklift's program doorbell."""
+    """The one line a registration prints: the watch verb, `oc.sh quick` and a fork's program doorbell."""
     w = result.get("watch") or {}
     if not result.get("registered"):
         return (f"🔔 not watched by the inbox agent ({result.get('status')}: {result.get('why')}): the caller arms its "
@@ -2391,7 +2393,7 @@ def render_watches(report: dict) -> str:
                      + (f" · rang {hhmm(w['rang_at'])} UTC ({w.get('kind')}, {TOKEN}{w.get('last_item')})"
                         if w.get("rang_at") else "")
                      + (f" · by {w['by']}" if w.get("by") else "")
-                     + (f" · its stop goes to forklift {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
+                     + (f" · its stop goes to fork {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
     if not report.get("watches"):
         lines.append("  no program watched")
     return "\n".join(lines)
@@ -2593,11 +2595,11 @@ def main(argv=None) -> int:
         for item in items:
             print(f"  {TOKEN}{item['n']} {item['state']:7} {hhmm(item['at'])} · {item.get('sender')} · "
                   f"{(item.get('summary') or ' '.join(str(item.get('text') or '').split()))[:120]}")
-        if held:   # a forklift's doorbell brings these; each returns to the batch by itself if it cannot
-            print("Held for a forklift's doorbell (settled on its receipt, else back to the batch):")
+        if held:   # a fork's doorbell brings these; each returns to the batch by itself if it cannot
+            print("Held for a fork's doorbell (settled on its receipt, else back to the batch):")
         for item in held:
             who = (item.get("claim") or item.get("delivery") or {}).get("fork") or "?"
-            print(f"  {TOKEN}{item['n']} {item['state']} · forklift {who} · "
+            print(f"  {TOKEN}{item['n']} {item['state']} · fork {who} · "
                   f"{' '.join(str(item.get('summary') or '').split())[:120]}")
         return 0
     except (ValueError, RuntimeError) as exc:

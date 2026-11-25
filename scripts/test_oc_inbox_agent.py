@@ -1028,7 +1028,7 @@ def _finish():
     return facts(state="done", result="[ap:RESQ01]", landed="Result")
 
 
-# ------------------------------------------------- a forklift's claimed stop, settled only on a Manager-side receipt
+# ------------------------------------------------- a fork's claimed stop, settled only on a Manager-side receipt
 
 CALL = {"runtime": "claude", "manager": "cc-mgr", "task_id": "btask1"}
 
@@ -1107,7 +1107,7 @@ def test_a_claim_needs_a_covering_inbox_a_live_bell_of_this_code_and_its_watch(t
     assert inbox.load(tmp_path)["watches"][COND]["claim"]["call"] == CALL
     report = inbox.watch_report(inbox.load(tmp_path), alive=idle)
     assert report["watches"][0]["claimed_by"] == "cc-lift"
-    assert "its stop goes to forklift cc-lift's doorbell" in inbox.render_watches(report)
+    assert "its stop goes to fork cc-lift's doorbell" in inbox.render_watches(report)
 
 
 def test_a_claimed_stop_is_never_batched_or_disposed_of_while_its_claimant_lives(tmp_path):
@@ -1143,7 +1143,7 @@ def test_taking_the_stop_is_not_delivery_only_a_receipt_for_the_printed_report_s
     item = item_of(tmp_path, n)
     assert (item["state"], item["delivered_by"], item["receipt"]["uuid"]) == ("done", "cc-lift", "u-notice")
     log = inbox.render_log(inbox.read_log(tmp_path))
-    assert "taken by forklift cc-lift's doorbell" in log and "delivered to the Manager by forklift cc-lift's doorbell" in log
+    assert "taken by fork cc-lift's doorbell" in log and "delivered to the Manager by fork cc-lift's doorbell" in log
 
 
 def test_a_receipt_for_a_report_never_marked_printed_returns_the_stop_to_the_batch(tmp_path):
@@ -1168,14 +1168,14 @@ def test_pending_or_unreadable_waits_and_only_past_receipt_wait_rides_the_batch(
     assert "no receipt 120 min after its doorbell ended" in item_of(tmp_path, n)["returned_why"]
 
 
-def test_a_lost_notice_returns_the_stop_to_the_batch_naming_the_forklifts_receipt(tmp_path):
+def test_a_lost_notice_returns_the_stop_to_the_batch_naming_the_forks_receipt(tmp_path):
     n = taken(tmp_path)
     out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 32 * MIN, receipt=reader("lost"), alive=gone)
     assert out["returned"] == [n]
     state = inbox.load(tmp_path)
     item = state["items"][str(n)]
     assert item["state"] == "held" and item["summary"].endswith(
-        "· its forklift's receipt [ap:RCPT01] (its doorbell's notice never reached the Manager: stand-in lost)")
+        "· its fork's receipt [ap:RCPT01] (its doorbell's notice never reached the Manager: stand-in lost)")
     assert [i["n"] for i in inbox.waiting(state)] == [n] and inbox.due_at(state) is not None
     # the one duplicate: a notice that arrives after all is never settled twice and never takes the stop back
     assert inbox.settle_claims(state_dir=tmp_path, now=T0 + 33 * MIN, receipt=reader("received"), alive=gone) == {
@@ -1196,7 +1196,7 @@ def test_a_claimant_gone_before_taking_its_stop_returns_it_through_the_bell_with
     state = inbox.load(tmp_path)
     item = state["items"][str(n)]
     assert item["state"] == "held" and "claim" not in item and "claim" not in state["watches"][COND]
-    assert item["summary"].endswith("· its forklift's receipt [ap:RCPT01] (that doorbell ended before this stop)")
+    assert item["summary"].endswith("· its fork's receipt [ap:RCPT01] (that doorbell ended before this stop)")
     assert [i["n"] for i in inbox.waiting(state)] == [n] and state["watches"][COND]["claim_lapsed"]["fork"] == "cc-lift"
 
 
@@ -1210,7 +1210,7 @@ def test_a_gone_claim_before_the_stop_never_holds_it_back(tmp_path):
     state = inbox.load(tmp_path)
     (item,) = state["items"].values()
     assert item["state"] == "held" and "claim" not in item and inbox.waiting(state) == [item]
-    assert "its forklift's receipt [ap:RCPT01]" in item["summary"] and code == 0   # held, and no tick runs
+    assert "its fork's receipt [ap:RCPT01]" in item["summary"] and code == 0   # held, and no tick runs
 
 
 def test_a_stop_rung_before_the_claim_is_claimed_unless_a_batch_has_taken_it(tmp_path):
