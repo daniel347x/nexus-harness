@@ -1132,7 +1132,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Send one question once with existing busy context queue answer-window checker Q&A and History rules. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
+#   comment=Send one question once with existing busy context queue answer-window checker Q&A and History rules; an asker outside the program it asks gets its Q&A in that program and one pointer line in its own socket or fork Result. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
 # ]
 def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")

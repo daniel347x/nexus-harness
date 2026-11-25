@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""oc_engage.py — one look at each program before a fork acts on it ([ap:NO3P6I] §2.8; the fork reads it as
+PROGRAM ENGAGEMENT [ap:FWSV8B] §2).
+
+    oc.sh engage "[ap:A]" ["[ap:B]" …] [--json]
+
+Read by code, never by a model: no model call, no write, nothing sent to anyone. Seconds. For each program:
+
+    [ap:ROOT] · ‹title› · quick|full
+    state: running | waiting on Dan: ‹question› | done | sealed | archived   (· ‹why›, when it helps)
+    conductor: ‹id› · -NNN · mid-turn | background | idle | gone | unknown · ‹room, or why›
+    workers: one line each: ‹id› · ‹socket› · askable now yes|no (why) · ‹room›
+    card: its 📇 Card: Purpose, Result, Owed
+    asked: the newest five questions, each in the row `oc.sh view --asked` prints
+    company-facing: yes|no
+    You can, now: one line per open move with its exact command; `closed · ‹move› · ‹what would open it›` for the rest.
+                  The moves: read · ask · boom · tell · follow-up · offer · resume · reopen · new.
+
+Each source is read once; one that cannot be read shows `unknown` with its reason, never a guess.
+  root      one cache-only node.scry (oc_seal_status.read_root): title, note, UUID and whether it is archived; the
+            note's live registry rows, quick_state, seal pointer and policy.job (oc_seal_status.parse_root).
+  seal      oc_seal_status.sealed_now: the seal index, else the note the root pointer names.
+  card      the root's 📇 Card child (cache-only), else the Library's local copy (program_cards).
+  sessions  the NOW inventory, once for every program (oc_view_now.window_inventory: both backends, any age, one fast
+            Claude host attempt). The Conductor is the NEWEST registry row's session: on the host or the server it is
+            mid-turn, background or idle (oc_steer.claude_gate on the host record; OpenCode's busy list); not there,
+            or a failed launch, it is gone, even while its row still says running. Workers are the program's other
+            sessions still there, newest first.
+  room      oc_ask.context_reading, the reading `oc.sh ask` guards on: the Claude host's context report (one fast
+            attempt per session) or the OpenCode session's newest messages. Past its land-by line a session is not
+            askable without --force-context.
+  asked     oc_view_cache.Cache(uuid).questions(limit=5), each by asked_row ([ap:NO3P6I] §1.2).
+  company   oc_view_research.company_facing: every boom on it carries --no-chinese.
+
+Which moves are open (round 1's B4 and B7, [ap:FBXR55]; PROGRAM ENGAGEMENT §3–§5): read, the boom and new always;
+ask with a live Conductor inside its land-by line, else a live worker by its id; tell, follow-up and offer only on a
+live, unsealed root, tell and offer only with a live Conductor (a follow-up with none goes through the resume);
+resume only on a live, unsealed root with no live Conductor (UNKNOWN is not none); reopen only while sealed with the
+root live. A dead Conductor (its row says running, its session is gone) closes ask, tell and offer and opens resume.
+Every printed command is the launcher's, checked against its script's own parser by test_oc_engage.py; ‹…› marks what
+the fork fills in. `[ap:PROG]` reaches the program's current Conductor only when that is the newest row's session, so
+every other case prints the session id.
+
+Exit: 0 every program printed · 1 one or more handles could not be read as a program root (each prints one line
+saying why; the others print whole) · 2 bad use (argparse).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import html
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from oc_ask import OC_SH, RECENT, context_reading  # noqa: E402
+
+WORKERS_SHOWN = 8
+ASKED_SHOWN = 5
+LIVE = ("mid-turn", "background", "idle")
+MOVES = ("read", "ask", "boom", "tell", "follow-up", "offer", "resume", "reopen", "new")
+_AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
+
+
+def crop(text, width: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= width else text[:width - 1].rstrip() + "…"
+
+
+def normal_handle(handle: str) -> str:
+    """A bare six-character AP core gets its brackets; anything else (an [ap:…], a UUID or its 8-hex segment) as given."""
+    value = str(handle or "").strip().strip("`'\"")
+    return f"[ap:{value.upper()}]" if re.fullmatch(r"[A-Za-z0-9]{6}", value) else value
+
+
+# ----------------------------------------------------------------------------- the reads
+
+async def read_card(wf, root: str, core: str | None) -> dict:
+    """{"parts", "source", "error"}: the root's 📇 Card child, cache-only; else the Library's local copy; else why not."""
+    from oc_common import cached_children, cached_note
+    from program_cards import ProgramCards, find_card, parse_note
+    why = None
+    try:
+        _, children = await cached_children(wf, root)
+        found = find_card([{"id": c.get("uuid"), "name": c.get("name") or ""} for c in children], warn=lambda _: None)
+        if found is None:
+            return {"parts": None, "source": "none", "error": None}
+        _, note = await cached_note(wf, found["id"])
+        return {"parts": parse_note(html.unescape(note)), "source": "workflowy", "error": None, "id": found["id"]}
+    except Exception as error:  # noqa: BLE001 — fall back to the local copy, and say so
+        why = crop(error, 160)
+    try:
+        local = ProgramCards().load(core) if core else None
+    except Exception as error:  # noqa: BLE001
+        local, why = None, f"{why}; the local copy: {crop(error, 120)}"
+    if local:
+        return {"parts": {k: local.get(k) for k in ("purpose", "result", "owed")}, "source": "local copy",
+                "error": why}
+    return {"parts": None, "source": "unknown", "error": why}
+
+
+async def read_program(wf, handle: str) -> dict:
+    """One program's Workflowy facts → a look: handle, ap, uuid, title, kind, archived, note facts, seal, card; or
+    {"handle", "error"} when the handle is not a readable program root."""
+    from oc_common import extract_yaml_block
+    from oc_seal_status import parse_root, read_root, sealed_now
+    from program_cards import program_title
+    root = await read_root(wf, handle)
+    if root.get("error"):
+        return {"handle": handle, "error": f"could not be read ({root['error']}: {crop(root.get('detail'), 200)})"}
+    parsed = parse_root(root["note"])
+    name = root.get("name") or ""
+    found = _AP.search(name)
+    ap = f"[ap:{found.group(1).upper()}]" if found else None
+    if not parsed["program"]:
+        return {"handle": handle, "error": f"is not a program root (no program_interface): {crop(name, 120)}"}
+    core = ap[4:-1] if ap else None
+    try:
+        seal = await sealed_now(core, root["note"], wf.read_note) if core else ("unknown", "the root has no AP-ID")
+    except Exception as error:  # noqa: BLE001
+        seal = ("unknown", crop(error, 160))
+    policy = ((extract_yaml_block(html.unescape(root["note"]), "policy") or {}).get("policy")) or {}
+    rows, rows_error = parsed["rows"], None
+    try:   # a sealed or long program keeps its older rows in its registry archive: the newest row may be there
+        from oc_registry import read_registry
+        _, rows = await read_registry(wf, html.unescape(root["note"]))
+    except Exception as error:  # noqa: BLE001 — the live rows stand, and the card says so
+        rows_error = f"its registry history could not be read ({crop(error, 120)}); live rows only"
+    return {"handle": handle, "error": None, "ap": ap or handle, "uuid": root.get("id"),
+            "title": program_title(name) or crop(name, 160), "kind": parsed["kind"],
+            "archived": bool(root.get("archived")), "rows": rows, "rows_error": rows_error,
+            "quick_state": parsed["quick_state"] or {},
+            "job": policy.get("job") if isinstance(policy, dict) else None,
+            "seal": {"state": seal[0], "why": seal[1]},
+            "card": await read_card(wf, root.get("id") or handle, core)}
+
+
+async def read_programs(handles: list[str]) -> list[dict]:
+    from oc_common import WorkflowyHTTP
+    async with WorkflowyHTTP() as wf:
+        looks = []
+        for handle in handles:
+            try:
+                looks.append(await read_program(wf, handle))
+            except Exception as error:  # noqa: BLE001 — one unreadable program never sinks the rest
+                looks.append({"handle": handle, "error": f"could not be read ({crop(error, 200)})"})
+        return looks
+
+
+def inventory(aps: list[str]):
+    """The NOW inventory for these programs (oc_view_now.window_inventory, nothing older than now but their own
+    sessions of any age and what is busy) → (window, None), or (None, why)."""
+    try:
+        from oc_view_now import window_inventory
+        return window_inventory(time.time() * 1000, programs=aps), None
+    except Exception as error:  # noqa: BLE001
+        return None, f"the session inventory could not be read ({crop(error, 160)})"
+
+
+class Rooms:
+    """Each session's room by oc_ask.context_reading, one fast attempt each; the Claude host connected once, lazily."""
+
+    def __init__(self):
+        self._host, self._host_error = None, None
+
+    def host(self):
+        if self._host is None and self._host_error is None:
+            try:
+                import oc_backend
+                self._host = oc_backend.connect(require_seats=False, wait=False)
+            except Exception as error:  # noqa: BLE001
+                self._host_error = crop(error, 120)
+        return self._host
+
+    def reading(self, session: dict) -> tuple[dict | None, str]:
+        """(reading or None, why it is unknown)."""
+        sid = session["id"]
+        try:
+            if sid.startswith("cc-"):
+                import oc_claude
+                import oc_claude_view
+                host = self.host()
+                if host is None:
+                    return None, f"the Claude host did not answer ({self._host_error})"
+                record = oc_claude_view.host_record(sid) or {}
+                report = oc_claude.context_report(host, sid, record, wait=False)
+                reading = context_reading(report=report, session=record)
+                return reading, "" if reading else crop(report.get("reason") or "no measured model call yet", 100)
+            from oc_client import oc_recent_messages
+            reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
+                                      model=session.get("model") if isinstance(session.get("model"), dict) else {},
+                                      session=session)
+            return reading, "" if reading else "no measured model call yet"
+        except Exception as error:  # noqa: BLE001
+            return None, crop(error, 100)
+
+
+def room_of(reading: dict | None, why: str = "") -> dict:
+    """{"used", "land_by", "past", "text"} from a context_reading (fractions), or the unknown room and why."""
+    if not reading:
+        return {"used": None, "land_by": None, "past": False, "text": f"room unknown ({why or 'no reading'})"}
+    used, land_by = reading["used"] / reading["window"], reading["land_by"]
+    past = used >= land_by
+    return {"used": round(used, 3), "land_by": land_by, "past": past,
+            "text": f"{used:.0%} of its window, " + ("past its " if past else "") + f"land-by {land_by:.0%}"}
+
+
+# ----------------------------------------------------------------------------- the sessions
+
+def program_sessions(window, ap: str) -> list[dict]:
+    """The program's sessions in the window, either backend: its handle in the title, or its program in the metadata."""
+    from oc_ask import program_key
+    key = program_key(ap)
+    out = []
+    every = {s.get("id"): s for s in [*(getattr(window, "claude", None) or []), *(getattr(window, "sessions", None) or [])]
+             if isinstance(s, dict)}   # every Claude session the host knows, idle ones included, then the window's
+    for session in every.values():
+        md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+        title = str(session.get("title") or "")
+        mine = program_key(md.get("program")) == key or title.lstrip().upper().startswith(ap.upper())
+        if mine and session.get("id"):
+            out.append(session)
+    return out
+
+
+def live_status(window, session: dict | None, sid: str) -> tuple[str, str]:
+    """(mid-turn | background | idle | gone | unknown, why) for one session the window may or may not hold."""
+    import oc_claude_view
+    import oc_steer
+    from oc_view_now import session_status
+    claude = sid.startswith("cc-")
+    source = "claude" if claude else "opencode"
+    if window is None:
+        return "unknown", "the session inventory could not be read"
+    if session is None:
+        if window.source_status.get(source) != "ok":
+            return "unknown", f"the {'Claude host' if claude else 'OpenCode server'} did not answer in full"
+        return "gone", f"no longer on the {'Claude host' if claude else 'OpenCode server'}"
+    if claude:
+        record = oc_claude_view.host_record(sid) or {}
+        if record.get("archived"):
+            return "gone", "trimmed: History keeps its conversation (the boom reads it)"
+        verdict, why = oc_steer.claude_gate(record) if record else ("open", "idle")
+        if verdict == "refuse":
+            failed = record.get("state") in ("launch_failed", "launch_blocked")
+            return ("gone" if failed else "unknown"), why
+        if verdict in ("steer", "wait"):
+            return "mid-turn", why
+        if verdict == "resume":
+            return "idle", "its process has ended: a message resumes the same conversation"
+        return ("background" if oc_steer.claude_waiting_in_background(record) else "idle"), why
+    token = session_status(window, sid)
+    if token is None:
+        return "unknown", "OpenCode's busy list could not be read"
+    if token in ("busy", "retry", "starting", "recovering"):
+        return "mid-turn", f"mid-turn ({token})"
+    if token == "bg-wait":
+        return "background", "its turn is closed; a background wait runs"
+    if token == "unknown":
+        return "unknown", "its state is not known"
+    return "idle", "idle"
+
+
+def is_conductor(session: dict, numbers: dict) -> bool:
+    from oc_running import CONDUCTOR_RE
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    return (session["id"] in numbers or md.get("kind") == "conductor" or session.get("agent") == "conductor"
+            or bool(CONDUCTOR_RE.match(str(session.get("title") or ""))) and md.get("kind") not in ("seat", "helper"))
+
+
+def conductor_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> dict:
+    """The newest registry row's session and its state ([ap:FBXR55] B7's dead-Conductor rule)."""
+    from oc_common import row_binding
+    rows = [r for r in look.get("rows") or [] if row_binding(r)]
+    if not rows:
+        return {"status": "none", "number": None, "session": None,
+                "why": "no registry row is bound to a session" + (f" ({look['rows_error']})" if look.get("rows_error")
+                                                                  else "")}
+    row = max(rows, key=lambda r: int(r.get("number") or 0))
+    backend, sid = row_binding(row)
+    execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+    session = next((s for s in sessions if s["id"] == sid), None)
+    status, why = live_status(window, session, sid)
+    if status == "gone" and str(row.get("state") or "").strip() not in ("", "stopped"):
+        why += f" (its row still says {row.get('state')})"
+    room = room_of(*rooms.reading(session)) if session is not None and status in LIVE else None
+    return {"session": sid, "backend": backend, "number": int(row.get("number") or 0), "status": status, "why": why,
+            "row_state": row.get("state"), "model": execution.get("model") or row.get("model"),
+            "variant": execution.get("variant") or row.get("variant"), "room": room}
+
+
+def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> tuple[list[dict], int]:
+    """The program's other sessions still on the host or the server, newest first: (the first WORKERS_SHOWN, the
+    count of the rest). Each: session, socket, role, askable (True | False | None) and why, room."""
+    from oc_common import row_binding
+    numbers = {row_binding(r)[1]: r.get("number") for r in look.get("rows") or [] if row_binding(r)}
+    others = [s for s in sessions if not is_conductor(s, numbers)]
+    others.sort(key=lambda s: -int(((s.get("time") or {}).get("updated")) or 0))
+    out = []
+    for session in others[:WORKERS_SHOWN]:
+        md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+        status, why = live_status(window, session, session["id"])
+        room = room_of(*rooms.reading(session)) if status in LIVE else None
+        if status in ("idle", "background") and room and room["past"]:
+            askable, why = False, f"past its land-by line ({room['land_by']:.0%}): --force-context asks it anyway"
+        elif status in ("idle", "background"):
+            askable = True
+        elif status == "unknown":
+            askable = None
+        else:
+            askable = False
+            if status == "mid-turn":
+                why = f"{why}: --when-idle 300 waits up to 5 minutes for its turn to close"
+        out.append({"session": session["id"], "socket": md.get("socket"),
+                    "role": "helper" if md.get("kind") == "helper" else None,
+                    "status": status, "askable": askable, "why": why, "room": room})
+    return out, max(0, len(others) - WORKERS_SHOWN)
+
+
+# ----------------------------------------------------------------------------- the judgment: state and moves
+
+def owed_question(card: dict | None) -> str | None:
+    for item in ((card or {}).get("owed") or {}).get("items") or []:
+        if str(item).startswith("Dan:"):
+            return re.sub(r"^Dan:\s*(?:answer\s*[—-]\s*)?", "", str(item)).strip() or None
+    return None
+
+
+def state_of(look: dict, conductor: dict) -> dict:
+    """{"word": running | waiting | done | sealed | archived | unknown, "text"} ([ap:NO3P6I] §2.8's state line)."""
+    seal, card = look["seal"], (look.get("card") or {}).get("parts") or {}
+    if look["archived"]:
+        return {"word": "archived", "text": "archived" + (" · sealed" if seal["state"] == "sealed" else "")}
+    if seal["state"] == "sealed":
+        return {"word": "sealed", "text": "sealed"}
+    busy = conductor["status"] in ("mid-turn", "background")
+    stopped = "" if conductor["status"] in LIVE else " · no live Conductor"
+    tail = f" · seal unknown ({seal['why']})" if seal["state"] == "unknown" else ""
+    result = (card.get("result") or {}).get("state")
+    quick = look.get("quick_state") or {}
+    word = None
+    if look["kind"] == "quick" and quick.get("state"):
+        word = {"halted": "waiting", "done": "done", "running": "running", "seeded": "running"}.get(quick["state"])
+        question = quick.get("question") or owed_question(card)
+    else:
+        word = {"halted": "waiting", "done": "done"}.get(result, "running")
+        question = owed_question(card)
+    if word == "done" and busy:
+        word = "running"
+    if word == "waiting":
+        return {"word": "waiting", "text": f"waiting on Dan: {question or 'its question is on its card'}" + tail,
+                "question": question}
+    if word in ("done", "running"):
+        return {"word": word, "text": word + (stopped if word == "running" else "") + tail}
+    return {"word": "unknown", "text": f"unknown (quick_state says {quick.get('state')!r})" + tail}
+
+
+def moves_of(card: dict) -> list[dict]:
+    """The nine moves, each {"move", "open", and "command" (+ "first", "note") | "why"}, in MOVES order."""
+    P = f'"{card["handle"]}"'
+    archived, seal = card["root"] == "archived", card["sealed"]
+    c = card["conductor"]
+    status, number = c["status"], c.get("number")
+    who = f"Conductor -{number:03d}" if number else "its Conductor"
+    live = status in LIVE
+    room = c.get("room") or {}
+    roomy = not room.get("past")
+    target = P if live and not archived else (c.get("session") or P)
+    not_live = {"gone": f"{who} is gone: {c.get('why')}", "none": f"no Conductor ({c.get('why')})",
+                "unknown": f"UNKNOWN whether {who} is live ({c.get('why')})"}.get(status, "")
+    full_room = (f"{who} is past its land-by line ({room.get('land_by') or 0:.0%}): the boom, or `--force-context` asks "
+                 "it anyway")
+    askable = [w for w in card["workers"] if w["askable"]]
+    seal_closed = ("its root is archived: it cannot run again (new)" if archived else
+                   "sealed: Dan's words reopen it first (reopen)" if seal["state"] == "sealed" else
+                   f"its seal is UNKNOWN ({seal['why']}): look again" if seal["state"] == "unknown" else None)
+    halted = "; it waits behind its question unless his words answer it" if card["state"]["word"] == "waiting" else ""
+    model = c.get("model") or "‹provider/model›"
+    variant = c.get("variant") or "‹level›"
+    resume = (f'{OC_SH} launch {P} --resume --authority "‹Dan\'s words, the session and time›" --model {model} '
+              f"--variant {variant}")
+    out = []
+
+    def opened(move, command, note="", first=""):
+        out.append({"move": move, "open": True, "command": command, **({"first": first} if first else {}),
+                    **({"note": note} if note else {})})
+
+    def closed(move, why):
+        out.append({"move": move, "open": False, "why": why})
+
+    opened("read", f"{OC_SH} view {P} -v --no-modal --wait 540",
+           f"the standing account (what needs Dan opens it); a stored answer: `{OC_SH} view --answer ‹run id›`")
+    worker_note = "; a worker, for its own piece: the same with its id (workers:)" if askable else ""
+    if live and roomy:
+        opened("ask", f"{OC_SH} ask {target} --max 540 --when-idle 300",
+               "the question on stdin" + ("; mid-turn: --when-idle waits up to 5 minutes for its turn to close"
+                                          if status == "mid-turn" else "") + worker_note)
+    elif askable:
+        opened("ask", f"{OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300",
+               f"the question on stdin; {full_room if live else not_live}")
+    else:
+        closed("ask", (full_room if live else not_live + ": the boom reads its history"))
+    opened("boom", f'{OC_SH} view {P} -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:‹socket›]"'
+           + (" --no-chinese" if card["company_facing"] else ""),
+           "the question on stdin; about 15 minutes, in the background" + (
+               "; company-facing: --no-chinese stays" if card["company_facing"] else ""))
+    if archived:
+        closed("tell", "its root is archived: nothing can be written to it")
+    elif seal["state"] == "sealed":
+        closed("tell", "sealed: nothing to tell unless Dan reopens it (reopen)")
+    elif seal["state"] == "unknown":
+        closed("tell", seal_closed)
+    elif live:
+        opened("tell", f"{OC_SH} steer {P} --rules --record --file -",
+               "Dan's ruling in his own words on stdin (a halt answered by its handle); --asks in place of --rules "
+               "for anything without his authority")
+    else:
+        closed("tell", f"{not_live}: write it where the next Conductor starts (a `Ruling` child of the job, or a "
+                       "Brief for a full program), and resume only if work waits on it")
+    job = card.get("job") or "‹the job›"
+    child = (f"the `↪ Follow-up · ‹what›` child of the job {job} (ap_id auto; Dan's words verbatim, the session and "
+             "time, one line saying Dan named this program)")
+    if seal_closed:
+        closed("follow-up", seal_closed)
+    elif status == "unknown":
+        closed("follow-up", f"{not_live}: look again")
+    elif card["kind"] == "quick":
+        if live:
+            opened("follow-up", f"{OC_SH} steer {P} --rules --file -",
+                   f"on stdin: follow-up [ap:‹F›]: ‹his words›{halted}", first=child)
+        else:
+            opened("follow-up", resume, f"{not_live}: the resume carries it, his words in --authority{halted}",
+                   first=child)
+    elif live:
+        opened("follow-up", f"{OC_SH} steer {P} --rules --record --file -", f"his request in his words on stdin{halted}")
+    else:
+        opened("follow-up", resume, f"{not_live}{halted}", first="a Brief carrying his request")
+    if seal_closed:
+        closed("offer", seal_closed)
+    elif not live:
+        closed("offer", f"{not_live}: no offer; a new quick program naming it (new), another program, or back to "
+                        "the Manager")
+    elif not roomy:
+        closed("offer", full_room)
+    else:
+        opened("offer", f"{OC_SH} ask {P} --max 540 --when-idle 300",
+               "on stdin: `Offer from fork ‹your id› (Manager-Session-‹NNN›): Dan did not name your program; I chose "
+               "it for his request below. Reply TAKE and I record it as your follow-up, or DECLINE: ‹your reason›.`, "
+               f"then Dan's words verbatim. On TAKE: the `↪ Follow-up` child with `Chosen by fork ‹your id›; taken by "
+               f"{who} (Q&A [ap:…])`, then the follow-up's steer")
+    if seal_closed:
+        closed("resume", seal_closed)
+    elif live:
+        closed("resume", f"{who} is live ({status}): tell it or follow up instead")
+    elif status == "unknown":
+        closed("resume", f"{not_live}: `oc.sh launch` refuses until that is known")
+    else:
+        opened("resume", resume, "work Dan asked for, his words in --authority; never just to get an answer"
+               + (f" (the model and level of row -{number:03d})" if c.get("model") and number else ""))
+    if seal["state"] == "sealed" and not archived:
+        opened("reopen", f'{OC_SH} seal {P} --reopen --via manager --authority "‹Dan\'s words and where he said them›"',
+               "on Dan's words only; then the follow-up and a resume")
+    elif seal["state"] == "sealed":
+        closed("reopen", "its root is archived: a sealed program reopens only while its root is live (new)")
+    elif seal["state"] == "unknown":
+        closed("reopen", seal_closed)
+    else:
+        closed("reopen", "not sealed")
+    opened("new", f'{OC_SH} quick --parent "‹your session Dock›" --title "‹4–20 words›" --job ‹job file› '
+                  f'--route ‹fresh|fork|scouted› --row ‹CODE› --authority "‹Dan\'s words›" --purpose "‹for Dan›"',
+           f"after your launch reads; the job names {card['handle']} under *Materials* as reading")
+    return out
+
+
+# @beacon[
+#   id=oc-engage@build_card,
+#   slice_labels=opc-engage,
+#   kind=ast,
+#   comment=One program's engagement card from its Workflowy look and the shared NOW inventory: the newest registry row's session as the Conductor (gone when the host or server no longer has it, even while its row says running), its workers with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
+# ]
+def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
+               questions=None) -> dict:
+    """The card for one resolved look (read_program) → the --json object; `questions(uuid)` → slim records."""
+    from oc_view_research import company_facing
+    rooms = rooms or Rooms()
+    sessions = program_sessions(window, look["ap"]) if window is not None else []
+    conductor = conductor_of(look, window, sessions, rooms)
+    if window is None and window_error:
+        conductor["why"] = window_error
+    workers, more = workers_of(look, window, sessions, rooms) if window is not None else ([], 0)
+    card = {"handle": look["ap"], "uuid": look.get("uuid"), "title": look["title"], "kind": look["kind"],
+            "root": "archived" if look["archived"] else "live", "sealed": look["seal"], "conductor": conductor,
+            "workers": workers, "workers_more": more, "workers_unknown": window_error if window is None else None,
+            "card": look.get("card") or {"parts": None, "source": "unknown", "error": "not read"},
+            "job": look.get("job"), "company_facing": company_facing(look["ap"], look.get("uuid"))}
+    card["state"] = state_of(look, conductor)
+    try:
+        from oc_view_cache import Cache, asked_row
+        records = (questions or (lambda uuid: Cache(uuid).questions(limit=ASKED_SHOWN)))(look.get("uuid")) \
+            if look.get("uuid") else []
+        card["asked"] = [{"runId": r.get("runId"), "row": asked_row(r)} for r in records[:ASKED_SHOWN]]
+        card["asked_error"] = None
+    except Exception as error:  # noqa: BLE001
+        card["asked"], card["asked_error"] = [], crop(error, 160)
+    card["moves"] = moves_of(card)
+    return card
+
+
+# ----------------------------------------------------------------------------- the text
+
+def part_line(name: str, part: dict | None) -> str:
+    if not part:
+        return f"  {name}: none yet"
+    from program_cards import EASTERN
+    from datetime import datetime
+    stamp = datetime.fromtimestamp(part["at"], EASTERN).strftime("%Y-%m-%d %H:%M") if part.get("at") else "?"
+    head = f"  {name} · {stamp} · {part.get('by') or '?'}" + (f" · {part['state']}" if part.get("state") else "")
+    if name == "Owed":
+        items = part.get("items") or []
+        return f"{head}: " + ("none" if not items else " | ".join(crop(i, 300) for i in items))
+    return f"{head}: {crop(part.get('text'), 1400)}"
+
+
+def card_lines(card: dict) -> list[str]:
+    """§2.8's lines, in its order."""
+    c = card["conductor"]
+    lines = [f"{card['handle']} · {crop(card['title'], 160)} · {card['kind']}", f"state: {card['state']['text']}"]
+    if c["status"] == "none":
+        lines.append(f"conductor: none · {c['why']}")
+    else:
+        tail = c["room"]["text"] if c.get("room") else c["why"]
+        lines.append(f"conductor: {c['session']} · -{c['number']:03d} · {c['status']} · {tail}"
+                     + (f" ({crop(c['why'], 140)})" if c.get("room") and c["status"] != "idle" else ""))
+    if card["workers_unknown"]:
+        lines.append(f"workers: unknown ({card['workers_unknown']})")
+    elif not card["workers"]:
+        lines.append("workers: none on the host or the server")
+    else:
+        lines.append("workers:")
+        for w in card["workers"]:
+            ask = {True: "yes", False: "no", None: "unknown"}[w["askable"]]
+            why = "" if w["askable"] else f" ({crop(w['why'], 140)})"
+            room = w["room"]["text"] if w.get("room") else "—"
+            lines.append(f"  - {w['session']} · {w['socket'] or '—'}" + (f" ({w['role']})" if w.get("role") else "")
+                         + f" · askable now {ask}{why} · {room}")
+        if card["workers_more"]:
+            lines.append(f"  - … {card['workers_more']} older (`{OC_SH} view \"{card['handle']}\" -v` lists every "
+                         "session)")
+    cd = card["card"]
+    parts = cd.get("parts")
+    if parts is None:
+        lines.append("card: none" if cd.get("source") == "none" else f"card: unknown ({cd.get('error')})")
+    else:
+        lines.append("card:" + (f" (the Library's local copy: {cd['error']})" if cd.get("source") == "local copy" else ""))
+        lines += [part_line("Purpose", parts.get("purpose")), part_line("Result", parts.get("result")),
+                  part_line("Owed", parts.get("owed"))]
+    if card["asked_error"]:
+        lines.append(f"asked: unknown ({card['asked_error']})")
+    elif not card["asked"]:
+        lines.append("asked: none yet")
+    else:
+        lines.append("asked:")
+        lines += [f"  - {row['row']}" for row in card["asked"]]
+    lines.append(f"company-facing: {'yes' if card['company_facing'] else 'no'}")
+    lines.append("You can, now:")
+    for m in card["moves"]:
+        if m["open"]:
+            lines.append(f"  {m['move']} · " + (f"first {m['first']}; then " if m.get("first") else "")
+                         + f"`{m['command']}`" + (f" · {m['note']}" if m.get("note") else ""))
+        else:
+            lines.append(f"  closed · {m['move']} · {m['why']}")
+    return lines
+
+
+# @beacon[
+#   id=oc-engage@main,
+#   slice_labels=opc-engage,
+#   kind=ast,
+#   comment=oc.sh engage: one look at each named program, read by code in seconds; one Workflowy read pass, one shared session inventory, then each card; text by default, --json one object per program. A handle that cannot be read prints one line and never sinks the rest (exit 1); bad use exit 2.,
+# ]
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="oc.sh engage", description="One look at each program before you engage it: "
+                                 "its state, Conductor, workers, card, questions asked, company-facing, and every move "
+                                 "open now with its exact command (PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Sends nothing, "
+                                 "writes nothing. Exit 0 all printed · 1 a handle could not be read · 2 bad use.")
+    ap.add_argument("programs", nargs="+", metavar="[ap:PROG]", help="program root handles: [ap:CORE], CORE or UUID")
+    ap.add_argument("--json", action="store_true", help="one JSON object per program, in a list")
+    a = ap.parse_args(argv)
+    handles = list(dict.fromkeys(normal_handle(h) for h in a.programs))
+    try:
+        looks = asyncio.run(read_programs(handles))
+    except Exception as error:  # noqa: BLE001 — no Workflowy at all: every handle says so
+        looks = [{"handle": h, "error": f"could not be read (Workflowy: {crop(error, 200)})"} for h in handles]
+    resolved = [look for look in looks if not look.get("error")]
+    window, window_error = inventory([look["ap"] for look in resolved]) if resolved else (None, None)
+    rooms = Rooms()
+    out, failed = [], 0
+    for look in looks:
+        if look.get("error"):
+            failed += 1
+            out.append({"handle": look["handle"], "resolved": False, "error": look["error"]})
+            continue
+        out.append({"resolved": True, **build_card(look, window, rooms=rooms, window_error=window_error)})
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+    else:
+        blocks = []
+        for card in out:
+            blocks.append("\n".join(card_lines(card)) if card["resolved"] else
+                          f"{card['handle']} · unresolved · {card['error']}")
+        print("\n\n".join(blocks))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

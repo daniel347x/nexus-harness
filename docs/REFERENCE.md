@@ -895,10 +895,27 @@ own judgment, as the Manager for each (a full program only when Dan's words ask 
 asked for a program: the fork reads its launch group in its first batch, its row defaults to `FORKLIFT.seed_launch`,
 and it keeps the forklift's title and labels.
 
+**One look at a program: `oc.sh engage "[ap:A]" ["[ap:B]" …] [--json]`** (`oc_engage.py`; [ap:NO3P6I] §2.8, the
+fork's guide PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Seconds, read by code: no model, no write, nothing sent. Per program:
+`[ap:ROOT] · ‹title› · quick|full`, then `state:` (running · waiting on Dan: ‹question› · done · sealed · archived),
+`conductor:` (the newest registry row's session · -NNN · mid-turn | background | idle | gone | unknown · room),
+`workers:` (id · socket · askable now yes|no (why) · room), `card:` (Purpose, Result, Owed), `asked:` (the newest five
+`--asked` rows), `company-facing:`, and `You can, now:` with one line per move (read · ask · boom · tell · follow-up ·
+offer · resume · reopen · new): open with its exact command, or `closed · ‹move› · ‹what would open it›`. A source it
+cannot read shows `unknown` and why. `--json` gives one object per program (`handle`, `uuid`, `title`, `kind`, `root`,
+`sealed`, `state`, `conductor`, `workers`, `workers_more`, `card`, `asked`, `company_facing`, `moves`); an
+unreadable handle prints one line (`resolved: false`, `error`). Exit 0 all printed · 1 a handle could not be read ·
+2 bad use.
+
+A fork's `oc.sh ask` of a program, like any asker's from outside the program it asks, records its 💬 Q&A in that
+program (the target's socket, else its 📁 Working notes) and appends one line, `💬 Q&A [ap:…] · asked [ap:PROG] · "…"`,
+to the asker's own socket or 🍴 Result.
+
 **Its reads** (`oc_fork_packet`). The first message goes out at once: the text, the quick worker's rules (the `always`
 group) and a menu of two held-back groups the call gathers beside the start and saves when they land: `routing`
-(PARALLEL PROGRAMS [ap:8TRTVQ] and its two program views) and `launch` (posture, health, codebook, QUICK PROGRAM's
-Manager part, the Project Maps index, shape library, seed rules, seat ladders, and the **Launch doctrine**: seed step,
+(PARALLEL PROGRAMS [ap:8TRTVQ], PROGRAM ENGAGEMENT [ap:FWSV8B] and the two program views) and `launch` (posture,
+health, codebook, QUICK PROGRAM's Manager part, the Project Maps index, shape library, seed rules, seat ladders, and the
+**Launch doctrine**: seed step,
 records, launch lines, a full program's Board row and status entry, the RING line). They are saved as
 `~/.local/state/opencode-companion/fork-packets/‹fork id›.‹group›.md` with the receipt `‹fork id›.json` (the newest
 300 forks kept). Inside the fork, `oc.sh seat fork-reads [--group routing|launch|all] [--max 120]` waits for the save

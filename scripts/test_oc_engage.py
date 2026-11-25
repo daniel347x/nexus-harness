@@ -1,0 +1,326 @@
+"""oc_engage (`oc.sh engage`), offline: one look per program from a scripted root, NOW window and host records; no
+Workflowy, host or OpenCode. Covers [ap:NO3P6I] §2.8's card in its order, round 1's hard cases ([ap:FBXR55] B7: sealed,
+archived, a dead Conductor, mid-turn, company-facing), unknown sources said as unknown, one unreadable handle never
+sinking the rest, and every printed command parsed by its own script's parser."""
+import argparse
+import json
+import shlex
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+import oc_claude_view
+import oc_engage as e
+
+PROG = "[ap:PROG01]"
+COND = "cc-00000000-0000-4000-8000-000000000003"
+OLD = "cc-00000000-0000-4000-8000-000000000002"
+WORK = "cc-00000000-0000-4000-8000-0000000000a1"
+HELP = "ses_helper0001"
+IDLE = {"role": "conductor", "owner": "host", "state": "ready", "generation": 1, "native_session_state": "idle",
+        "last_input_uuid": "in-1"}
+MID_TURN = {**IDLE, "native_session_state": "running", "primary_turn_open": True}
+BACKGROUND = {**IDLE, "background_tasks": {"t1": {}}}
+ROOMY = {"used": 300_000, "window": 1_000_000, "handoff": 0.6, "land_by": 0.7}
+FULL = {"used": 720_000, "window": 1_000_000, "handoff": 0.6, "land_by": 0.7}
+
+
+def row(n, sid, state="running"):
+    return {"number": n, "state": state,
+            "execution": {"backend": "claude", "id": sid, "model": "anthropic/claude-opus-5-5", "variant": "xhigh"}}
+
+
+def stamp(**k):
+    return {"at": 1795600000, "by": "Manager-Session-327", **k}
+
+
+def look(**k):
+    base = {"handle": PROG, "error": None, "ap": PROG, "uuid": "11111111-2222-4333-8444-555555555555",
+            "title": "Program engagement", "kind": "full", "archived": False, "rows": [row(2, OLD, "stopped"), row(3, COND)],
+            "rows_error": None, "quick_state": {}, "job": None,
+            "seal": {"state": "open", "why": "no index line and no root pointer"},
+            "card": {"parts": {"purpose": stamp(text="Build the engagement.", rev=1), "result": None, "owed": None},
+                     "source": "workflowy", "error": None}}
+    return {**base, **k}
+
+
+def session(sid, title="", socket=None, kind=None, updated=1, program=PROG):
+    md = {"program": program, **({"socket": socket} if socket else {}), **({"kind": kind} if kind else {})}
+    return {"id": sid, "title": title, "metadata": md, "time": {"updated": updated}}
+
+
+def window(*sessions, status=None, ok=True):
+    claude = [s for s in sessions if s["id"].startswith("cc-")]
+    return SimpleNamespace(sessions=[s for s in sessions if not s["id"].startswith("cc-")], claude=claude,
+                           status=dict(status or {}), notes=[],
+                           source_status={"opencode": "ok" if ok else "unavailable", "claude": "ok" if ok else "unavailable"})
+
+
+class Rooms(e.Rooms):
+    def __init__(self, readings=None):
+        super().__init__()
+        self.readings = readings or {}
+
+    def reading(self, s):
+        found = self.readings.get(s["id"], ROOMY)
+        return (found, "") if found else (None, "no measured model call yet")
+
+
+@pytest.fixture
+def host(monkeypatch):
+    records = {COND: dict(IDLE), WORK: {**IDLE, "role": "worker"}, OLD: dict(IDLE)}
+    monkeypatch.setattr(oc_claude_view, "host_record", lambda sid: records.get(sid))
+    return records
+
+
+def card_for(lk, win, *, rooms=None, asked=()):
+    return e.build_card(lk, win, rooms=rooms or Rooms(), questions=lambda uuid: list(asked))
+
+
+def moves(card):
+    return {m["move"]: m for m in card["moves"]}
+
+
+def standard_window():
+    return window(session(COND, f"{PROG}-003 · Program engagement", updated=9),
+                  session(WORK, "⚡ worker", socket="[ap:SOCK01]", updated=8),
+                  session(HELP, "helper", socket="[ap:SOCK02]", kind="helper", updated=7))
+
+
+def test_a_running_program_with_an_idle_conductor_prints_the_card_in_its_order(host):
+    asked = [{"runId": "r" * 32, "answeredAt": 1795600000, "asker": {"kind": "fork", "session": "cc-abcdef123456"},
+              "question": "Where does it stand?", "answer": "Here.", "size": 5, "nodes": [{"ap": "[ap:ANS001]"}]}]
+    card = card_for(look(), standard_window(), asked=asked)
+    lines = e.card_lines(card)
+    heads = [line.split(":", 1)[0] for line in lines if not line.startswith(" ")]
+    assert lines[0] == f"{PROG} · Program engagement · full"
+    assert heads[1:] == ["state", "conductor", "workers", "card", "asked", "company-facing", "You can, now"]
+    assert "state: running" in lines and f"conductor: {COND} · -003 · idle · 30% of its window, land-by 70%" in lines
+    assert f"  - {WORK} · [ap:SOCK01] · askable now yes · 30% of its window, land-by 70%" in lines
+    assert f"  - {HELP} · [ap:SOCK02] (helper) · askable now yes · 30% of its window, land-by 70%" in lines
+    assert any(line.startswith("  Purpose · ") and line.endswith("Manager-Session-327: Build the engagement.")
+               for line in lines)
+    assert "  Result: none yet" in lines and "  Owed: none yet" in lines
+    assert f'  - {"r" * 32} · ' in "\n".join(lines) and "[ap:ANS001]" in "\n".join(lines)
+    assert "company-facing: no" in lines
+    m = moves(card)
+    assert list(m) == list(e.MOVES)
+    assert {k for k, v in m.items() if v["open"]} == {"read", "ask", "boom", "tell", "follow-up", "offer", "new"}
+    assert m["ask"]["command"] == f'{e.OC_SH} ask "{PROG}" --max 540 --when-idle 300'
+    assert m["tell"]["command"] == f'{e.OC_SH} steer "{PROG}" --rules --record --file -'
+    assert "Conductor -003 is live (idle)" in m["resume"]["why"] and m["reopen"]["why"] == "not sealed"
+    assert "Offer from fork ‹your id› (Manager-Session-‹NNN›): Dan did not name your program" in m["offer"]["note"]
+    assert "taken by Conductor -003 (Q&A [ap:…])" in m["offer"]["note"]
+    assert lines[-9:] == [line for line in lines if line.startswith("  ") and (" · `" in line or "closed · " in line)]
+
+
+def test_a_sealed_program_closes_resume_and_follow_up_and_reopens_while_its_root_is_live(host):
+    sealed = {"state": "sealed", "why": "sealed completed in the seal index ([ap:SEAL01])"}
+    card = card_for(look(seal=sealed), standard_window())
+    m = moves(card)
+    assert card["state"]["text"] == "sealed"
+    assert not m["resume"]["open"] and not m["follow-up"]["open"] and not m["offer"]["open"] and not m["tell"]["open"]
+    assert m["reopen"]["open"] and m["reopen"]["command"].startswith(f'{e.OC_SH} seal "{PROG}" --reopen --via manager')
+    assert m["ask"]["open"]   # a surviving session still answers: ask never reads the seal
+    archived = card_for(look(seal=sealed, archived=True), standard_window())
+    assert archived["state"]["text"] == "archived · sealed" and not moves(archived)["reopen"]["open"]
+
+
+def test_an_archived_program_keeps_read_the_boom_new_and_an_ask_of_a_surviving_session(host):
+    win = window(session(WORK, "⚡ worker", socket="[ap:SOCK01]", updated=8))   # the Conductor's session is gone
+    card = card_for(look(archived=True), win)
+    m = moves(card)
+    assert {k for k, v in m.items() if v["open"]} == {"read", "ask", "boom", "new"}
+    assert m["ask"]["command"] == f"{e.OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300"
+    assert m["tell"]["why"].startswith("its root is archived") and m["resume"]["why"].startswith("its root is archived")
+    assert card["state"]["text"] == "archived"
+
+
+def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_without_force(host):
+    win = window(session(OLD, f"{PROG}-002 · Program engagement", updated=2))   # row -003 says running; its session is gone
+    card = card_for(look(), win)
+    c, m = card["conductor"], moves(card)
+    assert c["status"] == "gone" and c["number"] == 3 and "its row still says running" in c["why"]
+    line = next(x for x in e.card_lines(card) if x.startswith("conductor:"))
+    assert line.startswith(f"conductor: {COND} · -003 · gone · no longer on the Claude host")
+    assert not m["ask"]["open"] and not m["tell"]["open"] and not m["offer"]["open"]
+    assert "Conductor -003 is gone" in m["ask"]["why"] and "the boom reads its history" in m["ask"]["why"]
+    assert m["resume"]["open"] and "--force" not in m["resume"]["command"]
+    assert m["resume"]["command"] == (f'{e.OC_SH} launch "{PROG}" --resume --authority "‹Dan\'s words, the session and '
+                                      'time›" --model anthropic/claude-opus-5-5 --variant xhigh')
+    assert card["state"]["text"] == "running · no live Conductor"
+    assert m["follow-up"]["command"] == m["resume"]["command"] and m["follow-up"]["first"] == "a Brief carrying his request"
+
+
+def test_a_mid_turn_conductor_is_asked_with_when_idle(host):
+    host[COND] = dict(MID_TURN)
+    card = card_for(look(), standard_window())
+    m = moves(card)
+    assert card["conductor"]["status"] == "mid-turn"
+    assert m["ask"]["command"].endswith("--max 540 --when-idle 300") and "mid-turn: --when-idle waits" in m["ask"]["note"]
+    assert m["tell"]["open"] and not m["resume"]["open"]
+    host[COND] = dict(BACKGROUND)
+    assert card_for(look(), standard_window())["conductor"]["status"] == "background"
+
+
+def test_a_company_facing_program_boom_carries_no_chinese(host):
+    signal = "[ap:SWSMP1]"   # Sample Swarm, oc_view_research.NO_CHINESE_PROGRAMS
+    card = card_for(look(ap=signal, handle=signal), window())
+    assert card["company_facing"] and "company-facing: yes" in e.card_lines(card)
+    assert moves(card)["boom"]["command"].endswith(' --keep-under "[ap:‹socket›]" --no-chinese')
+    assert not moves(card_for(look(), window()))["boom"]["command"].endswith("--no-chinese")
+
+
+def test_an_unreadable_source_is_unknown_never_a_guess(host):
+    card = e.build_card(look(card={"parts": None, "source": "unknown", "error": "cache read failed"}), None,
+                        rooms=Rooms(), window_error="the session inventory could not be read (boom)",
+                        questions=lambda uuid: (_ for _ in ()).throw(OSError("disk")))
+    lines, m = e.card_lines(card), moves(card)
+    assert card["conductor"]["status"] == "unknown"
+    assert "workers: unknown (the session inventory could not be read (boom))" in lines
+    assert "card: unknown (cache read failed)" in lines and "asked: unknown (disk)" in lines
+    assert not m["resume"]["open"] and "UNKNOWN whether Conductor -003 is live" in m["resume"]["why"]
+    assert not m["ask"]["open"] and not m["tell"]["open"] and not m["follow-up"]["open"]
+    half = window(ok=False)   # the host did not answer in full: absent is unknown, not gone
+    assert card_for(look(), half)["conductor"]["status"] == "unknown"
+    blind = card_for(look(), standard_window(), rooms=Rooms({COND: None}))
+    assert "room unknown (no measured model call yet)" in "\n".join(e.card_lines(blind))
+    assert moves(blind)["ask"]["open"]   # an unknown room never closes a move
+
+
+def test_a_conductor_past_its_land_by_line_is_neither_asked_nor_offered(host):
+    card = card_for(look(), window(session(COND, f"{PROG}-003 · x", updated=9)), rooms=Rooms({COND: FULL}))
+    m = moves(card)
+    assert not m["ask"]["open"] and "past its land-by line (70%)" in m["ask"]["why"] and "--force-context" in m["ask"]["why"]
+    assert not m["offer"]["open"] and m["tell"]["open"]
+    worker = card_for(look(), window(session(WORK, "w", socket="[ap:SOCK01]")), rooms=Rooms({WORK: FULL}))
+    assert worker["workers"][0]["askable"] is False and "past its land-by line" in worker["workers"][0]["why"]
+
+
+def test_a_quick_program_follow_up_writes_the_job_child_then_steers_and_a_halt_leads(host):
+    quick = look(kind="quick", job="[ap:JOB001]", quick_state={"state": "halted", "question": "Which reading?"})
+    card = card_for(quick, standard_window())
+    m = moves(card)
+    assert card["state"]["text"] == "waiting on Dan: Which reading?"
+    assert m["follow-up"]["command"] == f'{e.OC_SH} steer "{PROG}" --rules --file -'
+    assert "`↪ Follow-up · ‹what›` child of the job [ap:JOB001]" in m["follow-up"]["first"]
+    assert "waits behind its question" in m["follow-up"]["note"]
+    gone = card_for({**quick, "quick_state": {"state": "done"}}, window())
+    assert gone["state"]["text"] == "done" and moves(gone)["follow-up"]["command"].startswith(f'{e.OC_SH} launch "{PROG}" --resume')
+    full_halt = look(card={"parts": {"purpose": stamp(text="p"), "result": stamp(text="r", state="halted"),
+                                     "owed": stamp(items=["Dan: answer — Keep both?"])}, "source": "workflowy"})
+    assert card_for(full_halt, standard_window())["state"]["text"] == "waiting on Dan: Keep both?"
+
+
+class Parsed(Exception):
+    pass
+
+
+FILL = {"‹socket›": "SOCK01", "‹provider/model›": "anthropic/claude-opus-5-5", "‹level›": "xhigh",
+        "‹fresh|fork|scouted›": "fresh", "‹CODE›": "QUICK.seed", "‹job file›": "/tmp/job.md",
+        "‹a worker's id from workers:›": WORK}
+
+
+def parse(command, monkeypatch):
+    """Run the command's own script's main up to its argparse, which must accept it (Parsed carries the namespace)."""
+    for key, value in FILL.items():
+        command = command.replace(key, value)
+    argv = shlex.split(command)
+    assert argv[:2] == ["bash", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"]
+    module = __import__("oc_" + argv[2])
+    real = argparse.ArgumentParser.parse_args
+
+    def capture(self, args=None, namespace=None):
+        raise Parsed(real(self, args, namespace))
+    with monkeypatch.context() as m:
+        m.setattr(argparse.ArgumentParser, "parse_args", capture)
+        m.setattr(sys, "argv", [argv[2], *argv[3:]])
+        with pytest.raises(Parsed) as caught:
+            try:
+                module.main(argv[3:])
+            except TypeError:   # a main() that reads sys.argv itself
+                module.main()
+    return caught.value.args[0]
+
+
+def test_every_printed_command_runs_as_printed(host, monkeypatch):
+    sealed = {"state": "sealed", "why": "x"}
+    cards = [card_for(look(), standard_window()), card_for(look(seal=sealed), standard_window()),
+             card_for(look(), window(session(WORK, "w", socket="[ap:SOCK01]"))),
+             card_for(look(kind="quick", job="[ap:JOB001]"), standard_window()),
+             card_for(look(ap="[ap:SWSMP1]", handle="[ap:SWSMP1]"), window())]
+    seen = set()
+    for card in cards:
+        for move in card["moves"]:
+            if move["open"]:
+                ns = parse(move["command"], monkeypatch)
+                seen.add(move["move"])
+                if move["move"] == "boom":
+                    assert ns.hint_file == "-" and ns.wait == 3000 and ns.keep_under == ["[ap:SOCK01]"]
+                if move["move"] in ("ask", "offer"):
+                    assert ns.max == 540 and ns.when_idle == 300 and ns.file == "-"
+                if move["move"] == "resume":
+                    assert ns.resume and ns.model == "anthropic/claude-opus-5-5" and ns.variant == "xhigh"
+                if move["move"] == "reopen":
+                    assert ns.reopen and ns.via == "manager"
+    assert seen == set(e.MOVES)
+
+
+def test_one_unreadable_handle_prints_one_line_and_the_others_print(host, monkeypatch, capsys):
+    seen = []
+
+    async def programs(handles):
+        seen.append(handles)
+        return [look(), {"handle": "[ap:NOSUCH]", "error": "could not be read (unreadable: did not resolve)"},
+                {"handle": "abcd1234", "error": "is not a program root (no program_interface): a page"}][:len(handles)]
+    monkeypatch.setattr(e, "read_programs", programs)
+    monkeypatch.setattr(e, "inventory", lambda aps: (standard_window(), None))
+    monkeypatch.setattr(e, "Rooms", Rooms)
+    import oc_view_cache
+    monkeypatch.setattr(oc_view_cache.Cache, "questions", lambda self, **k: [])
+    assert e.main(["PROG01", "NOSUCH", "abcd1234"]) == 1
+    assert seen == [[PROG, "[ap:NOSUCH]", "abcd1234"]]   # a bare core gains its brackets; anything else as given
+    out = capsys.readouterr().out
+    blocks = out.strip().split("\n\n")
+    assert blocks[0].startswith(f"{PROG} · Program engagement · full\nstate: running")
+    assert blocks[1] == "[ap:NOSUCH] · unresolved · could not be read (unreadable: did not resolve)"
+    assert blocks[2] == "abcd1234 · unresolved · is not a program root (no program_interface): a page"
+    assert e.main([PROG, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [d["resolved"] for d in data] == [True] and set(data[0]) >= {
+        "handle", "uuid", "title", "kind", "root", "sealed", "state", "conductor", "workers", "workers_more", "card",
+        "asked", "company_facing", "moves"}
+    with pytest.raises(SystemExit) as bad:
+        e.main([])
+    assert bad.value.code == 2
+
+
+def test_read_program_reads_the_root_the_seal_and_the_card_cache_only(monkeypatch):
+    import asyncio
+    note = ("```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n  sessions:\n    - number: 1\n"
+            f"      execution: {{backend: claude, id: \"{COND}\"}}\n      state: running\n```\n\n"
+            "```yaml\npolicy:\n  profile: quick\n  job: \"[ap:JOB001]\"\nquick_state:\n  state: running\n```\n")
+    card_note = "**Purpose** · 2026-11-25 05:00 · Manager-Session-327\n\nEngage.\n\nKept by oc.sh card · a hand edit shows the next time the card is opened."
+    calls = []
+
+    class Wf:
+        async def call(self, family, verb, params):
+            calls.append((family, verb))
+            if (family, verb) == ("node", "scry") and params["root_handle"] == PROG:
+                return json.dumps({"root": {"id": "root-uuid", "name": f"{PROG} ⚡ QUICK PROGRAM · Engage it", "note": note}})
+            if (family, verb) == ("glimpse", "run"):
+                return json.dumps({"rows": [{"depth": 0, "uuid": "root-uuid", "name": "root"},
+                                            {"depth": 1, "uuid": "card-uuid", "name": "📇 Card · Engage it #prog-card"}]})
+            if (family, verb) == ("node", "scry") and params["root_handle"] == "card-uuid":
+                return json.dumps({"root": {"id": "card-uuid", "name": "📇 Card", "note": card_note}})
+            raise AssertionError((family, verb, params))
+
+        async def read_note(self, handle):
+            raise AssertionError("no seal pointer to read")
+    monkeypatch.setattr("oc_seal_ledger.read", lambda: {})
+    got = asyncio.run(e.read_program(Wf(), PROG))
+    assert got["error"] is None and got["ap"] == PROG and got["kind"] == "quick" and got["job"] == "[ap:JOB001]"
+    assert got["title"] == "Engage it" and got["seal"]["state"] == "open" and got["rows"][0]["number"] == 1
+    assert got["card"]["source"] == "workflowy" and got["card"]["parts"]["purpose"]["text"] == "Engage."
+    assert all(verb in ("scry", "run") for _, verb in calls)   # cache-only reads; no write, no live read
