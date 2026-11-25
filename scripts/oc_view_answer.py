@@ -1,4 +1,5 @@
-"""The boom's answering agent (tool mode): one fresh programless quick seat answers Dan's question, its material inline.
+"""The boom's answering agent (tool mode): one fresh programless quick seat answers a question, Dan's or an agent's, its
+material inline.
 
 ``answer(run, prompt, *, wf=None, progress=None)`` is the async adapter the owner (oc_view_run._execute) calls in tool
 mode in place of the sealed writer (oc_view_summary.summarize_one), and returns the same result shape plus
@@ -193,25 +194,37 @@ def _seat_name(seat: dict) -> str:
 
 
 def waiting_paragraph(run: dict) -> str:
-    """K2's paragraph for the gatherer's and the answering agent's briefs, "" when no one is waiting within reach
-    (waiting_seats): who asked and is waiting, never to be asked or paused, and asking every other agent still open. A
-    question the program's prompt author asked (and Dan did not join) adds what that author is and does with the answer.
-    Prompt-only: nothing in `oc.sh ask` or `oc.sh steer` refuses a boom seat's ask or a Conductor's pause of it."""
+    """K2's paragraph for the gatherer's and the answering agent's briefs: who asked and is waiting within reach
+    (waiting_seats), never to be asked or paused, and asking every other agent still open. A question the program's
+    prompt author asked (and Dan did not join) adds what that author is and does with the answer; a question any
+    other agent asked (run["asker"], oc_view_cache.agent_asker: not Dan's Manager, a fork or a terminal) says which
+    agent, so "Dan's question" in the brief means this one, under **Who asked.** when no one waits within reach.
+    "" for Dan's own question with no one waiting within reach. Prompt-only: nothing in `oc.sh ask` or `oc.sh steer`
+    refuses a boom seat's ask or a Conductor's pause of it."""
+    from oc_view_cache import agent_asker
+    from oc_view_summary import asker_label
     seats = waiting_seats(run)
-    if not seats:
-        return ""
-    names = [_seat_name(seat) for seat in seats]
-    who = names[0] if len(names) == 1 else "; ".join(names[:-1]) + "; and " + names[-1]
-    one = len(seats) == 1
-    text = (f"**Who is waiting on this answer.** {who} asked this question and {'is' if one else 'are'} waiting on "
-            f"your answer. Never ask {'it' if one else 'them'} (`oc.sh ask`), and never ask anyone, the Conductor "
-            f"included, to pause {'it' if one else 'them'} or to ask {'it' if one else 'them'} for you: no chained ask "
-            f"names {'it' if one else 'them'}. This holds over every line about asking here, \"the Conductor first\" "
-            "included. Ask the program's other agents as usual.")
-    if run.get("promptAuthor") and not run.get("humanJoined"):
+    text = ""
+    if seats:
+        names = [_seat_name(seat) for seat in seats]
+        who = names[0] if len(names) == 1 else "; ".join(names[:-1]) + "; and " + names[-1]
+        one = len(seats) == 1
+        text = (f"**Who is waiting on this answer.** {who} asked this question and {'is' if one else 'are'} waiting on "
+                f"your answer. Never ask {'it' if one else 'them'} (`oc.sh ask`), and never ask anyone, the Conductor "
+                f"included, to pause {'it' if one else 'them'} or to ask {'it' if one else 'them'} for you: no chained "
+                f"ask names {'it' if one else 'them'}. This holds over every line about asking here, \"the Conductor "
+                "first\" included. Ask the program's other agents as usual.")
+    author = bool(run.get("promptAuthor")) and not run.get("humanJoined")
+    asker = agent_asker(run.get("asker"), prompt_author=author)
+    if author and text:
         text += (" This question is the prompt author's: it writes the complete prompt for the program's next worker "
                  "from your answer. Where this brief says Dan's question, it means this one; answer it as fully as you "
                  "would answer Dan, since it stays in the program's question history beside his.")
+    elif asker and asker["kind"] != "prompt_author":
+        said = (f"This question was asked by {asker_label(asker)}, not by Dan: where this brief says Dan's question, it "
+                "means this one; answer it as fully as you would answer Dan, since it stays in the program's question "
+                "history beside his.")
+        text = f"{text} {said}" if text else f"**Who asked.** {said}"
     return text
 
 
@@ -228,7 +241,7 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
     guard = (f"> {', '.join(held)} asked this question and {'are' if many else 'is'} waiting on its answer: if ‹id› is "
              f"{'one of them' if many else 'that session'}, decline, and never pause it.")
     return "\n".join([
-        f"> I am the boom's {role} for Dan's question about this program; I only read. I would like to ask ‹id› (‹its "
+        f"> I am the boom's {role} for a question about this program; I only read. I would like to ask ‹id› (‹its "
         "row and title›), which is running, the question below, because ‹why it is best placed›. Is it all right to "
         "pause it and ask? You decide.",
         *([">", guard] if held else []),

@@ -1614,7 +1614,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One tool mode generation: freeze the packet with earlier records references and the other sources index; route its measured material and check Max quota only for a Claude answerer. Collect the gatherer and record its asks and any confirmed cutoff on the investigator. Compose the answer material under the ceiling without a trim turn for an interrupted gatherer. Invoke the answering seat not the sealed writer. Recovery recollects the same seats.,
+#   comment=One tool mode generation: resolve who asked (asker_of) once, before the briefs; freeze the packet with earlier records references and the other sources index; route its measured material and check Max quota only for a Claude answerer. Collect the gatherer and record its asks and any confirmed cutoff on the investigator. Compose the answer material under the ceiling without a trim turn for an interrupted gatherer. Invoke the answering seat not the sealed writer. Recovery recollects the same seats.,
 # ]
 async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
                            prompt_builder, clock, previous):
@@ -1627,6 +1627,9 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     from oc_view_summary import thread_block
     scratch, numbers = Path(run["scratch"]), run["tools"]
     _save_run(cache, run, state="gathering")
+    if not isinstance(run.get("asker"), dict) and str(run.get("hint") or "").strip():
+        # Who asked, resolved once before the briefs, which name an agent asker (oc_view_answer.waiting_paragraph).
+        _save_run(cache, run, asker=await asyncio.to_thread(asker_of, cache, run))
     current = current_reader(_row(run["row"]))
     if asyncio.iscoroutine(current):
         current = await current

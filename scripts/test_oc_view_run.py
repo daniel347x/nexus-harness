@@ -966,6 +966,27 @@ def test_a_prompt_author_question_is_an_ordinary_one_marked_on_its_receipt_its_b
     assert "promptAuthor" not in cache.load_entry(run["key"])
 
 
+def test_an_agent_s_question_is_named_as_that_agent_s_to_the_gatherer_and_the_answering_agent(tools_env, monkeypatch):
+    """B2 ([ap:NO3P6I] §1.5): who asked is resolved once, before the briefs, so both agents read that an agent asked
+    (never "Dan's question" unqualified); the record keeps the same asker."""
+    import oc_managers
+    from oc_view_answer import waiting_paragraph
+    cache = tools_env.cache
+    as_caller(monkeypatch, "claude", "cc-conductor-1")
+    calls = []
+    monkeypatch.setattr(oc_managers, "caller_identity",
+                        lambda env, runtime=None: calls.append(env) or {"kind": "conductor", "program": HANDLE})
+    run = tool_observe(cache, "What does the next leg need?")["update"]
+    seen = Seen(ToolBuild(tool_packet(500), handoff_render(())))
+    assert seen.build.owner(cache, run)["state"] == "ready"
+    for handed in (seen.runs[0], seen.build.answer_runs[0]):  # the gatherer's run, then the answering agent's
+        assert handed["asker"]["kind"] == "conductor" and handed["asker"]["own"] is True
+        assert "This question was asked by a Conductor of this program, not by Dan" in waiting_paragraph(handed)
+    record = cache.load_question(run["runId"])
+    assert record["asker"]["kind"] == "conductor"
+    assert len([env for env in calls if env == {"CC_CONTEXT_EXECUTION_ID": "cc-conductor-1"}]) == 1  # resolved once
+
+
 def test_an_author_whose_session_cannot_be_read_still_asks_with_a_note(tools_env, monkeypatch):
     cache = tools_env.cache
     as_caller(monkeypatch, None, None)  # a terminal: no runtime, no session id
@@ -2174,7 +2195,7 @@ def test_the_gatherers_asks_are_counted_from_an_opencode_history(monkeypatch):
     history = shell_calls("shell", [
         f"{OC_SH} ask --help 2>&1 | head -100",
         f"{OC_SH} ask \"[ap:PROGRM]\" --max 540 --when-idle 300 --check-answer --check-model claude-haiku-5-5:xhigh "
-        "<<'EOF'\nI am the boom's gatherer for Dan's question about this program; I only read.\nEOF",
+        "<<'EOF'\nI am the boom's gatherer for a question about this program; I only read.\nEOF",
         f"{OC_SH} ask cc-1 --max 540 --when-idle 300 --check-answer <<'EOF'\nWhat did its --wait-on and --help "
         "lines print?\nEOF",
         f"{OC_SH} ask --wait-on msg_1df531e66001BvJJLIp880c0Ex --max 540"])

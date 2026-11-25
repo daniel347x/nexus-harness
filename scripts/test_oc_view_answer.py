@@ -231,7 +231,7 @@ def test_the_brief_pastes_the_writers_rules_and_the_attachment_ends_with_the_que
     launcher = str(Path(answering.__file__).resolve().with_name("oc.sh"))
     assert (f"bash {launcher} ask ‹id or \"[ap:PROG]\"› --max 540 --when-idle 300 --check-answer --check-model "
             "claude-haiku-5-5:xhigh <<'EOF'\n‹the question›\nEOF") in brief
-    assert "I am the boom's answering agent for Dan's question about this program; I only read." in brief
+    assert "I am the boom's answering agent for a question about this program; I only read." in brief
     assert f"`bash {launcher} steer \"[ap:PROG]\" --sid ‹id› --rules --file -`" in brief
     assert f"`bash {launcher} seat wait ‹id› --max 540`" in brief
     assert "Web lookups: only public references, never with program content in the query." in brief
@@ -333,6 +333,39 @@ def test_a_program_session_that_asks_and_an_author_that_joins_are_both_waiting(t
     # Dan joined the author's question: the author is still waiting, but the question is his now.
     assert "This question is the prompt author's" not in answering.waiting_paragraph(
         run_record(tmp_path, callerSession=AUTHOR, promptAuthor=True, humanJoined=True))
+
+
+def test_an_agent_s_question_is_named_as_that_agent_s_in_the_briefs(tmp_path):
+    """B2 ([ap:NO3P6I] §1.5): the prompt author's carve-out ("Where this brief says Dan's question, it means this one")
+    covers every agent asker, inside reach or outside it; Dan's own question (his Manager, a fork, a terminal) leaves the
+    brief exactly as before."""
+    plain = answering.prepare_answer(run_record(tmp_path / "plain"), PROMPT, clauses=clauses())["brief"]
+    outside = run_record(tmp_path / "outside", callerSession="cc-worker", callerRuntime="claude",
+                         asker={"kind": "worker", "session": "cc-worker", "program": "[ap:OTHER1]", "own": False})
+    paragraph = answering.waiting_paragraph(outside)
+    assert paragraph == ("**Who asked.** This question was asked by a worker from outside this program, not by Dan: "
+                         "where this brief says Dan's question, it means this one; answer it as fully as you would answer "
+                         "Dan, since it stays in the program's question history beside his.")
+    brief = answering.prepare_answer(outside, PROMPT, clauses=clauses())["brief"]
+    assert brief.index(paragraph) < brief.index("**Work.**") and "Who is waiting" not in brief
+    own = run_record(tmp_path / "own", callerSession="ses_conductor", callerRuntime="opencode",
+                     row={"members": [], "conductors": [{"id": "ses_conductor"}]},
+                     asker={"kind": "conductor", "session": "ses_conductor", "program": "[ap:PROG]", "own": True})
+    within = answering.waiting_paragraph(own)
+    assert within.startswith("**Who is waiting on this answer.** `ses_conductor` (one of the program's own sessions)")
+    assert within.endswith(" Ask the program's other agents as usual. This question was asked by a Conductor of this "
+                           "program, not by Dan: where this brief says Dan's question, it means this one; answer it as "
+                           "fully as you would answer Dan, since it stays in the program's question history beside his.")
+    for dans in ({"kind": "manager"}, {"kind": "fork"}, {"kind": "unknown"}, None):
+        run = run_record(tmp_path / "plain", callerSession="cc-manager", callerRuntime="claude",
+                         **({"asker": {**dans, "session": "cc-manager", "program": None, "own": False}} if dans else {}))
+        assert answering.waiting_paragraph(run) == ""
+        assert answering.prepare_answer(run, PROMPT, clauses=clauses())["brief"] == plain
+    # Dan joined a prompt author's question: his, though its asker says prompt_author.
+    joined = run_record(tmp_path / "joined", callerSession=AUTHOR, promptAuthor=True, humanJoined=True,
+                        asker={"kind": "prompt_author", "session": AUTHOR, "program": "[ap:PROG]", "own": True})
+    assert "not by Dan" not in answering.waiting_paragraph(joined)
+    assert "This question is the prompt author's" not in answering.waiting_paragraph(joined)
 
 
 def test_an_unreadable_clause_keeps_a_line_saying_so(tmp_path):
