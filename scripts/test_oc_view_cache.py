@@ -433,13 +433,13 @@ def test_earlier_questions_are_the_newest_ten_answered_questions_oldest_first(ca
     assert len(vc.earlier_questions(cache.entries(), "Another")) == 10 and vc.earlier_questions({}, "Any") == []
 
 
-def test_a_standalone_question_is_never_an_earlier_question_until_claimed(cache):
+def test_a_question_stored_standalone_joins_the_shared_history_like_any_other(cache):
+    """B1 ([ap:NO3P6I] §1.1, Dan: "no standalone mode"): a stored `standalone` mark no longer keeps a question out of
+    the earlier questions; it is offered like any other, before and after a claim."""
     dans = save_account(cache, hint="Dan's question", at=NOW - 20)
     agents = save_account(cache, hint="An agent's question", at=NOW - 10, standalone=True)
-    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans]
-    cache.touch(agents, now=NOW)  # an ordinary use keeps it standalone
-    assert cache.load_entry(agents)["standalone"] is True
-    cache.touch(agents, now=NOW, claim=True)  # the same words asked without --standalone
+    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
+    cache.touch(agents, now=NOW, claim=True)  # the same words asked again
     assert "standalone" not in cache.load_entry(agents)
     assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
 
@@ -639,21 +639,22 @@ def test_earlier_questions_offer_one_candidate_per_words_the_newest_answer_of_ei
     cache.save_entry(first, account(hint="Tell me more.", at=NOW - 700))
     second = vc.account_key(PROGRAM, "Tell me more.", thread=["thread-b"])
     cache.save_entry(second, account(hint="Tell me more.", at=NOW - 300))
-    # A newer answer that is unusable, or an agent's standalone one, leaves the older usable answer.
+    # A newer answer that is unusable leaves the older usable answer; one stored standalone (the retired
+    # --standalone) is an ordinary newer answer now (B1: every question joins the shared history).
     tests = save_account(cache, hint="And the tests?", at=NOW - 600)
     cache.save_entry(vc.account_key(PROGRAM, "And the tests?", tools=True),
                      {"hint": "And the tests?", "mode": "tools", "attempt": {"state": "failed", "at": NOW - 50}})
-    decided = save_account(cache, hint="Who decided?", at=NOW - 650)
-    save_tool_answer(cache, "Who decided?", at=NOW - 40, standalone=True)
+    save_account(cache, hint="Who decided?", at=NOW - 650)
+    decided = save_tool_answer(cache, "Who decided?", at=NOW - 40, standalone=True)
     # These same words are never offered, whichever mode answered them.
     save_tool_answer(cache, "Next question", at=NOW - 30)
     save_account(cache, hint="Next question", at=NOW - 20)
     rows = vc.earlier_questions(cache.entries(), "Next question")
-    assert [row["key"] for row in rows] == [decided, tests, second, ordinary, tool]
-    assert [row["hint"] for row in rows] == ["Who decided?", "And the tests?", "Tell me more.",
-                                             "What does the code do now?", "Why did unit 3 change its approach?"]
-    assert [row["at"] for row in rows] == [NOW - 650, NOW - 600, NOW - 300, NOW - 200, NOW - 100]
-    assert rows[-1]["entry"]["mode"] == "tools" and rows[-2]["entry"]["mode"] == "summary"
+    assert [row["key"] for row in rows] == [tests, second, ordinary, tool, decided]
+    assert [row["hint"] for row in rows] == ["And the tests?", "Tell me more.", "What does the code do now?",
+                                             "Why did unit 3 change its approach?", "Who decided?"]
+    assert [row["at"] for row in rows] == [NOW - 600, NOW - 300, NOW - 200, NOW - 100, NOW - 40]
+    assert rows[-2]["entry"]["mode"] == "tools" and rows[-3]["entry"]["mode"] == "summary"
 
 
 def test_the_ten_earlier_questions_count_distinct_words(cache):
