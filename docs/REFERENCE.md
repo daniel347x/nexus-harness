@@ -488,7 +488,9 @@ unmarked; any other `asker.kind` is an agent's, named by its kind and, where its
 or from outside (the new question's from the caller's own identity, or `--prompt-author`). Once an agent's question is
 a candidate or the new one, the combiner, the gatherer choosing with `earlier N` and the answering agent's thread see
 who asked each (`COMBINER_ASKERS`): Dan's bare "following up on that" means his own most recent question it fits, while
-a clearly related agent's question stays selectable; a history of Dan's alone is unmarked. The asking session,
+a clearly related agent's question stays selectable; a history of Dan's alone is unmarked. An agent's question is
+headed as that agent's in the answering material and the gatherer's first message (`question_head`), and both briefs
+say who asked it (`waiting_paragraph`); Dan's own prompts are unchanged. The asking session,
 read from its own environment (`callerSession`), and any caller that joins the build are named in the gatherer's and
 the answering agent's briefs, and in the chained-ask request, as waiting: never asked and never paused. This is
 prompt-only: `oc.sh ask` and `steer` do not refuse it. `--wait-on` takes the flag from the receipt. To copy an answer

@@ -594,7 +594,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     from oc_view_answer import DAN_ON_ASKING, chained_ask_request, waiting_paragraph, waiting_seats
     from oc_view_cache import CHARS_PER_TOKEN, opus_tokens
     from oc_view_story import TOC_CONVENTIONS
-    from oc_view_summary import THREAD_HEAD
+    from oc_view_answer import run_asker
+    from oc_view_summary import THREAD_HEAD, question_head
     scratch = pack.host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
@@ -787,7 +788,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         if block:
             earlier.append(block)
         parts.append("\n\n".join(earlier))
-    parts.append("# Dan's question (JSON string)\n" + question)
+    parts.append(question_head("#", run_asker(run)) + "\n" + question)
     attachment = "\n\n".join(parts) + "\n"
     attachment_path = _write(scratch / "gatherer-first-message.md", attachment)
     return {"prompt": brief, "attachment": attachment, "attachmentPath": attachment_path, "manifestPath": manifest_path,

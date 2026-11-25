@@ -426,6 +426,18 @@ def test_every_agent_s_question_is_marked_as_that_agent_s_never_dan_s():
     assert "· asked by a helper from outside this program\n" in swept and S.THREAD_ASKERS in swept
 
 
+def test_an_agent_s_question_is_headed_as_that_agent_s_and_dan_s_as_always():
+    plain = S.build_prompt(evidence(), now=1, hint="What is owed?")
+    assert plain.endswith("## Dan's summary focus (JSON string)\n" + json.dumps("What is owed?"))
+    assert S.build_prompt(evidence(), now=1, hint="What is owed?", asker=None) == plain
+    agent = S.build_prompt(evidence(), now=1, hint="What is owed?", asker={"kind": "conductor", "own": True})
+    assert agent == plain.replace("## Dan's summary focus (JSON string)",
+                                  "## The question (JSON string), asked by a Conductor of this program")
+    assert "Dan's summary focus" not in agent
+    assert S.question_head("#", None) == "# Dan's question (JSON string)"
+    assert S.question_head("#", {"kind": "prompt_author"}) == "# The question (JSON string), asked by " + S.AUTHOR_ASKER
+
+
 def three_big_answers():
     big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
     return big, {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second? é", 1.8e9 + 60, big("TWO")),

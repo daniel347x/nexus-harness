@@ -193,6 +193,13 @@ def _seat_name(seat: dict) -> str:
     return f"`{seat['session']}` ({kind})"
 
 
+def run_asker(run: dict) -> dict | None:
+    """Who asked this run's question when it was an agent ({"kind", "own"?}, oc_view_cache.agent_asker on run["asker"],
+    resolved before the briefs), else None (Dan's). A prompt author's question Dan joined (humanJoined) is his."""
+    from oc_view_cache import agent_asker
+    return agent_asker(run.get("asker"), prompt_author=bool(run.get("promptAuthor")) and not run.get("humanJoined"))
+
+
 def waiting_paragraph(run: dict) -> str:
     """K2's paragraph for the gatherer's and the answering agent's briefs: who asked and is waiting within reach
     (waiting_seats), never to be asked or paused, and asking every other agent still open. A question the program's
@@ -201,7 +208,6 @@ def waiting_paragraph(run: dict) -> str:
     agent, so "Dan's question" in the brief means this one, under **Who asked.** when no one waits within reach.
     "" for Dan's own question with no one waiting within reach. Prompt-only: nothing in `oc.sh ask` or `oc.sh steer`
     refuses a boom seat's ask or a Conductor's pause of it."""
-    from oc_view_cache import agent_asker
     from oc_view_summary import asker_label
     seats = waiting_seats(run)
     text = ""
@@ -215,7 +221,7 @@ def waiting_paragraph(run: dict) -> str:
                 f"ask names {'it' if one else 'them'}. This holds over every line about asking here, \"the Conductor "
                 "first\" included. Ask the program's other agents as usual.")
     author = bool(run.get("promptAuthor")) and not run.get("humanJoined")
-    asker = agent_asker(run.get("asker"), prompt_author=author)
+    asker = run_asker(run)
     if author and text:
         text += (" This question is the prompt author's: it writes the complete prompt for the program's next worker "
                  "from your answer. Where this brief says Dan's question, it means this one; answer it as fully as you "

@@ -970,6 +970,18 @@ def test_the_earlier_questions_paragraph_says_only_what_is_true_of_what_is_offer
         only_picks["prompt"]
 
 
+def test_an_agent_s_question_closes_the_gatherer_s_first_message_as_that_agent_s(tmp_path):
+    conductor = {"kind": "conductor", "session": "cc-c", "runtime": "claude", "program": "[ap:TARGET]", "own": True}
+    agent = research.prepare_research(tool_run(tmp_path / "agent", callerSession="cc-c", callerRuntime="claude",
+                                               asker=conductor), tool_bundle(), tools=TOOLS)
+    assert agent["attachment"].endswith("# The question (JSON string), asked by a Conductor of this program\n"
+                                        '"Why did unit 3 change its approach?"\n')
+    assert "This question was asked by a Conductor of this program, not by Dan" in agent["prompt"]
+    dans = research.prepare_research(tool_run(tmp_path / "dans", asker={**conductor, "kind": "manager"}),
+                                     tool_bundle(), tools=TOOLS)
+    assert dans["attachment"].endswith('# Dan\'s question (JSON string)\n"Why did unit 3 change its approach?"\n')
+
+
 def test_every_gatherer_s_first_message_carries_the_one_frame_with_the_whole_card(tmp_path):
     """The standing account's gatherer (full and delta) and the tool gatherer read the same frame inline: the packet's
     orientation whole, whose head is the 📇 card whole (frame_text), its Result and Owed a dated snapshot; the tool

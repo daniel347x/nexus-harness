@@ -165,6 +165,12 @@ def account_key(program_uuid, hint, thread=None, tools=False):
 DAN_ASKERS = frozenset({"manager", "fork", "unknown"})
 
 
+# @beacon[
+#   id=oc-view-cache@agent_asker,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Who is Dan for the boom ([ap:NO3P6I] §1.5): his Manager, its forks and a caller with no session (DAN_ASKERS), and every legacy unmarked question; any other asker kind is an agent's, returned as its kind and, when its program is known, whether it is this program's own, for the who-asked marks, the selector and the briefs; an entry's promptAuthor marker decides a prompt author's question, so Dan's claim wins.,
+# ]
 def agent_asker(asker, *, prompt_author=None):
     """Who asked a stored question when it was an agent, not Dan (contract [ap:NO3P6I] §1.5): {"kind"} plus "own" (the
     asker's program is this one) when its program is known; None when Dan asked it. `asker` is the stored

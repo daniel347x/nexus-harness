@@ -982,6 +982,9 @@ def test_an_agent_s_question_is_named_as_that_agent_s_to_the_gatherer_and_the_an
     for handed in (seen.runs[0], seen.build.answer_runs[0]):  # the gatherer's run, then the answering agent's
         assert handed["asker"]["kind"] == "conductor" and handed["asker"]["own"] is True
         assert "This question was asked by a Conductor of this program, not by Dan" in waiting_paragraph(handed)
+    prompt = seen.build.prompts[0]  # the answering agent's material heads the question as the Conductor's
+    assert "## The question (JSON string), asked by a Conductor of this program\n" in prompt
+    assert "Dan's summary focus" not in prompt
     record = cache.load_question(run["runId"])
     assert record["asker"]["kind"] == "conductor"
     assert len([env for env in calls if env == {"CC_CONTEXT_EXECUTION_ID": "cc-conductor-1"}]) == 1  # resolved once

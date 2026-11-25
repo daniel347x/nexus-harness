@@ -506,16 +506,18 @@ def coverage_text(coverage) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; the frame first (the packet's orientation, oc_view_story.frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView and current Briefs; a card part the bundle carries nowhere is rendered there by the same card renderer, card_frame), then history, overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last; in tool mode the gatherer's outside hand-off (gathered=, render_manifest's outsideText) goes after the packet or selection, before the current execution and the newest Conductor messages, under exactly ## Gathered for this question with its fixed first line.,
+#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; the frame first (the packet's orientation, oc_view_story.frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView and current Briefs; a card part the bundle carries nowhere is rendered there by the same card renderer, card_frame), then history, overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last, headed as Dan's summary focus or, for an agent asker (asker=), as the question that agent asked; in tool mode the gatherer's outside hand-off (gathered=, render_manifest's outsideText) goes after the packet or selection, before the current execution and the newest Conductor messages, under exactly ## Gathered for this question with its fixed first line.,
 # ]
 def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None,
-                 thread=None, gathered=None) -> str:
+                 thread=None, gathered=None, asker=None) -> str:
     """One long source-labelled user message; selection belongs to the collector, not a final string crop.
     The frame comes first: the bundle's orientation, whose head is the whole card (select_sources' frame_text); a card
     part the bundle carries nowhere (its orientation, overlays or selected text) is rendered there by card_frame.
     `thread` is a follow-up's earlier-questions block, placed just before the question; absent, nothing changes.
     `gathered` (tool mode: the gatherer's outside material, render_manifest's outsideText) goes after the packet or
-    selection, under GATHERED_HEAD and its first line; None or blank changes nothing."""
+    selection, under GATHERED_HEAD and its first line; None or blank changes nothing. `asker` (an agent's
+    {"kind", "own"?}, oc_view_cache.agent_asker) heads the question as that agent's (question_head); absent, it is
+    Dan's summary focus, as always."""
     from oc_view_story import CARD_PURPOSE_HEAD, CARD_SNAPSHOT_HEAD, card_frame
     carried = "\n".join(str(bundle.get(key) or "") for key in ("orientation", "overlays", "text"))
     missing = (("purpose",) if CARD_PURPOSE_HEAD not in carried else ()) + (
@@ -548,8 +550,16 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
         parts.append(thread)
     if focus is not None:
         # Escaping keeps Unicode separators and embedded Now lines inside the value, intact.
-        parts.append("## Dan's summary focus (JSON string)\n" + json.dumps(focus, ensure_ascii=True))
+        parts.append(question_head("##", asker, dans="Dan's summary focus") + "\n" + json.dumps(focus, ensure_ascii=True))
     return "\n\n".join(str(p) for p in parts if p != "")
+
+
+def question_head(level, asker, *, dans="Dan's question") -> str:
+    """The heading over the question's JSON string: Dan's, as always, or, when an agent asked it ([ap:NO3P6I] §1.5),
+    `The question (JSON string), asked by ‹asker_label›`, so no text the boom shows a model calls it Dan's."""
+    if asker:
+        return f"{level} The question (JSON string), asked by {asker_label(asker)}"
+    return f"{level} {dans} (JSON string)"
 
 
 # @beacon[

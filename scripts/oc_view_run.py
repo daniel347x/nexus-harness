@@ -1622,6 +1622,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     (account, bundle, packet) for _execute's publication tail, or None when the run ended here (the Max quota refused,
     recorded as the sealed writer's refusal is). Usable incomplete research reaches the answerer with its label
     and without another turn for the gatherer. The sealed writer is never called."""
+    from oc_view_answer import run_asker
     from oc_view_cache import opus_tokens, plan_build
     from oc_view_research import gather_research, trim_research
     from oc_view_summary import thread_block
@@ -1630,6 +1631,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     if not isinstance(run.get("asker"), dict) and str(run.get("hint") or "").strip():
         # Who asked, resolved once before the briefs, which name an agent asker (oc_view_answer.waiting_paragraph).
         _save_run(cache, run, asker=await asyncio.to_thread(asker_of, cache, run))
+    agent = run_asker(run)  # an agent's question is headed as that agent's in the material, never Dan's
     current = current_reader(_row(run["row"]))
     if asyncio.iscoroutine(current):
         current = await current
@@ -1672,7 +1674,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         _save_run(cache, run, threadFile=str(path) if picks else None)
         # P: the whole packet with its frame (the index, the picks, the current messages, the question), routed by D.
         direct = prompt_builder(packet, card=run["row"].get("card"), prior=None, current=current, hint=run.get("hint"),
-                                now=clock(), state=run["row"].get("state"), **({"thread": picks} if picks else {}))
+                                now=clock(), state=run["row"].get("state"), **({"thread": picks} if picks else {}),
+                                **({"asker": agent} if agent else {}))
         plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
                           estimated=opus_tokens(direct), base={}, configuration=run["configuration"], now=clock(),
                           budget=numbers["budget"])
@@ -1731,7 +1734,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 
     def build(source, material, *, thread=None, gathered=None):
         return prompt_builder(source, card=run["row"].get("card"), prior=None, current=material, hint=run.get("hint"),
-                              now=clock(), state=run["row"].get("state"), thread=thread, gathered=gathered)
+                              now=clock(), state=run["row"].get("state"), thread=thread, gathered=gathered,
+                              **({"asker": agent} if agent else {}))
     handoff = {"packet": packet, "rendered": rendered}
     trim = None if run["investigator"].get("researchIncomplete") else trim_research
     prompt, bundle, current = await _within_ceiling(cache, run, None, current, build, trim=trim, wf=wf,
@@ -2222,6 +2226,7 @@ async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[st
     for a tool run: ‹cache›/‹program›/runs/RUN/run.json (scratch, tools, route, thread, hint, row, manifestPath),
     ‹scratch›/research-input.json {"packet": …} and the manifest (manifestPath, else ‹scratch›/research-manifest.txt)."""
     from oc_view_cache import CHARS_PER_TOKEN, Cache, ROOT, opus_tokens
+    from oc_view_answer import run_asker
     from oc_view_research import ResearchError, render_handoff
     from oc_view_summary import build_prompt
     root = Path(root or ROOT)
@@ -2247,10 +2252,11 @@ async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[st
     except ResearchError as error:
         return 2, [f"❌ {error}"]
     material = tool_material(Cache(run["program"], root=root), run, packet, rendered)
-    row = run.get("row") or {}
+    row, agent = run.get("row") or {}, run_asker(run)
     prompt = build_prompt(material["bundle"], card=row.get("card"), prior=None, current=None, hint=run.get("hint"),
                           now=time.time() if now is None else now, state=row.get("state"),
-                          thread=material["thread"] or None, gathered=material["gathered"] or None)
+                          thread=material["thread"] or None, gathered=material["gathered"] or None,
+                          **({"asker": agent} if agent else {}))
     ceiling, tokens = int(numbers["ceiling"]), opus_tokens(prompt)
     rows = rendered.get("items") or []
     handoff = len(rendered.get("text") or "") + len(rendered.get("outsideText") or "")
