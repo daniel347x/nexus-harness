@@ -933,9 +933,16 @@ def test_standalone_is_accepted_and_ignored_and_wait_on_restores_a_legacy_receip
     assert raised.value.code == 0 and [call["standalone"] for call in calls] == [False, False]
     assert capsys.readouterr().err.count(
         "--standalone is ignored: every question joins the program's shared history.") == 1
+    classic = []
+
+    async def named_view(args):  # the classic named view, faked: no live OpenCode server is reached
+        classic.append((list(args.program), args.standalone))
+        return 0
+    monkeypatch.setattr(V, "run", named_view)
     with pytest.raises(SystemExit) as raised:
         V.main(["--standalone", "AAAAAA"])  # with a classic selector too: accepted, ignored, never refused
     assert raised.value.code == 0 and "--standalone is ignored" in capsys.readouterr().err
+    assert classic == [(["AAAAAA"], False)]
     calls[:] = [None]
     monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
                                                             "hint": "An agent's question", "standalone": True})
