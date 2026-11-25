@@ -231,18 +231,19 @@ def catalog_entry(run: box.Run, api: OpenCodeAPI, arm: str) -> dict:
     """The arm's model as the box's own OpenCode lists it (levels, limits, prices), kept as out/model-entry.json; an
     arm whose model or level the box's catalog does not offer stops here, before anything is sent."""
     model = MODEL_ARMS[arm]
-    end = time.time() + 300
-    while True:              # 503 while the box's OpenCode is still loading its catalog: ask again
+    end, entry, code = time.time() + 300, None, None
+    while entry is None and time.time() < end:
+        # 503 while the box's OpenCode loads its catalog, and a 200 can come before every provider's models are in
+        # (hy4 was missing from one at 17:29 EST on 11-25 while Ollama served it): ask until the model shows up
         try:
             code, listing = api.call("GET", "/api/model", timeout=120)
         except OSError:
             code, listing = None, None
-        if code == 200 or time.time() > end:
-            break
-        time.sleep(2)
-    rows = listing.get("data", listing) if isinstance(listing, dict) else (listing or [])
-    entry = next((m for m in rows if isinstance(m, dict) and m.get("providerID") == model["providerID"]
-                  and m.get("id") == model["id"]), None)
+        rows = listing.get("data", listing) if isinstance(listing, dict) else (listing or [])
+        entry = next((m for m in rows if isinstance(m, dict) and m.get("providerID") == model["providerID"]
+                      and m.get("id") == model["id"]), None) if code == 200 else None
+        if entry is None:
+            time.sleep(3)
     if entry is None:
         raise RuntimeError(f"the box's catalog has no {model['providerID']}/{model['id']} (GET /api/model → {code})")
     levels = [v.get("id") for v in entry.get("variants") or []]
