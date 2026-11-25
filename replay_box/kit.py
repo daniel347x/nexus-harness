@@ -576,9 +576,10 @@ STEPS = {"session": build_session, "repo": build_repo, "dictation": build_dictat
 #   id=oc-replay-box@kit.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Builds or rechecks the replay kit: the worker session cut before #54, the repository rewound to 16:42:19 UTC with later objects pruned, file and config copies hash-checked against bc8638d9, the refresh-blocked credential, the daemon captures, the Conductor base.,
+#   comment=Builds and checks the late-cut replay kit by default; the explicit option3 step builds the independent job-start snapshot.,
 # ]
 def main(argv=None) -> int:
+    """Build or inspect the late-cut kit, or build the separate Option 3 kit explicitly."""
     ap = argparse.ArgumentParser(prog="box.sh kit")
     ap.add_argument("verb", choices=("build", "check"))
     ap.add_argument("--only", default=",".join(STEPS))
@@ -590,6 +591,11 @@ def main(argv=None) -> int:
         return 0
     for name in a.only.split(","):
         t = time.time()
+        if name == "option3":
+            from replay_box.option3_kit import build_start
+            build_start()
+            print(f"kit {name}: done in {time.time() - t:.1f}s")
+            continue
         STEPS[name](report)
         report.setdefault("built_at", {})[name] = time.strftime("%Y-%m-%d %H:%M:%S %Z")
         write_json(REPORT, report)
