@@ -1,0 +1,7 @@
+/* 📊 Tokens' sheet (tokens-open.js), over the whole page on the desktop and on /m, as OpenCode mode's View sheet is. */
+#tokens-sheet { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; background: #11151c; }
+#tokens-sheet[hidden] { display: none; }
+.tokens-sheet-head { flex: none; display: flex; align-items: center; gap: 10px; padding: max(6px, env(safe-area-inset-top)) 10px 6px; border-bottom: 1px solid #273041; color: #c9d4e3; font: 14px system-ui, -apple-system, "Segoe UI", sans-serif; }
+.tokens-sheet-head .tokens-sheet-note { color: #8794a8; font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tokens-sheet-head button { font: inherit; color: #e3eeff; background: #24354c; border: 1px solid #3d5a80; border-radius: 6px; padding: 4px 12px; min-height: 30px; }
+#tokens-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: #11151c; }

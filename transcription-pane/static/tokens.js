@@ -1,0 +1,670 @@
+'use strict';
+
+// 📊 Tokens: where every subscription's tokens go, from the usage ledger through POST /api/tokens (read-only).
+// One host-neutral component, as Boom is: a host hands it an element and, when it wants, a transport, a clock and a download
+// callback; it owns its own choices (kept in localStorage), its last good answers and its canvases, nothing else. The page
+// static/tokens.html mounts it; the desktop opens that page in a sheet (📊 Tokens) and /m from its Context view.
+// Every chart is drawn on a canvas from the answer's own numbers, and a snapshot's PNG is made from those very canvases, so
+// the picture is the numbers. What the data cannot say (unplaced, unknown, no row, program-wide, several, unpriced, "in
+// output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
+const opcTokens = (() => {
+  const C = globalThis.opcTokensCore;
+  const STORE = 'opc_tokens_v1', STALE_SECONDS = 16 * 60;
+  const INK = '#c9d4e3', DIM = '#8794a8', GRID = '#273041', BG = '#11151c';
+  const FONT = '12px system-ui, -apple-system, "Segoe UI", sans-serif';
+  const DEFAULTS = {preset: '24h', custom: null, mode: 'window', bucket: 'auto', programs: 'all', dim: 'program', dim2: '', filters: {},
+    measure: 'tokens', family: 'claude', noCache: false, hist: false, histBy: 'kind', compare: '', inFlight: false, about: false};
+
+  function errorText(reply) {
+    if (!reply || !reply.status) return 'the pane server did not answer' + (reply?.error ? ' (' + reply.error + ')' : '');
+    if (reply.status === 404 || reply.status === 405) return 'Tokens needs the pane server restarted once (it does not serve /api/tokens yet)';
+    const said = typeof reply.data?.error === 'string' ? reply.data.error.trim() : '';
+    return said || 'HTTP ' + reply.status + (reply.data ? '' : ' with no readable reply');
+  }
+  function fetchTransport(win) {
+    return async body => {
+      const response = await win.fetch('/api/tokens', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      return {status: response.status, data: await response.json().catch(() => null)};
+    };
+  }
+  // A canvas sized in CSS pixels and sharp on any screen; returns its 2D context scaled to CSS pixels.
+  function prep(canvas, width, height) {
+    const ratio = Math.max(1, Math.min(3, canvas.ownerDocument.defaultView?.devicePixelRatio || 1));
+    canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+    canvas.style.width = width + 'px'; canvas.style.height = height + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0); ctx.clearRect(0, 0, width, height); ctx.font = FONT; ctx.textBaseline = 'middle';
+    return ctx;
+  }
+  function clip(ctx, text, width) {
+    text = String(text ?? '');
+    if (ctx.measureText(text).width <= width) return text;
+    while (text.length > 1 && ctx.measureText(text + '…').width > width) text = text.slice(0, -1);
+    return text + '…';
+  }
+
+  // @beacon[
+  //   id=opc-pane@tokensMount,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download and storage. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline with its bucket's top contributors, the breakdown bars and sortable table, one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown, CSV, JSON). A late answer never replaces a newer one and a failed read keeps the last good answer with its own as-of. Returns {state, slots, load, set, drill, snapshot, files, element}.,
+  // ]
+  function mount(host, options = {}) {
+    const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
+    const clock = typeof options.clock === 'function' ? options.clock : () => Date.now() / 1000;
+    const transport = options.transport || fetchTransport(win);
+    const storage = options.storage === undefined ? (() => { try { return win.localStorage; } catch (_) { return null; } })() : options.storage;
+    const state = {...DEFAULTS};
+    try { Object.assign(state, JSON.parse(storage?.getItem(STORE) || '{}')); } catch (_) { /* unreadable choices: the defaults */ }
+    if (typeof state.filters !== 'object' || !state.filters) state.filters = {};
+    const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
+    const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0};
+    let seq = 0;
+    const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
+    const button = (cls, text, act, title) => { const b = el('button', cls, text); b.type = 'button'; if (title) b.title = title; b.addEventListener('click', act); return b; };
+    const now = () => clock() + ui.offset;
+    const save = () => { try { storage?.setItem(STORE, JSON.stringify(state)); } catch (_) { /* choices are a convenience */ } };
+
+    host.classList.add('tk');
+    const root = {};
+    for (const name of ['bar', 'sel', 'ctl', 'status', 'totals', 'timeline', 'breakdown', 'lines', 'hist', 'about']) host.append(root[name] = el(name === 'status' ? 'div' : 'section', 'tk-' + name));
+    root.status.setAttribute('role', 'status');
+    const tip = el('div', 'tk-tip'); tip.hidden = true; host.append(tip);
+
+    // ---- asking
+    const marks = () => slots.main.answer?.marks || null;
+    function windowOf() {
+      if (state.preset === 'custom' && state.custom) return {from: state.custom.from, to: state.custom.to};
+      return C.resolvePreset(state.preset, now(), marks());
+    }
+    async function ask(name, body) {
+      const slot = slots[name], mine = ++seq;
+      slot.latest = mine; slot.pending++; paintStatus();
+      let reply;
+      try { reply = await transport(body); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
+      slot.pending--;
+      const data = reply?.data, good = reply?.status === 200 && data?.schemaVersion === C.SCHEMA && data.status === 'ok' && Array.isArray(data.series);
+      if (mine === slot.latest) {              // a late answer never replaces a newer request's
+        if (good) {
+          slot.answer = data; slot.error = null; slot.applied = mine; slot.at = clock();
+          if (typeof data.servedAt === 'number') ui.offset = data.servedAt / 1000 - clock();
+        } else slot.error = errorText(reply);  // the last good answer stays, with its own as-of
+      }
+      paint();
+      return good;
+    }
+    async function load() {
+      const good = await ask('main', C.buildRequest(state, windowOf()));
+      if (good && state.compare && slots.main.answer) {
+        const w = C.compareWindow(slots.main.answer.window, state.compare);
+        await ask('other', C.buildRequest({...state, lines: false, hist: false}, w, {bucket: slots.main.answer.bucket.seconds}));
+      } else if (!state.compare) { slots.other.answer = null; slots.other.error = null; paint(); }
+      return good;
+    }
+    function set(changes, reload = true) {
+      Object.assign(state, changes); save();
+      if (reload) return load();
+      paint(); return Promise.resolve(true);
+    }
+    function setWindow(from, to) {
+      const current = slots.main.answer?.window;
+      if (current) ui.history.push(state.preset === 'custom' ? {preset: 'custom', custom: state.custom} : {preset: state.preset, custom: null});
+      return set({preset: 'custom', custom: {from, to}});
+    }
+    function drill(row, dim = state.dim) {
+      if (!row || row.tag === 'other') return null;
+      const lined = slots.main.answer?.linesAvailable !== false;
+      let next = C.NEXT[dim] || 'model';
+      if (dim === 'program') {
+        if (row.key.startsWith('lane:')) next = 'session';
+        return set({programs: [{key: row.key, label: row.label}], dim: !lined && C.LINE_DIMENSIONS.includes(next) ? 'kind' : next, dim2: ''});
+      }
+      const filters = {...state.filters, [dim]: [{key: row.key, label: row.label + (row.detail && row.tag !== 'value' ? ' · ' + row.detail : '')}]};
+      const free = d => !filters[d] && (lined || !C.LINE_DIMENSIONS.includes(d));
+      for (let hop = 0; hop < 6 && !free(next); hop++) next = C.NEXT[next] || 'model';
+      if (!free(next)) next = C.DIMENSIONS.map(d => d[0]).find(free) || dim;
+      return set({filters, dim: next, dim2: ''});
+    }
+
+    // ---- the selector
+    function paintBar() {
+      const a = slots.main.answer, w = a?.window, box = root.bar; box.textContent = '';
+      const presets = el('div', 'tk-group'); presets.setAttribute('role', 'group'); presets.setAttribute('aria-label', 'Time window');
+      const weeks = (marks()?.claudeWeeks || []).map(week => ['week:' + week.account, 'Claude week · ' + week.account]);
+      for (const [id, label] of [...C.PRESETS, ...weeks]) {
+        const b = button('tk-chip', label, () => { ui.history = []; set({preset: id, custom: null}); }, id.startsWith('week:') ? 'Since this Claude login’s weekly reset' : 'Up to the ledger’s newest build');
+        b.dataset.preset = id; b.setAttribute('aria-pressed', String(state.preset === id)); presets.append(b);
+      }
+      box.append(presets);
+      if (w) {
+        const span = w.to - w.from, nav = el('div', 'tk-group');
+        nav.append(button('tk-chip', '‹', () => setWindow(w.from - span, w.to - span), 'The same span, earlier'),
+          button('tk-chip', '›', () => setWindow(w.from + span, w.to + span), 'The same span, later'),
+          button('tk-chip', '− zoom out', () => setWindow(w.from - span, w.to + span), 'Three times as wide, around the same middle'));
+        if (ui.history.length) nav.append(button('tk-chip', '↶ back', () => { const last = ui.history.pop(); set(last); }, 'The window before the last zoom or shift'));
+        box.append(nav);
+        const exact = el('div', 'tk-group tk-exact'), local = e => { const d = new Date(e * 1000); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+        const from = el('input'), to = el('input');
+        for (const [input, value, label] of [[from, w.from, 'Window start'], [to, w.to, 'Window end']]) { input.type = 'datetime-local'; input.value = local(value); input.setAttribute('aria-label', label); }
+        const apply = () => { const f = new Date(from.value).getTime() / 1000, t = new Date(to.value).getTime() / 1000; if (f < t) setWindow(f, t); };
+        from.addEventListener('change', apply); to.addEventListener('change', apply);
+        exact.append(from, el('span', 'tk-dim', '→'), to, el('span', 'tk-dim', C.fmtDuration(span)));
+        box.append(exact);
+      }
+      const mode = el('div', 'tk-group'); mode.setAttribute('role', 'group'); mode.setAttribute('aria-label', 'What a window counts');
+      for (const [id, label, title] of [['window', 'In the window', 'The round trips that fall inside the window: adjacent windows add up, as the CLI counts'],
+        ['pieces', 'Whole pieces', 'The work that touched the window, back to its own start: each line from its first round trip, unlined work by session; never a whole program']]) {
+        const b = button('tk-chip', label, () => set({mode: id}), title); b.dataset.mode = id; b.setAttribute('aria-pressed', String(state.mode === id)); mode.append(b);
+      }
+      const bucket = el('select', 'tk-select'); bucket.setAttribute('aria-label', 'Bucket');
+      for (const size of ['auto', ...C.BUCKETS]) { const o = el('option', null, size === 'auto' ? 'bucket: auto' + (a ? ' (' + C.fmtBucket(a.bucket.seconds) + ')' : '') : C.fmtBucket(size)); o.value = size; bucket.append(o); }
+      bucket.value = String(state.bucket); bucket.addEventListener('change', () => set({bucket: bucket.value === 'auto' ? 'auto' : Number(bucket.value)}));
+      box.append(mode, bucket);
+    }
+    function paintSel() {
+      const a = slots.main.answer, box = root.sel; box.textContent = '';
+      const quick = el('div', 'tk-group'); quick.setAttribute('role', 'group'); quick.setAttribute('aria-label', 'Programs');
+      for (const [id, label] of [['all', 'All programs'], ['quick', 'All quick'], ['full', 'All full']]) {
+        const b = button('tk-chip', label, () => set({programs: id}), id === 'full' ? 'Full programs, with the quick ones that grew past both bounds (⇧)' : ''); b.dataset.programs = id;
+        b.setAttribute('aria-pressed', String(state.programs === id)); quick.append(b);
+      }
+      box.append(quick);
+      const chosen = Array.isArray(state.programs) ? state.programs : [];
+      for (const p of chosen) {
+        const chip = button('tk-chip tk-on', p.label + ' ✕', () => { const left = chosen.filter(x => x.key !== p.key); set({programs: left.length ? left : 'all'}); }, 'Remove ' + (p.key.startsWith('lane:') ? p.label : p.key));
+        chip.dataset.program = p.key; box.append(chip);
+      }
+      const picker = el('details', 'tk-picker'), summary = el('summary', 'tk-chip', '＋ pick programs');
+      picker.open = !!ui.pickerOpen; picker.addEventListener('toggle', () => { ui.pickerOpen = picker.open; });
+      const search = el('input', 'tk-search'); search.type = 'search'; search.placeholder = 'title or handle…'; search.value = ui.picker; search.setAttribute('aria-label', 'Search programs');
+      const list = el('div', 'tk-plist');
+      const fill = () => {
+        list.textContent = '';
+        const q = ui.picker.trim().toLowerCase(), rows = (a?.programs || []).filter(p => !q || (p.label + ' ' + p.key).toLowerCase().includes(q));
+        if (!rows.length) list.append(el('div', 'tk-dim', a ? 'No program in this window matches.' : 'Reading the ledger…'));
+        for (const p of rows.slice(0, 80)) {
+          const on = chosen.some(x => x.key === p.key), row = button('tk-prow' + (on ? ' tk-on' : ''), null, () => {
+            const next = on ? chosen.filter(x => x.key !== p.key) : [...chosen, {key: p.key, label: p.label}];
+            set({programs: next.length ? next : 'all'});
+          });
+          row.dataset.program = p.key;
+          const shape = p.lane ? 'lane' : p.shape ? p.shape + (p.grown ? ' ⇧' : '') : '?';
+          row.append(el('span', 'tk-pname', (on ? '✓ ' : '') + p.label), el('span', 'tk-badge tk-' + (p.lane ? 'lane' : p.shape || 'none'), shape),
+            el('span', 'tk-num', C.fmtTokens(p.tokens)), el('span', 'tk-dim tk-num', p.lane ? '' : 'life ' + C.fmtTokens(p.life?.tokens)));
+          row.title = (p.lane ? p.label : p.key) + ' · ' + C.fmtInt(p.trips) + ' round trips in the window' + (p.lane ? '' : ' · lifetime ' + C.fmtTokens(p.life?.tokens) + ' tokens since ' + C.fmtClock(p.life?.first) + ' (never added to a window)');
+          list.append(row);
+        }
+        if (rows.length > 80) list.append(el('div', 'tk-dim', (rows.length - 80) + ' more: search to narrow.'));
+      };
+      search.addEventListener('input', () => { ui.picker = search.value; fill(); });
+      fill(); picker.append(summary, search, list); box.append(picker);
+      for (const [dim, values] of Object.entries(state.filters)) for (const v of values) {
+        const chip = button('tk-chip tk-filter', dim + ': ' + v.label + ' ✕', () => { const filters = {...state.filters}; delete filters[dim]; set({filters}); }, 'Remove this filter');
+        chip.dataset.filter = dim; box.append(chip);
+      }
+      if (chosen.length || Object.keys(state.filters).length) box.append(button('tk-chip', 'clear', () => set({programs: 'all', filters: {}, dim: 'program', dim2: ''}), 'All programs, no filters, split by program'));
+    }
+    function paintCtl() {
+      const a = slots.main.answer, box = root.ctl; box.textContent = '';
+      const measure = el('div', 'tk-group'); measure.setAttribute('role', 'group'); measure.setAttribute('aria-label', 'Measure');
+      for (const [id, label, title] of [['tokens', 'Tokens', 'Every token class'], ['trips', 'Round trips', 'One model call each'],
+        ['usd', 'API value', 'List-price value of the priced round trips: a proxy, not a bill'], ['points', 'Points', 'One subscription’s meter points (an estimate): pick the subscription']]) {
+        const b = button('tk-chip', label, () => set({measure: id}), title); b.dataset.measure = id;
+        b.setAttribute('aria-pressed', String(state.measure === id)); measure.append(b);
+      }
+      box.append(measure);
+      if (state.measure === 'points') {
+        const families = Object.keys(a?.rates || {}), pick = el('select', 'tk-select'); pick.setAttribute('aria-label', 'Subscription for points');
+        for (const f of families.length ? families : [state.family]) { const o = el('option', null, C.familyName(f)); o.value = f; pick.append(o); }
+        pick.value = state.family; pick.addEventListener('change', () => set({family: pick.value}));
+        box.append(pick);
+        if (a && !a.rates?.[state.family]) box.append(el('span', 'tk-warn', 'no rate for ' + C.familyName(state.family) + ' at this window’s end: nothing to show in points'));
+      }
+      const cache = el('label', 'tk-check'), cb = el('input'); cb.type = 'checkbox'; cb.checked = !!state.noCache; cb.disabled = state.measure !== 'tokens';
+      cb.addEventListener('change', () => set({noCache: cb.checked}));
+      cache.append(cb, doc.createTextNode(' without cache reads')); cache.title = 'Cache reads are most of the tokens; without them the other classes show';
+      box.append(cache);
+      const lined = a?.linesAvailable !== false;
+      const dims = (value, label, onChange, none) => {
+        const wrap = el('label', 'tk-pick', label + ' '), s = el('select', 'tk-select');
+        if (none) { const o = el('option', null, '—'); o.value = ''; s.append(o); }
+        for (const [id, name] of C.DIMENSIONS) { const o = el('option', null, name); o.value = id; o.disabled = !lined && C.LINE_DIMENSIONS.includes(id); s.append(o); }
+        s.value = value; s.addEventListener('change', () => onChange(s.value)); wrap.append(s); return wrap;
+      };
+      box.append(dims(state.dim, 'Split by', v => set({dim: v, dim2: state.dim2 === v ? '' : state.dim2})), dims(state.dim2, 'then by', v => set({dim2: v === state.dim ? '' : v}), true));
+      const compare = el('select', 'tk-select'); compare.setAttribute('aria-label', 'Compare with another window');
+      for (const [id, label] of [['', 'compare: off'], ['previous', 'vs the period before'], ['day', 'vs a day earlier'], ['week', 'vs a week earlier']]) { const o = el('option', null, label); o.value = id; compare.append(o); }
+      compare.value = state.compare; compare.addEventListener('change', () => set({compare: compare.value}));
+      box.append(compare);
+      for (const [key, label, title, reload] of [['inFlight', 'sessions in flight', 'A line over the timeline: sessions between their first and last round trip in each bucket', false],
+        ['hist', 'histograms', 'Round trips by size and by the context they carried, sessions by tokens', true]]) {
+        const l = el('label', 'tk-check'), c = el('input'); c.type = 'checkbox'; c.checked = !!state[key]; c.addEventListener('change', () => set({[key]: c.checked}, reload));
+        l.append(c, doc.createTextNode(' ' + label)); l.title = title; box.append(l);
+      }
+      const files = el('div', 'tk-group tk-files');
+      files.append(button('tk-chip', '⤓ PNG', () => snapshot(), 'The charts on screen, with the window, mode, bucket, selection and as-of written above them'),
+        button('tk-chip', '⤓ CSV', () => files_('timeline'), 'Bucket × series, in the chosen measure'),
+        button('tk-chip', '⤓ table', () => files_('breakdown'), 'The breakdown table as CSV'),
+        button('tk-chip', '⤓ JSON', () => files_('json'), 'The request and the whole answer'));
+      box.append(files);
+    }
+    function paintStatus() {
+      const s = slots.main, a = s.answer, box = root.status; box.textContent = '';
+      box.dataset.state = s.pending ? 'loading' : s.error ? 'error' : a ? 'ok' : 'empty';
+      if (a) {
+        const age = now() - a.asOf, w = a.window;
+        box.append(el('span', 'tk-asof', 'Ledger through ' + C.fmtClock(a.asOf) + ' · ' + C.ageText(a.asOf, now())),
+          el('span', 'tk-dim', ' · ' + C.fmtClock(w.from) + ' → ' + C.fmtClock(w.to) + ' · ' + C.modeText(w.mode) + ' · ' + C.fmtBucket(a.bucket.seconds) + ' buckets'
+            + (a.cacheHit ? ' · kept answer' : a.readSeconds !== undefined ? ' · read in ' + a.readSeconds + ' s' : '')));
+        if (age > STALE_SECONDS) box.append(el('span', 'tk-warn', ' · a newer build is due: ↻'));
+      } else if (!s.error) box.append(el('span', 'tk-dim', 'Reading the usage ledger…'));
+      if (s.pending) box.append(el('span', 'tk-busy', ' reading…'));
+      if (s.error) box.append(el('span', 'tk-error', a ? ' ⚠ No new reading: ' + s.error + '. Still showing the one from ' + C.fmtClock(a.asOf) + '.' : ' ⚠ ' + s.error));
+      if (slots.other.error && state.compare) box.append(el('span', 'tk-error', ' ⚠ The compared window could not be read: ' + slots.other.error));
+      box.append(button('tk-chip tk-refresh', '↻', () => load(), 'Read again: a new build of the ledger lands every 15 minutes'));
+    }
+
+    // ---- totals
+    function paintTotals() {
+      const a = slots.main.answer, b = state.compare ? slots.other.answer : null, box = root.totals; box.textContent = '';
+      if (!a) return;
+      const t = a.totals, wt = a.windowTotals, pieces = a.window.mode === 'pieces';
+      const card = (label, value, sub, cls) => { const c = el('div', 'tk-card' + (cls ? ' ' + cls : '')); c.append(el('div', 'tk-clabel', label), el('div', 'tk-cvalue', value)); if (sub) c.append(el('div', 'tk-csub', sub)); box.append(c); return c; };
+      const delta = (mine, theirs) => (b && theirs > 0 ? ' · ' + (mine >= theirs ? '+' : '−') + Math.abs(100 * (mine - theirs) / theirs).toFixed(0) + '% vs ' + C.fmtTokens(theirs) : '');
+      const share = pieces ? 'whole pieces: ' + C.fmtInt(a.before.trips) + ' before the window' : C.fmtShare(t.trips, wt.trips) + ' of the window’s ' + C.fmtInt(wt.trips);
+      card('Round trips', C.fmtInt(t.trips), share + (b ? delta(t.trips, b.totals.trips) : '')).dataset.card = 'trips';
+      const tok = card('Tokens', C.fmtTokens(t.tokens), (pieces ? C.fmtTokens(a.before.tokens) + ' before the window' : C.fmtShare(t.tokens, wt.tokens) + ' of the window’s ' + C.fmtTokens(wt.tokens)) + (b ? delta(t.tokens, b.totals.tokens) : ''));
+      tok.dataset.card = 'tokens';
+      const bar = el('div', 'tk-classbar');
+      for (const [id, name] of C.CLASSES) if (t[id] > 0) { const part = el('span'); part.style.flex = String(t[id]); part.style.background = C.CLASS_COLORS[id]; part.title = name + ' ' + C.fmtTokens(t[id]) + ' (' + C.fmtShare(t[id], t.tokens) + ')'; bar.append(part); }
+      tok.append(bar);
+      for (const [id, name] of C.CLASSES) {
+        const inOutput = id === 'reasoning' && t.reasoningInOutput > 0;
+        const c = card(name, id === 'reasoning' && inOutput && !t.reasoning ? 'in output' : C.fmtTokens(t[id]),
+          inOutput ? C.fmtInt(t.reasoningInOutput) + ' round trips count thinking in their output' : C.fmtShare(t[id], t.tokens) + ' of tokens');
+        c.dataset.card = id; c.style.setProperty('--tk-mark', C.CLASS_COLORS[id]);
+      }
+      card('Sessions', C.fmtInt(t.sessions), C.fmtInt(t.toolCalls) + ' tool calls').dataset.card = 'sessions';
+      card('Model time', C.fmtDuration(t.modelSeconds), 'summed over round trips' + (t.context ? ' · context ' + C.fmtTokens(t.context) + ' a trip' : '')).dataset.card = 'time';
+      const cost = t.cost || {families: {}, total: {}};
+      for (const [family, f] of Object.entries(cost.families)) {
+        const value = f.points !== null && f.points !== undefined ? C.fmtPoints(f.points) : f.usd_without_points !== null && f.usd_without_points !== undefined ? C.fmtUsd(f.usd_without_points)
+          : f.credits_without_points !== null && f.credits_without_points !== undefined ? f.credits_without_points.toFixed(1) + ' credits' : '?';
+        const sub = C.fmtInt(f.calls) + ' round trips' + (f.points !== null && f.points !== undefined ? ' · estimate' : ' · no points: no rate') + (f.unpriced_calls ? ' · ' + C.fmtInt(f.unpriced_calls) + ' unpriced' : '');
+        const c = card(C.familyName(family), value, sub, 'tk-family'); c.dataset.family = family;
+      }
+      const flags = [];
+      if (t.unpriced) flags.push(C.fmtInt(t.unpriced) + ' unpriced');
+      if (t.usageUnknown) flags.push(C.fmtInt(t.usageUnknown) + ' usage unknown');
+      if (t.longTrips) flags.push('⚑ ' + C.fmtInt(t.longTrips) + ' over 15 min');
+      if (t.filedByRecordedTime) flags.push(C.fmtInt(t.filedByRecordedTime) + ' filed by recorded time');
+      if (t.filedAtEdge && !pieces) flags.push(C.fmtInt(t.filedAtEdge) + ' began outside the window');
+      if (flags.length) card('Kept in view', flags[0], flags.slice(1).join(' · '), 'tk-flags').dataset.card = 'flags';
+    }
+
+    // ---- the timeline
+    function drawTimeline(canvas, answer, colors, top) {
+      const width = Math.max(320, canvas.parentElement.clientWidth), height = width < 520 ? 190 : 250, ctx = prep(canvas, width, height);
+      const m = {l: 54, r: 10, t: 12, b: 22}, st = C.stack(answer.series, state.measure, state.noCache), n = answer.bucket.count;
+      const ticks = C.niceTicks(Math.max(top || 0, st.max)), peak = ticks[ticks.length - 1] || 1, bw = (width - m.l - m.r) / n, ph = height - m.t - m.b;
+      const y = v => m.t + ph - (v / peak) * ph, t0 = answer.bucket.t0, size = answer.bucket.seconds, t1 = t0 + n * size;
+      ctx.strokeStyle = GRID; ctx.fillStyle = DIM; ctx.lineWidth = 1; ctx.textAlign = 'right';
+      for (const v of ticks) { ctx.beginPath(); ctx.moveTo(m.l, y(v) + 0.5); ctx.lineTo(width - m.r, y(v) + 0.5); ctx.stroke(); ctx.fillText(C.fmtMeasure(v, state.measure), m.l - 6, y(v)); }
+      const edge = (answer.window.from - t0) / size, gap = bw > 3 ? 1 : 0;
+      for (const layer of st.layers) {
+        ctx.fillStyle = colors.get(layer.series.key) || C.TAG_COLORS.other;
+        for (let i = 0; i < n; i++) {
+          const v = layer.values[i]; if (!(v > 0)) continue;
+          ctx.globalAlpha = i + 1 <= edge ? 0.42 : 1;            // whole pieces: what came before the window is lighter
+          const y1 = y(layer.base[i] + v), y0 = y(layer.base[i]);
+          ctx.fillRect(m.l + i * bw, y1, Math.max(bw - gap, 0.6), Math.max(y0 - y1, 0.6));
+        }
+      }
+      ctx.globalAlpha = 1;
+      if (answer.window.mode === 'pieces' && edge > 0.5) {
+        const x = m.l + edge * bw; ctx.strokeStyle = '#e6edf7'; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(x, m.t); ctx.lineTo(x, m.t + ph); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = INK; ctx.textAlign = 'left'; ctx.fillText('window →', x + 4, m.t + 6);
+      }
+      ctx.fillStyle = '#ffcf5c'; ctx.textAlign = 'center';
+      for (const [bucket] of answer.flags || []) ctx.fillText('⚑', m.l + (bucket + 0.5) * bw, Math.max(m.t + 5, y(st.totals[bucket]) - 7));
+      if (state.inFlight && answer.inFlight?.length) {
+        const most = Math.max(1, ...answer.inFlight); ctx.strokeStyle = '#e6edf7'; ctx.lineWidth = 1.2; ctx.beginPath();
+        answer.inFlight.forEach((v, i) => { const px = m.l + (i + 0.5) * bw, py = m.t + ph - (v / most) * ph * 0.92; if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
+        ctx.stroke(); ctx.fillStyle = INK; ctx.textAlign = 'right'; ctx.fillText('in flight: up to ' + most, width - m.r - 2, m.t + 6);
+      }
+      ctx.fillStyle = DIM; ctx.textAlign = 'center';
+      for (const tick of C.timeTicks(t0, t1, Math.max(3, Math.floor(width / 110)))) ctx.fillText(tick.label, Math.min(width - m.r - 16, Math.max(m.l + 14, m.l + (tick.at - t0) / size * bw)), height - m.b / 2);
+      canvas.setAttribute('aria-label', 'Timeline of ' + C.measureName(state.measure, state.noCache, state.family) + ': ' + n + ' buckets of ' + C.fmtBucket(size) + ', peak ' + C.fmtMeasure(st.max, state.measure));
+      return {m, bw, n, width, height, ph, t0, size, stack: st, peak};
+    }
+    function bucketTip(answer, geo, colors, i) {
+      const at = geo.t0 + i * geo.size, box = el('div');
+      box.append(el('div', 'tk-tiphead', C.fmtClock(at) + ' – ' + C.fmtClock(at + geo.size, {date: false}) + ' · ' + C.fmtMeasure(geo.stack.totals[i], state.measure)));
+      const layers = geo.stack.layers.map(l => [l.series, l.values[i]]).filter(([, v]) => v > 0).sort((p, q) => q[1] - p[1]);
+      for (const [series, value] of layers.slice(0, 8)) { const row = el('div', 'tk-tiprow'), dot = el('span', 'tk-dot'); dot.style.background = colors.get(series.key); row.append(dot, el('span', null, series.label + (series.tag !== 'value' && series.detail ? ' · ' + series.detail : '')), el('span', 'tk-num', C.fmtMeasure(value, state.measure))); box.append(row); }
+      if (layers.length > 8) box.append(el('div', 'tk-dim', (layers.length - 8) + ' more'));
+      const peaks = answer.peaks?.[i] || [];
+      if (peaks.length) box.append(el('div', 'tk-tipsub', 'Most tokens in this bucket'));
+      for (const [index, tokens] of peaks) { const s = answer.peakSessions[index]; box.append(el('div', 'tk-tiprow tk-dim', C.fmtTokens(tokens) + ' · ' + s.title + ' (' + [s.kind, s.component, s.model].filter(Boolean).join(' · ') + ')')); }
+      const flagged = (answer.flags || []).find(f => f[0] === i);
+      if (flagged) box.append(el('div', 'tk-warn', '⚑ ' + flagged[1] + ' round trip' + (flagged[1] === 1 ? '' : 's') + ' over 15 minutes started here'));
+      return box;
+    }
+    function showTip(content, event) {
+      tip.textContent = ''; tip.append(content); tip.hidden = false;
+      const bounds = host.getBoundingClientRect(), x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+      tip.style.left = Math.max(4, Math.min(x + 14, bounds.width - tip.offsetWidth - 6)) + 'px';
+      tip.style.top = Math.max(4, y + 16 + host.scrollTop) + 'px';
+    }
+    const hideTip = () => { tip.hidden = true; };
+    function wireTimeline(canvas, brush, slotName) {
+      let down = null;
+      const at = event => { const geo = ui.geometry[slotName], r = canvas.getBoundingClientRect(); return geo ? {geo, x: event.clientX - r.left, i: Math.floor((event.clientX - r.left - geo.m.l) / geo.bw)} : null; };
+      canvas.addEventListener('pointermove', event => {
+        const p = at(event), answer = slots[slotName].answer; if (!p || !answer) return;
+        if (down !== null) { const a = Math.min(down, p.x), b = Math.max(down, p.x); brush.hidden = false; brush.style.left = a + 'px'; brush.style.width = (b - a) + 'px'; return; }
+        if (p.i < 0 || p.i >= p.geo.n) return hideTip();
+        showTip(bucketTip(answer, p.geo, ui.colors[slotName], p.i), event);
+      });
+      canvas.addEventListener('pointerleave', () => { hideTip(); });
+      canvas.addEventListener('pointerdown', event => { const p = at(event); if (p && slotName === 'main') { down = p.x; try { canvas.setPointerCapture?.(event.pointerId); } catch (_) { /* a pointer that cannot be captured still drags inside the canvas */ } } });
+      canvas.addEventListener('pointerup', event => {
+        const p = at(event), start = down; down = null; brush.hidden = true;
+        if (!p || start === null || Math.abs(p.x - start) < 8) return;
+        const geo = p.geo, t = x => geo.t0 + Math.max(0, Math.min(geo.n, Math.round((x - geo.m.l) / geo.bw))) * geo.size;
+        const from = t(Math.min(start, p.x)), to = t(Math.max(start, p.x));
+        if (to - from >= 60) setWindow(from, to);
+      });
+    }
+    function paintTimeline() {
+      const a = slots.main.answer, b = state.compare ? slots.other.answer : null, box = root.timeline;
+      if (!a) { box.textContent = ''; return; }
+      if (!box.firstChild) {
+        box.append(el('h2', 'tk-h', ''));
+        for (const name of ['main', 'other']) {
+          const wrap = el('div', 'tk-chart'), canvas = el('canvas', 'tk-canvas'), brush = el('div', 'tk-brush'); brush.hidden = true;
+          canvas.dataset.chart = 'timeline-' + name; wrap.dataset.slot = name; wrap.append(el('div', 'tk-chartlabel'), canvas, brush); box.append(wrap); wireTimeline(canvas, brush, name);
+        }
+        box.append(el('div', 'tk-legend'));
+      }
+      const [title, mainWrap, otherWrap, legend] = box.children;
+      title.textContent = 'Timeline · ' + C.measureName(state.measure, state.noCache, state.family) + ' by ' + dimName(state.dim) + ' · drag across it to zoom';
+      ui.colors = {main: C.colorMap(a.series), other: null};
+      const peakOf = answer => C.stack(answer.series, state.measure, state.noCache).max, top = b ? Math.max(peakOf(a), peakOf(b)) : 0;
+      mainWrap.firstChild.textContent = b ? 'This window: ' + C.fmtClock(a.window.from) + ' → ' + C.fmtClock(a.window.to) : '';
+      ui.geometry.main = drawTimeline(mainWrap.children[1], a, ui.colors.main, top);
+      otherWrap.hidden = !b;
+      if (b) {
+        ui.colors.other = new Map(b.series.map((s, i) => [s.key, ui.colors.main.get(s.key) || C.colorOf(s, a.series.length + i)]));
+        otherWrap.firstChild.textContent = 'Compared: ' + C.fmtClock(b.window.from) + ' → ' + C.fmtClock(b.window.to) + ' · ' + C.fmtMeasure(C.rowValue(b.totals, state.measure, state.noCache, state.family), state.measure);
+        ui.geometry.other = drawTimeline(otherWrap.children[1], b, ui.colors.other, top);
+      }
+      legend.textContent = '';
+      for (const s of a.series) { const item = el('span', 'tk-litem' + (s.tag !== 'value' ? ' tk-special' : '')), dot = el('span', 'tk-dot'); dot.style.background = ui.colors.main.get(s.key); item.append(dot, doc.createTextNode(s.label + (s.tag !== 'value' && s.detail ? ' · ' + s.detail : ''))); item.title = s.detail || s.label; legend.append(item); }
+    }
+    const dimName = id => (C.DIMENSIONS.find(d => d[0] === id) || [id, id])[1].toLowerCase();
+
+    // ---- the breakdown
+    function sortedRows(a) {
+      const value = r => C.rowValue(r, state.measure, state.noCache, state.family);
+      const get = {value, label: r => r.label.toLowerCase(), trips: r => r.trips, tokens: r => r.tokens, cacheRead: r => r.cacheRead, fresh: r => r.fresh,
+        cacheWrite: r => r.cacheWrite, output: r => r.output, reasoning: r => r.reasoning, usd: r => r.usd || 0, sessions: r => r.sessions}[ui.sort.col] || value;
+      return a.rows.slice().sort((p, q) => { const x = get(p), y = get(q); return (x < y ? -1 : x > y ? 1 : 0) * ui.sort.dir; });
+    }
+    function drawBars(canvas, a, rows, colors, other) {
+      const shown = rows.slice(0, 14), width = Math.max(320, canvas.parentElement.clientWidth), rowH = 20, height = shown.length * rowH + 8, ctx = prep(canvas, width, height);
+      const labelW = Math.min(280, Math.round(width * 0.34)), valueW = 74, plot = width - labelW - valueW - 8;
+      const value = r => C.rowValue(r, state.measure, state.noCache, state.family), most = Math.max(1e-9, ...shown.map(value), ...(other ? shown.map(r => value(other.get(r.key) || {tokens: 0, tokensNoCache: 0, trips: 0})) : []));
+      shown.forEach((r, i) => {
+        const y = 4 + i * rowH, v = value(r);
+        ctx.fillStyle = r.tag === 'value' ? INK : '#e9b0a8'; ctx.textAlign = 'right'; ctx.fillText(clip(ctx, r.label + (r.tag !== 'value' && r.detail ? ' · ' + r.detail : ''), labelW - 8), labelW - 4, y + rowH / 2);
+        let x = labelW;
+        const h = other ? rowH - 9 : rowH - 5;
+        if (state.measure === 'tokens') {
+          for (const [id] of C.CLASSES) { if (id === 'cacheRead' && state.noCache) continue; const w = plot * (r[id] || 0) / most; ctx.fillStyle = C.CLASS_COLORS[id]; ctx.fillRect(x, y + 2, w, h); x += w; }
+        } else { ctx.fillStyle = colors.get(r.key) || C.TAG_COLORS[r.tag] || C.PALETTE[i % C.PALETTE.length]; ctx.fillRect(x, y + 2, plot * v / most, h); }
+        if (other) { const o = other.get(r.key); ctx.fillStyle = '#5b6678'; ctx.fillRect(labelW, y + rowH - 6, plot * (o ? value(o) : 0) / most, 3); }
+        ctx.fillStyle = INK; ctx.textAlign = 'left'; ctx.fillText(C.fmtMeasure(v, state.measure), labelW + plot + 6, y + rowH / 2);
+      });
+      canvas.setAttribute('aria-label', 'Breakdown by ' + dimName(state.dim) + ': ' + shown.length + ' bars');
+    }
+    function paintBreakdown() {
+      const a = slots.main.answer, b = state.compare ? slots.other.answer : null, box = root.breakdown; box.textContent = '';
+      if (!a) return;
+      const rows = sortedRows(a), other = b ? new Map(b.rows.map(r => [r.key, r])) : null, total = a.totals;
+      box.append(el('h2', 'tk-h', 'By ' + dimName(a.groupBy[0]) + ' · ' + C.fmtInt(a.rows.length) + ' rows' + (a.rowsFolded ? ' (' + C.fmtInt(a.rowsFolded) + ' folded into other)' : '') + ' · click a row to look inside it'));
+      if (a.unavailable?.length) box.append(el('div', 'tk-warn', 'Not available on this ledger: ' + a.unavailable.join(', ') + ' (' + (a.linesNote || 'no line labels') + ').'));
+      const wrap = el('div', 'tk-chart'), canvas = el('canvas', 'tk-canvas'); canvas.dataset.chart = 'bars'; wrap.append(canvas); box.append(wrap);
+      if (state.measure === 'tokens') { const key = el('div', 'tk-legend'); for (const [id, name] of C.CLASSES) { if (id === 'cacheRead' && state.noCache) continue; const item = el('span', 'tk-litem'), dot = el('span', 'tk-dot'); dot.style.background = C.CLASS_COLORS[id]; item.append(dot, doc.createTextNode(name)); key.append(item); } box.append(key); }
+      drawBars(canvas, a, rows, ui.colors?.main || new Map(), other);
+      const families = Object.keys(total.cost?.families || {}), pieces = a.window.mode === 'pieces';
+      const cols = [['label', C.DIMENSIONS.find(d => d[0] === a.groupBy[0])[1]], ['trips', 'Round trips'], ['tokens', 'Tokens'], ['value', 'Share'], ['cacheRead', 'Cache read'], ['fresh', 'Fresh'],
+        ['cacheWrite', 'Cache write'], ['output', 'Output'], ['reasoning', 'Reasoning'], ['sessions', 'Sessions'], ['usd', 'API value'], ...families.map(f => ['f:' + f, C.familyName(f)]),
+        ...(pieces ? [['before', 'Before window']] : []), ...(b ? [['other', 'Compared'], ['delta', 'Δ']] : [])];
+      const scroller = el('div', 'tk-scroll'), table = el('table', 'tk-table'), head = el('tr');
+      for (const [id, label] of cols) {
+        const th = el('th', null, label + (ui.sort.col === id ? (ui.sort.dir < 0 ? ' ▾' : ' ▴') : ''));
+        if (id === 'reasoning') th.title = 'Reasoning tokens reported apart from output. “in output”: these round trips count their thinking inside output (Claude). A + after a figure: some of the row’s round trips do.';
+        if (id === 'usd') th.title = 'API list-price value of the priced round trips: a proxy, not a bill';
+        if (id.startsWith('f:')) th.title = 'Estimated meter points of this subscription; dollars or credits where it has no rate';
+        if (!id.startsWith('f:') && !['before', 'other', 'delta'].includes(id)) { th.classList.add('tk-sortable'); th.addEventListener('click', () => { ui.sort = {col: id, dir: ui.sort.col === id ? -ui.sort.dir : (id === 'label' ? 1 : -1)}; paintBreakdown(); }); }
+        head.append(th);
+      }
+      table.append(head);
+      const whole = C.rowValue(total, state.measure, state.noCache, state.family);
+      const cells = (r, isTotal) => cols.map(([id]) => {
+        if (id === 'label') return null;
+        if (id === 'value') return C.fmtShare(C.rowValue(r, state.measure, state.noCache, state.family), whole);
+        if (id === 'trips' || id === 'sessions') return C.fmtInt(r[id]);
+        if (id === 'usd') return r.usd === null || r.usd === undefined ? '—' : C.fmtUsd(r.usd);
+        if (id === 'reasoning') return r.reasoningInOutput && !r.reasoning ? 'in output' : C.fmtTokens(r.reasoning) + (r.reasoningInOutput ? ' +' : '');
+        if (id === 'before') return r.before ? C.fmtTokens(r.before.tokens) : isTotal ? C.fmtTokens(a.before?.tokens) : '—';
+        if (id === 'other') { const o = isTotal ? b.totals : other.get(r.key); return o ? C.fmtMeasure(C.rowValue(o, state.measure, state.noCache, state.family), state.measure) : '—'; }
+        if (id === 'delta') { const o = isTotal ? b.totals : other.get(r.key), mine = C.rowValue(r, state.measure, state.noCache, state.family), theirs = o ? C.rowValue(o, state.measure, state.noCache, state.family) : 0; return theirs > 0 ? (mine >= theirs ? '+' : '−') + Math.abs(100 * (mine - theirs) / theirs).toFixed(0) + '%' : mine > 0 ? 'new' : '—'; }
+        if (id.startsWith('f:')) { const f = r.cost?.families?.[id.slice(2)]; if (!f) return ''; return f.points !== null && f.points !== undefined ? C.fmtPoints(f.points) : f.usd_without_points !== null && f.usd_without_points !== undefined ? C.fmtUsd(f.usd_without_points) : f.credits_without_points !== null && f.credits_without_points !== undefined ? f.credits_without_points.toFixed(1) + ' cr' : '?'; }
+        return C.fmtTokens(r[id]);
+      });
+      for (const r of rows) {
+        const tr = el('tr', 'tk-row tk-tag-' + r.tag); tr.dataset.key = r.key;
+        const name = el('td', 'tk-name'), dot = el('span', 'tk-dot'); dot.style.background = ui.colors?.main.get(r.key) || C.TAG_COLORS[r.tag] || 'transparent';
+        name.append(dot, el('span', 'tk-rlabel', r.label + (r.grown ? ' ⇧' : '')));
+        if (r.detail) name.append(el('span', 'tk-rdetail', r.detail));
+        name.title = [r.label, r.detail, r.tag === 'missing' ? 'kept as its own row: the ledger cannot place it' : null].filter(Boolean).join(' · ');
+        tr.append(name);
+        for (const text of cells(r, false).slice(1)) tr.append(el('td', 'tk-num', text));
+        if (r.tag !== 'other') { tr.classList.add('tk-click'); tr.addEventListener('click', () => drill(r)); }
+        table.append(tr);
+      }
+      const sum = el('tr', 'tk-total'); sum.append(el('td', 'tk-name', 'Total of this selection'));
+      for (const text of cells(total, true).slice(1)) sum.append(el('td', 'tk-num', text));
+      table.append(sum); scroller.append(table); box.append(scroller);
+      if (a.pivot) box.append(pivotTable(a));
+    }
+    function pivotTable(a) {
+      const p = a.pivot, scroller = el('div', 'tk-scroll'), table = el('table', 'tk-table tk-pivot'), head = el('tr'), cell = new Map(p.cells.map(c => [c.row + '\u0000' + c.column, c]));
+      const value = c => (!c ? 0 : state.measure === 'trips' ? c.trips : state.measure === 'usd' ? (c.usd || 0) : state.noCache ? c.tokensNoCache : c.tokens), measure = state.measure === 'points' ? 'tokens' : state.measure;
+      const most = Math.max(1e-9, ...p.cells.map(value));
+      head.append(el('th', null, dimName(a.groupBy[0]) + ' × ' + dimName(p.dimension) + (state.measure === 'points' ? ' (tokens)' : '')));
+      for (const c of p.columns) { const th = el('th', c.tag !== 'value' ? 'tk-special' : null, c.label); th.title = c.detail || c.label; head.append(th); }
+      table.append(head);
+      for (const r of sortedRows(a)) {
+        const tr = el('tr', 'tk-tag-' + r.tag); tr.append(el('td', 'tk-name', r.label + (r.tag !== 'value' && r.detail ? ' · ' + r.detail : '')));
+        for (const c of p.columns) { const v = value(cell.get(r.key + '\u0000' + c.key)), td = el('td', 'tk-num', v ? C.fmtMeasure(v, measure) : ''); td.style.background = v ? 'rgba(90,169,255,' + (0.06 + 0.5 * v / most).toFixed(3) + ')' : ''; tr.append(td); }
+        table.append(tr);
+      }
+      scroller.append(table);
+      const wrap = el('div'); wrap.append(el('h2', 'tk-h', 'Pivot · ' + dimName(a.groupBy[0]) + ' by ' + dimName(p.dimension) + (p.folded ? ' · ' + p.folded + ' more columns not shown' : '')), scroller);
+      return wrap;
+    }
+
+    // ---- one program's lines
+    function laneBars(lane, t0, t1) {
+      const bars = [];
+      for (const part of lane.components) {
+        if (part.component !== null) bars.push({a: part.first, z: part.last, part, label: part.component});
+        else for (const m of part.members) if (!m.parent || !part.members.some(x => x.id === m.parent)) bars.push({a: m.first, z: m.last, part, member: m, label: m.title, kids: part.members.filter(x => x.parent === m.id)});
+      }
+      const tracks = [], shown = bars.filter(b => b.z >= t0 && b.a < t1).sort((p, q) => p.a - q.a);
+      for (const bar of shown) { let k = tracks.findIndex(end => end <= bar.a); if (k < 0) { k = tracks.length; tracks.push(0); } tracks[k] = bar.z; bar.track = k; }
+      return {bars: shown, tracks: Math.max(1, tracks.length), hidden: bars.length - shown.length};
+    }
+    function drawLanes(canvas, a) {
+      const geo = ui.geometry.main, lines = a.lines, width = geo.width, m = geo.m, t0 = geo.t0, t1 = t0 + geo.n * geo.size, trackH = 15, labelW = m.l + 96;
+      const plan = lines.lanes.map(lane => ({lane, ...laneBars(lane, t0, t1)})), height = plan.reduce((h, p) => h + p.tracks * trackH + 9, 6) + 18, ctx = prep(canvas, width, height);
+      const plot = width - labelW - m.r, x = t => labelW + Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) * plot, hits = [];
+      let y = 4;
+      for (const p of plan) {
+        const h = p.tracks * trackH + 5;
+        ctx.fillStyle = 'rgba(255,255,255,0.025)'; ctx.fillRect(0, y, width, h);
+        ctx.fillStyle = p.lane.tag === 'value' ? INK : (C.TAG_COLORS[p.lane.tag] === C.TAG_COLORS.missing ? '#e9b0a8' : '#aeb9c9'); ctx.textAlign = 'left'; ctx.font = FONT;
+        ctx.fillText(clip(ctx, p.lane.label, labelW - 62), 4, y + 9); ctx.fillStyle = DIM; ctx.textAlign = 'right'; ctx.fillText(C.fmtTokens(p.lane.tokens), labelW - 6, y + 9);
+        hits.push({x: 0, y, w: labelW, h, lane: p.lane});
+        for (const bar of p.bars) {
+          const x0 = x(bar.a), x1 = Math.max(x0 + 2.5, x(bar.z)), by = y + 2 + bar.track * trackH, color = C.KIND_COLORS[bar.part.kind] || C.KIND_COLORS.other;
+          ctx.globalAlpha = bar.member ? 0.55 : 0.34; ctx.fillStyle = color; ctx.fillRect(x0, by, x1 - x0, trackH - 3); ctx.globalAlpha = 1;
+          if (!bar.member && bar.part.spark.length) {             // tokens per bucket inside the component's bar
+            const most = Math.max(...bar.part.spark.map(s => s[1])); ctx.fillStyle = color;
+            for (const [bucket, tokens] of bar.part.spark) { const sh = Math.max(1, (trackH - 3) * tokens / most); ctx.fillRect(labelW + bucket * plot / geo.n, by + trackH - 3 - sh, Math.max(1, plot / geo.n - 0.5), sh); }
+          }
+          for (const kid of bar.kids || []) { ctx.fillStyle = C.KIND_COLORS.helper; ctx.fillRect(x(kid.first), by + trackH - 7, Math.max(2, x(kid.last) - x(kid.first)), 3); }
+          if (bar.a < t0) { ctx.fillStyle = INK; ctx.textAlign = 'left'; ctx.fillText('‹', x0 + 1, by + 6); }
+          if (x1 - x0 > 46) { ctx.fillStyle = '#eef3fa'; ctx.textAlign = 'left'; ctx.font = '11px system-ui, sans-serif'; ctx.fillText(clip(ctx, bar.label, x1 - x0 - 10), x0 + (bar.a < t0 ? 9 : 4), by + 6.5); ctx.font = FONT; }
+          hits.push({x: x0, y: by, w: x1 - x0, h: trackH - 3, bar, lane: p.lane});
+        }
+        y += h + 4;
+      }
+      ctx.fillStyle = DIM; ctx.textAlign = 'center';
+      for (const tick of C.timeTicks(t0, t1, Math.max(3, Math.floor(plot / 110)))) ctx.fillText(tick.label, Math.min(width - 20, Math.max(labelW + 14, x(tick.at))), height - 9);
+      ui.hits.lanes = hits;
+      canvas.setAttribute('aria-label', 'Lines of ' + lines.label + ': ' + lines.lanes.length + ' lanes');
+    }
+    function laneTip(hit) {
+      const box = el('div'), lane = hit.lane, bar = hit.bar;
+      if (!bar) {
+        box.append(el('div', 'tk-tiphead', lane.label + ' · ' + C.fmtTokens(lane.tokens) + ' · ' + C.fmtInt(lane.sessions) + ' sessions'), el('div', 'tk-dim', C.fmtClock(lane.first) + ' → ' + C.fmtClock(lane.last)));
+        for (const basis of lane.basis) box.append(el('div', 'tk-tiprow tk-dim', 'placed by: ' + basis));
+        return box;
+      }
+      const part = bar.part, m = bar.member;
+      box.append(el('div', 'tk-tiphead', (m ? m.title : part.component) + ' · ' + part.kind));
+      if (m) box.append(el('div', 'tk-tiprow', C.fmtClock(m.first) + ' → ' + C.fmtClock(m.last) + ' · ' + C.fmtInt(m.trips) + ' round trips · ' + C.fmtTokens(m.tokens)), el('div', 'tk-dim', [m.id, m.role, m.model].filter(Boolean).join(' · ') + ' · unnamed work, drawn session by session' + (bar.kids?.length ? ' · ' + bar.kids.length + ' helper' + (bar.kids.length === 1 ? '' : 's') + ' inside' : '')));
+      else {
+        const find = id => part.members.find(x => x.id === id)?.title || id, cost = part.window.cost?.total || {};
+        box.append(el('div', 'tk-tiprow', C.fmtClock(part.first) + ' → ' + C.fmtClock(part.last) + ' · ' + C.fmtInt(part.sessions) + ' sessions · ' + C.fmtInt(part.trips) + ' round trips · ' + C.fmtTokens(part.tokens)),
+          el('div', 'tk-tiprow tk-dim', 'starts: ' + find(part.startSession)), el('div', 'tk-tiprow tk-dim', 'ends: ' + find(part.endSession)),
+          el('div', 'tk-tiprow', 'in this window: ' + C.fmtInt(part.window.trips) + ' round trips · ' + C.fmtTokens(part.window.tokens) + (cost.points !== null && cost.points !== undefined ? ' · ' + C.fmtPoints(cost.points) : cost.usd_without_points ? ' · ' + C.fmtUsd(cost.usd_without_points) : '')));
+      }
+      box.append(el('div', 'tk-dim', 'line: ' + lane.label));
+      return box;
+    }
+    function paintLines() {
+      const a = slots.main.answer, box = root.lines; box.textContent = '';
+      const lines = a?.lines; box.hidden = !lines;
+      if (!lines) return;
+      box.append(el('h2', 'tk-h', 'Lines of ' + (lines.label || lines.program) + ' · each bar a component from its first round trip to its last, on the timeline’s own axis'));
+      if (!lines.available) { box.append(el('div', 'tk-warn', 'Lines are not shown: ' + lines.note + '.')); return; }
+      const wrap = el('div', 'tk-chart'), canvas = el('canvas', 'tk-canvas'); canvas.dataset.chart = 'lanes'; wrap.append(canvas); box.append(wrap);
+      drawLanes(canvas, a);
+      canvas.addEventListener('pointermove', event => { const r = canvas.getBoundingClientRect(), px = event.clientX - r.left, py = event.clientY - r.top; const hit = ui.hits.lanes.slice().reverse().find(h => px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h); if (hit) showTip(laneTip(hit), event); else hideTip(); });
+      canvas.addEventListener('pointerleave', hideTip);
+      const kinds = [...new Set(lines.lanes.flatMap(l => l.components.map(c => c.kind)))], key = el('div', 'tk-legend');
+      for (const kind of kinds) { const item = el('span', 'tk-litem'), dot = el('span', 'tk-dot'); dot.style.background = C.KIND_COLORS[kind] || C.KIND_COLORS.other; item.append(dot, doc.createTextNode(kind)); key.append(item); }
+      box.append(key);
+      const p = lines.placed, cover = el('div', 'tk-cover');
+      cover.textContent = (p.share === null ? 'No worker tokens to place' : C.fmtShare(p.tokens, p.workers) + ' of this program’s worker tokens are in a line (' + C.fmtTokens(p.tokens) + ' of ' + C.fmtTokens(p.workers) + ')')
+        + ' · program-wide (Conductor, pre-pass base): ' + C.fmtTokens(p.whole) + ' · unplaced: ' + C.fmtTokens(p.unplaced) + ' · whole life, rules ' + lines.rules + '.';
+      box.append(cover);
+      const basis = el('details', 'tk-basis'); basis.append(el('summary', null, 'How each share was placed'));
+      for (const row of lines.basis.length ? lines.basis : lines.shapes.map(s => ({line_basis: s.program_shape + ' program: one line', sessions: s.sessions, tokens: s.tokens, share: s.share}))) basis.append(el('div', 'tk-tiprow', row.line_basis + ' · ' + C.fmtInt(row.sessions) + ' sessions · ' + C.fmtTokens(row.tokens) + ' · ' + (100 * row.share).toFixed(1) + '%'));
+      box.append(basis);
+    }
+
+    // ---- histograms
+    function drawHist(canvas, stacks, edges, title, unit) {
+      const width = Math.max(260, Math.min(420, canvas.parentElement.clientWidth)), height = 150, ctx = prep(canvas, width, height), m = {l: 40, r: 6, t: 18, b: 20};
+      const bins = [...new Set(stacks.flatMap(s => s.bins.map(b => b[0])))].sort((p, q) => p - q), totals = new Map();
+      for (const s of stacks) for (const [bin, count] of s.bins) totals.set(bin, (totals.get(bin) || 0) + count);
+      const most = Math.max(1, ...totals.values()), bw = (width - m.l - m.r) / Math.max(1, bins.length), ph = height - m.t - m.b, base = new Map();
+      ctx.fillStyle = INK; ctx.textAlign = 'left'; ctx.fillText(title, 2, 8);
+      ctx.fillStyle = DIM; ctx.textAlign = 'right'; ctx.fillText(C.fmtInt(most), m.l - 4, m.t + 4); ctx.fillText('0', m.l - 4, m.t + ph);
+      stacks.forEach((s, k) => {
+        ctx.fillStyle = C.KIND_COLORS[s.key] || C.PALETTE[k % C.PALETTE.length];
+        for (const [bin, count] of s.bins) { const i = bins.indexOf(bin), b0 = base.get(bin) || 0, h = ph * count / most; ctx.fillRect(m.l + i * bw + 1, m.t + ph - ph * b0 / most - h, Math.max(1, bw - 2), h); base.set(bin, b0 + count); }
+      });
+      ctx.fillStyle = DIM; ctx.textAlign = 'center';
+      const name = bin => (bin < 0 ? 'none' : bin === 0 ? '<' + C.fmtTokens(edges[0]) : bin >= edges.length ? '≥' + C.fmtTokens(edges[edges.length - 1]) : C.fmtTokens(edges[bin - 1]));
+      const every = Math.max(1, Math.ceil(bins.length / Math.floor((width - m.l) / 46)));
+      bins.forEach((bin, i) => { if (i % every === 0) ctx.fillText(name(bin), m.l + (i + 0.5) * bw, height - 9); });
+      canvas.setAttribute('aria-label', title + ' (' + unit + '): ' + bins.length + ' bins');
+    }
+    function paintHist() {
+      const a = slots.main.answer, box = root.hist; box.textContent = ''; box.hidden = !(state.hist && a?.hist);
+      if (box.hidden) return;
+      const h = a.hist, head = el('h2', 'tk-h', 'Histograms · stacked by '), pick = el('select', 'tk-select');
+      for (const [id, label] of [['kind', 'kind of work'], ['model', 'model'], ['none', 'nothing']]) { const o = el('option', null, label); o.value = id; pick.append(o); }
+      pick.value = state.histBy; pick.addEventListener('change', () => set({histBy: pick.value})); head.append(pick); box.append(head);
+      const grid = el('div', 'tk-histgrid');
+      for (const [stacks, edges, title, unit] of [[h.tokensPerTrip, h.edges, 'Round trips by tokens', 'round trips'], [h.contextPerTrip, h.edges, 'Round trips by context carried', 'round trips'], [h.tokensPerSession, h.sessionEdges, 'Sessions by tokens in this view', 'sessions']]) {
+        const wrap = el('div', 'tk-chart'), canvas = el('canvas', 'tk-canvas'); canvas.dataset.chart = 'hist'; wrap.append(canvas); grid.append(wrap); box.append(grid); drawHist(canvas, stacks, edges, title, unit);
+      }
+      if (!h.callFiltersApplied) box.append(el('div', 'tk-dim', 'The histograms count the selected sessions’ round trips; a filter on a call’s own column (model, level, account, phase, leg, hour, provider, subscription) is not applied to them.'));
+    }
+    function paintAbout() {
+      const a = slots.main.answer, box = root.about; box.textContent = '';
+      if (!a) return;
+      const fold = el('details', 'tk-aboutfold'); fold.open = !!state.about; fold.addEventListener('toggle', () => { state.about = fold.open; save(); });
+      fold.append(el('summary', null, 'About this view: what it counts, and what the ledger cannot say'));
+      for (const line of C.caption(a, state)) fold.append(el('div', 'tk-caption', line));
+      const list = el('ul'); for (const line of C.honesty(a)) list.append(el('li', null, line)); fold.append(list); box.append(fold);
+    }
+
+    // ---- snapshots: files only
+    const download = options.download || ((name, blob) => { const link = el('a'); link.href = win.URL.createObjectURL(blob); link.download = name; doc.body.append(link); link.click(); link.remove(); win.setTimeout(() => win.URL.revokeObjectURL(link.href), 4000); });
+    function files_(kind) {
+      const a = slots.main.answer; if (!a) return null;
+      const stem = C.fileStem(a, state);
+      if (kind === 'json') return download(stem + '.json', new win.Blob([JSON.stringify({caption: C.caption(a, state), request: C.buildRequest(state, {from: a.window.from, to: a.window.to}), answer: a,
+        compared: state.compare && slots.other.answer ? slots.other.answer : null}, null, 1)], {type: 'application/json'}));
+      const text = kind === 'breakdown' ? C.csvBreakdown(a, state) : C.csvTimeline(a, state);
+      return download(stem + (kind === 'breakdown' ? '_breakdown' : '_timeline') + '.csv', new win.Blob([text], {type: 'text/csv'}));
+    }
+    // The PNG is the canvases on screen, copied as they are, under the caption every view carries.
+    function snapshot() {
+      const a = slots.main.answer; if (!a) return Promise.resolve(null);
+      const canvases = [...host.querySelectorAll('canvas.tk-canvas')].filter(c => c.width && c.offsetParent !== null);
+      const width = Math.max(640, ...canvases.map(c => c.clientWidth)) + 24, lines = [...C.caption(a, state), 'Measure: ' + C.measureName(state.measure, state.noCache, state.family) + ' · split by ' + dimName(state.dim)
+        + ' · ' + C.fmtInt(a.totals.trips) + ' round trips · ' + C.fmtTokens(a.totals.tokens) + ' tokens (' + C.fmtTokens(a.totals.tokensNoCache) + ' without cache reads)'];
+      const legend = a.series.map(s => [ui.colors.main.get(s.key), s.label + (s.tag !== 'value' && s.detail ? ' · ' + s.detail : '')]);
+      const sheet = doc.createElement('canvas'), measure = sheet.getContext('2d'); measure.font = FONT;
+      const rowsOf = () => { let x = 12, rows = 1; for (const [, label] of legend) { const w = measure.measureText(label).width + 26; if (x + w > width - 12) { rows++; x = 12; } x += w; } return rows; };
+      const height = 14 + lines.length * 18 + rowsOf() * 18 + 8 + canvases.reduce((h, c) => h + c.clientHeight + 10, 0) + 8, ctx = prep(sheet, width, height);
+      ctx.fillStyle = BG; ctx.fillRect(0, 0, width, height);
+      let y = 16;
+      lines.forEach((line, i) => { ctx.fillStyle = i ? DIM : INK; ctx.font = i ? FONT : 'bold 13px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillText(clip(ctx, line, width - 24), 12, y); y += 18; });
+      ctx.font = FONT; let x = 12;
+      for (const [color, label] of legend) { const w = ctx.measureText(label).width + 26; if (x + w > width - 12) { y += 18; x = 12; } ctx.fillStyle = color; ctx.fillRect(x, y - 5, 10, 10); ctx.fillStyle = INK; ctx.fillText(label, x + 14, y); x += w; }
+      y += 18;
+      for (const canvas of canvases) { ctx.drawImage(canvas, 12, y, canvas.clientWidth, canvas.clientHeight); y += canvas.clientHeight + 10; }
+      return new Promise(resolve => sheet.toBlob(blob => { if (blob) download(C.fileStem(a, state) + '.png', blob); resolve(blob ? {blob, width, height, canvases: canvases.length} : null); }, 'image/png'));
+    }
+
+    function paint() {
+      paintBar(); paintSel(); paintCtl(); paintStatus(); paintTotals(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); paintAbout();
+      host.dataset.ready = slots.main.answer ? 'true' : 'false';
+    }
+    let resizeTimer = 0;
+    const onResize = () => { win.clearTimeout(resizeTimer); resizeTimer = win.setTimeout(() => { if (slots.main.answer) { paintTimeline(); paintBreakdown(); paintLines(); paintHist(); } }, 120); };
+    win.addEventListener('resize', onResize);
+    // Read again when the page is looked at again and its answer is older than a build: on demand, never a poller.
+    const onShow = () => { if (doc.visibilityState !== 'hidden' && slots.main.answer && !slots.main.pending && now() - slots.main.answer.asOf > STALE_SECONDS && clock() - slots.main.at > 60) load(); };
+    doc.addEventListener('visibilitychange', onShow);
+    paint();
+    const api = {state, slots, ui, load, set, setWindow, drill, snapshot, files: files_, paint, shown: onShow, element: host};
+    if (options.autoload !== false) load();
+    return api;
+  }
+
+  return {mount};
+})();
+globalThis.opcTokens = opcTokens;
+if (typeof module !== 'undefined' && module.exports) module.exports = opcTokens;

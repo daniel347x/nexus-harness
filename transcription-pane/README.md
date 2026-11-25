@@ -4084,6 +4084,46 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
   on fake envelopes; real data and the iPhone are Dan's first try.
 
+### 📊 Tokens: where every subscription's tokens go
+
+**📊 Tokens** in the desktop header (beside Usage), or **📊 Tokens: where they go** at the top of `/m`'s Context view, opens
+a sheet over the whole page; Close or Escape returns to everything as it was. The same pane is a page of its own at
+`/tokens` (↗ own tab). It reads the usage ledger (`usage.sqlite`, `docs/usage-db.md`) and nothing else; it never writes.
+- **Pick a window and programs:** presets (1 h … 30 d, Today, Yesterday, All, each Claude login's week), ‹ ›, zoom out, exact
+  times, or drag across the timeline to zoom (↶ back). A preset ends at the ledger's newest build, shown as *Ledger through
+  ‹time› · N min old*. **All programs · All quick · All full**, or pick programs by title or handle (each with its shape, its
+  tokens in the window and its lifetime total, which is never added to a window). A click on a table row looks inside it: a
+  program becomes the selection split by line, any other row becomes a filter and the split moves one level down.
+- **What it shows:** totals (round trips, tokens by class, sessions, model time, points per subscription); a stacked timeline
+  in 30 s, 1 min, 5 min, 15 min, 1 h, 6 h or day buckets, whose hover names a bucket's series and the sessions with the most
+  tokens (⚑ a round trip over 15 minutes); the breakdown by any of 17 dimensions (program, quick or full, line, kind of work,
+  component, session type, seat role, session, model, thinking level, subscription, provider, account, phase, leg, backend,
+  hour of day) as bars and a sortable table, with a second dimension as a pivot; for one program, its **lines** as swimlanes
+  on the timeline's own axis (a bar per component from its first round trip to its last, coloured by kind, unnamed work
+  session by session) with the share of worker tokens placed in a line; histograms; a second window to compare.
+- **What it does not hide:** *unplaced* (with the reason), *unknown* kind, *no row*, *program-wide*, *several units*,
+  *(unnamed)* and *other* are rows of their own, never folded together; Claude's reasoning reads *in output*; unpriced and
+  unknown-usage round trips are counted beside the totals; a subscription without a meter rate shows dollars or credits,
+  never points; a ledger without line labels (or with other rules than `l1`) shows programs and kinds and says so. Every
+  view, and every snapshot, carries its window, mode (*in the window* or *whole pieces*), bucket and as-of.
+- **Two ways to count:** *in the window* is `oc.sh view --usage`'s own rule (a round trip belongs to the window holding its
+  recorded time, so adjacent windows add up and the totals equal the CLI's); each one is drawn in the bucket of its start.
+  *Whole pieces* adds the earlier round trips of every line the window touched, back to that line's first and never
+  further (work without a line session by session), drawn lighter.
+- **Snapshots are files:** ⤓ PNG (the canvases on screen under the caption), ⤓ CSV (bucket × series), ⤓ table, ⤓ JSON (the
+  request and the answer). There is no saved-view store.
+- **How it works:** `static/tokens.js` (`opcTokens.mount`, host-neutral, canvases) with `tokens-core.js` (requests, words,
+  CSV; Node-tested), `tokens.html`, `tokens.css`, and `tokens-open.js` for the sheet. `POST /api/tokens` (`server.py`
+  `_tokens_route`, `pane_tokens.py` `PaneTokens`, `compute`) takes `{schemaVersion 1, last | from+to, bucket, mode, programs,
+  groupBy, filters, measure, top, lines, hist}` behind the App's origin guard, reads one `mode=ro` snapshot on a worker
+  thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
+  helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
+  (the Programs rows) is another route. A failed read keeps the last good answer with its own as-of; no poller.
+- **Activation and checks:** one guarded pane restart for the route, then a page reload; before it the pane says it needs
+  the restart. `bash scripts/run_tests.sh transcription-pane/tests/test_pane_tokens.py` (a synthetic ledger, never the live
+  one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite tokens-view` (desktop width, a 390 px
+  frame, the sheet), whose answers are `pane_tokens`' own for that ledger.
+
 ### View: images, the lightbox and side by side
 
 A note can show Dan images: standard Markdown image lines with the file's absolute path, a heading per group

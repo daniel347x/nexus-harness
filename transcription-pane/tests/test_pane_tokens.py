@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import math
+import os
 import pathlib
 import sqlite3
 import sys
@@ -600,3 +601,22 @@ def test_the_existing_telemetry_route_is_untouched_and_the_page_is_a_guarded_pag
     assert request(pane, method='GET', path='/tokens', headers=[('Sec-Fetch-Site', 'cross-site')])[0] == 403
     assert {'tokens', 'tokens.html'} <= server.NAVIGATION_PAGES and 'tokens.js' in server.TOKENS_PAGES
     assert isinstance(server._tokens, pane_tokens.PaneTokens) and server._tokens.path is None    # production: the default ledger path
+
+
+# ------------------------------------------------------------------------------------------------ the browser's fixture
+
+FIXTURE = pathlib.Path(__file__).resolve().parent / 'fixtures' / 'tokens' / 'answers.json'
+
+
+def test_the_browser_fixture_is_this_modules_own_answers(ledger, monkeypatch):
+    """tests/tokens-view.html paints these answers: they are pane_tokens' own for the synthetic ledger, never hand-made.
+    OC_WRITE_TOKENS_FIXTURE=1 writes the file again after a deliberate change to the answer."""
+    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+    answers = json.loads(json.dumps({
+        'all': ask(ledger, ALL), 'full': ask(ledger, ALL, programs=[FULL], groupBy=['line'], lines=True),
+        'pieces': ask(ledger, C, mode='pieces'), 'pivot': ask(ledger, ALL, groupBy=['kind', 'family']),
+        'earlier': ask(ledger, (T0 - 3 * H, T0)), 'hist': ask(ledger, ALL, hist='kind')}))
+    if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
+        FIXTURE.parent.mkdir(parents=True, exist_ok=True)
+        FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    assert json.loads(FIXTURE.read_text(encoding='utf-8')) == answers

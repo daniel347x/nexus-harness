@@ -1,0 +1,152 @@
+<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, inert transport</title>
+<link rel="stylesheet" href="../static/tokens.css">
+<style>body{margin:0;background:#11151c}pre{white-space:pre-wrap;color:#ccc}#desk{width:1300px}iframe#phone{border:0;display:block;width:390px;height:760px}</style>
+<div id="desk"></div><iframe id="phone" title="A phone-wide page"></iframe>
+<button id="open" type="button" data-tokens-open aria-pressed="false">📊 Tokens</button>
+<section id="tokens-sheet" hidden><button id="close" type="button" data-tokens-close>Close</button><iframe title="Tokens"></iframe></section>
+<pre id="results">running…</pre>
+<script src="../static/tokens-core.js"></script>
+<script src="../static/tokens.js"></script>
+<script>
+// tokens.js and tokens-core.js are loaded as they are served. The transport is inert: every body is recorded and answered
+// from fixtures/tokens/answers.json, which test_pane_tokens.py proves to be pane_tokens' own answers for its synthetic
+// ledger (23 round trips in three hours; a full program with lines, a quick one, lanes). No server, ledger or provider.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});return !!ok;};
+  const errors=[];window.addEventListener('error',e=>errors.push(e.message));window.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const A=await (await fetch('fixtures/tokens/answers.json')).json();
+  const FULL='[ap:FULLAA]',T0=1800000000,H=3600,NOW=T0+3*H+240;
+  const pick=b=>b.mode==='pieces'?'pieces':b.hist?'hist':Array.isArray(b.programs)?'full':b.groupBy.length===2?'pivot':(b.to!==undefined&&b.to<=T0+1)?'earlier':'all';
+  const good=name=>({status:200,data:{...A[name],servedAt:NOW*1000,cacheHit:false,readSeconds:0.03}});
+  function harness(host,component=opcTokens){
+    const h={asked:[],held:[],hold:false,files:[],host},store=new Map();
+    h.transport=body=>{h.asked.push(body);return h.hold?new Promise(resolve=>h.held.push({body,resolve})):Promise.resolve(good(pick(body)));};
+    h.api=component.mount(h.host,{transport:h.transport,clock:()=>NOW,storage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)},download:(name,blob)=>h.files.push({name,blob})});
+    h.q=sel=>h.host.querySelector(sel);h.all=sel=>[...h.host.querySelectorAll(sel)];h.last=()=>h.asked[h.asked.length-1];
+    h.text=sel=>h.q(sel)?.textContent||'';
+    return h;
+  }
+  const painted=canvas=>{if(!canvas||!canvas.width)return false;const d=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;let n=0;for(let i=3;i<d.length;i+=4)if(d[i]>0&&++n>200)return true;return false;};
+  const point=(canvas,type,x,y)=>{const r=canvas.getBoundingClientRect();canvas.dispatchEvent(new PointerEvent(type,{clientX:r.left+x,clientY:r.top+y,pointerId:1,bubbles:true}));};
+  try{
+    // ================================================================ the desktop-wide host
+    const d=harness(document.getElementById('desk'));await sleep(20);
+    check('the first request is the default view: last 24 h, all programs, by program, tokens',same(d.asked[0],{schemaVersion:1,last:86400,bucket:'auto',mode:'window',programs:'all',groupBy:['program'],measure:'tokens',top:12}));
+    check('the status line says the ledger\'s edge, its age, the window, mode and bucket ['+d.text('.tk-status')+']',/Ledger through .* · 4 min old/.test(d.text('.tk-status'))&&/in the window · 30 s buckets/.test(d.text('.tk-status'))&&d.q('.tk-status').dataset.state==='ok');
+    check('totals: 23 round trips of the window\'s 23, tokens, each class, sessions, points per subscription',d.text('[data-card="trips"] .tk-cvalue')==='23'&&/100% of the window’s 23/.test(d.text('[data-card="trips"]'))&&
+      d.text('[data-card="tokens"] .tk-cvalue')===opcTokensCore.fmtTokens(A.all.totals.tokens)&&d.all('.tk-classbar span').length===5&&/pt/.test(d.text('[data-family="claude"] .tk-cvalue')));
+    check('Claude\'s reasoning reads “in output” beside the others\' own figure ['+d.text('[data-card="reasoning"]')+']',/round trips count thinking in their output/.test(d.text('[data-card="reasoning"]'))&&!/^reasoning0/.test(d.text('[data-card="reasoning"]')));
+    check('a subscription without a rate shows dollars, never points ['+d.text('[data-family="go"]')+']',/^\$/.test(d.text('[data-family="go"] .tk-cvalue'))&&/no points: no rate/.test(d.text('[data-family="go"]')));
+    check('unpriced, unknown usage and the ⚑ long round trip are kept in view ['+d.text('[data-card="flags"]')+']',/1 unpriced/.test(d.text('[data-card="flags"]'))&&/usage unknown/.test(d.text('[data-card="flags"]'))&&/⚑ 1 over 15 min/.test(d.text('[data-card="flags"]')));
+    const tl=d.q('canvas[data-chart="timeline-main"]');
+    check('the timeline is painted, 360 thirty-second buckets wide, with one legend entry per series',painted(tl)&&d.api.ui.geometry.main.n===360&&d.all('.tk-timeline .tk-legend .tk-litem').length===A.all.series.length&&/360 buckets of 30 s/.test(tl.getAttribute('aria-label')));
+    check('the breakdown: bars painted, one table row per program or lane plus the total, lanes as their own rows',painted(d.q('canvas[data-chart="bars"]'))&&d.all('.tk-table tr.tk-row').length===A.all.rows.length&&
+      !!d.q('tr[data-key="lane:unattributed"]')&&!!d.q('tr[data-key="lane:managers"]')&&/Total of this selection/.test(d.text('.tk-total'))&&d.text('.tk-total td:nth-child(2)')==='23');
+    // ---- hover: the bucket's own contributors
+    const geo=d.api.ui.geometry.main,busy=geo.stack.totals.findIndex(v=>v>0);
+    point(tl,'pointermove',geo.m.l+(busy+0.5)*geo.bw,60);
+    check('hovering a bucket names its time, its series and the sessions with the most tokens ['+d.text('.tk-tip').slice(0,90)+']',!d.q('.tk-tip').hidden&&/Most tokens in this bucket/.test(d.text('.tk-tip'))&&d.all('.tk-tip .tk-tiprow').length>=2);
+    point(tl,'pointerleave',0,0);
+    // ---- the window and the programs take one click each
+    d.q('[data-preset="6h"]').click();await sleep(10);
+    check('a preset is one click: last 6 h',d.last().last===21600&&d.q('[data-preset="6h"]').getAttribute('aria-pressed')==='true');
+    d.q('[data-programs="quick"]').click();await sleep(10);
+    check('all quick programs is one click',d.last().programs==='quick'&&d.q('[data-programs="quick"]').getAttribute('aria-pressed')==='true');
+    d.q('[data-programs="full"]').click();await sleep(10);check('all full programs is one click',d.last().programs==='full');
+    d.q('[data-programs="all"]').click();await sleep(10);
+    d.q('.tk-picker > summary').click();await sleep(10);
+    check('the picker lists the window\'s programs with shape, tokens and lifetime ['+d.all('.tk-prow').length+']',d.all('.tk-prow').length===A.all.programs.length&&/full/.test(d.text('.tk-prow[data-program="'+FULL+'"]'))&&/life/.test(d.text('.tk-prow[data-program="'+FULL+'"]')));
+    // ---- one click on a program: its lines
+    d.q('tr[data-key="'+FULL+'"]').click();await sleep(20);
+    check('a click on a program row selects it and splits it by line, with its lines asked for',same(d.last().programs,[FULL])&&same(d.last().groupBy,['line'])&&d.last().lines===true&&!!d.q('.tk-chip[data-program="'+FULL+'"]'));
+    const tags=cls=>d.all('.tk-table tr.'+cls+' .tk-rlabel').map(n=>n.textContent);
+    check('program-wide, several units and unplaced are their own rows, never folded ['+tags('tk-tag-whole')+'|'+tags('tk-tag-several')+'|'+tags('tk-tag-missing')+']',
+      same(tags('tk-tag-whole'),['program-wide'])&&same(tags('tk-tag-several'),['several units'])&&tags('tk-tag-missing').includes('unplaced')&&!d.q('.tk-table tr.tk-tag-other')&&/no unit named/.test(d.text('.tk-table')));
+    const lanes=d.q('canvas[data-chart="lanes"]'),hits=d.api.ui.hits.lanes;
+    check('the lines are drawn as swimlanes on the timeline\'s axis: five lanes, a bar per component',painted(lanes)&&hits.filter(h=>!h.bar).length===5&&hits.filter(h=>h.bar).length>=5&&lanes.clientWidth===tl.clientWidth);
+    check('the coverage line says how much is placed, program-wide and unplaced ['+d.text('.tk-cover')+']',/% of this program’s worker tokens are in a line/.test(d.text('.tk-cover'))&&/program-wide \(Conductor, pre-pass base\)/.test(d.text('.tk-cover'))&&/unplaced:/.test(d.text('.tk-cover'))&&/rules l1/.test(d.text('.tk-cover')));
+    const leg=hits.find(h=>h.bar&&h.bar.part.component==='Leg 1');point(lanes,'pointermove',leg.x+Math.min(4,leg.w/2),leg.y+4);
+    check('hovering a component gives its start and end session, times, sessions, round trips and the window\'s share ['+d.text('.tk-tip').slice(0,60)+']',/Leg 1 · implementation/.test(d.text('.tk-tip'))&&/starts: /.test(d.text('.tk-tip'))&&/ends: /.test(d.text('.tk-tip'))&&/in this window: /.test(d.text('.tk-tip')));
+    const unnamed=hits.find(h=>h.bar&&h.bar.member);point(lanes,'pointermove',unnamed.x+2,unnamed.y+4);
+    check('unnamed work is drawn session by session',/unnamed work, drawn session by session/.test(d.text('.tk-tip')));
+    point(lanes,'pointerleave',0,0);
+    d.all('.tk-table tr.tk-row').find(r=>r.querySelector('.tk-rlabel').textContent==='U21').click();await sleep(10);
+    check('a click on a line filters to it and splits by component',same(d.last().groupBy,['component'])&&d.last().filters.line.length===1&&/U21/.test(d.text('.tk-chip.tk-filter')));
+    d.all('.tk-sel .tk-chip').find(b=>b.textContent==='clear').click();await sleep(10);
+    check('clear returns to all programs, no filters, by program',d.last().programs==='all'&&!d.last().filters&&same(d.last().groupBy,['program']));
+    // ---- measure, cache reads, mode
+    d.q('.tk-ctl .tk-check input').click();await sleep(10);
+    check('without cache reads is one switch',d.last().measure==='tokens_nocache'&&/without cache reads/.test(d.text('.tk-timeline .tk-h')));
+    d.q('.tk-ctl .tk-check input').click();await sleep(10);
+    d.q('[data-measure="points"]').click();await sleep(10);
+    check('points are asked for one subscription at a time',d.last().measure==='points:claude'&&/Claude points \(estimate\)/.test(d.text('.tk-timeline .tk-h')));
+    d.q('[data-measure="tokens"]').click();await sleep(10);
+    d.q('[data-mode="pieces"]').click();await sleep(10);
+    check('whole pieces is one click and says what came before the window ['+d.text('[data-card="trips"]')+']',d.last().mode==='pieces'&&/whole pieces: \d+ before the window/.test(d.text('[data-card="trips"]'))&&/whole pieces/.test(d.text('.tk-status')));
+    d.q('.tk-aboutfold > summary').click();await sleep(10);
+    check('About this view states the rule in plain words',/never a whole program/.test(d.text('.tk-about'))&&/filed whole in the bucket holding its start/.test(d.text('.tk-about'))&&/Points are estimates/.test(d.text('.tk-about'))&&/Ledger through/.test(d.text('.tk-about')));
+    d.q('[data-mode="window"]').click();await sleep(10);
+    check('About says Claude\'s thinking is in its output and what is unpriced',/Claude counts its thinking inside its output/.test(d.text('.tk-about'))&&/neither an API price nor GLM credits/.test(d.text('.tk-about')));
+    // ---- dragging across the timeline zooms; back returns
+    const g=d.api.ui.geometry.main,c=d.q('canvas[data-chart="timeline-main"]');
+    point(c,'pointerdown',g.m.l+10*g.bw,80);point(c,'pointermove',g.m.l+40*g.bw,80);point(c,'pointerup',g.m.l+40*g.bw,80);await sleep(10);
+    check('dragging across the timeline asks for exactly that range, on the bucket grid',d.last().from===g.t0+10*g.size&&d.last().to===g.t0+40*g.size&&d.last().last===undefined&&d.api.state.preset==='custom');
+    d.all('.tk-bar .tk-chip').find(b=>b.textContent==='↶ back').click();await sleep(10);
+    check('back returns to the window before the zoom',d.last().last===21600&&d.api.state.preset==='6h');
+    // ---- a late answer never replaces a newer one; a failed read keeps the last good one
+    d.hold=true;d.q('[data-preset="1h"]').click();d.q('[data-preset="7d"]').click();await sleep(10);
+    d.held[1].resolve(good('all'));await sleep(10);d.held[0].resolve(good('earlier'));await sleep(10);
+    check('an older request\'s late answer never replaces the newer one',d.api.slots.main.answer.window.from===A.all.window.from&&d.api.state.preset==='7d');
+    d.q('[data-preset="24h"]').click();await sleep(10);d.held[2].resolve({status:502,data:{schemaVersion:1,status:'error',error:'cannot read the usage ledger: database is locked'}});await sleep(10);
+    check('a failed read keeps the last good answer and says so ['+d.text('.tk-status').slice(-110)+']',/⚠ No new reading: cannot read the usage ledger: database is locked\. Still showing the one from/.test(d.text('.tk-status'))&&d.text('[data-card="trips"] .tk-cvalue')==='23'&&d.q('.tk-status').dataset.state==='error');
+    d.q('.tk-refresh').click();await sleep(10);d.held[3].resolve({status:404,data:{error:'not found'}});await sleep(10);
+    check('a server without the route says it needs one restart',/Tokens needs the pane server restarted once/.test(d.text('.tk-status')));
+    d.hold=false;d.q('.tk-refresh').click();await sleep(10);
+    check('the next good read clears the warning',d.q('.tk-status').dataset.state==='ok');
+    // ---- a second window, a pivot, histograms
+    await d.api.set({compare:'previous'});await sleep(20);
+    const cmp=d.asked[d.asked.length-1];
+    check('compare reads the period just before, at the same bucket, and shows both',cmp.from===T0-3*H&&cmp.to===T0&&cmp.bucket===30&&!d.q('.tk-chart[data-slot="other"]').hidden&&painted(d.q('canvas[data-chart="timeline-other"]'))&&
+      d.all('.tk-table th').some(th=>th.textContent==='Compared')&&d.all('.tk-table th').some(th=>th.textContent==='Δ')&&/vs/.test(d.text('[data-card="tokens"]')));
+    await d.api.set({compare:'',dim:'kind',dim2:'family'});await sleep(10);
+    check('two dimensions make a pivot whose columns are subscriptions',same(d.last().groupBy,['kind','family'])&&!!d.q('.tk-pivot')&&d.all('.tk-pivot th').some(th=>th.textContent==='Claude')&&d.all('.tk-pivot tr').length===A.pivot.rows.length+1&&d.q('.tk-chart[data-slot="other"]').hidden);
+    await d.api.set({dim:'program',dim2:'',hist:true});await sleep(10);
+    check('histograms: round trips by tokens and by context, sessions by tokens',d.last().hist==='kind'&&d.all('canvas[data-chart="hist"]').length===3&&d.all('canvas[data-chart="hist"]').every(painted));
+    // ---- snapshots are files: the canvases on screen, and the numbers
+    const shot=await d.api.snapshot();
+    check('the PNG is made from the canvases on screen ['+(shot&&shot.canvases)+' canvases, '+(shot&&shot.blob.size)+' bytes]',!!shot&&shot.blob.type==='image/png'&&shot.blob.size>3000&&shot.canvases===5&&/^tokens_20270115T0800Z_20270115T1100Z_all-programs\.png$/.test(d.files[d.files.length-1].name));
+    d.api.files('timeline');const csv=await d.files[d.files.length-1].blob.text();
+    check('the timeline CSV carries the caption, then one line per bucket ['+d.files[d.files.length-1].name+']',/_timeline\.csv$/.test(d.files[d.files.length-1].name)&&csv.startsWith('# Tokens · all programs\n')&&/# Ledger through 01-15 11:00Z/.test(csv)&&csv.trim().split('\n').length===5+360&&/bucket_start,bucket_start_utc,in_window/.test(csv));
+    d.api.files('breakdown');const table=await d.files[d.files.length-1].blob.text();
+    check('the table CSV has every row and the total',/_breakdown\.csv$/.test(d.files[d.files.length-1].name)&&table.trim().split('\n').length===3+1+A.hist.rows.length+1&&/TOTAL,,total,23,/.test(table));
+    d.api.files('json');const saved=JSON.parse(await d.files[d.files.length-1].blob.text());
+    check('the JSON holds the caption, the request and the whole answer',saved.caption.length===3&&saved.request.from===T0&&saved.answer.totals.trips===23&&saved.answer.asOf===T0+3*H);
+    check('the choices are remembered for the next opening',JSON.parse(d.api.state&&JSON.stringify(d.api.state)).preset==='24h'&&d.api.state.hist===true);
+    // ================================================================ the phone-wide host
+    const frame=document.getElementById('phone');
+    await new Promise(r=>{frame.onload=r;frame.srcdoc='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
+    const pw=frame.contentWindow,pd=pw.document;
+    const p=harness(pd.getElementById('tokens'),pw.opcTokens);await sleep(20);
+    const within=n=>n.getBoundingClientRect().right<=391;
+    check('at 390 px nothing runs off the side: the page, every group and every canvas stay within it ['+pd.documentElement.scrollWidth+']',pd.documentElement.scrollWidth<=390&&p.all('.tk-bar, .tk-sel, .tk-ctl, .tk-totals, canvas.tk-canvas, .tk-scroll').every(within));
+    check('at 390 px the table scrolls inside its own box and its cells are never broken a letter at a time',p.q('.tk-scroll').scrollWidth>p.q('.tk-scroll').clientWidth&&p.all('.tk-table td').every(td=>pw.getComputedStyle(td).whiteSpace==='nowrap'&&td.getBoundingClientRect().width>=30));
+    check('at 390 px the timeline is painted and the totals read',painted(p.q('canvas[data-chart="timeline-main"]'))&&p.text('[data-card="trips"] .tk-cvalue')==='23'&&p.api.ui.geometry.main.width<=390);
+    // ================================================================ the way in
+    await new Promise(r=>{const s=document.createElement('script');s.src='../static/tokens-open.js';s.onload=r;document.body.append(s);});
+    const sheet=document.getElementById('tokens-sheet'),open=document.getElementById('open');
+    open.click();
+    check('the button opens the sheet and loads the page once, embedded',!sheet.hidden&&sheet.querySelector('iframe').getAttribute('src')==='/tokens.html?embedded=1'&&open.getAttribute('aria-pressed')==='true');
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    check('Escape closes it',sheet.hidden&&open.getAttribute('aria-pressed')==='false');
+    open.click();document.getElementById('close').click();check('Close closes it',sheet.hidden);
+    const text=async path=>await (await fetch(path)).text(),desk=await text('../static/index.html'),phone=await text('../static/m.html'),page=await text('../static/tokens.html');
+    check('the desktop page carries the 📊 Tokens button, the sheet and its script',/id="tokens-open"[^>]*data-tokens-open/.test(desk)&&/id="tokens-sheet"/.test(desk)&&/src="tokens-open\.js"/.test(desk)&&/href="tokens-open\.css"/.test(desk));
+    check('/m carries the button in its Context view, the sheet and its script',/id="m-context"[\s\S]{0,400}data-tokens-open/.test(phone)&&/id="tokens-sheet"/.test(phone)&&/src="\/tokens-open\.js"/.test(phone));
+    check('the page itself loads the core, the component and mounts it',/src="\/tokens-core\.js"/.test(page)&&/src="\/tokens\.js"/.test(page)&&/opcTokens\.mount/.test(page)&&/href="\/tokens\.css"/.test(page));
+  }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
+  check('no page error ['+errors.join('; ')+']',!errors.length);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

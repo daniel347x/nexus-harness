@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>📊 Tokens · where they go</title>
+  <link rel="stylesheet" href="/tokens.css">
+</head>
+<body>
+  <!-- 📊 Tokens (tokens.js mounts it; tokens-core.js holds its words and arithmetic): the usage ledger read-only through
+       POST /api/tokens. A page of its own (/tokens); the desktop shows it in a sheet (📊 Tokens), /m from its Context view. -->
+  <header id="tk-top">
+    <h1>📊 Tokens <span class="tk-dim">where they go</span></h1>
+    <a id="tk-own" href="/tokens" target="_blank" rel="noopener" title="Open this pane in a tab of its own">↗ own tab</a>
+  </header>
+  <main id="tokens"></main>
+  <script src="/tokens-core.js"></script>
+  <script src="/tokens.js"></script>
+  <script>
+    'use strict';
+    // ?embedded=1: a host's sheet already shows the title and Close.
+    if (new URLSearchParams(location.search).get('embedded') === '1') document.documentElement.dataset.embedded = 'true';
+    else document.getElementById('tk-own').hidden = true;
+    globalThis.opcTokensView = opcTokens.mount(document.getElementById('tokens'));
+  </script>
+</body>
+</html>
