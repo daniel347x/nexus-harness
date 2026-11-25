@@ -42,6 +42,7 @@ import zlib
 # import caches beside source files (also when launched outside the test env).
 sys.dont_write_bytecode = True
 
+import history_capture_units
 import oc_client
 import oc_history_settings
 from oc_claude_view import queued_message
@@ -3323,10 +3324,12 @@ def parser():
     restore.add_argument('--to', required=True)
     native = verbs.add_parser('restore', help='restore a full original as a live conversation with its native ids')
     native.add_argument('key', type=_restore_key, metavar='KEY')
-    verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
+    verbs.add_parser('status', help='counts, sizes, last runs, capture timer and settings problems; no source reads')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
     verbs.add_parser('capture', help='copy every conversation changed since its last capture, open ones included '
                                      '(the 15-minute timer; no images, seals or trimming)')
+    install = verbs.add_parser('install-capture', help='install and enable the 15-minute capture system timer')
+    install.add_argument('--dry-run', action='store_true', help='compare unit files without installing or enabling')
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
     trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
@@ -3342,11 +3345,18 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History dispatch with sweep and capture stdout projected through bounded sweep_summary/capture_summary; full-result exit truth and other verbs stay unchanged. capture runs under History's run lock and a busy lock is an expected skip (exit 0); a sweep or prune that outwaits it exits 1 and is run again. One settings loader and trim plan/executor; writing verbs seed missing History from backups. Existing diagnostic and permanent receipt owners remain separate with no end-of-command rotator.,
+#   comment=History dispatch: install-capture manages the system timer without opening History; status reports the timer separately from the last capture. Sweep and capture print bounded summaries and retain full-result exit truth. Capture skips a busy run lock (exit 0); a sweep or prune that outwaits it exits 1. Writing verbs seed missing History from backups; the existing receipt owners stay separate.,
 # ]
 def main(argv=None):
-    """Dispatch History; only sweep's and capture's printed acknowledgements are projected."""
-    args, settings = parser().parse_args(argv), oc_history_settings.load()
+    """Dispatch History and its timer; project the sweep and capture acknowledgements."""
+    args = parser().parse_args(argv)
+    if args.verb == 'install-capture':
+        try:
+            return history_capture_units.install_capture_units(dry_run=args.dry_run)
+        except (OSError, RuntimeError) as error:
+            print(f'oc.sh history install-capture: {error}', file=sys.stderr)
+            return 1
+    settings = oc_history_settings.load()
     if args.verb == 'junk':
         return junk()
     if args.verb == 'prune':
@@ -3356,7 +3366,9 @@ def main(argv=None):
             print(f'history prune: {busy}; nothing was trimmed: run the same command again', flush=True)
             return 1
     if args.verb == 'status':
-        print(compact(status(settings)))
+        report = status(settings)
+        report['capture_timer'] = history_capture_units.timer_status()
+        print(compact(report))
         return 0
     if args.verb == 'rebuild':
         print(compact(rebuild(args.from_exports, args.to)))

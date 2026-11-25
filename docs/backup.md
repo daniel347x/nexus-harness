@@ -189,9 +189,12 @@ missing or shorter files; logins: keep mode 600, which the tar records, not `/mn
 
 ```bash
 bash …/oc.sh backup init               # marked destinations and /var/lib/wsl-backup (sudo)
-bash …/oc.sh backup units --install    # the system units (sudo); bare `units` shows them
+bash …/oc.sh backup units --install    # enable the backup and History capture system units (sudo -n)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'E:\__daniel347x\__Dan_Root\__repos\opencode-companion\scripts\windows\wsl_backup_watchdog.ps1' -Install
 ```
+
+Run the WSL commands as the setup user, from the checkout the timers should use. `oc.sh backup units` lists the
+timers without installing them. For the History timer alone, see [Session history](session-history.md#background-operation-and-activation).
 
 The one narrow sudo rule (group I reads the tunnel credential and `90-daniel347x-nopasswd`, both root-only, with
 `sudo -n /usr/bin/cat`) is `scripts/sudoers/91-wsl-backup`: `visudo -cf` a copy, `sudo install -m 0440 -o root -g root`

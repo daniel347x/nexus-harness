@@ -100,20 +100,24 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh del
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard status          # what it did
 ```
 
-- **`off`**: nothing is parsed, logged or refused (the repository default, `config/delete-guard.json`).
+- **`off`**: nothing is parsed, logged or refused.
 - **`shadow`**: every would-be refusal is logged and reviewed, nothing is refused. A shadow night shows what
   enforce would have refused and what the reviewer would have said.
-- **`enforce`**: refusals are denied; ALLOW verdicts let the identical re-run through once.
+- **`enforce`**: refusals are denied; ALLOW verdicts let the identical re-run through once. This is the fresh install
+  default (`config/delete-guard.json`); the normal Claude host and OpenCode plugin setup needs no guard activation step.
 
 The live switch is `~/.local/state/opencode-companion/delete-guard/mode.json`, read on **every call** that holds
 a delete token by both hooks, so a change takes effect at the next such call with no restart (unlike the
-root-search setting). An unreadable switch reads as the repository default. `status` shows the mode, the last
+root-search setting). Without a valid switch, the hooks read the repository config; without a valid config mode
+either, they fall back to `off`. `status` shows the mode, the last
 24 hours' refusals, shadow refusals, re-runs allowed after review and verdicts, then recent events with masked
 commands. Only refusals, verdicts and mode changes are logged (`events.jsonl` beside the switch, rotated at
 1 MB to `events.1.jsonl`); each review's record is in `reviews/RID.json`, the reviewer's own output in
 `reviewer.log`.
 
 ## The two hooks
+
+These are agent tool hooks, not checks on commands you type in a terminal.
 
 **Claude Code.** The host's PreToolUse hook (`INITIALIZE_HOOKS`, registered at every launch's `initialize` for
 `Bash|Grep|Glob`, [root-search guard](root-search-guard.md)) runs the delete guard on every Bash call the root

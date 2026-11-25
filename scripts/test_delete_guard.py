@@ -73,11 +73,19 @@ def events(state):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def test_off_is_the_landed_default_and_does_nothing(state):
-    assert json.loads((SCRIPTS.parent / 'config/delete-guard.json').read_text())['mode'] == 'off'
-    assert guard.settings()['mode'] == 'off'
+def test_a_fresh_install_enforces_without_a_switch(state):
+    assert not (state['dir'] / 'mode.json').exists()
+    conf = guard.settings()
+    assert (conf['mode'], conf['mode_source']) == ('enforce', 'config')
+    assert check(state).deny and len(state['spawned']) == 1
+
+
+def test_an_explicit_off_switch_overrides_the_default(state):
+    guard.set_mode('off')
+    conf = guard.settings()
+    assert (conf['mode'], conf['mode_source']) == ('off', 'switch')
     assert check(state) is None
-    assert state['spawned'] == [] and events(state) == []
+    assert state['spawned'] == [] and [e['event'] for e in events(state)] == ['mode']
 
 
 def test_a_command_without_a_delete_token_is_never_parsed(state, monkeypatch):
@@ -173,7 +181,15 @@ def test_a_store_failure_still_refuses(state, monkeypatch):
 def test_a_broken_switch_file_reads_as_the_repository_default(state):
     state['dir'].mkdir(parents=True)
     (state['dir'] / 'mode.json').write_text('{not json')
-    assert guard.settings()['mode'] == 'off' and check(state) is None
+    assert guard.settings()['mode'] == 'enforce' and check(state).deny
+
+
+def test_an_absent_or_invalid_repository_config_has_the_existing_off_fallback(state):
+    assert guard.settings(config_path=state['dir'] / 'missing.json')['mode'] == 'off'
+    state['configure'](mode='unknown')
+    assert guard.settings()['mode'] == 'off'
+    guard.set_mode('enforce')
+    assert guard.settings()['mode'] == 'enforce'
 
 
 def test_the_log_is_capped(state, monkeypatch):
@@ -249,7 +265,7 @@ def cli(state, *args, stdin=None):
 
 
 def test_cli_mode_wait_and_status(state):
-    assert 'delete guard: off' in cli(state, 'mode').stdout
+    assert 'delete guard: enforce' in cli(state, 'mode').stdout
     assert cli(state, 'mode', 'shadow').returncode == 0
     assert 'delete guard: shadow' in cli(state, 'mode').stdout
     review_id = pending(state)  # sets enforce
