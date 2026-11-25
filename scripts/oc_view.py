@@ -55,8 +55,8 @@ Usage:
     oc.sh view "[ap:PROG]" -v --tools medium --hint-file - --wait 3000 <<'EOF'  # --tools SIZE (implies -v) sets the
     What does the code do now?                  #   question's size: small 60K, medium 150K, large 250K (the
     EOF                                         #   default) or 30K-300K; one program, a question; --helper-agent,
-                                                #   --combiner-model, --check-model; a stored answer is never
-                                                #   rebuilt on its own (--refresh asks again)
+                                                #   --combiner-model, --check-model; asked again past its hour, a
+                                                #   stored answer is checked and brought up to date (--refresh: afresh)
     oc.sh view "[ap:PROG]" -v --keep-under "[ap:S]" --hint-file - --wait 540   # the answer also kept as one node
                                                 #   `🧾 Answer · ‹run› · ‹first words›` under S (repeatable), verified;
                                                 #   without it, under the run's own 🧰 Boom answer socket.
@@ -156,7 +156,9 @@ the run's 🧰 Boom answer socket); the heavy cache entry beside it still ages o
 A --prompt-author question is an ordinary one, kept in the same history and marked as the author's: the selector
 sees who asked each question, so Dan's own "following up on that" attaches his own question, and the gatherer and
 the answering agent are told the asking session is waiting (never ask it, never have it paused). Its answer has its own key (the question plus the "tools"
-marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. A question's cache entry
+marker), is shown at once when stored; asked again past its hour, the boom checks the records without a model call
+and shows it unchanged or brings it up to date (a delta: one answering agent, no gatherer), and a near-repeat is a
+delta on the answer it repeats; --refresh builds it afresh. A question's cache entry
 unused for 7 days is swept (its slim record stays), so the selector sees only that week's; the gatherer's older lines
 reach the rest. The agents and models: --research-agent, --answer-agent,
 --helper-agent, --combiner-model, --check-model, each beating its OC_VIEW_* twin. A boom seat itself (the answering
@@ -1848,7 +1850,7 @@ def main(argv: list[str] | None = None) -> None:
                          "included; other summary options do not override this); -v still shows the rest of each block, "
                          "at once (the check-in: -v --since 1h --no-summary)")
     ap.add_argument("--refresh", action="store_true",
-                    help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary; with --tools, the only way a stored tool answer is rebuilt")
+                    help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary; with a question, a full build instead of its stored answer or a delta")
     sizes = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"
                       for name, tokens in TOOL_SIZES.items())
     ap.add_argument("--tools", metavar="SIZE", nargs="?", type=_tool_size, const=tool_numbers(None), default=None,
@@ -1861,8 +1863,9 @@ def main(argv: list[str] | None = None) -> None:
                          "it the gatherer selects, aiming at 0.8 D), the answering agent's first message never over "
                          "1.5 D; a cost knob, never part of the question's identity. Needs exactly one named program, "
                          "given before the flag, and a question (--hint, --hint-file PATH or --hint-file -); not with "
-                         "--summary-model. A stored tool answer is shown at once whatever its size and never rebuilt "
-                         "on its own: --refresh asks again. --no-summary wins: nothing runs")
+                         "--summary-model. A stored tool answer is shown at once whatever its size; asked again past its "
+                         "hour it is checked and brought up to date (a larger size then rebuilds it in full); --refresh "
+                         "builds it afresh. --no-summary wins: nothing runs")
     ap.add_argument("--answer-agent", metavar="AGENT", default=None,
                     help="a question (tool mode): the answering agent, any registered quick agent (default: "
                          "OC_VIEW_ANSWER_AGENT, else quick-opus55-xhigh); an unknown name warns and uses the default")
@@ -1919,7 +1922,7 @@ def main(argv: list[str] | None = None) -> None:
                          "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, never rebuilt on its own (--refresh asks again); a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v; no effect without a summary")
+                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, the same words within the hour shown as stored, later checked and brought up to date (--refresh builds it afresh); a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--standalone", action="store_true",
@@ -1980,8 +1983,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.epilog = ("Accounts publish locally; JSON callers poll the same request, text callers pass --wait (or rerun). Without --wait a text build "
                  "may leave a marker AP for seat wait --socket. Failed/quota-refused keys wait one hour "
                  "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account. "
-                 "A question's answer (tool mode) names its answering agent and its gatherer; while it builds, an older ordinary answer to the same words, "
-                 "else the standing account, is shown, labelled (nothing when neither exists).")
+                 "A question's answer (tool mode) names its answering agent and its gatherer (a delta: the answer it brought up to date); while it builds, "
+                 "its stored answer, a near-repeat's base answer, an older ordinary answer to the same words, else the standing account, is shown, "
+                 "labelled (nothing when none exists).")
     # --research is gone ([ap:GMOCN3] §12), an ordinary argparse error: argparse would otherwise read it as an
     # abbreviation of --research-agent and take the next argument (often the program) as an agent name.
     if any(arg == "--research" for arg in argv):

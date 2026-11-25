@@ -425,7 +425,8 @@ endings become LF, trailing newlines go), so the same words make one key (with t
 attached, below); whitespace-only is the standing
 account; case, internal spaces and Unicode separators are preserved. Model/effort/policy are compatibility
 properties, not key fields. `--wait SECONDS` waits for the standing account's freshness check and any eligible
-replacement, even on a cache hit. A stored tool answer still returns without waiting unless you ask for `--refresh`.
+replacement, even on a cache hit. A stored tool answer within its hour returns without waiting; past it `--wait`
+waits for its check and any delta (*A question asked again*, below).
 If the receipt is still pending, it shows the known view and exits 2 (0 for proven Manager text) with one
 `--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`; a Manager, `--wait 3000` in the
 background), never resending the question. A Manager's own foreground wait stops at 30 s (`oc_view_now.manager_call`
@@ -442,9 +443,9 @@ pushed them out of those ten (`THREAD_HUMAN_RESERVE`), and replies `{"base": N |
 earlier question the new one repeats or nearly repeats; `related` is every other whose answer looked into what the new
 question asks, or part of it. An explicit reference always counts; an answer that looked into something else never
 does, even when it mentions a name, record, file, number or fact the new question also names. It selects, never
-rewrites: `follow_up` attaches base and related alike (the base whole, until the delta gives it a meaning of its own),
-oldest first, under *Earlier questions about this program*, for the gatherer and the answering agent, and keeps the
-base's key as the decision's `base` (null on the bypass and on a failed call). The other candidates reach the gatherer
+rewrites: `follow_up` attaches base and related alike, oldest first, under *Earlier questions about this program*,
+and keeps the base's key as the decision's `base` (null on the bypass and on a failed call); a base makes the question
+a near-repeat, answered as a delta on that answer (*A question asked again*, below), its key still including it. The other candidates reach the gatherer
 one line each, with the same test as one choice (`COMBINER_BAR`), and it may add one with an `earlier N` line. Past 80K
 tokens across the ten (`THREAD_GUARD_TOKENS`) no call is made: the gatherer gets all ten (an answer over 4,000
 characters elided around its file's path) and picks with `earlier N`. The attached keys join the question's key in
@@ -530,8 +531,8 @@ record) wait inside the key's successful-generation hour. If the check sees cand
 This metadata-only list can include clock-only edits and does not replace reading the records. New or incompatible keys and changed
 purpose/SkyView/Brief/assignment are exceptions. New native messages alone, outside AP/file changes and
 saved-query changes are **not** generation triggers; age alone spends nothing; unknown freshness is a free
-metadata probe behind the displayed account. **A question is never a delta:** its tool run starts from the
-packet. Deltas are the **standing account's** alone: when its update is due, under
+metadata probe behind the displayed account. A question's delta is its own (*A question asked again*, below). The
+**standing account's** update, when due: under
 the budget it is a full rebuild from the whole packet; over it, a **delta**: its previous account plus what the
 gatherer selects from a deterministic **changes file**, every record changed since that account's cut (plans,
 scopes, Ledger, ConductorState and the root only when they changed). A change offered to a delta but not selected
@@ -595,8 +596,10 @@ order, the attached earlier questions' keys (a follow-up; `{"all": …}` when th
 marker. The gathering is always the latest
 **deterministic packet**, whichever route wrote the account; a gatherer's selection belongs to its account entry
 (`manifest`, `build`). Each entry's `build`
-records the route, kind (full, or delta for the standing account), the request (`summary` or `tools`), the direct estimate, the changes
-estimate, the final prompt estimate, the writer's actual input tokens, the base and any ceiling trimming. Atomic
+records the route, kind (full or delta), the request (`summary` or `tools`), the direct estimate, the changes
+estimate, the final prompt estimate, the writer's actual input tokens, the base (a question's full build that replaced
+its delta names the old answer it attached, `"attached": "related"`; a question's delta adds `delta`: its changes and
+files) and any ceiling trimming; `deltaCount` and `lastFullAt` sit beside it. Atomic
 local publication/flock claims coalesce work; owner loss resumes the same run and reconciles known effects. Large
 run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
 Successful publication removes transient scratch. One six-hour-throttled global sweep covers **all** owned
@@ -704,9 +707,35 @@ caller's receipt Dock, each with its brief and its asks' 💬 Q&As; inside the p
 Conductor's own 💬 Q&A under the asked worker's socket.
 
 A question's key adds a `"tools"` marker, so an older ordinary answer to the same words is another key; its
-follow-ups go through the combiner above. **A stored tool answer is never rebuilt on its own,** whatever changed:
-only `--refresh` asks again, and past an hour its display says how old it is. While one builds, the stand-in is
-labelled: an older ordinary answer to the same words if one is still kept, else the standing account, else none.
+follow-ups go through the combiner above.
+
+**A question asked again** (contract [ap:NO3P6I] §1.8; `question_base`, `question_action`, `_delta_generation`). The
+caller only asks; the boom decides, and no row needs a flag:
+- **The same words within the hour** of the stored answer (or of its last check that found nothing changed): the
+  stored answer, no run. "The same words" is the same key, or the newest tool answer to exactly these words whose
+  attached earlier answers are all still attached (the selector may since attach a later one); a bare "tell me more
+  about that" in another thread is never another thread's answer.
+- **Older:** the stored answer is shown at once, labelled, while one update run scries the program and compares every
+  record with the answer's cut (the change finder, no model call). **Nothing changed:** the stored answer with
+  `Nothing in the program's records has changed since this answer (‹when›).`, the check kept on the entry for its
+  hour. **Changed:** a **delta**: one answering seat (`quick-opus55-xhigh`), **no gatherer**, on E2's brief
+  ([ap:10RGBW]: *as an update*, merge never append, re-run what a change touches, close with `## What changed since
+  the earlier answer`); its material the earlier answer verbatim, the changes' table of contents, the changes inline
+  when at most 50K estimated tokens (`DELTA_INLINE_TOKENS`), the other related answers and the question; the changes
+  (`changes.md`) and the whole current packet as files in the run's scratch.
+- **A near-repeat** (the selector's `base`): a delta on that answer, its answer shown, labelled, meanwhile.
+- **A new question:** a full build, the related answers attached. **`--refresh`:** a full build.
+- **A full build replaces the delta** on `--refresh`, a partial or failed base, three deltas in a row, a swept cut
+  (the heavy entry or its fingerprints aged out), a wider scope (a larger `--tools` size than the base's; for a
+  near-repeat, the selector's base already means the same scope) or changes over the size's ceiling C
+  (`question_full_reason`); the old answer is then attached as related (from its slim record when its entry is
+  gone). Age alone never forces one.
+- A delta publishes as its own run (slim record, answer node, `kind: "delta"`); the base's record stays. `--wait`
+  waits on the update of a shown answer (`cache.updating`); `--keep-under` on an unchanged check keeps the stored
+  answer's node.
+
+While a new answer builds, the stand-in is labelled: a near-repeat's base answer, else an older ordinary answer to the
+same words if one is still kept, else the standing account, else none.
 A complete answer opens `🧰 Answer · ‹model› (‹agent›) on Max · … · context in use: 155K input tokens (largest single
 call; 15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`, then the
 gatherer's `Investigated by …` line (its job and asks). Both input figures include cache reads and writes. The
