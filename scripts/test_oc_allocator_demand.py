@@ -7,9 +7,12 @@ runtime demand numbers belong solely to the compiler's resolved block.
 import copy
 import gzip
 import importlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import tarfile
 import types
 
 import pytest
@@ -734,14 +737,21 @@ def test_f9_f10_real_geometry_constructors_smoke(reset_hours, in_flight, queued,
     assert model.rows and model.names  # Construction only; A5 runs the 600-second solves.
 
 
-def test_f4_fresh_live_compile_and_both_geometries_keep_base_bytes():
+def test_f4_fresh_live_compile_and_both_geometries_keep_base_bytes(tmp_path, monkeypatch):
     import oc_allocator
     import oc_allocator_compile as compiler
     with gzip.open(DATA / "latest-real-look.json.gz", "rt") as source:
         saved = json.load(source)
     with gzip.open(DATA / "unadapted-baseline.json.gz", "rt") as source:
         baseline = json.load(source)
-    compiled = compiler.compile_programs(saved["statements"], {}, str(oc_allocator.AGENTS_DIR))
+    # Use the same cast and Go pool as the saved input (19c1bacc). New routes such
+    # as those added in 995bc532 are not demand-planning changes.
+    archive = subprocess.check_output(["git", "archive", "19c1bacc", "agents/agent"],
+                                      cwd=Path(__file__).resolve().parents[1])
+    with tarfile.open(fileobj=BytesIO(archive)) as manifests:
+        manifests.extractall(tmp_path, filter="data")
+    monkeypatch.setattr(compiler, "_ledger_settings", lambda: {"ledger:go": {"providers": ["opencode-go"]}})
+    compiled = compiler.compile_programs(saved["statements"], {}, str(tmp_path / "agents/agent"))
     compiled.setdefault("seat_caps", copy.deepcopy(oc_allocator.STANDING_SEAT_CAPS))
     assert all("demand" not in p for p in compiled["programs"])
     for row in baseline["entries"].values():

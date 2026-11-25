@@ -138,8 +138,12 @@ def test_snapshot_mismatch_fails_without_publishing_private_values(args, copy_st
     copy_store.db.execute("UPDATE rows SET body=json_set(body,'$.uuid','PRIVATE-DIFFERENT') WHERE sid=?", (SID,))
     copy_store.db.commit()
     assert proof.live_read_only(args) == 1
-    output = capsys.readouterr().out
-    assert 'MISMATCH' in output and 'mismatches=1' in output
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    # U12 stamps the native UUID as both rowId and the existing uuid (d323a764, 9024cfc4).
+    assert [line for line in output.splitlines() if line.startswith('MISMATCH ')] == [
+        f'MISMATCH {SID}/main/rows/0/rowId', f'MISMATCH {SID}/main/rows/0/uuid']
+    assert 'sessions=2 scopes=2 rows=2 mismatches=2' in output
     assert 'PRIVATE-DIFFERENT' not in output and 'private fixture prose' not in output
 
 

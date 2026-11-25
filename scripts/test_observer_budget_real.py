@@ -486,7 +486,8 @@ def verify_native_consumer_extensions(record):
                        for item in data['wire_attempts'])
             assert all(item['started'] < item['deadline'] for item in data['wire_attempts'])
         elif case == 'sentinel':
-            assert data['exit'] == 0 and 'job completed' in text and 'WARNING' in text and 'FAILED' not in text
+            assert data['exit'] == 0 and 'WARNING' in text and 'FAILED' not in text
+            assert 'the refresh completed and its cache observation is still pending' in text  # 7f5b23ca
             assert any(json.loads(item.get('reply', '{}')).get('status') == 'completed'
                        for item in data['attempts'] if item['verb'] == 'job.status')
             assert any(item['verb'] == 'resolve' for item in data['attempts'])
@@ -941,7 +942,7 @@ def consumer_extension_fixture():
                 'context_restored': True, 'launches': 0 if case == 'pre-launch' else 1,
                 'job_id': 'fixture-job', 'lines': [
                     'no launch occurred' if case == 'pre-launch' else
-                    'WARNING job completed' if case == 'sentinel' else
+                    'WARNING: the refresh completed and its cache observation is still pending' if case == 'sentinel' else
                     'fixture-job still running detached; do NOT re-fire'],
                 'wire_attempts': [{'started': 1.5, 'deadline': 2.0, 'arguments': {'verb': 'job.status'},
                                    'reply': I.error_result({'code': 'restarting', 'outcome': 'not_sent', 'restart_id': 'synthetic-drain'})}],

@@ -16,10 +16,10 @@ def record(name, args):
     with (root / 'argv.jsonl').open('a') as out:
         out.write(json.dumps([name, args], ensure_ascii=False) + '\n')
 record(name, args)
-if name == 'python3' and pathlib.Path(args[0]).name == 'service_env.py':
-    # The clean-identity wrapper (main's scripts/service_env.py) re-execs its argv tail;
-    # emulate the re-exec so the wrapped service still lights its port and the wire
-    # records both hops, as a process trace of the real wrapper would.
+while name == 'python3':
+    # Both host placement and identity cleanup re-exec their argv tail. Record each
+    # hop without touching the real cgroup or launching any live boot component.
+    assert pathlib.Path(args[0]).name in ('memory_cap_host.py', 'service_env.py'), args
     name, args = pathlib.Path(args[1]).name, args[2:]
     record(name, args)
 scenario = os.environ['SCENARIO']

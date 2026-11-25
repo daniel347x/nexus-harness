@@ -11,8 +11,12 @@ import pytest
 
 
 @pytest.mark.skipif(not shutil.which("powershell.exe"), reason="Windows PowerShell required")
-def test_install_retriggers_stopped_supervisor_indefinitely():
-    script = Path(__file__).parent / "windows" / "mealplan_tunnel.ps1"
+def test_install_retriggers_stopped_supervisor_indefinitely(tmp_path):
+    source = Path(__file__).parent / "windows" / "mealplan_tunnel.ps1"
+    # Stage on the runner's temp filesystem: under WSL this exercises a UNC file
+    # even when the checkout is on a Windows drive.
+    script = tmp_path / source.name
+    shutil.copyfile(source, script)
     path = str(script.resolve())
     if os.name != "nt":
         path = subprocess.check_output(["wslpath", "-w", path], text=True).strip()
@@ -57,8 +61,11 @@ $global:registration['started'] = $global:started
 $global:registration | ConvertTo-Json -Depth 5 -Compress
 """.replace("__SCRIPT__", path.replace("'", "''"))
     encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+    # Like the installed action, set execution policy for this child only. The
+    # task constructors stay real and both scheduler writes are still doubles.
     completed = subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-EncodedCommand", encoded],
         text=True, capture_output=True, timeout=30,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr

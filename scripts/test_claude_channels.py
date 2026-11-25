@@ -39,7 +39,10 @@ def line(frame):
 
 def seen(session):
     path = Path(session.record['run_dir']) / 'seen.jsonl'
-    return [json.loads(value) for value in path.read_bytes().splitlines()] if path.exists() else []
+    # This fixture file can be read while its child is appending a large frame.
+    # Ignore only the unfinished tail, not malformed data on a complete line.
+    complete = path.read_bytes().rpartition(b'\n')[0] if path.exists() else b''
+    return [json.loads(value) for value in complete.splitlines()]
 
 
 def events(session, kind=None):
@@ -308,22 +311,25 @@ def test_full_fifo_and_over_capacity_frame_do_not_block_another_session(tmp_path
     async def scenario():
         async with running(tmp_path) as (host, blocked):
             other = await launch(host, tmp_path)
-            capacity = fcntl.fcntl(blocked.process.stdin.writer.transport.get_extra_info('pipe').fileno(),
-                                   fcntl.F_GETPIPE_SZ)
-            os.kill(blocked.process.pid, signal.SIGSTOP)
+            transport = blocked.process.stdin.writer.transport
+            capacity = fcntl.fcntl(transport.get_extra_info('pipe').fileno(), fcntl.F_GETPIPE_SZ)
+            _, high = transport.get_write_buffer_limits()
+            pid = blocked.process.pid
+            os.kill(pid, signal.SIGSTOP)
             try:
+                await until(lambda: Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'T')
                 rid = str(uuid.uuid4())
                 data = line({'type': 'control_request', 'request_id': rid, 'request': {
-                    'subtype': 'fixture_echo', 'padding': 'x' * (capacity * 3)}})
+                    'subtype': 'fixture_echo', 'padding': 'x' * (capacity + high + 1)}})
                 blocked.enqueue(data, 'fixture')
-                await until(lambda: blocked.process.stdin.writer.transport.get_write_buffer_size() > 0)
+                await until(lambda: transport.get_write_buffer_size() > high)
                 assert blocked.writer_busy  # drain must remain pending, not just queue the bytes
                 mid = str(uuid.uuid4())
                 await other.send(mid, 'permissions', 'permissions')
                 await until(lambda: host.store.get('receipts', other.sid, mid).get('completed'))
                 assert blocked.writer_busy and blocked.process.returncode is None
             finally:
-                os.kill(blocked.process.pid, signal.SIGCONT)
+                os.kill(pid, signal.SIGCONT)
             await until(lambda: any(frame.get('request_id') == rid for frame in seen(blocked)))
             await until(lambda: not blocked.writer_busy)
             exact, = [frame for frame in seen(blocked) if frame.get('request_id') == rid]

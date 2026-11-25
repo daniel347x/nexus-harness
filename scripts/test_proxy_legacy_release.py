@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from test_service_env import stage_host_launcher
+
 ROOT = Path(__file__).resolve().parents[1]
 # A pre-fix sensitivity run points this at a scoped copy of the baseline bytes; the working
 # tree is never rolled back or stashed.
@@ -189,6 +191,7 @@ class BaseRig:
         self.fixture_dir = root / "fixture"
         for directory in (self.home, self.tmp, self.native, self.code, self.fixture_dir):
             directory.mkdir(parents=True)
+        stage_host_launcher(root / "scripts")
         shutil.copyfile(shell_source or SHELL_SOURCE, self.code / "oc_payload_proxy.sh")
         self.port = free_port()
         self.children: list[subprocess.Popen] = []
@@ -318,7 +321,8 @@ class RealProxyRig(BaseRig):
 
     def status_json(self):
         import urllib.request
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/_proxy/status", timeout=3) as response:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{self.port}/_proxy/status", timeout=3) as response:
             return json.load(response)
 
 

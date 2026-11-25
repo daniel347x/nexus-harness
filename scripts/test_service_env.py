@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """service_env: the OpenCode service and the payload proxy start without the caller's session identity, and with
-everything else. Run: python3 -m pytest scripts/test_service_env.py -q
+everything else. Run: bash scripts/run_tests.sh scripts/test_service_env.py
 """
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,18 @@ KEPT = {
     # Claude Code's settings env and OpenCode's per-shell markers: configuration, not a session's identity.
     'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '128000', 'MCP_TIMEOUT': '3600000', 'AGENT': '1', 'OPENCODE': '1',
 }
+
+
+def stage_host_launcher(scripts: Path):
+    """Stage the real host exec with an inert cgroup boundary for shell lifecycle fixtures."""
+    scripts.mkdir(exist_ok=True)
+    shutil.copyfile(HERE / 'memory_cap_host.py', scripts / 'memory_cap_host.py')
+    shutil.copyfile(HERE / 'memory_cap_exec.py', scripts / '_memory_cap_exec_impl.py')
+    (scripts / 'memory_cap_exec.py').write_text(
+        "from _memory_cap_exec_impl import Profile, TOOLS, warn\n\n"
+        "def cgroup():\n    return '/init.scope'\n\n"
+        "def move_to(*args):\n    raise AssertionError('a fixture must never move a cgroup')\n",
+        encoding='utf-8')
 
 
 def test_drops_exactly_the_session_identity_and_keeps_everything_else():
@@ -60,7 +73,8 @@ def test_the_exec_form_runs_the_command_in_the_clean_environment():
 
 def test_the_boot_and_upgrade_scripts_start_the_service_and_proxy_through_it():
     boot = (HERE / 'start_after_reboot.sh').read_text()
-    assert 'CLEAN=(python3 "$HERE/service_env.py")' in boot
+    # The cap places the new host first; service_env still strips identity before the original exec (1ccb798f).
+    assert 'CLEAN=(python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py")' in boot
     assert '"${CLEAN[@]}" "$OPENCODE_BIN" service start' in boot
     assert '"${CLEAN[@]}" bash "$HERE/../proxy/oc_payload_proxy.sh" start' in boot
     assert 'python3 "$REPO/scripts/service_env.py" "$BIN" api get /api/info' in (HERE / 'oc_upgrade.sh').read_text()

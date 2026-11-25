@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from pathlib import Path
 
@@ -216,11 +215,12 @@ def test_uncertain_epoch_is_explicit_without_touching_unresolved_checkpoint(tmp_
 def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet(tmp_path):
     root = Path(__file__).resolve().parents[1]
     state = tmp_path / "state"
-    store = ObservationStore(state / "opencode-payload-proxy", native_root=state / "opencode-companion/stream-native")
+    store = ObservationStore(state / "opencode-payload-proxy", native_root=state / "opencode-companion/stream-native",
+                             clock=lambda: NOW)
     # Exact owned throwaway identity, already reaped; never signal any process.
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait(timeout=5)
-    at = int(time.time() * 1000) - 20 * DAY
+    at = NOW - 20 * DAY  # Fixed outside the evidence night, unlike 20 days before the real clock.
     path = finished_epoch(store, at=at, pid=child.pid)
     checkpoint(store)
     bin_dir = tmp_path / "bin"
@@ -230,11 +230,13 @@ def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet
     (bin_dir / "ss").write_text('#!/bin/sh\nexit 0\n')
     for file in bin_dir.iterdir():
         file.chmod(0o755)
-    env = {**os.environ, "HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(state),
+    (bin_dir / "sitecustomize.py").write_text(f"import time\ntime.time = lambda: {NOW / 1000!r}\n")
+    env = {"HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(state), "PYTHONPATH": str(bin_dir),
+           "PYTHONDONTWRITEBYTECODE": "1",
            "OC_STREAM_NATIVE_ROOT": str(store.native_root), "OC_PROXY_URL": "http://127.0.0.1:1",
            "OC_PROXY_PORT": "29991",
            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "U2_ORDER": str(order), "U2_PY": sys.executable}
-    # Inject only process launch; execute the actual lifecycle/retention owner.
+    # Inject the clock and process launch; execute the actual lifecycle/retention owner.
     # No real listener/proxy, PID signal or live-port census can occur here.
     code = tmp_path / "code"
     code.mkdir()

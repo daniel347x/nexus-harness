@@ -463,16 +463,27 @@ def test_demand_cli_reads_small_problem_and_state_and_filters_root(db, tmp_path,
     assert "No matching program" in capsys.readouterr().out
 
 
-def test_existing_reports_keep_base_bytes(db, monkeypatch):
-    """Compare every legacy report with the actual base implementation."""
+def test_existing_reports_keep_base_bytes(db, monkeypatch, tmp_path):
+    """Compare complete reports with the base implementations on identical private inputs."""
     import subprocess
     import types
-    old = types.ModuleType("allocator_telemetry_base")
-    source = subprocess.check_output(
-        ["git", "show", "61293a27:scripts/allocator_telemetry.py"], text=True,
-        cwd=Path(__file__).resolve().parent)
-    exec(compile(source, "<allocator telemetry base>", "exec"), old.__dict__)
-    for module in (t, old):
+
+    def base_at(commit):
+        module = types.ModuleType("allocator_telemetry_base")
+        source = subprocess.check_output(
+            ["git", "show", f"{commit}:scripts/allocator_telemetry.py"], text=True,
+            cwd=Path(__file__).resolve().parent)
+        exec(compile(source, f"<allocator telemetry {commit}>", "exec"), module.__dict__)
+        return module
+
+    old = base_at("61293a27")
+    priced = base_at("c6a2e63a")  # GPT-6.2 context-tier rates became part of the seat_rates contract.
+    catalog = tmp_path / ".cache/opencode/models.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(json.dumps({"fixture": {"models": {"sample": {"cost": {"input": 1, "output": 2}}}}}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "subscriptions.json"))
+    for module in (t, old, priced):
         mock_fits(monkeypatch, module)
     for sid, role, api in (("worker", "implementer", 2), ("lead", "Conductor", .3),
                             ("missing", "quick worker", None)):
@@ -481,6 +492,6 @@ def test_existing_reports_keep_base_bytes(db, monkeypatch):
     for name in ("seat_rates", "seat_speed", "program_multipliers", "program_daily_costs",
                  "daily_reserve", "role_blocks"):
         current = getattr(t, name)(db, NOW - 14 * DAY, NOW)
-        baseline = getattr(old, name)(db, NOW - 14 * DAY, NOW)
+        baseline = getattr(priced if name == "seat_rates" else old, name)(db, NOW - 14 * DAY, NOW)
         assert json.dumps(current, sort_keys=True) == json.dumps(baseline, sort_keys=True), name
     assert old._weighted_median.__code__.co_code == t._weighted_median.__code__.co_code

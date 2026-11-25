@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from test_service_env import stage_host_launcher
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "proxy"))
 from stream_observation import ObservationStore
@@ -75,6 +77,7 @@ class Rig:
         self.native = root / "native"
         self.code = root / "code"
         self.code.mkdir()
+        stage_host_launcher(root / "scripts")
         self.gates = {}
         self.pids = set()
         self.children = []
@@ -139,9 +142,13 @@ class Rig:
         self.up_thread.start()
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
-        self.env = {**os.environ, "XDG_STATE_HOME": str(self.home), "OC_STREAM_NATIVE_ROOT": str(self.native),
-                    "OC_PROXY_PORT": str(self.port),
-                    "OC_PROXY_UPSTREAM": f"http://127.0.0.1:{self.upstream.server_port}"}
+        self.env = {
+            "PATH": os.environ["PATH"], "HOME": str(root / "home"), "XDG_STATE_HOME": str(self.home),
+            "OC_STREAM_NATIVE_ROOT": str(self.native), "OC_PROXY_PORT": str(self.port),
+            "OC_PROXY_UPSTREAM": f"http://127.0.0.1:{self.upstream.server_port}",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     @property
     def state(self):
@@ -164,7 +171,7 @@ class Rig:
         return path.read_text() if path.exists() else ""
 
     def status(self):
-        with urllib.request.urlopen(self.base + "/_proxy/status", timeout=3) as response:
+        with self.opener.open(self.base + "/_proxy/status", timeout=3) as response:
             return json.load(response)
 
     def listener_pids(self):
@@ -180,7 +187,7 @@ class Rig:
         request = urllib.request.Request(self.base + "/openai/v1/responses",
             data=b'{"model":"test","stream":true}',
             headers={"Content-Type": "application/json", "x-opencode-session-id": session})
-        return urllib.request.urlopen(request, timeout=20)
+        return self.opener.open(request, timeout=20)
 
     def persisted(self):
         reader = ObservationStore(self.state, native_root=self.native)

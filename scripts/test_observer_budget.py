@@ -377,8 +377,9 @@ def test_map_observer_stage_dispositions_and_probe_ownership(clock, monkeypatch,
         assert "REFUSED" not in combined and "no job was launched" not in combined
         assert "do NOT re-fire" in combined and probe.read_text() != "previous probe"
     elif stage in {"sentinel", "blind"}:
-        assert code == 0 and "WARNING" in combined and "job completed" in combined
-        assert "· completed ·" in combined
+        assert code == 0 and "WARNING" in combined
+        assert "the refresh completed and its cache observation is still pending" in combined  # 7f5b23ca
+        assert "· completed ·" in combined and "sentinel resolved " + ("no" if stage == "sentinel" else "blind") in combined
     else:
         assert code == M.EXIT_TIMEOUT and "still running detached" in combined
         assert "carto-refresh-folder-1234abcd" in combined and "do NOT re-fire" in combined

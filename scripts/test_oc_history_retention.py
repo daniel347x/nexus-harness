@@ -205,7 +205,11 @@ def test_other_verb_stdout_keeps_full_baseline_shape(monkeypatch, capsys, verb, 
     monkeypatch.setattr(h, 'Sources', lambda: object())
     argv = {'seals': ['seals', '--backfill'], 'archive': ['archive', '--all'],
             'rebuild': ['rebuild', '--from-exports', str(tmp_path / 'exports'), '--to', str(tmp_path / 'db')]}.get(verb, [verb])
-    if verb == 'seals':
+    if verb == 'status':
+        # e3c623e5 added the timer field; the assertion is independent of the actual system timer.
+        monkeypatch.setattr(h.history_capture_units, 'timer_status', lambda: 'enabled')
+        expected['capture_timer'] = 'enabled'
+    elif verb == 'seals':
         # main historically adds these before printing; avoid a self-referential stub.
         exports = {'exported': [], 'failures': []}
         monkeypatch.setattr(h, 'export_archive', lambda *a, **k: exports)

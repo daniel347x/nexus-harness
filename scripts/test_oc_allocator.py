@@ -947,7 +947,9 @@ def test_check_looks_when_the_last_hour_burned_past_its_line_and_its_plan():
     assert "pool:kimi:main:hot" in {r["key"] for r in report["reasons"]}
 
 
-def test_check_and_pools_from_the_command_line(tmp_path, capsys):
+def test_check_and_pools_from_the_command_line(tmp_path, capsys, monkeypatch):
+    # A saved ledger meter includes percentages, not the registry allowance.
+    monkeypatch.setattr(al, "_ledger_settings", lambda: LEDGER)
     files = {}
     for name, doc in (("usage", meters()), ("rates", rate_report()), ("running", running())):
         files[name] = tmp_path / f"{name}.json"
@@ -960,6 +962,8 @@ def test_check_and_pools_from_the_command_line(tmp_path, capsys):
     assert capsys.readouterr().out.startswith("7 pools, ")
     problem = json.loads(out.read_text(encoding="utf-8"))
     assert problem["programs"] and problem["schema"] == al.SCHEMA_IN
+    go = next(pool for pool in problem["pools"] if pool["id"] == "ledger:go")
+    assert (go["group"], go["unit"], go["limit"], go["used"]) == ("go", "usd", 200.0, 2.0)
     allocation = tmp_path / "allocation.json"
     allocation.write_text(json.dumps(_allocation()), encoding="utf-8")
     assert al.main(["check", "--allocation", str(allocation), "--json", *reads]) == 0

@@ -11,6 +11,7 @@ import time
 from unittest.mock import patch
 
 import diagnostic_log as D
+from test_service_env import stage_host_launcher
 
 
 def test_startup_trim_keeps_recent_lines_and_same_inode(tmp_path, monkeypatch):
@@ -119,7 +120,7 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     scripts = pane.parent / "scripts"
     tools = pane / "tools"
     tools.mkdir(parents=True)
-    scripts.mkdir()
+    stage_host_launcher(scripts)
     shutil.copy2(repo / "transcription-pane" / "start.sh", pane / "start.sh")
     logger = Path(D.__file__).read_text().replace("    log = DiagnosticLog(args[-1])", """    if not trim_only:
         with open(os.environ['COLLECTOR_PIDS'], 'a') as pids:
