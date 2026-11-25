@@ -741,12 +741,23 @@ def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
 def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_path, rollback, local):
     """A refused connection permits both shell routes: scratch HOME/binary, real Manager check, stub restart.
     With --binary the given file (reporting the wanted version) replaces the binary and the installer is never run."""
+    from test_service_env import stage_host_launcher
+
     home = fake_home(tmp_path, current='2.0.24', target='2.0.25')
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
     shutil.copy2(UPGRADE, repo / 'scripts/oc_upgrade.sh')
     shutil.copy2(REPO / 'scripts/service_env.py', repo / 'scripts/service_env.py')  # the smoke call's clean environment
     log = tmp_path / 'commands.log'
+    stage_host_launcher(repo / 'scripts')
+    # Witness the real wrapper at its inert cgroup lookup, without moving a process.
+    with (repo / 'scripts/memory_cap_exec.py').open('a', encoding='utf-8') as fixture:
+        fixture.write(
+            '\noriginal_cgroup = cgroup\n'
+            'def cgroup():\n'
+            f'    with open({str(log)!r}, "a") as out:\n'
+            '        out.write("smoke host exec\\n")\n'
+            '    return original_cgroup()\n')
     for name, body in {
         'oc_upgrade_checks.py': 'print("__oc_upgrade_fails__=0")\n',
         'opencode_server.py': f'import sys\nopen({str(log)!r}, "a").write("manager-check " + " ".join(sys.argv[1:]) + "\\n")\n',
@@ -790,7 +801,8 @@ esac
                                 cwd=repo, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     installer = [] if local else ['upgrade ' + want]
-    assert log.read_text().splitlines() == ['manager-check --check-managers', *installer, 'restart --warm']
+    assert log.read_text().splitlines() == [
+        'manager-check --check-managers', *installer, 'restart --warm', 'smoke host exec']
     if local:
         assert binary.read_text() == kept.read_text()
         assert f'binary is {want}' in result.stdout and f'the service reports {want}' in result.stdout
