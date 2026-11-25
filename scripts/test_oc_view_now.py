@@ -223,9 +223,12 @@ def test_routing(monkeypatch, argv, now):
     async def fake_run(args):
         calls.append("classic")
         return 0
+    async def no_result_pages(handles, **kwargs):
+        return []
     import oc_view_now
     monkeypatch.setattr(oc_view_now, "run_now", fake_now)
     monkeypatch.setattr(oc_view, "run", fake_run)
+    monkeypatch.setattr(oc_view, "result_view_targets", no_result_pages)
     with pytest.raises(SystemExit):
         oc_view.main(argv)
     assert calls == (["now"] if now else ["classic"])

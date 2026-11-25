@@ -225,6 +225,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from oc_client import (  # noqa: E402  — the one OpenCode client
     OPENCODE_BASE,
+    msg_created,
     msg_text,
     msg_tools,
     msg_type,
@@ -1293,6 +1294,132 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 #   kind=ast,
 #   comment=Lean running/recent jobs and named-program conductors/reports; detail restores nested blocks and full retains exhaustive histories; modal unchanged. Running with --records keeps the same renderer and adds one cache-only records line per program header.,
 # ]
+async def result_view_targets(handles: list[str], *, no_workflowy: bool = False) -> list[str]:
+    """The named handles that are Manager forks' result pages, known by title: --find's cached result pages say so
+    at once, its cached root titles or a 📇 card say program; a handle neither knows gets one name read (any read
+    failure leaves it to the program path)."""
+    from oc_view_find import cached_results, cached_roots, page_title
+    from program_cards import ProgramCards
+    pages, roots, cards = cached_results(), cached_roots(), ProgramCards()
+    found, unknown = [], []
+    for handle in handles:
+        core = (re.fullmatch(r"\[ap:([A-Za-z0-9]{6})\]", handle.strip()) or [None, ""])[1].upper()
+        if core and core in pages:
+            found.append(handle)
+        elif not (core and (core in roots or cards.load(core))):
+            unknown.append(handle)
+    if unknown and not no_workflowy:
+        try:
+            async with Workflowy(lightweight=True) as wf:
+                for handle in unknown:
+                    with contextlib.suppress(Exception):
+                        name, _ = await wf.read_note(handle)
+                        if page_title(re.sub(r"^\[name:[^\]]*\]\s*", "", name)):
+                            found.append(handle)
+        except Exception:  # noqa: BLE001 — no Workflowy: the program path says what it can
+            pass
+    return [handle for handle in handles if handle in found]
+
+
+def _indent(text: str, prefix: str = "   ") -> list[str]:
+    return [prefix + line if line.strip() else "" for line in str(text or "").splitlines()]
+
+
+def last_words(sid: str | None, budget: int = 1500) -> tuple[str | None, int | None]:
+    """A fork's own final assistant text and its time, from its conversation on either backend (read-only, no
+    model); (None, None) when the conversation is trimmed, gone or unreadable."""
+    if not sid:
+        return None, None
+    try:
+        for message in reversed(history(sid)):
+            if msg_type(message) == "assistant" and msg_text(message).strip():
+                text = msg_text(message).strip()
+                return (text if len(text) <= budget else text[:budget].rstrip() + " …"), msg_created(message) or None
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None
+
+
+# @beacon[
+#   id=oc-view@run_result_pages,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The named view of a Manager fork's result page (🍴 Result / 🚜 Forklift), routed by title before the program path: its title, the fork's id and Manager session, History's dates, ROUTE, its Programs lines (the page's own: no host scan), its 🗣️ For the human child whole and the fork's last words from its own conversation. Read-only, no model; a question about it says to ask the fork itself (oc.sh ask), which still holds its context.,
+# ]
+async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
+    """Print each named result page's view (or, with --json, one object per page) → 0; 2 when no page reads."""
+    from oc_view_cache import effective_hint
+    from oc_view_find import page_facts, page_title, human_text, read_fork_dates
+    from oc_view_now import activity_text
+    views = []
+    async with Workflowy(lightweight=True) as wf:
+        for handle in handles:
+            try:
+                name, note = await wf.read_note(handle)
+            except Exception as error:  # noqa: BLE001
+                views.append({"handle": handle, "error": str(error)[:200]})
+                continue
+            name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
+            note = re.sub(r"^\s*\[note:[^\]\n]*\]\n", "", note.lstrip("\n"))
+            _, kind, title, archived = page_title(name) or ("", "fork", _clean_title(name), "📦" in name)
+            ap = re.match(r"\[ap:([A-Za-z0-9]{6})\]", name)
+            view = {"handle": f"[ap:{ap.group(1).upper()}]" if ap else handle, "kind": kind, "title": title,
+                    "archived": archived, **page_facts(note), "human": None}
+            if view["humanHandle"]:
+                with contextlib.suppress(Exception):
+                    view["human"] = human_text((await wf.read_note(view["humanHandle"]))[1])
+            views.append(view)
+    dates = await asyncio.to_thread(read_fork_dates, [v.get("fork") for v in views])
+    question = effective_hint(getattr(args, "hint", None)) is not None
+    if getattr(args, "json", False):
+        for view in views:
+            view["first"], view["last"] = dates.get(view.get("fork") or "", (None, None))
+        print(json.dumps({"resultPages": views}, ensure_ascii=False))
+        return 0 if any("error" not in v for v in views) else 2
+    lines = []
+    for view in views:
+        if view.get("error"):
+            lines.append(f"{view['handle']} · unreadable: {view['error']}")
+            continue
+        fork, handle = view.get("fork"), view["handle"]
+        first, last = dates.get(fork or "", (None, None))
+        lines.append(f"{'🚜 Forklift' if view['kind'] == 'forklift' else '🍴 Fork'} result {handle} · {view['title']}")
+        lines.append("   " + " · ".join(part for part in (
+            f"fork {fork}" if fork else "fork id unknown",
+            f"Manager-Session-{view['ms']}" if view.get("ms") else None,
+            activity_text(first, last, compact=True) if first or last else "dates unknown (not in History yet)",
+            "page 📦 archived" if view["archived"] else "page live") if part))
+        if view.get("route"):
+            lines.append(f"   ROUTE: {view['route']}")
+        if not view.get("reported"):
+            lines.append("   No report: the page holds only its stub, so the fork ended before writing one.")
+        lines.append("   Programs: " + ("" if view["programs"] else "none listed (a page from before the Programs "
+                                                                          "block, or no report)"))
+        lines += [f"   - {line}" for line in view["programs"]]
+        if view.get("human"):
+            lines.append(f"🗣️ For the human {view['humanHandle']}:")
+            lines += _indent(view["human"])
+        else:
+            lines.append("🗣️ For the human: none written (a boom-only result, an older page, or no report)")
+        words, at = last_words(fork)
+        if words:
+            lines.append(f"Its last words ({fork}" + (f", {activity_text(at, at, compact=True)}" if at else "") + "):")
+            lines += _indent(words)
+        else:
+            lines.append("Its last words: its conversation is not readable here (trimmed or gone); the page is the record.")
+        looks = [f"oc.sh human \"{handle}\""]
+        if fork:
+            looks.append(f"oc.sh ask {fork} (the fork still holds its context)")
+        looks.append(f"node read \"{handle}\" for the whole report")
+        lines.append("Look closer: " + " · ".join(looks))
+        if question and fork:
+            lines.append(f"A question about a fork's result goes to the fork itself, not the boom (it answers about "
+                         f"programs): bash {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'oc.sh')} ask {fork} --max 540 "
+                         f"--when-idle 300 <<'EOF' … EOF")
+    print("\n".join(lines))
+    return 0 if any("error" not in v for v in views) else 2
+
+
 async def run(args: argparse.Namespace) -> int:
     if getattr(args, "running", False):
         from oc_running import run_running
@@ -2091,6 +2218,13 @@ def main(argv: list[str] | None = None) -> None:
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
+    if args.program and not (args.wait_on or args.title or args.sid or args.recent or args.running):
+        # A Manager fork's result page has its own view, found by title before the program path.
+        pages = asyncio.run(result_view_targets(args.program, no_workflowy=args.no_workflowy))
+        if pages:
+            if len(pages) != len(args.program):
+                ap.error("a fork's result page is viewed on its own: name it without programs beside it")
+            sys.exit(asyncio.run(run_result_pages(args, pages)))
     if args.json:
         if args.program and not args.verbose:
             ap.error("--json with a named program requires -v")

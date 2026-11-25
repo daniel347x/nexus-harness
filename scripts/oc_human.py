@@ -89,6 +89,39 @@ async def lookup(wf, query: str) -> list[Program]:
     return [p for p in programs_from_preview(data["preview_tree"]) if query.casefold() in p.title.casefold()]
 
 
+def is_result_page(name: str) -> bool:
+    from oc_view_find import page_title
+    return page_title(plain(name)) is not None
+
+
+async def result_human(wf, page: str) -> str | None:
+    """A Manager fork's result page → its `🗣️ For the human` child's note, from the page's own
+    `For the human → [ap:…]` line (live or archived); None when it has none."""
+    from oc_view_find import page_facts
+    _, note = await wf.read_note(page)
+    child = page_facts(note)["humanHandle"]
+    if not child:
+        return None
+    _, text = await wf.read_note(child)
+    return re.sub(r"^\s*\[note:[^\]\n]*\]\n", "", text.lstrip("\n")).strip("\n")
+
+
+async def result_lookup(wf, query: str) -> list[str] | None:
+    """The result pages a query names: a handle whose node is one (read when its scry failed or named a page), or a
+    name fragment matched against --find's cached result-page titles. None: not a result-page query."""
+    from oc_view_find import cached_results
+    if HANDLE.fullmatch(query):
+        try:
+            name, _ = await wf.read_note(query)
+        except Exception:  # noqa: BLE001
+            return None
+        return [query] if is_result_page(re.sub(r"^\[name:[^\]]*\]\s*", "", name)) else None
+    pages = cached_results()
+    found = [f"[ap:{core}]" for core, page in sorted(pages.items())
+             if query.casefold() in str(page.get("title") or "").casefold()]
+    return found or None
+
+
 def parcel(root: str) -> dict:
     """A self-contained, unnamed PROGRAMS view: tags, postfix policy and modified-ascending sort included."""
     return {
@@ -136,12 +169,40 @@ def push_view(p: Program, value: dict) -> None:
 #   id=opc-human@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve one program by literal name fragment or root handle, print its unnamed PROGRAMS parcel (modified asc), publish it to shared View Recent roots by default and optionally reuse the boom modal push; ambiguous names list every candidate without pushing.,
+#   comment=Resolve one program by literal name fragment or root handle, print its unnamed PROGRAMS parcel (modified asc), publish it to shared View Recent roots by default and optionally reuse the boom modal push; ambiguous names list every candidate without pushing. A Manager fork's result page (by handle, or a fragment no program matches, from --find's cached titles) prints its For the human child's text instead, publishing nothing.,
 # ]
 async def run(args) -> int:
-    """Publish one program's human accounts; stdout is the parcel alone, diagnostics go to stderr."""
+    """Publish one program's human accounts; stdout is the parcel alone, diagnostics go to stderr. A fork's result
+    page prints its human child's text on stdout instead."""
     async with WorkflowyHTTP() as wf:
-        matches = await lookup(wf, args.program)
+        query = args.program.strip()
+        try:
+            matches = await lookup(wf, query)
+        except RuntimeError:
+            if not HANDLE.fullmatch(query) or not (pages := await result_lookup(wf, query)):
+                raise
+            matches = []
+        else:
+            if len(matches) == 1 and HANDLE.fullmatch(query) and not is_result_page(matches[0].title):
+                pages = None
+            else:
+                pages = await result_lookup(wf, query) if (HANDLE.fullmatch(query) or not matches) else None
+        if pages:
+            if len(pages) != 1:
+                print(f"0 programs and {len(pages)} fork result pages match {args.program!r}.", file=sys.stderr)
+                for page in pages:
+                    print(f"  {page}", file=sys.stderr)
+                print("Re-run with one page's handle.", file=sys.stderr)
+                return 2
+            text = await result_human(wf, pages[0])
+            if text is None:
+                print(f"{pages[0]} is a fork's result page with no 🗣️ For the human child (a boom-only result, an "
+                      f"older page, or a fork that ended before reporting): the page itself is the record "
+                      f"(oc.sh view \"{pages[0]}\").", file=sys.stderr)
+                return 1
+            print(text, flush=True)
+            print(f"(a fork's result page {pages[0]}: its account printed; nothing published to View)", file=sys.stderr)
+            return 0
         if len(matches) != 1:
             print(f"{len(matches)} programs match {args.program!r}.", file=sys.stderr)
             for p in matches:
@@ -176,9 +237,12 @@ def parser() -> argparse.ArgumentParser:
         epilog="Prints an unnamed PROGRAMS parcel: prog-human + fog-dan, full slice postfix policy, modified asc. "
                "Suppression above the selected root (and on the root itself) does not hide its pages. "
                "View publishes to shared Recent roots; it does not switch an already-open document. "
-               "Name lookup covers live program roots under Manager Sessions, not exported archives.",
+               "Name lookup covers live program roots under Manager Sessions, not exported archives. "
+               "A Manager fork's result page (🍴 Result / 🚜 Forklift), by handle, or by a fragment no program "
+               "matches (from oc.sh view --find's cached titles), prints its For the human child's text instead.",
     )
-    result.add_argument("program", help='name fragment (e.g. "Millions of events") or [ap:CORE], UUID, 8-hex handle')
+    result.add_argument("program", help='name fragment (e.g. "Millions of events") or [ap:CORE], UUID, 8-hex handle '
+                                        "(a program root, or a fork's result page)")
     result.add_argument("--view", action=argparse.BooleanOptionalAction, default=True,
                         help="publish in View's Recent roots on phone and desktop (default: true; --no-view prints only)")
     result.add_argument("--modal", action="store_true", help="also push to the Workflowy Markdown modal")

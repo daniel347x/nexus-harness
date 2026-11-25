@@ -132,16 +132,51 @@ class Lookup(unittest.IsolatedAsyncioTestCase):
 
 
 class Destinations(unittest.IsolatedAsyncioTestCase):
-    async def invoke(self, argv, matches, view_error=None):
+    async def invoke(self, argv, matches, view_error=None, pages=None, account=None):
         client = AsyncMock()
         out, err = io.StringIO(), io.StringIO()
+        lookup = AsyncMock(side_effect=matches) if isinstance(matches, Exception) else AsyncMock(return_value=matches)
         with patch.object(human, "WorkflowyHTTP", return_value=client), \
-                patch.object(human, "lookup", AsyncMock(return_value=matches)), \
+                patch.object(human, "lookup", lookup), \
+                patch.object(human, "result_lookup", AsyncMock(return_value=pages)), \
+                patch.object(human, "result_human", AsyncMock(return_value=account)), \
                 patch.object(human, "push_view", side_effect=view_error) as view, \
                 patch.object(human, "push_modal", AsyncMock(return_value="modal pushed")) as modal, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = await human.run(human.parser().parse_args(argv))
         return code, out.getvalue(), err.getvalue(), view, modal
+
+    async def test_a_result_pages_handle_prints_its_human_child_and_publishes_nothing(self):
+        page = human.Program(OTHER, "🍴 Result · Relay series: eight legs", "[ap:FRL5DN]")
+        code, out, err, view, modal = await self.invoke(["[ap:FRL5DN]", "--modal"], [page], pages=["[ap:FRL5DN]"],
+                                                        account="Relay series can now run eight legs.")
+        self.assertEqual((code, out), (0, "Relay series can now run eight legs.\n"))
+        view.assert_not_called()
+        modal.assert_not_called()
+        self.assertIn("nothing published to View", err)
+
+    async def test_an_archived_result_page_whose_scry_fails_still_prints(self):
+        code, out, _, _, _ = await self.invoke(["[ap:FRL5DN]"], RuntimeError("Workflowy: root_not_in_cache"),
+                                               pages=["[ap:FRL5DN]"], account="The account.")
+        self.assertEqual((code, out), (0, "The account.\n"))
+        with self.assertRaisesRegex(RuntimeError, "root_not_in_cache"):   # not a result page: the error stands
+            await self.invoke(["[ap:5CKYAT]"], RuntimeError("Workflowy: root_not_in_cache"), pages=None)
+
+    async def test_a_fragment_no_program_matches_tries_the_result_pages(self):
+        code, out, err, _, _ = await self.invoke(["relay"], [], pages=["[ap:FRL5DN]"], account="The account.")
+        self.assertEqual((code, out), (0, "The account.\n"))
+        code, out, err, _, _ = await self.invoke(["relay"], [], pages=["[ap:AAAAAA]", "[ap:BBBBBB]"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("0 programs and 2 fork result pages match", err)
+        code, _, err, _, _ = await self.invoke(["relay"], [], pages=["[ap:FRL5DN]"], account=None)
+        self.assertEqual(code, 1)
+        self.assertIn("no 🗣️ For the human child", err)
+
+    async def test_a_programs_handle_never_reads_for_a_result_page(self):
+        # Were result_lookup consulted, it would answer a page with no account (exit 1): the parcel proves it was not.
+        code, out, _, _, _ = await self.invoke(["[ap:5CKYAT]", "--no-view"], [PROGRAM], pages=["[ap:5CKYAT]"])
+        self.assertEqual((code, json.loads(out)), (0, human.parcel(UUID)))
+
 
     async def test_default_prints_only_one_json_line_and_publishes_view(self):
         code, out, err, view, modal = await self.invoke(["Millions"], [PROGRAM])
@@ -218,6 +253,36 @@ class Destinations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((family, verb), ("slice_group", "render"))
         self.assertEqual(params["sort_by"], "modified")
         self.assertEqual(params["lens"]["operation"], "union")
+
+
+class ResultPages(unittest.IsolatedAsyncioTestCase):
+    def notes(self, table):
+        async def read_note(handle):
+            if handle not in table:
+                raise RuntimeError("not found")
+            return table[handle]
+        return Mock(read_note=AsyncMock(side_effect=read_note))
+
+    async def test_result_lookup_by_handle_reads_the_name_and_by_fragment_uses_the_cache(self):
+        import tempfile
+        import oc_view_find
+        wf = self.notes({"[ap:FRL5DN]": ("[name: not editable] [ap:FRL5DN] 📦 🍴 Result · Relay series #x", "note"),
+                         "[ap:5CKYAT]": ("[name: not editable] [ap:5CKYAT] PROGRAM · Millions #prog-root", "")})
+        self.assertEqual(await human.result_lookup(wf, "[ap:FRL5DN]"), ["[ap:FRL5DN]"])
+        self.assertIsNone(await human.result_lookup(wf, "[ap:5CKYAT]"))
+        self.assertIsNone(await human.result_lookup(wf, "[ap:ZZZZZZ]"))
+        with tempfile.TemporaryDirectory() as folder, patch.object(oc_view_find, "STATE", Path(folder)):
+            oc_view_find._save(Path(folder) / "results.json", {"at": 1, "pages": {
+                "FRL5DN": {"title": "Relay series: eight legs"}, "OTHER1": {"title": "Boom · something"}}})
+            self.assertEqual(await human.result_lookup(wf, "RELAY series"), ["[ap:FRL5DN]"])
+            self.assertIsNone(await human.result_lookup(wf, "nothing like it"))
+
+    async def test_result_human_follows_the_pages_own_link_to_its_child(self):
+        wf = self.notes({"[ap:FRL5DN]": ("[ap:FRL5DN] 🍴 Result · R", "Created by …\n\nFor the human → [ap:HUMAN1]\n"),
+                         "[ap:HUMAN1]": ("[ap:HUMAN1] 🗣️ For the human · R", "The account.\n\nFull record → [ap:FRL5DN]"),
+                         "[ap:OLDPGE]": ("[ap:OLDPGE] 🚜 Forklift · R", "Created by forklift …\n\nROUTE: PROCEED")})
+        self.assertEqual(await human.result_human(wf, "[ap:FRL5DN]"), "The account.\n\nFull record → [ap:FRL5DN]")
+        self.assertIsNone(await human.result_human(wf, "[ap:OLDPGE]"))
 
 
 if __name__ == "__main__":

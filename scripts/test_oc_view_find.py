@@ -255,6 +255,110 @@ def test_find_prompt_allows_a_result_page_answer_only_when_the_index_has_some():
     assert "Programs only" in plain and find.SESSIONS_LENS not in plain
 
 
+class FakeView:
+    """oc_view.Workflowy for the named view: read_note answers from `notes`, anything else is unreadable."""
+    notes = {}
+    reads = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def read_note(self, handle):
+        FakeView.reads.append(handle)
+        if handle not in FakeView.notes:
+            raise RuntimeError("not found")
+        return FakeView.notes[handle]
+
+
+@pytest.fixture
+def result_page(monkeypatch):
+    FakeView.reads = []
+    FakeView.notes = {
+        "[ap:FRL5DN]": ("[name: not editable] [ap:FRL5DN] 🍴 Result · Relay series: eight legs #sift-programs--expand",
+                        PAGE_NOTE.replace("\\n", "\n")),
+        "[ap:HUMAN1]": ("[name: not editable] [ap:HUMAN1] 🗣️ For the human · Relay series: eight legs #prog-human",
+                        "Relay series can now run eight legs.\n\nFull record → [ap:FRL5DN]"),
+        "[ap:PROGRM]": ("[name: not editable] [ap:PROGRM] ⚡ QUICK PROGRAM · something #prog-root", "")}
+    monkeypatch.setattr(oc_view, "Workflowy", FakeView)
+    monkeypatch.setattr(find, "read_fork_dates", lambda forks: {FORK: (NOW_MS - 7200_000, NOW_MS - 3600_000)})
+    monkeypatch.setattr(oc_view, "history", lambda sid: [
+        {"type": "assistant", "time": {"created": NOW_MS - 3600_000},
+         "content": [{"type": "text", "text": "[ap:FRL5DN]\nDone: the cap is eight."}]}])
+    return FakeView
+
+
+def test_result_view_targets_know_a_page_by_title_from_the_cache_or_one_read(result_page, monkeypatch):
+    import asyncio
+    import program_cards
+    monkeypatch.setattr(program_cards.ProgramCards, "load", lambda self, core: None)
+    find._save(find.STATE / "roots.json", {"at": NOW, "roots": {"KNOWNP": {"title": "a program"}}})
+    assert asyncio.run(oc_view.result_view_targets(["[ap:FRL5DN]", "[ap:KNOWNP]", "[ap:PROGRM]"])) == ["[ap:FRL5DN]"]
+    assert result_page.reads == ["[ap:FRL5DN]", "[ap:PROGRM]"]   # the known program root is never read
+    result_page.reads = []
+    find._save(find.STATE / "results.json", {"at": NOW, "pages": find.parse_results(RESULT_ROWS)})
+    assert asyncio.run(oc_view.result_view_targets(["[ap:FRL5DN]"])) == ["[ap:FRL5DN]"] and result_page.reads == []
+    assert asyncio.run(oc_view.result_view_targets(["[ap:ZZZZZZ]"], no_workflowy=True)) == []
+
+
+def test_named_view_of_a_result_page_shows_the_forks_record_read_only(result_page, capsys):
+    import asyncio
+    args = SimpleNamespace(json=False, hint=None)
+    assert asyncio.run(oc_view.run_result_pages(args, ["[ap:FRL5DN]"])) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "🍴 Fork result [ap:FRL5DN] · Relay series: eight legs"
+    assert out[1].startswith(f"   fork {FORK} · Manager-Session-327 · ") and out[1].endswith(" · page live")
+    assert "   ROUTE: PROCEED" in out and "   - created [ap:QPROG1] · the relay leg-count change · quick program; its worker" in out
+    assert "🗣️ For the human [ap:HUMAN1]:" in out and "   Relay series can now run eight legs." in out
+    assert any(line.startswith(f"Its last words ({FORK}") for line in out) and "   Done: the cap is eight." in out
+    assert out[-1] == (f'Look closer: oc.sh human "[ap:FRL5DN]" · oc.sh ask {FORK} (the fork still holds its context) · '
+                       'node read "[ap:FRL5DN]" for the whole report')
+    assert not any("ask" in line and "--when-idle" in line for line in out)
+
+
+def test_a_question_about_a_result_page_says_to_ask_the_fork(result_page, capsys):
+    import asyncio
+    assert asyncio.run(oc_view.run_result_pages(SimpleNamespace(json=False, hint="why eight?"), ["[ap:FRL5DN]"])) == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("A question about a fork's result goes to the fork itself") and f"ask {FORK} --max 540" in last
+    assert asyncio.run(oc_view.run_result_pages(SimpleNamespace(json=True, hint=None), ["[ap:FRL5DN]"])) == 0
+    page = json.loads(capsys.readouterr().out)["resultPages"][0]
+    assert (page["handle"], page["fork"], page["humanHandle"], page["last"]) == (
+        "[ap:FRL5DN]", FORK, "[ap:HUMAN1]", NOW_MS - 3600_000)
+
+
+def test_main_routes_a_result_page_before_the_program_path(monkeypatch):
+    seen = {}
+
+    async def targets(handles, **kwargs):
+        return [h for h in handles if h == "[ap:FRL5DN]"]
+
+    async def view(args, handles):
+        seen["view"] = (handles, args.hint)
+        return 0
+
+    async def never(args):
+        raise AssertionError("the program path ran")
+    import oc_view_now
+    monkeypatch.setattr(oc_view, "result_view_targets", targets)
+    monkeypatch.setattr(oc_view, "run_result_pages", view)
+    monkeypatch.setattr(oc_view_now, "run_now", never)
+    monkeypatch.setattr(oc_view, "run", never)
+    for argv, hint in ((["[ap:FRL5DN]"], None), (["[ap:FRL5DN]", "-v", "--no-summary"], None),
+                       (["[ap:FRL5DN]", "-v", "--hint", "why eight?"], "why eight?")):
+        with pytest.raises(SystemExit) as exit_:
+            oc_view.main(argv)
+        assert exit_.value.code == 0 and seen.pop("view") == (["[ap:FRL5DN]"], hint)
+    with pytest.raises(SystemExit) as exit_:
+        oc_view.main(["[ap:FRL5DN]", "[ap:OTHER1]", "-v"])
+    assert exit_.value.code == 2
+
+
 def test_parse_answer_reads_match_and_none_lines():
     text = ("Here is what I found:\n- match [ap:abc123] · the proxy backoff program\nmatch [AP:ABC123] dup\n"
             "match [ap:XYZ789]: the earlier attempt\nnone · ignored once matches exist\n")
