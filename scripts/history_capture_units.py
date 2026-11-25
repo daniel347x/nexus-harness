@@ -4,6 +4,7 @@ import grp
 import os
 import pwd
 import subprocess
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 UNIT_DIR = Path('/etc/systemd/system')
@@ -57,9 +58,9 @@ def timer_status():
     return 'enabled' if _enabled_and_active(state) else 'inactive'
 
 
-def _sudo(*command, input_text=None):
+def _sudo(*command):
     try:
-        done = subprocess.run(['sudo', '-n', *command], input=input_text, capture_output=True, text=True, timeout=120)
+        done = subprocess.run(['sudo', '-n', *command], capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"sudo {' '.join(command)} timed out") from error
     if done.returncode:
@@ -70,10 +71,10 @@ def _sudo(*command, input_text=None):
 #   id=opc-history@install_capture_units,
 #   slice_labels=opc-history,opc-backup,
 #   kind=ast,
-#   comment=The shared History timer installer for oc.sh history install-capture and oc.sh backup units --install: render for the installing user and checkout, compare the exact bytes, and install through sudo -n only as needed. A dry run just compares files; a healthy repeat does not reload or start anything.,
+#   comment=The shared History timer installer for oc.sh history install-capture and oc.sh backup units --install: render for the installing user and checkout, compare the exact bytes, and install through sudo -n without writing through symlinks. A dry run just compares files; a healthy repeat does not reload or start anything.,
 # ]
 def install_capture_units(*, dry_run=False):
-    """Install the compact capture pair, or compare its rendered bytes without running systemctl."""
+    """Install the compact capture pair without following unit symlinks, or compare it without running systemctl."""
     if os.geteuid() == 0:
         raise RuntimeError('run as the user that History runs as, not as root; the installer uses sudo -n')
 
@@ -81,7 +82,7 @@ def install_capture_units(*, dry_run=False):
     for name, text in _render_units().items():
         path = UNIT_DIR / name
         try:
-            current = path.read_bytes()
+            current = None if path.is_symlink() else path.read_bytes()
         except FileNotFoundError:
             current = None
         if current != text.encode('utf-8'):
@@ -95,8 +96,11 @@ def install_capture_units(*, dry_run=False):
         return 0
 
     for path, text in changes.items():
-        _sudo('tee', str(path), input_text=text)
-        _sudo('chmod', '0644', str(path))
+        # A masked systemd unit is a symlink to /dev/null. Replace the path, not its referent.
+        with tempfile.NamedTemporaryFile() as staged:
+            staged.write(text.encode('utf-8'))
+            staged.flush()
+            _sudo('install', '-T', '-m', '0644', staged.name, str(path))
         print(f'installed {path}')
 
     states = {} if changes else _unit_states(*UNITS)

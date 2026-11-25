@@ -21,20 +21,25 @@ def systemd(tmp_path, monkeypatch):
                         lambda uid: SimpleNamespace(pw_name='dev', pw_gid=2222, pw_dir='/home/with space%'))
     monkeypatch.setattr(units.grp, 'getgrgid', lambda gid: SimpleNamespace(gr_name={2222: 'staff'}[gid]))
 
+    run_real = subprocess.run
+
     def run(argv, *, input=None, capture_output, text, timeout):
         box.calls.append(tuple(argv))
         stdout = ''
         if argv[:2] == ['sudo', '-n']:
             if box.rejected:
                 return subprocess.CompletedProcess(argv, 1, '', 'test sudo refusal')
-            if argv[2] == 'tee':
+            if argv[2] == 'install':
                 path = tmp_path / argv[-1].rsplit('/', 1)[-1]
-                assert str(path) == argv[-1]
-                path.write_bytes(input.encode('utf-8'))
-            elif argv[2] == 'chmod':
+                assert str(path) == argv[-1] and argv[3:6] == ['-T', '-m', '0644']
+                return run_real(argv[2:], capture_output=True, text=True, timeout=5)
+            if argv[2] in ('tee', 'chmod'):  # the existing backup unit file writer
                 path = tmp_path / argv[-1].rsplit('/', 1)[-1]
-                assert str(path) == argv[-1] and path.exists()
-                path.chmod(int(argv[-2], 8))
+                assert str(path) == argv[-1] and path.name in backup.UNITS
+                if argv[2] == 'tee':
+                    path.write_bytes(input.encode('utf-8'))
+                else:
+                    path.chmod(int(argv[-2], 8))
             elif argv[2:] == ['systemctl', 'daemon-reload']:
                 box.loaded, box.needs_reload = True, False
             elif argv[2:5] == ['systemctl', 'enable', '--now']:
@@ -75,11 +80,9 @@ def test_history_installer_previews_then_installs_the_pair_once(systemd, tmp_pat
     assert f'ExecStart=/bin/bash "{units.HERE / "oc.sh"}" history capture\n' in service
     assert 'OnCalendar=*:10/15\nPersistent=true\n' in timer
     assert all(stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o644 for name in units.UNITS)
-    assert systemd.calls == [
-        ('sudo', '-n', 'tee', str(tmp_path / units.SERVICE)),
-        ('sudo', '-n', 'chmod', '0644', str(tmp_path / units.SERVICE)),
-        ('sudo', '-n', 'tee', str(tmp_path / units.TIMER)),
-        ('sudo', '-n', 'chmod', '0644', str(tmp_path / units.TIMER)),
+    assert [cmd[:6] + cmd[-1:] if cmd[2] == 'install' else cmd for cmd in systemd.calls] == [
+        ('sudo', '-n', 'install', '-T', '-m', '0644', str(tmp_path / units.SERVICE)),
+        ('sudo', '-n', 'install', '-T', '-m', '0644', str(tmp_path / units.TIMER)),
         ('sudo', '-n', 'systemctl', 'daemon-reload'),
         ('sudo', '-n', 'systemctl', 'enable', '--now', units.TIMER),
     ]
@@ -97,7 +100,7 @@ def test_updates_only_changed_unit_and_recovers_without_a_rewrite(systemd, tmp_p
     (tmp_path / units.TIMER).write_text('old timer')
     systemd.calls.clear()
     units.install_capture_units()
-    assert [cmd[-1] for cmd in systemd.calls if cmd[:3] == ('sudo', '-n', 'tee')] == [str(tmp_path / units.TIMER)]
+    assert [cmd[-1] for cmd in systemd.calls if cmd[:3] == ('sudo', '-n', 'install')] == [str(tmp_path / units.TIMER)]
 
     systemd.enabled = False
     systemd.calls.clear()
@@ -122,7 +125,17 @@ def test_install_reports_root_and_sudo_errors_without_enabling(systemd, monkeypa
     systemd.rejected = True
     assert history.main(['install-capture']) == 1
     assert 'test sudo refusal' in capsys.readouterr().err
-    assert len(systemd.calls) == 1 and systemd.calls[0][:3] == ('sudo', '-n', 'tee')
+    assert len(systemd.calls) == 1 and systemd.calls[0][:3] == ('sudo', '-n', 'install')
+
+
+def test_installs_over_a_mask_without_writing_through_it(systemd, tmp_path):
+    referent = tmp_path / 'stand-in-for-dev-null'
+    referent.write_bytes(b'not a unit file')
+    timer = tmp_path / units.TIMER
+    timer.symlink_to(referent)
+    units.install_capture_units()
+    assert not timer.is_symlink() and 'OnCalendar=*:10/15' in timer.read_text()
+    assert referent.read_bytes() == b'not a unit file'
 
 
 def test_backup_setup_also_installs_history_capture(systemd, tmp_path, monkeypatch, capsys):
