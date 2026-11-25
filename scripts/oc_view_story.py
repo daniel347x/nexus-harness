@@ -150,14 +150,25 @@ def _answer_node(row):
     return _plain_title((row or {}).get("title") or (row or {}).get("name")).startswith(ANSWER_TITLE)
 
 
+# The boom's own sockets (oc_view_answer, oc_view_research): each holds its agent's brief, never a program record. E2
+# [ap:X2YFT0] found a 🧰 Boom answer socket's 11,775-character brief among a delta's changes.
+BOOM_SOCKETS = ("🧰 Boom answer ·", "🔬 Boom research ·")
+
+
+def _boom_socket(row):
+    return _plain_title((row or {}).get("title") or (row or {}).get("name")).startswith(BOOM_SOCKETS)
+
+
 def without_answers(rows):
-    """`rows` without the boom's answer nodes and anything under them, order kept: the packet, its changes and the
-    metadata probe leave them out, so a kept answer is never read back as a program record or counted as a change."""
+    """`rows` without the boom's answer nodes and anything under them, and without the boom's own sockets (`🧰 Boom
+    answer ·`, `🔬 Boom research ·`: an agent's brief), order kept: the packet, its changes and the metadata probe
+    leave them out, so a kept answer or a brief is never read back as a program record or counted as a change. A
+    socket's children (the 💬 Q&As its agent asked) stay: they are the program's agents' own answers."""
     dropped, kept = set(), []
     for row in rows:
         if _answer_node(row) or (row.get("parent_id") or row.get("parent")) in dropped:
             dropped.add(row.get("id") or row.get("uuid"))
-        else:
+        elif not _boom_socket(row):
             kept.append(row)
     return kept
 

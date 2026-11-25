@@ -316,3 +316,16 @@ def test_an_owner_restarted_mid_answer_collects_the_same_delta_seat_without_a_se
     assert second.gathers == [] and second.prompts == first.prompts  # the same material, the same seat collected
     assert second.answer_runs[0]["answerSessionId"] == "cc-answer"
     assert cache.load_entry(key)["build"]["kind"] == "delta"
+
+
+def test_the_boom_s_own_sockets_are_never_program_records_but_their_q_and_as_stay():
+    """E2's finding: a 🧰 Boom answer socket (its agent's brief) reached a delta's changes. The packet, its changes and
+    the probe leave the boom's sockets out, as B1 leaves out 🧾 Answer nodes; the 💬 Q&As under one stay."""
+    rows = [{"id": "root", "title": "⚡ QUICK PROGRAM · X"},
+            {"id": "s1", "parent_id": "root", "title": "🧰 Boom answer · X"},
+            {"id": "q1", "parent_id": "s1", "title": "💬 Q&A · the Conductor's answer"},
+            {"id": "s2", "parent_id": "root", "title": "🔬 Boom research · X"},
+            {"id": "a1", "parent_id": "root", "title": "🧾 Answer · run · words"},
+            {"id": "a2", "parent_id": "a1", "title": "under a kept answer"},
+            {"id": "leg", "parent_id": "root", "title": "⚖️ RESULT · Leg 1"}]
+    assert [row["id"] for row in T.without_answers(rows)] == ["root", "q1", "leg"]
