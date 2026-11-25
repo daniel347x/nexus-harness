@@ -2661,7 +2661,7 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every fork's one first-message text: the reader-keyed FORK head and call line, its own low-context choice, the job, the quick worker's rules, what this fork may turn into (answer itself, engage programs, offer a chosen program which may decline, start quick programs after the launch reads; a full program only on Dan's words), the held-back routing and launch groups read through seat fork-reads, overlap routing, helpers, and the report: ROUTE, the Worker id line, a Purpose per launch, the Programs block, the human child through seat report (--no-human for a boom). The --forklift hint only asks for both groups in the first batch.,
+#   comment=Every fork's one first-message text: the reader-keyed FORK head and call line, its own low-context choice, the job, the quick worker's rules, what this fork may turn into (answer itself, engage programs, offer a chosen program which may decline, start quick programs after the launch reads; a full program only on Dan's words; PROGRAM ENGAGEMENT, a routing read, named as the guidelines), the held-back routing and launch groups read through seat fork-reads, overlap routing, helpers, and the report: ROUTE, the Worker id line, a Purpose per launch, the Programs block, the human child through seat report (--no-human for a boom). The --forklift hint only asks for both groups in the first batch.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2757,7 +2757,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         f"{sid}; taken by Conductor -NNN (Q&A [ap:…])`, then the steer. On DECLINE, or no answer within the wait, the "
         "request stays yours: a new quick program, another program that fits, or back to the Manager with what you "
         "tried and the reason. With no live Conductor there is no offer. A sealed program reopens only on Dan's words "
-        "while its root is live; once archived, a new quick program names it as reading. Whatever you do, the "
+        "while its root is live; once archived, a new quick program names it as reading. PROGRAM ENGAGEMENT "
+        "[ap:FWSV8B], in your routing reads, gives the guidelines for all of this, and they are guidelines. "
+        "Whatever you do, the "
         "`Programs:` lines of your report name every program you engaged, resumed, created or were declined by, or "
         "say `none`. Beyond that request you steer, wait on, seal, resume, cancel or restart nothing.\n\n"
         "**Your reads.** The quick worker's rules follow this text. The call also gathers two groups of reads as you "

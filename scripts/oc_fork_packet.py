@@ -63,6 +63,7 @@ class Read:
 READS = (
     Read("Quick worker rules", "file", QUICK_RULES, None, "always", 40_000),
     Read("🚦 PARALLEL PROGRAMS", "note", "[ap:8TRTVQ]", None, "routing", 24_000),
+    Read("PROGRAM ENGAGEMENT", "note", "[ap:FWSV8B]", None, "routing", 16_000),
     Read("Running programs", "command", ("view", "--running", "--records"), None, "routing", 12_000),
     Read("Recent programs", "command", ("view", "--recent", "30", "--records"), None, "routing", 24_000),
     Read("Posture", "command", ("posture",), None, "launch", 16_000, ("usage",)),

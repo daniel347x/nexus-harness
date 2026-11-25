@@ -863,6 +863,7 @@ def test_the_native_note_keeps_every_duty_of_the_shared_doctrine(forklift):
                   ".oc_config.json, and curate and hand off nothing",
                   "Beyond that request you steer, wait on, seal, resume, cancel or restart nothing",
                   "A program you chose is offered it, and may decline", "**What this fork may turn into.**",
+                  "PROGRAM ENGAGEMENT [ap:FWSV8B], in your routing reads, gives the guidelines",
                   "Leave the `subagent` tool unused (never for program work)"):
         assert words in text, words
     for words in ("You are the Manager for each program you launch", "only local Anchor Points in this session's Dock",

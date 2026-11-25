@@ -164,7 +164,8 @@ PINNED_TURN_INTO = (
     "DECLINE, or no answer within the wait, the request stays yours: a new quick program, another program that fits, or "
     "back to the Manager with what you tried and the reason. With no live Conductor there is no offer. A sealed program "
     "reopens only on Dan's words while its root is live; once archived, a new quick program names it as reading. "
-    "Whatever you do, the `Programs:` lines of your report name every program you engaged, resumed, created or were "
+    "PROGRAM ENGAGEMENT [ap:FWSV8B], in your routing reads, gives the guidelines for all of this, and they are "
+    "guidelines. Whatever you do, the `Programs:` lines of your report name every program you engaged, resumed, created or were "
     "declined by, or say `none`. Beyond that request you steer, wait on, seal, resume, cancel or restart nothing.")
 
 PINNED_HELPER_POOLS = (
@@ -239,7 +240,7 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
         assert words in text, words
     for gone in ("launch no program", "only a forklift does", "PROCEED means doing your assigned job",
                  "You are no longer the Manager", "You are now the Manager's FORKLIFT", "exactly one program",
-                 "PROGRAM ENGAGEMENT", "Before each launch, do the allocator's seed step"):
+                 "Before each launch, do the allocator's seed step"):
         assert gone not in text, gone
     hint = "The call carries `--forklift`: the Manager read Dan's words as asking for a program"
     assert (hint in text) is forklift
@@ -339,7 +340,7 @@ def test_the_first_message_is_the_text_then_the_always_group_then_the_held_back_
     assert first.startswith("TEXT\n\n" + PACKET_TEXT + "\n\n===== HELD-BACK READS · gathered as you start, saved by "
                             "group · `oc.sh seat fork-reads` lists them =====\n| # | Read | Group | Size | File |")
     assert first.endswith("\n===== END OF HELD-BACK READS =====")
-    assert f"| 13 | Launch doctrine | launch | ≤ 24 KB | `{tmp_path}/{NEW}.launch.md` |" in first
+    assert f"| 14 | Launch doctrine | launch | ≤ 24 KB | `{tmp_path}/{NEW}.launch.md` |" in first
     assert f"`{tmp_path}/{NEW}.routing.md`" in first and "Quick worker rules |" not in first
 
 
