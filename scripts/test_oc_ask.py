@@ -42,7 +42,7 @@ def done(text):
 def claude(monkeypatch, tmp_path):
     env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[], edits=[], stamps=[],
                           asker={"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"},
-                          states=[], busy=[], kwargs=[],
+                          states=[], busy=[], kwargs=[], pointers=[],
                           context={"ok": False, "reason": "no completed model call yet in this generation"})
 
     def call(method, **p):
@@ -85,6 +85,7 @@ def claude(monkeypatch, tmp_path):
         return f'{{"success": true, "ap_id": "QA{len(env.recorded):04d}"}}'
     monkeypatch.setattr(oc_steer, "record_steer", record)
     monkeypatch.setattr(oc_ask, "edit_note", lambda handle, note: env.edits.append((handle, note)))
+    monkeypatch.setattr(oc_ask, "append_line", lambda handle, line: env.pointers.append((handle, line)))
     monkeypatch.setenv("OC_ASK_DIR", str(tmp_path / "asks"))   # the ledger: never the real one
     env.question = tmp_path / "q.md"
     env.question.write_text("what is 17 times 23?", encoding="utf-8")
@@ -637,9 +638,10 @@ def test_a_manager_asking_inside_a_program_gets_a_pointer_in_its_session_dock(cl
     assert pointer["name"].startswith("💬 Q&A pointer · ") and "[ap:QA0001]" in pointer["body"]
     assert "[ap:U3GPQ3]" in pointer["body"] and len(pointer["body"].splitlines()) == 1
     assert "→ [ap:QA0001] · pointer [ap:QA0002] in Manager-Session-250's Dock" in out
-    claude.asker, claude.recorded = dict(WORKER), []   # not a Manager: no pointer
+    claude.asker, claude.recorded = dict(WORKER), []   # another program's worker: no Dock pointer; it is outside
     run(capsys, "cc-1", "--file", claude.question)
-    assert [r["parent"] for r in claude.recorded] == ["[ap:ASKER1]"]
+    assert [r["parent"] for r in claude.recorded] == ["[ap:QR0POH]"]
+    assert claude.pointers == [("[ap:ASKER1]", '💬 Q&A [ap:QA0001] · asked [ap:U3GPQ3] · "what is 17 times 23?"')]
 
 
 def test_no_record_writes_nothing_at_send(claude, capsys, docks):
@@ -649,6 +651,94 @@ def test_no_record_writes_nothing_at_send(claude, capsys, docks):
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
     assert code == 0 and out.startswith("📨 sent") and out.splitlines()[0].endswith("--no-record")
     assert not claude.recorded and not claude.edits and not docks and oc_ask.ledger_read("cc-1", "m1") is None
+
+
+# ------------------------------------------------- an asker outside the program it asks ([ap:NO3P6I] §2.8, F2)
+
+def conductor_of(monkeypatch, program="[ap:PROG1]"):
+    """`oc.sh ask "[ap:PROG1]"` resolves to its Conductor cc-1 (no socket); its 📁 Working notes are wn-uuid."""
+    monkeypatch.setattr(oc_ask, "resolve", lambda h: ("cc-1", f"the current Conductor of {program}", None, program))
+
+    async def home(asked):
+        return "wn-uuid", f"📁 Working notes of {asked}"
+    monkeypatch.setattr(oc_steer, "program_record_home", home)
+
+
+def test_a_forks_question_to_a_program_is_kept_in_that_program_with_one_pointer_in_its_result(claude, capsys,
+                                                                                             monkeypatch):
+    conductor_of(monkeypatch)
+    claude.asker = fork_of("248", "[ap:RES001]")
+    claude.record = {**IDLE, "socket": None, "role": "conductor", "program": "[ap:PROG1]"}
+    claude.receipts["m1"] = done("TAKE")
+    code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
+    assert code == 0 and [r["parent"] for r in claude.recorded] == ["wn-uuid"]   # in the program, not the Result
+    assert claude.pointers == [("[ap:RES001]", '💬 Q&A [ap:QA0001] · asked [ap:PROG1] · "what is 17 times 23?"')]
+    footer = out.splitlines()[-1]   # the handle the fork's TAKE line cites, where it can copy it
+    assert footer.endswith("Q&A recorded under 📁 Working notes of [ap:PROG1] → [ap:QA0001] · pointer line in [ap:RES001]")
+    code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)   # collected again later: no second pointer
+    assert code == 0 and len(claude.pointers) == 1 and "· pointer line in [ap:RES001]" in out
+
+
+def test_a_worker_asking_another_programs_worker_files_it_under_that_workers_socket(claude, capsys):
+    claude.asker = dict(WORKER)   # a worker of [ap:PROG1]
+    claude.record = {**IDLE, "socket": "[ap:OTHER1]", "program": "[ap:PROG2]"}
+    claude.receipts["m1"] = done("Reading B.")
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and [r["parent"] for r in claude.recorded] == ["[ap:OTHER1]"]
+    assert claude.pointers == [("[ap:ASKER1]", '💬 Q&A [ap:QA0001] · asked [ap:PROG2] · "what is 17 times 23?"')]
+    assert "Q&A recorded under [ap:OTHER1] (the asked session's socket, in [ap:PROG2]) → [ap:QA0001]" in out
+
+
+def test_inside_its_own_program_a_helpers_lead_and_no_record_are_as_before(claude, capsys, monkeypatch):
+    claude.receipts["m1"] = done("Reading B.")
+    claude.asker = dict(WORKER)   # a worker asking its own program's Conductor: under its own socket, no pointer
+    claude.record = {**IDLE, "socket": None, "role": "conductor", "program": "[ap:prog1]"}
+    run(capsys, "cc-1", "--file", claude.question)
+    assert [r["parent"] for r in claude.recorded] == ["[ap:ASKER1]"] and not claude.pointers
+    helper = oc_managers.identity_of({"conversation": "cc-help0001-0000", "backend": "claude", "manager": False,
+                                      "numbers": []}, {"role": "helper", "parent": "cc-1", "socket": "[ap:HELP01]"})
+    claude.asker, claude.recorded = helper, []   # a helper asking its lead by id: as before, though it has no program
+    claude.record = {**IDLE, "program": "[ap:PROG1]"}
+    run(capsys, "cc-1", "--file", claude.question)
+    assert [r["parent"] for r in claude.recorded] == ["[ap:HELP01]"] and not claude.pointers
+    claude.asker, claude.recorded = fork_of("248", "[ap:RES001]"), []   # --no-record: nothing, no pointer
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 0 and not claude.recorded and not claude.pointers and "Q&A not recorded (--no-record)" in out
+
+
+def test_a_failed_pointer_warns_once_and_never_fails_the_ask(claude, capsys, monkeypatch):
+    conductor_of(monkeypatch)
+    claude.asker = fork_of("248", "[ap:RES001]")
+    claude.record = {**IDLE, "socket": None, "role": "conductor", "program": "[ap:PROG1]"}
+    claude.receipts["m1"] = done("391.")
+
+    def broken(handle, line):
+        raise RuntimeError("concurrent_edit_detected")
+    monkeypatch.setattr(oc_ask, "append_line", broken)
+    code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
+    assert code == 0 and "391." in out and out.count("⚠️") == 1
+    assert "⚠️ the 💬 Q&A pointer line could not be appended to [ap:RES001] (concurrent_edit_detected)" in out
+    assert out.splitlines()[-1].endswith("→ [ap:QA0001]")
+
+
+def test_a_qa_recorded_only_when_the_answer_lands_gets_its_pointer_then(claude, capsys, monkeypatch):
+    conductor_of(monkeypatch)
+    claude.asker = fork_of("248", "[ap:RES001]")
+    claude.record = {**IDLE, "socket": None, "role": "conductor", "program": "[ap:PROG1]"}
+    claude.receipts["m1"] = done("391.")
+    real = oc_ask.capture
+    calls = []
+
+    def flaky(parent, sid, name, body):   # the send's capture fails; the answer's succeeds
+        calls.append(parent)
+        if len(calls) == 1:
+            raise RuntimeError("daemon busy")
+        return real(parent, sid, name, body)
+    monkeypatch.setattr(oc_ask, "capture", flaky)
+    code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
+    assert code == 0 and calls == ["wn-uuid", "wn-uuid"]
+    assert claude.pointers == [("[ap:RES001]", '💬 Q&A [ap:QA0001] · asked [ap:PROG1] · "what is 17 times 23?"')]
+    assert out.splitlines()[-1].endswith("→ [ap:QA0001] · pointer line in [ap:RES001]")
 
 
 def test_no_reply_marks_the_waiting_qa(claude, capsys):

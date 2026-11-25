@@ -50,11 +50,15 @@
             its outcome line says what to re-arm. Other refusals, attention and UNKNOWN remain non-zero.
   record   one `💬 Q&A · ‹first words›` node through oc_steer.record_steer, written when the question is sent, marked
            as waiting (its receipt and re-attach line), and filled in with the answer by whoever collects it first:
-           this call or a later --wait-on (the ledger under ask_dir() maps the receipt to its Q&A). It goes under the
-           ASKER's socket (a worker asking its Conductor), else a fork's own 🍴 Result, else the target's socket, else
-           (a program root asked) that program's 📁 Working notes or its root, else the asking Manager's session Dock
-           (a fork without its Result: its Manager's). A Manager whose Q&A lands inside a program also gets a one-line
-           pointer in its session Dock. --no-record turns it all off. No gate-record line: a question changes nothing.
+           this call or a later --wait-on (the ledger under ask_dir() maps the receipt to its Q&A). An asker OUTSIDE
+           the program it asks (another program's agent, or none: a Manager's fork, a quick worker; [ap:NO3P6I] §2.8)
+           files it in that program: the target's socket, else the program's 📁 Working notes or its root; one line
+           `💬 Q&A [ap:…] · asked [ap:PROG] · "‹first words›"` is appended to the asker's own socket or fork Result, once,
+           at send (a failed line warns and never fails the ask). Otherwise it goes under the ASKER's socket (a worker
+           asking its Conductor), else a fork's own 🍴 Result, else the target's socket, else (a program root asked)
+           that program's 📁 Working notes or its root, else the asking Manager's session Dock (a fork without its
+           Result: its Manager's). A Manager whose Q&A lands inside a program also gets a one-line pointer in its
+           session Dock. --no-record turns it all off. No gate-record line: a question changes nothing.
   ledger   every send writes its entry under ask_dir() (with or without a Q&A): the state at send, sent_at,
            opened_turn (true · false · null), whenIdle and check ({model, effort} or null), so a --wait-on keeps them.
 
@@ -808,10 +812,44 @@ def manager_dock(who: dict | None) -> tuple[str | None, str]:
         None, f"no socket, and no certain Manager-Session-{session} Dock")
 
 
-def qa_home(who: dict | None, target_socket: str | None, program: str | None) -> tuple[str | None, str]:
-    """Where the 💬 Q&A goes → (parent, where): the asker's socket (a worker asking its Conductor), else a fork's own
-    🍴 Result, else the target's socket, else the asked program's 📁 Working notes (else its root), else the asking
-    Manager's session Dock (manager_dock); (None, why) when none of them is known."""
+def program_key(handle) -> str | None:
+    """A program handle's comparable identity: the AP core upper-cased (`[ap:x1y2z3]` or a bare 6-character core),
+    anything else (a UUID, a prefix) as given, lower-cased; None for nothing."""
+    value = str(handle or "").strip().strip("`'\"")
+    found = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", value) or re.fullmatch(r"([A-Za-z0-9]{6})", value)
+    return found.group(1).upper() if found else (value.lower() or None)
+
+
+def asked_from_outside(who: dict | None, asked: str | None, target_sid: str | None = None) -> bool:
+    """Whether the asker is outside the program it asks ([ap:NO3P6I] §2.8): a program is asked (`asked`, the program
+    root named or the target session's own program) and the asker belongs to another program or to none (a Manager's
+    fork, a quick worker with no program). Never a Manager's own ask, a caller with no session id (a terminal), or a
+    helper asking its lead by id; an agent asking inside its own program is inside."""
+    import oc_managers
+    key = program_key(asked)
+    if not key:
+        return False
+    kind = oc_managers.kind_of(who)
+    if kind in ("manager", "unknown"):
+        return False
+    if kind == "helper" and target_sid and (who or {}).get("lead") == target_sid:
+        return False
+    return program_key((who or {}).get("program")) != key
+
+
+def qa_home(who: dict | None, target_socket: str | None, program: str | None, *, asked: str | None = None,
+            target_sid: str | None = None) -> tuple[str | None, str]:
+    """Where the 💬 Q&A goes → (parent, where). An asker outside the program it asks (asked_from_outside; `asked` is
+    the target's program, default `program`): in that program, the target's socket when it has one, else the
+    program's 📁 Working notes (else its root); its own record gets the pointer line (write_pointer). Otherwise, as
+    before: the asker's socket (a worker asking its Conductor), else a fork's own 🍴 Result, else the target's socket,
+    else the asked program's 📁 Working notes (else its root), else the asking Manager's session Dock (manager_dock);
+    (None, why) when none of them is known."""
+    asked = asked or program
+    if asked_from_outside(who, asked, target_sid):
+        if target_socket and program_key(target_socket) != program_key(asked):
+            return target_socket, f"{target_socket} (the asked session's socket, in {asked})"
+        return asyncio.run(oc_steer.program_record_home(asked))
     mine = (who or {}).get("socket")
     if mine:
         return mine, f"{mine} (the asker's socket)"
@@ -903,13 +941,61 @@ def edit_note(handle: str, note: str) -> None:
     async def run():
         async with Workflowy() as wf:
             return await wf.call("node", "edit", {"node_handle": handle, "note": note, "diff": "none"})
-    reply = asyncio.run(run())
+    acknowledged(asyncio.run(run()))
+
+
+def acknowledged(reply) -> None:
+    """Raise unless a Workflowy write's reply opens with `success: true`."""
     try:
         head, _ = json.JSONDecoder().raw_decode((reply or "").lstrip())
     except ValueError:
         head = None
     if not isinstance(head, dict) or head.get("success") is not True:
         raise RuntimeError(str(reply)[:160])
+
+
+def append_line(handle: str, line: str) -> None:
+    """Append one line to a node's note (node.append_note, a newline before it). Raises unless it says success."""
+    async def run():
+        async with Workflowy() as wf:
+            return await wf.call("node", "append_note", {"node_handle": handle, "text": line})
+    acknowledged(asyncio.run(run()))
+
+
+def pointer_home(who: dict | None) -> str | None:
+    """Where an outside asker's pointer line goes: a fork's own 🍴 Result, else its own socket (a worker, lead seat,
+    helper or other seat); None for the inbox agent (its page is not a work record) or an asker with neither, such as
+    a Conductor, whose answer footer names the Q&A instead."""
+    import oc_managers
+    if oc_managers.kind_of(who) == "inbox":
+        return None
+    return (who or {}).get("result") or (who or {}).get("socket")
+
+
+def pointer_line(qa: str, asked: str, question: str) -> str:
+    """`💬 Q&A [ap:…] · asked ‹program handle› · "‹the question's first words›"`."""
+    return f'💬 Q&A {qa} · asked {asked} · "{qa_name(question).split(" · ", 1)[1]}"'
+
+
+def write_pointer(who: dict | None, asked: str, qa: str | None, question: str) -> str:
+    """An outside asker's one pointer line in its own record (pointer_home), once per Q&A → the footer's words ('' when
+    there is no Q&A or no home). A failed append is one ⚠️ line and never fails the ask."""
+    home = pointer_home(who)
+    if not home or not qa:
+        return ""
+    try:
+        append_line(home, pointer_line(qa, asked, question))
+    except Exception as e:  # noqa: BLE001 - a pointer is never the reason a question fails
+        print(f"⚠️ the 💬 Q&A pointer line could not be appended to {home} ({str(e)[:160]}); the Q&A is {qa}",
+              flush=True)
+        return ""
+    return f" · pointer line in {home}"
+
+
+def recorded_handle(kept: str) -> str | None:
+    """The new 💬 Q&A's handle out of record_qa's footer words (`… → [ap:…]`), or None."""
+    found = re.search(r"→ (\S+)", kept or "")
+    return found.group(1) if found else None
 
 
 def send_entry(sid: str, mid: str, question: str, state: str, who: dict | None, asked: str,
@@ -926,12 +1012,13 @@ def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, soc
             extra: dict | None = None) -> dict:
     """At send: the 💬 Q&A at qa_home, marked as waiting, with its receipt and re-attach line; when a Manager asks and
     the target belongs to a program (`target_program`), a one-line pointer in the Manager's session Dock, whose
-    uncurated tail never shows a program's inside; the ledger entry (send_entry, written with or without a Q&A) → the
-    entry. A failure is one ⚠️ line: the question is already sent, and the answer is then recorded when it lands, as
-    before."""
+    uncurated tail never shows a program's inside; when the asker is outside the program it asks, the Q&A goes in that
+    program and one pointer line in the asker's own record (write_pointer; the ledger keeps its footer words, so a
+    later --wait-on never writes a second); the ledger entry (send_entry, written with or without a Q&A) → the entry.
+    A failure is one ⚠️ line: the question is already sent, and the answer is then recorded when it lands, as before."""
     import oc_managers
     entry = send_entry(sid, mid, question, state, who, asked, extra)
-    parent, where = qa_home(who, socket, program)
+    parent, where = qa_home(who, socket, program, asked=target_program, target_sid=sid)
     if not parent:
         ledger_save(entry)
         return entry
@@ -954,6 +1041,8 @@ def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, soc
                 entry["pointer_where"] = dock_where
             except Exception as e:  # noqa: BLE001
                 print(f"⚠️ the 💬 Q&A pointer could not be written in {dock_where} ({str(e)[:160]})", flush=True)
+    if entry["qa"] and asked_from_outside(who, target_program, sid):
+        entry["asker_pointer"] = write_pointer(who, target_program, entry["qa"], question)
     ledger_save(entry)
     return entry
 
@@ -1143,6 +1232,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         title = str((record.get("labels") or {}).get("title") or "")
         who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
         socket = named_socket or record.get("socket")
+        target_program = record.get("program")
         context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0]) if copy == 'live' else lambda: ''
         answer_msg = None
     else:
@@ -1183,6 +1273,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
                                               (session.get("title") or "")[:60]) if bit)
         socket = named_socket or oc_steer.seat_socket(session)
+        target_program = (session.get("metadata") if isinstance(session.get("metadata"), dict) else {}).get("program")
         tokens = msg_tokens(answer_msg) if answer_msg else {}
         used = (tokens.get("input", 0) + tokens.get("cache", {}).get("read", 0)
                 + tokens.get("cache", {}).get("write", 0)) if tokens else 0
@@ -1214,12 +1305,17 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         if qa:
             if entry.get("pointer"):
                 kept += f" · pointer {entry['pointer']} in {entry.get('pointer_where')}"
+            kept += entry.get("asker_pointer") or ""   # written once, at send: reported, never written again
             asked = entry.get("asked") or asked
         else:
-            parent, where = (None, "--no-record") if a.no_record else qa_home(asking, socket, program)
+            target = program or target_program
+            parent, where = ((None, "--no-record") if a.no_record else
+                             qa_home(asking, socket, program, asked=target, target_sid=sid))
             kept = (f"Q&A not recorded ({where})" if not parent else
                     record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label"),
                               copy=copy))
+            if parent and asked_from_outside(asking, target, sid):   # no Q&A at send, so no pointer yet: one now
+                kept += write_pointer(asking, target, recorded_handle(kept), question)
         print(f"── asked {asked} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · {kept}")
         return 0
     wake = oc_doorbell.wake_line(f"{sid} answers", oc_doorbell.WAIT_ENDED, f"`{rewait}`",
@@ -1266,7 +1362,10 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"the answer checker's Claude model (env OC_ASK_CHECK_MODEL; default {CHECK_MODEL})")
     ap.add_argument("--force-context", action="store_true",
                     help="ask a target at or past its land-by context line anyway (refused without it)")
-    ap.add_argument("--no-record", action="store_true", help="write no 💬 Q&A node (under the asker's socket, else "
+    ap.add_argument("--no-record", action="store_true", help="write no 💬 Q&A node (an asker outside the program it "
+                                                             "asks: in that program, the target's socket or its Working "
+                                                             "notes, with a pointer line in the asker's own socket or "
+                                                             "fork Result; otherwise under the asker's socket, else "
                                                              "a fork's own Result, else the target's socket, else the "
                                                              "asked program's Working notes, else the asking Manager's "
                                                              "session Dock) and no pointer")
