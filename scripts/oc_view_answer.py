@@ -265,16 +265,81 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
         "> The question: ‹…›"])
 
 
+def _delta_parts(run: dict, title: str, target: str, prompt: str) -> dict:
+    """A delta's four paragraphs of the answering brief (E2's tested brief [ap:10RGBW], [ap:NO3P6I] §1.8): the opening
+    "as an update", the material and its two files, the Work lead (with E2's added line: run again what a change
+    touches) and the merge paragraph, plus its line on the Q&As already asked. `run["delta"]` is
+    oc_view_run._delta_generation's record."""
+    from oc_view_cache import utc_minute
+    from oc_view_summary import THREAD_HEAD, _asked
+    delta = run["delta"]
+    same, changed = bool(delta.get("sameWords")), delta.get("changed") is not False
+    what = ("the boom answered these same words before" if same else
+            "the boom answered a question this one nearly repeats before, and that answer is your starting point")
+    what += (", and the program's records have changed since" if changed else
+             "; nothing in the program's records has changed since")
+    opening = (f"You are a QUICK WORKER answering one question about one program for the boom, with tools, **as an "
+               f"update**: {what}. Program: {title} ({target}). Run {run.get('runId')}; the earlier answer: run "
+               f"{delta.get('baseRun')}. This is a question, not a task: research, then answer in chat.")
+    held = ["the earlier answer whole and verbatim", "the table of contents of what changed since it"]
+    if delta.get("inline"):
+        held.append("the changes themselves, whole (they are small)")
+    if THREAD_HEAD.splitlines()[0] in prompt:
+        held.append("the earlier questions whose answers this one needs, whole")
+    gathered, at = delta.get("gatheredAt"), delta.get("baseAt")
+    since = (time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(float(gathered))) if isinstance(gathered, (int, float))
+             else "the earlier answer's time")
+    material = (
+        "**Your material is already in this message**, below `# The material`: " + ", ".join(held) + "; and Dan's "
+        "question, last. Two files hold the rest" + ("; the first is also inline" if delta.get("inline") else
+                                                     "; they are not in this message") + ":\n"
+        f"- **What changed since the earlier answer:** `{delta.get('changesPath')}` ({delta.get('changesCharacters', 0):,} "
+        f"characters, about {delta.get('changesTokens', 0):,} tokens by the boom's estimate): every program record new "
+        "or revised since the earlier answer's cut, whole, in history order, each under its `### C‹nnnn› · class · "
+        "handle · title` heading; the table of contents lists them with their lines and sizes. The boom's own change "
+        "finder compares each record's name and text with the cut, so a record only moved is not in it. The file opens "
+        "with the orientation (the card, and the SkyView, the current Briefs or a quick assignment where they changed).\n"
+        f"- **The whole program as it stands now:** `{delta.get('packetPath')}` ({delta.get('packetCharacters', 0):,} "
+        "characters), the packet a full build would read, for anything the earlier answer did not cover.\n"
+        "Search either file with `rg -n` before reaching for Workflowy, and read a block whole once it bears on the "
+        "question.\n"
+        f"- **When:** the earlier answer's records were gathered at about {utc_minute(gathered)} ({_asked(gathered)}) "
+        f"and the answer was written at {utc_minute(at)} ({_asked(at)}). **Code is not in the records:** what the "
+        "earlier answer says about code it read then; in the repository it names, `git log --since=" + since
+        + " -- ‹paths›` and `git diff ‹commit› main -- ‹path›` show what changed since.")
+    work = ("**Work.** Start from the earlier answer and the table of contents. Read whole the changed records that bear "
+            "on the question (`rg -n` the changes file for its terms, then open each block that hits at its heading); a "
+            "change that does not bear on the question needs no reading. For each thing the earlier answer says, ask "
+            "whether a change touches it: the code it quoted, the state it reported (running, uncommitted, not on "
+            "`main`), the decisions it left to Dan. Where the earlier answer ran or tested something and a change "
+            "touches it, run it again on today's code. Look something up only when the answer turns on it: a record the "
+            "material cites, a term it does not define, what the code does now, what a session said. Stop when the next "
+            "lookup would not change the answer.")
+    asked = ("The Q&As in the changes file and those the earlier answer cites were already asked: never re-ask those.")
+    merge = ("**Bring the answer up to date: merge, never append.** Write one answer to the question as things stand "
+             "now: the earlier answer brought up to date" + ("" if same else " and turned to this question's aim")
+             + ", not the earlier answer followed by an update. Keep what still holds, where it is; correct what "
+             "changed, where it is said; remove what is no longer true; add what is new where it belongs; and when the "
+             "change is large enough that the old shape no longer fits, reshape it. Where a change contradicts the "
+             "earlier answer, the change wins: the earlier answer is a model-written account, not evidence. Label any "
+             "claim of the earlier answer you carry over without re-checking when its source may have changed. Keep "
+             "the update about the earlier answer's size; the history goes in a sentence where the current state is "
+             f"what the question needs. End with `## What changed since the earlier answer ({_asked(at)})`: one line "
+             "for each thing this update changed, with the record or commit that changed it.")
+    return {"opening": opening, "material": material, "work": work, "asked": asked, "merge": merge}
+
+
 # @beacon[
 #   id=oc-view-answer@prepare_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The answering agent's brief and first-message attachment (spec Appendix A): route and material, who is waiting and must not be asked or paused, work and never lines, Dan's words and the exact ask command, web rule, context check before a large read and exact final PARTIAL marker only for important unchecked work. What Dan reads includes the sealed writer's SYSTEM and FOCUS_SYSTEM verbatim. The chained ask request ends the brief; the attachment adds the three live clauses and the material with the question last. Both texts go to scratch.,
+#   comment=The answering agent's brief and first-message attachment (spec Appendix A): route and material, who is waiting and must not be asked or paused, work and never lines, Dan's words and the exact ask command, web rule, context check before a large read and exact final PARTIAL marker only for important unchecked work. What Dan reads includes the sealed writer's SYSTEM and FOCUS_SYSTEM verbatim. The chained ask request ends the brief; the attachment adds the three live clauses and the material with the question last. Both texts go to scratch. A question's delta (run delta, [ap:NO3P6I] §1.8) changes four paragraphs as E2's tested brief did (_delta_parts: the opening as an update, the material and its two files, the Work lead with its run-it-again line, the merge-never-append paragraph); the rest is the same.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
-    """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last);
-    `clauses` the [(handle, text)] read_clauses returns. The brief is the socket's note and the head of the first
-    message; the attachment adds the clauses and the material. Both are written to the run's scratch."""
+    """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last), or
+    a delta's material (oc_view_summary.delta_prompt) when `run["delta"]` names one; `clauses` the [(handle, text)]
+    read_clauses returns. The brief is the socket's note and the head of the first message; the attachment adds the
+    clauses and the material. Both are written to the run's scratch."""
     from oc_view_cache import opus_tokens
     from oc_view_summary import FOCUS_SYSTEM, SYSTEM, THREAD_HEAD
     scratch = pack.host_path(str(run["scratch"]))
@@ -309,21 +374,30 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         material += (f" The whole packet is at {run['packetPath']}; search it with `rg -n` before reaching for "
                      "Workflowy.")
     waiting = waiting_paragraph(run)
+    opening = (f"You are a QUICK WORKER answering one question about one program for the boom, with tools. Program: "
+               f"{title} ({target}). Run {run.get('runId')}. This is a question, not a task: research, then answer in "
+               "chat.")
+    work = ("**Work.** Start from what you hold and what the gatherer found. Look something up only when the answer "
+            "turns on it: a record the material cites, a term it does not define, what the code does now, what a "
+            "session said. Stop when the next lookup would not change the answer.")
+    asked, merge = "The gatherer's Q&As are in your material: never re-ask those.", None
+    if isinstance(run.get("delta"), dict):
+        # A question's delta: E2's four tested paragraphs ([ap:10RGBW]); everything else in the brief is the same.
+        parts = _delta_parts(run, title, target, prompt)
+        opening, material, work, asked, merge = (parts[name] for name in ("opening", "material", "work", "asked",
+                                                                           "merge"))
     brief = "\n\n".join([
-        f"You are a QUICK WORKER answering one question about one program for the boom, with tools. Program: {title} "
-        f"({target}). Run {run.get('runId')}. This is a question, not a task: research, then answer in chat.",
+        opening,
         material,
         *([waiting] if waiting else []),
-        "**Work.** Start from what you hold and what the gatherer found. Look something up only when the answer turns "
-        "on it: a record the material cites, a term it does not define, what the code does now, what a session said. "
-        "Stop when the next lookup would not change the answer.\n"
+        work + "\n"
         "- Read-only, anywhere: Workflowy by handle (archives too), `node.search` and `slice_group.sift`, renders "
         "headings-only first; Project Maps, Slice Catalogs and `beacon.snippet` for code (the clauses below say how); "
         f"repository files; `bash {launcher} peek --sid … --index` and `bash {launcher} search …` for what a session "
         f"did; `bash {launcher} view {_quoted(target)} -v --no-summary`.\n"
         f"- **Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask the Conductor first, or the agent the "
         "sessions index shows did the work when it clearly knows better, and ask again when that helps: one specific "
-        "question per ask, with handles. The gatherer's Q&As are in your material: never re-ask those. An idle agent: "
+        f"question per ask, with handles. {asked} An idle agent: "
         "the command below, in the foreground; on exit 2 run its `--wait-on` line again, never resending. A running "
         "agent: ask the Conductor to relay, with the request at the end of this brief. A trimmed agent: read its "
         "history. Label every answer as that agent's word, and check what can be checked.\n"
@@ -333,6 +407,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "have. " + PARTIAL_INSTRUCTION + "\n\n"
         f"How to ask, the question in a quoted heredoc:\n```\nbash {launcher} ask ‹id or {_quoted(target)}› "
         f"{ask_flags} <<'EOF'\n‹the question›\nEOF\n```",
+        *([merge] if merge else []),
         "**Never** write in Workflowy (no `## Result`: the boom records your answer, and `ask` writes its own Q&A); "
         "change code, records or the program; steer or rule; start helpers; run `oc.sh view` with a summary (`-v` "
         "without `--no-summary`, `--hint`, `--tools`, `--refresh`); refresh a map or cache; restart anything; open a "

@@ -75,6 +75,12 @@ ANSWER_TITLE = "🧾 Answer ·"
 ANSWER_TITLE_WORDS = 60
 ASKED_LIMIT = 30
 OLDER_QUESTIONS = 40
+# A question asked again ([ap:NO3P6I] §1.8): within the hour of its stored answer (or of the last check that found its
+# records unchanged) the stored answer; later, a delta on it when the records changed, else the stored answer with
+# UNCHANGED_LINE. A delta's changes go inline whole up to DELTA_INLINE_TOKENS (E2 [ap:X2YFT0]: about 50K), past it
+# as a file with their table of contents inline; past the size's ceiling C a full build replaces the delta.
+UNCHANGED_LINE = "Nothing in the program's records has changed since this answer ({when})."
+DELTA_INLINE_TOKENS = 50_000
 
 
 def opus_tokens(value):
@@ -710,7 +716,7 @@ def find_question(record, *, root=None, program=None):
 #   id=oc-view-cache@choose_action,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) is never updated on its own: request consults this for it only when its answer is missing or failed, or on --refresh, and its build is always a fresh full one. Age or messages alone never spend a call.,
+#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) asked again is decided by question_action instead (its hour, then a delta when its records changed); request consults this for a question only when it has no earlier answer to build on, or on --refresh. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -721,9 +727,9 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     is not permission to invent a changed result or start a model full build.
     A `delta` here means "an update is due"; the owner measures the packet and
     plan_build decides whether it really runs as a delta or as a full rebuild.
-    A question is always a tool question: request never asks this about a usable
-    tool answer (only --refresh rebuilds one), so for a question it decides only a
-    missing answer's first build, a failed key's hour, and --refresh.
+    A question is always a tool question: one asked again, or a near-repeat, is
+    decided by question_action; request asks this only about a question with no
+    earlier answer to build on (its first build, a failed key's hour) and --refresh.
     """
     now = time.time() if now is None else now
     entry, probe = entry or {}, probe or {}
@@ -790,10 +796,80 @@ def full_owed(base, configuration, now=None):
 
 
 # @beacon[
+#   id=oc-view-cache@question_action,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The same-words decision for a question ([ap:NO3P6I] §1.8), pure: from its base (oc_view_run.question_base) within the hour of the stored answer, or of the last check that found the program's records unchanged, the stored answer (no run; UNCHANGED_LINE when that check said so); older, an update on it (kind delta: the owner checks the records without a model call and then shows the stored answer, builds the delta, or a full build on a trigger, question_full_reason); a near-repeat (the selector's base) an update on that answer; no base a full build, a swept answer to these words attached as related; --refresh a full build. Age alone never forces a full build.,
+# ]
+def question_action(base, *, refresh=False, now=None):
+    """How a question is answered from its base ([ap:NO3P6I] §1.8) → {"kind", "reason"}: kind None (the stored answer:
+    no run), "delta" (an update is due on the base: the owner decides nothing changed, a delta or a full build) or
+    "full" (a fresh build; --refresh, or no earlier answer to build on).
+
+    `base` is oc_view_run.question_base's: {"key", "sameWords", "usable", "at", "checkedAt", "recordId", …} or None.
+    The same words within the hour of the stored answer, or of the last check that found the records unchanged
+    ("checkedAt"), are the stored answer; older, an update. A near-repeat (the selector's base, usable) is an update on
+    that answer whatever its age. Anything else, a swept answer to these words included, is a full build."""
+    now = time.time() if now is None else now
+    base = base if isinstance(base, dict) else {}
+    held = base.get("usable")
+    if refresh:
+        return {"kind": "full", "reason": "Explicit refresh rebuilds from current sources"
+                + ("; the stored answer is attached as related." if held or base.get("recordId") else ".")}
+    if held and base.get("sameWords"):
+        at, checked = _number(base.get("at")) or 0, _number(base.get("checkedAt")) or 0
+        if now < max(at, checked) + HOUR:
+            return {"kind": None, "reason": UNCHANGED_LINE.format(when=base.get("when") or "its time") if checked > at
+                    else "Within the hour of this answer: the stored answer."}
+        return {"kind": "delta", "reason": "The stored answer is more than an hour old: the program's records are "
+                "checked for changes since it, and it is brought up to date if they changed."}
+    if held:
+        return {"kind": "delta", "reason": "A near-repeat of an earlier question: that answer is brought up to date "
+                "for this one."}
+    return {"kind": "full", "reason": "A new question: a full build" + (
+        ", the earlier answer to these words attached as related (its heavy entry aged out)." if base.get("recordId")
+        else ".")}
+
+
+# @beacon[
+#   id=oc-view-cache@question_full_reason,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Why a full build replaces a question's delta ([ap:NO3P6I] §1.8), or None when the delta runs: --refresh; a partial or failed base; three deltas in a row (MAX_DELTAS); a swept cut (no heavy entry or no fingerprints); a wider scope than the base answered (asked at a larger size than it; for a near-repeat the selector's base already means the same scope); the changes since its cut over the size's ceiling C. Age is never a reason.,
+# ]
+def question_full_reason(base, *, refresh=False, numbers=None, changes_tokens=None):
+    """Why a full build replaces the delta on this base entry (one line), or None. `numbers` is the run's tool_numbers;
+    `changes_tokens` the changes since the base's cut, estimated (None: not measured yet). The old answer is then
+    attached to the full build as related (oc_view_run)."""
+    if refresh:
+        return "Explicit refresh rebuilds from current sources."
+    if not isinstance(base, dict) or not base:
+        return "The earlier answer's heavy entry has aged out (its cut was swept): a full build."
+    if not _usable(base):
+        return "The earlier answer failed or holds no text: a full build."
+    if is_partial(base.get("account")):
+        return "The earlier answer is partial: a full build."
+    if not ((base.get("cut") or {}).get("nodes")):
+        return "The earlier answer kept no record fingerprints (its cut was swept): a full build."
+    if (_number(base.get("deltaCount")) or 0) >= MAX_DELTAS:
+        return "Three deltas in a row: the next update is a full build."
+    numbers = numbers if isinstance(numbers, dict) else {}
+    before = _number((((base.get("build") or {}).get("tools")) or {}).get("budget"))
+    if before is not None and _number(numbers.get("budget")) is not None and numbers["budget"] > before:
+        return (f"A wider scope than the earlier answer: it was answered at size {base['build']['tools'].get('size')}, "
+                f"this question asks for {numbers.get('size')}: a full build.")
+    ceiling = _number(numbers.get("ceiling"))
+    if changes_tokens is not None and ceiling is not None and changes_tokens > ceiling:
+        return (f"The changes since the earlier answer are about {int(changes_tokens):,} tokens, over this size's "
+                f"ceiling of {int(ceiling):,}: a full build.")
+    return None
+
+
+# @beacon[
 #   id=oc-view-cache@plan_build,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Turns a due build into the one actually run from the measured direct prompt. Without a budget (the sealed writer: the standing account only) at or under 300K always a full direct build from the whole packet, over it a gathered delta on its previous account unless a full is owed. With a tool-mode budget (every question: the size's D) the gatherer always runs and the build is always full, never on a base: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it.,
+#   comment=Turns a due build into the one actually run from the measured direct prompt. Without a budget (the sealed writer: the standing account only) at or under 300K always a full direct build from the whole packet, over it a gathered delta on its previous account unless a full is owed. With a tool-mode budget (a question's full build: the size's D) the gatherer always runs: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it; a question's delta never comes here (it runs without a gatherer, oc_view_run._delta_generation).,
 # ]
 def plan_build(action, *, estimated, base, configuration, changes_estimated=None, now=None, budget=None):
     """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
@@ -803,7 +879,8 @@ def plan_build(action, *, estimated, base, configuration, changes_estimated=None
     `budget` is tool mode's direct budget D (tool_numbers' "budget"; every question is a tool question; None: the
     sealed writer's standing account, unchanged). The gatherer always runs and names its job: route "direct" with
     job "outside" at or under D (the answering agent gets the whole packet; the gatherer brings what lies outside
-    it), route "gathered" with job "select" over it. A question's build is always full and never on a base."""
+    it), route "gathered" with job "select" over it. This plans a question's full build only: its delta runs without
+    a gatherer (oc_view_run._delta_generation) and never reaches here."""
     if budget is not None:
         over = estimated is not None and estimated > budget
         route, job = ("gathered", "select") if over else ("direct", "outside")

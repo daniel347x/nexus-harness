@@ -1501,15 +1501,17 @@ def _toc_origin(origin):
 #   id=oc-view-story@packet_toc,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The gatherer's table of contents of the packet file, built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget in three steps, never the orientation or the current overlays, which stay whole even past the budget (soft lines folded into their group's heading, the group with the most first; then the largest groups collapsed, all but their DECISION and FINAL/PREFIX lines; those last, TOC_LAST's kinds, oldest first by creation time, each group's folded ones one line with their counts, ids and dates), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
+#   comment=The gatherer's table of contents of the packet file (and a question's delta's, of its changes file: frame=False), built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget in three steps, never the orientation or the current overlays, which stay whole even past the budget (soft lines folded into their group's heading, the group with the most first; then the largest groups collapsed, all but their DECISION and FINAL/PREFIX lines; those last, TOC_LAST's kinds, oldest first by creation time, each group's folded ones one line with their counts, ids and dates), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
 # ]
-def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=()) -> dict:
+def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=(), frame=True) -> dict:
     """→ {"text" (the whole table, for packet-toc.md), "inline" (within `budget` characters unless what is never
     moved passes it alone), "entries", "measure"}.
 
     `text` is exactly what the packet file holds (default: the bundle's text with its line feeds normalized, as
     oc_view_research._write writes it); `path` and `toc_path` are named in the table's head; `listed` holds the ids
-    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`).
+    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`). `frame` False (a question's
+    delta: the changes file's table, its C blocks) names the orientation group as the changed orientation, which is
+    not inline in that reader's first message.
 
     A table within `budget` goes inline whole. Over it, the walk-back (Dan, 2026-11-16: recency decides which
     DECISIONs go) takes one step at a time until it fits, never touching the orientation or the current overlays
@@ -1588,7 +1590,9 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
         for entry in rows:
             kinds[entry["kind"]] += 1
             origins[entry["origin"]] += 1
-        name = ("Orientation · the frame, inline in your first message" if key[0] == "orientation" else
+        name = (("Orientation · the frame, inline in your first message" if frame else
+                 "Orientation · changed since the earlier answer (the card is always at the file's head)")
+                if key[0] == "orientation" else
                 "Current plan and record overlays" if key[0] == "overlays" else
                 f"History · Conductor -{key[1]:03d}" if key[1] is not None else
                 "History · no Conductor named" if registry else "History")

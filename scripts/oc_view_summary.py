@@ -554,6 +554,58 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
     return "\n\n".join(str(p) for p in parts if p != "")
 
 
+# A question's delta ([ap:NO3P6I] §1.8): the head over the earlier answer in the answering seat's material, [ap:ED8NGJ]
+# Part C's second heading adapted to one earlier answer and the changes as a file. How to merge is the brief's (E2's
+# tested paragraph, oc_view_answer.prepare_answer), so it is not said twice here; the standing account's DELTA is the
+# model.
+DELTA_HEAD = ("{intro} Below it are the records new or revised since it was written: {changes}. Bring it up to date, "
+              "as your brief says: merge, never append. Where the question asks for something that answer does not "
+              "cover, look it up; the whole packet is at {packet}.")
+
+
+# @beacon[
+#   id=oc-view-summary@delta_prompt,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=A question's delta material ([ap:NO3P6I] §1.8, E2 [ap:X2YFT0]): the earlier answer verbatim under its heading and DELTA_HEAD (Part C's second heading: the answer these words, or a question this one nearly repeats, were last given; the changes below; the whole packet's path), then the changes' table of contents (packet_toc of changes.md), the changes themselves inline only when small, the other related answers (thread_block), and the question last, headed as Dan's or the asking agent's; no frame inline (the changes file opens with it).,
+# ]
+def delta_prompt(*, handle, title, answer, delta, toc, changes=None, thread="", hint=None, asker=None) -> str:
+    """The answering seat's material for a question's delta, in this order: the earlier answer (under DELTA_HEAD), the
+    changes' table of contents, the changes whole when `changes` is given (small), the other earlier answers the
+    selector attached (`thread`, under THREAD_HEAD), the question last. `delta` is the run's delta record
+    (oc_view_run._delta_generation: baseRun, baseAt, sameWords, baseQuestion, changesPath, changesCharacters,
+    changesTokens, changesBlocks, changed, packetPath)."""
+    from oc_view_cache import effective_hint
+    when = _asked(delta.get("baseAt"))
+    if delta.get("sameWords"):
+        intro = "This is the answer these same words were last given."
+    else:
+        words = " ".join(str(delta.get("baseQuestion") or "").split())
+        intro = ("This is the answer last given to an earlier question this one nearly repeats, asked in these words: "
+                 + json.dumps(words[:400] + ("…" if len(words) > 400 else ""), ensure_ascii=False) + ".")
+    if not delta.get("changesBlocks") and delta.get("changed") is False:
+        listed = "none: nothing in the program's records changed since it, so answer the new question from it"
+    else:
+        listed = (f"{delta.get('changesBlocks')} block(s), about {delta.get('changesTokens', 0):,} tokens, whole in "
+                  f"`{delta.get('changesPath')}`; their table of contents follows it"
+                  + (", then the changes themselves, whole" if changes else ""))
+    parts = [f"# Program {handle} · {title}",
+             f"## The earlier answer, verbatim (run {delta.get('baseRun')}, written {when})\n"
+             + DELTA_HEAD.format(intro=intro, changes=listed, packet=f"`{delta.get('packetPath')}`"),
+             str(answer or ""),
+             f"## What changed since the earlier answer: the table of contents of `{delta.get('changesPath')}`\n"
+             + str(toc or "").rstrip("\n")]
+    if changes:
+        parts.append(f"## What changed since the earlier answer, whole (`{delta.get('changesPath')}`, inline because "
+                     "it is small)\n" + changes.rstrip("\n"))
+    if thread:
+        parts.append(thread)
+    focus = effective_hint(hint)
+    if focus is not None:
+        parts.append(question_head("##", asker) + "\n" + json.dumps(focus, ensure_ascii=True))
+    return "\n\n".join(part for part in parts if part != "")
+
+
 def question_head(level, asker, *, dans="Dan's question") -> str:
     """The heading over the question's JSON string: Dan's, as always, or, when an agent asked it ([ap:NO3P6I] §1.5),
     `The question (JSON string), asked by ‹asker_label›`, so no text the boom shows a model calls it Dan's."""
@@ -655,8 +707,9 @@ def _ago(seconds) -> str:
 
 def _tool_header(result: dict) -> list[str]:
     """A tool answer's provenance ([ap:GMOCN3] §7.7): the 🧰 answerer line, labelled if partial and dated if cached,
-    the gatherer's Investigated by line with its job and asks, and once the shown answer is more than
-    an hour old the age line ([ap:UZA2ED] tweak 2): a stored tool answer is never rebuilt on its own."""
+    the gatherer's Investigated by line with its job and asks (a delta has no gatherer: its line names the answer it
+    brought up to date and how many records changed since), and once the shown answer is more than an hour old its
+    age ([ap:NO3P6I] §1.8: asked again past its hour, it is checked and brought up to date)."""
     from oc_view_answer import answerer_line
     from oc_view_now import clock
     from oc_view_research import investigator_line
@@ -674,10 +727,18 @@ def _tool_header(result: dict) -> list[str]:
         asks = info.get("asks")
         lines.append("   " + investigated + (f" · {job}" if job else "")
                      + (f" · {asks} ask{'' if asks == 1 else 's'}" if isinstance(asks, int) else ""))
+    build = result.get("build") if isinstance(result.get("build"), dict) else {}
+    if build.get("kind") == "delta":
+        base, delta = build.get("base") or {}, build.get("delta") or {}
+        count = delta.get("changesBlocks")
+        lines.append(f"   ↻ A delta: the answer of {_asked(base.get('at'))}"
+                     + (f" (run {base['record']})" if base.get("record") else "") + " brought up to date"
+                     + (f" from {count} record{'' if count == 1 else 's'} new or revised since it" if isinstance(count, int)
+                        else "") + "; no gatherer")
     cache = result.get("cache") or {}
     age = cache.get("ageSeconds")
     if cache.get("focusMatched") and isinstance(age, (int, float)) and age > 3600:
-        lines.append(f"   Answered {_ago(age)} ago; a tool answer is not rebuilt on its own: add --refresh to ask again.")
+        lines.append(f"   Answered {_ago(age)} ago.")
     return lines
 
 

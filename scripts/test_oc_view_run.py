@@ -2290,23 +2290,28 @@ def test_the_gatherer_s_earlier_n_lines_attach_offered_answers_whole(tools_env):
     assert thread["related"] == [keys[2]] and thread["earlier"] == [3]
 
 
-def test_a_stored_tool_answer_is_never_rebuilt_on_its_own_and_refresh_rebuilds_it(cache):
+def test_a_stored_tool_answer_is_shown_in_its_hour_brought_up_to_date_past_it_and_refresh_rebuilds_it(cache):
+    """B3 ([ap:NO3P6I] §1.8): within its hour a stored tool answer is shown and nothing starts, whatever the probe;
+    past it one update run checks the records (kind delta), the stored answer shown meanwhile with its age; --refresh
+    is the one explicit full build. (Before B3 a stored tool answer was never rebuilt on its own.)"""
     key, entry = seed_tool(cache, at=1000)
-    never = lambda *a: pytest.fail("a stored tool answer starts no build on its own")  # noqa: E731
+    never = lambda *a: pytest.fail("a stored tool answer starts no build inside its hour")  # noqa: E731
     for probe in ({"changed": True}, {"changed": None}, {"changed": True, "purposeChanged": True}):
-        shown = tool_observe(cache, now=100_000, probe=probe, start=never)  # 27.5 hours later, records changed
+        shown = tool_observe(cache, now=1000 + 3599, probe=probe, start=never)
         assert shown["cache"]["focusMatched"] and shown["cache"]["action"] == "hit" and shown["update"] is None
         assert shown["text"].startswith("THE STORED TOOL ANSWER.")
-        assert shown["cache"]["reason"] == "A stored tool answer is never rebuilt on its own; --refresh asks again."
-    cache.save_entry(key, {**entry, "configuration": {**TOOL_CONFIG, "policy": "an-older-policy"}})
-    assert tool_observe(cache, now=100_000, start=never)["update"] is None  # not even for a new collection policy
-    lines = S.summary_lines(tool_observe(cache, now=100_000, start=never))
-    assert "   Answered 27 hours ago; a tool answer is not rebuilt on its own: add --refresh to ask again." in lines
+        assert shown["cache"]["reason"] == "Within the hour of this answer: the stored answer."
     assert not any("Answered" in line for line in S.summary_lines(tool_observe(cache, now=4000, start=never)))
     started = []
-    rebuilt = tool_observe(cache, now=100_000, refresh=True, start=lambda *a: started.append(a) or (os.getpid(), R.process_start(os.getpid())))
-    assert len(started) == 1 and rebuilt["update"]["kind"] == "full" and rebuilt["update"]["refresh"] is True
-    assert rebuilt["text"].startswith("THE STORED TOOL ANSWER.")  # shown meanwhile
+    starter = lambda *a: started.append(a) or (os.getpid(), R.process_start(os.getpid()))  # noqa: E731
+    updated = tool_observe(cache, now=100_000, start=starter)  # 27.5 hours later
+    assert len(started) == 1 and updated["update"]["kind"] == "delta" and updated["update"]["base"]["key"] == key
+    assert updated["cache"]["updating"] is True and "THE STORED TOOL ANSWER." in updated["text"]
+    assert "   Answered 27 hours ago." in S.summary_lines(updated)
+    R._save_run(cache, updated["update"], state="ready", finishedAt=100_001)  # its check ended
+    rebuilt = tool_observe(cache, now=100_002, refresh=True, start=starter)
+    assert len(started) == 2 and rebuilt["update"]["kind"] == "full" and rebuilt["update"]["refresh"] is True
+    assert rebuilt["text"].startswith("This answer (") and "THE STORED TOOL ANSWER." in rebuilt["text"]  # meanwhile
 
 
 def test_a_failed_tool_key_waits_its_hour_then_builds(cache):
