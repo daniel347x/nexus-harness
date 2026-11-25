@@ -177,8 +177,10 @@ def quota_check(*, route=None) -> tuple[str | None, str]:
 TOOL_COMBINER_MODEL = "claude-opus-5-5:xhigh"
 EASTERN = ZoneInfo("America/New_York")
 
-COMBINER_SYSTEM = """You link a new question about one AI-agent program to the earlier questions whose answers it needs.
-You select; you never answer, rewrite or summarize anything."""
+# Asker-neutral, and no looser than the bar: B2's sealed re-check measured "… whose answers it needs" (E3's untested
+# note 3) attaching a mention-only case in 4 of 9 calls, where this line attached it in 0 of 6 and E3's own in 0 of 6.
+COMBINER_SYSTEM = ("You link a new question about one AI-agent program to the earlier questions it repeats or whose "
+                   "answers looked into what it asks.\nYou select; you never answer, rewrite or summarize anything.")
 
 # The bar (contract [ap:NO3P6I] §1.7: round 2's Part C [ap:ED8NGJ] with E3's Fix B [ap:KLWN5E]): an earlier answer
 # counts when the new question repeats its question or when it looked into what the new question asks; a mere mention

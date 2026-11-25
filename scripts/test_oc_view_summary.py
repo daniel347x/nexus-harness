@@ -264,7 +264,9 @@ def test_the_selector_s_rules_are_part_c_with_fix_b_and_the_reply_e3_tested():
         "such a thing again on its own.\n\n"
         'Reply with one JSON object and nothing else: {"base": N or null, "related": [the numbers, oldest first]}, for '
         'example {"base": null, "related": [7]}, {"base": 3, "related": []} or {"base": null, "related": []}.')
-    assert "Dan" not in S.COMBINER_SYSTEM and "whose answers it needs" in S.COMBINER_SYSTEM
+    assert S.COMBINER_SYSTEM == ("You link a new question about one AI-agent program to the earlier questions it "
+                               "repeats or whose answers looked into what it asks.\nYou select; you never answer, "
+                               "rewrite or summarize anything.")  # B2's re-check: never looser than the bar
     assert "select those too" not in S.COMBINER_RULES  # the chain sentence stays out, as E3 tested it
 
 
@@ -454,7 +456,7 @@ def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
                                effort="xhigh", write=write) == {"base": None, "related": ["k1"]}
     assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
-        "1e9082fc8e3fb771bdddbef6b323af681802e30f4c8626d07d1ba056db9f23e7"
+        "853d979a66fe65f3aff8a81e0d77c335a3f894e9e35f887879fdb8d1dcff6bc8"
     assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", 540)
     _big, entries = three_big_answers()
     block = S.thread_block(entries, ["k1", "k2", "k3"])
