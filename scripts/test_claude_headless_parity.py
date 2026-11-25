@@ -89,9 +89,9 @@ def test_runtime_no_missing_subagent_or_fork_route():
             '[--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"') in text
     assert 'a missing or unknown code is\n  refused with the options (`oc.sh stamp --rows`)' in text
     assert '`--model anthropic/‹model›` runs the fork on another Claude model' in text
-    for words in ('zero preparation', 'back to Dan in under 15 s', 'any check the forklift can do, you do not',
-                  'Manager for that one', 'every subscription', 'network / modem trouble', 'no other existing AP',
-                  'slightly discouraged but encouraged when of clear value', 'AP-ID', 'read the result Anchor Point'):
+    # The forklift's own preparation and records are the fork's, in its launch group (oc_seat.launch_doctrine).
+    for words in ('zero preparation', 'back to Dan in under 15 s', 'any check the fork can do, you do not',
+                  'AP-ID', 'read the result Anchor Point'):
         assert words in text
     assert 'The one exception takes no id' in text
     assert 'automatic and idle compaction are disabled' in text

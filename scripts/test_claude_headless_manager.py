@@ -145,44 +145,65 @@ def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_ov
         assert 'Count inherited history as cheap cached reads' not in text
     text = ' '.join(composed()['text'].split())
     for words in ('--login parent|default|LABEL', '`--login parent` is the default',
-                  'below 90% and at most 2 hours old', 'programs a forklift launches',
+                  'below 90% and at most 2 hours old', 'programs a fork launches',
                   'not a default-login switch'):
         assert words in text
 
 
 def test_a_pending_relay_is_not_closed_by_the_one_line_relay():
+    """The Manager's own side of a STEERED pending report. The PARALLEL PROGRAMS clauses behind it (piggyback,
+    permission ask, a late answer) are the fork's, in its own first message (oc_seat.manager_fork_prompt)."""
     text = ' '.join(manager.NATIVE_RUNTIME.split())
-    for words in ('permission ask is the third', 'silence is not a launch',
-                  'not closed by the one-line relay', 'never names the fork', 'moves no launch to you',
+    for words in ('not closed by the one-line relay', 'moves no launch to you',
                   "an ordinary handover stays its Conductor's even late",
                   'only after telling that Conductor by steer', "when the doorbell's 📥 line says"):
         assert words in text
 
 
-def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal():
+# [ap:KY8OW5], verbatim as contract [ap:NO3P6I] §5 quotes it.
+REUSE = ("An engage fork already at work on a very similar topic may take the new request instead: `oc.sh ask ‹its id, "
+         "from its report's Worker line› --max 540 --when-idle 300` with Dan's words, in the background, when it is "
+         "not near its context limit and, for a Claude fork, has been idle under about an hour (past that it starts "
+         "cold and the saving erodes); otherwise start a new fork. A re-used fork owns the request again and ends its "
+         "reply with its `Programs:` lines.")
+
+
+def test_native_fork_guidance_teaches_one_call_by_every_name_and_keeps_its_refusals():
+    """One call ([ap:NO3P6I] §0.3, §2.5, §2.7, §5): Dan's six names, the fork deciding as it goes, what comes back, the
+    bell's outcomes and the re-use sentence. The refusals and the clean no-launch routes are unchanged."""
     text = ' '.join(manager.NATIVE_RUNTIME.split())
-    for words in ('[ap:8TRTVQ]', 'oc.sh view --records', 'active in the last 48 hours', 'not copied observations',
-                  'SkyView, current Briefs, StageConfiguration, quick job and seal', 'when routing/conflict is doubtful',
-                  'Spending its throwaway context is intended',
-                  'Small independent', 'piggyback STEER', 'one writer for a sentence or passage',
-                  "fork-owned decline/timeout fallback", 'Conductor-owned declined launch',
-                  'permission ask is the third', 'silence is not a launch',
-                  'not closed by the one-line relay',
-                  'relay this request once and recorded', 'no other management or HALT/restart authority',
-                  'ROUTE', 'reported STEERED, WAITING or ASK DAN route ends cleanly',
-                  'relay the outcome in one line', 'a thirteenth live fork (12 already live)', '65% of your window',
-                  'in an emergency, `--allow-high-context`'):
+    for name in ('"engage …"', '"fork it"', '"forklift …"', '"fork boom"', 'the Universal Engage tool',
+                 'the Universal Program tool'):
+        assert name in text
+    for words in ('**The fork decides as it goes:**', 'launches zero, one or several quick programs',
+                  "a full program only when Dan's words ask for one", 'a program the fork chose may decline',
+                  '[ap:8TRTVQ]', 'relays its ROUTE', '`--forklift` is only a hint', 'any fork may launch without it',
+                  '`ROUTE:`', "`Worker: ‹id› · fork of Manager-Session-NNN (…)` line (the fork's own id)",
+                  '`Programs:` block', '`For the human →`',
+                  'Add every program on its `Programs:` lines to your phrase table at once.',
+                  'if it launched nothing, at once with its final message', 'for one full program, at the launch',
+                  'as its `RING:` line chose', 'for two or more, at once with every launch line',
+                  '`oc.sh seat wait --fork ‹id› --max 3000`',
+                  'reported STEERED, WAITING or ASK DAN route ends cleanly', 'relay the outcome in one line',
+                  'a thirteenth live fork (12 already live)', '65% of your window',
+                  'in an emergency, `--allow-high-context`', 'a call that already made a fork',
+                  'a fork never forks', 'native fork subagent is pinned off'):
         assert words in text
-    assert 'a ninth live fork' not in text
+    assert REUSE in text
+    for gone in ('launches no program', 'a ninth live fork', 'quick fork worker', 'piggyback',
+                 'permission ask is the third', 'seed step', 'Board-row'):
+        assert gone not in text
 
 
-def test_fork_boom_is_named_beside_the_quick_fork_worker_and_forklift():
+def test_fork_boom_is_the_one_call_titled_boom():
+    """The runtime names the title convention and the report; the body (manager.md) keeps the boom's mechanics."""
     runtime = ' '.join(manager.NATIVE_RUNTIME.split())
-    for words in ('A **fork boom**', '`Boom · ‹what›`', '`--hint-file`', 'byte-exact',
+    for words in ('A **fork boom**', 'the same call titled `Boom · ‹what›`', '`seat report --no-human`',
                   'a plain boom in your own turn is enough'):
         assert words in runtime
     body = ' '.join(manager.compose_manager_prompt(strict=True)['text'].split())
-    assert 'On “fork boom” (with or without a hint)' in body
+    for words in ('On “fork boom” (with or without a hint)', '`--hint-file`', 'byte-exact'):
+        assert words in body
 
 
 @pytest.mark.parametrize('added', [
