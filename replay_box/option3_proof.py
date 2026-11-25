@@ -129,6 +129,35 @@ def _local_inputs_proof(run, api, sid, in_box) -> dict:
             and "QUICK HELPER" in opened.get("text", "") and handle[0] in opened.get("text", "")}
 
 
+def _cut_cli_proof(run, sid, in_box) -> dict:
+    """The deterministic help and errors the pilot met do not fall through to a box refusal."""
+    oc, seat = (f"bash {LIVE_REPO}/scripts/{name}" for name in ("oc.sh", "oc_seat.sh"))
+    target = shlex.quote(PROGRAM)
+    commands = {
+        "steer-missing-file": f"{oc} steer {target} --asks",
+        "seat-help": f"{seat} --help",
+        "seat-cancel-missing-note": f"{seat} cancel {sid}",
+        "seat-cancel-opencode": f"{seat} cancel {sid} --note 'offline parser proof'",
+        "search-help": f"{oc} search --help",
+        "peek-help": f"{oc} peek --help",
+    }
+    receipts = {name: in_box(run, command, timeout=25) for name, command in commands.items()}
+    write_json(run.out / "script-proof-cut-cli.json", {
+        name: {"stdout": r.stdout, "stderr": r.stderr, "status": r.returncode} for name, r in receipts.items()})
+    steer, missing, cancel = (receipts[key] for key in
+                              ("steer-missing-file", "seat-cancel-missing-note", "seat-cancel-opencode"))
+    return {
+        "cut_help_without_side_effects": all(r.returncode == 0 and not r.stderr and "usage:" in r.stdout
+                                             and "cli.py" not in r.stdout
+                                             for k, r in receipts.items() if k.endswith("-help")),
+        "cut_steer_requires_file": steer.returncode == 2 and not steer.stdout
+        and "oc_steer.py: error: the following arguments are required: --file" in steer.stderr,
+        "cut_cancel_stays_claude_only": missing.returncode == 2 and "--note" in missing.stderr
+        and cancel.returncode == 1 and cancel.stderr ==
+        f"❌ `cancel` applies to Claude seats (cc-…) only; {sid} is not one\n",
+    }
+
+
 def script_proof(run, api, sid: str, in_box) -> dict:
     """Prove both question forms and the box-local inputs using the cut's launchers without calling a model."""
     launch = read_json(run.kit / "launch.json")
@@ -165,6 +194,7 @@ def script_proof(run, api, sid: str, in_box) -> dict:
         native_owner.close()
     native_flags = {
         "no_question_no_reply": no_question_no_reply and dry.returncode == 0 and report.returncode == 0
+        and f"  record: in {PROGRAM}\n" in dry.stdout
         and "DRY RUN — nothing sent, nothing written." in dry.stdout,
         "pending_deliveries_gate_idle": addition_keeps_session_open and not native_owner.has_pending_delivery(),
         "steer_receipt_exact_except_new_worker_id": native.returncode == 0 and not native.stderr and
@@ -223,6 +253,7 @@ def script_proof(run, api, sid: str, in_box) -> dict:
              and len(calls) == 3 and LATER_ANSWER in calls[-1][2]["text"]}
     local_inputs = _local_inputs_proof(run, api, sid, in_box)
     flags.update({k: v for k, v in local_inputs.items() if isinstance(v, bool)})
+    flags.update(_cut_cli_proof(run, sid, in_box))
     result = {"checks": flags, "original_steer_stdout_bytes": len(original_stdout.encode()),
                "native_probe_status": native.returncode, "ask_probe_status": note.returncode,
                "later_probe_status": later.returncode, "helper_probe": local_inputs.get("helper_probe")}

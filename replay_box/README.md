@@ -4,20 +4,38 @@ The box runs the transcription study in a private OpenCode, Git and Workflowy en
 
 ## Prove the job-start replay
 
-Use `bash replay_box/box.sh` for each command, from the checkout that will run the study. The kit is under `oc-scratch/opencode-companion/ab-replay/`, outside Git. `kit build --only option3,option3-go` builds the start snapshot and stages the static Go route. Rebuilding measurements needs the original checked OpenAI and Gemini archive exports; do not re-export them for an ordinary run. See [ap:PWMH6K] for the input witnesses.
+Use `bash replay_box/box.sh` from the frozen checkout. The kit is under `oc-scratch/opencode-companion/ab-replay/`, outside Git. Keep the late-cut kit and earlier runs intact. `kit build --only option3` builds the start snapshot from the preserved kit; `kit build --only option3-go` stages a static Go key if one is not already there. Neither is part of a normal run. Rebuilding measurements needs the original checked OpenAI and Gemini archive exports. See [ap:PWMH6K] for the fixture inventory and proof receipts.
+
+Never combine `--simplify-by-decoration` and `--since-as-filter` in `git log` or `git rev-list`. Use the preserved refs, a dated reflog lookup, or a date-filtered log without decoration simplification. Do no heavy work in the live checkout.
+
+Cap every heavy command, including Git beyond trivial reads, kit builds, and all box runs, and give every long command an explicit timeout. In a shell, define:
 
 ```sh
-bash replay_box/box.sh prove negative --option3 --run probe3
-bash replay_box/box.sh prove script3 --run script3
-bash replay_box/box.sh prove capture --option3 --arm A --run cap3-A
-bash replay_box/box.sh prove capture --option3 --arm B --run cap3-B
-bash replay_box/box.sh prove capture --option3 --arm C --run cap3-C
-bash replay_box/box.sh prove capture --option3 --arm A --run cap3-fast --opening-reference
-bash replay_box/box.sh prove diff3 cap3-A cap3-B cap3-C cap3-fast
+limited() ( ulimit -v 67108864 || exit; exec timeout --kill-after=20s "$@"; )
 ```
 
-The capture uses the original session ID in a private empty database and plays back one tool-call event stream. No model call goes upstream. The literal launch request is the same in all arms; the following request is the first one carrying the job note. Compare both. The historical usage tap retained facts, not raw bodies. The Standard body must match the offline Fast reconstruction after the tier edits, and the reconstruction must match the original tap facts.
+Each box command goes in its own background shell so its completion is reported without polling. Check `bash replay_box/box.sh login --status` before a run. Use the box's existing grant and one refresher, never a new login.
+
+After the initial setup, the offline checks are:
+
+```sh
+limited 420s bash replay_box/box.sh prove negative --option3 --run probe3
+limited 420s bash replay_box/box.sh prove script3 --run script3
+limited 300s bash replay_box/box.sh prove capture --option3 --arm A --run cap3-A
+limited 300s bash replay_box/box.sh prove capture --option3 --arm B --run cap3-B
+limited 300s bash replay_box/box.sh prove capture --option3 --arm C --run cap3-C
+limited 300s bash replay_box/box.sh prove capture --option3 --arm A --run cap3-fast --opening-reference
+limited 30s bash replay_box/box.sh prove diff3 cap3-A cap3-B cap3-C cap3-fast
+```
+
+Use fresh names for every proof. The capture uses the original session ID in a private empty database and plays back one tool call. No model call goes upstream. The literal launch request is the same in all arms; the following request is the first one carrying the job note. The historical usage tap retained facts, not raw bodies. The Standard body must match the offline Fast reconstruction after the tier edits, and the reconstruction must match the original tap facts.
 
 For a historical byte comparison just past midnight Eastern time, use a capture-only `REPLAY_CAPTURE_TZ` that still gives the original local date. For example, `Pacific/Pago_Pago` gives November 24 for UTC times before 11:00 on November 25. This never changes a real run's clock.
 
-The side-channel probe sends no model calls. It compares the native addition and first steer with the archived messages and drives the cut's actual `oc_ask.py` formatter and Q&A against the local stub. The study itself used a `steer --asks` command, not `ask`.
+The side-channel probe compares the native addition and first steer with the archived messages and drives the cut's `oc_ask.py` formatter, measurement exports and helper launch against local services. No model call goes upstream. The study itself used a `steer --asks` command, not `ask`.
+
+## Run the job-start replay
+
+Once the Conductor opens scoring, run `limited 6300s bash replay_box/box.sh option3 --arm A --run A3-1`, then B, C and the next round, using the corresponding arm in the run name. Keep at most five boxes running. `--dry` labels a pilot never counted. The box uses a 90-minute worker deadline; if a run reaches it, keep its evidence and ask the Conductor before retrying. Use a new name for any approved rerun.
+
+`runs/<run>/out/` has the run label and summary, transcript, scripted Conductor journal, helper exports, S5 lists, request bodies and the Option 1 `grader/` packet shape. Never run Git on a run folder from outside the box. Follow [ap:PWMH6K] for the Piece 6 runbook, including the inputs to keep fixed and the blind packet handoff.

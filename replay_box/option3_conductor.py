@@ -9,6 +9,7 @@ import time
 import uuid
 
 from replay_box.common import WORKER_SID, arm_text
+from replay_box.option3_kit import PROGRAM
 
 PORT = 4099
 LATER_ANSWER = "Noted. Carry on within your prompt; I have nothing to add."
@@ -40,6 +41,8 @@ def steer_receipt(raw: str, question: str, worker: str, *, receipt: str | None =
     if receipt is not None:
         stdout = re.sub(r"(?<=Claude echoed message )[0-9a-f-]{36}", receipt, stdout, count=1)
     if dry:
+        # The cut prints the record home on a dry run, even without --record. The local view has no Working notes dock.
+        stdout = stdout.replace("\n  sid:", f"\n  record: in {PROGRAM}\n  sid:", 1)
         stdout = stdout.split("✅ acknowledged:", 1)[0] + (
             "DRY RUN — nothing sent, nothing written. A real run would send now and confirm Claude's acknowledgement.\n")
     return stdout
