@@ -1555,11 +1555,11 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery with its true label, send stamp, record home and message id confirmation. A steer to a standing agent's page wakes its idle seat. A Conductor relay whose text says Routed here by gains the close line when it omits it. A delivered Conductor steer stamps a halted card. Manager context is as in run_claude.,
+#   comment=One OpenCode delivery with its true label and exact message confirmation, optionally pinned by an automated caller before dispatch. Standing-page steers wake an idle seat, and a delivered Conductor steer can stamp a halted card.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
-    """Steer one OpenCode session and confirm it by the prompt's own message id.
+    """Steer one OpenCode session and confirm it by its exact message ID, optionally pinned before send.
     A Conductor relay that says it was routed here gains the close line when the text omits it."""
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)

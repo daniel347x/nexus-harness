@@ -62,12 +62,14 @@ def anthropic(tool, calls):
 @contextmanager
 def model_stub(backend, calls):
     requests = []
+    tool_call_sent = False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_POST(self):
+            nonlocal tool_call_sent
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body))
             if self.path.startswith("/v1/messages/count_tokens"):
@@ -75,7 +77,8 @@ def model_stub(backend, calls):
             else:
                 tool = "Bash" if backend == "claude" else "shell"
                 advertised = {t.get("name") or (t.get("function") or {}).get("name") for t in body.get("tools", [])}
-                first = tool in advertised and len([p for p, _ in requests if "count_tokens" not in p]) == 1
+                first = tool in advertised and not tool_call_sent
+                tool_call_sent |= first
                 render = anthropic if backend == "claude" else openai
                 reply, kind = render(tool, calls if first else []), "text/event-stream"
             buf = reply.encode()

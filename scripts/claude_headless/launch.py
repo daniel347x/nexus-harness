@@ -974,7 +974,7 @@ def _sha256(data: bytes) -> str:
 
 # @beacon[
 #   id=claude-headless@command_memory_environment,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-claude-seats,
 #   kind=ast,
 #   comment=Binds the installed shell adapter to this native UUID without changing saved profiles or using a prefix that also wraps stdio MCP. Missing shims or an unsupported shell leave native shell resolution intact.,
 # ]

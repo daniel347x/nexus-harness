@@ -177,6 +177,43 @@ def print_membership(proc, config, owner):
     return where
 
 
+def assert_inbox_delivery(config, key, monkeypatch, tmp_path):
+    """Exercise real duty routing, inbox admission and native steer composition against a capture boundary."""
+    import oc_inbox_agent
+    import oc_managers
+    import oc_steer
+
+    inbox = "ses_disposable_inbox"
+    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox")
+    monkeypatch.setattr(oc_managers, "read_own", lambda *_: {"metadata": {"program": "[ap:TEST01]",
+                                                                      "socket": "[ap:TEST02]"}})
+
+    async def state(*, who, **_):
+        return {"current": "326", "caller": who, "inbox_agent": {"status": "covering", "session": inbox,
+                                                               "title": "Inbox fixture"}}
+
+    captured = []
+
+    def post(sid, text, *, id, delivery, metadata):
+        captured.append((sid, id, text))
+        assert delivery == "steer"
+        return 200, {"id": id}
+
+    monkeypatch.setattr(oc_managers, "manager_state", state)
+    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": inbox}])
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {inbox: "idle"}))
+    monkeypatch.setattr(oc_steer, "oc_prompt", post)
+    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"{mid} went to {sid}"))
+    assert asyncio.run(watcher.deliver(config, key)) == 0
+    assert asyncio.run(watcher.deliver(config, key)) == 0
+    assert len(captured) == 1 and captured[0][0] == inbox
+    assert "📥1" in captured[0][2] and "DISPOSABLE TEST ONLY" in captured[0][2]
+    assert "[ap:TEST01]" in captured[0][2] and "[ap:TEST02]" in captured[0][2]
+    assert oc_inbox_agent.load()["items"]["1"]["state"] == "new"
+    assert cap.read_notice(config, key) == "admitted"
+    print(f"Disposable inbox admitted one item: {captured[0][1]}.")
+
+
 @REAL
 def test_disposable_shared_session_parallel_build_and_host_escape(tmp_path):
     root = tmp_path / "lab"
@@ -206,27 +243,39 @@ def test_disposable_shared_session_parallel_build_and_host_escape(tmp_path):
 
 @REAL
 @pytest.mark.parametrize("drop_shim", [False, True])
-def test_disposable_small_oom_and_independent_watch(tmp_path, drop_shim):
+def test_disposable_small_oom_and_independent_watch(tmp_path, monkeypatch, drop_shim):
     root = tmp_path / "lab"
     with watcher.lab(root) as (config, _):
         # Report the victim from inside the scope before allocating, so the test only ever signals its own shim.
         code = ("import os, time; print(os.getpid(), flush=True); time.sleep(0.6)\n" + watcher.ALLOCATOR)
         worker = lab_command(root, "exec /usr/bin/python3 -c " + shlex.quote(code))
         path = print_membership(worker, config, "opencode_" + SID)
+        survivor = lab_command(root, 'printf "%s\\n" "$$"; exec sleep 12')
         if drop_shim:
             worker.send_signal(signal.SIGKILL)
-        assert watcher.watch(config, ["/usr/bin/true"], once=True, test_worker=worker) == 0
-        _, stderr = worker.communicate(timeout=10)
-        assert worker.returncode == -signal.SIGKILL
+        survivor_path = print_membership(survivor, config, "opencode_" + SID)
+        assert Path(path).parent == Path(survivor_path).parent
+        try:
+            assert watcher.watch(config, ["/usr/bin/true"], once=True, test_worker=worker) == 0
+            with closing(cap.connection(config)) as db:
+                rows = db.execute("SELECT id, body, state FROM notices").fetchall()
+            assert len(rows) == 1
+            key, text, state = rows[0]
+            record = json.loads(text)
+            assert state == "pending" and record["scope"] == path
+            if drop_shim:
+                assert record["source"] in ("kernel OOM journal", "systemd scope OOM journal")
+            assert_inbox_delivery(config, key, monkeypatch, tmp_path)
+            _, stderr = worker.communicate(timeout=10)
+            assert worker.returncode == -signal.SIGKILL and survivor.poll() is None
+            events = (cap.CGROUP / str(Path(path).parent).lstrip("/") / "memory.events").read_text()
+            assert "oom_kill 1\n" in events and "oom_group_kill 0\n" in events
+            print(f"Persisting session events: {events.strip().replace(chr(10), ', ')}")
+        finally:
+            if survivor.poll() is None:
+                survivor.terminate()
+            survivor.communicate(timeout=5)
         if not drop_shim:
             assert stderr.count("the kernel killed a process from this command") == 1
+            assert "the Manager's route accepted the notice" in stderr
             print(stderr.strip())
-        with closing(cap.connection(config)) as db:
-            rows = db.execute("SELECT id, at, body, state FROM notices").fetchall()
-        assert len(rows) == 1
-        key, at, text, state = rows[0]
-        record = json.loads(text)
-        assert state == "pending" and record["scope"] == path
-        if drop_shim:
-            assert record["source"] in ("kernel OOM journal", "systemd scope OOM journal")
-        print(watcher.notice_text(key, at, record, {}))
