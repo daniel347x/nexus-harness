@@ -58,6 +58,7 @@ const CONTEXT_PROFILE_DATA = [
   { "name": "Claude Haiku 5.5", "match": "claude-haiku-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
   { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
   { "name": "Gemini 3.8", "match": "gemini-3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GLM-5.4", "match": "glm-5\\.4$", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
   { "name": "GLM-5.3", "match": "glm-5\\.3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
   { "name": "Kimi K3", "match": "kimi-k3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
   { "name": "Kimi K3.1 Pro (Kimi Code plan)", "match": "k3\\.1-pro", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },

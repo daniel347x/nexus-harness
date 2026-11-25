@@ -720,8 +720,8 @@ def test_gathering_action_names_whole_approval_or_a_selection(tmp_path):
 
 
 SAMPLE_SWARM = research.NO_CHINESE_PROGRAMS["SWSMP1"]
-CHINESE_AGENTS = ("quick-glm53sub-high", "quick-glm53sub-flash-high", "quick-glm53-openrouter-prime", "quick-ds41-flash",
-                  "quick-kimi31-high", "quick-kimi-k3-or")
+CHINESE_AGENTS = ("quick-glm53sub-high", "quick-glm54sub-high", "quick-glm54sub-max", "quick-glm53sub-flash-high",
+                  "quick-glm53-openrouter-prime", "quick-ds41-flash", "quick-kimi31-high", "quick-kimi-k3-or")
 
 
 def refusing_grok(tmp_path, monkeypatch, wf, *, helpers=()):
