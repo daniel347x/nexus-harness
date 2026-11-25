@@ -8,7 +8,8 @@
 //            closed. A section is {id, title, sub, lead?, cards?, items, aside?}; an item is one of
 //              {group, sub?, cat?}                  a heading inside the section
 //              {note, mark?}                        a plain line, not expandable. `mark` puts a badge on it and sets it apart:
-//                                                   'Today' (true only for now), 'Not yet' (not built), 'Not settled' (still to rule)
+//                                                   'Today' (true only for now), 'Not yet' (not built), 'Not settled' (still to rule),
+//                                                   'Yours' (outside this system: yours to set up, decide or back up)
 //              {table: {columns, rows}} · {text: [...]} · {list: [[name, text] ...]}
 //              {code: [...]}                        a worked example or a small flow sketch, one line a string, shown as
 //                                                   written ("# " a remark)
@@ -39,7 +40,19 @@
 //            `cd-you` what you or the Manager do, `cd-record` a page or a record, `cd-code` a command or code, `cd-limit`
 //            a limit or a failure. Every entry's last field is `Where it is written`: the page and the code that own the
 //            rule. It is a pass of its own: it links into the kinds, allocator and inbox tabs, never into tabs[3].
-//   tabs[5]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
+//   tabs[5]  Archiving and backups: a sixth tab of sections, the same shape, with its own `glance` (eight layers, each
+//            by what it does · when · what stays yours) and its own three `columns` (in plain words · exactly · when,
+//            and who). Nine sections (the big picture, then one a layer, in the table's order), then one aside; its
+//            section and entry ids start `ab-`; its `jump: true` works as the allocator's. Its categories are its own
+//            (help.css), and say what kind of thing a card, heading or row is: `ab-copy` a copy this system makes,
+//            `ab-guard` a guard against a delete, `ab-archive` old material moving out, `ab-clock` a timer or a command,
+//            `ab-tell` a message or a record, `ab-check` setting it up and checking it; and `ab-yours`, orange, for what
+//            this system leaves to you (an external backup, files Git ignores, the seal). A note there may carry the
+//            mark 'Yours' for the same line. Every entry's last field is `Where it is written`; every schedule and
+//            limit it states belongs to a file or a page named beside it, and tests/help-modal.html reads the unit
+//            files and the three config files to hold the tab to them.
+//   tabs[6]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}. No key or alias may
+//            name two terms: help.js keeps the last one, in every tab (the test fails a repeat).
 // `code` and `run` lines are shown raw: no `code`, **bold** or [[term]] markup inside them.
 // Lists of lines are paragraphs, a line starting "- " a bullet. Text takes `code`, **bold**, *italic*, [[term]] (or
 // [[term|shown]]): a Glossary term, defined on hover or tap; and {{id|words}} (or {{id/entry|words}}): a link to that
@@ -75,7 +88,9 @@ window.opcHelpContent = {
     + '`oc_seat.py`, `oc_common.py`, `oc_steer.py`, `oc_self_resume.sh`, `claude_headless/seat_prompt.py` and `plugins/context-status.ts` on `main` at `d11e1d39`. '
     + 'It was written as a fresh pass of its own, without reference to the program shapes tab (Dan, Manager-Session-325); with it, three Glossary lines '
     + '(*Full program*, *Policy*, *Continuation*) and three lines of the Jobs tab\'s fine print (a quick program\'s next request, twice; the Follow-up\'s context refusal, '
-    + 'which now names the table that owns its numbers) were corrected.',
+    + 'which now names the table that owns its numbers) were corrected.'
+    + ' 2026-11-24 · the Archiving and backups tab (🗄️ Archiving and backups) written against the code on `main` at `82b85754` and this machine as installed '
+    + '(the timers, and every status command); each of its rows names its own source under *Where it is written*.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -4952,6 +4967,1264 @@ window.opcHelpContent = {
       },
     ],
   }, {
+    id: 'archiving',
+    title: '🗄️ Archiving and backups',
+    columns: ['In plain words', 'Exactly', 'When, and who'],
+    jump: true,
+    glance: {
+      title: 'At a glance',
+      sub: 'eight layers: what keeps the work safe, what happens to old material, and what stays yours',
+      columns: ['The layer', 'In plain words', 'When', 'What stays yours'],
+      rows: [
+        {section: 'ab-edge', kind: '1 · Where our system ends', sub: 'ours, and yours', cells: [
+          'At **our own scripts and the copies they write**, all on this machine\'s E: drive.',
+          'Once a day they leave one set where your own backup tool can take it.',
+          '**A copy off this machine:** your own backup tool, your own cloud.',
+        ]},
+        {section: 'ab-timers', kind: '2 · The timers', sub: 'what runs by itself', cells: [
+          'Everything. Linux timers and two Windows tasks: nothing waits for you or an agent.',
+          'Every 5 and 15 minutes, every hour, every 6 hours, every day, every week.',
+          'Installing them once on a new machine. One command checks each.',
+        ]},
+        {section: 'ab-files', kind: '3 · File backups', sub: 'WSL, Windows and Git', cells: [
+          'Logins, settings, every conversation, the databases and Git, copied to `E:\\WSL-Backup\\`.',
+          'Every 15 minutes; the big databases every 6 hours; Git and the rest daily.',
+          '**Files that Git ignores:** back them up yourself, repository by repository.',
+        ]},
+        {section: 'ab-guard', kind: '4 · The delete guard', sub: 'a bad delete, refused', cells: [
+          'It reads every agent\'s shell command and refuses a dangerous delete. It kills nothing.',
+          'Before the command runs. The agent reads why, and works around it.',
+          'Day to day, nothing. On a new machine: switching it on.',
+        ]},
+        {section: 'ab-tripwire', kind: '5 · The sentinel tripwire', sub: 'a bad delete, caught', cells: [
+          'A sentinel file in each precious folder. If one goes, every agent\'s tools are frozen.',
+          'Within about 20 milliseconds on WSL, a quarter of a second on E:.',
+          'Switching it off before you move a guarded folder yourself.',
+        ]},
+        {section: 'ab-messages', kind: '6 · How problems surface', sub: 'who is told, and how', cells: [
+          'Each layer speaks up in its own way, and only when something is wrong.',
+          'At once for a trip; within the hour for a stale backup; daily for the archive.',
+          'Whatever the Manager cannot safely fix on its own.',
+        ]},
+        {section: 'ab-sessions', kind: '7 · Conversations', sub: 'copied, kept, then trimmed', cells: [
+          'Copied and backed up while they stay live. Removed only from a sealed program.',
+          'Copied every 15 minutes. Removed a week after the seal.',
+          '**The seal.** And a ★ on a program keeps its conversations live.',
+        ]},
+        {section: 'ab-workflowy', kind: '8 · Workflowy', sub: 'cut, export, delete', cells: [
+          'Finished program records move out into archive files. Every handle still opens.',
+          'Once a day: the cut, the export and the delete, in one run.',
+          '**The seal** on a full program. Workflowy\'s own cloud copy is Workflowy\'s.',
+        ]},
+      ],
+      whyTitle: 'What to hold on to',
+      why: [
+        '**Our system ends at its own copies, and they all live on this machine.** A copy anywhere else is yours to set up. {{ab-edge|Where our system ends}}',
+        '**Three chances against a bad delete.** The guard refuses it, the tripwire freezes it, the backups bring it back. {{ab-how|How it fits together}}',
+        '**Nothing is removed before a verified copy exists.** Trimming and archiving both write the copy, read it back, and only then delete. {{ab-sessions|Conversations}} · {{ab-workflowy|Workflowy}}',
+        '**No number lives here.** Every schedule and limit belongs to a file or a page, named beside it. {{ab-pages|Pages, commands and code}}',
+      ],
+    },
+    sections: [
+      {
+        id: 'ab-how',
+        title: 'How it fits together',
+        sub: 'the big picture, in plain words',
+        lead: [
+          '**The work is kept safe in three ways, and kept small in two.** A guard reads every agent\'s command and refuses a dangerous delete. A tripwire freezes every agent the moment a precious folder starts to go. And backups on a timer mean that a loss costs minutes, not months.',
+          'Old material does not pile up either. The conversations of a program you have sealed are removed from OpenCode and Claude Code a week later, and finished program records leave Workflowy every day. Nothing goes before a verified copy exists, and everything stays readable.',
+          'All of it runs by itself. This tab takes the eight layers of the table above one at a time. Each section opens with the short answer. The rows under it open to the details, the exact paths and commands, and the file or page that owns each number.',
+        ],
+        cards: [
+          {cat: 'ab-copy', title: 'What protects the work', lines: [
+            'Three layers, so that one bad command costs minutes. The **delete guard** refuses it before it runs. The **sentinel tripwire** catches what the guard cannot see, and freezes every agent. The **backups** bring back what was lost anyway: most things as they were 15 minutes ago.',
+          ]},
+          {cat: 'ab-archive', title: 'What happens to old material', lines: [
+            'It moves out of the way, and stays readable. A sealed program\'s conversations are trimmed after a week: History keeps a compact copy for good, and a full copy goes to E: first. Finished Workflowy records move into archive files every day, and every handle still opens.',
+          ]},
+          {cat: 'ab-yours', title: 'What stays yours', lines: [
+            'Three things. **A copy off this machine:** every copy we make lives on its E: drive. **Files that Git ignores,** repository by repository. And **the seal:** it is your word that a program is over, and only then are its conversations trimmed and its whole record archived.',
+          ]},
+        ],
+        items: [
+          {group: 'A day on this machine', sub: 'what runs, and when', cat: 'ab-clock'},
+          {code: [
+            '# this machine\'s own clock (New York), on any day',
+            '# every 15 minutes',
+            ':10 :25 :40 :55           History copies every conversation that changed',
+            ':00 :15 :30 :45           the backup takes a snapshot: logins, settings, conversations',
+            'on its own clock          the usage database: meter readings every 5 minutes, model calls every 15',
+            '# every hour',
+            ':05                       a copy of your whole Workflowy, as its daemon last saw it',
+            ':07                       Windows checks that the backup is fresh and that WSL is up',
+            '# four times a day',
+            '00:20 06:20 12:20 18:20   the two large databases',
+            '# once a day',
+            '04:30                     the usage database\'s own copy, into the Manager Library',
+            '05:15                     the daily base: everything whole, then Git, then one set for the Library',
+            '09:00                     not ours: the developer\'s own backup tool copies the Library to a second disk',
+            '14:00                     the Workflowy archive: cut, export, delete (19:00 UTC all year: 15:00 in summer)',
+            'while the App runs        History\'s sweep: the month\'s image, then trimming',
+            '# once a week',
+            'Sunday 05:45              the backup proves that its copies read back',
+            '# always',
+            'at every agent command    the delete guard reads it before it runs',
+            'at every moment           the tripwire watches 28 sentinel files',
+          ]},
+          {note: 'Every line with its unit, its command, and how to install and check it: {{ab-timers|The timers}}.'},
+          {group: 'Where everything is kept', sub: 'and where our system ends', cat: 'ab-yours'},
+          {code: [
+            'the WSL home          the live work',
+            '      │  every 15 minutes, and slower',
+            '      ▼',
+            'E:\\WSL-Backup\\        many dated copies',
+            '      │  once a day, no logins in it',
+            '      ▼',
+            'the Manager Library   one set a day',
+            '════════ our system ends here ════════',
+            '      ┆  your own backup tool',
+            '      ▼',
+            'another disk          yours',
+            '      ┆  your own cloud backup',
+            '      ▼',
+            'the cloud             yours',
+          ]},
+          {note: 'The Manager Library is `E:\\__daniel347x\\__Files\\ManagerLibrary\\`. Besides that daily set it holds History\'s monthly images, the full originals of trimmed conversations, the Workflowy archive files and your marks. What each place holds, and for how long: {{ab-edge|Where our system ends}}.'},
+          {group: 'Who does what', sub: 'a timer, a guard, the Manager, you', cat: 'ab-copy'},
+          {table: {
+            columns: ['What', 'Who', 'How'],
+            rows: [
+              ['Copying files, on time', '**A timer**', '`oc.sh backup`, every 15 minutes and slower. {{ab-files|File backups}}'],
+              ['Copying every conversation into History', '**A timer**', '`oc.sh history capture`, every 15 minutes. {{ab-sessions|Conversations}}'],
+              ['Refusing a dangerous delete', '**The delete guard**', 'A check on every agent\'s shell command, before it runs. {{ab-guard|The delete guard}}'],
+              ['Freezing everything when a guarded folder starts to go', '**The tripwire**', 'Two watchers, always on. One command undoes it. {{ab-tripwire|The sentinel tripwire}}'],
+              ['Removing a sealed program\'s old conversations', '**The Manager App**', 'Its daily sweep, a week after the seal. {{ab-sessions/ab-s-trim|Trimming}}'],
+              ['Moving finished records out of Workflowy', '**A timer**', '`oc.sh archive_daily --apply`, once a day. {{ab-workflowy|Workflowy}}'],
+              ['Fixing what stops a program from archiving', '**The Manager**', 'Under your standing ruling. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
+              ['Recovering after a trip', '**The Manager**, through a worker', 'Under your standing ruling; or it keeps everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
+              ['Sealing a program', '**You**', 'A done quick program seals itself after two quiet days. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
+              ['A copy off this machine', '**You**', 'Your own backup tool and your own cloud. Not part of this system. {{ab-edge/ab-e-yours|A copy off this machine}}'],
+              ['Files that Git ignores', '**You**', 'Repository by repository. {{ab-files/ab-f-ignored|Files that Git ignores}}'],
+            ],
+          }},
+          {note: '**Orange is yours.** Every orange card, heading and row in this tab is something this system does not do: it is yours to set up, to decide or to back up. Blue is a copy we make, pink a guard against a delete, violet old material moving out, cyan a timer or a command, yellow a message or a record, green setting it up and checking it. And every opened row ends with *Where it is written*: the file, and the page, that own the rule.'},
+        ],
+      },
+      {
+        id: 'ab-edge',
+        title: 'Where our system ends',
+        sub: 'ours, and yours',
+        lead: [
+          '**Our system ends at our own scripts and the copies they write. Every one of those copies is on this machine, on its E: drive.** Getting a copy off this machine, to another disk and to the cloud, is yours to set up, with your own tools. Nothing in this system runs, configures or checks such a tool.',
+          'What our scripts do is make that easy and safe. Once a day they leave one complete set, with no logins in it, in a folder your backup tool can copy. And they put it there in a way that a copier never sees half of.',
+        ],
+        cards: [
+          {cat: 'ab-copy', title: 'Ours: the copies on E:', lines: [
+            '`E:\\WSL-Backup\\` holds many dated versions, and stays on this machine on purpose. The [[Manager Library]] holds one clean set a day, History\'s images, the full originals of trimmed conversations and the Workflowy archives.',
+          ]},
+          {cat: 'ab-yours', title: 'Yours: a copy somewhere else', lines: [
+            'Another disk, and the cloud. If the E: drive is lost, only your own backup has what was on it. You are encouraged to set one up: the Manager Library is the folder made for it.',
+          ]},
+          {cat: 'ab-yours', title: 'An example: the developer\'s own', lines: [
+            'SyncBack Pro copies the Library to a second disk every morning, and Backblaze uploads that disk to the cloud. It is one person\'s setup, shown as a pattern. **It is not part of this system.**',
+          ]},
+        ],
+        items: [
+          {group: 'What our system makes', sub: 'every copy, and where it is', cat: 'ab-copy'},
+          {table: {
+            columns: ['Where, on E:', 'What is there', 'Written', 'Kept'],
+            rows: [
+              ['`E:\\WSL-Backup\\`', 'Dated [[snapshot|snapshots]] of the WSL home, the Workflowy cache and Git. Logins included.', 'Every 15 minutes and slower, by `oc.sh backup`.', '8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly, 12 monthly.'],
+              ['The Library\'s `system-backup\\`', 'One [[Library set]] a day: the same things, smaller, with the logins left out. Once a week also every transcript and the Claude host\'s database.', 'Daily, after 05:15, by `oc.sh backup`.', 'The first set of each of 14 days and of every month.'],
+              ['The Library\'s `history\\`', '[[History]]\'s monthly images, and the [[full original]] of every trimmed conversation.', 'Daily, by the App\'s sweep; and at each trim.', 'For good.'],
+              ['The Library\'s `workflowy\\`', 'The Workflowy [[archive file|archive files]].', 'Daily at 19:00 UTC, by the daily archive.', 'For good.'],
+              ['The Library\'s `usage-db\\`', 'The usage database\'s own copy.', 'Daily at 04:30.', 'The newest 14 days, and the first of each month.'],
+              ['The Library\'s `app-marks\\` and `item-favorites\\`', 'Your stars, notes, names and cards, and the list of sealed programs.', 'The moment you set one.', 'For good.'],
+            ],
+          }},
+          {group: 'How it is laid out for your backup tool', cat: 'ab-copy'},
+          {
+            id: 'ab-e-local', cat: 'ab-copy', name: 'Why two places on E:', toc: 'Two places on E:',
+            in: 'One keeps many versions close by, logins and all. The other keeps one clean set a day, for whatever backup you run.',
+            lives: '`E:\\WSL-Backup\\` sits outside the folder a backup tool would copy, so it never leaves the machine. The Library\'s `system-backup\\` sits inside it, and carries no logins.',
+            back: '**Every 15 minutes** and **every day**, by the backup\'s timers.',
+            brief: [
+              {title: 'Why E:, and not inside WSL', lines: [
+                'WSL\'s whole disk is one file on the C: drive. A copy kept inside WSL dies with it. E: is a different physical disk.',
+              ]},
+              {title: 'Why a folder of its own', lines: [
+                'Agents write and clean up in the WSL home, in scratch and in temp folders. None of them ever writes in `E:\\WSL-Backup\\`, so no cleanup aimed at the wrong folder lands there. Only the backup tool deletes in it, through one guarded delete.',
+              ]},
+              {title: 'Why the versions stay local', lines: [
+                'A copy every 15 minutes would churn any cloud backup, and it holds your logins. So the fast versions stay on the machine, and only one set a day, without logins, is put where it can travel.',
+              ]},
+            ],
+            fields: [
+              ['No logins in the daily set', 'Credential files are left out, the account tables of OpenCode\'s database are emptied, and known secret values are masked. The scrub is best effort. {{ab-files/ab-f-library|The Library set}}'],
+              ['Where it is written', '`config/backup.json`: `local_root`, `library_root`, `library_credentials`. `docs/backup.md`; the backup plan [ap:UT4IK9] §3.1.'],
+            ],
+          },
+          {
+            id: 'ab-e-rename', cat: 'ab-copy', name: 'Built aside, then moved in whole', toc: 'The rename into place',
+            in: 'Each folder of the daily set is built and checked where your tool is not looking, then moved into the Library in one step.',
+            lives: 'Built in `E:\\WSL-Backup\\.staging-library\\`. Moved in by **one rename, under a new dated name**: never an overwrite, and never between 08:45 and 09:15.',
+            back: '**Every day**, after the 05:15 run, by the backup script.',
+            brief: [
+              {title: 'Why', lines: [
+                'A backup tool that copies a file while it is being written gets half a file, and then uploads it. A rename on the same disk is instant and all-or-nothing: the copier sees either nothing or the whole folder.',
+              ]},
+              {title: 'Why never an overwrite', lines: [
+                'Every folder gets a new dated name. Nothing a copier may have open is ever replaced, and Windows never has to refuse a rename onto an open file.',
+              ]},
+              {title: 'Why not around 09:00', lines: [
+                'The developer\'s own tool runs at 09:00, and the pause is a constant in the code, set for that tool. A run that lands inside it is recorded and skipped; the hourly timer puts the set in after 09:15.',
+              ]},
+            ],
+            fields: [
+              ['One rename a folder', 'The daily set, the new safety exports and each weekly item are separate folders, each moved in by its own rename. Not one rename for everything.'],
+              ['Only this set', 'History\'s images, the usage copy and your marks are written a simpler way: a temporary file beside the real one, then a rename. The worst that can leave is a stray temporary file for a day.'],
+              ['Where it is written', '`docs/backup.md`, *The Library copy*; the backup plan [ap:UT4IK9] §4.3. Code: `SYNCBACK_WINDOW`, `refuse_in_syncback_window` and `_move_in` in `scripts/oc_backup.py`.'],
+            ],
+          },
+          {group: 'What stays yours', sub: 'not part of this system', cat: 'ab-yours'},
+          {mark: 'Yours', note: '**Backing this machine up to somewhere else is yours.** This system makes its copies, puts one clean set a day in the Manager Library, and stops there. Please set up your own backup of your Windows machine to another disk and to the cloud.'},
+          {
+            id: 'ab-e-yours', cat: 'ab-yours', name: 'A copy off this machine',
+            in: 'Another disk and the cloud: set up, run and checked by you, with your own tools.',
+            lives: 'Point your tool at the Manager Library, or at the folder above it. Leave `E:\\WSL-Backup\\` out: it holds logins, and it changes every 15 minutes.',
+            back: '**You.** Nothing in this system runs it or checks it.',
+            brief: [
+              {title: 'If the E: drive is lost', lines: [
+                'Everything this system keeps is on E:: the snapshots, the Library, the Workflowy archives, the full originals, your marks. No part of the backup copies the Library itself, because the Library is where copies go. So after a lost E: drive, your own backup is the only place those things are.',
+              ]},
+              {title: 'What none of our copies cover', lines: [
+                '- Files that Git ignores. {{ab-files/ab-f-ignored|Files that Git ignores}}',
+                '- The Git copies, off this machine: they stay in `E:\\WSL-Backup\\`. What you pushed is on GitHub.',
+                '- What the App keeps in the browser\'s own storage: drafts and a few settings.',
+              ]},
+            ],
+            fields: [
+              ['Where it is written', '`config/backup.json`: the Library is a destination there, never a source. THE MANAGER LIBRARY [ap:83WM6D]; the backup plan [ap:UT4IK9] §1.'],
+            ],
+          },
+          {
+            id: 'ab-e-example', cat: 'ab-yours', name: 'The developer\'s own setup', tag: 'an example, not part of this system',
+            in: 'How the developer of this system backs up his own machine. A pattern to copy, to change or to ignore.',
+            lives: 'SyncBack Pro mirrors `E:\\__daniel347x\\` to `D:\\Backup\\` every day at 09:00. Backblaze uploads the C: and D: drives continuously.',
+            back: '**The developer**, with his own tools. As read on 2026-11-23.',
+            brief: [
+              {title: 'SyncBack Pro: to a second disk', lines: [
+                '- A **Mirror** of `E:\\__daniel347x\\`, which holds the Manager Library, to a dedicated folder on another disk: `D:\\Backup\\`.',
+                '- Every day at 09:00.',
+                '- **Safe copy** on: each file is written on D: under a temporary name, then renamed, so the cloud tool never uploads a half-written file.',
+                '- The repositories folder is left out.',
+              ]},
+              {title: 'Backblaze: to the cloud', lines: [
+                '- Continuous, on the C: and D: drives.',
+                '- **E: is not watched.** So the 15-minute versions, and the logins in them, are never uploaded. The Library reaches the cloud through its copy on D:.',
+                '- `*.vhdx` is excluded: the WSL disk itself is never uploaded.',
+              ]},
+              {title: 'One thing to know before you copy it', lines: [
+                'A mirror copies deletions too. A file deleted from the Library is gone from the second disk at the next run; after that, only the cloud tool\'s own version history has it.',
+              ]},
+            ],
+            fields: [
+              ['Not ours', 'This system never runs, configures or checks either tool. One line of its code knows about them: the pause from 08:45 to 09:15. {{ab-edge/ab-e-rename|Built aside, then moved in whole}}'],
+              ['Where it is written', 'The backup plan [ap:UT4IK9] §2 and §4.3, which read the developer\'s settings on 2026-11-23. They live in his own tools: this Help does not follow them.'],
+            ],
+          },
+          {note: 'Workflowy keeps your whole document in its own cloud. That is Workflowy\'s service, not ours: {{ab-workflowy/ab-y-survive|Why a program survives its conversations}}.'},
+        ],
+      },
+      {
+        id: 'ab-timers',
+        title: 'The timers',
+        sub: 'what runs by itself',
+        lead: [
+          '**Once the system-level pieces are installed, the machine runs all of this by itself.** Linux\'s own scheduler (systemd) starts each job whenever WSL is up, and two Windows tasks run while you are signed in to Windows. Nothing waits for you, for the Manager App or for an agent.',
+          'Every time below is this machine\'s own clock, with one exception: the Workflowy archive is fixed in UTC.',
+        ],
+        cards: [
+          {cat: 'ab-clock', title: 'System timers, in WSL', lines: [
+            'Seven timers and one always-on service, installed in `/etc/systemd/system`. They survive a wiped home folder. The older per-user timers lived in the home, and vanished with it.',
+          ]},
+          {cat: 'ab-clock', title: 'Two Windows tasks', lines: [
+            'The backup\'s watchdog, every hour, and the tripwire\'s watcher for the E: drive, from sign-in. Both run only while you are signed in to Windows.',
+          ]},
+          {cat: 'ab-clock', title: 'One job inside the Manager App', lines: [
+            'History\'s daily sweep has no timer of its own: it writes the month\'s image and trims old conversations. It runs only while the App runs.',
+          ]},
+        ],
+        items: [
+          {group: 'The timetable', sub: 'everything of ours on a clock', cat: 'ab-clock'},
+          {table: {
+            columns: ['When', 'What runs', 'What it does', 'Its unit'],
+            rows: [
+              ['**Every 5 minutes**, on its own clock', '`oc.sh usage_db sample`', 'One reading of every subscription meter, into the usage database.', '`usage-db-sample.timer`, a user timer'],
+              ['**Every 15 minutes**, at :10 :25 :40 :55', '`oc.sh history capture`', 'Copies every conversation that changed into History.', '`oc-history-capture.timer`'],
+              ['**Every 15 minutes**, at :00 :15 :30 :45', '`oc.sh backup run --tier 15m`', 'A snapshot: logins and settings, OpenCode\'s database, Claude\'s transcripts, History\'s database.', '`wsl-backup-15m.timer`'],
+              ['**Every 15 minutes**, on its own clock', '`oc.sh usage_db build --since 2h`', 'Loads new model calls into the usage database. Accounting, not conversations.', '`usage-db-build.timer`, a user timer'],
+              ['**Every hour**, at :05', '`oc.sh backup run --tier 1h --library-catch-up`', 'A copy of the Workflowy nodes cache. And the Library set, if today\'s is missing.', '`wsl-backup-1h.timer`'],
+              ['**Every hour**, at :07', '`wsl_backup_watchdog.ps1 -Run`', 'A Windows notification if the backup is stale, an alarm is latched, or WSL is down.', 'The Windows task `wsl-backup-watchdog`'],
+              ['**Every 6 hours**: 00:20, 06:20, 12:20, 18:20', '`oc.sh backup run --tier 6h`', 'The usage database and the Claude host\'s database.', '`wsl-backup-6h.timer`'],
+              ['**Every day**, 04:30', '`oc.sh usage_db backup`', 'The usage database\'s own copy, into the Manager Library.', '`usage-db-backup.timer`, a user timer'],
+              ['**Every day**, 05:15', '`oc.sh backup run --tier daily --library`', 'The daily base, then Git, then the Library set.', '`wsl-backup-daily.timer`'],
+              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: cut, export, delete. It runs `oc.sh archive_daily --apply`.', '`oc-archive-daily.timer`'],
+              ['**Every day**, while the App runs', '`oc.sh history sweep`', 'The month\'s image in the Library, then trimming.', 'None: the Manager App starts it'],
+              ['**Every week**, Sunday 05:45', '`oc.sh backup verify`', 'Proves that every kind of copy reads back.', '`wsl-backup-weekly.timer`'],
+              ['**Always on**', 'The tripwire\'s watcher', 'Watches the 17 sentinels in the WSL home.', '`oc-tripwire.service`'],
+              ['**From sign-in**, always', '`oc_tripwire_watch.ps1 -Run`', 'Watches the 11 sentinels on the E: drive.', 'The Windows task `oc-tripwire-e`'],
+            ],
+          }},
+          {note: '**One time is in UTC.** The Workflowy archive runs at 19:00 UTC all year: 14:00 in New York in winter, 15:00 in summer. Everything else follows this machine\'s own clock.'},
+          {note: '**After the machine was off:** the backup, History and usage-copy timers run a missed job as soon as WSL is back. The archive does not catch up: its next run reports the missed day. And after a Windows restart, WSL starts only when something opens it; the timers then start by themselves.'},
+          {note: '**Not ours, and not here.** The distribution\'s own timers (package updates, log rotation). Two timers of ours that have nothing to do with safety: `oc-strands`, every 2 minutes, wakes OpenCode sessions that a restart left waiting, and `oc-upgrade-watch`, Sunday 12:00, checks for upgrades. And the developer\'s own backup tool at 09:00: {{ab-edge/ab-e-example|The developer\'s own setup}}.'},
+          {group: 'On a brand-new system', sub: 'install each once, then check it', cat: 'ab-check'},
+          {table: {
+            columns: ['Layer', 'Install it', 'Check it', 'Healthy looks like'],
+            rows: [
+              ['**The backup**', '`oc.sh backup init`, then `oc.sh backup units --install`', '`oc.sh backup status`', 'Its first line ends `OK`.'],
+              ['**The backup\'s watchdog**', 'From Windows PowerShell, not as administrator: `wsl_backup_watchdog.ps1 -Install`', 'The same script with `-Status`; `-Test` shows one notification.', 'A notification appears.'],
+              ['**History\'s 15-minute copy**', 'By hand: the one command in `docs/session-history.md`, *Background operation and activation*.', '`oc.sh history status`', '`"capture_state":"ok"`'],
+              ['**The usage database**', '`oc.sh usage_db timers --install`', '`oc.sh usage_db timers`', 'Three timers, each with a next run.'],
+              ['**The daily archive**', '`oc.sh archive_schedule --install`', '`oc.sh archive_schedule --status`', '`Archive: ✅ daily timer on, the newest due slot ran`'],
+              ['**The tripwire**', '`oc.sh tripwire install --mode halt`, then `oc.sh tripwire place`', '`oc.sh tripwire status`', 'It ends `All sentinels present and watched.`'],
+              ['**The delete guard**', 'Nothing to install. Switch it on: `oc.sh delete_guard mode enforce`', '`oc.sh delete_guard status`', '`delete guard: enforce (switch)`'],
+            ],
+          }},
+          {note: '**What the installers need:** WSL with systemd, and your passwordless `sudo`. They call it themselves, so run them as yourself, never as root. The whole order for a new machine is the setup checklist [ap:MESGYS], rows 14, 14b and 14c.'},
+          {mark: 'Today', note: '**Two gaps on a new machine.** The delete guard is off until someone switches it on, and no row of the setup checklist says so. History\'s 15-minute copy has no `oc.sh` installer: its timer is installed by a hand-typed command. *Ends when* the checklist gains the row and `oc.sh` gains the installer.'},
+          {group: 'Where it is written', cat: 'ab-tell'},
+          {note: 'Each schedule is owned by its unit file: `scripts/systemd/` for the seven system timers, `usage_db timers --install` for the three user timers, `scripts/windows/` for the two Windows tasks. The archive\'s hour is also `SLOT_UTC` in `scripts/oc_archive_schedule.py`. Why system timers: `docs/backup.md`, *Schedules and alarms*. What starts after a restart: the startup page [ap:5BMTLI].'},
+        ],
+      },
+      {
+        id: 'ab-files',
+        title: 'File backups',
+        sub: 'WSL, Windows and Git',
+        lead: [
+          '**One tool, `oc.sh backup`, copies what would hurt to lose into `E:\\WSL-Backup\\`: a folder on a different physical disk from WSL\'s own, where no agent\'s cleanup reaches.** The small, precious things are copied whole every 15 minutes, the two large databases every 6 hours, Git and the rest once a day.',
+          'Each run makes one dated [[snapshot]], and older ones are [[thinning|thinned]], so you can go back 15 minutes, a few hours, a day, a week or a month. If the WSL home were wiped, as it was on 23 November 2026, you would lose at most 15 minutes of most things.',
+        ],
+        cards: [
+          {cat: 'ab-copy', title: 'On the WSL side', lines: [
+            'Your logins and settings, OpenCode\'s database, Claude\'s transcripts and History\'s database, every 15 minutes. The usage and Claude host databases, every 6 hours. The facts needed to rebuild the machine, once a day.',
+          ]},
+          {cat: 'ab-copy', title: 'On the Windows side', lines: [
+            'Your whole Workflowy as its daemon last saw it, every hour. The daemon\'s settings and safety copies, and five Startup shortcuts, once a day. And every Git clone on the E: drive, once a day.',
+          ]},
+          {cat: 'ab-yours', title: 'What stays yours', lines: [
+            '**Files that Git ignores.** The Git backup skips them on purpose. If a repository keeps something precious in an ignored file, backing it up is yours, repository by repository.',
+          ]},
+        ],
+        items: [
+          {group: 'What is copied', sub: 'the complete list', cat: 'ab-copy'},
+          {table: {
+            columns: ['Group', 'What is copied', 'From', 'How often'],
+            rows: [
+              ['**A**', 'Logins, settings and small state. All of `~/.config`; `~/.claude.json`, `~/.claude` (without its transcripts), `~/.claude-third` and `~/.claude-work`; `~/.codex` and `~/.codex-2`; `~/.ssh`, `~/.databucket` and `~/.amr`; the companion\'s and the proxy\'s state folders under `~/.local/state`; `.bashrc`, `.profile`, `.bash_logout`, `.gitconfig`, `.tmux.conf`, `.bash_history` and `~/AGENTS.md`.', 'WSL', 'Every 15 minutes, whole'],
+              ['**B**', 'OpenCode\'s database, which holds every OpenCode conversation: `~/.local/share/opencode/opencode.db`.', 'WSL', 'Every 15 minutes'],
+              ['**C**', 'Claude Code\'s transcripts, `~/.claude/projects`, and the Claude host\'s run folders.', 'WSL', 'Every 15 minutes: the files changed since the [[daily base]]'],
+              ['**D**', 'History\'s database.', 'WSL', 'Every 15 minutes, when it changed'],
+              ['**E**', 'The usage database: every model call and every meter reading.', 'WSL', 'Every 6 hours'],
+              ['**F**', 'The Claude host\'s database: its record of every Claude session. About 32 GB.', 'WSL', 'Every 6 hours'],
+              ['**G**', 'The Workflowy nodes cache: your whole Workflowy as its daemon last saw it. One file, from `%LOCALAPPDATA%\\workflowy-mcp\\`.', 'Windows, C:', 'Every hour'],
+              ['**H**', 'The Workflowy daemon\'s settings, `archive_folder.json` and `broker_token`, and its own safety copies, `nexus_backups\\`.', 'Windows, C:', 'Every day'],
+              ['**I**', 'The facts to rebuild the machine: the versions of OpenCode, Claude Code, uv, Node and the global npm packages; the lists of installed packages and systemd units; four `/etc` files; three ignored files of the companion\'s own repository; the uncommitted work in the checkouts under the home folder. And five Windows Startup shortcuts.', 'WSL and Windows', 'Every day'],
+              ['**J**', 'The Claude Code program itself, and the known-good copy kept for a rollback.', 'WSL', 'Every day, when its version changed'],
+              ['**K**', 'Every Git clone under `__repos`: its history and its uncommitted work.', 'The E: drive', 'Every day'],
+            ],
+          }},
+          {note: '**The daily run at 05:15 copies A to D again, whole.** That is the daily base. Every exact path is in one file: `groups` in `config/backup.json`.'},
+          {note: '**Deliberately not copied:** installed programs and caches. OpenCode, Node, the Python tools and `~/.cache` are reinstalled from the setup checklist [ap:MESGYS], at the versions that group I recorded. Copying them would cost gigabytes and protect nothing.'},
+          {note: '**A database in use is never copied as a raw file.** SQLite\'s own online backup writes a consistent copy onto the Linux disk first; it is checked, and only then compressed onto E:.'},
+          {group: 'Where it goes, and how long it is kept', cat: 'ab-copy'},
+          {
+            id: 'ab-f-snapshots', cat: 'ab-copy', name: 'Snapshots, and the ladder', toc: 'Snapshots and the ladder',
+            in: 'Each run writes one dated folder. Old ones are thinned on a ladder: recent history is dense, old history is sparse.',
+            lives: '`E:\\WSL-Backup\\snapshots\\`, one folder a run. Kept: 8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly and 12 monthly.',
+            back: '**At the end of each run**, by the backup script.',
+            brief: [
+              {title: 'A restore point on its own', lines: [
+                'Each kept snapshot can be restored by itself. Where it holds only what changed, it names the daily base it rests on, and that base is kept for as long as anything needs it.',
+              ]},
+              {title: 'The one guarded delete', lines: [
+                'The tool deletes only its own dated folders, inside a folder that carries its marker file, and at most 4 snapshots a run. Nothing else on this machine should ever delete in `E:\\WSL-Backup\\`.',
+              ]},
+            ],
+            fields: [
+              ['Groups on their own schedule', 'E and F: the newest 4, then the first of each of 7 days (F also of 4 weeks). G: the newest 24, then 14 days and 8 weeks. K: 14 days and 4 weeks. J: the newest 2.'],
+              ['Where it is written', '`config/backup.json`: `ladder`, `max_removals_per_run`, and each group\'s `retention`. `docs/backup.md`, *Where it goes* and *The guards*. Code: `plan_thinning` and `guarded_delete` in `scripts/oc_backup.py`.'],
+            ],
+          },
+          {
+            id: 'ab-f-library', cat: 'ab-copy', name: 'The Library set: once a day, no logins', toc: 'The Library set',
+            in: 'One smaller copy a day, made for whatever off-machine backup you run.',
+            lives: 'In the Manager Library\'s `system-backup\\` folder: groups A, B, the changed part of C, G, H\'s settings and I. On the first run of each week, also every transcript and the Claude host\'s database.',
+            back: '**Every day**, right after the 05:15 run. The hourly timer catches up a missed one.',
+            brief: [
+              {title: 'What "no logins" means', lines: [
+                'Credential files are left out. The account tables in OpenCode\'s database are emptied. Every known secret value is masked wherever else it appears, and then every byte is searched for each value.',
+                '**The scrub is best effort.** A value it still finds is noted in the set\'s own record, and the copy goes in anyway.',
+              ]},
+              {title: 'The safety copies', lines: [
+                'Each new file in the daemon\'s `nexus_backups\\` also goes once into the Library\'s `exports\\` folder, and is never rotated out there.',
+              ]},
+            ],
+            fields: [
+              ['The switch', '`library_credentials` in `config/backup.json`: `none` today. It is yours to change, never an agent\'s.'],
+              ['Kept', 'The first set of each of the newest 14 days and of every month; 4 of each weekly item.'],
+              ['Git is not in it', 'The Git copies stay in `E:\\WSL-Backup\\` only.'],
+              ['How it is put there', '{{ab-edge/ab-e-rename|Built aside, then moved in whole}}'],
+              ['Where it is written', '`docs/backup.md`, *The Library copy*; 🛡️ THE SAFETY NET [ap:SDSOWU]. `config/backup.json`: `library_retention`.'],
+            ],
+          },
+          {group: 'Git', sub: 'standard fare, and one thing that is yours', cat: 'ab-copy'},
+          {mark: 'Yours', note: '**Files that Git ignores are yours to back up, repository by repository.** The Git backup skips them on purpose. If a repository keeps something you could not recreate in an ignored file, that file is in no copy this system makes.'},
+          {
+            id: 'ab-f-git', cat: 'ab-copy', name: 'K · Every Git clone, once a day', toc: 'K · Git',
+            in: 'Each repository\'s whole history, and the work you have not committed yet.',
+            lives: 'For every ordinary clone under `__repos`: its Git store (commits, branches, reflogs, stashes, the staging area), and each checkout\'s uncommitted changes and new files. 14 daily and 4 weekly copies.',
+            back: '**Every day** at 05:15, by a system timer.',
+            brief: [
+              {title: 'Standard fare', lines: [
+                'Git already keeps history, and what you push is on GitHub. This adds the part that lives only on this machine: unpushed branches, stashes, the staging area and uncommitted edits. For most repositories that is all you need.',
+              ]},
+              {title: 'What it skips, on purpose', lines: [
+                '- **Files that Git ignores.** {{ab-files/ab-f-ignored|Files that Git ignores}}',
+                '- Dependencies, build output and caches: `node_modules`, `build`, `dist`, `.venv`, `__pycache__`, `tmp`, `oc-scratch` and the like.',
+                '- Checkouts that live under a temporary folder.',
+              ]},
+            ],
+            fields: [
+              ['A repository it misses', 'Once: a warning in `oc.sh backup status`. The others still get fresh copies, and its last good copy is kept. Twice in a row: `status` turns red.'],
+              ['Only on E:', 'The Git copies never enter the Library, and the optional second copy on another disk is off (`second_root`). A lost E: drive loses them; GitHub keeps what you pushed.'],
+              ['Getting one back', '`oc.sh backup restore K --from ‹snapshot› --repo ‹name› --to ‹new folder›`. The steps after it: `docs/backup.md`, *Git recovery (K)*.'],
+              ['Where it is written', '`config/backup.json`, `groups.K`; `docs/backup.md`, *Git data (K)*. Code: `pack_git_group` in `scripts/oc_backup.py`.'],
+            ],
+          },
+          {
+            id: 'ab-f-ignored', cat: 'ab-yours', name: 'Files that Git ignores', tag: 'yours, repository by repository',
+            in: 'Whatever a repository\'s `.gitignore` leaves out is in no Git copy: not in the history, and not in the daily backup.',
+            lives: 'Skipped by default. `allow_ignored` in `config/backup.json` can name exact files to include, one repository at a time. It is empty today.',
+            back: '**You**, for each repository that needs it.',
+            brief: [
+              {title: 'Why they are skipped', lines: [
+                'Ignored files are mostly things you can rebuild (dependencies, caches, build output) and sometimes secrets you would not want copied around. A tool cannot tell which of them is precious. You can.',
+              ]},
+              {title: 'What to do', lines: [
+                '- Look at each repository\'s `.gitignore`, and ask what in it you could not recreate.',
+                '- Back those files up with your own tool. Or map the repository\'s path to their exact names in `allow_ignored`.',
+                '- A name there does not override the excluded folders.',
+              ]},
+            ],
+            fields: [
+              ['What this system saves anyway', 'Three ignored files, all in its own repository, every day, in group I: `scripts/.oc_config.json`, `packages/seatbases.json` and `packages/measure_cache.json`.'],
+              ['Where it is written', '`docs/backup.md`, *Git data (K)*. `config/backup.json`: `groups.K.allow_ignored` and `groups.I.repo_local`.'],
+            ],
+          },
+          {group: 'Getting it back', cat: 'ab-check'},
+          {
+            id: 'ab-f-restore', cat: 'ab-check', name: 'Restoring', cmd: 'oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER',
+            in: 'Any group comes back from any snapshot, into a new folder beside the live one. Nothing live is overwritten.',
+            lives: 'You look in the side folder and copy back what you need. Only the four databases can go back in place, and only while the program that owns them is stopped.',
+            back: '**You**, or a Manager you ask. After a tripwire trip, the recovering worker may.',
+            run: [
+              '# any group, into a new side folder',
+              'oc.sh backup restore B --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-b',
+              '# a database back in place (B, D, E or F): refused while its owner runs',
+              'oc.sh backup restore B --from 20261124T0430Z-15m --in-place',
+              '# one Git repository',
+              'oc.sh backup restore K --from 20261124T1015Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo',
+            ],
+            fields: [
+              ['In place', 'It names what to stop, and stops nothing itself. The current database is moved aside under a new name, never deleted.'],
+              ['A whole lost home', 'The order of steps is the backup plan [ap:UT4IK9] §6.2.'],
+              ['Where it is written', '`docs/backup.md`, *Restore*; 🛡️ THE SAFETY NET [ap:SDSOWU], *After a loss without a trip*.'],
+            ],
+          },
+          {group: 'Is it working?', cat: 'ab-tell'},
+          {code: [
+            '# oc.sh backup status   (a real reading of 2026-11-24, shortened)',
+            'WSL backup · /mnt/e/WSL-Backup · OK',
+            '  last good run   20261125T0130Z-15m, 3 min ago (28.7 s)',
+            '  last daily base 20261124T1840Z-daily, 6.9 h ago',
+            '  A small and critical: registries, logins, ac 3 min ago · full 197 MB packed',
+            '  B OpenCode database                          3 min ago · packed 17 MB packed',
+            '  F Claude host database (every host session,  130 min ago · packed 6,048 MB packed',
+            '  G Workflowy nodes cache: the snapshot the da 28 min ago · 40 MB packed',
+            '  K local Git stores and working changes       407 min ago · full 750 MB packed · 14 repositories, 1 changed worktree',
+            '  snapshots 57 · 84.0 GB · 7.2 TB free',
+            '  Library         20261124T1846Z-library 6.8 h ago (5 daily) · 56 exports · 10.7 GB · credentials none',
+            '  verify          20261124T0916Z-verify ok, 0.7 d ago (455.5 s)',
+          ]},
+          {
+            id: 'ab-f-status', cat: 'ab-tell', name: 'One command', cmd: 'oc.sh backup status',
+            in: 'One screen: the last good run, the age of every group, the Library set, the last verify. Its first line ends `OK`, or says what is wrong.',
+            lives: 'It turns red when a copy is older than its limit: 45 minutes for the 15-minute groups, 150 for the hourly one, 7 hours for the six-hourly, 26 hours for the daily ones and the Library set, 8 days for the verify.',
+            back: '**You**, or anyone, at any time. It changes nothing.',
+            fields: [
+              ['When it is red', 'You are told, and no agent is. {{ab-messages|How problems surface}}'],
+              ['Where it is written', '`stale_minutes` in `config/backup.json`; `docs/backup.md`, *Schedules and alarms*.'],
+            ],
+          },
+          {
+            id: 'ab-f-verify', cat: 'ab-tell', small: true, name: 'The weekly verify', cmd: 'oc.sh backup verify',
+            in: 'A backup that cannot be read back is not a backup. Once a week every kind of copy is read back.',
+            lives: 'Every packed file\'s checksum; each database unpacked and checked; each repository\'s newest Git store through `git fsck`; the Library\'s sets too. About 7 minutes.',
+            back: '**Every week**, Sunday 05:45, by a system timer. By hand at any time.',
+            fields: [
+              ['Where it is written', '`docs/backup.md`, *Verify (weekly)*. Code: `verify_backup` in `scripts/oc_backup.py`.'],
+            ],
+          },
+          {
+            id: 'ab-f-alarm', cat: 'ab-tell', small: true, name: 'The shrink alarm', cmd: 'oc.sh backup ack',
+            in: 'If something being backed up suddenly shrinks or disappears, the tool stops thinning. A deletion can never rotate the good copies out.',
+            lives: 'A folder with over 30 % fewer files, a database over 30 % smaller, or a required source missing: the alarm is latched, and all thinning stops until you clear it.',
+            back: '**At every run**, by the backup script. **You** clear it: check the sources, then `oc.sh backup ack`.',
+            fields: [
+              ['Where it is written', '`shrink` in `config/backup.json`; `docs/backup.md`, *Schedules and alarms*. Code: `shrink_alarms` in `scripts/oc_backup.py`.'],
+            ],
+          },
+        ],
+      },
+      {
+        id: 'ab-guard',
+        title: 'The delete guard',
+        sub: 'a bad delete, refused',
+        lead: [
+          '**Before any agent\'s shell command runs, a guard reads it. If the command holds a recursive delete that might reach something precious, the guard refuses that one command. It kills nothing.**',
+          'The agent gets an answer in place of the command\'s output: *we did not run it, here is why, here is what to do*. It reads that, and works around it. Nothing else in its conversation changes, and nobody else is disturbed.',
+        ],
+        cards: [
+          {cat: 'ab-guard', title: 'What it refuses', lines: [
+            'A recursive delete (`rm -r`, `rmtree`, `find -delete`, `git clean` and their cousins), unless it can prove that every target sits in a scratch, temp, worktree, build or cache folder.',
+          ]},
+          {cat: 'ab-guard', title: 'What happens next', lines: [
+            'Nothing in the command runs. A reviewing agent judges the refusal in the background. If it says ALLOW, the agent may run the same command once more, and it goes through.',
+          ]},
+          {cat: 'ab-guard', title: 'Its blind spot', lines: [
+            'A delete hidden inside a script that the command runs. The guard reads the command\'s text, not the script. That is what the tripwire is for.',
+          ]},
+        ],
+        items: [
+          {group: 'What the agent reads', sub: 'in place of the command\'s output', cat: 'ab-guard'},
+          {list: [
+            ['The refusal, for a delete of the home folder', 'Refused by the delete guard: `rm -r ${HOME}`: /home/daniel347x (your home folder) is not inside a scratch, temp or worktree folder. Nothing in this command ran. Deletes are allowed inside: … A reviewing agent is checking this exact command now (review R0123456789, usually within two minutes): run `oc.sh delete_guard wait R0123456789` to get its verdict. If it says ALLOW, run exactly the same command again from the same folder within 15 minutes and it will run once. If it says DENY, do not delete it: work inside your own scratch or worktree, or report it to whoever started you. Never rephrase a refused delete to get past the guard.'],
+          ]},
+          {group: 'What it catches', cat: 'ab-guard'},
+          {
+            id: 'ab-g-refuses', cat: 'ab-guard', name: 'A recursive delete, outside the allowed folders', toc: 'What it refuses',
+            in: 'Any command that deletes a whole folder tree, unless every target is provably somewhere disposable.',
+            lives: 'It reads the command as the shell would, works out each target, and compares it with the allowed folders. A target it cannot work out without running the command is refused.',
+            back: '**On every agent shell command**, before it runs, by the guard.',
+            brief: [
+              {title: 'The deletes it looks for', lines: [
+                '`rm -r`, `rmdir -p`, `find … -delete`, `xargs rm -r`, `git clean -fd`, `rsync --delete`, `rimraf`, Node\'s recursive remove, PowerShell\'s `Remove-Item -Recurse`, and Python\'s `shutil.rmtree` in code the shell runs. Also inside `bash -c`, `eval`, a `trap` and a heredoc.',
+              ]},
+              {title: 'Where a delete is allowed', lines: [
+                'Under `/tmp`, `/mnt/c/tmp` and `/var/tmp`; inside a project\'s folder under `oc-scratch`; a folder `mktemp` made in the same command; a worktree under `oc-worktrees`, and `git worktree remove`; `~/.cache`; and build output inside a repository: `node_modules`, `__pycache__`, `build`, `dist` and the like.',
+                '**Never, whatever else allows it:** `/`, the home folder, `~/.config`, `~/.local`, `~/.claude`, `/home`, `/mnt` or a whole drive.',
+              ]},
+              {title: 'It reads the shell as the shell does', lines: [
+                'The command that wiped the home on 23 November 2026 set `HOME` to a temporary folder for one command, then ran `rm -rf "$HOME"` after a `;`. A setting made that way lasts for its own command only, so the `rm` deleted the real home. The guard knows that rule, and refuses that command.',
+              ]},
+            ],
+            fields: [
+              ['When it cannot tell', 'It refuses. A target built from another command\'s output, from input or from an unknown variable is never let through on a guess.'],
+              ['How often', 'Replayed over every past shell call: about one refusal for every 8 or 9 hours that a program is active. Most are false alarms, which is the reviewer\'s work.'],
+              ['Its cost', 'A command with no delete word in it, about 97 % of them, is passed by one quick pattern check.'],
+              ['Where it is written', '`docs/delete-guard.md`, *What it refuses* and *How often it fires*. Code: `scripts/claude_headless/delete_guard.py` and `delete_guard_shell.py`.'],
+            ],
+          },
+          {
+            id: 'ab-g-blind', cat: 'ab-guard', name: 'What it cannot see', toc: 'Its blind spot',
+            in: 'A delete that is not written in the command itself.',
+            lives: 'A delete inside a script the command runs (`python3 cleanup.py`, `bash x.sh`); one written to a file now and run later; a deliberately disguised one.',
+            back: '**Nobody**, at this layer. The tripwire and the backups stand behind it.',
+            fields: [
+              ['Why it does not read the script', 'It is a quick check of the common case. Your words: *"what we suspect is the more common case of dangerous bash calls directly executed as a tool call."*'],
+              ['What stands behind it', '{{ab-tripwire|The sentinel tripwire}}, then the backups: {{ab-files|File backups}}.'],
+              ['Where it is written', '`docs/delete-guard.md`, *What no text guard sees*.'],
+            ],
+          },
+          {group: 'After a refusal', cat: 'ab-guard'},
+          {
+            id: 'ab-g-reviewer', cat: 'ab-guard', name: 'The reviewer',
+            in: 'A second opinion on every refusal, so that a false alarm costs the agent a minute or two, not its job.',
+            lives: 'A Claude model, never GPT, judges the exact command in the background: ALLOW or DENY, with a reason. ALLOW lets that same command run **once**, within 15 minutes. DENY keeps it refused for 24 hours.',
+            back: '**At each refusal**, by a reviewing agent that the guard starts.',
+            brief: [
+              {title: 'What the agent does', lines: [
+                'It runs `oc.sh delete_guard wait ‹review id›` to learn the verdict. On ALLOW, it runs exactly the same command again from the same folder. On DENY, it does not delete, and finds another way. It is told never to rephrase a refused delete to get past the guard.',
+              ]},
+              {title: 'Why in the background', lines: [
+                'The refusal has to be instant, and the same on both backends. A check that waited for a model would hold the agent\'s turn open, and a restart could lose the verdict.',
+              ]},
+            ],
+            fields: [
+              ['No answer', 'A reviewer that fails, times out or answers unclearly leaves the command refused.'],
+              ['Which model', 'Claude Opus 5.5 at max, then at xhigh. It sees the command, its folder, the guard\'s reason and who is asking. It has no tools.'],
+              ['Where it is written', '`docs/delete-guard.md`, *The reviewer*. `config/delete-guard.json` owns the 15 minutes, the 24 hours and the model. Code: `scripts/claude_headless/delete_guard_review.py`.'],
+            ],
+          },
+          {group: 'Where it lives', cat: 'ab-check'},
+          {
+            id: 'ab-g-hooks', cat: 'ab-clock', name: 'Where it hooks in',
+            in: 'In both places where an agent can run a shell command, and for every role: workers, Conductors and Managers alike.',
+            lives: '**Claude Code:** the Claude host\'s hook on every Bash call. **OpenCode:** a plugin on every shell call. Both apply the same rules.',
+            back: '**On every call**, by code. No agent can skip it.',
+            fields: [
+              ['Claude Code', 'The host\'s hook that runs before each tool call. A refusal is answered as a denied permission, with the message.'],
+              ['OpenCode', '`plugins/delete-guard.ts`. If its check cannot run, the delete is refused, never passed unread.'],
+              ['Where it is written', '`docs/delete-guard.md`, *The two hooks*.'],
+            ],
+          },
+          {
+            id: 'ab-g-switch', cat: 'ab-check', name: 'The switch', cmd: 'oc.sh delete_guard mode off|shadow|enforce',
+            in: 'One switch for both backends, read at every command, so a change needs no restart.',
+            lives: '`off`: nothing is read or refused. `shadow`: it logs what it would refuse, and refuses nothing. `enforce`: it refuses. Live in `enforce` since 2026-11-24.',
+            back: '**You**, or the Manager on your word.',
+            fields: [
+              ['On a brand-new system', 'The guard comes with the Claude host and the OpenCode plugins: there is nothing to install. **But the switch starts `off`** until someone sets it.'],
+              ['Is it working?', '`oc.sh delete_guard status`: the mode, then the last day\'s refusals and verdicts.'],
+              ['Where it is written', '`docs/delete-guard.md`, *The switch*. `config/delete-guard.json` holds the default, `off`; the live switch is a small file in the companion\'s state folder.'],
+            ],
+          },
+          {code: [
+            '# oc.sh delete_guard status   (a real reading of 2026-11-24, shortened)',
+            'delete guard: enforce (switch)',
+            'last 24 h: refused 3 · would refuse (shadow) 0 · allowed after review 0 · refused after a DENY 0 · verdicts ALLOW 0 / DENY 3 / failed 0 · pending 0',
+            '  2026-11-24 06:11 refused … rm -rf /mnt/e/__delete_guard_probe_zz',
+            '      why: /mnt/e/__delete_guard_probe_zz is not inside a scratch, temp or worktree folder',
+            '  2026-11-24 06:11 verdict DENY (claude-opus-5-5 max) …',
+          ]},
+        ],
+      },
+      {
+        id: 'ab-tripwire',
+        title: 'The sentinel tripwire',
+        sub: 'a bad delete, caught',
+        lead: [
+          '**A [[sentinel]] is a small read-only file in each folder whose loss would hurt most. Nothing ever touches it. So if one is deleted or moved, something is destroying that folder, and every agent\'s running tools are frozen at once.**',
+          'It catches what the delete guard cannot see: a delete inside a script, or one made from Windows. It is blunt on purpose. No agent should ever be removing those folders, so it stops everything first, and lets someone look.',
+        ],
+        cards: [
+          {cat: 'ab-guard', title: 'What it watches', lines: [
+            '28 sentinel files: 17 in the WSL home and its key folders, 11 on the E: drive (its top folders, the Manager Library, the backup folder, and five repositories\' Git stores).',
+          ]},
+          {cat: 'ab-guard', title: 'How fast', lines: [
+            'From the delete to everything frozen: about 12 to 20 milliseconds on WSL, about a quarter of a second on E:. Measured by its drill. No real trip has happened yet.',
+          ]},
+          {cat: 'ab-guard', title: 'What a trip does', lines: [
+            'It freezes each agent\'s tools by exact process, records what it did, pauses the backup and archive timers, interrupts every running turn, pops up a window for you and messages the Manager. Nothing is killed, and one command undoes it.',
+          ]},
+        ],
+        items: [
+          {group: 'A trip, in order', sub: 'what happens when a sentinel goes', cat: 'ab-guard'},
+          {code: [
+            '# the moment a sentinel is deleted or moved',
+            '1 · freeze      each agent\'s running tools, by exact process id, shells first',
+            '2 · record      what went, how and when, and every frozen process',
+            '3 · pause       the backup, History and archive timers',
+            '4 · name        the suspected culprit, while its process still exists',
+            '5 · interrupt   every running turn, which ends its current command',
+            '6 · tell        a pop-up for you, then one message to the Manager',
+            '# afterwards, when someone has looked',
+            'oc.sh tripwire resume',
+          ]},
+          {group: 'The freeze, and how fast', cat: 'ab-guard'},
+          {
+            id: 'ab-w-freeze', cat: 'ab-guard', name: 'What is frozen, and what is not', toc: 'The freeze',
+            in: 'Every tool that an agent is running stops where it stands. The agents themselves, and everything that could tell them what happened, keep running.',
+            lives: 'A stop signal goes to each process beneath every agent session: to one exact process id, and only if it is still the process that was planned. The Claude host, the OpenCode server, the proxy and the Manager App are exempt.',
+            back: '**At the event**, within milliseconds, by the tripwire.',
+            brief: [
+              {title: 'Frozen, not killed', lines: [
+                'A frozen process keeps its memory and its place, and `oc.sh tripwire resume` continues it. Killing happens only afterwards, by choice, and only to a named deleter: `oc.sh tripwire resume --kill-culprits`.',
+              ]},
+              {title: 'Also frozen', lines: [
+                'A recursive delete running outside any agent, if it touches the guarded folder. And History\'s sweep, so that no trim runs while everything is frozen.',
+              ]},
+              {title: 'Why the sessions stay up', lines: [
+                'So that every agent can still be interrupted, and told. A frozen host could deliver nothing.',
+              ]},
+            ],
+            fields: [
+              ['Never by name', 'No signal is ever sent to "anything called …": only to an exact process id whose start time still matches.'],
+              ['The timers it pauses', 'The backup\'s five, History\'s 15-minute copy, the daily archive, the usage database\'s daily copy and the strand timer: so that no thinning rotates a good copy out, and nothing new starts. `resume` restarts exactly the ones it stopped.'],
+              ['The interrupt has a cost', 'It ends the command that each running turn was in. `resume` cannot bring that command back: it has to be run again.'],
+              ['Where it is written', '`docs/tripwire.md`, *What fires on an event* and *Freeze first, then record, then interrupt*. Code: `plan_freeze`, `pause_timers`, `interrupt_turns` and `Watcher.trip` in `scripts/oc_tripwire.py`.'],
+            ],
+          },
+          {
+            id: 'ab-w-speed', cat: 'ab-guard', name: 'How fast it fires',
+            in: 'The time from the delete of a sentinel to every tool frozen.',
+            lives: '**On WSL: 12 to 20 milliseconds.** The kernel itself reports the delete; nothing polls. **On E:: 200 to 265 milliseconds,** because Windows sees it and passes it into WSL.',
+            back: '**Measured** by the drill, on test sentinels. No real trip has happened yet.',
+            fields: [
+              ['First in line', 'On E: the file is named `+OC-SENTINEL-DO-NOT-DELETE`: the `+` sorts first, so a delete that walks the folder reaches it first.'],
+              ['Where it is written', '`docs/tripwire.md` gives 12 to 15 ms on WSL and 200 to 265 ms from E:. The newest drill report, of 2026-11-24, measured 19.5 ms on WSL. The drill is `oc.sh tripwire drill`, and each one writes its own report.'],
+            ],
+          },
+          {group: 'What it watches', cat: 'ab-guard'},
+          {table: {
+            columns: ['Side', 'The sentinel', 'In these folders'],
+            rows: [
+              ['**WSL** · 17', '`OC-SENTINEL-DO-NOT-DELETE`', 'The home folder; `.ssh`; `.config` and its `opencode`, `opencode-companion` and `systemd`; `.local` and its `bin`, `share`, `share/opencode`, `state` and `state/opencode-companion`; `.claude` and `.claude/projects`; `.claude-third`; `.claude-work`; `.opencode`.'],
+              ['**The E: drive** · 11', '`+OC-SENTINEL-DO-NOT-DELETE`', '`E:\\__daniel347x` and, inside it, `__Dan_Root`, `__Dan_Root\\__repos`, `__Files` and `__Files\\ManagerLibrary`; `E:\\WSL-Backup`; and the `.git` folder of `opencode-companion`, `workflowy-nexus-mcp-tools`, `manager-sessions`, `samplemealplan` and `quick-worker`.'],
+            ],
+          }},
+          {note: 'The list is `/etc/oc-tripwire/sentinels.toml`. Only a sentinel\'s deletion or move is watched, and its folder\'s: a change to its contents is not.'},
+          {group: 'Where it runs', cat: 'ab-clock'},
+          {
+            id: 'ab-w-wsl', cat: 'ab-clock', name: 'In WSL: a system service', cmd: 'oc-tripwire.service',
+            in: 'One always-on watcher for the WSL home, started with WSL and restarted if it ever stops.',
+            lives: 'It asks the Linux kernel to report any delete or move in the guarded folders. It runs as root, from a copy kept outside the home, so it still works with the home gone.',
+            back: '**Always on**, as a system service.',
+            fields: [
+              ['Where it is written', '`docs/tripwire.md`, *What runs where*. Code: `Watcher.run` in `scripts/oc_tripwire.py`; the installed copy is `/usr/local/lib/oc-tripwire/oc_tripwire.py`.'],
+            ],
+          },
+          {
+            id: 'ab-w-windows', cat: 'ab-clock', name: 'On Windows: a sign-in task', cmd: 'oc-tripwire-e',
+            in: 'WSL cannot see a delete on the E: drive. So a small Windows watcher does, and passes a trip into WSL.',
+            lives: 'A PowerShell script, started at sign-in, watches each E: sentinel and its folder. A delete from WSL, from Explorer or into the Recycle Bin all count. It hands the trip to the WSL watcher, which does the freezing.',
+            back: '**From sign-in**, for as long as you are signed in to Windows.',
+            fields: [
+              ['Only while you are signed in', 'The task runs in your own Windows session. Signed out, the E: sentinels are not watched.'],
+              ['If it cannot reach WSL', 'It shows its own pop-up, *SENTINEL TRIPWIRE . E: . WSL NOT REACHED*, which says that nothing was frozen.'],
+              ['A Windows program cannot be frozen', 'The agents freeze anyway. The culprit may then go unnamed.'],
+              ['Where it is written', '`docs/tripwire.md`, *The E: path, end to end* and *Known limits*. Code: `scripts/windows/oc_tripwire_watch.ps1`.'],
+            ],
+          },
+          {group: 'After a trip', cat: 'ab-check'},
+          {
+            id: 'ab-w-resume', cat: 'ab-check', name: 'Resuming', cmd: 'oc.sh tripwire resume',
+            in: 'One command continues everything it froze, restarts the timers it paused and puts the sentinels back.',
+            lives: '`resume` alone when no deleter is named. `resume --kill-culprits` first kills the named deleter\'s tools, then continues the rest. Each interrupted agent then needs a message to carry on.',
+            back: '**The Manager**, through a worker, under your standing ruling. Or **you**.',
+            fields: [
+              ['Who decides', '{{ab-messages/ab-m-trip|A sentinel trips}}'],
+              ['Refused while a deleter lives', '`resume` alone will not continue a named recursive delete that is still there. `resume --force` continues everything, when you have judged it harmless.'],
+              ['Restoring what went', '{{ab-files/ab-f-restore|Restoring}}'],
+              ['Where it is written', '`docs/tripwire.md`, *After a trip*; 🛡️ THE SAFETY NET [ap:SDSOWU], *After a sentinel trip*.'],
+            ],
+          },
+          {mark: 'Yours', note: '**Before you move or delete a guarded folder yourself, switch the tripwire off:** `oc.sh tripwire mode off`. A move made in Windows Explorer trips it like any other, and so does re-cloning one of the five repositories. Afterwards, `oc.sh tripwire mode halt` and `oc.sh tripwire place` put it back.'},
+          {
+            id: 'ab-w-modes', cat: 'ab-check', small: true, name: 'Its three modes', cmd: 'oc.sh tripwire mode off|observe|halt',
+            in: 'Off, watching only, or live.',
+            lives: '`off`: a trip is logged, and nothing else. `observe`: it is recorded and announced, and nothing is frozen. `halt`: everything above. Live in `halt` on both sides.',
+            back: '**You**, or the Manager on your word.',
+            fields: [
+              ['Two meanings of one word', 'The tripwire calls what it does a *halt*. That is not a Conductor\'s [[HALT]], which is a question for you.'],
+              ['Is it working?', '`oc.sh tripwire status` must end *All sentinels present and watched.* `oc.sh tripwire drill` proves the whole path on test sentinels, and touches nothing real.'],
+              ['Where it is written', '`docs/tripwire.md`, *Commands*.'],
+            ],
+          },
+          {code: [
+            '# oc.sh tripwire status   (a real reading of 2026-11-24, shortened)',
+            'Sentinel tripwire · mode HALT (config /etc/oc-tripwire/sentinels.toml) · service active',
+            'Watcher: running, pid 1350865 · armed 2026-11-24T11:55:45.165Z in mode halt · 36 watches',
+            '  ✅ present · watched · /home/daniel347x/OC-SENTINEL-DO-NOT-DELETE',
+            '  … and 16 more',
+            'E: watcher (Windows): running, pid 63848 · task Running · armed 2026-11-24T11:55:47.405Z in mode halt · heartbeat 117 s ago',
+            '  ✅ present · watched · /mnt/e/__daniel347x/+OC-SENTINEL-DO-NOT-DELETE',
+            '  … and 10 more',
+            'All sentinels present and watched.',
+          ]},
+          {mark: 'Today', note: '**Drilled, not yet seen live.** No real trip has happened on either side, and the OpenCode side of the freeze and the interrupt has been tested against a stand-in server only. *Ends when* a real trip, or a live drill on OpenCode, shows it.'},
+        ],
+      },
+      {
+        id: 'ab-messages',
+        title: 'How problems surface',
+        sub: 'who is told, and how',
+        lead: [
+          '**Each layer speaks up in its own way, and only when something is wrong. A quiet day sends nothing.**',
+          'Some of it reaches you directly: a pop-up, a Windows notification, an amber box in the App. Some reaches the Manager, which then fixes what it safely can under two standing rulings of yours, and brings you the rest. And one thing reaches only the agent concerned.',
+        ],
+        cards: [
+          {cat: 'ab-tell', title: 'Straight to you', lines: [
+            'The tripwire\'s pop-up on your screen. A Windows notification from the backup\'s watchdog. An amber 💾 box in the Manager App.',
+          ]},
+          {cat: 'ab-tell', title: 'To the Manager', lines: [
+            'A tripwire trip, at once. The daily archive\'s notice, when a program was held or failed. The Manager then acts under your standing rulings.',
+          ]},
+          {cat: 'ab-tell', title: 'To the agent alone', lines: [
+            'A refused delete is the agent\'s own answer. Nobody else is told. `oc.sh delete_guard status` lists them all.',
+          ]},
+        ],
+        items: [
+          {group: 'Which event tells whom', cat: 'ab-tell'},
+          {table: {
+            columns: ['When this happens', 'Who hears, and how', 'What they may do'],
+            rows: [
+              ['**A sentinel trips**', '**You:** a pop-up on top of everything, *SENTINEL TRIPWIRE · HALT*. **The Manager:** one message, straight to the [[primary]], never through the inbox\'s batch.', 'Recover and resume when it is reasonably safe, or keep everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
+              ['**The E: watcher cannot reach WSL**', '**You:** its own pop-up, which says that nothing was frozen.', 'Look. If WSL was simply down, no agent was running.'],
+              ['**The daily archive holds or fails a program**', '**The Manager on duty:** one notice naming every such program, with its size and the cause. While the [[inbox agent]] covers, it goes to the inbox first.', 'Fix what stops the program from archiving. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
+              ['**The backup goes stale, a source shrinks, a verify fails, or the Library set is missing**', '**You, and no agent.** `oc.sh backup status` turns red. After five unbroken minutes the App shows an amber 💾 box. Within the hour the Windows watchdog notifies.', 'Run `oc.sh backup status`, or ask a Manager to.'],
+              ['**WSL itself is down**', '**You:** the Windows watchdog\'s notification. It is the one check that works without WSL.', 'Start WSL.'],
+              ['**History\'s 15-minute copy fails or goes stale**', '**You:** the same 💾 box in the App.', '`oc.sh history status` says why.'],
+              ['**The delete guard refuses a command**', '**Only the agent that ran it:** the refusal is the command\'s answer.', 'Work around it, or wait for the reviewer. {{ab-guard/ab-g-reviewer|The reviewer}}'],
+            ],
+          }},
+          {group: 'What the Manager may fix itself', sub: 'two standing rulings of yours', cat: 'ab-tell'},
+          {
+            id: 'ab-m-trip', cat: 'ab-tell', name: 'A sentinel trips', tag: 'your standing ruling for a real trip',
+            in: 'The Manager is told at once, with everything it needs, and with your permission to recover on your behalf.',
+            lives: 'One message labelled `Sentinel tripwire writes:`: what went, what was frozen, the suspected culprit, where the record is, and your ruling word for word. It asks the Manager to start a worker on Claude Opus 5.5 at max thinking.',
+            back: '**At the trip**, by the tripwire. **The Manager** then acts, or keeps everything frozen for you.',
+            brief: [
+              {title: 'Your ruling', lines: [
+                '*"to just use its best judgment whether to keep things halted for me to return or whether it\'s reasonably safe to do a restore and manage the resumption of everything itself on my behalf, just to keep things moving."*',
+                '*"Because if this happens in the middle of the night, I don\'t want to lose the whole night if possible."*',
+              ]},
+              {title: 'What the worker may do', lines: [
+                'Look carefully at what happened. Restore deleted material from the backups. Cross-check everything. Resume the frozen programs when, in its best judgment, that is reasonably safe. Or keep everything frozen until you return.',
+              ]},
+              {title: 'Why a worker, and why max thinking', lines: [
+                'The Manager\'s own conversation may be nearly full, and this has to be right. So it forks a worker, or forklifts a quick program when its own context is low.',
+              ]},
+            ],
+            fields: [
+              ['Not through the inbox', 'A trip is an emergency: it goes to the current primary itself, whoever covers the Manager\'s messages.'],
+              ['A drill', 'A drill composes the same message, says that it is a drill and authorizes nothing, and sends none.'],
+              ['Where it is written', 'Your ruling [ap:9P73OJ]; 🛡️ THE SAFETY NET [ap:SDSOWU], *After a sentinel trip*; `docs/tripwire.md`, *After a trip*. Code: `compose_messages` in `scripts/oc_tripwire.py`; `TRIPWIRE_SENDER` in `scripts/oc_steer.py`.'],
+            ],
+          },
+          {
+            id: 'ab-m-archive', cat: 'ab-tell', name: 'The archive\'s notice', tag: 'your standing ruling on archive failures',
+            in: 'After each daily run, one message names every program that was held, that failed, or that is still large. A clean run sends nothing.',
+            lives: '`Daily archive writes: … Daily archive needs attention · ‹day› UTC · N items`, then each program with its size in Workflowy and the cause. It is not cropped.',
+            back: '**After each daily run**, by the archive script. **The Manager** fixes what it names.',
+            brief: [
+              {title: 'Your ruling', lines: [
+                '*"I want the Manager empowered every time it learns a program failed to archive. Use your judgment to decide what\'s a real problem. If the fix is dangerous or unclear, or there\'s real ambiguity, halt and show it to me. Otherwise just make the fix."*',
+              ]},
+              {title: 'In practice', lines: [
+                'The Manager repairs the program\'s records itself, whether its Conductor is alive or not, or forklifts a program on Claude Opus 5.5 to do it. The next daily run archives whatever is then clean.',
+              ]},
+              {title: 'Which holds are worth a message', lines: [
+                'A real error (records that do not parse, a handle that leads nowhere) is named at every run. A missing keep list is named only once the program is large and has been held about a day. An ordinary wait, such as a done quick program not yet quiet for two days, is never named.',
+              ]},
+            ],
+            fields: [
+              ['Its road', 'To the Manager on duty. While the inbox agent covers, to the inbox, which passes it to the primary in its next batch. {{ib-reaches|What reaches it}}'],
+              ['If it cannot be delivered', '`oc.sh archive_schedule --pending` shows it at the next Manager\'s start.'],
+              ['Check at any time', '`oc.sh archive_schedule --status`, or the `Archive:` line of `oc.sh managers`.'],
+              ['Where it is written', 'Your ruling [ap:G5MLJR]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `notice_text` and `deliver_notice` in `scripts/oc_archive_schedule.py`; `scripts/oc_archive_alerts.py` owns *large* (4 MiB) and *about a day*.'],
+            ],
+          },
+          {group: 'Straight to you', cat: 'ab-tell'},
+          {
+            id: 'ab-m-box', cat: 'ab-tell', name: 'The amber 💾 box', tag: 'in the Manager App',
+            in: 'A box under the App\'s header, on the desktop and on the phone, when the backup or History\'s copy has needed attention for five minutes.',
+            lives: '*WSL backup needs attention*. It names the problem and the one command, `oc.sh backup status`. It appears only after five unbroken minutes of trouble, and goes at the first good reading.',
+            back: '**Once a minute**, the Manager App looks. It never acts.',
+            fields: [
+              ['Why five minutes', 'So that one slow or failed reading, during a restart for instance, shows nothing.'],
+              ['What it cannot show', 'WSL itself being down: then the App is down too. The Windows watchdog covers that.'],
+              ['Where it is written', 'The App\'s README, *The backup box*; `docs/backup.md`, *Schedules and alarms*. Code: `GRACE_MS` and `POLL_MS` in `static/backup-warning.js`.'],
+            ],
+          },
+          {
+            id: 'ab-m-watchdog', cat: 'ab-tell', name: 'The Windows watchdog', cmd: 'wsl-backup-watchdog',
+            in: 'An hourly look from outside WSL: the one check that still works when WSL is gone or its timers have vanished.',
+            lives: 'A Windows notification when the newest good backup run is over 45 minutes old, when an alarm is latched, or when WSL is down.',
+            back: '**Every hour** at :07, by a Windows task, while you are signed in.',
+            fields: [
+              ['Try it', 'Its script with `-Test` shows one notification. With `-Status` it shows the task and its last check.'],
+              ['Where it is written', '`docs/backup.md`, *Schedules and alarms*. Code: `scripts/windows/wsl_backup_watchdog.ps1`.'],
+            ],
+          },
+          {note: 'How a message reaches the Manager on duty, and what the inbox does with it, is the 📥 Inbox tab\'s subject: {{ib-reaches|What reaches it}} · {{ib-batch|The batch}}.'},
+        ],
+      },
+      {
+        id: 'ab-sessions',
+        title: 'Conversations',
+        sub: 'copied, kept, then trimmed',
+        lead: [
+          '**Three different things happen to a conversation, on three different clocks. A compact copy is made every 15 minutes. The whole conversation is backed up where it stands. And, much later, the live conversations of a sealed program are removed.**',
+          'Keep them apart: the first two only copy. Nothing is taken out of OpenCode or Claude Code until a program has been [[seal|sealed]] for a week. Even then, a full copy is written to E: and read back first.',
+        ],
+        cards: [
+          {cat: 'ab-copy', title: '1 · The compact history: always', lines: [
+            'Every 15 minutes, every conversation that changed is copied into [[History]]: prompts, answers, tool names and short previews. With or without the App. It is kept for good.',
+          ]},
+          {cat: 'ab-copy', title: '2 · The full copy: backed up, never moved', lines: [
+            'The live stores themselves, OpenCode\'s database and Claude\'s transcripts, are in the 15-minute backup. The live conversations stay exactly where they are.',
+          ]},
+          {cat: 'ab-archive', title: '3 · The removal: only after a seal', lines: [
+            'A week after a program is sealed, its conversations are [[trimmed]]: a full original goes to E:, is read back, and only then is the live copy deleted.',
+          ]},
+        ],
+        items: [
+          {group: 'The three, side by side', cat: 'ab-copy'},
+          {table: {
+            columns: ['', '1 · The compact history', '2 · The full copy', '3 · The removal'],
+            rows: [
+              ['**What it does**', 'Copies a reduced version into History\'s own database.', 'Copies the live stores, whole, into the backup.', 'Deletes the live conversation from OpenCode or Claude Code.'],
+              ['**Which conversations**', 'Every one that changed, open ones included.', 'All of them.', 'Only a sealed program\'s. Never a Manager\'s, never one outside a program.'],
+              ['**When**', 'Every 15 minutes, at :10 :25 :40 :55.', 'Every 15 minutes. The Claude host\'s database: every 6 hours.', 'Daily, once the seal is 7 days old.'],
+              ['**What the copy holds**', 'Prompts, answers, tool names, short input previews. No thinking, no tool outputs.', 'Everything.', 'Everything, as one [[full original]] on E:, written before the delete.'],
+              ['**Does the live conversation stay?**', 'Yes.', 'Yes.', '**No.** History\'s copy and the full original stay.'],
+              ['**Who runs it**', 'A system timer: `oc.sh history capture`.', 'A system timer: `oc.sh backup`.', 'The Manager App\'s daily sweep.'],
+            ],
+          }},
+          {group: 'The two copies', cat: 'ab-copy'},
+          {
+            id: 'ab-s-capture', cat: 'ab-copy', name: 'The compact history', cmd: 'oc.sh history capture',
+            in: 'A permanent, readable record of every conversation, small enough to keep for years.',
+            lives: 'Each run copies every conversation changed since its last copy, open ones included, into History\'s database: prompts, answers, and each tool call\'s name, status and a 120-character preview of its input.',
+            back: '**Every 15 minutes**, by a system timer. It needs neither the App nor an agent.',
+            brief: [
+              {title: 'What it is for', lines: [
+                'It is what 📦 History in the Programs pane shows, and what an agent reads once the live copy is gone. A conversation is exposed for about 15 minutes at most: the time before its first copy.',
+              ]},
+              {title: 'Not the usage database', lines: [
+                'A second 15-minute job loads the token counts of every model call into the usage database. That one is accounting: which model, how many tokens, what it cost. It holds no conversation.',
+              ]},
+              {title: 'The monthly image', lines: [
+                'Once a day the App\'s sweep rewrites the current month\'s image in the Manager Library, `session-history-YYYY-MM.jsonl.gz`. History can be rebuilt from those images alone.',
+              ]},
+            ],
+            fields: [
+              ['What it leaves out', 'Thinking, tool outputs and attachments. Those are in the live copy, or in the full original of a trimmed conversation.'],
+              ['What it has not copied yet', '`oc.sh uncaptured --backend all` lists the conversations History still lacks. It changes nothing.'],
+              ['Is it working?', '`oc.sh history status`: `capture_state` reads `ok`, and turns `stale` past 45 minutes.'],
+              ['Where it is written', '`docs/session-history.md`; HOW THE MANAGER APP KEEPS ITS HISTORY [ap:BZ38US]. Code: `capture` in `scripts/oc_history.py`; `scripts/systemd/oc-history-capture.timer`.'],
+            ],
+          },
+          {
+            id: 'ab-s-full', cat: 'ab-copy', name: 'The full copy, in the backup', toc: 'The full copy',
+            in: 'The complete conversations, thinking and tool outputs included, are backed up as files and databases while they stay live.',
+            lives: 'OpenCode\'s database, and Claude Code\'s transcripts and run folders: every 15 minutes. The Claude host\'s database: every 6 hours. Once a day and once a week, into the Library set too.',
+            back: '**Every 15 minutes**, by the backup\'s timer.',
+            fields: [
+              ['Nothing moves', 'This is a backup, not archiving: the live conversations are not touched.'],
+              ['The detail', 'Groups B, C and F: {{ab-files|File backups}}.'],
+              ['Where it is written', '`docs/backup.md`, *What is copied, and how often*.'],
+            ],
+          },
+          {group: 'The removal', sub: 'trimming', cat: 'ab-archive'},
+          {
+            id: 'ab-s-trim', cat: 'ab-archive', name: 'Trimming',
+            in: 'The old conversations of a finished program are removed from OpenCode and Claude Code, so that the live stores stay small.',
+            lives: 'Once a program has been sealed for 7 days, the daily sweep writes each of its conversations to E: as a full original, reads it back, and only then deletes the live copy. History keeps its own copy for good, marked *trimmed*.',
+            back: '**Every day**, by the Manager App\'s sweep, and only while the App runs.',
+            brief: [
+              {title: 'What is never trimmed', lines: [
+                '- A Manager\'s own conversations.',
+                '- A conversation outside any program.',
+                '- Anything of a program that is not sealed, or was reopened.',
+                '- A program with a ★ on it, or tagged `#oc-persist`.',
+                '- Anything still running or waiting.',
+                '- A conversation you brought back by hand.',
+              ]},
+              {title: 'What a trim keeps', lines: [
+                'History\'s compact copy, for good. The full original, in the Library\'s `history\\full-originals\\`. And every mark: stars, notes and names are tied to the conversation\'s own id, so they keep working.',
+              ]},
+              {title: 'If anything fails', lines: [
+                'The conversation stays live. A full original that cannot be written, or cannot be read back, means a skip, never a delete.',
+              ]},
+            ],
+            fields: [
+              ['A ★ on a session', 'It means *find this again*, not *keep this live*: it does not hold a trim. Only a ★ on the program does.'],
+              ['The switch', '`trim_enabled` in `config/session-history.json`: on. The 7 days are `trim_sealed_days`, beside it.'],
+              ['A quick program', 'It seals itself two quiet days after it is done. So its conversations leave nine or ten days after it went quiet. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
+              ['Where it is written', '`docs/session-history.md`, *Trimming: archive first, Dan\'s switch*, its rules R1 to R7; [ap:BZ38US]. Code: `trim_plan`, `write_originals` and `prune` in `scripts/oc_history.py`.'],
+            ],
+          },
+          {
+            id: 'ab-s-restore', cat: 'ab-archive', name: 'Bringing one back', cmd: 'oc.sh history restore KEY',
+            in: 'A trimmed conversation can be made live again, and resumed, from its full original.',
+            lives: 'The key is History\'s own: `opencode:ses_…` or `claude:cc-…`. A conversation that is still live is compared, never overwritten. To only read a trimmed one, nothing needs restoring: History shows it.',
+            back: '**You**, or a Manager you ask.',
+            fields: [
+              ['Afterwards', 'History clears the *trimmed* mark, and the automatic sweep leaves a conversation you restored alone.'],
+              ['Where it is written', '[ap:BZ38US], *The two kinds of reimport*; `docs/session-history.md`, *Full originals*.'],
+            ],
+          },
+          {mark: 'Today', note: '**A Claude Code restore is proven in tests only.** Your own check of one real restore, on your own login, is still owed. *Ends when* you have resumed one restored Claude conversation.'},
+          {group: 'Why keep them at all', cat: 'ab-copy'},
+          {text: [
+            '**The Programs pane is built on these records.** It shows the sessions that ran for every program, live or long finished, with their rounds, your stars and your notes. History shows an archived program in full, without Workflowy. And they are what you debug from.',
+            'What they are not is something a program needs in order to keep running: {{ab-workflowy/ab-y-survive|Why a program survives its conversations}}.',
+          ]},
+        ],
+      },
+      {
+        id: 'ab-workflowy',
+        title: 'Workflowy',
+        sub: 'cut, export, delete',
+        lead: [
+          '**A program keeps its whole record in Workflowy, so Workflowy is where finished material piles up. Every day, one run moves what is finished out of Workflowy into archive files on E:. It stays readable by the same handles.**',
+          'Archiving a running program has three stages, and they are three different things. **The cut** moves the finished pieces aside. **The export** writes them to a file. **The delete** takes them out of Workflowy. Each is explained on its own below. For convenience, one daily run does all three.',
+        ],
+        cards: [
+          {cat: 'ab-archive', title: '1 · The cut', lines: [
+            'A script works out which parts of a running program are finished, and moves them into a new Dock beside it. The program stays where it is, and keeps running. Nothing has left Workflowy yet.',
+          ]},
+          {cat: 'ab-archive', title: '2 · The export', lines: [
+            'That Dock is written to one new archive file in the Manager Library, and the file is verified. The pieces are now in both places.',
+          ]},
+          {cat: 'ab-archive', title: '3 · The delete', lines: [
+            'Only after a verified export, with the expected number of nodes, is the Dock deleted from Workflowy. Its handles still open, read-only, from the file.',
+          ]},
+        ],
+        items: [
+          {group: 'Why archive Workflowy', cat: 'ab-archive'},
+          {
+            id: 'ab-y-survive', cat: 'ab-copy', name: 'Why a program survives its conversations', toc: 'Programs live in Workflowy',
+            in: 'You could lose every conversation and, by design, most programs would carry on.',
+            lives: 'A program\'s [[registry]], its state, its [[Brief|Briefs]], every worker\'s prompt and every Result are Workflowy records. The next Conductor starts from those, not from an old conversation.',
+            back: '**By design**, not by test: nobody has deleted the conversations to prove it.',
+            fields: [
+              ['What does need a conversation', 'Resuming one particular conversation that has ended, and reading exactly what was said in it.'],
+              ['Who backs Workflowy up', 'Workflowy keeps your document in its own cloud: their service, not ours. This system adds an hourly copy of the whole tree as its daemon last saw it: group G of {{ab-files|File backups}}.'],
+              ['In the Conductors tab', 'The program outlives every conversation: {{cd-continue|How it continues}}.'],
+              ['Where it is written', '[ap:BZ38US], *Why everything lines up again: native ids*; the Program Interface [ap:O2QNOF] §6 for the registry.'],
+            ],
+          },
+          {note: '**Why archive it anyway: size, and independence.** A long program piles up thousands of nodes and tens of megabytes, and every refresh of the Workflowy daemon\'s cache pays for every node. An archive file takes them out of the document, and gives the program a copy on your own disk.'},
+          {group: 'Stage 1 · The cut', cat: 'ab-archive'},
+          {
+            id: 'ab-y-cut', cat: 'ab-archive', name: 'The cut', cmd: 'oc.sh archive_cut "[ap:PROG]"',
+            in: 'The finished pieces of a running program are moved, whole, into a new Dock beside it. The program does not move.',
+            lives: 'A new [[earlier-record Dock]], `‹program› · earlier record, cut at -NNN`, is created next to the program\'s root, and each finished subtree is moved into it. A move keeps every handle.',
+            back: '**Every day**, in the daily run, by a script. By hand, for one program.',
+            brief: [
+              {title: 'Which way it goes', lines: [
+                '**The finished material moves out. The live program stays in place,** under the same root, the same handle and the same registry.',
+                'Carrying live work forward into the current Manager Session is a different command, for old Manager Sessions: {{ab-workflowy/ab-y-carry|Old Manager Sessions}}.',
+              ]},
+              {title: 'Checked again at the last moment', lines: [
+                'Just before each move, the script reads the program\'s current state again. A piece that has come back into use stays where it is.',
+              ]},
+              {title: 'Only a running full program', lines: [
+                'A [[quick program]] is never cut. When it is done, it is archived whole: {{ab-workflowy/ab-y-sealed|A sealed program, whole}}.',
+              ]},
+            ],
+            fields: [
+              ['Nothing has left yet', 'After the cut everything is still in Workflowy, readable and writable. The cut only moves.'],
+              ['By hand', '`oc.sh archive_cut "[ap:PROG]"` is a dry run: it prints what would move, what stays, and why. `--apply` moves.'],
+              ['Where it is written', 'Archiving a live program [ap:6DVSJP]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `plan_cut` and `apply_cut` in `scripts/oc_archive_cut.py`.'],
+            ],
+          },
+          {
+            id: 'ab-y-finished', cat: 'ab-archive', name: 'Finished, or still live: how it is told', toc: 'Finished, or still live',
+            in: 'By records, never by titles or guesses. A piece leaves only with proof that it closed, and stays if anything says it is still in use.',
+            lives: 'It **may leave** with real [[close evidence]] and no later edit. It **stays** if the Conductor put it on its [[keep list]], if it is one of the program\'s fixtures, or if unfinished work points into it.',
+            back: '**At every cut**, by a script, from the program\'s own records. The Conductor writes the keep list.',
+            brief: [
+              {title: 'Proof that a piece closed', lines: [
+                '- A piece of the program whose closing record is an accepted [[FINAL]].',
+                '- A worker\'s note with a `## Result` and no later `## PARTIAL`.',
+                '- A record written once and closed: a recorded steer, a question and its answer.',
+                'And nothing edited afterwards, apart from the closing records themselves.',
+              ]},
+              {title: 'What always stays', lines: [
+                '- **The keep list:** the pages that the Conductor says its next wave will still write. It rewrites the list each time a wave closes.',
+                '- **Fixtures:** the state record, the settings, the Ledger, the SkyView, standing Briefs, the card, the seal.',
+                '- **Anything in flight:** the note of a worker still running, and what it may write.',
+                '- **Open pieces:** a unit that is still open keeps everything beneath it.',
+              ]},
+              {title: 'When the records cannot be read', lines: [
+                'The daily run does not guess. A program whose state record does not parse, or that records no keep list, is held whole, and the Manager is told why: {{ab-messages/ab-m-archive|The archive\'s notice}}.',
+              ]},
+            ],
+            fields: [
+              ['Whole subtrees', 'It takes the largest finished subtrees that do not overlap: never both a parent and its child.'],
+              ['No model is asked', 'The same records give the same plan.'],
+              ['Where it is written', 'Archiving a live program [ap:6DVSJP], *What counts as kept*; [ap:8Z49BK], *Archiving a live program*. Code: `plan_cut` in `scripts/oc_archive_cut.py`; `plan_holds` in `scripts/oc_archive_daily.py`.'],
+            ],
+          },
+          {group: 'Stage 2 · The export', cat: 'ab-archive'},
+          {
+            id: 'ab-y-export', cat: 'ab-archive', name: 'The export',
+            in: 'The earlier-record Dock is written to one new file on E:, and the file is checked.',
+            lives: 'The Workflowy daemon writes the Dock, and everything under it, to a file in the Library\'s `workflowy\\` folder, and reports it verified, with its node count. A file is never overwritten: a repeat cut gets a dated name.',
+            back: '**Every day**, in the daily run, for every pending cut at once.',
+            fields: [
+              ['Still in Workflowy', 'After the export the pieces are in both places.'],
+              ['If the check fails', 'An export that holds fewer nodes than the cut recorded is thrown away, and tried again at the next run. Nothing is deleted.'],
+              ['Where it is written', '[ap:8Z49BK], *Archiving a live program*. Code: `export_pending` in `scripts/oc_archive_daily.py`; `archive_target` in `scripts/oc_archive_cut.py`.'],
+            ],
+          },
+          {group: 'Stage 3 · The delete', cat: 'ab-archive'},
+          {
+            id: 'ab-y-delete', cat: 'ab-archive', name: 'The delete',
+            in: 'Only now do the pieces leave Workflowy, and the document gets smaller.',
+            lives: 'The Dock is deleted only when its export came back verified, with exactly the number of nodes that the cut recorded.',
+            back: '**Every day**, in the daily run, right after each verified export.',
+            fields: [
+              ['What you can still do', 'Open any archived [[Anchor Point|handle]]: it reads from the file, under a ⚠️ ARCHIVED banner. Search and render with the archives included. You cannot edit it.'],
+              ['No reference breaks', 'A move keeps every handle, and an archived handle still opens. So nothing that cites those pages goes dead.'],
+              ['Where it is written', '[ap:6DVSJP], *Why*; 📦 ARCHIVING, the whole picture [ap:8AWIWO]. Code: `export_pending` in `scripts/oc_archive_daily.py`.'],
+            ],
+          },
+          {group: 'All three, once a day', cat: 'ab-clock'},
+          {code: [
+            '# every day at 19:00 UTC:   oc.sh archive_daily --apply',
+            '1 · plan     every running full program: what is finished, what must stay',
+            '2 · cut      each clean plan: its finished pieces move into an earlier-record Dock',
+            '3 · seal     each quick program that is done and has been quiet for two days',
+            '4 · export   every pending cut and every sealed program, each to a new file',
+            '5 · delete   each of them, only after its export is verified',
+            '6 · report   one line a program; a notice to the Manager if anything was held',
+          ]},
+          {
+            id: 'ab-y-daily', cat: 'ab-clock', name: 'The daily archive', cmd: 'oc.sh archive_daily --apply',
+            in: 'One run wraps the cut, the export and the delete. A piece cut today is normally exported and deleted in the same run.',
+            lives: 'At 19:00 UTC it plans every running full program and cuts each clean plan. It seals the quick programs that are done and quiet. Then it exports and deletes every pending cut and every sealed program, in one batch.',
+            back: '**Every day**, by a system timer. No Manager has to check in.',
+            brief: [
+              {title: 'When a plan is clean', lines: [
+                'The program\'s state record can be read. It carries its own, current keep list. Every handle on that list leads somewhere. And at least 1 MiB would move. Anything else is held, or left for another day.',
+              ]},
+              {title: 'What it never does', lines: [
+                'It never overrides a keep list. It never moves a program\'s root. And it never deletes anything without a verified copy.',
+              ]},
+              {title: 'A cut made by hand', lines: [
+                'It waits for the next daily run, or for `oc.sh archive_daily --export-only --apply`.',
+              ]},
+            ],
+            fields: [
+              ['Without `--apply`', 'A dry run: it shows the cuts, the seals and the archives it would make, and writes nothing in Workflowy.'],
+              ['Is it working?', '`oc.sh archive_schedule --status`: the timer, the last run, and what is being held.'],
+              ['Its records', 'One report a run, and a ledger of every cut, export and delete, in the companion\'s state folder: `archive/daily/` and `archive/cuts.jsonl`.'],
+              ['Where it is written', '[ap:8Z49BK], *Archiving a live program*; the Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry. Code: `scripts/oc_archive_daily.py`; the timer starts it through `scripts/oc_archive_schedule.py`.'],
+            ],
+          },
+          {
+            id: 'ab-y-sealed', cat: 'ab-archive', name: 'A sealed program, whole', toc: 'A sealed program',
+            in: 'Sealing a program is your word that it is over. At the next daily run its whole record is exported, verified, and taken out of Workflowy.',
+            lives: 'No cut is needed: the whole root goes to one file. A done [[quick program]] seals itself once it has been quiet for two days. A [[full program]] waits for your seal.',
+            back: '**You** seal. **The daily run** archives, the same day or the next.',
+            brief: [
+              {title: 'What holds a quick program back', lines: [
+                'An explicit Keep mark. A follow-up still owed. One of its sessions still busy. Fewer than two quiet days.',
+              ]},
+              {title: 'Checked twice', lines: [
+                'The export is compared with the program as it was read before, and again after the cache is refreshed. If anything changed in between, nothing is deleted, and the next run tries again.',
+              ]},
+            ],
+            fields: [
+              ['Then its conversations', 'A week after the seal they are trimmed: {{ab-sessions/ab-s-trim|Trimming}}.'],
+              ['Where it is written', '[ap:8AWIWO], *What you can do with archiving*; [ap:8Z49BK], *Archiving a live program*. Code: `archive_batch`, `self_seal`, `stage` and `commit_staged` in `scripts/oc_archive_sealed.py`; its `QUIET_SECONDS` owns the two days.'],
+            ],
+          },
+          {mark: 'Not yet', note: '**An archived program cannot be resumed.** Its record is read-only, and bringing a program\'s record back into Workflowy under its original handles is designed, not built. Archived material can be copied back as new nodes with new handles: that lifts knowledge out, it does not carry a program on. So seal a program when it is truly over.'},
+          {code: [
+            '# oc.sh archive_schedule --status   (a real reading of 2026-11-24, shortened)',
+            'Archive: ✅ daily timer on, the newest due slot ran · next run Wed 2026-11-25 14:00:00 EST · held 43.9 MiB in 8 programs (2 need a fix); 2 more still large (31.1 MiB)',
+            '  held since 2026-11-24 · 4.0 MiB · [ap:Z362II] 🧱 MCI · … · keep list read from history (keep_writable_077), not the live ConductorState',
+            '  held since 2026-11-24 · 1.4 MiB · [ap:RJWKG8] 🔁 PROGRAM · … · no keep list recorded (keep_writable absent or null)',
+          ]},
+          {group: 'Old Manager Sessions', cat: 'ab-archive'},
+          {
+            id: 'ab-y-carry', cat: 'ab-archive', name: 'Old Manager Sessions', cmd: 'oc.sh carry_forward --from … --to …',
+            in: 'A block of old Manager Sessions is archived in one go. What is still live moves forward first, and the rest goes to one file.',
+            lives: 'Live or uncertain work moves into the current session\'s Dock, handles unchanged. Everything else, finished programs included, is exported to one file, `manager-sessions-NNN-MMM.json`, verified twice, then deleted.',
+            back: '**The Manager**, by hand, when a block is ready. It is on no timer.',
+            fields: [
+              ['This is the one that carries forward', 'Here, and only here, the live work moves, and the finished work stays behind to be archived.'],
+              ['Always a dry run first', 'Without `--apply` it prints the plan and writes nothing. `--apply` needs that dry run from the last 24 hours, and stops if the plan has changed.'],
+              ['It keeps off the daily run', 'Never within an hour before 19:00 UTC, nor while the daily run works.'],
+              ['Where it is written', 'The Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry; [ap:8AWIWO]. Code: `scripts/oc_carry_forward.py`.'],
+            ],
+          },
+          {group: 'How many files', sub: 'today, and the plan', cat: 'ab-tell'},
+          {text: [
+            'One file for each archived piece, each sealed program and each block of old sessions: a few new files a day, 207 of them on 2026-11-24. That is not a problem. Measured that day, each read costs about 2 milliseconds more with 178 files, and about 9 with 1,000. What grows the Workflowy daemon\'s memory is the total amount archived, not the number of files. The measurement is [ap:X6ZCP8].',
+          ]},
+          {mark: 'Not yet', note: '**Monthly merging is planned, not built.** A closed month\'s files are to be merged into one verified file, so that the count stays in the hundreds: about a hundred files a year, by the design. It belongs to unified archiving [ap:ZN65YR], which is halted and waiting for its restart; the to-do is [ap:BBUMVS]. Until then, every piece keeps its own file.'},
+          {mark: 'Today', note: '**The daily run is interim.** Unified archiving [ap:ZN65YR] is meant to replace it with its own daily run and one file a month, so the commands on this page may change. It carries today\'s files forward: nothing archived now is lost. *Ends when* unified archiving lands.'},
+        ],
+      },
+      {
+        id: 'ab-pages',
+        aside: true,
+        title: 'Pages, commands and code',
+        sub: 'where each rule and number lives',
+        items: [
+          {group: 'Pages', cat: 'ab-tell'},
+          {list: [
+            ['🛡️ THE SAFETY NET [ap:SDSOWU]', 'The backups, the delete guard and the tripwire on one page: how they fit, and what to do after a trip or a loss.'],
+            ['The backup plan [ap:UT4IK9]', 'Why each choice was made; the developer\'s own external setup as read on 2026-11-23 (§2, §4.3); a whole lost home (§6.2).'],
+            ['Your ruling for a real trip [ap:9P73OJ] · your ruling on archive failures [ap:G5MLJR]', 'What the Manager may do on your behalf, in your words.'],
+            ['📦 ARCHIVING, the whole picture [ap:8AWIWO]', 'Conversations and Workflowy together: what you can do, how the seal ties them, scale at a year.'],
+            ['HOW THE MANAGER APP KEEPS ITS HISTORY [ap:BZ38US]', 'The three copies of a conversation, trimming, restoring one, why everything lines up by id.'],
+            ['THE MANAGER LIBRARY [ap:83WM6D]', 'Its folders, its settings, a move to another machine.'],
+            ['Archiving a live program [ap:6DVSJP]', 'The cut, for you: what moves, what stays, and why.'],
+            ['MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*', 'The Manager\'s own procedure for a cut, the daily run and its notices.'],
+            ['The setup checklist [ap:MESGYS]', 'A brand-new machine, row by row: 14, 14b and 14c are the timers, the backup and the tripwire.'],
+            ['Unified archiving [ap:ZN65YR] · its to-do [ap:BBUMVS] · the measurement [ap:X6ZCP8]', 'The long term: one file a month. Halted, waiting for its restart.'],
+            ['In the repository', '`docs/backup.md`, `docs/tripwire.md`, `docs/delete-guard.md`, `docs/session-history.md` and `docs/usage-db.md`.'],
+          ]},
+          {group: 'Commands', sub: 'each through oc.sh', cat: 'ab-clock'},
+          {table: {
+            columns: ['Command', 'What it does', 'Does it change anything?'],
+            rows: [
+              ['`oc.sh backup status`', 'The backup on one screen: every group\'s age, the Library set, the last verify.', 'No'],
+              ['`oc.sh backup verify`', 'Reads every kind of copy back. About 7 minutes.', 'No'],
+              ['`oc.sh backup restore GROUP --from SNAPSHOT --to FOLDER`', 'Brings one group back from one snapshot.', 'It writes a new side folder. `--in-place` replaces a stopped database.'],
+              ['`oc.sh backup ack`', 'Clears a latched shrink alarm, after you have checked the sources.', 'Yes: thinning resumes'],
+              ['`oc.sh tripwire status`', 'Both watchers, every sentinel, the mode, any trip.', 'No'],
+              ['`oc.sh tripwire resume` · `mode` · `place` · `drill`', 'Continue after a trip; switch it off, to watching or live; put sentinels back; prove the path on test files.', 'Yes, except `drill`, which touches nothing real'],
+              ['`oc.sh delete_guard status`', 'The switch, and the last day\'s refusals and verdicts.', 'No'],
+              ['`oc.sh delete_guard mode off|shadow|enforce`', 'Sets the switch, for both backends at once.', 'Yes'],
+              ['`oc.sh history status`', 'History\'s size, its last 15-minute copy and its last sweep.', 'No'],
+              ['`oc.sh uncaptured --backend all`', 'The conversations History does not hold yet.', 'No'],
+              ['`oc.sh history restore KEY`', 'Makes one trimmed conversation live again.', 'Yes'],
+              ['`oc.sh archive_schedule --status`', 'The daily archive: its timer, its last run, what is held.', 'No'],
+              ['`oc.sh archive_daily` · `oc.sh archive_cut "[ap:PROG]"`', 'What the daily run, or one cut, would do.', 'No: both are dry runs without `--apply`'],
+              ['`oc.sh records_check "[ap:PROG]"`', 'Every record of a program that does not parse, with its exact repair.', 'No'],
+              ['`oc.sh carry_forward --from … --to …`', 'The plan for archiving a block of old Manager Sessions.', 'No: a dry run without `--apply`'],
+            ],
+          }},
+          {group: 'Where each number lives', sub: 'this Help names the owner; it is never the owner', cat: 'ab-tell'},
+          {table: {
+            columns: ['The number or setting', 'Its owner'],
+            rows: [
+              ['Every schedule in WSL', 'The unit files: `scripts/systemd/` for the system timers; `scripts/oc_usage_db.py` writes the three usage timers.'],
+              ['The Workflowy archive\'s hour, 19:00 UTC', '`scripts/systemd/oc-archive-daily.timer`, kept in step with `SLOT_UTC` in `scripts/oc_archive_schedule.py`.'],
+              ['The two Windows tasks: hourly at :07; at sign-in', '`scripts/windows/wsl_backup_watchdog.ps1` and `scripts/windows/oc_tripwire_watch.ps1`.'],
+              ['What each backup group copies; the ladder; when `status` turns red; the shrink alarm\'s 30 %; the Library\'s rotation', '`config/backup.json`.'],
+              ['The pause from 08:45 to 09:15', '`SYNCBACK_WINDOW` in `scripts/oc_backup.py`.'],
+              ['The sentinels, and the tripwire\'s mode', '`/etc/oc-tripwire/sentinels.toml` on this machine. For a new install: `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS` in `scripts/oc_tripwire.py`.'],
+              ['How fast the tripwire fires', '`docs/tripwire.md`, and each drill\'s own report.'],
+              ['The reviewer\'s 15 minutes, its 24 hours and its model; the guard\'s default, `off`', '`config/delete-guard.json`.'],
+              ['Trimming\'s 7 days and its switch; the sweep\'s 24 hours', '`config/session-history.json`.'],
+              ['History\'s copy turning stale at 45 minutes', '`CAPTURE_STALE_MINUTES` in `scripts/oc_history.py`.'],
+              ['A done quick program\'s two quiet days', '`QUIET_SECONDS` in `scripts/oc_archive_sealed.py`.'],
+              ['The smallest cut worth making, 1 MiB', '`--min-mib` in `scripts/oc_archive_daily.py`.'],
+              ['An archive notice for a held program: 4 MiB, held about a day', '`LARGE_BYTES` and `STANDING_SECONDS` in `scripts/oc_archive_alerts.py`.'],
+              ['The App box\'s five minutes; the watchdog\'s 45', '`GRACE_MS` in `static/backup-warning.js`; `scripts/windows/wsl_backup_watchdog.ps1`.'],
+              ['The inbox\'s batch', 'The 📥 Inbox tab: {{ib-batch|The batch}}.'],
+              ['The number of archive files, and what each read costs', 'The measurement [ap:X6ZCP8]; the to-do [ap:BBUMVS].'],
+            ],
+          }},
+          {group: 'Code', cat: 'ab-clock'},
+          {list: [
+            ['`scripts/oc_backup.py` · `config/backup.json`', 'The backup: its groups, `plan_thinning`, `guarded_delete`, `shrink_alarms`, `run_library` and `_move_in` (the Library set), `verify_backup`, `restore_in_place`, `status_report`.'],
+            ['`scripts/systemd/` · `scripts/windows/` · `scripts/sudoers/`', 'The unit files as shipped; the backup\'s watchdog and the tripwire\'s E: watcher; the one narrow sudo rule that group I needs.'],
+            ['`scripts/oc_tripwire.py` · `scripts/windows/oc_tripwire_watch.ps1`', 'The tripwire: `Watcher.run` and `Watcher.trip`, `plan_freeze`, `pause_timers`, `interrupt_turns`, `compose_messages`; the drill is `scripts/oc_tripwire_drill.py`.'],
+            ['`scripts/claude_headless/delete_guard.py` · `delete_guard_shell.py` · `delete_guard_review.py`', 'The delete guard: the rules, the shell reader, the reviewer. `plugins/delete-guard.ts` is its OpenCode side; `scripts/oc_delete_guard.py` is `oc.sh delete_guard`.'],
+            ['`scripts/oc_history.py` · `config/session-history.json`', 'History: `capture` (the 15-minute copy), `sweep` (the daily run), `trim_plan`, `write_originals` and `prune` (trimming), `export_archive` (the monthly image).'],
+            ['`scripts/oc_uncaptured.py` · `scripts/oc_usage_db.py`', 'What History lacks; the usage database, its timers and its own copy.'],
+            ['`scripts/oc_archive_daily.py` · `scripts/oc_archive_schedule.py` · `scripts/oc_archive_alerts.py`', 'The daily archive: `one_program`, `plan_holds`, `export_pending`; its timer, its slot and its notice; which holds are worth a message.'],
+            ['`scripts/oc_archive_cut.py` · `scripts/oc_archive_sealed.py`', 'The cut: `plan_cut`, `apply_cut`, `archive_target`. Sealed programs, whole: `archive_batch`, `self_seal`, `stage`, `commit_staged`.'],
+            ['`scripts/oc_carry_forward.py` · `scripts/oc_records_check.py`', 'Old Manager Sessions; and every record of a program that does not parse.'],
+            ['`transcription-pane/static/backup-warning.js`', 'The App\'s amber 💾 box.'],
+          ]},
+        ],
+      },
+    ],
+  }, {
     id: 'glossary',
     title: 'Glossary',
     intro: 'Every internal word the entries use. A dotted underline anywhere in Help is one of these: point at it, or tap it.',
@@ -4983,7 +6256,7 @@ window.opcHelpContent = {
         {term: 'Reply', also: ['final message', 'assistant message'], text: 'One piece of text an agent writes during a turn. There can be several, split around tool calls. The final message is the last one.'},
         {term: 'Busy', also: ['idle'], text: 'Busy: the agent is in a turn. Idle: it has stopped and waits for input. In between: its turn has ended, but background tasks of its own still run (a Conductor waiting on its worker). `ask` treats that as free; a wait on it rings only once those tasks end too.'},
         {term: 'Answer checker', text: 'In `oc.sh ask --check-answer`: a small sealed model (Claude Haiku 5.5 at xhigh by default) that looks every five minutes, when a question may have landed in a running turn or other work has come in since, and says whether the agent has finished its answer. If it has, exactly those messages are the answer.'},
-        {term: 'Trimmed', also: ['History'], text: 'An old conversation is trimmed: archived to History, and its live copy removed. It can still be read, but not asked or sent a follow-up.'},
+        {term: 'Trimmed', also: ['trimming'], text: 'An old conversation is trimmed: archived to History, and its live copy removed. It can still be read, but not asked or sent a follow-up.'},
       ]},
       {title: 'Jobs and programs', terms: [
         {term: 'Job', text: 'Work you hand to an agent: you ask it to do something, not to tell you about something. A job is either a worker (a quick worker or a fork worker) or a program (a quick program or a full program).'},
@@ -5174,6 +6447,34 @@ window.opcHelpContent = {
         {term: 'Spine', also: ['support', 'assisting agents'], text: 'The spine is the work you are thinking about, usually the implementers. The support is what makes it succeed (a pre-pass, prompt authors, helpers, a consolidator), supplied by the Conductor without being asked.'},
         {term: 'Implementation sequence', text: 'The simplest full program: one implementer after another on one job, each leg\'s prompt written by a new fork of the same pre-pass.'},
         {term: 'Seal', also: ['sealed', 'unseal', 'Program Seal'], text: 'Closing a program for good, from the App or with `oc.sh seal`. A sealed program runs nothing and takes no follow-up until you reopen it.'},
+      ]},
+      {title: 'Archiving and backups', terms: [
+        {term: 'Snapshot', also: ['snapshots'], text: 'One run of the backup: a dated folder in `E:\\WSL-Backup\\snapshots\\`, a restore point on its own.'},
+        {term: 'Backup group', also: ['backup groups'], text: 'One kind of thing the backup copies, lettered A to K, each on its own schedule: `groups` in `config/backup.json`.'},
+        {term: 'Daily base', text: 'The 05:15 snapshot, which holds groups A to D whole. The 15-minute snapshots after it carry only the transcripts changed since.'},
+        {term: 'Thinning', also: ['thinned'], text: 'How the backup drops old snapshots, so that recent history is dense and old history sparse: it keeps 8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly and 12 monthly (`ladder` in `config/backup.json`).'},
+        {term: 'Shrink alarm', text: 'The backup\'s latch when something it copies suddenly shrinks by over 30 % or disappears: all thinning stops, so a deletion never rotates the good copies out. Cleared with `oc.sh backup ack`.'},
+        {term: 'Verify', also: ['weekly verify', 'the verify'], text: 'The backup\'s weekly run, Sunday 05:45, that reads every kind of copy back: each packed file\'s checksum, each database, each Git store.'},
+        {term: 'Watchdog', also: ['backup watchdog'], text: 'The hourly Windows task that shows a notification when the backup is over 45 minutes stale, an alarm is latched, or WSL is down. The one check that works without WSL. Not the inbox\'s watch.'},
+        {term: 'Manager Library', also: ['Library', 'the Library'], text: '`E:\\__daniel347x\\__Files\\ManagerLibrary\\`: History\'s images and full originals, the Workflowy archive files, your marks, the usage database\'s copy and the backup\'s daily set. The one folder made to be copied off the machine.'},
+        {term: 'Library set', also: ['daily set'], text: 'The backup\'s once-a-day copy into the Manager Library\'s `system-backup\\` folder, with the logins left out: made for whatever off-machine backup you run.'},
+        {term: 'External backup', also: ['off-machine backup'], text: 'Your own copy of this machine somewhere else: another disk, the cloud. Run with your own tools. Not part of this system.'},
+        {term: 'Sentinel', also: ['sentinels', 'sentinel file', 'sentinel files'], text: 'A small read-only file, `OC-SENTINEL-DO-NOT-DELETE`, in each folder whose loss would hurt most. Nothing ever touches it, so if it goes, something is deleting that folder.'},
+        {term: 'Tripwire', also: ['sentinel tripwire'], text: 'The watcher that freezes every agent\'s tools the moment a sentinel is deleted or moved: a system service for the WSL home, a Windows sign-in task for the E: drive.'},
+        {term: 'Trip', also: ['trips', 'tripwire halt'], text: 'What happens when a sentinel goes: each agent\'s running tools frozen by exact process, the backup and archive timers paused, running turns interrupted, a pop-up for you and a message to the Manager. The tripwire\'s own word for it is a halt; it is not a Conductor\'s HALT. Undone with `oc.sh tripwire resume`.'},
+        {term: 'Delete guard', text: 'The check on every agent\'s shell command: it refuses a recursive delete that it cannot prove sits in a scratch, temp, worktree, build or cache folder, says why, and kills nothing.'},
+        {term: 'Guard reviewer', also: ['reviewer'], text: 'The Claude agent that judges each refused delete in the background: ALLOW lets that same command run once within 15 minutes; DENY keeps it refused.'},
+        {term: 'History', also: ['📦 History'], text: 'The App\'s own permanent record of every conversation, in compact form: prompts, answers, tool names and short previews. A database in WSL, with a monthly image in the Manager Library. It is what 📦 History in the Programs pane shows.'},
+        {term: 'History capture', also: ['capture'], text: 'The copy of every changed conversation into History, every 15 minutes, by a system timer: `oc.sh history capture`. It needs neither the App nor an agent.'},
+        {term: 'History sweep', also: ['daily sweep'], text: 'The Manager App\'s once-a-day job: it rewrites the month\'s image in the Manager Library, then trims the conversations of programs sealed a week ago. It runs only while the App runs.'},
+        {term: 'Full original', also: ['full originals'], text: 'A whole conversation, thinking and tool outputs included, saved to the Manager Library just before trimming removes its live copy. `oc.sh history restore` brings it back to life from there.'},
+        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its finished pieces are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
+        {term: 'Daily archive', also: ['daily archive run'], text: 'The run at 19:00 UTC that cuts every clean running program, seals the quick programs that are done and quiet, then exports and deletes every pending cut and every sealed program: `oc.sh archive_daily --apply`.'},
+        {term: 'Archive file', also: ['archive files'], text: 'One verified export of a Workflowy subtree, in the Manager Library\'s `workflowy\\` folder. Its nodes still open by handle, read-only.'},
+        {term: 'Keep list', also: ['`keep_writable`'], text: 'The pages a Conductor says its next wave will still write, kept in its state record as `keep_writable`. The cut never moves them. With none recorded, the daily archive holds the whole program.'},
+        {term: 'Close evidence', text: 'What proves that a piece of a program finished: an accepted FINAL, a `## Result` with no later `## PARTIAL`, or a record written once and closed.'},
+        {term: 'Held program', also: ['held programs'], text: 'A program the daily archive would not cut, with the reason: records that do not parse, or no keep list. The Manager fixes it under your standing ruling. Not the allocator\'s hold.'},
+        {term: '`carry_forward`', also: ['carry_forward'], text: 'The command that archives a block of old Manager Sessions: live work moves into the current session, handles unchanged, and the rest goes to one file. Run by hand, never by a timer.'},
       ]},
     ],
   }],
