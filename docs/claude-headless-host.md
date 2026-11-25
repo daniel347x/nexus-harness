@@ -16,6 +16,7 @@ by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-o
 | What changed | What to do |
 |---|---|
 | Host Python code | `bash scripts/oc.sh claude_restart --warm`; no quiet window or Manager end-turn wait. |
+| [Agent command memory cap](command-memory-cap.md) | Install once and warm-replace the host. Only new native processes (fresh launch, fork or same-conversation resume) pick up the shell adapter; warm adoption keeps existing environments. |
 | Claude Code binary | No host restart. Future processes use the selected binary; the automatic stdio probe selects channels or pipe fallback. Running processes keep theirs. |
 | Prompt, settings, role or MCP launch snapshot | Use a new process. Warm adoption preserves existing snapshots; same-UUID resume also preserves its stored snapshot. A fresh conversation takes today's prompt/profile. |
 | Move every process to one account or launch snapshot | The default guarded restart with `--close-idle`: with `--account LABEL` for another login (the current Manager is notified), or plain with `--resume UUID` / `--launch-manager …`. |

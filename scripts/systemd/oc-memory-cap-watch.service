@@ -1,0 +1,17 @@
+[Unit]
+Description=Notify the Manager on duty when the kernel kills an agent command
+After=systemd-journald.service local-fs.target
+
+[Service]
+Type=simple
+User=@USER@
+SupplementaryGroups=systemd-journal
+Environment="HOME=@HOME@" "PATH=@HOME@/.local/bin:@HOME@/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/bin/bash "@OC_SH@" memory_cap --watch
+Restart=always
+RestartSec=2
+OOMPolicy=continue
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

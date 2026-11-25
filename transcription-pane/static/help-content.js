@@ -90,7 +90,8 @@ window.opcHelpContent = {
     + '(*Full program*, *Policy*, *Continuation*) and three lines of the Jobs tab\'s fine print (a quick program\'s next request, twice; the Follow-up\'s context refusal, '
     + 'which now names the table that owns its numbers) were corrected.'
     + ' 2026-11-24 · the Archiving and backups tab (🗄️ Archiving and backups) written against the code on `main` at `82b85754` and this machine as installed '
-    + '(the timers, and every status command); each of its rows names its own source under *Where it is written*.',
+    + '(the timers, and every status command); each of its rows names its own source under *Where it is written*.'
+    + ' 2026-11-25 · command memory cap and its Manager notice, from `docs/command-memory-cap.md`.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -5769,6 +5770,16 @@ window.opcHelpContent = {
               ['**The delete guard refuses a command**', '**Only the agent that ran it:** the refusal is the command\'s answer.', 'Work around it, or wait for the reviewer. {{ab-guard/ab-g-reviewer|The reviewer}}'],
             ],
           }},
+          {
+            id: 'ab-m-memory', cat: 'ab-tell', name: 'A command runs out of memory', cmd: 'oc.sh memory_cap --status',
+            in: 'Each conversation shares a budget across its running commands. At 64 GiB Linux can slow them down; at the 80 GiB hard limit it can kill a process, not the conversation.',
+            lives: 'The command shows the kill. A separate watcher tells the Manager on duty, through the inbox while it covers. Slowdown alone sends nothing.',
+            back: '**After a kill**, the Manager can wait, tell you, consult the Conductor, or resume and clean up if safe.',
+            fields: [
+              ['On a new machine', '`oc.sh memory_cap --install`, then the runtime activation in setup [ap:MESGYS].'],
+              ['Where it is written', '`docs/command-memory-cap.md`; 🛡️ THE SAFETY NET [ap:SDSOWU].'],
+            ],
+          },
           {group: 'What the Manager may fix itself', sub: 'two standing rulings of yours', cat: 'ab-tell'},
           {
             id: 'ab-m-trip', cat: 'ab-tell', name: 'A sentinel trips', tag: 'your standing ruling for a real trip',

@@ -11,7 +11,7 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # The proxy and the OpenCode service start without the caller's session identity (an agent's shell may run this).
-CLEAN=(python3 "$HERE/service_env.py")
+CLEAN=(python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py")
 
 up() { curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/"; }
 

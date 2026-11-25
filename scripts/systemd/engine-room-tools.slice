@@ -1,0 +1,11 @@
+[Unit]
+Description=Shared memory budget for Engine Room agent commands
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=160G
+MemoryMax=192G
+MemorySwapMax=24G
+
+[Install]
+WantedBy=multi-user.target

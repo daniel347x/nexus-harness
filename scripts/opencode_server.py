@@ -94,6 +94,7 @@ PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
 from service_env import clean_env  # noqa: E402  — the service's and the proxy's environment, minus session identity
+from memory_cap_host import host_argv  # noqa: E402
 
 
 def http_get(base: str, path: str, password: str, timeout: float = 5):
@@ -651,7 +652,8 @@ def ensure_service_settings() -> None:
             if current.get(key) == value:
                 continue
             args = [key, str(value)]
-        r = subprocess.run([str(BINARY), 'service', 'set', *args], capture_output=True, text=True, timeout=30,
+        r = subprocess.run(host_argv([str(BINARY), 'service', 'set', *args]),
+                           capture_output=True, text=True, timeout=30,
                            env=service_env())
         if r.returncode != 0:
             raise RuntimeError(f'opencode service set {" ".join(args)} failed: {(r.stderr or r.stdout).strip()[:300]}')
@@ -692,7 +694,7 @@ def sweep_strands(what: str) -> None:
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one stop-and-start sequence of both restarts, after the install. Guarded first restarts the proxy (its drain is unbounded, so never inside the 120 s ticket life). Both then ask the old server for a PTY handoff; with a ticket, or always on warm, SIGTERM-only stop, then service settings, then the ticket published last and opencode service start. A guarded restart the handoff is unavailable to takes today's path: settings, then opencode service restart. One path line says which path ran and why. Every service and proxy command runs in service_env(), without the caller's session identity (one line names what was dropped, only when something was). Returns the new pid and the background shell jobs handed over (None without a handoff).,
+#   comment=Run the existing guarded or warm replacement in its handoff order: proxy drain if needed, ticket, exact SIGTERM when supported, settings, ticket publication and service start. The spawn leaves the caller's tools slice and strips its session identity; the handoff and returned job set are unchanged.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int, set[str] | None]:
     """Stop the service (when one runs) and start it again; wait for the new server process. With a PTY handoff the
@@ -730,7 +732,10 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int,
         print(f'{label} path: no PTY handoff ({why}). In-flight shells are cancelled and may need to be redone; the '
               'strand sweep wakes their idle owners.', flush=True)
     verb = 'restart' if old_pid and not stopped else 'start'
-    r = subprocess.run([str(BINARY), 'service', verb], capture_output=True, text=True, timeout=120, env=service_env())
+    r = subprocess.run(host_argv([str(BINARY), 'service', verb]),
+                       capture_output=True, text=True, timeout=120, env=service_env())
+    if r.stderr.startswith("Command memory cap:"):
+        print(r.stderr.splitlines()[0], file=sys.stderr, flush=True)
     if r.returncode != 0:
         raise RuntimeError(f'opencode service {verb} failed: {(r.stderr or r.stdout).strip()[:500]}')
     print(f'opencode service {verb}: {(r.stdout or r.stderr).strip()[:200] or "ok"}', flush=True)

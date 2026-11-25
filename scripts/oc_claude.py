@@ -390,16 +390,17 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for Workflowy tools and a pre-send host gap, then one exact Send UUID carrying the caller's send stamp when the host advertises send_stamp (an older host never sees the parameter), and only_if_idle when the caller asks for it and the host advertises send_only_if_idle (its SendBusy refusal raises SeatBusy, nothing delivered); a lost reply queries only that receipt. The existing ack watch keeps its last accepted receipt through fast UNKNOWN laps, never resending or discarding acceptance.,
+#   comment=Waits for Workflowy tools and a pre-send host gap, then sends one exact UUID minted here or pinned by the caller, with its send stamp and idle admission when supported. A lost reply queries only that receipt. The ack watch retains acceptance through UNKNOWN laps without resending.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
-             clock: Callable = time.monotonic, stamp: dict | None = None, only_if_idle: bool = False) -> dict:
+             clock: Callable = time.monotonic, stamp: dict | None = None, only_if_idle: bool = False,
+             message_uuid: str | None = None) -> dict:
     # The host repeats the mandatory readiness wait at its own send boundary (pane callers too).
     # Observe first here so callers retain the existing ready budget rather than an opaque IPC wait.
     if (getattr(host, 'health', None) or {}).get('workflowy_readiness'):
         wait_ready(host, eid, out=out, poll=poll, sleep=sleep, clock=clock)
-    mid = str(uuid.uuid4())
+    mid = message_uuid or str(uuid.uuid4())
     idle_only = {"only_if_idle": True} if only_if_idle and host_sends_only_if_idle(host) else {}
     try:
         receipt = host.call("send", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
@@ -690,15 +691,15 @@ def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *,
 #   id=oc-claude@steer,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One steer UUID (with the caller's send stamp when the host advertises send_stamp) after a connect-only host wait; queued and delivered stay receipt facts. A lost reply queries the same receipt, and fast UNKNOWN ack laps retain acceptance inside the original watch budget; never resends.,
+#   comment=One steer UUID, minted here or pinned by the caller, after a connect-only host wait. Queued and delivered stay receipt facts with the caller's stamp when supported. A lost reply queries the same receipt and UNKNOWN ack laps keep acceptance; never resends.,
 # ]
 def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
           out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
-          clock: Callable = time.monotonic, stamp: dict | None = None) -> dict:
+          clock: Callable = time.monotonic, stamp: dict | None = None, message_uuid: str | None = None) -> dict:
     """→ the receipt as last observed: `delivered` true once Claude echoed it, else still queued after `budget`
     seconds of watching (it lands when the command in flight finishes). Raises SeatError when the host refused it,
     or when it became uncertain (its process ended) or was cancelled (an interrupt dropped it) before delivery."""
-    mid = str(uuid.uuid4())
+    mid = message_uuid or str(uuid.uuid4())
     try:
         receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
                             wait=True, **stamp_params(host, stamp))

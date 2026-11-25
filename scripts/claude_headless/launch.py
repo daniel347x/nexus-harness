@@ -42,11 +42,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import sys
 import uuid as uuid_module
 from urllib.parse import urlsplit
+
+from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
 
 
 CLI = "/home/daniel347x/.local/bin/claude"
@@ -235,6 +238,7 @@ _ANNUAL_ROUTE_OVERRIDES = frozenset({
 
 _REMOVED_ENV_NAMES = (
     'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
+    REAL_SHELL, CLAUDE_ID, CLAUDE_PREVIOUS,
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -289,7 +293,7 @@ def _is_removed_env(name: str) -> bool:
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Copies a Max-only child's environment without the session context of whoever started the host (a Claude or an OpenCode caller's) and without auth or secure-storage directory overrides, so the admitted account folder owns its credentials; removed names only are recorded, explicit policy and unknown feature gates stay unchanged.,
+#   comment=Copies a Max-only child's environment without the host starter's session context or memory adapter binding and without auth or secure-storage overrides. Records dropped names only; the next child gets its own login and shell identity.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -298,7 +302,7 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     sorted names that were dropped — names only, never values, so the pair is safe to record and
     report. Unknown variables are kept; only the named parent-session context (a Claude or an
     OpenCode caller's, :data:`_PARENT_SESSION_ENV_NAMES`),
-    auth/credential-directory/provider/baseURL/minimal-mode/helper and inherited capacity/turn/budget variables are
+    auth/credential-directory/provider/baseURL/minimal-mode/helper, memory adapter binding and inherited capacity/turn/budget variables are
     removed. Parent-context removal is inheritance-only: explicit profile values remain configured
     and collector-ineligible, not newly forbidden by profile/resume validation. ``environ`` defaults
     to ``os.environ``; the input mapping is never mutated.
@@ -440,6 +444,8 @@ ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
     "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS", "DISABLE_AUTO_COMPACT", "MAX_MCP_OUTPUT_TOKENS",
     "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
     "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+    # Shell selection only. The installed adapter delegates the same argv to the original shell.
+    CLAUDE_SHELL,
     # The Manager's pinned-off native fork subagent: '0' removes a feature, it starts no hidden work.
     *MANAGER_REQUEST_ENV,
     *FORCED_LAUNCH_ENV,
@@ -967,10 +973,41 @@ def _sha256(data: bytes) -> str:
 # ---------------------------------------------------------------------------------------------
 
 # @beacon[
+#   id=claude-headless@command_memory_environment,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Binds the installed shell adapter to this native UUID without changing saved profiles or using a prefix that also wraps stdio MCP. Missing shims or an unsupported shell leave native shell resolution intact.,
+# ]
+def command_memory_environment(env: dict[str, str], native_uuid: str, *, install: Path = INSTALL_DIR) -> None:
+    """Use Claude's native Bash/Zsh selection, not the shell prefix shared by hooks and stdio MCP."""
+    old = env.get(CLAUDE_SHELL, "")
+    shell = env.get("SHELL") or ""
+    order = ("bash", "zsh") if Path(shell).name == "bash" else ("zsh", "bash")
+    candidates = [old, shell, *(shutil.which(name, path=env.get("PATH")) or "" for name in order),
+                  *(f"{folder}/{name}" for name in order for folder in
+                    ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"))]
+    for real in candidates:
+        path = Path(real)
+        if not path.is_absolute() or path.parent == install or not os.access(path, os.X_OK) or not path.is_file():
+            continue
+        # Claude's native resolver accepts bash or zsh by name. Do not substitute an unrecognized override.
+        if path.name not in ("bash", "zsh"):
+            if real == old:
+                return
+            continue
+        shim = install / path.name
+        if not os.access(shim, os.X_OK):
+            return
+        env.update({CLAUDE_SHELL: str(shim), REAL_SHELL: real, CLAUDE_ID: "cc-" + native_uuid,
+                    CLAUDE_PREVIOUS: old})
+        return
+
+
+# @beacon[
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds the existing role tools and byte-preserved resume and fork snapshots. Applies the captured folder after sanitization and places the captured annual credential only in the final native environment. The role and Manager fork request policy is unchanged.,
+#   comment=Builds the existing role tools and byte-preserved resume and fork snapshots. Applies the captured login and annual credential only in the final environment, and binds the installed shell memory adapter to the destination native UUID.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1016,7 +1053,7 @@ def build_launch(
     - ``argv``: the fixed argument list, in order, for ``subprocess.Popen(..., shell=False)``. No
       caller-supplied flags, no prompt body and no secret ever enter it.
     - ``env``: the complete child environment — the sanitized inherited environment, the profile's
-      ``env`` block, the forced collector gates and the Workflowy bearer injected as
+      ``env`` block, the forced collector gates, the installed shell adapter and the Workflowy bearer injected as
       ``WORKFLOWY_MCP_BEARER``. It contains the secret; never log it.
     - ``safe``: the JSON-serializable launch record — argv, requested choices, paths, the prompt
       and configuration SHA-256 digests, the removed environment variable *names*, the Workflowy
@@ -1124,6 +1161,7 @@ def build_launch(
         child_env = _with_annual_token(child_env, annual_credential)
     elif verified_monthly:
         child_env = _without_annual_overrides(child_env)
+    command_memory_environment(child_env, session_id)
 
     prompt_path = run_dir / "prompt.md"
     settings_path = run_dir / "settings.json"

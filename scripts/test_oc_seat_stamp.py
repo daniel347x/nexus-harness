@@ -464,8 +464,8 @@ def quick_cli(monkeypatch):
 
 FORK_SELF = {"fork_self": True, "title": "x", "socket": None, "agent": None, "no_map": False, "no_wait": False}
 MANAGER_FORMS = [  # (flags, the starter, the refusal's wording of the form)
-    (FORK_SELF, "start_manager_fork", "`oc.sh seat quick --fork-self`, a Manager's quick fork worker"),
-    ({**FORK_SELF, "forklift": True}, "start_manager_fork", "a Manager's forklift: its own row is FORKLIFT.seed_launch"),
+    (FORK_SELF, "start_manager_fork", "`oc.sh seat quick --fork-self`, a Manager's fork (with the --forklift hint its "
+                                      "row defaults to FORKLIFT.seed_launch)"),
     ({}, "start_quick", "with no --program, --parent-seat or --helper, a Manager-direct quick worker"),
     ({"fork_from": "ses_mgr", "agent": None}, "start_quick_fork", "`oc.sh seat quick --fork-from` with no --program"),
 ]
@@ -487,6 +487,14 @@ def test_a_manager_launch_form_with_a_row_starts_with_its_canonical_code(quick_c
     run, calls = quick_cli
     assert run(**flags, row="research.measure") == 0
     assert [(name, k["row"]) for name, k in calls] == [(starter, "RESEARCH.measure")]
+
+
+def test_the_forklift_hint_needs_no_row_its_stamp_defaults_to_seed_launch(quick_cli):
+    run, calls = quick_cli
+    assert run(**FORK_SELF, forklift=True) == 0
+    assert [(name, k["row"]) for name, k in calls] == [("start_manager_fork", None)]
+    assert oc_seat.manager_fork_stamp(forklift=True, row=None)["row"] == "FORKLIFT.seed_launch"
+    assert run(**FORK_SELF, forklift=True, row="research.measure") == 0 and calls[-1][1]["row"] == "RESEARCH.measure"
 
 
 @pytest.mark.parametrize("flags", [{"program": "[ap:PROG]"}, {"parent_seat": "ses_lead"}, {"helper": True},

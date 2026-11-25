@@ -798,13 +798,14 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 #   id=oc_steer@claude_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver, with the caller's send stamp when the host takes it, and the caller's only_if_idle passed through: oc_ask's question; a lost reply reads the receipt, never resends).,
+#   comment=Delivers one steer to an open Claude session: resume or switch first if needed, then one exact Send with the caller's stamp, optional preassigned message UUID and idle admission. A lost reply reads the receipt and never resends.,
 # ]
 def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
-                out=print, stamp: dict | None = None, only_if_idle: bool = False) -> dict:
+                out=print, stamp: dict | None = None, only_if_idle: bool = False,
+                message_uuid: str | None = None) -> dict:
     """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
     model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
-    fresh message UUID, observed until Claude echoes it; `only_if_idle` as oc_claude.deliver takes it). Raises
+    fresh or preassigned message UUID, observed until Claude echoes it; `only_if_idle` as oc_claude.deliver takes it). Raises
     oc_backend.SeatError (oc_backend.SeatBusy when an only-if-idle Send is refused)."""
     if verdict == "resume":
         out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
@@ -813,7 +814,8 @@ def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, cha
     if changes:
         record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
     return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp,
-                             **({"only_if_idle": True} if only_if_idle else {}))
+                             **({"only_if_idle": True} if only_if_idle else {}),
+                             **({"message_uuid": message_uuid} if message_uuid else {}))
 
 
 def delivered_hook(manager: dict | None, conversation: str, message_id: str | None, detail: str) -> None:
@@ -827,6 +829,20 @@ def delivered_hook(manager: dict | None, conversation: str, message_id: str | No
               "detail": detail})
     except Exception as e:  # noqa: BLE001
         print(f"⚠️  delivered, but its delivery hook failed ({type(e).__name__}: {str(e)[:160]}); not resent")
+
+
+def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict:
+    """Automation may durably bind the exact native message before the first possible write."""
+    hook = (manager or {}).get("on_dispatch")
+    if not hook:
+        return {}
+    import uuid
+    from oc_client import new_message_id
+
+    mid = str(uuid.uuid4()) if backend == "claude" else new_message_id(time.time() * 1000)
+    hook({"conversation": conversation, "backend": backend, "message_id": mid,
+          "inbox_item": manager.get("inbox_item"), "target": manager.get("target")})
+    return {"message_uuid" if backend == "claude" else "id": mid}
 
 
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
@@ -850,7 +866,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts, sender labels and existing admission. A standing page can wake its registered seat between turns. A Conductor relay whose text says Routed here by gains the close line when it omits it. Confirmed Conductor delivery alone resumes a halted card. Login expiry notices opt out of reopening ended recipients. Manager deadline normalization and host-gap UNKNOWN stay unchanged.,
+#   comment=Steer with exact receipts, sender labels and existing admission. An automated caller can pin its native message identity before dispatch. A standing page can wake its registered seat between turns. A Conductor relay whose text says Routed here by gains the close line when it omits it. Confirmed Conductor delivery alone resumes a halted card. Automated notices can skip reopening ended recipients.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1005,7 +1021,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             print("NOT SENT: the current Claude recipient ended while waiting; this notice does not reopen it.")
             return 1
         try:
-            receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp)
+            receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp,
+                                  **dispatch_hook(manager, eid, "claude"))
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -1029,7 +1046,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "steer":
         try:
             receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait,
-                                      stamp=send_stamp)
+                                      stamp=send_stamp, **dispatch_hook(manager, eid, "claude"))
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
             print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
@@ -1250,7 +1267,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by an automated caller. A non-Manager naming the current primary by number takes the same inbox route as bare --manager while the inbox covers or is starting. Explicit conversation IDs and the inbox and allocator's own routes are unchanged; --tripwire speaks as Sentinel tripwire straight to the current primary (never the inbox's batch), up to TRIPWIRE_CAP. Inbox batches carry no reply route and may run to INBOX_CAP. The daily archive's notice (args.archive_notice) may run to ARCHIVE_CAP, to the Manager on duty or the inbox. Report exact admission to any on_delivered hook.,
+#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged; --tripwire is primary only. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
@@ -1355,7 +1372,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
               else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
     header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← {origin}",
               f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else []) + [f"⚠️  {w}" for w in warnings]
-    if non:
+    if non and not getattr(args, "automated_notice", False):
         args.record = True   # a program's question to a Manager is always recorded
     record_parent = record_where = None
     if args.record or args.dry_run:
@@ -1385,6 +1402,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
     ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
            "record_where": record_where, "record_name": record_name, "target": tid,
+           "on_dispatch": getattr(args, "on_dispatch", None),
            "on_delivered": getattr(args, "on_delivered", None)}
     short = f"Manager-Session-{tid}"
     if conv["backend"] == "claude":
@@ -1408,7 +1426,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Admit, record and deliver one message to the inbox with its true sender label and 📥N. A dry run previews the item number without admitting anything. A notice from the registered allocator includes its page as the reply route, with no program or pinned session ID. The arrival is recorded only on delivery.,
+#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the registered allocator includes its page as the reply route. Arrival is recorded only on delivery.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None) -> int:
@@ -1468,7 +1486,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     header = [f"Inbox: {agent['title']} ({agent['session']}, {agent['status']}) ← {label}",
               f"conversation: {duty['how']}", f"item: {oc_inbox_agent.TOKEN}{n}"] + [f"⚠️  {w}" for w in
                                                                                     duty.get("warnings") or []]
-    if non:
+    if non and not getattr(args, "automated_notice", False):
         args.record = True   # a program's message to the Manager on duty is always recorded
     record_parent = record_where = None
     if args.record or args.dry_run:
@@ -1491,6 +1509,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
 
     ctx = {"message": message, "header": header, "kind": kind_line, "record_parent": record_parent,
            "record_where": record_where, "target": agent["title"], "on_delivered": delivered,
+           "on_dispatch": getattr(args, "on_dispatch", None), "inbox_item": n,
            "record_name": f"📨 Steer · for the inbox agent ({agent['title']}) · from {label} · {today()}"}
     short = agent["title"]
     if agent["backend"] == "claude":
@@ -1536,11 +1555,11 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery with its true label, send stamp, record home and message id confirmation. A steer to a standing agent's page wakes its idle seat. A Conductor relay whose text says Routed here by gains the close line when it omits it. A delivered Conductor steer stamps a halted card. Manager context is as in run_claude.,
+#   comment=One OpenCode delivery with its true label and exact message confirmation, optionally pinned by an automated caller before dispatch. Standing-page steers wake an idle seat, and a delivered Conductor steer can stamp a halted card.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
-    """Steer one OpenCode session and confirm it by the prompt's own message id.
+    """Steer one OpenCode session and confirm it by its exact message ID, optionally pinned before send.
     A Conductor relay that says it was routed here gains the close line when the text omits it."""
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
@@ -1629,7 +1648,8 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         print("DRY RUN — nothing sent, nothing written.")
         return 0
 
-    code, item = oc_prompt(sid, message, delivery=delivery, metadata={"stamp": steer_stamp(message, who)})
+    code, item = oc_prompt(sid, message, delivery=delivery, metadata={"stamp": steer_stamp(message, who)},
+                           **dispatch_hook(manager, sid, "opencode"))
     mid = item.get("id") if isinstance(item, dict) else None
     print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
     if code != 200 or not mid:

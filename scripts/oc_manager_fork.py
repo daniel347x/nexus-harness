@@ -187,11 +187,13 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork after existing authority calling-shell and context proofs; inside the start lock retain cap and per-call claims, then gate the inherited Kimi Code model across fork and first send with no predecessor exclusion. Preserve native model/location launch stamps result AP and uncertain-input receipts; no Claude-host dependency. The fixed-reads gather begins after the Manager check and its packet is appended last, after the foreground sentence, before the first send.,
+#   comment=OpenCode Manager self-fork after existing authority calling-shell and context proofs; inside the start lock retain cap and per-call claims, then gate the inherited Kimi Code model across fork and first send with no predecessor exclusion. Preserve native model/location launch stamps result AP and uncertain-input receipts; no Claude-host dependency. The gather of the held-back groups begins after the Manager check; the first message (the one fork text, the foreground sentence, the always group and the menu) is sent without waiting for it, and the groups are saved with the fork's Launch doctrine when it lands.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None):
-    """Start the Manager's native fork and append its fixed reads after the shared opening doctrine."""
+    """Start the Manager's native fork: the shared text, the `always` group and the held-back menu go out at once;
+    the routing and launch groups are saved, with the fork's Launch doctrine, when their gather lands
+    (ManagerFork.saver). `forklift` is the call's hint: today's labels and title, both groups in the first batch."""
     import oc_running
     if seat is None:
         import oc_seat as seat
@@ -203,7 +205,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     if not oc_running.is_manager_session(session):
         raise SystemExit(f"❌ --fork-self works only from an OpenCode Manager: {me} is not a Manager conversation. "
                          "A fork never forks; start a fresh quick worker instead. Nothing started.")
-    pending = oc_fork_packet.begin("forklift" if forklift else "fork")
+    pending = oc_fork_packet.begin()   # every group; only `always` goes into the first message
     entry, call, background, before = call_proof(session, title, forklift=forklift, seat=oc_seat)
     used, tokens, window = context_reading(session)
     oc_seat.check_fork_room(used, allow_high_context=allow_high_context,
@@ -256,16 +258,17 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             if variant:
                 set_model(sid, model)
             bell = ("none" if doorbell == "none" else "foreground" if not background else
-                    (doorbell or oc_seat.DEFAULT_FORKLIFT_DOORBELL) if forklift else "done")
-            pkt = pending.result()
+                    doorbell or oc_seat.DEFAULT_FORK_DOORBELL)
+            saver = oc_fork_packet.save_when_ready(pending, sid, {oc_fork_packet.LAUNCH_DOCTRINE: oc_seat.launch_doctrine(
+                sid=sid, session=number, title=title, forklift=forklift, bell=bell, runtime="opencode")})
+            pkt = oc_fork_packet.gather("always")
             prompt = oc_seat.manager_fork_prompt(sid=sid, manager=me, session=number, model=model_ref_str(model),
                         effort=model.get("variant") or "default", cwd=session["location"]["directory"], title=title,
                         tool_use_id=call, forklift=forklift, bell=bell, runtime="opencode", receipt=receipt)
             if not background:
                 prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
                            "step (the still-running shell itself is omitted); the creating call is identified above.")
-            prompt += "\n\n" + pkt.text
-            pkt.save(sid)
+            prompt = oc_seat.fork_first_message(prompt, pkt, sid)
             try:
                 mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
             except BaseException:
@@ -282,4 +285,4 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             claims[call].update(state="sent", message=mid)
             save()
     print(f"   first message {mid} · context {tokens:,}/{window:,} · boundary before {before}", flush=True)
-    return oc_seat.ManagerFork(sid, call, background)
+    return oc_seat.ManagerFork(sid, call, background, saver)
