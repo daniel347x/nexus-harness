@@ -6679,14 +6679,15 @@ also cover late transport errors, journal-write catches and the existing staged 
 Its Chrome device metrics are not a native iPhone/WebKit measurement.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
-    python_site=$(python3 -m site --user-site)              # keep installed test dependencies visible after isolating HOME
-    scratch=$(mktemp -d /tmp/opencode/pane-offline.XXXXXX)   # fresh short isolated HOME for the test run
-    HOME="$scratch" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$python_site" python3 -m pytest transcription-pane/tests -q
+    python3 transcription-pane/tests/run_isolated_pytest.py transcription-pane/tests -q
     python3 -m unittest discover -s ../manager-sessions/claude/tests -p 'test_*.py' -v   # independent launcher tests: text/composition only
 
-Use a fresh, short isolated HOME so test writes to private state stay out of a real
-user's paths and cannot overlap anything live; delete that isolated HOME after the run.
-Use pytest: unittest discovery does not collect the pane's pytest-style tests.
+The pane runner passes ordinary pytest arguments through. It supplies and cleans up
+its own temporary home and XDG directories while keeping installed test dependencies
+available. Run it with the Python interpreter that has pytest and the pane's test
+dependencies installed; if `python3` does not, use that environment's Python in its
+place. Do not set HOME or clean up the runner's temporary home yourself. Use the same
+runner for targeted pane checks; unittest discovery misses pytest-style tests.
 Inspector and route tests create their own parents under external `fixtures/` and clean their temporary children. The launcher suite
 needs no HOME, no native launch and no inference.
 
