@@ -173,7 +173,11 @@ def test_native_foreground_background_share_one_session_budget(tmp_path, backend
                 if backend == "opencode":
                     stop_own_pty(home)
             print(f"{backend}: native requests {[p for p, _ in requests]} · exit {done.returncode}")
-            assert done.returncode == 0 and (tmp_path / "built").is_file(), (done.stdout[-4500:], done.stderr[-4500:])
+            if done.returncode or not (tmp_path / "built").is_file():
+                advertised = [[t.get("name") or (t.get("function") or {}).get("name") for t in body.get("tools", [])]
+                              for _, body in requests]
+                print(f"Advertised tools: {advertised}\n{done.stdout[-7500:]}\n{done.stderr[-4500:]}")
+                pytest.fail("The native build did not complete")
         paths = []
         for kind in ("foreground", "background"):
             pid, membership, *events = (tmp_path / kind).read_text().splitlines()

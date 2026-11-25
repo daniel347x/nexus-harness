@@ -389,7 +389,8 @@ def lab(root: Path):
     root.mkdir(parents=True, exist_ok=True)
     name = "ocmemtest_" + uuid.uuid4().hex[:12]
     shared = (2 * cap.GIB, 2 * cap.GIB, 0)
-    session = (3 * cap.GIB // 4, cap.GIB, 0)
+    # Test the kill, not minutes of reclaim throttling before it. Production still has distinct settings.
+    session = (cap.GIB, cap.GIB, 0)
     config = cap.Profile(root / "state", name, session, shared, True)
     spec = root / "memory-cap-test.json"
     spec.write_text(json.dumps({"state": str(config.state), "slice": name, "session": session, "shared": shared}))
