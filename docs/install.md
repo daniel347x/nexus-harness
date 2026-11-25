@@ -188,10 +188,12 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     (`oc backup status` for the backup).
     Configure the separate SyncBack/Backblaze copy only if used ([ap:SDSOWU]).
 
-12. **WSL · per-session memory cap and its watcher.** Pending the memory-cap
-    program's installer and activation steps [ap:X67R0V]. Use its setup
-    checklist row and checks once landed; the system OOM setting in step 2
-    is not the per-session cap.
+12. **WSL · per-session memory cap and its watcher.** Run `oc memory_cap --install`
+    and check `oc memory_cap --status`: the watcher should be active and the
+    shared high, maximum and swap values should read 160, 192 and 24 GiB.
+    Follow [Memory cap → One-time installation](command-memory-cap.md#one-time-installation)
+    for OpenCode activation and the Claude launch boundary. The system OOM
+    setting in step 2 is separate; it is not the per-session cap.
 
 13. **Both · sentinel tripwire.** Follow [Tripwire → First-time setup](tripwire.md#first-time-setup-on-a-fresh-machine).
     Check that the configured watch folders actually exist. The stock list

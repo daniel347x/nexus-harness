@@ -47,8 +47,12 @@ The [connection setting](docs/install.md) uses `sysctl` from `procps`;
 `tzdata` supplies the local timer schedules, and `util-linux` supplies `flock`
 and `setsid`. Check with `command -v bash sha256sum find grep sed awk tar gzip ps sysctl flock setsid`
 and `test -r /usr/share/zoneinfo/UTC`.
-The distro also supplies `systemd`, `systemctl`, `loginctl` and `sudo`; check
+The distro also supplies `systemd`, `systemctl`, `loginctl`, `busctl`,
+`journalctl` and `sudo`; check
 `systemctl --user list-timers --all` and `sudo -n true` after step 2 of the guide.
+The command memory cap uses `busctl`, `journalctl` and cgroup v2 with the
+memory controller available. Check `command -v busctl journalctl` and
+`grep -w memory /sys/fs/cgroup/cgroup.controllers`. It needs no extra APT package.
 The tripwire uses Linux inotify directly through libc, not `inotify-tools`.
 Windows interop supplies `wslpath`, `powershell.exe` and `schtasks.exe`; check
 `command -v wslpath powershell.exe schtasks.exe` from WSL.
