@@ -1,5 +1,5 @@
 /* The Running strip: a small section at the very top of the desktop dictation pane (Claude mode), one text line per running
-   full program, quick program, quick worker, fork worker and forklift; Managers are never listed. Its data is the Programs
+   full program, quick program, quick worker, fork worker and forklift (a fork that launched); Managers are never listed. Its data is the Programs
    pane's own: the sessions frame's opcSidebar.running, the same rows, reads and activity map that fill Running now. This
    module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. */
 (() => {
@@ -122,7 +122,7 @@
       if (!open) hideCard(); tick(true);
     };
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
-      'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift. Managers are not listed. ' +
+      'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
       'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane.';
     doc.addEventListener?.('visibilitychange', () => tick());
     doc.defaultView?.addEventListener?.('resize', hideCard);

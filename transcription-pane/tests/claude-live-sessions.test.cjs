@@ -3126,22 +3126,26 @@ test('home sections follow the role, the working folder only without one: a quic
   assert.match(find(quick,'oc-item')[0].textContent,/OpenCode unavailable \(last known\)/);
   assert.doesNotMatch(sidebarGroup(f,'Other').textContent,/OpenCode unavailable/);
 });
-test('a forklift sits in its own Forklifts section right after Quick workers, its program placed exactly as without it; a quick fork worker keeps 🍴; sub-session prefixes go',async()=>{
+test('a fork that launched sits in its own Forklifts section right after Quick workers, whatever its title or hint, its program placed exactly as without it; one that launched nothing keeps 🍴; sub-session prefixes go',async()=>{
   const f0=fixture();
-  assert.equal(f0.api.shortTitle('Manager-Session-1 ▸ 🚜 forklift · X'),'🚜 X');
-  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ 🚜 forklift · X'),'🚜 X');
+  // The mark is what the fork did ([ap:NO3P6I] §2.2), never its title: the hint's title alone is a plain fork.
+  assert.equal(f0.api.shortTitle('Manager-Session-1 ▸ 🚜 forklift · X'),'🍴 X');
+  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ 🚜 forklift · X',true),'🚜 X');
   assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ ⚡ quick fork worker · Y'),'🍴 Y');
-  const forklift=seat(910,{kind:'seat',quick:true,title:'Manager-Session-084-b ▸ 🚜 forklift · launch X'},{createdAt:8000});
+  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ ⚡ quick fork worker · Y',true),'🚜 Y');
+  assert.equal(f0.api.shortTitle('Manager-Session-1 ▸ 🚜 forklift · ',true),'');
+  const hinted=seat(910,{kind:'seat',quick:true,title:'Manager-Session-084-b ▸ 🚜 forklift · launch X'},{createdAt:8000});
   const fork=seat(911,{kind:'seat',quick:true,title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:8100});
-  const conductor=cond(912,'PROGFK',1);   // its host labels carry launched_by = the forklift; the pane never links them
-  const f=fixture(sessionsOf(forklift,fork,conductor));await f.api.list();
+  const conductor=cond(912,'PROGFK',1,{lineage:{launchedBy:fork.executionId}});   // claude_live's launched_by: the plain fork launched it
+  const f=fixture(sessionsOf(hinted,fork,conductor));await f.api.list();
   const headings=f.el('sessions-list').children.map(g=>headingLabel(g.children[0]));
   assert.equal(headings.indexOf('Forklifts'),headings.indexOf(QUICK_LABEL)+1,headings.join(' | '));
-  assert.equal(sidebarGroup(f,'Forklifts').children[0].title,'Forks of a Manager that prepare and launch one program (🚜). The program itself is listed under Quick or Full programs, exactly as without a forklift.');
-  assert.deepEqual(find(sidebarGroup(f,'Forklifts'),'name-text').map(n=>n.textContent),['🚜 launch X']);
-  assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['🍴 fix Y']);
+  assert.equal(sidebarGroup(f,'Forklifts').children[0].title,'Forks of a Manager that launched one or more programs (🚜). Each program is listed under Quick or Full programs, exactly as without a forklift.');
+  assert.deepEqual(find(sidebarGroup(f,'Forklifts'),'name-text').map(n=>n.textContent),['🚜 fix Y']);
+  assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['🍴 launch X']);
   const tree=f.api.state.tree;
-  assert.equal(tree.byId.get(forklift.executionId).children.length,0,'no edge from a forklift to its program');
+  assert.deepEqual([tree.byId.get(fork.executionId).launched,tree.byId.get(hinted.executionId).launched],[true,false]);
+  assert.equal(tree.byId.get(fork.executionId).children.length,0,'no edge from a forklift to its program');
   assert.equal(tree.programs.length,1);assert.deepEqual(Array.from(tree.programs[0].top,x=>x.id),[conductor.executionId]);
   f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();   // flattened: each row under its breadcrumb
   assert.deepEqual(find(f.el('sessions-list'),'session-crumb').map(n=>n.textContent).sort(),['Forklifts ▸','Quick workers ▸']);
@@ -3452,11 +3456,12 @@ for(const sidebarOnly of [false,true])test('section filters: whole Full program 
 for(const sidebarOnly of [false,true])test('section filters: every freestanding home uses its root membership and retains Manager families on '+(sidebarOnly?'phone':'desktop'),async()=>{
   const lead=seat(5101,{kind:'seat',quick:true,title:'section lead'}),kid=seat(5102,{kind:'helper',quick:true,parentSeat:lead.executionId,title:'section helper'}),
     forklift=seat(5103,{kind:'seat',quick:true,title:'Manager-Session-236 ▸ 🚜 forklift · prepare program'}),
+    launched=cond(5107,'SECFKL',1,{lineage:{launchedBy:cc(5103)}}),
     folder=seat(5104,{}, {lineage:undefined,displayRole:'history',cwd:'/r/manager-sessions',title:'folder transcript'}),
     other=seat(5105,{}, {lineage:undefined,displayRole:'history',cwd:'/r/elsewhere',title:'other transcript'}),
     manager={...host,uuid:U(5106),executionId:cc(5106),sessionRef:'sec-manager',sessionLabel:'Manager-Session-236',liveState:{primary_turn_open:true}},
     ocKid=ocRow('sectionkid',{program:null,kind:'helper',parentSeat:lead.executionId,title:'OpenCode section helper',busy:true});
-  const f=fixture(sessionsOf(lead,kid,forklift,folder,other,manager),{sidebarOnly,opencode:()=>ocEnv([ocKid])});await f.api.list();await f.api.ocList();
+  const f=fixture(sessionsOf(lead,kid,forklift,launched,folder,other,manager),{sidebarOnly,opencode:()=>ocEnv([ocKid])});await f.api.list();await f.api.ocList();
   const allFamily=f.el('sessions-pinned').textContent;chooseSection(f,'folder:quick-worker');
   assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:running','folder:quick-worker']);
   for(const name of ['section lead','section helper','OpenCode section helper'])assert.ok(sectionGroup(f,'programs:running').textContent.includes(name));
@@ -3496,23 +3501,23 @@ const stripRows=()=>{
   const qc=cond(951,'QUIK01',1,{lineage:{title:'[ap:QUIK01]-001 · ⚡ Quick one'},createdAt:3000,state:'ready',lifecycle:'live',
     liveState:{primary_turn_open:false,background_tasks:{t1:{task_type:'local_bash',started_at:3001,tool_input:{command:'bash /r/scripts/oc_seat.sh wait '+cc(952)+' --max 540'}}}}});
   const qw=seat(952,{program:'QUIK01',kind:'seat',conductorN:1,title:'[ap:QUIK01]-001 ▸ ⚡ worker · build it'},{createdAt:3100,socket:'[ap:SOCKQW]',...busyLive});
-  const idle=cond(953,'IDLE01',1,{lineage:{title:'[ap:IDLE01]-001 · ⚡ Idle one'},createdAt:4000});
+  const idle=cond(953,'IDLE01',1,{lineage:{title:'[ap:IDLE01]-001 · ⚡ Idle one',launchedBy:cc(955)},createdAt:4000});   // launched by `fork`
   const lead=seat(954,{kind:'seat',quick:true,managerSession:'305',title:'▸ ⚡ quick worker · Strip job'},{managerSession:'305',socket:'[ap:SOCKST]',createdAt:5000,...busyLive});
   const fork=seat(955,{kind:'seat',quick:true,title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:6000,...busyLive});
-  const forklift=seat(956,{kind:'seat',quick:true,title:'Manager-Session-305 ▸ 🚜 forklift · launch X'},{createdAt:7000,...busyLive});
+  const forklift=seat(956,{kind:'seat',quick:true,title:'Manager-Session-305 ▸ 🚜 forklift · launch X'},{createdAt:7000,...busyLive});   // the hint; launched nothing
   const manager={...host,sessionRef:'mgr305',uuid:U(957),executionId:cc(957),title:'Manager-Session-305',sessionLabel:'Manager-Session-305',...busyLive};
   return {full,qc,qw,idle,lead,fork,forklift,manager,claude:[full,qc,qw,idle,lead,fork,forklift,manager]};
 };
 const stripFixture=(r,{oc=[],active=[]}={})=>fixture(sessionsOf(...r.claude),{opencode:url=>url==='/api/opencode/programs'?ocEnv(oc):
   url==='/api/opencode/activity'?{schemaVersion:1,backend:'opencode',status:'complete',observedAt:Date.now()/1000,active,sessions:[]}:undefined});
-test('Running strip: runningItems lists running full then quick programs, then quick workers, fork workers and forklifts; Managers, an OpenCode Manager and quiet programs never',async()=>{
+test('Running strip: runningItems lists running full then quick programs, then quick workers, fork workers and forklifts (by what each fork launched, not its title); Managers, an OpenCode Manager and quiet programs never',async()=>{
   const r=stripRows(),ocManager=ocRow('ocmgr01',{program:undefined,kind:'manager',title:'Manager-Session-306',busy:true,createdAt:9000});
   const f=stripFixture(r,{oc:[ocManager],active:[ocManager.id]});
   assert.equal(f.api.runningItems().source,'loading','before the first list read there is no tree');
   await f.api.list();await f.api.ocList();await f.api.pollOpenCodeActivity();
   const snap=JSON.parse(JSON.stringify(f.api.runningItems())),items=snap.items; // out of the page's realm
   assert.equal(snap.source,'live');
-  assert.deepEqual(items.map(i=>[i.kind,i.name]),[['full','Full one'],['quick','Quick one'],['quick-worker','Strip job'],['fork','🍴 fix Y'],['forklift','🚜 launch X']]);
+  assert.deepEqual(items.map(i=>[i.kind,i.name]),[['full','Full one'],['quick','Quick one'],['quick-worker','Strip job'],['fork','🍴 launch X'],['forklift','🚜 fix Y']]);
   assert.ok(!items.some(i=>/Manager-Session-30[56]$|Idle one/.test(i.name)),'no Manager row, no OpenCode Manager, no quiet program');
   const quick=items[1];
   assert.deepEqual([quick.busy,quick.waiting,quick.handle,quick.opens],[1,1,'[ap:QUIK01]','its Conductor']);

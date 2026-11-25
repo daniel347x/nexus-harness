@@ -462,21 +462,23 @@
     }
     // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
     // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
-    // the row's own line already says all of that. A fork worker keeps one mark, 🍴: it holds the Manager's
-    // conversation, which nothing else on its row says; a forklift (a fork that launches one program) keeps 🚜.
+    // the row's own line already says all of that. A fork keeps one mark: it holds the Manager's conversation, which
+    // nothing else on its row says. The mark is what it did, never its title: 🚜 once it launched a program
+    // (`launched`: a listed Conductor names it launched_by), else 🍴, the hint's `▸ 🚜 forklift ·` title included.
     // A sub-session's prefix (Manager-Session-084-b) goes too.
-    function shortTitle(text) {
+    function shortTitle(text,launched=false) {
       const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
-      const forklift=/^🚜\s*forklift\s*·\s*([\s\S]*)$/i.exec(tail);
-      if(forklift)return forklift[1].trim()?'🚜 '+forklift[1].trim():'';
-      const name=tail.replace(/^(?:⚡\s*)?(?:quick\s+)?(?:fork worker|worker|helper|seat)\s*·\s*/i,'').trim();
-      return name && /^(?:⚡\s*)?(?:quick\s+)?fork worker\s*·/i.test(tail) ? '🍴 '+name : name;
+      const fork=/^(?:🚜\s*forklift|(?:⚡\s*)?(?:quick\s+)?fork worker)\s*·\s*([\s\S]*)$/i.exec(tail);
+      if(fork)return fork[1].trim()?(launched?'🚜 ':'🍴 ')+fork[1].trim():'';
+      return tail.replace(/^(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat)\s*·\s*/i,'').trim();
     }
+    // Whether the sidebar tree marks this session as one that launched a program (lineageTree).
+    function launchedSession(row) { return state.tree?.byId.get(row?.executionId || row?.id)?.launched===true; }
     // A name chosen with ✎ rename wins exactly as typed; a host seat's script title loses its prefixes.
-    function displayName(row) {
+    function displayName(row,launched=launchedSession(row)) {
       const name=sessionName(row);
-      if(isOpenCode(row))return shortTitle(name) || name;
-      return row?.nameSource==='chosen' || row?.source!=='host' ? name : shortTitle(name) || name;
+      if(isOpenCode(row))return shortTitle(name,launched) || name;
+      return row?.nameSource==='chosen' || row?.source!=='host' ? name : shortTitle(name,launched) || name;
     }
     function conductorName(n,title,programTitle,entry) {
       const own=shortTitle(title).replace(/^⚡\s*/,'');
@@ -612,9 +614,10 @@
     // The home section of the freestanding forest (quick workers and helpers outside any program, both backends).
     const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
       title:'Quick workers a Manager started outside any program, Claude Code and OpenCode, newest first, each helper under its lead (a helper whose lead is not listed sits at section level, with a note); a transcript with no host record is listed here when its working folder is quick-worker.'});
-    // A Manager's forklifts (oc.sh seat quick --fork-self --forklift): their own home section, right after Quick workers.
+    // A Manager's forklifts: its forks that launched a program (whatever the call's --forklift hint), right after Quick
+    // workers. The key and label stay: collapse state is stored under the key.
     const FORKLIFT_SECTION=Object.freeze({key:'folder:forklifts',label:'Forklifts',
-      title:'Forks of a Manager that prepare and launch one program (🚜). The program itself is listed under Quick or Full programs, exactly as without a forklift.'});
+      title:'Forks of a Manager that launched one or more programs (🚜). Each program is listed under Quick or Full programs, exactly as without a forklift.'});
     const MANAGER_SECTION=Object.freeze({key:'managers',label:'Manager Sessions',
       title:'Manager conversations on Claude Code or OpenCode: by Manager-Session number, highest first, each primary followed by its sub-sessions (a first); names without a number last, newest first. A green dot marks the live ones; it never moves a row. Native registry roles and actual OpenCode root Manager agents decide who is listed; a name only orders, never confers authority.'});
     const MANAGER_FOLDER_SECTION=Object.freeze({key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'});
@@ -645,12 +648,12 @@
     //   id=opc-pane@forestSection,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The home section of a freestanding tree, by its root: an OpenCode Manager's subagent tree stays with the Managers; a Claude forklift (title Manager-Session-NNN[-x] ▸ 🚜 forklift ·) gets Forklifts; every other one, Quick workers. The program a forklift launches is placed by its own registry, never under it.,
+    //   comment=The home section of a freestanding tree, by its root: an OpenCode Manager's subagent tree stays with the Managers; a root that launched a program (lineageTree's mark: a listed Conductor's launched_by names it) gets Forklifts, whatever its title or --forklift hint; every other one, Quick workers. The program a forklift launches is placed by its own registry, never under it.,
     // ]
     function forestSection(it) {
       let root=it;while(root.parent)root=root.parent;
-      if(root.backend==='claude' && /^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*▸\s*🚜\s*forklift\s*·/.test(String(root.lin.title || '')))return FORKLIFT_SECTION;
-      return root.backend==='opencode' && root.lin.kind==='manager'?MANAGER_SECTION:QUICK_SECTION;
+      if(root.backend==='opencode' && root.lin.kind==='manager')return MANAGER_SECTION;
+      return root.launched?FORKLIFT_SECTION:QUICK_SECTION;
     }
     // @beacon[
     //   id=opc-pane@liveOf,
@@ -1961,7 +1964,7 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
+    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a fork that launched a program: forestSection's rule, never its title; 🍴 a fork that did not; a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
@@ -2256,7 +2259,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Unlisted parents never hide a row; facts/activity keep their source basis.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
@@ -2273,6 +2276,9 @@
         Object.assign(it,{key:'s:'+it.id,children:[],parent:null,note:null,created:typeof it.row.createdAt==='number'&&Number.isFinite(it.row.createdAt)?it.row.createdAt:0});
         it.home=coreOf(it.lin.program)?program(it.lin.program):forest;it.home.members.push(it);}
       const nodes=[...byId.values()],number=v=>Number.isSafeInteger(v) && v>0?v:null,byCreated=(a,b)=>a.created-b.created;
+      // Launched = a listed Conductor names the session its launched_by ([ap:NO3P6I] §2.2): a fork that did is a forklift.
+      const launchers=new Set(nodes.filter(x=>x.lin.kind==='conductor' && typeof x.lin.launchedBy==='string').map(x=>x.lin.launchedBy));
+      for(const it of nodes)it.launched=launchers.has(it.id);
       const label=n=>'Conductor -'+String(n).padStart(3,'0'),short=id=>String(id).startsWith('cc-')?String(id).slice(0,11):String(id).slice(0,16)+'…';
       for(const it of nodes.filter(x=>x.lin.kind==='conductor').sort((a,b)=>(number(a.lin.conductorN)||1e9)-(number(b.lin.conductorN)||1e9) || byCreated(a,b))) {
         const n=number(it.lin.conductorN);
@@ -2329,7 +2335,7 @@
     function nodeName(it) {
       if(it.lin.kind==='conductor' && !(it.backend==='claude' && it.row.nameSource==='chosen'))
         return conductorName(it.lin.conductorN,it.backend==='claude'?(it.lin.title || it.row.title):it.row.title,it.home.title,it.lin.entryAction);
-      return it.backend==='claude'?displayName(it.row):shortTitle(it.row.title) || it.row.title || it.row.id;
+      return it.backend==='claude'?displayName(it.row,it.launched):shortTitle(it.row.title,it.launched) || it.row.title || it.row.id;
     }
     // One line under a filtered (flattened) row: where it sits in its program, or in the freestanding forest.
     function breadcrumb(it) {

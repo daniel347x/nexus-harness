@@ -921,7 +921,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session); a freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. Malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by); a freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. Malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
     # ]
     @staticmethod
     def _lineage(record):
@@ -963,6 +963,9 @@ class ClaudeFacade:
             value = next((v for v in values if isinstance(v, str) and re.fullmatch(ident, v)), None)
             if value and kind != 'conductor':
                 lineage[key] = value
+        launcher = labels.get('launched_by')
+        if kind == 'conductor' and isinstance(launcher, str) and re.fullmatch(ident, launcher):
+            lineage['launchedBy'] = launcher   # the session that launched it: a fork that did shows as a forklift
         if kind != 'conductor' and ClaudeFacade._seat_role(labels):
             lineage['seatRole'] = ClaudeFacade._seat_role(labels)
         for key, label in (('quick', 'quick'), ('fresh', 'fresh'), ('quickProgram', 'quick_program')):

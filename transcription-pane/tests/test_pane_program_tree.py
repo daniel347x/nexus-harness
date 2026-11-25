@@ -38,6 +38,19 @@ class Lineage(unittest.TestCase):
         self.assertEqual(got, {'program': CORE, 'kind': 'conductor', 'conductorN': 2, 'quickProgram': True,
                                'entryAction': 'resume', 'managerSession': '183', 'title': f'[ap:{CORE}]-002 · ⚡ x'})
 
+    def test_a_conductor_names_the_session_that_launched_it_and_a_seat_never_does(self):
+        """launched_by ([ap:NO3P6I] §2.2) reaches the browser on a Conductor's lineage: sessions.js shows the fork it
+        names as a forklift. A malformed id drops out; a seat's label is not a launch."""
+        fork = 'cc-0c1d2e3f-4a5b-4c6d-8e7f-001122334455'
+        got = ClaudeFacade._lineage(record('conductor', {'kind': 'conductor', 'registry_n': 1, 'launched_by': fork}))
+        self.assertEqual(got['launchedBy'], fork)
+        sol = ClaudeFacade._lineage(record('conductor', {'kind': 'conductor', 'registry_n': 1, 'launched_by': 'ses_sol0000001'}))
+        self.assertEqual(sol['launchedBy'], 'ses_sol0000001')
+        bad = ClaudeFacade._lineage(record('conductor', {'kind': 'conductor', 'registry_n': 1, 'launched_by': 'cc-short'}))
+        self.assertNotIn('launchedBy', bad)
+        seat = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'conductor_n': 1, 'launched_by': fork}))
+        self.assertNotIn('launchedBy', seat)
+
     def test_seats_and_helpers_carry_their_edges_from_labels(self):
         lead = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'fresh': True, 'conductor_id': COND, 'conductor_n': 1}))
         self.assertEqual((lead['kind'], lead['conductorN'], lead['conductorId'], lead['seatRole']), ('seat', 1, COND, 'lead'))
