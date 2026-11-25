@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""One program's For-the-human pages: print a parcel, publish it in View, optionally push the modal."""
+"""One program's For-the-human pages: print a parcel, publish it in View, optionally push the modal. A Manager
+fork's result page prints its For the human child's text instead."""
 from __future__ import annotations
 
 import argparse

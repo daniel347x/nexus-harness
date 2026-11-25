@@ -4208,7 +4208,7 @@ def _wake_inbox_tick(held: str, what: str = "a pending relay") -> None:
     import oc_inbox_agent
     done = subprocess.run(
         ["bash", str(oc_inbox_agent.OC_SH), "steer", "--manager", "inbox", "--asks", "--file", "-"],
-        input=(f"The forklift doorbell held {held}, {what}, for your batch, and no tick runs: "
+        input=(f"The fork's doorbell held {held}, {what}, for your batch, and no tick runs: "
                "arm `inbox_agent tick` in the background."),
         capture_output=True, text=True, timeout=180, check=False)
     if done.returncode:
@@ -4269,7 +4269,7 @@ def closing_message(target: str) -> None:
 #   id=oc-seat@inbox_claim_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A forklift doorbell's wait for its quick program's end while the inbox agent watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the inbox's record until its bell writes the stop claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the forklift's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; the bell settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop, waking the inbox to arm its tick when none runs; at --max with no inbox covering that watch any more, print the Conductor's re-arm instead. A refused claim returns None: the caller rings now.,
+#   comment=A fork's doorbell wait for its quick program's end while the inbox agent watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the inbox's record until its bell writes the stop claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the fork's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; the bell settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop, waking the inbox to arm its tick when none runs; at --max with no inbox covering that watch any more, print the Conductor's re-arm instead. A refused claim returns None: the caller rings now.,
 # ]
 def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, call: dict, handed=None,
                      primary: Callable[[], tuple[bool | None, str]] | None = None,
@@ -4294,7 +4294,7 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
         return None
     key, title = got["key"], got.get("title") or "The inbox agent"
     print(f"📥 {title} watches {root} (Conductor {cid}); this doorbell has claimed its stop and rings once, when it "
-          "stops, with the forklift's report above. The stop counts as delivered only once this call's own notice is "
+          "stops, with the fork's report above. The stop counts as delivered only once this call's own notice is "
           "in your conversation; if the call ends first, or its notice never arrives, the inbox's batch carries it.",
           flush=True)
     t0, delivered, look = clock(), None, {}

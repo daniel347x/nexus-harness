@@ -961,6 +961,10 @@ block (`- engaged|resumed|created|declined [ap:ROOT] · ‹phrase› · …`, or
 standalone `For the human →` placeholder, the rest, and last a `RING:` line when the launch doctrine asks for one. The
 command writes the human child, appends the linked report below the stub, renames a `🍴 Result` page `🚜 Forklift`
 once the fork launched, and prints the final message to end with.
+**Finding it later.** `oc.sh view --find "…"` indexes every result page, live or archived (title, Manager session,
+dates, ROUTE, `Programs:` lines, its human account's first lines) and may answer with one; `oc.sh view "[ap:R]"` shows
+the fork's record (its id, human child, programs and last words; a question there points to `oc.sh ask ‹fork id›`);
+`oc.sh human "[ap:R]"` prints its human child.
 For a recorded relay under PARALLEL PROGRAMS [ap:8TRTVQ], use
 `oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z` in the foreground. It never sends;
 it returns the linked native reply and live disposition or, at cutoff, the evidence it observed.
