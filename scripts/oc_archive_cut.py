@@ -30,7 +30,7 @@ from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
 from oc_archive_inventory import WORKING, title
 from oc_archive_inventory import unix_time as timestamp
-from oc_registry import ARCHIVE_KEY, POINTER, read_registry, registry_in_inventory
+from oc_registry import ARCHIVE_KEY, POINTER, read_registry, registry_in_inventory, state_record
 from oc_freeze import fixture_marks, is_working_notes
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
@@ -726,9 +726,12 @@ def plan_from_snapshot(snapshot, program, dock_tags, narrow=(), empty_keep=False
     inventory = inventory_from_snapshot(snapshot, program, dock_tags)
     root, rows = inventory["root"], inventory["rows"]
     interface = decode_record(root.get("note"), "program_interface") or {}
-    state_rows = [r for r in rows if r.get("parent_id") == root["id"] and decode_record(r.get("note"), "conductor_state") is not None]
-    state = decode_record(state_rows[0]["note"], "conductor_state") if state_rows else None
+    record = state_record(root, rows)  # MasterSpec §9.2: the pointer, else the one titled child; never another page
+    state = record["state"]
+    state_rows = [record["node"]] if record["node"] is not None else []
     output = plan_cut(root, rows, interface, state, narrow=narrow, empty_keep=empty_keep)
+    if record["error"]:
+        output["warnings"].append(f"conductor_state_missing_or_malformed: {record['error']}")
     output["warnings"] = list(dict.fromkeys(inventory["warnings"] + output["warnings"]))
     output["warnings"] = list(dict.fromkeys(snapshot.get("read_warnings",[]) + output["warnings"]))
     output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
@@ -911,10 +914,13 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
     inventory = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
     del reply
     root, rows = inventory["root"], inventory["rows"]
-    state_row = next((r for r in rows if r.get("parent_id") == root["id"] and decode_record(r["note"],"conductor_state") is not None),None)
-    state = decode_record(state_row["note"],"conductor_state") if state_row else None
+    record = state_record(root, rows)  # MasterSpec §9.2: the pointer, else the one titled child; never another page
+    state = record["state"]
+    state_row = record["node"] if state is not None else None
     interface = (await read_registry(wf, root["note"]))[0] or {}
     index, warnings = HandleIndex(rows), []
+    if record["error"]:
+        warnings.append(f"conductor_state_missing_or_malformed: {record['error']}")
     if decode_cut_state(state,rows)["keep_source"] != "live":
         for handle in history_locator_references(state):
             if index.candidates(handle):
@@ -1005,8 +1011,9 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
         top = shallow_scry_rows(*(await source(program,2)))
         if top[0]["id"] != program:
             return kept("recheck program identity missing")
-        state_row = next((r for r in top[1:] if r.get("parent_id") == program and decode_record(r["note"],"conductor_state") is not None),None)
-        state = decode_record(state_row["note"],"conductor_state") if state_row else None
+        record = state_record(top[0], top)  # MasterSpec §9.2: the pointer, else the one titled child
+        state = record["state"]
+        state_row = record["node"] if state is not None else None
         history_rows = []
         decoded = decode_cut_state(state,history_rows,finished=finished,empty_keep=empty_keep)
         if decoded["keep_source"] != "live" and not finished and state is not None:

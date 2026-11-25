@@ -28,7 +28,8 @@ def state_note(**changes):
 
 def records():
     def row(key,parent,note="",time=1):
-        return {"id":IDS[key],"name":f"[ap:{key.upper()}] {key}","parent_id":IDS.get(parent),"note":note,
+        title = "⚙️ ConductorState · v1" if key == "state" else key  # MasterSpec §9.2: the live state is titled so
+        return {"id":IDS[key],"name":f"[ap:{key.upper()}] {title}","parent_id":IDS.get(parent),"note":note,
                 "createdAt":1,"modifiedAt":time,"completed":False}
     rows = [row("parent",None),row("root","parent"),row("state","root",state_note()),row("wave","root")]
     for n,key in enumerate(("one","two"),1):

@@ -67,22 +67,21 @@ def quick_records_error(interface, root_note):
 
 
 def state_parse_reason(rows, root_id):
-    """Why ConductorState does not decode: the first root child holding `conductor_state:` and its YAML error."""
+    """Why ConductorState does not decode: the state MasterSpec §9.2 names (the root's program_interface.state
+    pointer, else the one root child titled `⚙️ ConductorState ·`) and its YAML error, or why none is named."""
     from oc_archive_inventory import leading_ap
-    found = []
-    for row in rows:
-        note = row.get("note") or ""
-        if row.get("parent_id") != root_id or not re.search(r"^\s*conductor_state\s*:", note, re.M):
-            continue
-        ap = leading_ap(row.get("name") or "")
-        found.append((f"[ap:{ap[1]}]" if ap else str(row.get("id") or row.get("uuid") or "")[:8],
-                      yaml_errors(note, "conductor_state")))
-    bad = next(((handle, errors[0]) for handle, errors in found if errors), None)
-    if bad:
-        return f"ConductorState {bad[0]} does not parse: {bad[1]}"
-    if not found:
-        return "no ConductorState record under the root"
-    return "ConductorState does not parse"
+    from oc_registry import state_record
+    root = next((r for r in rows if (r.get("id") or r.get("uuid")) == root_id), {"id": root_id})
+    record = state_record(root, rows)
+    node = record["node"]
+    if node is None:
+        return f"ConductorState: {record['error']}" if record["error"] else "no ConductorState record under the root"
+    ap = leading_ap(node.get("name") or "")
+    handle = f"[ap:{ap[1]}]" if ap else str(node.get("id") or node.get("uuid") or "")[:8]
+    errors = yaml_errors(node.get("note") or "", "conductor_state")
+    if errors:
+        return f"ConductorState {handle} does not parse: {errors[0]}"
+    return f"ConductorState {handle} does not parse"
 
 
 def _prose_in(entry, token):

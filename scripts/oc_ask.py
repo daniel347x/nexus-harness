@@ -1047,6 +1047,12 @@ def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, soc
     return entry
 
 
+# @beacon[
+#   id=oc-ask@record_qa,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The answered 💬 Q&A (prog-steer--expand, written waiting at send): its answer filled in, or one new complete node under qa_home's parent; then frozen (MasterSpec §7.2, basis write_once) only once complete. A failed record or freeze never touches the answer; a daemon without node.freeze adds '(not frozen: …)' to the footer.,
+# ]
 def record_qa(socket: str | None, sid: str, question: str, answer: str, state: str, took: str, *,
               where: str | None = None, asked_by: str | None = None, copy: str = 'live', qa: str | None = None) -> str:
     """The answered `💬 Q&A · ‹first words›` → the footer's words. `qa` (written at send) has its answer filled in;
@@ -1058,7 +1064,7 @@ def record_qa(socket: str | None, sid: str, question: str, answer: str, state: s
     if qa:
         try:
             edit_note(qa, body)
-            return f"💬 Q&A recorded under {where or socket} → {qa}"
+            return f"💬 Q&A recorded under {where or socket} → {qa}" + freeze_qa(qa)
         except Exception as e:  # noqa: BLE001
             unfilled = f" (the waiting {qa} could not be filled in: {str(e)[:120]})"
             if not socket:
@@ -1067,7 +1073,18 @@ def record_qa(socket: str | None, sid: str, question: str, answer: str, state: s
         handle = capture(socket, sid, name, body)
     except Exception as e:  # noqa: BLE001
         return f"⚠️ the Q&A record failed ({str(e)[:160]}){unfilled}; the answer above is whole"
-    return f"💬 Q&A recorded under {where or socket}" + (f" → {handle}" if handle else "") + unfilled
+    return (f"💬 Q&A recorded under {where or socket}" + (f" → {handle}" if handle else "") + unfilled
+            + (freeze_qa(handle) if handle else ""))
+
+
+def freeze_qa(handle: str) -> str:
+    """MasterSpec §7.2: the answered 💬 Q&A is frozen once its answer is in (never at send, while it waits) → '' or
+    ' (not frozen: …)' for the footer; the record and the answer stand either way."""
+    try:
+        line = asyncio.run(oc_steer.freeze_record(handle, by="oc.sh ask"))
+    except Exception as e:  # noqa: BLE001
+        line = f"(not frozen: {str(e)[:160]})"
+    return f" {line}" if line else ""
 
 
 def unanswered_qa(entry: dict, sid: str, why: str) -> bool:

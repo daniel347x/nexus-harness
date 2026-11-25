@@ -113,7 +113,7 @@ from oc_pins import star_new_program
 from oc_card import validate_birth, write_birth, resume_card
 from program_cards import render_note
 from oc_seal_status import sealed_now
-from oc_registry import move_closed_rows, read_registry, sessions_block
+from oc_registry import move_closed_rows, read_registry, sessions_block, write_state_pointer
 
 RULE = "=" * 96
 THIN = "-" * 96
@@ -982,6 +982,9 @@ async def run(args: argparse.Namespace) -> int:
         compacted = await move_closed_rows(wf, program)
         if compacted["moved"]:
             print(f"✅ archived {len(compacted['moved'])} closed registry row(s) at {compacted['archive']}")
+        if not qp:
+            # MasterSpec §9.2: the root points at its one ConductorState; one line, never a failed launch.
+            print(await write_state_pointer(wf, program))
 
         # The reading session closes here: nothing below holds a Workflowy connection across the create-and-ignite
         # wait, and the bind opens a fresh one (bind_row).

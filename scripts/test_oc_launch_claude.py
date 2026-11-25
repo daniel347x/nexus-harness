@@ -1131,3 +1131,17 @@ def test_oc_quick_names_the_created_conductor_and_the_one_command_that_finishes_
     assert cmd[1].endswith("scripts/oc.sh") and cmd[2:] == [
         "launch", PROG, "--seeded", "--quick", "--model", "anthropic/claude-opus-5-5", "--variant", "xhigh",
         "--authority", "Dan, 244 — 'go'", "--name", "⚡ Seal"]
+
+
+def test_a_launch_writes_the_state_pointer_and_never_fails_on_it(env, monkeypatch):
+    """MasterSpec §9.2 (C4): oc_launch points the root at its one ConductorState; a refusal is one line."""
+    calls = []
+
+    async def pointer(wf, program):
+        calls.append(program)
+        return "(no state pointer written: refused: no direct root child is titled ⚙️ ConductorState ·)"
+    monkeypatch.setattr(oc_launch, "write_state_pointer", pointer)
+    code, out = launch(target=0.4, name="scratch")
+    assert code == 0, out
+    assert calls == [PROG]
+    assert "(no state pointer written: refused: no direct root child is titled ⚙️ ConductorState ·)" in out

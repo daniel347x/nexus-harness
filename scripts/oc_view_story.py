@@ -36,7 +36,7 @@ import time
 from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
 from oc_binding import row_binding
 from oc_common import registry_from_note
-from oc_registry import ARCHIVE_KEY, live_registry, read_registry
+from oc_registry import ARCHIVE_KEY, live_registry, read_registry, state_record
 from oc_view import (_record_briefs, _record_handle, _record_number, extract_yaml_block, registry_pointer)
 
 
@@ -730,12 +730,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     stage_handle = _record_handle(seed.get("stage_configuration"))
     seed_ids = {hit["id"] for key in ("master_spec", "masterspec", "ledger", "conductor_state")
                 if (handle := _record_handle(seed.get(key))) and (hit := index.resolve(handle))}
-    # The one live ConductorState: the root's direct child carrying a `conductor_state` record (oc_archive_cut's and
-    # oc_archive_inventory's rule), else the seed's, else a root child titled so. Every other one is a copy.
-    children = [row for row in rows if root and row.get("parent_id") == root["id"]]
-    live_state = next((row["id"] for row in children if _block(row.get("note"), "conductor_state")),
-                      next((identifier for identifier in seed_ids if classes.get(identifier) == "state"),
-                           next((row["id"] for row in children if classes.get(row["id"]) == "state"), None)))
+    # The one live ConductorState (MasterSpec §9.2, oc_registry.state_record): the root's program_interface.state
+    # pointer, else the one root child titled ⚙️ ConductorState ·. Every other one is a copy.
+    live_state = ((state_record(root, rows)["node"] or {}).get("id")) if root else None
     # Read by reference, a record is current only when the seed or the live ConductorState declares it.
     live_record = _block(index.rows[live_state].get("note"), "conductor_state") if live_state in index.rows else {}
     declared = seed_ids | {hit["id"] for key in ("master_spec", "ledger") for handle in _references(live_record.get(key))

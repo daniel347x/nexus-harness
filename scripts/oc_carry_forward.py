@@ -58,6 +58,7 @@ from oc_common import MANAGER_SESSIONS_DOCK, SUB_SESSIONS_CONTAINER, find_yaml_k
 import oc_seal as seal
 import oc_seal_ledger as ledger
 import oc_seal_status as status
+from oc_registry import state_record
 
 ARCHIVES_DOCK = "e48fa9bb-0230-417b-990a-d23bf73b18d8"   # ARCHIVES (local Dock in Manager Sessions)
 RESIDUE = "[ap:3J7T4A]"                                   # 📌 RESIDUE, the Manager's live agenda
@@ -284,24 +285,25 @@ def seal_only(item):
 
 
 def keep_targets(block, root_id):
-    """The live ConductorState's keep_writable handles (a direct child of the root; the titled one first, then any
-    child whose note decodes a conductor_state block) → (ids, problem or None)."""
-    candidates = sorted((c for c in block.children[root_id]
-                         if sealed.title_of(block.records[c]).startswith("⚙️ ConductorState")
-                         or "conductor_state:" in (block.records[c].get("note") or "")),
-                        key=lambda c: not sealed.title_of(block.records[c]).startswith("⚙️ ConductorState"))
-    for child in candidates:
-        state = decode_record(status.unescape(block.records[child].get("note")), "conductor_state")
-        if not isinstance(state, dict):
-            continue
+    """The live ConductorState's keep_writable handles (MasterSpec §9.2: the root's program_interface.state pointer,
+    else the one root child titled `⚙️ ConductorState ·`; never another page) → (ids, problem or None)."""
+    def row(identifier, parent):
+        record = block.records[identifier]
+        return {**record, "id": identifier, "parent_id": parent, "name": status.unescape(record.get("name")),
+                "note": status.unescape(record.get("note"))}
+    record = state_record(row(root_id, None), [row(c, root_id) for c in block.children[root_id]])
+    state = record["state"]
+    if isinstance(state, dict):
         keep = state.get("keep_writable")
         nodes = keep.get("nodes") if isinstance(keep, dict) else None
         if not isinstance(nodes, list):
             return [], None
         ids = [block.resolve(token) for token in handle_tokens(nodes, block.index.ap)]
         return [i for i in ids if i], None
-    if candidates:
+    if record["node"] is not None:
         return [], "its ConductorState does not parse: its external write targets are unknown (none moved for it)"
+    if record["error"]:
+        return [], f"its ConductorState cannot be found ({record['error']}): its external write targets are unknown (none moved for it)"
     return [], None
 
 

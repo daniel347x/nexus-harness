@@ -21,8 +21,10 @@ def child(identifier, name, note="", priority=0, completed=False):
 
 def body():
     state = "```yaml\nconductor_state:\n  version: 1\n  active_scopes: []\n  keep_writable: {written: 1, nodes: []}\n```"
-    return {"success":True,"root":{"id":"root","parent_id":"parent","name":"[ap:ROOT] program","note":""},
-            "children":[child("state","unrelated title",state),child("done","[ap:DONE] socket","## Result\ndone",1,True)],
+    # MasterSpec §9.2: the root's state pointer names the live state, whatever its title.
+    pointer = "```yaml\nprogram_interface:\n  state: \"[ap:STATE1]\"\n```"
+    return {"success":True,"root":{"id":"root","parent_id":"parent","name":"[ap:ROOT] program","note":pointer},
+            "children":[child("state","[ap:STATE1] unrelated title",state),child("done","[ap:DONE] socket","## Result\ndone",1,True)],
             "node_count":3,"export_root_children_status":"complete","preview_tree":[{"note":None,"children_status":"truncated_by_max_nodes"}]}
 
 

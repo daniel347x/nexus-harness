@@ -1,6 +1,7 @@
 """Fixture tests for oc.sh records_check: every YAML error in a program's records, with its line and exact repair."""
 import asyncio
 import json
+import pytest
 
 import oc_records_check as records
 
@@ -83,8 +84,27 @@ def test_program_notes_read_the_root_and_its_live_conductor_state_only():
                        [{"ap_id": "[ap:STATE1]", "title": "⚙️ ConductorState · v2333"},
                         {"ap_id": "[ap:HIST01]", "title": "📜 ConductorState history · Program"},
                         {"ap_id": "[ap:CARD01]", "title": "📇 Card"}])
-    name, notes = asyncio.run(records.program_notes(wf, "[ap:PROG01]", ["[ap:EXTRA1]"]))
+    name, notes, state = asyncio.run(records.program_notes(wf, "[ap:PROG01]", ["[ap:EXTRA1]"]))
     assert [handle for _, handle, _ in notes] == ["[ap:PROG01]", "[ap:STATE1]", "[ap:EXTRA1]"]
+    assert state == (True, "state pointer: none; the one root child titled ⚙️ ConductorState · is [ap:STATE1]")
     checked = [(label, records.check_note(note)) for label, _, note in notes]
     text, total = records.render("[ap:PROG01]", name, checked)
     assert total == 3 and "✗ ConductorState [ap:STATE1]" in text and "· note [ap:EXTRA1]: no YAML block" in text
+
+
+@pytest.mark.parametrize("pointer, ok, line", [
+    ("[ap:STATE1]", True, "state pointer [ap:STATE1] → resolves to [ap:STATE1] ⚙️ ConductorState · v2333"),
+    ("[ap:GONE01]", False, "state pointer [ap:GONE01]: the state pointer [ap:GONE01] resolves to no node of the program"),
+])
+def test_records_check_prints_the_state_pointer_and_whether_it_resolves(pointer, ok, line):
+    """MasterSpec §9.2 and the backfill's §3.3 item 2: the pointer, whether it resolves, then whether the state parses."""
+    root = f'```yaml\nprogram_interface:\n  state: "{pointer}"\n  schema_version: 1\n```\n'
+    wf = FakeWorkflowy({"[ap:PROG01]": root, "[ap:STATE1]": STATE},
+                       [{"ap_id": "[ap:STATE1]", "title": "⚙️ ConductorState · v2333"},
+                        {"ap_id": "[ap:HIST01]", "title": "📜 ConductorState history · Program"}])
+    name, notes, state = asyncio.run(records.program_notes(wf, "[ap:PROG01]"))
+    assert state == (ok, line)
+    assert [handle for _, handle, _ in notes] == (["[ap:PROG01]", "[ap:STATE1]"] if ok else ["[ap:PROG01]"])
+    text, total = records.render("[ap:PROG01]", name, [(label, records.check_note(n)) for label, _, n in notes], state)
+    assert (("· " if ok else "✗ ") + line) in text
+    assert total >= (0 if ok else 1)

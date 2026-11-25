@@ -582,8 +582,8 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
     rows = [inventory_row(index[i], n, dock_tags) for n, i in enumerate(selected)]
     for row in rows:
         row["in_program"] = True
-    state_row = next((r for r in rows if r.get("parent_id") == root_record["id"] and extract_yaml_block(r["note"] or "", "conductor_state")), None)
-    state = decode_record(state_row["note"], "conductor_state") if state_row else {}
+    from oc_registry import state_record  # MasterSpec §9.2: the pointer, else the one titled child; never another page
+    state = state_record(rows[0], rows)["state"] or {}
     for handle in history_locator_references(state):
         record = handles.resolve(handle)
         if record is None:

@@ -1057,7 +1057,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
     from oc_common import policy_maps
-    from oc_registry import live_registry, read_registry
+    from oc_registry import live_registry, read_registry, state_node
     info: dict[str, Any] = {
         "handle": program,
         "ap_core": (AP_RE.search(program).group(1) if AP_RE.search(program) else None),
@@ -1129,8 +1129,12 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
                     info["state_lines"].append(f"  {k}: {str(v)[:width]}")
         try:
             kids = [] if quick else await wf.children(program)
-            cs = next((k for k in kids if "conductorstate" in (k.get("name") or "").lower()), None)
-            if cs:
+            # MasterSpec §9.2: the root's state pointer, else the one child titled ⚙️ ConductorState ·
+            cs, _, _, cs_error = (None, None, None, None) if quick else state_node(
+                {"id": program, "note": root_note}, [{**k, "id": k.get("uuid"), "parent_id": program} for k in kids])
+            if cs_error:
+                info["state_lines"].append(f"ConductorState: {cs_error}")
+            elif cs:
                 _, cs_note = await wf.read_note(cs["uuid"])
                 info["state_lines"].append(f"ConductorState: {cs['name'][:100]}")
                 info["state_lines"].extend("  " + l for l in summarize_state(cs_note, 400 if compact else 160))

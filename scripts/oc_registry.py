@@ -1,6 +1,7 @@
 """One Conductor registry: live root rows and an untagged writable archive fixture.
 
-Use ``oc.sh registry read|compact|close|register|activate PROGRAM``. Closed rows are copied
+Use ``oc.sh registry read|compact|close|register|activate|state PROGRAM``. ``state`` writes the root's
+program_interface.state pointer to its one ConductorState (MasterSpec §9.2; --apply). Closed rows are copied
 and read back before their exact source spans are removed. Repeating an interrupted
 move adopts the existing fixture and converges without duplicating a row. Readers
 merge by number, with a still-present root row winning during that copy/delete seam.
@@ -25,6 +26,8 @@ ARCHIVE_KEY = "conductor_sessions_archive"
 ARCHIVE_TITLE = "🗃️ Conductor sessions archive"
 POINTER = "sessions_archive"
 VERSION = "sessions_archive_version"
+STATE = "state"  # program_interface.state: the program's one ConductorState (MasterSpec §9.2)
+STATE_TITLE = re.compile(r"^\W*ConductorState(?:\s*·|\s*$)")  # `⚙️ ConductorState · …`; the emoji is optional
 _cache = {}
 _cache_lock = threading.RLock()
 
@@ -118,6 +121,137 @@ def _key(interface):
 def archive_handle(interface):
     key = _key(interface or {})
     return key[0] if key else ""
+
+
+def _label(row):
+    return row.get("ap_id") or str(row.get("id") or row.get("uuid") or "")[:8]
+
+
+def state_node(root, rows):
+    """§9.2's locate step → (node row or None, pointer or None, source 'pointer' | 'title' | None, error or None).
+
+    The root's program_interface.state pointer when it carries one, resolved among `rows`; with no pointer the one
+    root child titled `⚙️ ConductorState ·`. A pointer that resolves to no single row, or two titled children, is an
+    error naming them: no reader ever falls through to another page. No ConductorState at all is (None, …, None)."""
+    from oc_archive_inventory import HandleIndex, title
+    interface, _ = live_registry((root or {}).get("note"))
+    pointer = (interface or {}).get(STATE) or None
+    if pointer:
+        index = HandleIndex(rows)
+        found = index.candidates(str(pointer))
+        if len(found) != 1:
+            return None, pointer, "pointer", (f"the state pointer {pointer} resolves to "
+                                              + (f"{len(found)} nodes" if found else "no node") + " of the program")
+        return index.rows[found[0]], pointer, "pointer", None
+    named = [r for r in rows if r.get("parent_id") == (root or {}).get("id") and STATE_TITLE.match(title(r))]
+    if len(named) > 1:
+        return None, None, "title", ("two root children are titled ⚙️ ConductorState ·: "
+                                     + ", ".join(_label(r) for r in named))
+    return (named[0], None, "title", None) if named else (None, None, None, None)
+
+
+# @beacon[
+#   id=oc-registry@state_record,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=MasterSpec §9.2, the one ConductorState every reader takes: the root's program_interface.state pointer resolved among the program's rows, else the one root child titled ⚙️ ConductorState ·. A pointer that resolves to no single node, two titled children, or a state that does not parse is an error naming the node; no reader falls through to another page.,
+# ]
+def state_record(root, rows):
+    """{'node', 'state', 'pointer', 'source', 'error'}: the program's one ConductorState, decoded (§9.2)."""
+    from oc_archive_inventory import decode_record
+    node, pointer, source, error = state_node(root, rows)
+    out = {"node": node, "state": None, "pointer": pointer, "source": source, "error": error}
+    if node is not None:
+        out["state"] = decode_record(node.get("note"), "conductor_state")
+        if out["state"] is None:
+            out["error"] = f"the ConductorState {_label(node)} does not parse"
+    return out
+
+
+def _state_edit(note, handle):
+    """(old, new): the one-line change that sets program_interface.state to `handle` and nothing else."""
+    value = json.dumps(handle)
+    candidates = [(match.group(1)) for match in re.finditer(r"```(?:yaml|yml)?[ \t]*\n(.*?)```", note, re.S)]
+    for source in [*candidates, note]:
+        try:
+            document = yaml.compose(source)
+        except yaml.YAMLError:
+            continue
+        if not isinstance(document, MappingNode):
+            continue
+        pair = next(((key, owner) for key, owner in document.value if key.value == "program_interface"), None)
+        if not pair or not isinstance(pair[1], MappingNode) or pair[1].flow_style or not pair[1].value:
+            continue
+        header, owner = pair
+        starts = [0, *[match.end() for match in re.finditer("\n", source)]]
+
+        def line_at(number):
+            start = starts[number]
+            end = source.find("\n", start)
+            return start, (len(source) if end < 0 else end)
+        existing = next(((key, val) for key, val in owner.value if key.value == STATE), None)
+        if existing:
+            key, val = existing
+            if val.end_mark.line != key.start_mark.line:
+                raise RegistryError("program_interface.state spans more than one line; set it by hand")
+            start, end = line_at(key.start_mark.line)
+            return source[start:end], source[start:key.start_mark.index] + STATE + ": " + value
+        first = owner.value[0][0]
+        head_start, head_end = line_at(header.start_mark.line)
+        first_start, first_end = line_at(first.start_mark.line)
+        indent = source[first_start:first.start_mark.index]
+        return (source[head_start:first_end],
+                source[head_start:head_end] + "\n" + indent + STATE + ": " + value + source[head_end:first_end])
+    raise RegistryError("No readable program_interface block was found")
+
+
+# @beacon[
+#   id=oc-registry@state_pointer,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=oc.sh registry state "[ap:PROG]" [--target H] [--apply] (C4, for B1): writes program_interface.state into an existing root through node.edit with exact readback. Refuses unless the target is a direct root child titled ⚙️ ConductorState ·, and when two children carry that title; changes nothing else in the root note (sessions registry, policy and quick_history blocks). Dry run by default.,
+# ]
+async def state_pointer(wf, program, *, target=None, apply=False):
+    """{'program', 'target', 'before', 'changed', 'applied'}; a refusal raises RegistryError."""
+    from oc_archive_inventory import HandleIndex, inventory_row, title
+    from oc_common import note_json
+    reply = note_json(await wf.call("node", "scry", {"root_handle": program, "depth": 1, "allow_anchor_dock": True,
+                                                     "size_limit": 0}))
+    if not reply or reply.get("success") is False or not isinstance(reply.get("root"), dict):
+        raise RegistryError(f"refused: the root {program} could not be read: {str(reply)[:200]}")
+    root_id = reply["root"].get("id")
+    children = [inventory_row({**child, "parent_id": root_id, "note": None}) for child in reply.get("children") or []
+                if isinstance(child, dict)]
+    named = [child for child in children if STATE_TITLE.match(title(child))]
+    if len(named) > 1:
+        raise RegistryError("refused: two root children are titled ⚙️ ConductorState ·: "
+                            + ", ".join(_label(c) for c in named) + "; settle which is live by hand")
+    if not named:
+        raise RegistryError("refused: no direct root child is titled ⚙️ ConductorState ·")
+    node = named[0]
+    if target is not None and HandleIndex(children).candidates(target) != [node["id"]]:
+        raise RegistryError(f"refused: {target} is not the direct root child titled ⚙️ ConductorState · "
+                            f"(that is {_label(node)})")
+    handle = node.get("ap_id") or node["id"]
+    _, note = await wf.read_note(program)
+    before = (live_registry(note)[0] or {}).get(STATE)
+    old, new = _state_edit(note, handle)
+    result = {"program": program, "target": handle, "before": before, "changed": old != new, "applied": False}
+    if apply and old != new:
+        await _edit(wf, program, old, new)
+        result["applied"] = True
+    return result
+
+
+async def write_state_pointer(wf, program):
+    """The launch's pointer write (§9.2): one line saying what was done or not; never fails a launch."""
+    try:
+        result = await state_pointer(wf, program, apply=True)
+    except Exception as error:  # noqa: BLE001 - the launch's old job never depends on the pointer
+        return f"(no state pointer written: {' '.join(str(error).split())[:200]})"
+    if not result["changed"]:
+        return f"✅ state pointer: {result['target']} (unchanged)"
+    return f"✅ state pointer: {result['target']}" + (f" (was {result['before']})" if result["before"] else "")
 
 
 # @beacon[
@@ -604,6 +738,8 @@ async def run(args):
             return {"program_interface": interface, "sessions": rows}
         if args.command == "activate":
             return await activate(wf, args.program, args.number)
+        if args.command == "state":
+            return await state_pointer(wf, args.program, target=args.target, apply=args.apply)
         if args.command == "snapshot":
             from oc_view_story import gather_program
             folder = Path(args.output)
@@ -635,10 +771,13 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("read", "compact", "close", "register", "activate", "snapshot"):
+    for command in ("read", "compact", "close", "register", "activate", "snapshot", "state"):
         child = commands.add_parser(command)
         child.add_argument("program")
-        if command == "read":
+        if command == "state":
+            child.add_argument("--target", help="the root child titled ⚙️ ConductorState · (default: the one there is)")
+            child.add_argument("--apply", action="store_true", help="write the pointer (default: show the change)")
+        elif command == "read":
             child.add_argument("--live", action="store_true")
             child.add_argument("--number", type=int)
         elif command == "activate":

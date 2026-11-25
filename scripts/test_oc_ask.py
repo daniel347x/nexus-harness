@@ -38,6 +38,61 @@ def done(text):
             "original": oc_ask.compose("what is 17 times 23?")}
 
 
+REAL_FREEZE_RECORD = oc_steer.freeze_record
+
+
+@pytest.fixture(autouse=True)
+def frozen_records(monkeypatch):
+    """MasterSpec §7.2: a recorded Q&A is frozen once answered; these tests' daemon freezes without a word."""
+    frozen = []
+
+    async def freeze_record(handle, *, by=None):
+        frozen.append((handle, by))
+        return None
+    monkeypatch.setattr(oc_steer, "freeze_record", freeze_record)
+    return frozen
+
+
+def test_the_answered_qa_is_frozen_after_its_fill_and_never_at_send(monkeypatch, frozen_records):
+    monkeypatch.setattr(oc_ask, "edit_note", lambda handle, note: None)
+    monkeypatch.setattr(oc_ask, "capture", lambda parent, sid, name, body: "[ap:QA0002]")
+    monkeypatch.setattr(oc_ask, "ledger_save", lambda entry: None)
+    monkeypatch.setattr(oc_ask, "qa_home", lambda *a, **k: ("[ap:SOCK01]", "[ap:SOCK01]"))
+    entry = oc_ask.open_qa("cc-x", "m1", "what is 17 times 23?", "idle", None, "[ap:SOCK01]", None, None, "rewait", "x")
+    assert entry["qa"] == "[ap:QA0002]" and frozen_records == []
+    kept = oc_ask.record_qa("[ap:SOCK01]", "cc-x", "what is 17 times 23?", "391", "idle", "3s", qa="[ap:QA0002]")
+    assert kept == "💬 Q&A recorded under [ap:SOCK01] → [ap:QA0002]"
+    assert frozen_records == [("[ap:QA0002]", "oc.sh ask")]
+    kept = oc_ask.record_qa("[ap:SOCK01]", "cc-x", "what is 17 times 23?", "391", "idle", "3s")
+    assert kept == "💬 Q&A recorded under [ap:SOCK01] → [ap:QA0002]" and len(frozen_records) == 2
+
+
+def test_a_daemon_without_node_freeze_keeps_the_answered_qa_and_says_so(monkeypatch):
+    monkeypatch.setattr(oc_steer, "freeze_record", REAL_FREEZE_RECORD)
+    monkeypatch.setattr(oc_ask, "edit_note", lambda handle, note: None)
+    calls = []
+
+    class Daemon:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def call(self, family, verb, params):
+            calls.append((family, verb, params))
+            return json.dumps({"success": False, "operation": None, "error": {
+                "code": "unknown_operation", "message": "Unknown node operation 'freeze'.",
+                "describe_hint": {"tool": "node", "verb": "describe", "detail": "index"}}})
+    monkeypatch.setattr(oc_steer, "Workflowy", Daemon)
+    kept = oc_ask.record_qa("[ap:SOCK01]", "cc-x", "what is 17 times 23?", "391", "idle", "3s", qa="[ap:QA0002]")
+    assert kept == ("💬 Q&A recorded under [ap:SOCK01] → [ap:QA0002] "
+                    "(not frozen: the daemon has no node.freeze yet)")
+    assert calls == [("node", "freeze", {"handles": ["[ap:QA0002]"], "basis": "write_once",
+                                         "basis_ref": "[ap:QA0002]", "by": "oc.sh ask"})]
+    assert oc_ask.recorded_handle(kept) == "[ap:QA0002]"
+
+
 @pytest.fixture
 def claude(monkeypatch, tmp_path):
     env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[], edits=[], stamps=[],

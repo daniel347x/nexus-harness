@@ -91,7 +91,8 @@ def test_history_prose_cannot_override_the_locator_keep_list():
 def test_snapshot_external_history_discovery_uses_only_the_locator_set():
     state = {"pruned_1": "[ap:LEGIT]", "role": "see [ap:DECOY]"}
     records = [node("root", parent="parent"), node("socket", "OPEN00"),
-               node("state", note="```yaml\n" + yaml.safe_dump({"conductor_state": state}) + "```"),
+               node("state", note="```yaml\n" + yaml.safe_dump({"conductor_state": state}) + "```",
+                    name="[ap:STATE] ⚙️ ConductorState · v1"),
                {**history("legit", 1), "parent_id": "elsewhere"},
                {**history("decoy", 2, 3), "parent_id": "elsewhere"}]
     inventory = I.inventory_from_snapshot({"nodes_export": {"nodes": records}}, "[ap:ROOT]", I.DOCK_TAGS)
@@ -150,7 +151,8 @@ def test_current_ancestor_fixture_is_a_full_keep_and_a_narrow_keep(designation, 
         proof = await A.read_move_evidence(wf, root, entry, scry_dir=tmp_path / "narrow")
         current, _, rows, interface, state = await A.read_program(wf, IDS["root"], scry_dir=tmp_path / "full")
         assert IDS["two"] not in moved(A.plan_cut(current, rows, interface, state))
-        assert not proof["eligible"] and "fixture" in proof["reasons"]
+        # MasterSpec §9.2: a second root child titled ⚙️ ConductorState makes the state ambiguous: held, not a fixture.
+        assert not proof["eligible"] and ("fixture" in proof["reasons"] or designation == "⚙️ ConductorState")
 
         # The same current predicate must not turn connective placement into a
         # subtree keep; the finished descendant still moves without extra reads.

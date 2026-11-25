@@ -2,8 +2,9 @@
 """Do a program's records parse? Every YAML error, with its note line and the exact repair. Read-only.
 
     oc.sh records_check "[ap:PROG]"            the root note's blocks (program_interface, policy/quick_state …) and
-                                               its live ConductorState (a root child titled ConductorState, not a
-                                               history page)
+                                               its live ConductorState (MasterSpec §9.2: the root's
+                                               program_interface.state pointer, else the one root child titled
+                                               `⚙️ ConductorState ·`); prints the pointer and whether it resolves
     oc.sh records_check "[ap:PROG]" --note H   also any other note, by handle (repeatable)
     oc.sh records_check … --json               the same as one JSON object
 
@@ -153,7 +154,10 @@ def summary(results):
 
 
 async def program_notes(wf, handle, extra=()):
-    """[(label, handle, note)]: the root note, every root child titled ConductorState (not history), extra notes."""
+    """(name, [(label, handle, note)], state line): the root note, the live ConductorState as MasterSpec §9.2 finds
+    it (the root's program_interface.state pointer, else the one root child titled `⚙️ ConductorState ·`), extra
+    notes; the state line says the pointer, whether it resolves and which node it names (None when it errs)."""
+    from oc_registry import state_node
     name, note = await wf.read_note(handle)
     notes = [(f"root note {handle}", handle, note)]
     try:
@@ -162,21 +166,31 @@ async def program_notes(wf, handle, extra=()):
         children = peek.get("rows") or []
     except Exception:  # noqa: BLE001 — a root that is not a Dock: check the root note and --note handles only
         children = []
-    for row in children:
-        title = row.get("title") or row.get("name") or ""
-        if "ConductorState" in title and not re.search(r"history|archive", title, re.I):
-            child = row.get("ap_id") or row.get("uuid")
-            _, child_note = await wf.read_note(child)
-            notes.append((f"ConductorState {child}", child, child_note))
+    rows = [{**row, "id": row.get("uuid") or row.get("id") or row.get("ap_id"), "parent_id": handle} for row in children]
+    node, pointer, source, error = state_node({"id": handle, "note": note}, rows)
+    where = f"state pointer {pointer}" if pointer else "state pointer: none"
+    if error:
+        state = (False, f"{where}: {error}")
+    elif node is None:
+        state = (True, f"{where}; no root child is titled ⚙️ ConductorState ·")
+    else:
+        child = node.get("ap_id") or node.get("uuid") or node["id"]
+        state = (True, f"{where} → resolves to {child} {node.get('title') or ''}".rstrip() if pointer else
+                 f"{where}; the one root child titled ⚙️ ConductorState · is {child}")
+        _, child_note = await wf.read_note(child)
+        notes.append((f"ConductorState {child}", child, child_note))
     for other in extra:
         _, other_note = await wf.read_note(other)
         notes.append((f"note {other}", other, other_note))
-    return name, notes
+    return name, notes, state
 
 
-def render(handle, name, checked):
+def render(handle, name, checked, state=None):
     name = re.sub(r"^\[name: not editable\]\s*", "", name or "").strip()
     lines, total = [f"records_check {handle} · {name[:90]}"], 0
+    if state is not None:
+        lines.append(("· " if state[0] else "✗ ") + state[1])
+        total += 0 if state[0] else 1
     for label, results in checked:
         if not results:
             lines.append(f"· {label}: no YAML block")
@@ -201,7 +215,7 @@ def render(handle, name, checked):
 #   id=oc-records-check@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh records_check "[ap:PROG]": read-only check that a program's records parse (the root note's YAML blocks and its live ConductorState, plus --note handles): every error with its note line, cause and exact old → new repair. Exit 0 parses, 1 errors, 2 unreadable. Named by the daily archive's notices; anyone (the Manager, a Conductor) may run it at any time.,
+#   comment=oc.sh records_check "[ap:PROG]": read-only check that a program's records parse (the root note's YAML blocks and its live ConductorState, found through the state pointer as MasterSpec §9.2 says, plus --note handles): prints the pointer and whether it resolves, then every error with its note line, cause and exact old → new repair. Exit 0 parses, 1 errors (an unresolved or ambiguous pointer included), 2 unreadable. Named by the daily archive's notices; anyone (the Manager, a Conductor) may run it at any time.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -216,18 +230,19 @@ def main(argv=None):
             return await program_notes(wf, args.program, args.note)
 
     try:
-        name, notes = asyncio.run(run())
+        name, notes, state = asyncio.run(run())
     except Exception as error:  # noqa: BLE001
         print(f"records_check: could not read {args.program}: {' '.join(str(error).split())[:300]}", file=sys.stderr)
         return 2
     checked = [(label, check_note(note)) for label, _, note in notes]
     if args.json:
-        print(json.dumps({"program": args.program, "name": name, "notes": [
-            {"label": label, "handle": handle, "blocks": results}
-            for (label, handle, _), (_, results) in zip(notes, checked)]}, ensure_ascii=False, indent=1))
-        total = sum(len(b["errors"]) for _, results in checked for b in results)
+        print(json.dumps({"program": args.program, "name": name, "state": {"ok": state[0], "line": state[1]},
+                          "notes": [{"label": label, "handle": handle, "blocks": results}
+                                    for (label, handle, _), (_, results) in zip(notes, checked)]},
+                         ensure_ascii=False, indent=1))
+        total = sum(len(b["errors"]) for _, results in checked for b in results) + (0 if state[0] else 1)
     else:
-        text, total = render(args.program, name, checked)
+        text, total = render(args.program, name, checked, state)
         print(text)
     return 1 if total else 0
 

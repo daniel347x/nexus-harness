@@ -167,6 +167,7 @@ import oc_managers
 from oc_backend import is_claude_handle
 from oc_card import resume_card
 from oc_running import is_manager_session
+from oc_registry import state_node
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
 STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a delivered steer (oc_doorbell)
@@ -513,7 +514,12 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
     try:
         async with Workflowy() as wf:
             kids = await wf.children(program)
-            cs = next((k for k in kids if "conductorstate" in (k.get("name") or "").lower()), None)
+            _, root_note = await wf.read_note(program)
+            # MasterSpec §9.2: the root's state pointer, else the one child titled ⚙️ ConductorState ·
+            cs, _, _, error = state_node({"id": program, "note": root_note},
+                                         [{**k, "id": k.get("uuid"), "parent_id": program} for k in kids])
+            if error:
+                return None, f"ConductorState: {error}"
             if not cs:
                 return None, "no ConductorState among the root's children"
             _, note = await wf.read_note(cs["uuid"])
@@ -1116,10 +1122,29 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
         print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
         if not handle:
             print(f"   (capture reply: {reply[:300]})")
+        elif line := await freeze_record(handle, by="oc.sh steer"):
+            print(f"   {line}")
     except Exception as e:  # noqa: BLE001
         print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
         return 1
     return 0
+
+
+# @beacon[
+#   id=oc-steer@freeze_record,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=MasterSpec §7.2: a recorded steer or an answered 💬 Q&A is frozen once complete (basis write_once, through oc_freeze.mark_quietly) → None, or one line saying it was not frozen. A daemon without node.freeze, a refusal or a lost connection never fails the record or the command.,
+# ]
+async def freeze_record(handle: str, *, by: str | None = None) -> str | None:
+    """Freeze one complete steer or Q&A record → None, or one line saying what was not done."""
+    from oc_freeze import mark_quietly
+    try:
+        async with Workflowy() as wf:
+            _, line = await mark_quietly(wf, "freeze", handle, basis="write_once", basis_ref=handle, by=by)
+    except Exception as e:  # noqa: BLE001 - the record already stands
+        line = f"(not frozen: {str(e)[:160]})"
+    return line
 
 
 # @beacon[
