@@ -3,7 +3,7 @@
 // the hook tests use a fake bridge, so no reviewer starts.
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -43,15 +43,15 @@ test("the shared vectors through the plugin's bridge (the Python check, judge on
   }
 })
 
-test("the switch: the live mode.json, else the repository default, else off", async () => {
+test("the switch: the live mode.json, else the shipped enforce default, else off", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "delete-guard-mode-"))
-  const live = join(dir, "mode.json"), config = join(dir, "config.json")
-  writeFileSync(config, JSON.stringify({ mode: "off" }))
-  assert.equal(await readMode([live, config]), "off")
-  writeFileSync(live, JSON.stringify({ mode: "enforce" }))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const live = join(dir, "mode.json"), config = join(SCRIPTS, "../config/delete-guard.json")
   assert.equal(await readMode([live, config]), "enforce")
-  writeFileSync(live, "{broken")
+  writeFileSync(live, JSON.stringify({ mode: "off" }))
   assert.equal(await readMode([live, config]), "off")
+  writeFileSync(live, "{broken")
+  assert.equal(await readMode([live, config]), "enforce")
   assert.equal(await readMode([join(dir, "none.json")]), "off")
 })
 

@@ -10,7 +10,7 @@
     oc.sh backup restore GROUP --from SNAPSHOT --to NEW_FOLDER   # for K, optional --repo NAME and --second-disk
     oc.sh backup restore B|D|E|F --from SNAPSHOT --in-place     # a database back in place: owner stopped, old aside
     oc.sh backup ack                         # clear a latched shrink or missing-source alarm, after checking
-    oc.sh backup units [--install]           # the systemd system units in /etc/systemd/system (sudo)
+    oc.sh backup units [--install]           # backup and History capture systemd units (sudo for install)
 
 Groups (config/backup.json): A small and critical files, whole every run; B OpenCode's database; C Claude
 transcripts and the host's run folders, whole in the daily base and only the files changed since that base every
@@ -60,6 +60,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import history_capture_units
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE.parent / "config" / "backup.json"
@@ -4342,7 +4344,9 @@ def render_units(cfg):
 
 
 def units(cfg, install):
+    """Show backup and History timers; install both sets from the standard backup setup step."""
     if install:
+        history_capture_units.install_capture_units()
         for name, text in render_units(cfg).items():
             target = UNIT_DIR / name
             current = target.read_text(encoding="utf-8") if target.exists() else None
@@ -4352,9 +4356,10 @@ def units(cfg, install):
                 print(f"installed {target}")
         _sudo("systemctl", "daemon-reload")
         _sudo("systemctl", "enable", "--now", *TIMERS)
-    done = subprocess.run(["systemctl", "list-timers", "--all", *TIMERS], capture_output=True, text=True, timeout=60)
+    done = subprocess.run(["systemctl", "list-timers", "--all", *TIMERS, history_capture_units.TIMER],
+                          capture_output=True, text=True, timeout=60)
     print((done.stdout or done.stderr).strip())
-    for service in (u for u in UNITS if u.endswith(".service")):
+    for service in (u for u in (*UNITS, history_capture_units.SERVICE) if u.endswith(".service")):
         shown = subprocess.run(["systemctl", "show", service, "-p", "Result", "-p", "ExecMainStatus",
                                 "-p", "ExecMainExitTimestamp"], capture_output=True, text=True, timeout=60)
         print(f"{service}: " + " ".join(shown.stdout.split()))
@@ -4438,10 +4443,10 @@ def init(cfg):
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The oc.sh backup surface: init, tiered run, library, status, verify, prune, restore, ack and units. Restore goes into a new side folder; K can select a repo and the optional second disk. Only the named databases can be restored in place.,
+#   comment=The oc.sh backup surface: init, tiered run, library, status, verify, prune, restore, ack and units. Units installs backup and History capture together. Restore goes into a new side folder; K can select a repo and the optional second disk. Only the named databases can be restored in place.,
 # ]
 def main(argv=None):
-    """Dispatch the backup commands and print their receipts or verdicts."""
+    """Dispatch backup commands, including setup of the backup and History capture units."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, help="default config/backup.json (or OC_BACKUP_CONFIG)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -4480,7 +4485,7 @@ def main(argv=None):
                        help="a database group (B, D, E, F) back at its own path: refuses while its owner runs, moves "
                             "the current file and its -wal/-shm aside, never deletes")
     sub.add_parser("ack", help="clear a latched alarm after checking the sources")
-    command = sub.add_parser("units", help="the systemd system units")
+    command = sub.add_parser("units", help="the backup and History capture systemd system units")
     command.add_argument("--install", action="store_true")
     args = parser.parse_args(argv)
     try:

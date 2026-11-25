@@ -86,6 +86,7 @@ bash scripts/oc.sh history archive --session claude:cc-UUID opencode:ses_ID
 bash scripts/oc.sh history archive --all --dry-run
 bash scripts/oc.sh history sweep
 bash scripts/oc.sh history capture      # what the 15-minute timer runs
+bash scripts/oc.sh history install-capture [--dry-run]   # install just that timer, or compare unit files
 bash scripts/oc.sh history verify --all
 bash scripts/oc.sh history verify --program ABC123
 bash scripts/oc.sh history verify --session opencode:ses_ID
@@ -361,12 +362,12 @@ check, not an immediate retry.
 `oc-history-capture.{service,timer}` (in `scripts/systemd/`, installed in
 `/etc/systemd/system`) run `oc.sh history capture` at :10, :25, :40 and :55, five
 minutes before each `wsl-backup-15m` run copies History's database (`docs/backup.md`,
-group D). Its journal is `journalctl -u oc-history-capture.service`. Install or
-reinstall them from the checkout:
-
-```sh
-cd /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion && for u in oc-history-capture.service oc-history-capture.timer; do sed -e "s|@OC_SH@|$PWD/scripts/oc.sh|g" -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" "scripts/systemd/$u" | sudo tee "/etc/systemd/system/$u" >/dev/null; done && sudo systemctl daemon-reload && sudo systemctl enable --now oc-history-capture.timer
-```
+group D). Standard setup (`oc.sh backup units --install`) installs and enables
+the pair. To install just this pair, run `bash scripts/oc.sh history install-capture`
+from the checkout you want systemd to use, as the user who runs History (it uses
+`sudo -n` itself). It is safe to rerun; `--dry-run` only compares the unit files.
+Check `oc.sh history status` for `capture_timer` and `capture_state`, or
+`journalctl -u oc-history-capture.service` for individual runs.
 
 **One run lock**, `lock_dir/history-run.lock` (`history_lock`), keeps the
 capture apart from the sweep and from every real trim (`history prune`,

@@ -1,6 +1,6 @@
 {
-  "_doc": "The delete guard's repository defaults (docs/delete-guard.md). The live switch is `oc.sh delete_guard mode off|shadow|enforce` (~/.local/state/opencode-companion/delete-guard/mode.json), read on every call; it outranks `mode` here. The reviewer is Claude only, never GPT.",
-  "mode": "off",
+  "_doc": "The delete guard enforces on a fresh install (docs/delete-guard.md). The live switch is `oc.sh delete_guard mode off|shadow|enforce` (~/.local/state/opencode-companion/delete-guard/mode.json), read on each call that holds a delete token; it outranks `mode` here. The reviewer is Claude only, never GPT.",
+  "mode": "enforce",
   "allow_window_minutes": 15,
   "deny_hold_hours": 24,
   "review_in_shadow": true,
