@@ -76,8 +76,12 @@ MODEL_ARMS = {
     "astra6-medium": {"providerID": "openai", "id": "gpt-6-astra", "variant": "medium"},
     # Meta Muse Spark Open, not Meta's premier model: a comparison arm the Conductor added, run last
     "musesparkopen-max": {"providerID": "ollama-cloud", "id": "muse-spark-open", "variant": "max"},
+    # Thinking Machines Inkling 2 Small, the Manager's ruling (Manager-Session-329): run after Muse Spark Open
+    "inkling2small": {"providerID": "ollama-cloud", "id": "inkling-2-small", "variant": "max"},
 }
-ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model"}   # carried on every run label
+ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model",       # carried on every run label
+             "inkling2small": "Thinking Machines Inkling 2 Small: suggested by the legality piece [ap:2QUB8I], "
+                              "not named by Dan"}
 # provider → (upstream host, auth header) for the static keys the box's proxy substitutes
 KEYED = {
     "anthropic": ("api.anthropic.com", "x-api-key"),
@@ -182,6 +186,23 @@ def build_rebuilt() -> dict:
     return report
 
 
+def freeze_quick_worker() -> dict:
+    """The quick-worker folder as of the cut (Option 3's revision, cd1ecfc8: what the original and round 1 saw) in
+    the kit, bound read-only in place of the live one. The live AGENTS.md gained the frozen-page lines at 13:01 EST
+    on 11-25, after round 1, and reached the system prompt of every box that bound it."""
+    from replay_box.option3_kit import QUICK_WORKER_REV
+    quick = KIT / "quick-worker"
+    if not quick.is_dir():
+        box.git("init", "-q", str(quick))
+        box.git("fetch", "-q", "--no-tags", str(box.QUICK_WORKER), QUICK_WORKER_REV, cwd=quick)
+        box.git("checkout", "-qb", "main", QUICK_WORKER_REV, cwd=quick)
+        (quick / ".git/FETCH_HEAD").unlink()
+    head = box.git("rev-parse", "HEAD", cwd=quick).strip()
+    if head != QUICK_WORKER_REV or box.git("status", "--porcelain", cwd=quick).strip():
+        raise SystemExit(f"{quick} is not a clean checkout of {QUICK_WORKER_REV} (HEAD {head})")
+    return {"quick_worker": str(quick), "commit": head, "agents_md_sha256": sha256_file(quick / "AGENTS.md")}
+
+
 def stage_keys(providers: list[str]) -> dict:
     """Copy each provider's one active static key from the live OpenCode into the kit; never print or activate one."""
     raw = OpenCodeAPI.live().get("/api/credential")
@@ -210,7 +231,15 @@ def catalog_entry(run: box.Run, api: OpenCodeAPI, arm: str) -> dict:
     """The arm's model as the box's own OpenCode lists it (levels, limits, prices), kept as out/model-entry.json; an
     arm whose model or level the box's catalog does not offer stops here, before anything is sent."""
     model = MODEL_ARMS[arm]
-    code, listing = api.call("GET", "/api/model", timeout=120)
+    end = time.time() + 300
+    while True:              # 503 while the box's OpenCode is still loading its catalog: ask again
+        try:
+            code, listing = api.call("GET", "/api/model", timeout=120)
+        except OSError:
+            code, listing = None, None
+        if code == 200 or time.time() > end:
+            break
+        time.sleep(2)
     rows = listing.get("data", listing) if isinstance(listing, dict) else (listing or [])
     entry = next((m for m in rows if isinstance(m, dict) and m.get("providerID") == model["providerID"]
                   and m.get("id") == model["id"]), None)
@@ -719,6 +748,7 @@ def main(argv=None) -> int:
         report = build_rebuilt()
         print(json.dumps({"removed": report["removed"], "check": report["check"],
                           "rebuilt_sha256": report["rebuilt_sha256"], "kept": report.get("kept")}, indent=1))
+        print(json.dumps(freeze_quick_worker()))
         print(json.dumps(stage_keys(a.keys)))
         return 0
     if a.verb == "diff":

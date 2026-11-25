@@ -138,7 +138,9 @@ def bwrap(run: Run, argv: list[str], env: dict[str, str]) -> list[str]:
     for rel in RO_HOME:
         if (HOME / rel).exists():
             b += ["--ro-bind", str(HOME / rel), str(AGENT_HOME / rel)]
-    quick = run.kit / "quick-worker" if run.option3 else QUICK_WORKER
+    # the quick-worker folder as of the cut when the kit holds one (Option 3's kit; the model A/B kit, whose live
+    # instructions gained lines after round 1); the late-cut kit of Options 1 and 2 holds none and binds the live one
+    quick = run.kit / "quick-worker" if run.option3 or (run.kit / "quick-worker").is_dir() else QUICK_WORKER
     b += ["--bind", str(run.repo), str(LIVE_REPO), "--bind", str(run.worktrees), str(WORKTREES),
           "--bind", str(run.scratch), str(SCRATCH_AGENT), "--ro-bind", str(quick), str(QUICK_WORKER),
           "--ro-bind", str(NEXUS_VENV), str(NEXUS_VENV), "--ro-bind", str(run.token), str(BROKER_TOKEN)]
