@@ -102,9 +102,9 @@
     check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
     const said=id=>JSON.stringify(all.find(e=>e.id===id)),everything=JSON.stringify(content);
-    check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; about 15 minutes; a stored answer asked again only with --refresh; its specification',
+    check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; about 15 minutes; a stored answer asked again is brought up to date (or says nothing changed), --refresh builds it afresh; its specification',
       /gatherer\]\]\*\* \(Grok 4\.7 at xhigh\), always/.test(said('tool-mode'))&&/`outside`/.test(said('tool-mode'))&&/`select`/.test(said('tool-mode'))&&
-      /`large` 250K, the default/.test(said('tool-mode'))&&/About 15 minutes a question/.test(said('tool-mode'))&&/never rebuilt on its own/.test(said('tool-mode'))&&
+      /`large` 250K, the default/.test(said('tool-mode'))&&/About 15 minutes a question/.test(said('tool-mode'))&&/brings it up to date from the changes/.test(said('tool-mode'))&&/Nothing in the program's records has changed since this answer/.test(said('tool-mode'))&&!/never rebuilt on its own/.test(everything)&&
       /--refresh/.test(said('tool-mode'))&&/GMOCN3/.test(said('tool-mode')));
     check('content: --research is gone: no entry, no flag (the gatherer\'s --research-agent stays)',!ids.includes('research-boom')&&!/--research(?!-agent)/.test(everything));
     check('content: ask never into a turn in progress: refused before anything is sent, --when-idle, every message labelled; no "first reply" anywhere',
@@ -115,10 +115,10 @@
       /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never another question's answer/.test(said('tool-mode'))&&
       /Measured on real questions/.test(said('tool-mode'))&&!/15 to 35|You ask for it with `--tools`|Estimates, until/.test(everything));
     const boomItems=kinds.sections[1].items,boomTable=(boomItems.find(i=>i.table)||{}).table;
-    check('content: the boom\'s two modes side by side under its heading: look (no question, the sealed writer, kept current by itself, at once) and ask (one program, tool mode, never rebuilt on its own, about 15 minutes), then why there are two',
+    check('content: the boom\'s two modes side by side under its heading: look (no question, the sealed writer, kept current by itself, at once) and ask (one program, tool mode, brought up to date when asked again, about 15 minutes), then why there are two',
       !!boomTable&&boomItems.indexOf(boomItems.find(i=>i.table))===boomItems.findIndex(i=>i.group==='The boom')+1&&
       /^Look: no question$/.test(boomTable.columns[1])&&/^Ask: a question$/.test(boomTable.columns[2])&&boomTable.rows.every(r=>r.length===3&&r.every(Boolean))&&
-      /sealed writer/.test(JSON.stringify(boomTable))&&/By itself/.test(JSON.stringify(boomTable))&&/Never on its own/.test(JSON.stringify(boomTable))&&
+      /sealed writer/.test(JSON.stringify(boomTable))&&/By itself/.test(JSON.stringify(boomTable))&&/Asked again: within the hour, the stored answer; later, brought up to date/.test(JSON.stringify(boomTable))&&
       /About 15 minutes/.test(JSON.stringify(boomTable))&&/--no-summary/.test(JSON.stringify(boomTable))&&
       /Why two modes/.test((boomItems[boomItems.indexOf(boomItems.find(i=>i.table))+1]||{}).note||'')&&
       /With a question \(tool mode\)/.test(content.glance.why[2])&&!/In tool mode \(`--tools`\)/.test(everything));
@@ -334,7 +334,7 @@
       /Programs → Standing agents → 📥 Inbox → 📜 History/.test(isec('ib-start').lead.join(' '))&&
       has(ient('ib-c-stop'),/--successor-of/,/ends no process/,/the programs it watches move to it/));
     check('inbox: the bell records every stop; a forklift waiting at the end can deliver it instead of the batch, but only the stop text counts; every undelivered stop still goes to the batch; the halt bar, watch and launch registration are unchanged',
-      has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/a stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/📥 Inbox-NNN watches \[ap:PROG\]/,/rings at the launch/,/\[\[bell\]\]/)&&
+      has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/a stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/📥 Inbox-NNN watches \[ap:PROG\]/,/rings when the fork ends/,/\[\[bell\]\]/)&&
       has(ient('ib-r-finish'),/RING: AT END/,/only once the stop's own text is in the Manager's conversation/,/its notice only points to it/,/the inbox's batch carries the stop/)&&
       /Never a finish/.test(ient('ib-s-done'))&&
       has(ient('ib-s-halt'),/Inbox-NNN rules, under \[ap:9YT8P2\]/,/\[ap:Z08PJ3\], \*The halt bar\*/,/held for the batch/,/doubt means batch/)&&!/5VA448|Being built/.test(ient('ib-s-halt'))&&
