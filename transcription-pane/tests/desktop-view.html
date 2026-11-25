@@ -165,6 +165,7 @@
         return {generation:state.generation,modelId:snap.modelId,bindingRevision:snap.bindingRevision,epoch:snap.epoch,
           viewId:snap.viewId,viewOnly:state.viewOnly,coverage:snap.coverage,top:viewport.scrollTop,
           clientWidth:viewport.clientWidth,readingWidth:state.readingWidth,clientHeight:viewport.clientHeight,
+          hostBox:host.getBoundingClientRect().toJSON(),
           visible:rect.width>0&&rect.height>0&&hd.visibilityState==='visible'&&hw.getComputedStyle(viewport).visibility==='visible',
           ownTop:state.readingOwnTop,idle:idle(),edgeBusy:state.edgeBusy,navPending:state.navPending,blocked:state.blocked,
           loadingMode:state.loadingMode,reading:snap.reading,follow:snap.follow,
@@ -195,22 +196,36 @@
       viewport.addEventListener('scroll',isolateScroll,true);
       for(const type of inputTypes)viewport.addEventListener(type,countInput,true);
       try {
-        let seedError=null;
-        try {
-          // Use the real presenter, in the existing Manager's view-only conversation, not the editor target path.
-          await until(()=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')]
-            .some(node=>node.textContent.includes(manager.title)),'the fixture Manager is listed');
-          await api.browse(manager,null,null,{readOnly:true});
-          api.setFollow(false,{byScroll:true});
-        } catch(e) {seedError=e;}
         for(const arm of ['stale','fresh']) {
           let phase='seed';
           const observed={arm};
           const inputStart=inputs.length,suppressedStart=suppressedScrolls;
           try {
-            if(seedError)throw seedError;
+            // Each arm starts with the ordinary Manager reply, not the preceding arm's rows.
+            await until(()=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')]
+              .some(node=>node.textContent.includes(manager.title)),'the fixture Manager is listed');
+            const seedOffset=fx.requests.length;
+            fx.shortManagerOpen=false;
+            await api.browse(manager,null,null,{readOnly:true});
+            api.setFollow(false,{byScroll:true});
             phase='previous run';
-            await until(()=>idle()&&state.session?.sessionRef===t.sessionRef&&image().paused,'paused Manager before '+arm+' reopen');
+            let lastBox=null;
+            await until(()=>{
+              const sample=observed.seed=image(),box=sample.hostBox;
+              if(!sample.visible||!sample.idle||!sample.paused||sample.viewId!==identity||sample.viewOnly!==identity||
+                state.session?.sessionRef!==t.sessionRef||sample.coverage.lo!==TAIL||sample.coverage.hi!==N-1||
+                !(sample.clientWidth>0&&box.width>0&&box.height>0)) {
+                lastBox=null;return false;
+              }
+              const settled=lastBox&&lastBox.width===box.width&&lastBox.height===box.height&&lastBox.clientWidth===sample.clientWidth;
+              lastBox={width:box.width,height:box.height,clientWidth:sample.clientWidth};
+              return settled;
+            },'settled ordinary Manager reply before '+arm+' reopen');
+            observed.seedReads=managerReads(fx.requests.slice(seedOffset));
+            const ordinary=rows(nodes());
+            require(ordinary.length===N-TAIL&&ordinary.every((row,i)=>row?.seq===TAIL+i)&&
+              observed.seedReads.length===1&&!['cursor','fromSeq'].some(key=>new URL(observed.seedReads[0],location.href).searchParams.has(key)),
+              'the prior run did not mount the ordinary Manager reply');
             viewport.scrollTop=200;
             observed.previous=image();
             require(observed.previous.top>0,'the reset must start from a nonzero scroll top');
@@ -226,6 +241,9 @@
             require(observed.reopen.generation===observed.previous.generation+1&&
               run.length===34&&run.every((row,i)=>row?.seq===TAIL+i)&&previousNodes.every(node=>!node.isConnected),
               'the reopen did not replace the previous run with the short page');
+            require(observed.reopen.clientWidth===observed.seed.clientWidth&&
+              observed.reopen.hostBox.width>0&&observed.reopen.hostBox.height>0&&observed.reopen.hostBox.height<observed.seed.hostBox.height,
+              'the short reply did not shrink the actual content box at the same viewport width');
             require(!fx.shortManagerOpen&&openReads.length===1&&
               !['cursor','fromSeq'].some(key=>new URL(openReads[0],location.href).searchParams.has(key)),
               'the short open did not perform exactly its initial history read');
