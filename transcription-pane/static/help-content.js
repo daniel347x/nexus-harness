@@ -4994,7 +4994,7 @@ window.opcHelpContent = {
         {section: 'ab-guard', kind: '4 · The delete guard', sub: 'a bad delete, refused', cells: [
           'It reads every agent\'s shell command and refuses a dangerous delete. It kills nothing.',
           'Before the command runs. The agent reads why, and works around it.',
-          'Day to day, nothing. On a new machine: switching it on.',
+          'Day to day, nothing. The switch, if you ever want it off: it ships enforcing.',
         ]},
         {section: 'ab-tripwire', kind: '5 · The sentinel tripwire', sub: 'a bad delete, caught', cells: [
           'A sentinel file in each precious folder. If one goes, every agent\'s tools are frozen.',
@@ -5285,15 +5285,14 @@ window.opcHelpContent = {
             rows: [
               ['**The backup**', '`oc.sh backup init`, then `oc.sh backup units --install`', '`oc.sh backup status`', 'Its first line ends `OK`.'],
               ['**The backup\'s watchdog**', 'From Windows PowerShell, not as administrator: `wsl_backup_watchdog.ps1 -Install`', 'The same script with `-Status`; `-Test` shows one notification.', 'A notification appears.'],
-              ['**History\'s 15-minute copy**', 'By hand: the one command in `docs/session-history.md`, *Background operation and activation*.', '`oc.sh history status`', '`"capture_state":"ok"`'],
+              ['**History\'s 15-minute copy**', '`oc.sh backup units --install`, the same step as the backup; `oc.sh history install-capture` installs that pair alone', '`oc.sh history status`', '`"capture_timer":"enabled"`, `"capture_state":"ok"`'],
               ['**The usage database**', '`oc.sh usage_db timers --install`', '`oc.sh usage_db timers`', 'Three timers, each with a next run.'],
               ['**The daily archive**', '`oc.sh archive_schedule --install`', '`oc.sh archive_schedule --status`', '`Archive: ✅ daily timer on, the newest due slot ran`'],
               ['**The tripwire**', '`oc.sh tripwire install --mode halt`, then `oc.sh tripwire place`', '`oc.sh tripwire status`', 'It ends `All sentinels present and watched.`'],
-              ['**The delete guard**', 'Nothing to install. Switch it on: `oc.sh delete_guard mode enforce`', '`oc.sh delete_guard status`', '`delete guard: enforce (switch)`'],
+              ['**The delete guard**', 'Nothing to install: it comes with the Claude host\'s hook and the OpenCode plugin, enforcing. The live switch outranks the default', '`oc.sh delete_guard status`', '`delete guard: enforce (repository default)`'],
             ],
           }},
           {note: '**What the installers need:** WSL with systemd, and your passwordless `sudo`. They call it themselves, so run them as yourself, never as root. The whole order for a new machine is the setup checklist [ap:MESGYS], rows 14, 14b and 14c.'},
-          {mark: 'Today', note: '**Two gaps on a new machine.** The delete guard is off until someone switches it on, and no row of the setup checklist says so. History\'s 15-minute copy has no `oc.sh` installer: its timer is installed by a hand-typed command. *Ends when* the checklist gains the row and `oc.sh` gains the installer.'},
           {group: 'Where it is written', cat: 'ab-tell'},
           {note: 'Each schedule is owned by its unit file: `scripts/systemd/` for the seven system timers, `usage_db timers --install` for the three user timers, `scripts/windows/` for the two Windows tasks. The archive\'s hour is also `SLOT_UTC` in `scripts/oc_archive_schedule.py`. Why system timers: `docs/backup.md`, *Schedules and alarms*. What starts after a restart: the startup page [ap:5BMTLI].'},
         ],
@@ -5583,12 +5582,12 @@ window.opcHelpContent = {
           {
             id: 'ab-g-switch', cat: 'ab-check', name: 'The switch', cmd: 'oc.sh delete_guard mode off|shadow|enforce',
             in: 'One switch for both backends, read at every command, so a change needs no restart.',
-            lives: '`off`: nothing is read or refused. `shadow`: it logs what it would refuse, and refuses nothing. `enforce`: it refuses. Live in `enforce` since 2026-11-24.',
+            lives: '`off`: nothing is read or refused. `shadow`: it logs what it would refuse, and refuses nothing. `enforce`: it refuses, and is the shipped default. The live switch outranks that default.',
             back: '**You**, or the Manager on your word.',
             fields: [
-              ['On a brand-new system', 'The guard comes with the Claude host and the OpenCode plugins: there is nothing to install. **But the switch starts `off`** until someone sets it.'],
-              ['Is it working?', '`oc.sh delete_guard status`: the mode, then the last day\'s refusals and verdicts.'],
-              ['Where it is written', '`docs/delete-guard.md`, *The switch*. `config/delete-guard.json` holds the default, `off`; the live switch is a small file in the companion\'s state folder.'],
+              ['On a brand-new system', 'Nothing to install or activate: the guard comes with the Claude host\'s hook and the OpenCode plugin, and enforces from the first command.'],
+              ['Is it working?', '`oc.sh delete_guard status`: the mode and whether it came from the repository default or the switch, then the last day\'s refusals and verdicts.'],
+              ['Where it is written', '`docs/delete-guard.md`, *The switch*. `config/delete-guard.json` holds the default, `enforce`; the live switch is a small file in the companion\'s state folder.'],
             ],
           },
           {code: [
@@ -5894,7 +5893,7 @@ window.opcHelpContent = {
             fields: [
               ['What it leaves out', 'Thinking, tool outputs and attachments. Those are in the live copy, or in the full original of a trimmed conversation.'],
               ['What it has not copied yet', '`oc.sh uncaptured --backend all` lists the conversations History still lacks. It changes nothing.'],
-              ['Is it working?', '`oc.sh history status`: `capture_state` reads `ok`, and turns `stale` past 45 minutes.'],
+              ['Is it working?', '`oc.sh history status`: `capture_timer` reads `enabled`, `capture_state` reads `ok`, and turns `stale` past 45 minutes.'],
               ['Where it is written', '`docs/session-history.md`; HOW THE MANAGER APP KEEPS ITS HISTORY [ap:BZ38US]. Code: `capture` in `scripts/oc_history.py`; `scripts/systemd/oc-history-capture.timer`.'],
             ],
           },
@@ -6197,7 +6196,7 @@ window.opcHelpContent = {
               ['The pause from 08:45 to 09:15', '`SYNCBACK_WINDOW` in `scripts/oc_backup.py`.'],
               ['The sentinels, and the tripwire\'s mode', '`/etc/oc-tripwire/sentinels.toml` on this machine. For a new install: `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS` in `scripts/oc_tripwire.py`.'],
               ['How fast the tripwire fires', '`docs/tripwire.md`, and each drill\'s own report.'],
-              ['The reviewer\'s 15 minutes, its 24 hours and its model; the guard\'s default, `off`', '`config/delete-guard.json`.'],
+              ['The reviewer\'s 15 minutes, its 24 hours and its model; the guard\'s default, `enforce`', '`config/delete-guard.json`.'],
               ['Trimming\'s 7 days and its switch; the sweep\'s 24 hours', '`config/session-history.json`.'],
               ['History\'s copy turning stale at 45 minutes', '`CAPTURE_STALE_MINUTES` in `scripts/oc_history.py`.'],
               ['A done quick program\'s two quiet days', '`QUIET_SECONDS` in `scripts/oc_archive_sealed.py`.'],

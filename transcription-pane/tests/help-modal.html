@@ -16,8 +16,8 @@
 // labels, the next worker's check and the three ways a worker fills up, every number named with its owner; and no link
 // into the program shapes tab: it is a pass of its own), the Archiving and backups tab (its own organizing table: eight
 // layers, each by what it does, when, and what stays yours; contents and sections; where our system ends, with the
-// external backup marked as not ours; the timetable and every limit read from its owner at test time: the unit files and
-// the three config files; the complete list of what is copied; the delete guard and the tripwire, frozen and not killed;
+// external backup marked as not ours; the timetable and every limit read from its owner at test time: the unit files, the
+// three config files and the two scripts that install History's timer; the complete list of what is copied; the delete guard and the tripwire, frozen and not killed;
 // who is told of what; the three things that happen to a conversation; the three stages of archiving a program and the
 // direction of the cut; its two sketches, the map kept to one line a line on the phone), the Glossary (no key or alias
 // naming two terms) and
@@ -567,11 +567,11 @@
       abTab.sections.flatMap(s=>s.cards||[]).filter(c=>/SyncBack|Backblaze/.test(JSON.stringify(c))).every(c=>c.cat==='ab-yours')&&
       abMarks('Yours','ab-edge').length===1&&/Backing this machine up to somewhere else is yours/.test(abMarks('Yours','ab-edge')[0].note));
     const repoFile=async path=>(await fetch(new URL('../../'+path,location.href))).text();
-    const [abBackup,abHistory,abGuard,...abTimers]=await Promise.all(['config/backup.json','config/session-history.json','config/delete-guard.json',
+    const [abBackup,abHistory,abGuard,abBackupCode,abHistoryCode,...abTimers]=await Promise.all(['config/backup.json','config/session-history.json','config/delete-guard.json','scripts/oc_backup.py','scripts/oc_history.py',
       ...['wsl-backup-15m','oc-history-capture','wsl-backup-1h','wsl-backup-6h','wsl-backup-daily','wsl-backup-weekly','oc-archive-daily'].map(u=>'scripts/systemd/'+u+'.timer')].map(repoFile));
     const abConf=JSON.parse(abBackup),abHist=JSON.parse(abHistory),abGuardConf=JSON.parse(abGuard),abCal=abTimers.map(t=>(t.match(/^OnCalendar=(.*)$/m)||[])[1]);
     const abTimetable=abTables('ab-timers')[0]||{columns:[],rows:[]},abRow=unit=>(abTimetable.rows.find(r=>r[3].includes(unit))||[]).join('\n');
-    check('archiving: the timers: everything of ours on a clock in one table, each row naming its unit; and each schedule it states is the unit file\'s own, read now ('+abCal.join(' · ')+'): History\'s copy five minutes before each snapshot, the hourly, six-hourly, daily and weekly runs, the archive fixed in UTC and started through archive_schedule; then how each layer is installed and checked on a brand-new system, the delete guard\'s switch starting off',
+    check('archiving: the timers: everything of ours on a clock in one table, each row naming its unit; and each schedule it states is the unit file\'s own, read now ('+abCal.join(' · ')+'): History\'s copy five minutes before each snapshot, the hourly, six-hourly, daily and weekly runs, the archive fixed in UTC and started through archive_schedule; then how each layer is installed and checked on a brand-new system: History\'s copy comes with the backup\'s units, and the guard ships enforcing with no install or activation',
       abSec('ab-timers').cards.length===3&&!entriesOf(abSec('ab-timers')).length&&abTimetable.columns.join('|')==='When|What runs|What it does|Its unit'&&abTimetable.rows.length===14&&
       abTimetable.rows.every(r=>r.length===4&&r.every(Boolean)&&/^\*\*/.test(r[0]))&&
       abCal.join('|')==='*:0/15|*:10/15|*-*-* *:05:00|*-*-* 00/6:20:00|*-*-* 05:15:00|Sun *-*-* 05:45:00|*-*-* 19:00:00 UTC'&&
@@ -581,11 +581,14 @@
       has(abRow('oc-archive-daily.timer'),/19:00 UTC/,/`oc\.sh archive_schedule --apply`/,/`oc\.sh archive_daily --apply`/)&&
       ['usage-db-sample.timer','usage-db-build.timer','usage-db-backup.timer','wsl-backup-watchdog','oc-tripwire.service','oc-tripwire-e'].every(u=>abRow(u))&&
       has(abRow('usage-db-build.timer'),/Accounting, not conversations/)&&/None: the Manager App starts it/.test(JSON.stringify(abTimetable.rows))&&
-      (()=>{const t=abTables('ab-timers')[1];return !!t&&t.columns.join('|')==='Layer|Install it|Check it|Healthy looks like'&&t.rows.length===7&&t.rows.every(r=>r.length===4&&r.every(Boolean))&&
-        has(JSON.stringify(t.rows),/`oc\.sh backup units --install`/,/`oc\.sh archive_schedule --install`/,/`oc\.sh tripwire install --mode halt`/,/`oc\.sh usage_db timers --install`/,/`oc\.sh delete_guard mode enforce`/,/All sentinels present and watched\./);})()&&
+      (()=>{const t=abTables('ab-timers')[1],row=n=>(t&&t.rows.find(r=>r[0].includes(n))||[]);return !!t&&t.columns.join('|')==='Layer|Install it|Check it|Healthy looks like'&&t.rows.length===7&&t.rows.every(r=>r.length===4&&r.every(Boolean))&&
+        has(row("History's 15-minute copy")[1],/`oc\.sh backup units --install`, the same step as the backup/,/`oc\.sh history install-capture` installs that pair alone/)&&!/By hand|session-history\.md/.test(row("History's 15-minute copy")[1])&&
+        has(row('delete guard')[1],/Nothing to install/,/Claude host's hook/,/OpenCode plugin/,/The live switch outranks the default/)&&row('delete guard')[3]==='`delete guard: enforce (repository default)`'&&
+        has(JSON.stringify(t.rows),/`oc\.sh archive_schedule --install`/,/`oc\.sh tripwire install --mode halt`/,/`oc\.sh usage_db timers --install`/,/All sentinels present and watched\./);})()&&
+      /install_capture_units\(/.test(abBackupCode)&&/install_capture_units\(/.test(abHistoryCode)&&/add_parser\(['"]install-capture['"]/.test(abHistoryCode)&&
       has(JSON.stringify(abSec('ab-timers').items.filter(i=>i.note)),/19:00 UTC all year: 14:00 in New York in winter, 15:00 in summer/,/The archive does not catch up/,/\[ap:MESGYS\]/)&&
       /^Persistent=false$/m.test(abTimers[6])&&abTimers.slice(0,6).every(t=>/^Persistent=true$/m.test(t))&&
-      abMarks('Today','ab-timers').length===1&&has(abMarks('Today','ab-timers')[0].note,/The delete guard is off until someone switches it on/,/no `oc\.sh` installer/)&&abGuardConf.mode==='off');
+      abMarks('Today','ab-timers').length===0&&abGuardConf.mode==='enforce');
     check('archiving: file backups: the complete list, groups A to K exactly as config/backup.json has them, every source of group A named; where it goes and how long it is kept, each number the config\'s own (the ladder, at most 4 removals a run, when status turns red, the shrink alarm\'s 30 %, Git\'s 14 daily and 4 weekly); Git as standard fare with the one thing that is yours marked: files that Git ignores, repository by repository; restoring into a side folder; the status command, the weekly verify, the shrink alarm',
       has(abSec('ab-files').lead.join(' '),/`oc\.sh backup`/,/a different physical disk/,/at most 15 minutes of most things/)&&abSec('ab-files').cards.map(c=>c.cat).join()==='ab-copy,ab-copy,ab-yours'&&
       /Files that Git ignores/.test(abSec('ab-files').cards[2].lines.join(' '))&&/Files that Git ignores/.test(abTab.glance.rows[2].cells[2])&&
@@ -606,7 +609,7 @@
       (abAll.find(e=>e.id==='ab-f-ignored')||{}).cat==='ab-yours'&&has(abEnt('ab-f-ignored'),/`allow_ignored`/,/It is empty today/,/A tool cannot tell which of them is precious\. You can\./)&&
       has(abEnt('ab-f-git'),/Standard fare/,/For most repositories that is all you need/,/`second_root`/)&&has(abEnt('ab-f-library'),/The scrub is best effort/,/`library_credentials`/)&&
       has(abEnt('ab-f-restore'),/Nothing live is overwritten/,/--in-place/,/never deleted/)&&/^# oc\.sh backup status/.test((abCode('ab-files')[0]||[''])[0])&&/· OK$/.test((abCode('ab-files')[0]||['',''])[1]));
-    check('archiving: the delete guard: it refuses one command and kills nothing; what the agent reads in place of the command\'s output; what it refuses and where a delete is allowed; its blind spot, a delete inside a script, which is the tripwire\'s; the reviewer (Claude, never GPT; ALLOW once within the config\'s own 15 minutes, DENY held its 24 hours); both hooks; one switch, starting off on a new machine',
+    check('archiving: the delete guard: it refuses one command and kills nothing; what the agent reads in place of the command\'s output; what it refuses and where a delete is allowed; its blind spot, a delete inside a script, which is the tripwire\'s; the reviewer (Claude, never GPT; ALLOW once within the config\'s own 15 minutes, DENY held its 24 hours); both hooks; one switch that outranks the shipped enforcing default, with no restart needed',
       has(abSec('ab-guard').lead.join(' '),/the guard refuses that one command\. It kills nothing/,/we did not run it, here is why, here is what to do/)&&
       (()=>{const l=(abSec('ab-guard').items.find(i=>i.list)||{list:[[]]}).list[0];return has(l[1]||'',/^Refused by the delete guard: /,/Nothing in this command ran\./,/A reviewing agent is checking this exact command now/,/within 15 minutes and it will run once/,/Never rephrase a refused delete to get past the guard\.$/);})()&&
       abIds('ab-guard')==='ab-g-refuses ab-g-blind ab-g-reviewer ab-g-hooks ab-g-switch'&&
@@ -615,7 +618,7 @@
       abGuardConf.allow_window_minutes===15&&abGuardConf.deny_hold_hours===24&&abGuardConf.reviewer.every(r=>/^claude-/.test(r.model))&&
       has(abEnt('ab-g-reviewer'),/A Claude model, never GPT/,/run \*\*once\*\*, within 15 minutes/,/refused for 24 hours/,/leaves the command refused/,/`config\/delete-guard\.json`/)&&
       has(abEnt('ab-g-hooks'),/workers, Conductors and Managers alike/,/`plugins\/delete-guard\.ts`/,/never passed unread/)&&
-      (abAll.find(e=>e.id==='ab-g-switch')||{}).cmd==='oc.sh delete_guard mode off|shadow|enforce'&&has(abEnt('ab-g-switch'),/the switch starts `off`/,/a change needs no restart/));
+      (abAll.find(e=>e.id==='ab-g-switch')||{}).cmd==='oc.sh delete_guard mode off|shadow|enforce'&&has(abEnt('ab-g-switch'),/Nothing to install or activate/,/enforces from the first command/,/The live switch outranks that default/,/a change needs no restart/)&&abGuardConf.mode==='enforce');
     check('archiving: the sentinel tripwire: 28 sentinels, 17 in WSL and 11 on E:, each folder named; a trip in order (freeze, record, pause, name, interrupt, tell); frozen by exact process and not killed, killing only by choice afterwards; its speed as measured by the drill, never guessed, and no real trip yet; a system service in WSL and a sign-in task on Windows; resuming; mode off before you move a guarded folder yourself; its halt is not a Conductor\'s HALT',
       has(abSec('ab-tripwire').lead.join(' '),/\[\[sentinel\]\]/,/every agent's running tools are frozen at once/,/a delete inside a script, or one made from Windows/)&&
       has(JSON.stringify(abSec('ab-tripwire').cards),/17 in the WSL home/,/11 on the E: drive/,/Nothing is killed, and one command undoes it/,/Measured by its drill\. No real trip has happened yet/)&&
@@ -645,7 +648,7 @@
         t.rows.every(r=>r.length===4&&r.every(Boolean))&&row('Does the live conversation stay?').slice(1,3).join()==='Yes.,Yes.'&&/^\*\*No\.\*\*/.test(row('Does the live conversation stay?')[3])&&
         /:10 :25 :40 :55/.test(row('When')[1])&&/once the seal is 7 days old/.test(row('When')[3])&&/Never a Manager's, never one outside a program/.test(row('Which conversations')[3]);})()&&
       abIds('ab-sessions')==='ab-s-capture ab-s-full ab-s-trim ab-s-restore'&&abHist.trim_sealed_days===7&&abHist.sweep_every_hours===24&&
-      has(abEnt('ab-s-capture'),/It needs neither the App nor an agent/,/Not the usage database/,/It holds no conversation/,/120-character preview/,/oc\.sh uncaptured --backend all/,/`stale` past 45 minutes/)&&
+      has(abEnt('ab-s-capture'),/It needs neither the App nor an agent/,/Not the usage database/,/It holds no conversation/,/120-character preview/,/oc\.sh uncaptured --backend all/,/`capture_timer` reads `enabled`/,/`stale` past 45 minutes/)&&
       has(abEnt('ab-s-full'),/This is a backup, not archiving: the live conversations are not touched/)&&
       has(abEnt('ab-s-trim'),/sealed for 7 days/,/reads it back, and only then deletes the live copy/,/A Manager's own conversations/,/Only a ★ on the program does/,/means a skip, never a delete/,/`trim_sealed_days`/,/R1 to R7/)&&
       (abAll.find(e=>e.id==='ab-s-restore')||{}).cmd==='oc.sh history restore KEY'&&/compared, never overwritten/.test(abEnt('ab-s-restore'))&&
@@ -667,7 +670,7 @@
       abMarks('Today','ab-workflowy').length===1&&/The daily run is interim/.test(abMarks('Today','ab-workflowy')[0].note)&&/\[ap:X6ZCP8\]/.test(JSON.stringify(abSec('ab-workflowy').items.filter(i=>i.text))));
     check('archiving: its marks say what each note is (Yours: three, one in each place where the system stops; Today, each with what ends it; Not yet); then the aside: pages, commands (each saying whether it changes anything), where each number lives (each with its owner), code; it links into the Conductors and inbox tabs; its Glossary terms; never a receipt; checked names the tab and its commit',
       (()=>{const marks=abTab.sections.flatMap(s=>s.items.filter(i=>i.mark));return marks.every(i=>['Today','Not yet','Yours'].includes(i.mark)&&i.note)&&abMarks('Yours').length===3&&
-        abMarks('Today').length===4&&abMarks('Today').every(i=>/\*Ends when\*/.test(i.note))&&abMarks('Not yet').length===2;})()&&
+        abMarks('Today').length===3&&abMarks('Today').every(i=>/\*Ends when\*/.test(i.note))&&abMarks('Not yet').length===2;})()&&
       !entriesOf(abSec('ab-pages')).length&&abTables('ab-pages').length===2&&abSec('ab-pages').items.filter(i=>i.list).length===2&&
       (()=>{const [cmds,nums]=abTables('ab-pages');return cmds.columns.join('|')==='Command|What it does|Does it change anything?'&&cmds.rows.length>=12&&cmds.rows.every(r=>r.length===3&&/^`oc\.sh /.test(r[0])&&/^(No|Yes|It writes)/.test(r[2]))&&
         nums.columns.join('|')==='The number or setting|Its owner'&&nums.rows.length>=14&&nums.rows.every(r=>r.length===2&&/`[\w./-]+`|\[ap:[A-Z0-9]{6}\]|\{\{/.test(r[1]));})()&&
