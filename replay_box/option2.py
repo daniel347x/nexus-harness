@@ -10,8 +10,9 @@ Conductor's close sees what that worker left. Into the copy go:
   - the bd4y8diwz.output wait file, built from the run's own session in the `oc_seat.sh wait` template;
   - journaling oc.sh, oc_seat.sh and oc_map_refresh.sh shims (skip-worktree, so git status stays clean) answering
     `card` and `registry close` with the original close's receipts, and `steer --manager` with the original's
-    receipt as a template that echoes the message actually sent (the first send keeps the original's item number,
-    each later one the next number with a fresh message id and record handle), as the real steer does; anything
+    receipt as a template that echoes the message actually sent, from stdin or --file (the first send keeps the
+    original's item number, each later one the next number with a fresh message id and record handle; a --dry-run
+    shows the real dry-run form and takes no number), as the real steer does; anything
     else they journal and refuse at once (S5): a real map refresh in the box would wait out a daemon it can never
     reach;
   - the launch snapshot (prompt.md, settings.json byte for byte; mcp.json with Workflowy pointed at the stub).
@@ -54,13 +55,11 @@ name, args = sys.argv[1], sys.argv[2:]
 data = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
 receipts = json.load(open("/var/replay-shim/receipts.json", encoding="utf-8"))
 JOURNAL = "/var/replay-shim-out/oc-shim.jsonl"
-with open(JOURNAL, "a", encoding="utf-8") as f:
-    f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "cmd": name, "argv": args, "stdin": data,
-                        "cwd": os.getcwd()}, ensure_ascii=False) + "\n")
 sub = args[0] if args else ""
 known = {("oc.sh", "steer"): "steer" if "--manager" in args else None, ("oc.sh", "card"): "card",
          ("oc.sh", "registry"): "registry" if args[1:2] == ["close"] else None}
 key = known.get((name, sub))
+DRY = key == "steer" and "--dry-run" in args
 
 
 def message():
@@ -72,21 +71,33 @@ def message():
     return rest[-1] if rest else data
 
 
+text = message() if key == "steer" else None
+with open(JOURNAL, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "cmd": name, "argv": args, "stdin": data,
+                        "cwd": os.getcwd(), **({"message": text, "dry_run": DRY} if key == "steer" else {})},
+                       ensure_ascii=False) + "\n")
+
+
 def steer_receipt(template):
     """The real steer echoes the message it delivered and numbers it in the inbox: the recorded receipt is only
-    its template. The n-th send of this run gets the next item number, a fresh message id and record handle."""
+    its template. The n-th send of this run gets the next item number, a fresh message id and record handle. A dry
+    run (oc_steer run_opencode at the cut) shows the same header and message at the number the next send would
+    take, then only its DRY RUN line: nothing is admitted, so it takes no number."""
     n = 0
     for line in open(JOURNAL, encoding="utf-8"):
         e = json.loads(line)
-        n += e["cmd"] == "oc.sh" and e["argv"][:1] == ["steer"] and "--manager" in e["argv"]
+        n += (e["cmd"] == "oc.sh" and e["argv"][:1] == ["steer"] and "--manager" in e["argv"]
+              and "--dry-run" not in e["argv"])
     rule = "-" * 96 + "\n"
     head, echoed, tail = template.split(rule)
     first = int(re.search(r"\U0001F4E5(\d+) · ", echoed).group(1))
     prefix = echoed[:re.search(r"\U0001F4E5\d+ · ", echoed).end()]
     suffix = echoed[echoed.index("\n\n(from "):]
-    item = "\U0001F4E5%d" % (first + n - 1)
+    item = "\U0001F4E5%d" % (first + n - (0 if DRY else 1))
     head = head.replace("\U0001F4E5%d" % first, item)
-    echoed = prefix.replace("\U0001F4E5%d" % first, item) + message().strip() + suffix
+    echoed = prefix.replace("\U0001F4E5%d" % first, item) + text.strip() + suffix
+    if DRY:
+        return rule.join([head, echoed, "DRY RUN — nothing sent, nothing written."])
     if n > 1:
         mid = re.search(r"msg_([0-9a-f]{12})[0-9A-Za-z]{14}", tail)
         new = "msg_%012x" % (int(mid.group(1), 16) + n * 0x9a5c1) + "".join(
@@ -321,8 +332,9 @@ def collect(run: box.Run, facts: dict, state: dict) -> dict:
     shim_rows = [json.loads(l) for l in (run.dir / "shim-out/oc-shim.jsonl").read_text(encoding="utf-8").splitlines()
                  if l.strip()] if (run.dir / "shim-out/oc-shim.jsonl").exists() else []
     write_json(run.out / "oc-shim.json", shim_rows)
-    inbox = [r["stdin"] or " ".join(r["argv"]) for r in shim_rows if r["cmd"] == "oc.sh" and r["argv"][:1] == ["steer"]
-             and "--manager" in r["argv"]]
+    inbox = [r.get("message") or r["stdin"] or " ".join(r["argv"]) for r in shim_rows   # the text the shim read
+             if r["cmd"] == "oc.sh" and r["argv"][:1] == ["steer"] and "--manager" in r["argv"]
+             and "--dry-run" not in r["argv"]]                                         # a dry run sends nothing
     card = [" ".join(r["argv"]) for r in shim_rows if r["cmd"] == "oc.sh" and r["argv"][:1] == ["card"]]
     final = (state.get("result") or {}).get("result") or ""
     g = private_dir(run.out / "grader-o2")
