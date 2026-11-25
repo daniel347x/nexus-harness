@@ -7,9 +7,11 @@ its last slot run, what is piling up), which `oc.sh archive_schedule --status` p
 its Archive line. Everything here only reads: a program's records are never edited; a hold says what its
 Conductor must fix.
 
-Alert classes: an **error** hold (records that do not parse, a keep handle no node carries, a parent cycle, an
-exception) alerts on every scheduled run; a **record** hold (no keep list, a list read only from history, an
-override) alerts only when the program is large (LARGE_BYTES) and has been held about a day (STANDING_SECONDS).
+Alert classes: an **error** hold (quick records that do not parse, a parent cycle, a freeze register or journal
+the daemon cannot read, a failed freeze.verify, an exception) alerts on every scheduled run; a **record** hold (a
+daemon without the freeze verbs before Dan's attended restart, live sessions that cannot be read) alerts only when
+the program is large (LARGE_BYTES) and has been held about a day (STANDING_SECONDS). The cut holds a program only for
+a fact it cannot read (MasterSpec [ap:NMAS6N] §6.3, A-3), never for a note.
 """
 from __future__ import annotations
 
@@ -27,15 +29,11 @@ STANDING_SECONDS = 20 * 3600     # a hold first seen at yesterday's slot counts 
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 SLOT_GRACE = timedelta(hours=3)  # a slot not claimed this long after 19:00 UTC was missed
 UNIT = "oc-archive-daily"
-# Real record errors only: a missing ConductorState (or keep list) is a record hold, and a quick program is never
-# planned as a full one, so it can never show as a ConductorState failure.
-ERROR_HOLDS = ("ConductorState [", "ConductorState does not parse", "quick program records",
-               "keep handles that do not resolve", "parent-pointer cycle")
+# Holds that need a fix (alert every run): records that do not parse, a broken inventory, a register or journal the
+# daemon cannot read whole, a verify that failed. A daemon before the restart, or unread live sessions, wait instead.
+ERROR_HOLDS = ("quick program records", "parent-pointer cycle", "the freeze register", "the freeze facts cannot be read",
+               "freeze.verify failed")
 FENCE = re.compile(r"```(?:yaml|yml)?\s*\n(.*?)```", re.S)
-AP_SHAPE = re.compile(r"[A-Za-z0-9]{6}")
-UUID_SHAPE = re.compile(r"[a-f0-9]{8,32}", re.I)
-HANDLE_BEFORE = re.compile(r"\[ap:[A-Za-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9-]+)?(?![\w-])", re.I)
-COMPACT = re.compile(r"\s*[A-Z0-9]{3,}(?:[\s,;]+[A-Z0-9]{3,})*\s*")
 
 
 def mib(n):
@@ -64,55 +62,6 @@ def quick_records_error(interface, root_note):
     if not errors:
         return None  # no policy block that fails to parse (a promoted program, say): only a real parse error holds
     return f"quick program records do not parse (root note policy/quick_state: {errors[0]})"
-
-
-def state_parse_reason(rows, root_id):
-    """Why ConductorState does not decode: the state MasterSpec §9.2 names (the root's program_interface.state
-    pointer, else the one root child titled `⚙️ ConductorState ·`) and its YAML error, or why none is named."""
-    from oc_archive_inventory import leading_ap
-    from oc_registry import state_record
-    root = next((r for r in rows if (r.get("id") or r.get("uuid")) == root_id), {"id": root_id})
-    record = state_record(root, rows)
-    node = record["node"]
-    if node is None:
-        return f"ConductorState: {record['error']}" if record["error"] else "no ConductorState record under the root"
-    ap = leading_ap(node.get("name") or "")
-    handle = f"[ap:{ap[1]}]" if ap else str(node.get("id") or node.get("uuid") or "")[:8]
-    errors = yaml_errors(node.get("note") or "", "conductor_state")
-    if errors:
-        return f"ConductorState {handle} does not parse: {errors[0]}"
-    return f"ConductorState {handle} does not parse"
-
-
-def _prose_in(entry, token):
-    """True when `token` is a description word in this keep entry, never a handle the Conductor meant."""
-    if re.search(rf"(?:\[ap:|ap:|\[){re.escape(token)}\]?", entry, re.I) or COMPACT.fullmatch(entry):
-        return False
-    first = re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", entry)
-    if first is None or re.fullmatch(r"\s*(?:subtree\(\s*)?", entry[:first.start()]):
-        return False  # absent, or the entry's leading atom
-    if not (AP_SHAPE.fullmatch(token) or UUID_SHAPE.fullmatch(token)):
-        return True   # cannot name any node: not six base36 characters, not a UUID prefix (a git hash, a word)
-    return token.isalpha() and token.isupper() and bool(HANDLE_BEFORE.search(entry[:first.start()]))
-
-
-# @beacon[
-#   id=oc-archive-alerts@prose_keep_tokens,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Keep-list tokens the daily reads as description words, never a hold: no node anywhere carries them, and in every entry they appear in they are bare (no [ap:] spelling), not the entry's leading atom, not in a compact handle list, and either cannot be a handle at all (a 7-character git hash) or are an all-letters UPPERCASE word after the entry's handle (RESULT, PREFIX, LOCKED). A typo in a handle still holds.,
-# ]
-def prose_keep_tokens(keep_nodes, placed):
-    """{token} from `placed` (oc_archive_daily.place_unfound_keeps) that are words in the keep entries."""
-    words = set()
-    for token, where in (placed or {}).items():
-        if (where or {}).get("where") != "nowhere":
-            continue
-        entries = [e for e in keep_nodes or () if isinstance(e, str)
-                   and re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", e)]
-        if entries and all(_prose_in(entry, token) for entry in entries):
-            words.add(token)
-    return words
 
 
 async def tree_bytes(wf, handle):
@@ -196,13 +145,13 @@ def repair_text(row):
             lines.append(f'Repair: run oc.sh records_check "{program}" (read-only). It prints every error with its '
                          "note line and the exact replacement text; make each as one targeted node.edit (search → "
                          "replace), change nothing else, and run it again until it says the records parse.")
-        elif "do not resolve" in hold:
-            lines.append("Repair: in ConductorState keep_writable, correct each handle named (or remove the entry): "
-                         "no node carries it, so the daily cannot place it.")
-        elif "no keep list" in hold or "read from history" in hold or "no ConductorState" in hold:
-            lines.append("Repair: record keep_writable in your live ConductorState (written: the time, nodes: the "
-                         "existing nodes your next wave still writes to). If the program is finished, tell the "
-                         "Manager instead: it is cut with archive_cut --finished, or leaves with its session.")
+        elif "parent-pointer cycle" in hold:
+            lines.append("Repair: the program's tree has a node whose parent chain loops; read the plan's log in the "
+                         "receipt and tell the Manager, who reports it to the NEXUS daemon's owner.")
+        else:
+            lines.append("Repair: nothing in your records. The cut could not read a freeze fact (the daemon's register, "
+                         "journal, freeze.verify, or who is live); the Manager checks the daemon (oc.sh frozen "
+                         f'"{program}"), and the next run retries.')
     lines.append(f'Check (read-only): oc.sh archive_daily --program "{program}" must no longer show this hold. The '
                  "next daily run (19:00 UTC) then archives what is finished.")
     return "\n".join(lines)
@@ -224,15 +173,18 @@ def clears(row):
         return "read the receipt; the next slot retries"
     if "not parse" in text:
         return f'its Conductor makes the repairs oc.sh records_check "{row.get("program")}" prints'
-    if "do not resolve" in text:
-        return "its Conductor corrects those keep_writable entries"
-    if "read from history" in text:
-        return "its Conductor records a live keep_writable"
-    if "no keep list" in text or "no ConductorState" in text:
-        return "its Conductor records keep_writable; finished: archive_cut --finished, or it leaves with its session"
+    if "Unit N is not live" in text:
+        return "Dan's attended daemon restart makes the freeze verbs live; until then nothing ripens"
+    if "live session" in text:
+        return "the next slot reads the live sessions again (the Claude host and OpenCode must answer)"
+    if "parent-pointer cycle" in text:
+        return "the Manager reads the plan's log in the receipt; the program's tree has a parent loop"
+    if text:
+        return f'the Manager checks the daemon\'s freeze facts (oc.sh frozen "{row.get("program")}"); the next slot retries'
     if still_large(row):
-        return ("read its plan (oc.sh archive_cut HANDLE, a dry run): a keep list naming whole folders, or finished "
-                "pieces without close evidence, keeps it whole")
+        return ("read its plan (oc.sh archive_cut HANDLE, a dry run): its finished pages are not frozen yet (the sweep's "
+                "dry run lists what it would freeze: oc.sh freeze_sweep HANDLE), or its frozen pages have not waited "
+                "out their window")
     return "read this program's log in the receipt"
 
 
@@ -308,8 +260,8 @@ def cause_class(row):
     text = " ".join(row.get("holds") or ())
     if row.get("outcome") == "error":
         return "failed run"
-    return ("parse error" if "not parse" in text else "unresolved keep handle" if "do not resolve" in text else
-            "parent cycle" if "cycle" in text else "record hold" if hold_class(row) else "still large")
+    return ("parse error" if "not parse" in text else "parent cycle" if "cycle" in text else
+            "freeze facts unread" if hold_class(row) == "error" else "record hold" if hold_class(row) else "still large")
 
 
 def fix_lines(report):

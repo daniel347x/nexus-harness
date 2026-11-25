@@ -626,3 +626,59 @@ def test_new_root_after_the_moves_stops_before_install(env):
     env.wf.on_archive_export = appear
     assert apply_after_dry_run(env) == 1
     assert "did not show" in receipt(env, dry=False)["stop"] and files(env) == []
+
+
+# ----------------------------------------------------------------------------- §4.8: a block holding a frozen root
+
+def freeze_verbs(env, *, answer="equal", known=True):
+    original = env.wf.call
+
+    async def call(family, verb, params):
+        if verb == "freeze.verify":
+            env.wf.calls.append((family, verb, params))
+            if not known:
+                return json.dumps({"success": False, "operation": None,
+                                   "error": {"code": "unknown_operation", "message": "Unknown node operation"}})
+            return json.dumps({"success": True, "results": [{"handle": h, "root": h, "answer": answer}
+                                                            for h in params["handles"]]})
+        return await original(family, verb, params)
+    env.wf.call = call
+
+
+def test_a_block_without_a_frozen_root_is_deleted_exactly_as_before(env):
+    assert apply_after_dry_run(env) == 0
+    assert [p for _, v, p in env.wf.calls if v == "delete"] == [{"node_handle": "block"}]
+    assert "freeze.verify" not in env.wf.ops()
+
+
+def test_a_block_holding_a_frozen_root_is_verified_then_deleted_naming_its_export(env):
+    env.wf.nodes["donework"]["name"] += " #frozen"
+    freeze_verbs(env)
+    assert apply_after_dry_run(env) == 0
+    ops = env.wf.ops()
+    assert ops.index("cache.refresh") < ops.index("freeze.verify") < ops.index("delete")
+    assert [p for _, v, p in env.wf.calls if v == "freeze.verify"] == [{"handles": ["donework"]}]
+    deletes = [p for _, v, p in env.wf.calls if v == "delete"]
+    assert deletes == [{"node_handle": "block", "verified_export": "E:\\library\\workflowy\\manager-sessions-300-301.json"}]
+    assert "block" in env.wf.gone and receipt(env, dry=False)["archive"]["frozen_roots"] == 1
+
+
+@pytest.mark.parametrize("answer, known", [("changed", True), ("unknown", True), (None, False)])
+def test_a_frozen_root_that_does_not_verify_equal_stops_with_nothing_deleted(env, answer, known):
+    env.wf.nodes["donework"]["name"] += " #frozen"
+    freeze_verbs(env, answer=answer, known=known)
+    assert apply_after_dry_run(env) == 1
+    assert "delete" not in env.wf.ops() and "block" in env.wf.nodes and files(env) == []
+    stop = receipt(env, dry=False)["stop"]
+    assert "nothing deleted" in stop and ("the daemon has no node.freeze.verify yet" in stop) == (not known)
+
+
+def test_a_daemon_refusing_verified_export_stops_keeps_the_file_and_never_retries_without_it(env):
+    env.wf.nodes["donework"]["name"] += " #frozen"
+    freeze_verbs(env)
+    env.wf.delete_reply = {"success": False, "error": {"code": "forbidden_parameter", "message": "verified_export"}}
+    assert apply_after_dry_run(env) == 1
+    assert [p.get("verified_export") is not None for _, v, p in env.wf.calls if v == "delete"] == [True]
+    report = receipt(env, dry=False)
+    assert report["archive"]["outcome"] == "exported_not_deleted" and "does not know node.delete verified_export" in report["stop"]
+    assert files(env) == ["manager-sessions-300-301.json"] and "block" in env.wf.nodes

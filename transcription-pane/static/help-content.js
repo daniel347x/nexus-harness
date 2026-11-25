@@ -5727,7 +5727,7 @@ window.opcHelpContent = {
               ['Refusing a dangerous delete', '**The delete guard**', 'A check on every agent\'s shell command, before it runs. {{ab-guard|The delete guard}}'],
               ['Freezing everything when a guarded folder starts to go', '**The tripwire**', 'Two watchers, always on. One command undoes it. {{ab-tripwire|The sentinel tripwire}}'],
               ['Removing a sealed program\'s old conversations', '**The Manager App**', 'Its daily sweep, a week after the seal. {{ab-sessions/ab-s-trim|Trimming}}'],
-              ['Moving finished records out of Workflowy', '**A timer**', '`oc.sh archive_daily --apply`, once a day. {{ab-workflowy|Workflowy}}'],
+              ['Moving finished records out of Workflowy', '**A timer**', '`oc.sh archive_daily --apply`, once a day; halted today until Dan turns it back on. {{ab-workflowy|Workflowy}}'],
               ['Fixing what stops a program from archiving', '**The Manager**', 'Under your standing ruling. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
               ['Recovering after a trip', '**The Manager**, through a worker', 'Under your standing ruling; or it keeps everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
               ['Sealing a program', '**You**', 'A done quick program seals itself after two quiet days. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
@@ -5897,7 +5897,7 @@ window.opcHelpContent = {
               ['**Every 6 hours**: 00:20, 06:20, 12:20, 18:20', '`oc.sh backup run --tier 6h`', 'The usage database and the Claude host\'s database.', '`wsl-backup-6h.timer`'],
               ['**Every day**, 04:30', '`oc.sh usage_db backup`', 'The usage database\'s own copy, into the Manager Library.', '`usage-db-backup.timer`, a user timer'],
               ['**Every day**, 05:15', '`oc.sh backup run --tier daily --library`', 'The daily base, then Git, then the Library set.', '`wsl-backup-daily.timer`'],
-              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: cut, export, delete. It runs `oc.sh archive_daily --apply`.', '`oc-archive-daily.timer`'],
+              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: sweep, cut, export, delete. It runs `oc.sh archive_daily --apply`; halted today until Dan turns it back on.', '`oc-archive-daily.timer`'],
               ['**Every day**, while the App runs', '`oc.sh history sweep`', 'The month\'s image in the Library, then trimming.', 'None: the Manager App starts it'],
               ['**Every week**, Sunday 05:45', '`oc.sh backup verify`', 'Proves that every kind of copy reads back.', '`wsl-backup-weekly.timer`'],
               ['**Always on**', 'The tripwire\'s watcher', 'Watches the 17 sentinels in the WSL home.', '`oc-tripwire.service`'],
@@ -6640,16 +6640,20 @@ window.opcHelpContent = {
           {group: 'Stage 1 · The cut', cat: 'ab-archive'},
           {
             id: 'ab-y-cut', cat: 'ab-archive', name: 'The cut', cmd: 'oc.sh archive_cut "[ap:PROG]"',
-            in: 'The finished pieces of a running program are moved, whole, into a new Dock beside it. The program does not move.',
-            lives: 'A new [[earlier-record Dock]], `‹program› · earlier record, cut at -NNN`, is created next to the program\'s root, and each finished subtree is moved into it. A move keeps every handle.',
-            back: '**Every day**, in the daily run, by a script. By hand, for one program.',
+            in: 'A program\'s frozen pages, once they have finished their wait, are moved whole into a new Dock beside it. The program does not move.',
+            lives: 'A new [[earlier-record Dock]], `‹program› · earlier record, cut at -NNN`, is created next to the program\'s root, and each ripe frozen subtree is moved into it. A move keeps every handle.',
+            back: '**By hand**, at a wave boundary. The daily run would do the same, once Dan turns it back on.',
             brief: [
+              {title: 'What may move', lines: [
+                'Only a **frozen** page: marked `#frozen`, or held frozen by the daemon, with no frozen page between it and the program root. It must have waited two complete work days after its freeze day (by default), or have a recorded release whose grace has passed with no work write since; the daemon must still verify it unchanged; and it must hold no pinned page and no page a live session still writes.',
+                'A page is frozen because it is finished. The **freeze sweep** (`oc.sh freeze_sweep`) is what freezes finished pages from the program\'s own records: the cut never decides that something is finished.',
+              ]},
               {title: 'Which way it goes', lines: [
-                '**The finished material moves out. The live program stays in place,** under the same root, the same handle and the same registry.',
+                '**The frozen material moves out. The live program stays in place,** under the same root, the same handle and the same registry.',
                 'Carrying live work forward into the current Manager Session is a different command, for old Manager Sessions: {{ab-workflowy/ab-y-carry|Old Manager Sessions}}.',
               ]},
               {title: 'Checked again at the last moment', lines: [
-                'Just before each move, the script reads the program\'s current state again. A piece that has come back into use stays where it is.',
+                'Just before each move, the script asks the daemon\'s freeze facts again. A page no longer frozen, contested, changed, pinned, or still written by a live session stays where it is.',
               ]},
               {title: 'Only a running full program', lines: [
                 'A [[quick program]] is never cut. When it is done, it is archived whole: {{ab-workflowy/ab-y-sealed|A sealed program, whole}}.',
@@ -6658,7 +6662,7 @@ window.opcHelpContent = {
             fields: [
               ['Nothing has left yet', 'After the cut everything is still in Workflowy, readable and writable. The cut only moves.'],
               ['By hand', '`oc.sh archive_cut "[ap:PROG]"` is a dry run: it prints what would move, what stays, and why. `--apply` moves.'],
-              ['Where it is written', 'Archiving a live program [ap:6DVSJP]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `plan_cut` and `apply_cut` in `scripts/oc_archive_cut.py`.'],
+              ['Where it is written', 'Archiving a live program [ap:6DVSJP]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `ripeness`, `plan_cut` and `apply_cut` in `scripts/oc_archive_cut.py`.'],
             ],
           },
           {
@@ -6725,22 +6729,23 @@ window.opcHelpContent = {
           ]},
           {
             id: 'ab-y-daily', cat: 'ab-clock', name: 'The daily archive', cmd: 'oc.sh archive_daily --apply',
-            in: 'One run wraps the cut, the export and the delete. A piece cut today is normally exported and deleted in the same run.',
-            lives: 'At 19:00 UTC it plans every running full program and cuts each clean plan. It seals the quick programs that are done and quiet. Then it exports and deletes every pending cut and every sealed program, in one batch.',
-            back: '**Every day**, by a system timer. No Manager has to check in.',
+            in: 'One run would wrap the sweep, the cut, the export and the delete. Today the daily archive stays halted until Dan turns it back on.',
+            lives: 'When it runs, at 19:00 UTC: for each running full program, the freeze sweep first (a dry run unless `--sweep-apply`), then the cut\'s plan, and it cuts when the plan is not held and at least 1 MiB has ripened. It seals the quick programs that are done and quiet. Then it exports and deletes every pending cut and every sealed program, in one batch, checking each frozen page after its one cache refresh.',
+            back: '**Every day**, by a system timer, once Dan turns it back on. No Manager has to check in.',
             brief: [
-              {title: 'When a plan is clean', lines: [
-                'The program\'s state record can be read. It carries its own, current keep list. Every handle on that list leads somewhere. And at least 1 MiB would move. Anything else is held, or left for another day.',
+              {title: 'When a program is cut', lines: [
+                'Every freeze fact reads: the daemon\'s register, the journal of work days, `freeze.verify` and who is live. At least 1 MiB of frozen pages has ripened. Anything else is held, or listed with its frozen pages still waiting and why.',
               ]},
               {title: 'What it never does', lines: [
-                'It never overrides a keep list. It never moves a program\'s root. And it never deletes anything without a verified copy.',
+                'It never freezes anything unless `--sweep-apply` is given: `--apply` alone never does. It never moves a program\'s root. And it never deletes a frozen page without a verified copy and the daemon\'s confirmation that the page is unchanged.',
               ]},
               {title: 'A cut made by hand', lines: [
                 'It waits for the next daily run, or for `oc.sh archive_daily --export-only --apply`.',
               ]},
             ],
             fields: [
-              ['Without `--apply`', 'A dry run: it shows the cuts, the seals and the archives it would make, and writes nothing in Workflowy.'],
+              ['Each line says', 'What moved or would, the frozen pages still waiting and why, and what the sweep found quiet and not frozen.'],
+              ['Without `--apply`', 'A dry run: it shows the sweeps, the cuts, the seals and the archives it would make, and writes nothing in Workflowy.'],
               ['Is it working?', '`oc.sh archive_schedule --status`: the timer, the last run, and what is being held.'],
               ['Its records', 'One report a run, and a ledger of every cut, export and delete, in the companion\'s state folder: `archive/daily/` and `archive/cuts.jsonl`.'],
               ['Where it is written', '[ap:8Z49BK], *Archiving a live program*; the Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry. Code: `scripts/oc_archive_daily.py`; the timer starts it through `scripts/oc_archive_schedule.py`.'],
@@ -6775,11 +6780,12 @@ window.opcHelpContent = {
           {
             id: 'ab-y-carry', cat: 'ab-archive', name: 'Old Manager Sessions', cmd: 'oc.sh carry_forward --from … --to …',
             in: 'A block of old Manager Sessions is archived in one go. What is still live moves forward first, and the rest goes to one file.',
-            lives: 'Live or uncertain work moves into the current session\'s Dock, handles unchanged. Everything else, finished programs included, is exported to one file, `manager-sessions-NNN-MMM.json`, verified twice, then deleted.',
+            lives: 'Live or uncertain work moves into the current session\'s Dock, handles unchanged. Everything else, finished programs included, is exported to one file, `manager-sessions-NNN-MMM.json`, verified twice, then deleted. A block holding a frozen page is deleted only after the daemon confirms that page is unchanged, naming its verified file.',
             back: '**The Manager**, by hand, when a block is ready. It is on no timer.',
             fields: [
               ['This is the one that carries forward', 'Here, and only here, the live work moves, and the finished work stays behind to be archived.'],
               ['Always a dry run first', 'Without `--apply` it prints the plan and writes nothing. `--apply` needs that dry run from the last 24 hours, and stops if the plan has changed.'],
+              ['A frozen page inside', 'The block is deleted only after the daemon\'s `freeze.verify` answers equal for it, naming its verified file. A daemon that does not know that check deletes nothing: the file is kept, and the run stops with that reason.'],
               ['It keeps off the daily run', 'Never within an hour before 19:00 UTC, nor while the daily run works.'],
               ['Where it is written', 'The Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry; [ap:8AWIWO]. Code: `scripts/oc_carry_forward.py`.'],
             ],
@@ -6828,7 +6834,7 @@ window.opcHelpContent = {
               ['`oc.sh uncaptured --backend all`', 'The conversations History does not hold yet.', 'No'],
               ['`oc.sh history restore KEY`', 'Makes one trimmed conversation live again.', 'Yes'],
               ['`oc.sh archive_schedule --status`', 'The daily archive: its timer, its last run, what is held.', 'No'],
-              ['`oc.sh archive_daily` · `oc.sh archive_cut "[ap:PROG]"`', 'What the daily run, or one cut, would do.', 'No: both are dry runs without `--apply`'],
+              ['`oc.sh archive_daily` · `oc.sh archive_cut "[ap:PROG]"`', 'What the daily run (halted today), or one cut, would do.', 'No: both are dry runs without `--apply`'],
               ['`oc.sh records_check "[ap:PROG]"`', 'Every record of a program that does not parse, with its exact repair.', 'No'],
               ['`oc.sh carry_forward --from … --to …`', 'The plan for archiving a block of old Manager Sessions.', 'No: a dry run without `--apply`'],
             ],
@@ -6863,8 +6869,8 @@ window.opcHelpContent = {
             ['`scripts/claude_headless/delete_guard.py` · `delete_guard_shell.py` · `delete_guard_review.py`', 'The delete guard: the rules, the shell reader, the reviewer. `plugins/delete-guard.ts` is its OpenCode side; `scripts/oc_delete_guard.py` is `oc.sh delete_guard`.'],
             ['`scripts/oc_history.py` · `config/session-history.json`', 'History: `capture` (the 15-minute copy), `sweep` (the daily run), `trim_plan`, `write_originals` and `prune` (trimming), `export_archive` (the monthly image).'],
             ['`scripts/oc_uncaptured.py` · `scripts/oc_usage_db.py`', 'What History lacks; the usage database, its timers and its own copy.'],
-            ['`scripts/oc_archive_daily.py` · `scripts/oc_archive_schedule.py` · `scripts/oc_archive_alerts.py`', 'The daily archive: `one_program`, `plan_holds`, `export_pending`; its timer, its slot and its notice; which holds are worth a message.'],
-            ['`scripts/oc_archive_cut.py` · `scripts/oc_archive_sealed.py`', 'The cut: `plan_cut`, `apply_cut`, `archive_target`. Sealed programs, whole: `archive_batch`, `self_seal`, `stage`, `commit_staged`.'],
+            ['`scripts/oc_archive_daily.py` · `scripts/oc_archive_schedule.py` · `scripts/oc_archive_alerts.py`', 'The daily archive: `run_sweep`, `one_program`, `plan_holds`, `export_pending`; its timer, its slot and its notice; which holds are worth a message.'],
+            ['`scripts/oc_archive_cut.py` · `scripts/oc_archive_sealed.py`', 'The cut: `ripeness`, `plan_cut`, `apply_cut`, `read_move_evidence`, `archive_target`. Sealed programs, whole: `archive_batch`, `self_seal`, `stage`, `commit_staged`.'],
             ['`scripts/oc_carry_forward.py` · `scripts/oc_records_check.py`', 'Old Manager Sessions; and every record of a program that does not parse.'],
             ['`transcription-pane/static/backup-warning.js`', 'The App\'s amber 💾 box.'],
           ]},

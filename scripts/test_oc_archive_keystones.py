@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import oc_archive_cut as A
-from test_oc_archive_gc import Files, ReadAborted, prepare, invoke
-from test_oc_archive_narrow import Fake, IDS
+from test_oc_archive_gc import Files, Fake, IDS, ReadAborted, invoke
 
 
 @pytest.fixture(autouse=True)
@@ -59,12 +58,9 @@ def keystone_warnings(capsys):
     return [line for line in capsys.readouterr().out.splitlines() if line.startswith("WARN:") and "keystone" in line]
 
 
-@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
-def test_new_identical_keystones_are_removed_by_the_one_owner_in_every_reader(mode, tmp_path):
+def test_new_identical_keystones_are_removed_by_the_one_owner_in_every_reader(tmp_path):
     wf = MissingKey(tmp_path)
-    async def run():
-        await invoke(wf, mode, await prepare(wf, mode))
-    asyncio.run(run())
+    asyncio.run(invoke(wf))
     assert wf.backup_files and all(not p.exists() for p in wf.backup_files)
     assert not list(A.SCRY_DIR.iterdir())
 

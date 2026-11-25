@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Plan a live program's earlier-record cut; --apply moves it, never exports/deletes it."""
+"""Plan a live program's earlier-record cut (MasterSpec [ap:NMAS6N] §6); --apply moves it, never exports/deletes it.
+
+A page leaves only when it is frozen and nothing has tried to write it through the whole window (A-1). The cut
+reads the mark on the page, the freeze register, the journal's work days, pins, releases, the host's live sessions
+and the inventory's own facts (ids, parents, bytes); it reads no ConductorState, keep list, scope, title or gate
+record (A-2). A candidate is a frozen root with no frozen ancestor beneath the program root; it is ripe when the
+register holds it frozen and uncontested with its mark on the page, it has waited out W work days (or its program is
+released and the grace has passed), freeze.verify answers equal, and its subtree holds no pin and no live session's
+socket (§6.2). Anything else stays, with its reason. A program whose facts cannot be read is held (A-3).
+"""
 from __future__ import annotations
 
 import argparse
@@ -20,19 +29,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from zoneinfo import ZoneInfo
 
+import oc_freeze
 import oc_history_settings
-from oc_view import Workflowy, extract_yaml_block
-from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, decode_record,
-                                  handle_tokens, inventory_row, parent_cycles, scope_entry_handles, structured_scope,
-                                  subtree_ids, target_field)
+from oc_view import Workflowy
+from oc_archive_inventory import decode_record, inventory_row, parent_cycles, subtree_ids
 from oc_archive_inventory import inventory_from_snapshot
-from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
+from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, inventory_from_scry
 from oc_archive_inventory import WORKING, title
-from oc_archive_inventory import unix_time as timestamp
-from oc_registry import ARCHIVE_KEY, POINTER, read_registry, registry_in_inventory, state_record
-from oc_freeze import fixture_marks, is_working_notes
-from oc_freeze_sweep import close_evidence
+from oc_registry import read_registry, registry_in_inventory
+from oc_freeze import is_working_notes
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 
@@ -265,380 +272,10 @@ def with_scry_artifacts(function):
     return wrapped
 
 
-FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
 EARLIER_WORKING = WORKING + " · earlier"
-# Write-once records closed by their own tag family at their own record time, at any
-# depth (C-6 §6.5 kind 4 and its proposed siblings). Keeps, writers and scopes still win.
-TAG_CLOSURES = (("prog-steer", "exchange_record"), ("prog-closed", "declared_closed"))
-NAVIGATOR_STEER_RE = re.compile(r"^Steer:\s*(?:no|review_audit|ask_human)\b", re.I)
-FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
-STRIP_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n.*?\1", re.S)
-
-
-def handles(value):
-    """Normalize only handle-valued fields; ordinary prose is not a keep-list."""
-    return handle_tokens(value)
-
-
-def resolved_in_flight(row):
-    """LG2: only Boolean true or the initial word in the status FIELD resolves."""
-    return isinstance(row, dict) and (row.get("resolved") is True or
-        isinstance(row.get("status"), str) and re.match(r"^resolved\b", row["status"], re.I) is not None)
-
-
-def selected_scopes(state):
-    numbered = [(int(m[1]), k) for k in state if (m := re.fullmatch(r"active_scopes_(\d+)", str(k)))]
-    key = max(numbered)[1] if numbered else "active_scopes" if "active_scopes" in state else None
-    value = state.get(key) if key else None
-    return key, value, [value] if isinstance(value, str) else value if isinstance(value, list) else None
-
-
-def strip_fences(note):
-    """Preserve legacy unanchored backtick stripping and extend it to tildes.
-
-    Own-record parsing classifies genuine YAML fences before using this one
-    stripper for its bare fallback, including indented genuine YAML fences.
-    """
-    return STRIP_FENCE_RE.sub("", note or "")
-
-
-def completed_result(note):
-    """A real Result section; legacy indented/inline fence stripping stays intact."""
-    prose = strip_fences(note)
-    sections = list(re.finditer(r"^##[ \t]+(Result|PARTIAL)\b", prose, re.M | re.I))
-    return bool(sections and sections[-1][1].lower() == "result")
-
-
-def record_time(row):
-    return row.get("modified_at") if row.get("modified_at") is not None else row.get("created_at")
-
-
-def own_record(note, key):
-    """Read an own record; genuine YAML fences (also indented) still count."""
-    if not isinstance(note,str) or key not in note:
-        return None
-    fences = list(FENCE_RE.finditer(note))
-    found = False
-    for fence in fences:
-        if fence[2].strip().lower() not in ("","yaml","yml"):
-            continue
-        if not re.search(rf"^\s*{re.escape(key)}\s*:",fence[3],re.M):
-            continue
-        found = True
-        prefix = note[:fence.start()].rstrip().splitlines()
-        previous = prefix[-1].strip() if prefix else ""
-        if re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",previous,re.I):
-            continue
-        record = decode_record("```yaml\n"+fence[3]+"```",key)
-        if record is not None:
-            return record
-    if found:
-        return None
-    # Shared reader handles genuinely bare record blocks. Blockquote prefixes
-    # are not removed: they must never promote a quoted key into authority.
-    bare_note = strip_fences(note)
-    bare = re.search(rf"^{re.escape(key)}\s*:",bare_note,re.M)
-    if bare:
-        prefix = bare_note[:bare.start()].rstrip().splitlines()
-        if prefix and re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",prefix[-1].strip(),re.I):
-            return None
-    return decode_record(bare_note,key)
-
-
-def navigator_finished(note):
-    """The Navigator manual's finished socket: a `For the human →` pointer, its `Steer:` line last."""
-    lines = [line.strip() for line in strip_fences(note).splitlines() if line.strip()]
-    return bool(lines and NAVIGATOR_STEER_RE.match(lines[-1]) and
-                any(line.startswith("For the human →") for line in lines))
-
-
-# @beacon[
-#   id=oc-archive-cut@plan_cut,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; the Conductor registry archive stays writable and its full rows preserve newest Briefs and cut numbering. Unresolved tokens retain their existing diagnostics; per-run keep overrides stay explicit and reported.,
-# ]
-def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep=False):
-    """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
-
-    narrow (one explicit run, --narrow-keep): a node the keep list names is kept as
-    placement, not as its whole subtree; each handle must name exactly one program
-    node that the list names. empty_keep (--empty-keep): see decode_cut_state. Both
-    are returned in keep_overrides/keep_source for the printout and the receipts.
-
-    Multi-handle entries resolve or diagnose every identifier-shaped target,
-    including mnemonic continuations and explicit subtree wrappers. There is
-    no global written-date retention and no title-based scope closure. With
-    missing note/state evidence the affected candidate is retained and reported.
-    --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
-    Fixture reasons/extents are shared unchanged with the current-ancestry recheck.
-    Scope roles are also shared: unresolved tokens never select the primary;
-    newly recognized primaries stay terminal and never soften another old keep.
-    A non-Dock primary ancestor needs the same candidate-local FINAL proof as
-    read_move_evidence; enclosing a different anchor alone cannot authorize a move.
-    """
-    root = inventory_row(root)
-    all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
-    interface = registry_in_inventory(interface, all_rows)
-    index = HandleIndex([*all_rows, root])
-    root_id = root["id"]
-    program = {r["id"]: r for r in all_rows if r.get("in_program", True)}
-    program[root_id] = root
-    children = defaultdict(list)
-    for identifier, row in program.items():
-        if identifier != root_id:
-            children[row.get("parent_id")].append(identifier)
-    for identifiers in children.values():
-        identifiers.sort(key=lambda i: program[i]["order"])
-    reachable = list(subtree_ids(root_id, children))
-    program = {i: program[i] for i in reachable}
-    members = {i: set(subtree_ids(i, children)) for i in program}
-    decoded = decode_cut_state(state, list(index.rows.values()), finished=finished, empty_keep=empty_keep)
-    state, keep = decoded["state"], decoded["keep"]
-    warnings = decoded["warnings"][:]
-    warnings.extend("parent_pointer_cycle: " + " -> ".join(c) for c in parent_cycles(list(program.values())))
-    closures, finals = close_evidence(list(program.values()), index, members,root_id=root_id, warnings=warnings)
-    working_notes = [i for i in children.get(root_id, []) if is_working_notes(program[i], root_id)]
-    if len(working_notes) > 1:
-        warnings.append("working_notes_duplicate: " + ", ".join(label(program[i]) for i in working_notes))
-    narrowed = {}
-    for handle in narrow:
-        ids = [i for i in index.candidates(handle) if i in program]
-        if len(ids) != 1:
-            raise ValueError(f"--narrow-keep {handle}: " + ("ambiguous" if ids else "not a node of this program"))
-        narrowed[ids[0]] = handle
-    marks, tokens_read = defaultdict(list), []
-
-    def ancestors(identifier):
-        seen = set()
-        current = program.get(identifier, {}).get("parent_id")
-        while current in program and current not in seen:
-            seen.add(current)
-            yield current
-            current = program[current].get("parent_id")
-
-    def mark(identifier, reason, extent="subtree", source=None):
-        if identifier not in program:
-            return
-        source = source or identifier
-        targets = members[identifier] if extent == "subtree" else {identifier}
-        for target in targets:
-            entry = {"reason": reason, "extent": extent, "source": source}
-            if entry not in marks[target]:
-                marks[target].append(entry)
-        for ancestor in ancestors(identifier):
-            entry = {"reason": "connective_path", "extent": "connective", "source": identifier}
-            if entry not in marks[ancestor]:
-                marks[ancestor].append(entry)
-
-    def resolve_targets(value, context):
-        tokens = list(dict.fromkeys(handle_tokens(value, index.ap)))
-        if not tokens:
-            warnings.append(f"{context}: no handle in entry {value!r}")
-        result = []
-        for token in tokens:
-            resolved = index.resolve(token, warnings, context)
-            candidates = [resolved["id"]] if resolved else index.candidates(token)
-            tokens_read.append({"field": context, "token": token, "ids": candidates[:], "ambiguous": len(candidates) > 1})
-            result.extend(candidates)
-        return list(dict.fromkeys(result))
-
-    def hard_targets(value, reason):
-        for identifier in resolve_targets(value, reason):
-            mark(identifier, reason)
-
-    mark(root_id, "program_root", "connective")
-    if keep is None:
-        mark(root_id, "keep_writable_unavailable")
-    keep_targets, overrides = {}, []
-    for value in (keep or {}).get("nodes", []):
-        for identifier in resolve_targets(value, "keep_writable"):
-            keep_targets.setdefault(identifier, []).append(value)
-            if identifier in narrowed:
-                mark(identifier, "keep_writable_narrowed", "connective")
-            else:
-                mark(identifier, "keep_writable")
-    for identifier, handle in narrowed.items():
-        if identifier not in keep_targets:
-            raise ValueError(f"--narrow-keep {handle}: the keep list does not name {label(program[identifier])}")
-        overrides.append({"override": "--narrow-keep", "handle": handle, "id": identifier, "label": label(program[identifier]),
-                          "entries": keep_targets[identifier], "keep_source": decoded["keep_source"]})
-    if decoded["keep_source"] == "--empty-keep":
-        overrides.append({"override": "--empty-keep", "keep_source": "--empty-keep"})
-
-    def finished_pieces(identifier):
-        """Maximal closed descendants under a keep target: what that keep alone holds back."""
-        found, stack = [], list(children.get(identifier, []))
-        while stack:
-            current = stack.pop()
-            if (closures.get(current) or {}).get("close_at") is not None:
-                found.append(current)
-            else:
-                stack.extend(children.get(current, []))
-        return found
-
-    for identifier in keep_targets:
-        if identifier in narrowed or identifier not in program:
-            continue
-        row = program[identifier]
-        kind = ("the program root" if identifier == root_id else "Working notes" if is_working_notes(row, root_id)
-                else "Doctrine pointers" if title(row).startswith("📚 Doctrine pointers") else "a Dock" if row.get("is_dock") else None)
-        pieces = finished_pieces(identifier)
-        if kind in ("the program root", "Working notes") or pieces and (kind or len(pieces) >= 2):
-            size = sum(program[i]["self_bytes"] for p in pieces for i in members[p])
-            warnings.append(f"keep_writable_names_folder: {label(row)} ({kind or 'a folder'}) keeps {len(pieces)} finished "
-                            f"pieces ({size_text(size)}) beneath it whole; name living pages one by one, or narrow it "
-                            f"for one run with --narrow-keep {identifier[:8]}")
-    seed = interface.get("seed") or {}
-    sessions = interface.get("sessions") or []
-    newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
-    for value, reason in ((state.get("stage_configuration"), "fixture"), (seed.get("stage_configuration"), "fixture"),
-                          (interface.get(POINTER), "registry_fixture"), (seed.get("skyview"), "SkyView"),
-                          (seed.get("master_spec"), "MasterSpec"), (newest.get("briefs"), "Brief")):
-        if value:
-            hard_targets(value, reason)
-    for row in program.values():
-        identifier = row["id"]
-        if row["note"] is None and identifier != root_id:
-            mark(identifier, "note_not_read")
-        for reason, extent in fixture_marks(row, root_id):
-            mark(identifier, reason, extent)
-
-    scope_key, scope_value, entries = selected_scopes(state)
-    missing_scopes = entries is None and not finished
-    scope_rows, in_flight_rows = [], []
-    if missing_scopes:
-        warnings.append("active_scopes_missing" if scope_key is None else f"active_scopes_malformed: {scope_key}")
-    if not finished:
-        primaries = []
-        for entry in entries or []:
-            scope = scope_entry_handles(entry, index)
-            scope["ids"] = resolve_targets(structured_scope(entry, index.ap), "active_scope")  # all diagnostics remain visible
-            primaries.extend(scope["anchor_primary_ids"])
-            scope_rows.append(scope)
-        anchors = set(primaries) | set(finals)
-        for entry in scope_rows:
-            for identifier in entry["ids"]:
-                row = index.rows[identifier]
-                enclosing = any(other != identifier and other in members.get(identifier, ()) for other in anchors)
-                if identifier in entry["explicit_subtree_ids"]:
-                    reason, extent = "active_scope_explicit", "subtree"
-                elif identifier not in entry["primary_ids"]:
-                    reason, extent = "active_scope_support", "connective"
-                elif identifier in entry["terminal_primary_ids"]:
-                    reason, extent = "active_scope_terminal", "subtree"
-                elif identifier == root_id or row.get("is_dock") or enclosing:
-                    reason, extent = "active_scope_enclosing", "connective"
-                else:
-                    reason, extent = "active_scope_terminal", "subtree"
-                mark(identifier, reason, extent)
-                entry["classifications"].append({"id": identifier, "reason": reason, "extent": extent})
-        raw_flight = state.get("in_flight", [])
-        if not isinstance(raw_flight, list):
-            warnings.append("in_flight_malformed: expected top-level list")
-            raw_flight = [raw_flight]
-        for n, raw in enumerate(raw_flight):
-            resolved, targets = resolved_in_flight(raw), []
-            if not resolved and isinstance(raw, dict):
-                for key in raw:
-                    if target_field(key):
-                        targets.extend(resolve_targets(raw[key], f"in_flight[{n}].{key}"))
-            if not resolved:
-                if not targets:
-                    warnings.append(f"in_flight_target_missing: row {n}: {raw!r}")
-                for identifier in targets:
-                    mark(identifier, "in_flight")
-            in_flight_rows.append({"raw": raw, "resolved": resolved, "targets": list(dict.fromkeys(targets))})
-
-    # Effective extent is read AFTER all hard scopes/writers have been applied.
-    for entry in scope_rows:
-        for item in entry["classifications"]:
-            if any(m["extent"] == "subtree" for m in marks[item["id"]]):
-                item["extent"] = "subtree"
-
-    primary_scopes = {i for entry in scope_rows for i in entry["primary_ids"]}
-    moves, stays, visited = [], [], set()
-    stack = [root_id]
-    while stack:
-        identifier = stack.pop()
-        if identifier in visited:
-            continue
-        visited.add(identifier)
-        row, subtree = program[identifier], members[identifier]
-        # A retained unit's FINAL/certifications are not independently closed
-        # scopes. Descending exposes other actual finished units/sockets, not an
-        # arbitrary fragment blessed by an enclosing unit's old close evidence.
-        closure = closures.get(identifier)
-        blocked = [i for i in subtree if marks[i]]
-        why = list(marks[identifier])
-        if not closure or closure["close_at"] is None:
-            why.append({"reason": "close_evidence_missing", "extent": "connective", "source": identifier})
-        elif missing_scopes and closure["kind"] != "accepted_final" and not any(a in finals for a in ancestors(identifier)):
-            why.append({"reason": "active_scopes_missing", "extent": "connective", "source": identifier})
-        else:
-            late = [i for i in subtree if i not in closure["lineage"] and record_time(program[i]) is not None and record_time(program[i]) > closure["close_at"]]
-            if late:
-                why.append({"reason": "later_edit_after_close", "extent": "connective", "source": identifier, "witnesses": sorted(late)})
-        if blocked and not marks[identifier]:
-            why.append({"reason": "contains_kept_descendant", "extent": "connective", "source": identifier})
-        if not why and not set(finals) & subtree:
-            for ancestor in ancestors(identifier):
-                if ancestor in primary_scopes and ancestor != root_id and not program[ancestor].get("is_dock"):
-                    why.append({"reason": "active_scope_ancestor_not_proven_connective", "extent": "connective",
-                                "source": ancestor})
-                    break
-        if identifier != root_id and not why:
-            parent_id = row.get("parent_id")
-            # Preserve the existing two destination lanes; deeper scopes go to
-            # the earlier-record Dock, nested program Working notes to its lane.
-            working = any(is_working_notes(program[a], root_id) for a in ancestors(identifier))
-            moves.append({"row": row, "level": "Working notes" if working else "program", "nodes": len(subtree),
-                          "bytes": sum(program[i]["self_bytes"] for i in subtree), "reasons": [],
-                          "member_ids": sorted(subtree), "close": closure, "original_parent": parent_id})
-            visited.update(subtree)
-        else:
-            stays.append({"row": row, "level": "program", "nodes": 1, "bytes": row["self_bytes"],
-                          "reasons": list(dict.fromkeys(m["reason"] for m in why)), "keeps": why,
-                          "extent": "subtree" if any(m["extent"] == "subtree" for m in marks[identifier]) else "connective"})
-            stack.extend(reversed(children.get(identifier, [])))
-    summary = {"eligible": {"nodes": 0, "bytes": 0, "by_reason": {}}, "kept": {"nodes": 0, "bytes": 0, "by_reason": {}}}
-    priorities = ("keep_writable", "in_flight", "fixture", "SkyView", "MasterSpec", "Brief", "active_scope_explicit",
-                  "active_scope_terminal", "keep_writable_unavailable", "note_not_read", "keep_writable_narrowed", "placement_fixture",
-                  "active_scope_enclosing", "active_scope_support", "program_root", "later_edit_after_close", "connective_path", "close_evidence_missing")
-    for kind, entries in (("eligible", moves), ("kept", stays)):
-        for entry in entries:
-            reason = entry["close"]["kind"] if kind == "eligible" else next((r for r in priorities if r in entry["reasons"]), entry["reasons"][0])
-            entry["accounting_reason"] = reason
-            total = summary[kind]
-            bucket = total["by_reason"].setdefault(reason, {"nodes": 0, "bytes": 0})
-            for target in (total, bucket):
-                target["nodes"] += entry["nodes"]
-                target["bytes"] += entry["bytes"]
-    return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"],
-            "keep_nodes": list((keep or {}).get("nodes") or []),  # the entries as written, for the daily's hold reasons
-            "keep_overrides": overrides,
-            "number": int(newest.get("number") or 0), "finished": finished, "program": [e for e in moves if e["level"] == "program"],
-            "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays,
-            "scope_key": scope_key, "scope_value": scope_value, "scope_entries": scope_rows, "in_flight_rows": in_flight_rows,
-            "tokens_read": tokens_read, "closures": closures, "summary": summary, "warnings": list(dict.fromkeys(warnings))}
-
-
-def plan_from_snapshot(snapshot, program, dock_tags, narrow=(), empty_keep=False):
-    """Offline entry through the same row interface and planner as the live path."""
-    inventory = inventory_from_snapshot(snapshot, program, dock_tags)
-    root, rows = inventory["root"], inventory["rows"]
-    interface = decode_record(root.get("note"), "program_interface") or {}
-    record = state_record(root, rows)  # MasterSpec §9.2: the pointer, else the one titled child; never another page
-    state = record["state"]
-    state_rows = [record["node"]] if record["node"] is not None else []
-    output = plan_cut(root, rows, interface, state, narrow=narrow, empty_keep=empty_keep)
-    if record["error"]:
-        output["warnings"].append(f"conductor_state_missing_or_malformed: {record['error']}")
-    output["warnings"] = list(dict.fromkeys(inventory["warnings"] + output["warnings"]))
-    output["warnings"] = list(dict.fromkeys(snapshot.get("read_warnings",[]) + output["warnings"]))
-    output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
-    output["state_records"] = [{"id": r["id"], "name": r["name"]} for r in state_rows]
-    return output
+DAY = 86400
+OFFLINE = ("offline snapshot: the freeze register, the journal and the live sessions are not in a snapshot, so "
+           "nothing ripens offline (A-3)")
 
 
 def label(row):
@@ -652,24 +289,267 @@ def size_text(n):
         n /= 1024
 
 
-def override_lines(plan):
-    """The per-run keep-list overrides, worded once for the printout, the Dock note and the receipts."""
-    lines = []
-    for o in plan.get("keep_overrides") or []:
-        if o["override"] == "--narrow-keep":
-            lines.append(f"KEEP OVERRIDE (--narrow-keep {o['handle']}, this run only): {o['label']} is kept as placement, "
-                         "not as its whole subtree; its children are judged one by one")
+def _date(moment, zone="UTC"):
+    return datetime.fromtimestamp(moment, timezone.utc).astimezone(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# §6.2: candidates and ripeness, from the freeze facts only (A-2)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def program_tree(root, rows):
+    """The program's rows reachable from its root: (root row, {id: row} in document order, child ids by parent)."""
+    root = inventory_row(root)
+    root_id = root["id"]
+    program = {r["id"]: r for r in (inventory_row(r, i) for i, r in enumerate(rows)) if r.get("in_program", True)}
+    program[root_id] = root
+    children = defaultdict(list)
+    for identifier, row in program.items():
+        if identifier != root_id:
+            children[row.get("parent_id")].append(identifier)
+    for identifiers in children.values():
+        identifiers.sort(key=lambda i: program[i]["order"])
+    return root, {i: program[i] for i in subtree_ids(root_id, children)}, children
+
+
+def mark_tags(facts):
+    """(freeze tag, pin tag): the daemon's settings as freeze.status reports them, else its defaults (§4.1)."""
+    settings = ((facts or {}).get("status") or {}).get("settings") or {}
+    return (str(settings.get("freeze_tag") or oc_freeze.FREEZE_TAG).lstrip("#").lower(),
+            str(settings.get("pin_tag") or oc_freeze.PIN_TAG).lstrip("#").lower())
+
+
+def frozen_ids(program, facts):
+    """Every node of the program that is frozen by its mark on the page or held frozen by the register: either
+    counts, so a root the page and the register disagree on is a candidate that is not ripe (A-3)."""
+    tag = mark_tags(facts)[0]
+    out = {i for i, row in program.items() if tag in oc_freeze._norm(row.get("tags"))}
+    out |= {str(e["root"]) for e in (facts or {}).get("roots") or ()
+            if e.get("root") and str(e["root"]) in program and e.get("status") == "frozen"}
+    return out
+
+
+def candidate_ids(root, rows, facts):
+    """§6.2: the frozen roots with no frozen ancestor beneath the program root, in document order. A program root
+    that is itself frozen, or lies inside a frozen page, has none: its pages leave with that page."""
+    root, program, children = program_tree(root, rows)
+    frozen = frozen_ids(program, facts)
+    if root["id"] in frozen or ((facts or {}).get("status") or {}).get("enclosing_frozen_roots"):
+        return []
+    found, stack = [], list(reversed(children.get(root["id"], [])))
+    while stack:
+        identifier = stack.pop()
+        if identifier in frozen:
+            found.append(identifier)  # an outer frozen root: everything inside it moves with it
+            continue
+        stack.extend(reversed(children.get(identifier, [])))
+    return found
+
+
+def release_state(facts, frozen_at, now):
+    """§5.5 for one root frozen at `frozen_at`: (True, why) when its program's recorded release ripens it, else
+    (False, why or None). The release ends at a work write after it; a journal line after it that cannot be read may
+    be one, so it never stands past one (A-3)."""
+    release = (facts or {}).get("release") or {}
+    if not release.get("released"):
+        return False, None
+    at = oc_freeze._epoch(release.get("at"))
+    settings = facts["settings"]
+    grace = float(settings.get("release_grace_days") or 0)
+    zone = settings["day_zone"]
+    if at is None:
+        return False, "a release whose time cannot be read"
+    if frozen_at is None or frozen_at >= at:
+        return False, f"frozen after the release of {_date(at, zone)}"
+    work = facts.get("work") or {}
+    if work.get("last") is not None and work["last"] > at:
+        return False, f"the release of {_date(at, zone)} ended at a work write on {_date(work['last'], zone)}"
+    if (work.get("last_unknown") or 0) > at or work.get("untimed") or facts.get("problems"):
+        return False, f"the release of {_date(at, zone)} is unconfirmed: the journal after it is not read whole"
+    if now - at < grace * DAY:
+        return False, f"released {_date(at, zone)}; its grace of {grace:g} days ends {_date(at + grace * DAY, zone)}"
+    return True, f"released {_date(at, zone)} by {release.get('by')}; grace of {grace:g} days passed"
+
+
+# @beacon[
+#   id=oc-archive-cut@ripeness,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed (§5.5); 3 freeze.verify answers equal; 4 no pin and no live session's socket in its subtree. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
+# ]
+def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now):
+    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays])."""
+    reasons, settings = [], facts["settings"]
+    need, zone = int(settings["window_work_days"]), settings["day_zone"]
+    status = (entry or {}).get("status")
+    if entry is None:
+        reasons.append("marked, but the register holds no freeze for it (a hand mark is adopted at the next refresh)")
+    elif status != "frozen":
+        reasons.append(f"marked, but the register holds it {status}")
+    elif not marked or entry.get("unmarked"):
+        reasons.append("the register holds it frozen, but its mark is not on the page")
+    if entry is not None and entry.get("contested"):
+        contest = entry.get("contest") or {}
+        reasons.append(f"contested ({contest.get('event')} {contest.get('at')}"
+                       + (f", {contest['verb']}" if contest.get("verb") else "") + "): unfreeze or reaffirm settles it")
+    path, why = None, None
+    frozen_at = oc_freeze._epoch((entry or {}).get("frozen_at"))
+    if status == "frozen":
+        days = ((facts.get("work") or {}).get("days")) or []
+        waited = oc_freeze.waited(frozen_at, days, zone=zone, now=now) if frozen_at is not None else 0
+        released, release_why = release_state(facts, frozen_at, now)
+        if frozen_at is not None and waited >= need:
+            path, why = "window", f"waited {waited}/{need} work days"
+        elif released:
+            path, why = "release", release_why
         else:
-            lines.append("KEEP OVERRIDE (--empty-keep, this run only): ConductorState records no keep list, so an empty "
-                         "list is used; scopes, writers and fixtures still keep")
-    return lines
+            reasons.append(f"window {waited}/{need} work days" + (f"; {release_why}" if release_why else ""))
+    answer = (verified or {}).get(identifier)
+    if answer != "equal":
+        reasons.append(f"verify: {answer or 'not verified'}")
+    pins = sorted(set(pinned) & members)
+    if pins:
+        reasons.append("pinned: " + ", ".join(p[:8] for p in pins))
+    for node in sorted(set((sockets or {}).get("ids") or {}) & members):
+        for session in sockets["ids"][node]:
+            reasons.append(f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}")
+    return (None, None, reasons) if reasons else (path, why, [])
+
+
+# @beacon[
+#   id=oc-archive-cut@plan_cut,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2) or stays with its reasons (G7). It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unclear live socket or a parent cycle hold the whole program (A-3).,
+# ]
+def plan_cut(root, rows, facts, *, interface=None, now=None):
+    """Pure row planner over the freeze facts → the plan (moves by lane, frozen roots that stay, holds, summary)."""
+    now = time.time() if now is None else now
+    root, program, children = program_tree(root, rows)
+    root_id = root["id"]
+    bundle = facts or {}
+    freeze = bundle.get("freeze")
+    holds, warnings = [], []
+    if any(parent_cycles(list(program.values()))):
+        holds.append("parent-pointer cycle in the inventory")
+    readable = False
+    if facts is None:
+        holds.append(OFFLINE)
+    elif bundle.get("unavailable"):
+        holds.append(f"{bundle['unavailable']} (Unit N is not live): nothing ripens before Dan's attended daemon restart")
+    elif freeze is None or not freeze.get("readable"):
+        holds.append("the freeze facts cannot be read: " + ("; ".join((freeze or {}).get("problems") or []) or "unknown"))
+    else:
+        readable = True
+        register = (freeze.get("status") or {}).get("register") or {}
+        if register.get("malformed"):
+            holds.append(f"the freeze register has {register['malformed']} malformed lines: a contest or a thaw may be unread")
+        live = bundle.get("live")
+        if live is None or not live.get("readable"):
+            holds.append("live sessions unclear: " + ("; ".join((live or {}).get("notes") or []) or "not read"))
+        for gap in (bundle.get("sockets") or {}).get("unresolved") or ():
+            holds.append(f"live session {gap['session']}'s socket {gap['socket']} {gap['why']}: unclear, so every page stays")
+        if bundle.get("verify_problem"):
+            holds.append(bundle["verify_problem"])
+        warnings.extend(f"journal: {p}" for p in freeze.get("problems") or ())
+    settings = (freeze or {}).get("settings") or oc_freeze.window_settings()
+    if settings.get("idle_release_after_days"):
+        warnings.append(f"idle_release_after_days = {settings['idle_release_after_days']} is set, but this build applies "
+                        "only recorded releases (oc.sh release): nothing ripens by it ([ap:08D1A2])")
+    found = candidate_ids(root, rows, freeze)
+    if not found and (root_id in frozen_ids(program, freeze) or ((freeze or {}).get("status") or {}).get("enclosing_frozen_roots")):
+        warnings.append("the program root is itself frozen or lies inside a frozen page: its pages leave with that page")
+    freeze_tag, pin_tag = mark_tags(freeze)
+    entries = {str(e["root"]): e for e in (freeze or {}).get("roots") or () if e.get("root")}
+    pinned = {i for i, row in program.items() if pin_tag in oc_freeze._norm(row.get("tags"))}
+    pinned |= {str(p.get("node")) for p in (freeze or {}).get("pins") or () if p.get("node")}
+
+    def lane(identifier):
+        current = program[identifier].get("parent_id")
+        while current in program and current != root_id:
+            if is_working_notes(program[current], root_id):
+                return "Working notes"
+            current = program[current].get("parent_id")
+        return "program"
+
+    moves, stays = [], []
+    for identifier in found:
+        row = program[identifier]
+        members = set(subtree_ids(identifier, children))
+        entry = entries.get(identifier)
+        piece = {"row": row, "level": lane(identifier), "nodes": len(members),
+                 "bytes": sum(program[i]["self_bytes"] for i in members), "member_ids": sorted(members),
+                 "original_parent": row.get("parent_id"), "marked": freeze_tag in oc_freeze._norm(row.get("tags")),
+                 "frozen": {k: entry.get(k) for k in ("frozen_at", "basis", "basis_ref", "by", "status", "contested",
+                                                      "fingerprint", "node_count")} if entry else None}
+        path, why, reasons = None, None, []
+        if readable:
+            path, why, reasons = ripeness(identifier, entry=entry, marked=piece["marked"], members=members,
+                                          facts=freeze, pinned=pinned, sockets=bundle.get("sockets"),
+                                          verified=bundle.get("verified"), now=now)
+        if holds:
+            path, reasons = None, [*reasons, "the program is held: " + holds[0]]
+        if path:
+            moves.append({**piece, "ripe": path, "why": why})
+        else:
+            stays.append({**piece, "reasons": reasons})
+    interface = registry_in_inventory(interface or {}, [*program.values()])
+    sessions = interface.get("sessions") or []
+    newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
+    total = {"nodes": len(program), "bytes": sum(r["self_bytes"] for r in program.values())}
+    summary = {"eligible": {"nodes": 0, "bytes": 0, "by_reason": {}}, "kept": {"nodes": 0, "bytes": 0, "by_reason": {}}}
+    for kind, entries_, reason in (("eligible", moves, lambda e: e["ripe"]), ("kept", stays, lambda e: "frozen, waiting")):
+        for e in entries_:
+            bucket = summary[kind]["by_reason"].setdefault(reason(e), {"nodes": 0, "bytes": 0})
+            for target in (summary[kind], bucket):
+                target["nodes"] += e["nodes"]
+                target["bytes"] += e["bytes"]
+    rest = {"nodes": total["nodes"] - summary["eligible"]["nodes"] - summary["kept"]["nodes"],
+            "bytes": total["bytes"] - summary["eligible"]["bytes"] - summary["kept"]["bytes"]}
+    if rest["nodes"]:
+        summary["kept"]["by_reason"]["not frozen"] = rest
+        summary["kept"]["nodes"] += rest["nodes"]
+        summary["kept"]["bytes"] += rest["bytes"]
+    live = bundle.get("live") or {}
+    return {"program": [e for e in moves if e["level"] == "program"],
+            "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays, "holds": holds,
+            "candidates": found, "number": int(newest.get("number") or 0), "registry": sessions,
+            "summary": summary, "warnings": list(dict.fromkeys(warnings)),
+            "facts": {"window_work_days": settings.get("window_work_days"), "day_zone": settings.get("day_zone"),
+                      "release_grace_days": settings.get("release_grace_days"),
+                      "work_days": ((freeze or {}).get("work") or {}).get("days"),
+                      "release": (freeze or {}).get("release"), "pins": sorted(pinned), "now": now,
+                      "live": [{k: s.get(k) for k in ("id", "role", "socket", "live", "why")}
+                               for s in live.get("sessions") or ()]}}
+
+
+def plan_from_snapshot(snapshot, program, dock_tags):
+    """Offline entry through the same row interface and planner as the live path. A snapshot holds no register,
+    journal or live sessions, so every candidate stays and the program is held (A-3)."""
+    inventory = inventory_from_snapshot(snapshot, program, dock_tags)
+    root, rows = inventory["root"], inventory["rows"]
+    interface = decode_record(root.get("note"), "program_interface") or {}  # the Dock's Conductor number only
+    output = plan_cut(root, rows, None, interface=interface)
+    if any(w.startswith("parent_pointer_cycle") for w in inventory["warnings"]):
+        output["holds"].append("parent-pointer cycle in the snapshot")
+    output["warnings"] = list(dict.fromkeys(snapshot.get("read_warnings", []) + inventory["warnings"] + output["warnings"]))
+    output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
+    return output
 
 
 def print_plan(plan, list_all=False):
-    print(f"keep_writable.written: {plan['written']}\nclosed: {plan['closed']}\nkeep source: {plan.get('keep_source')}")
-    for line in override_lines(plan):
-        print(line)
-    print(f"live scope field: {plan.get('scope_key')} = {plan.get('scope_value')!r}")
+    facts = plan.get("facts") or {}
+    zone, need = facts.get("day_zone"), facts.get("window_work_days")
+    days = facts.get("work_days")
+    print(f"window: {need} complete work days after the freeze day (zone {zone}; today never counts) · work days: "
+          + ("unknown" if days is None else ", ".join(days[-6:]) or "none"))
+    release = facts.get("release") or {}
+    print("release: " + (f"{'released' if release.get('released') else 'revoked'} {release.get('at')} by "
+                         f"{release.get('by')} ({release.get('reason')})" if release else "none"))
+    print(f"candidates: {len(plan['candidates'])} frozen roots with no frozen ancestor")
+    for hold in plan["holds"]:
+        print("HOLD: " + hold)
     for kind, totals in plan["summary"].items():
         print(f"{kind.upper()}: {totals['nodes']} nodes, {totals['bytes']} B ({totals['bytes'] / 1_000_000:.6f} MB)")
         for reason, bucket in totals["by_reason"].items():
@@ -680,13 +560,15 @@ def print_plan(plan, list_all=False):
               f"{size_text(sum(e['bytes'] for e in entries))}")
         if key == "program" or list_all:
             for e in entries:
-                print(f"  {label(e['row'])} · {e['nodes']} nodes · {size_text(e['bytes'])}")
+                print(f"  {label(e['row'])} · {e['nodes']} nodes · {size_text(e['bytes'])} · {e['why']}")
         elif entries:
             print("  (--list for every title)")
-    print("STAYS:")
+    print("WAITING (frozen, staying):")
     for e in plan["stays"]:
-        details = "; ".join(f"{k['reason']} [{k['extent']}, source {k['source']}]" for k in e["keeps"])
-        print(f"  {label(e['row'])} · {e['bytes']} B · {e['extent']} — " + details)
+        print(f"  {label(e['row'])} · {e['nodes']} nodes · {size_text(e['bytes'])} — " + "; ".join(e["reasons"]))
+    for session in facts.get("live") or ():
+        if session.get("live"):
+            print(f"LIVE: {session['id']} {session.get('role') or ''} · socket {session.get('socket') or '—'} · {session['why']}")
     for warning in plan["warnings"]:
         print("WARN: " + warning)
 
@@ -737,76 +619,15 @@ async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=No
             artifacts.consumed(output, keystone)
 
 
-def shallow_scry_rows(reply, terrain):
-    """Validate a depth projection, not a complete inventory/plan.
-
-    The root child set is complete. Deeper truncation stamps are retained;
-    only an individually proven complete candidate enters the adapter below.
-    Available records' own full notes and timestamps are still evidence.
-    """
-    if terrain is not None:
-        root = {"id":terrain.get("export_root_id"),"name":terrain.get("export_root_name"),"note":terrain.get("export_root_note")}
-        children, status = terrain.get("nodes"), terrain.get("export_root_children_status")
-    else:
-        root, children, status = reply.get("root"), reply.get("children"), reply.get("export_root_children_status")
-    if not isinstance(root,dict) or not root.get("id") or status != "complete" or not isinstance(children,list):
-        raise InventoryIncomplete("inventory_incomplete: recheck immediate-child set")
-    rows, stack, seen = [], [(root,None,children)], set()
-    while stack:
-        row,parent,kids = stack.pop()
-        if not isinstance(row,dict) or not row.get("id") or row["id"] in seen or not isinstance(row.get("note"),str) or not isinstance(kids,list):
-            raise InventoryIncomplete("inventory_incomplete: recheck identities/notes/children")
-        if parent is not None and row.get("parent_id") != parent:
-            raise InventoryIncomplete("inventory_incomplete: recheck immediate parent")
-        seen.add(row["id"])
-        rows.append(row)
-        stack.extend((r,row["id"],r.get("children") if isinstance(r,dict) else None) for r in reversed(kids))
-    return [inventory_row(r,n,DOCK_TAGS) for n,r in enumerate(rows)]
-
-
-def projected_candidate(row):
-    """Reuse a candidate only if EVERY nested child-set stamp proves complete."""
-    if row is None:
-        return None
-    count, stack = 0, [row]
-    while stack:
-        child = stack.pop()
-        if child.get("children_status") != "complete" or not isinstance(child.get("children"),list):
-            return None
-        count += 1
-        stack.extend(child["children"])
-    return inventory_from_scry({"root":row,"children":row["children"],"node_count":count,
-                                "export_root_children_status":"complete"},DOCK_TAGS)
-
-
-async def state_role_matches(wf, program):
-    """Exhaustive paged role-key discovery; no title inference or note previews."""
-    result, offset = {}, 0
-    while True:
-        text = await wf.call("node","search",{"root_handle":program,
-            "query":r"^\s*conductor_state(?:_[a-zA-Z0-9_]+)?\s*:","is_regex":True,
-            "context_lines":0,"match_width":0,"max_matches":200,"offset":offset,"include_completed":True})
-        for identifier,name in re.findall(r'^Matched \d+ lines in ([\w-]+) "(.*)":$',text,re.M):
-            result[identifier] = {"id":identifier,"name":name}
-        footer = re.search(r'has_more=(true|false); next_offset=(\d+|null)',text)
-        if footer is None or any(line.startswith("Matched ") and not re.match(r'^Matched \d+ lines in [\w-]+ ".*":$',line) for line in text.splitlines()):
-            raise InventoryIncomplete("inventory_incomplete: recheck role-search report")
-        if footer[1] == "false":
-            return list(result.values())
-        if footer[2] == "null" or int(footer[2]) <= offset:
-            raise InventoryIncomplete("inventory_incomplete: recheck role-search pagination")
-        offset = int(footer[2])
-
-
 # @beacon[
 #   id=oc-archive-cut@read_program,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen witnesses, and the shared full Conductor registry for newest Brief and cut numbering; registry history remains a writable fixture. The run owner cleans raw files and exact keystones unless kept.,
+#   comment=Reads the program's inventory: one validated complete tab-free scry (ids, parents, names, notes, bytes, times) and the root's parent, plus the Conductor registry, read only to name the earlier-record Dock (its newest Conductor number) and to find the program's sessions (§8.3), never for eligibility. No ConductorState (A-2). The run owner cleans raw files and exact keystones unless kept.,
 # ]
 @with_scry_artifacts
 async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_scry=False):
-    """One complete cached scry, file transport by default; no tab/preview use.
+    """One complete cached scry, file transport by default; no tab/preview use → (root, parent, rows, interface).
 
     The shared run owner cleans raw files and returned or uniquely fingerprinted
     keystones on success and failure. Only explicit keep leaves a read-artifact path.
@@ -816,236 +637,112 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
     inventory = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
     del reply
     root, rows = inventory["root"], inventory["rows"]
-    record = state_record(root, rows)  # MasterSpec §9.2: the pointer, else the one titled child; never another page
-    state = record["state"]
-    state_row = record["node"] if state is not None else None
-    interface = (await read_registry(wf, root["note"]))[0] or {}
-    index, warnings = HandleIndex(rows), []
-    if record["error"]:
-        warnings.append(f"conductor_state_missing_or_malformed: {record['error']}")
-    if decode_cut_state(state,rows)["keep_source"] != "live":
-        for handle in history_locator_references(state):
-            if index.candidates(handle):
-                continue
-            try:
-                _, note = await wf.read_note(handle)
-                if not is_keep_history(note):
-                    continue
-                ancestry = await jcall(wf,"node","ancestors",{"node_handle":handle,"detail":"full","metrics":False,"markers":False})
-                raw = {**ancestry["rows"][-1],"note":note}
-                history = {**inventory_row(raw,len(rows),DOCK_TAGS),"in_program":False}
-                if history["id"] not in index.rows:
-                    rows.append(history)
-                    inventory["records"].append(raw)
-                    index = HandleIndex(rows)
-            except (ValueError,RuntimeError,KeyError) as error:
-                warnings.append(f"history_reference_unavailable: {handle}: {error}")
+    interface = (await read_registry(wf, root["note"]))[0] or {}  # the Dock's number and the sessions only
     ancestry = await jcall(wf,"node","ancestors",{"node_handle":root["id"],"detail":"full","metrics":False,"markers":False})
     parent = ancestry["rows"][-2] if len(ancestry["rows"]) > 1 else {"id":root.get("parent_id"),"name":""}
     root["parent_id"] = ancestry["rows"][-1].get("parent_id",parent.get("id"))
     inventory["records"][0]["parent_id"] = root["parent_id"]
     root["_snapshot_records"] = inventory["records"]
-    root["_read_warnings"] = warnings
+    root["_rows"] = rows
+    root["_read_warnings"] = []
     root["_read_seconds"] = time.perf_counter()-started
     root["_read_route"] = read_route
     root["_read_artifact"] = str(output) if output is not None else None
-    root["_state_records"] = [{"id":state_row["id"],"name":state_row["name"]}] if state_row else []
-    return root, parent, rows, interface, state
+    return root, parent, rows, interface
+
+
+# @beacon[
+#   id=oc-archive-cut@read_facts,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The facts §6.1 names, read once per plan for one program: the register's frozen roots, pins and release (freeze.status), its work days (activity through the one work-day reader, oc_freeze.program_facts), the live sessions with their sockets resolved (oc_freeze.live_sockets), and freeze.verify of every candidate. A daemon without the verbs (FreezeUnavailable) or a fact it cannot read is named in the bundle, and plan_cut holds the program (A-3).,
+# ]
+async def read_facts(wf, program, root, rows, interface=None):
+    """{'freeze', 'unavailable', 'live', 'sockets', 'verified', 'verify_problem'}: plan_cut's facts bundle."""
+    bundle = {"freeze": None, "unavailable": None, "live": None, "sockets": None, "verified": {}, "verify_problem": None}
+    try:
+        bundle["freeze"] = facts = await oc_freeze.program_facts(wf, program, rows, root["id"])
+    except oc_freeze.FreezeUnavailable as error:
+        bundle["unavailable"] = str(error)
+        return bundle
+    if not facts["readable"]:
+        return bundle
+    bundle["live"] = live = oc_freeze.live_sessions(root.get("ap_id") or program, (interface or {}).get("sessions") or ())
+    bundle["sockets"] = await oc_freeze.live_sockets(wf, live, rows)
+    found = candidate_ids(root, rows, facts)
+    if found:
+        try:
+            reply = await oc_freeze.verify(wf, found)  # §4.7: the plan-time verify; a change contests the root
+        except oc_freeze.FreezeUnavailable as error:
+            bundle["unavailable"] = str(error)
+            return bundle
+        if reply.get("success") is not True:
+            bundle["verify_problem"] = "freeze.verify failed: " + json.dumps(reply.get("error"), ensure_ascii=False)[:200]
+        else:
+            bundle["verified"] = {str(r["root"]): r.get("answer") for r in reply.get("results") or () if r.get("root")}
+    return bundle
 
 
 # @beacon[
 #   id=oc-archive-cut@read_move_evidence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Rechecks one frozen move with shared fixtures and scope roles; reads full registry history for newest Briefs and keeps the sessions archive writable. Unresolved and newly recognized primaries retain existing conservative behavior; a narrowed keep blocks only its own node.,
+#   comment=Before one planned move, asks again for the facts of §6.2 and re-runs no planner: still beneath the program root under the same parent, no frozen page above it, the program's freeze facts read afresh (register, pins, release, work days), freeze.verify of it, the live sessions and their sockets; then ripeness on those facts. Any fact it cannot read keeps the root (A-3).,
 # ]
-@with_scry_artifacts
-async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False, narrow=(), empty_keep=False):
-    """A conservative proof for ONE already-planned move, never a second planner.
-
-    Every candidate record must equal its frozen witness, including timestamps
-    on the candidate ROOT (sourced from its parent's shallow scry, not the
-    timestamp-less candidate wrapper). A depth-two program projection often
-    already contains complete small candidates and the referenced keep history;
-    only truncated candidates or absent history notes need additional scry.
-    New/removed/lineage edits also keep it.
-    Current state/keep history uses note roles and the shared history locator set.
-    All hard references
-    touching the complete candidate or its current ancestors block the move.
-    An ancestor primary is treated as subtree unless its connective extent is
-    proved by Dock/root identity or an unchanged FINAL anchor in this candidate.
-    Missing witnesses keep more; they never authorize a move. Partial factual
-    projections are NOT complete inventories and never enter plan_cut.
-    All projections share the run's cleanup owner, including failed reads.
-    Current ancestors use the planner's same subtree fixture predicate; placement
-    fixtures alone never keep their descendants.
-    Handle diagnostics may use frozen identities outside the factual projection,
-    never as current keep evidence; unresolved new tokens warn, not invent keeps.
-    The shared scope helper selects the first real primary; unresolved tokens
-    never demote it and newly recognized terminal primaries keep their subtrees.
-    """
-    started, artifacts = time.perf_counter(), _SCRY_ARTIFACTS.get()
-    initial_bytes = artifacts.scry_bytes
+async def read_move_evidence(wf, root, entry, plan):
+    """{'eligible', 'reasons', 'read_seconds'} for ONE planned move: the facts asked again, never a second planner."""
+    started = time.perf_counter()
     identifier, program = entry["row"]["uuid"], root["uuid"]
-    result = {"eligible":False,"reasons":[],"warnings":[],"read_seconds":0,"artifact_bytes":0}
-
-    async def source(handle, depth=None):
-        reply, terrain, _ = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
-        return reply,terrain
-
-    async def ancestry(handle):
-        return (await jcall(wf,"node","ancestors",{"node_handle":handle,"detail":"full","markers":False,"metrics":False}))["rows"]
+    result = {"eligible": False, "reasons": [], "read_seconds": 0}
 
     def kept(reason):
         result["reasons"].append(reason)
         return result
 
     try:
-        path = await ancestry(identifier)
+        path = (await jcall(wf, "node", "ancestors", {"node_handle": identifier, "detail": "full", "markers": False,
+                                                     "metrics": False}))["rows"]
         if not path or path[-1].get("id") != identifier or program not in [r.get("id") for r in path[:-1]]:
-            return kept("no longer under program")
-        witnesses = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in root.get("_snapshot_records",[])}
-        ids = set(entry.get("member_ids",[]))
-        if not ids or not ids <= witnesses.keys() or not set(entry.get("close",{}).get("lineage",[])) <= ids:
-            return kept("recheck_witness_missing_or_external_lineage")
-        if path[-1].get("parent_id") != witnesses[identifier].get("parent_id"):
-            return kept("candidate parent changed since plan")
-        top = shallow_scry_rows(*(await source(program,2)))
-        if top[0]["id"] != program:
-            return kept("recheck program identity missing")
-        record = state_record(top[0], top)  # MasterSpec §9.2: the pointer, else the one titled child
-        state = record["state"]
-        state_row = record["node"] if state is not None else None
-        history_rows = []
-        decoded = decode_cut_state(state,history_rows,finished=finished,empty_keep=empty_keep)
-        if decoded["keep_source"] != "live" and not finished and state is not None:
-            # Discover ALL current in-program role keys, including a referenced
-            # record that acquired a history role after the original plan.
-            matches = HandleIndex(await state_role_matches(wf,program))
-            locators = history_locator_references(state)
-            read_ids = set()
-            for handle in locators:
-                try:
-                    chain = await ancestry(handle)  # original handle: ambiguity may not be shaved away
-                except (ValueError,RuntimeError,KeyError) as error:
-                    return kept(f"history_reference_unavailable: {handle}: {error}")
-                if not chain:
-                    return kept("history_reference_unavailable: " + handle)
-                record_id = chain[-1]["id"]
-                # In-program non-role locator records cannot supply Q3. For
-                # external locators preserve read_program's note-role fallback.
-                if record_id in read_ids or program in [r["id"] for r in chain] and record_id not in matches.rows:
-                    continue
-                record = next((r for r in top if r["id"] == record_id),None)
-                if record is None:
-                    try:
-                        if program not in [r["id"] for r in chain]:
-                            # Match read_program's external-history authority:
-                            # the live semantic note, not an older cached copy.
-                            _,note = await wf.read_note(handle)
-                            record = inventory_row({**chain[-1],"note":note},dock_tags=DOCK_TAGS)
-                        else:
-                            reply,terrain = await source(record_id,1)
-                            record = shallow_scry_rows(reply,terrain)[0]
-                    except (ValueError,RuntimeError,KeyError) as error:
-                        return kept(f"history_reference_unavailable: {handle}: {error}")
-                if record["id"] != record_id:
-                    return kept("history identity changed")
-                history_rows.append(record)
-                read_ids.add(record_id)
-            decoded = decode_cut_state(state,history_rows,finished=finished,empty_keep=empty_keep)
-        keep = decoded["keep"]
-        if keep is None:
-            return kept("keep_writable_unavailable: " + "; ".join(decoded["warnings"]))
-
-        own = next((r for r in top[1:] if r["id"] == identifier),None)
-        current = projected_candidate(own)
-        if current is None:
-            reply,terrain = await source(identifier)
-            current = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
-        rows = current["rows"]
-        if current["root"]["id"] != identifier or {r["id"] for r in rows} != ids:
-            return kept("candidate membership changed since plan")
-        parent_id = path[-1]["parent_id"]
-        if own is None:
-            parent_rows = shallow_scry_rows(*(await source(parent_id,1)))
-            own = next((r for r in parent_rows[1:] if r["id"] == identifier),None)
-        if own is None or record_time(own) is None:
-            return kept("candidate root timestamps unavailable")
-        if (own["name"],own["note"]) != (rows[0]["name"],rows[0]["note"]):
-            return kept("candidate root changed during recheck")
-        rows[0] = own
-        for row in rows:
-            before = witnesses[row["id"]]
-            if record_time(row) is None or record_time(before) is None or any(row.get(k) != before.get(k) for k in ("name","note","parent_id","created_at","modified_at","completed")):
-                return kept("changed since plan: " + row["id"])
-
-        # Ancestry carries no note. Prefer the later depth-two rows so it cannot
-        # erase a root fixture's role note (or its newly designated name/tags).
-        local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*path,*top,*rows]}
-        index = HandleIndex(list(local.values()))
-        diagnostic_index = HandleIndex([*witnesses.values(), *local.values()])
-        ancestors = {r["id"] for r in path[:-1]}
-        path_ids = [r["id"] for r in path]
-        for current_id in path_ids[path_ids.index(program):]:
-            if any(extent == "subtree" for _, extent in fixture_marks(local[current_id], program)):
-                return kept("fixture")
-        def targets(value):
-            targets = set()
-            for token in handle_tokens(value, diagnostic_index.ap):
-                warnings = []
-                diagnostic_index.resolve(token, warnings, "recheck handle (frozen/current projection)")
-                for warning in warnings:
-                    if warning not in result["warnings"]:
-                        result["warnings"].append(warning)
-                        print("WARN: " + warning, flush=True)
-                targets.update(index.candidates(token))
-            return targets
-        def blocks(value):
-            return bool(targets(value) & (ids|ancestors))
-        narrowed = set(narrow)  # the plan's --narrow-keep targets: placement, so they block only themselves
-        for value in keep.get("nodes",[]):
-            hits = targets(value)
-            if hits & ids or (hits - narrowed) & ancestors:
-                return kept("keep_writable")
-        interface = (await read_registry(wf, top[0]["note"]))[0] or {}
-        seed = interface.get("seed") or {}
-        newest = max(interface.get("sessions") or [],key=lambda r:int(r.get("number") or 0),default={})
-        for value in (state_row["id"] if state_row else None,(state or {}).get("stage_configuration"),interface.get(POINTER),seed.get("stage_configuration"),seed.get("skyview"),seed.get("master_spec"),newest.get("briefs")):
-            if value and blocks(value):
-                return kept("fixture")
-        if not finished:
-            flight = (state or {}).get("in_flight",[])
-            for raw in flight if isinstance(flight,list) else [flight]:
-                if not resolved_in_flight(raw) and isinstance(raw,dict) and any(blocks(v) for k,v in raw.items() if target_field(k)):
-                    return kept("in_flight")
-            _,_,entries = selected_scopes(state or {})
-            if entries is None and entry["close"]["kind"] != "accepted_final":
-                return kept("active_scopes_missing")
-            children = defaultdict(list)
-            for row in rows[1:]:
-                children[row["parent_id"]].append(row["id"])
-            members = {i:set(subtree_ids(i,children)) for i in ids}
-            _,finals = close_evidence(rows,index,members)
-            for scope in entries or []:
-                roles = scope_entry_handles(scope, index)
-                primary = set(roles["primary_ids"])
-                scope_ids = targets(structured_scope(scope, diagnostic_index.ap))
-                if scope_ids & ids:
-                    return kept("active_scope")
-                explicit = set(roles["explicit_subtree_ids"])
-                if explicit & ancestors:
-                    return kept("active_scope_explicit")
-                if set(roles["terminal_primary_ids"]) & ancestors:
-                    return kept("active_scope_terminal")
-                for target in primary & ancestors:
-                    if target != program and not local[target].get("is_dock") and not set(finals) & ids:
-                        return kept("active_scope_ancestor_not_proven_connective")
+            return kept("no longer under the program")
+        if path[-1].get("parent_id") != entry.get("original_parent"):
+            return kept("moved since the plan")
+        rows = root.get("_rows") or []
+        try:
+            facts = await oc_freeze.program_facts(wf, program, rows, program)
+            reply = await oc_freeze.verify(wf, identifier)
+        except oc_freeze.FreezeUnavailable as error:
+            return kept(str(error))
+        if not facts["readable"]:
+            return kept("the freeze facts cannot be read: " + "; ".join(facts["problems"]))
+        if ((facts.get("status") or {}).get("register") or {}).get("malformed"):
+            return kept("the freeze register has malformed lines")
+        freeze_tag, pin_tag = mark_tags(facts)
+        registered = {str(e["root"]) for e in facts["roots"] if e.get("root") and e.get("status") == "frozen"}
+        above = path[path.index(next(r for r in path if r.get("id") == program)):-1]
+        for row in above:
+            if row.get("id") in registered or freeze_tag in oc_freeze._norm(inventory_row({**row, "note": None})["tags"]):
+                return kept(f"now inside the frozen page {str(row.get('id'))[:8]}")
+        if reply.get("success") is not True:
+            return kept("freeze.verify failed")
+        live = oc_freeze.live_sessions(root.get("ap_id") or program, plan.get("registry") or ())
+        sockets = await oc_freeze.live_sockets(wf, live, rows)
+        if not live["readable"] or sockets["unresolved"]:
+            return kept("live sessions unclear: " + "; ".join(live["notes"] + [f"{u['socket']} {u['why']}"
+                                                                               for u in sockets["unresolved"]]))
+        entries = {str(e["root"]): e for e in facts["roots"] if e.get("root")}
+        own = entries.get(identifier)
+        pinned = {str(p.get("node")) for p in facts["pins"] if p.get("node")}
+        pinned |= {r["id"] for r in rows if pin_tag in oc_freeze._norm(r.get("tags"))}
+        verified = {str(r["root"]): r.get("answer") for r in reply.get("results") or () if r.get("root")}
+        ripe, _why, reasons = ripeness(identifier, entry=own, marked=bool(own and own.get("marked")),
+                                       members=set(entry["member_ids"]), facts=facts, pinned=pinned, sockets=sockets,
+                                       verified=verified, now=time.time())
+        if not ripe:
+            return kept("; ".join(reasons))
         result["eligible"] = True
         return result
     finally:
         result["read_seconds"] = time.perf_counter()-started
-        result["artifact_bytes"] = artifacts.scry_bytes - initial_bytes
 
 
 def created_id(ack):
@@ -1057,19 +754,15 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Rechecks sequential governed moves with the plan's per-run overrides and creates or resumes the earlier-record Dock and Working-notes lane only for an eligible move; no confirmed moves means no cut receipt or pending export. Confirmed moves retain interruption accounting and shared raw-file and keystone cleanup.,
+#   comment=Moves each ripe frozen root, one governed node.move at a time, after its per-move recheck (read_move_evidence: the §6.2 facts asked again); creates or resumes the earlier-record Dock beside the root and its Working-notes lane only for a move the recheck allows; no confirmed moves means no cut receipt or pending export. The receipt names every moved frozen root for the archive step's verify.,
 # ]
-@with_scry_artifacts
 async def apply_cut(wf, root, parent, plan, print_next=True):
-    """Sequential confirmed moves with current evidence and run-owned read cleanup.
+    """Sequential confirmed moves, each after its recheck of the §6.2 facts.
 
-    Creates destinations only after a candidate passes its current-evidence
-    recheck. Returns None when nothing moves, without a cut ledger entry or export
-    instructions; otherwise returns the pending-export receipt. Overrides are
-    written into the Dock note beside the machine sentence.
+    Creates destinations only after a candidate passes its recheck. Returns None when
+    nothing moves, without a cut ledger entry or export instructions; otherwise returns
+    the pending-export receipt.
     """
-    narrow = [o["id"] for o in plan.get("keep_overrides") or [] if o["override"] == "--narrow-keep"]
-    empty_keep = plan.get("keep_source") == "--empty-keep"
     dock, earlier, name, path = None, None, None, None
     moved = []
 
@@ -1080,11 +773,10 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
             siblings = (await peek(wf, parent["id"]))["rows"]
             dock = next((r for r in siblings if title(r) == name), None)
             if dock is None:
-                note = (f"Moved out of {root.get('ap_id') or root['uuid']} at the close of {plan['closed']} "
-                        f"(Conductor -{plan['number']:03d}, {datetime.now(timezone.utc).date()}), from {title(parent)}: "
-                        "this program's earlier record, part of its history ([ap:IABDLR]).")
-                if override_lines(plan):
-                    note += "\n\n" + "\n".join(override_lines(plan))
+                note = (f"Moved out of {root.get('ap_id') or root['uuid']} (Conductor -{plan['number']:03d}, "
+                        f"{datetime.now(timezone.utc).date()}), from {title(parent)}: frozen pages that waited out "
+                        "their window (MasterSpec [ap:NMAS6N] §6), this program's earlier record, part of its "
+                        "history ([ap:IABDLR]).")
                 ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
                     "parent_handle": parent["id"], "local": True,
                     "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != "prog-root"]})
@@ -1114,19 +806,10 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
 
     async def move_current(entry, lane):
         identifier = entry["row"]["uuid"]
-        if "_snapshot_records" in root:
-            proof = await read_move_evidence(wf,root,entry,finished=plan.get("finished",False),narrow=narrow,empty_keep=empty_keep)
-            allowed, reasons = proof["eligible"], proof["reasons"]
-            print("RECHECK: " + json.dumps({"candidate":identifier,"route":"narrow-file","seconds":proof["read_seconds"],"scratch_bytes":proof["artifact_bytes"]}),flush=True)
-        else:
-            current_root, _, current_rows, interface, state = await read_program(wf, root["uuid"])
-            current = plan_cut(current_root, current_rows, interface, state, finished=plan.get("finished", False),
-                               narrow=narrow, empty_keep=empty_keep)
-            eligible = {i for e in current["program"] + current["working"] for i in e["member_ids"]}
-            allowed = identifier in eligible
-            reasons = next((e["reasons"] for e in current["stays"] if e["row"]["uuid"] == identifier), ["no longer under program"])
-        if not allowed:
-            print(f"KEPT NOW ({lane}): {label(entry['row'])} — " + "; ".join(reasons), flush=True)
+        proof = await read_move_evidence(wf, root, entry, plan)
+        print("RECHECK: " + json.dumps({"candidate": identifier, "seconds": proof["read_seconds"]}), flush=True)
+        if not proof["eligible"]:
+            print(f"KEPT NOW ({lane}): {label(entry['row'])} — " + "; ".join(proof["reasons"]), flush=True)
             return
         destination = await destination_for(lane)
         await jcall(wf, "node", "move", {"node_handle": identifier, "parent_handle": destination, "position": "bottom"})
@@ -1154,7 +837,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
     receipt = record_cut(root, plan, dock, name, path, moved, dock_nodes=dock_nodes)
     if print_next:
         print(f"Cut complete: {len(moved)} subtrees moved. Root note was not edited; add its earlier-record link.")
-        print_next_calls(root, dock_id, name, plan["number"], path)
+        print_next_calls(root, dock_id, name, plan["number"], path, frozen=receipt["frozen_roots"])
         print("Or export every pending cut in one batch: oc.sh archive_daily --export-only --apply")
     return receipt
 
@@ -1193,8 +876,8 @@ def record_cut(root, plan, dock, name, path, moved, stopped=False, dock_nodes=No
                "file": str(path), "number": plan["number"], "moved": len(moved),
                "nodes": sum(e.get("nodes", 0) for e in moved), "bytes": sum(e.get("bytes", 0) for e in moved),
                "working_lane": sum(1 for e in moved if e.get("level") == "Working notes"),
-               "keep_source": plan.get("keep_source"), "overrides": override_lines(plan), "stopped": stopped,
-               "dock_nodes": dock_nodes}
+               "frozen_roots": [e["row"]["uuid"] for e in moved],  # what the archive step verifies (§4.8)
+               "stopped": stopped, "dock_nodes": dock_nodes}
     ledger_append(receipt)
     return receipt
 
@@ -1231,25 +914,28 @@ def workflowy_folder():
     return PureWindowsPath(*parts)
 
 
-def print_next_calls(root, dock_id, name, number, path=None):
+def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
+    """The archive step by hand (§6.3, §4.8): export, the one refresh, verify every moved frozen root, then the
+    delete that names its verified export."""
     path = str(path or archive_target(root, number)[1])
     print("Next calls (export/delete are the Manager's, not this script's):")
     for family, verb, params in (
-        ("system", "cache.refresh", {}),
         ("node", "export", {"node_handle": dock_id, "output_file": path, "archive_name": name}),
-        ("node", "delete", {"node_handle": dock_id}),
+        ("system", "cache.refresh", {}),
+        ("node", "freeze.verify", {"handles": list(frozen)}),
+        ("node", "delete", {"node_handle": dock_id, "verified_export": path}),
         ("system", "archives.list", {}),
     ):
+        if verb == "delete":
+            print("  Only after export returns verified: true and freeze.verify answers equal for every root, "
+                  "delete the Dock:")
         print(f"  {family}(verb={verb!r}, params={json.dumps(params, ensure_ascii=False)})")
-        if verb == "export":
-            print("  Only after export returns verified: true, delete the Dock:")
 
 
 async def run(args):
     if getattr(args, "snapshot", None):
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
-        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS,
-                                  narrow=getattr(args, "narrow_keep", None) or (), empty_keep=getattr(args, "empty_keep", False))
+        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS)
         if getattr(args,"plan_out",None):
             Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
         print_plan(plan, args.list)
@@ -1264,12 +950,11 @@ async def run(args):
             if getattr(args,"scry_dir",None):
                 read_options["scry_dir"] = args.scry_dir
             print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
-            root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
+            root, parent, rows, interface = await read_program(wf, args.program,**read_options)
             first_read = time.perf_counter()-started
-            plan = plan_cut(root, rows, interface, state, finished=args.finished,
-                            narrow=getattr(args, "narrow_keep", None) or (), empty_keep=getattr(args, "empty_keep", False))
+            facts = await read_facts(wf, args.program, root, rows, interface)
+            plan = plan_cut(root, rows, facts, interface=interface)
             plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
-            plan["state_records"] = root.get("_state_records",[])
             plan["read_route"] = root.get("_read_route","file")
             plan["read_artifact"] = root.get("_read_artifact")
             plan["timings"] = {"first_read_seconds":first_read,"full_plan_seconds":time.perf_counter()-started,
@@ -1286,7 +971,10 @@ async def run(args):
                 print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
                       "the earlier-record Dock stays where the root was.")
             if args.apply:
-                await apply_cut(wf, root, parent, plan)
+                if plan["holds"]:
+                    print("HELD: nothing moves (A-3): " + "; ".join(plan["holds"]), flush=True)
+                else:
+                    await apply_cut(wf, root, parent, plan)
                 if args.move_root_to:
                     await jcall(wf, "node", "move", {"node_handle": root["uuid"], "parent_handle": args.move_root_to,
                                                      "position": "bottom"})
@@ -1298,7 +986,7 @@ async def run(args):
 
 def plan_manifest(plan):
     """Evidence JSON without duplicating note bodies or frozen source records."""
-    result = {k:v for k,v in plan.items() if k not in ("program","working","stays")}
+    result = {k:v for k,v in plan.items() if k not in ("program","working","stays") and not k.startswith("_")}
     for key in ("program","working","stays"):
         result[key] = [{**{k:v for k,v in e.items() if k != "row"},
                         "row":{k:e["row"].get(k) for k in ("id","uuid","name","parent_id","created_at","modified_at","completed","self_bytes")}} for e in plan[key]]
@@ -1309,10 +997,10 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews closed-piece cuts from tab-free scry or offline rows and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; per-run keep overrides (--narrow-keep, --empty-keep) are explicit and printed; raw reads and exact keystones are cleaned by default with explicit keep-scry retention and no new prompt or gate.,
+#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. Raw reads and exact keystones are cleaned by default with explicit keep-scry retention.,
 # ]
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--apply", action="store_true", help="move the planned subtrees (default: dry run)")
@@ -1327,18 +1015,6 @@ def main(argv=None):
     parser.add_argument("--move-root-to", metavar="HANDLE",
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "
                              "Session Dock), so the session it was born in can be exported whole")
-    parser.add_argument("--finished", action="store_true",
-                         help="a program no Conductor will run again (done, stopped or sealed): with no keep_writable "
-                              "in ConductorState, use an empty list; frozen active_scopes/in_flight are ignored, "
-                              "but actual close evidence is still required. Never for a running program.")
-    parser.add_argument("--narrow-keep", action="append", metavar="HANDLE",
-                        help="this run only, printed and written into the Dock note: a node the keep list names "
-                             "(e.g. the whole Working notes) is kept as placement, not its whole subtree; its children "
-                             "are judged one by one; hard keeps still win (repeatable)")
-    parser.add_argument("--empty-keep", action="store_true",
-                        help="this run only, printed: ConductorState records no keep list (absent or null, no history "
-                             "list), so use an empty one; scopes, writers and fixtures still keep. Refused for a "
-                             "malformed recorded list or unreadable state")
     args = parser.parse_args(argv)
 
     def interrupted(signum, frame):

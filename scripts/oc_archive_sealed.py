@@ -20,6 +20,7 @@ import tempfile
 import time
 
 import oc_archive_cut as cut
+import oc_freeze
 from oc_archive_inventory import subtree_ids, unix_time
 from oc_common import MANAGER_SESSIONS_DOCK, quick_policy
 import oc_seal as seal
@@ -388,8 +389,14 @@ async def commit_staged(wf, staged, refresh):
                     or comparable(records) != comparable(item.records)):
                 raise Hold("the refreshed subtree differs from the export; retry next run")
             await check_sealed(wf, row["core"], records[row["id"]], records)
+            frozen = oc_freeze.marked_ids(records)  # §4.8: a subtree holding a frozen root goes only verified
+            if frozen:
+                try:
+                    await oc_freeze.check_frozen(wf, frozen)
+                except oc_freeze.ArchiveRefused as error:
+                    raise Hold(f"{error}; nothing deleted") from None
             row["outcome"] = "exported_not_deleted"
-            ack = await cut.jcall(wf, "node", "delete", {"node_handle": row["id"]})
+            ack = await oc_freeze.archive_delete(wf, row["id"], export=row["file"] if frozen else None)
             detail = ack.get("detail", ack)
             if not isinstance(detail, dict) or detail.get("deleted_id") != row["id"]:
                 raise Hold("the delete receipt does not name this root")
@@ -447,7 +454,7 @@ async def selected_cores(wf, handles):
 #   id=oc-archive-sealed@archive_batch,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Self-seal quiet done quick programs without changing stars and mark ordinary age holds separately from transient discovery failures; a carry_forward move is not activity (the root keeps the quiet clock its receipt recorded before the move, quiet_clock). Stage verified sealed heads under their program locks and compare the exported records after the single shared refresh before deletion. Dry runs report candidates without writing to Workflowy.,
+#   comment=Self-seal quiet done quick programs without changing stars and mark ordinary age holds separately from transient discovery failures; a carry_forward move is not activity (the root keeps the quiet clock its receipt recorded before the move, quiet_clock). Stage verified sealed heads under their program locks and compare the exported records after the single shared refresh before deletion; a head holding a frozen root is deleted only after freeze.verify answers equal, naming its verified export (§4.8, commit_staged). Dry runs report candidates without writing to Workflowy.,
 # ]
 async def archive_batch(wf, args, export_pending):
     """Report seal and archive outcomes, including transient discovery failures and ordinary quiet-age holds."""

@@ -1221,115 +1221,89 @@ MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole
 
 ## Archive cut at a wave boundary
 
-`bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
+`bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews a cut; `--apply` moves what ripened. A **candidate** is a frozen
+root — a page carrying `#frozen`, or one the daemon's freeze register holds frozen — with no frozen ancestor beneath the
+program root; a program root that is itself frozen, or lies inside a frozen page, has none, and its pages leave with that
+page. A candidate is **ripe** when (1) the register holds it frozen and uncontested and its mark is on the page; (2) W
+complete work days of its program (`window_work_days`, default 2, zone `day_zone`, today never counted) lie after its
+freeze day, or the program has a recorded release (`oc.sh release`, Dan's word) whose grace (`release_grace_days`, default
+2) has passed with no work write since; (3) `freeze.verify` answers equal; (4) its subtree holds no pinned page and no page
+that is a live session's recorded socket. Everything else stays, listed with its reason.
+
+The cut reads only the mark, the register, the journal's work days, pins, releases, live sessions and the inventory's own
+facts (ids, parents, bytes): never a ConductorState, keep list, scope list, in-flight row, close evidence, title or gate
+record. A title only names the Dock and its archive file. The registry is read only for the earlier-record Dock's Conductor
+number and to find the program's sessions. The freeze sweep (`oc.sh freeze_sweep`) is what freezes finished pages from the
+program's records; the cut never decides that a page is finished. A program is **held**, and nothing moves, only when a fact
+cannot be read: a daemon without the freeze verbs (before Dan's attended restart every program is held this way), an
+unreadable or partly malformed register, an unreadable journal, live sessions or a live socket that cannot be read, a failed
+`freeze.verify`, a parent cycle.
+`--finished`, `--narrow-keep`, `--empty-keep` and every keep-list hold, warning and override are removed. With
+`idle_release_after_days` set (default off) the cut prints that this build applies only a recorded release, so nothing
+ripens by it ([ap:08D1A2]).
+
+Each ripe root moves whole, one `node.move` at a time, into the earlier-record Dock beside the program's root
+(`‹program› · earlier record, cut at -NNN`), or, for a root inside `📁 Working notes`, into that Dock's
+`📁 Working notes · earlier` lane. Before each move the cut asks again for the facts above (still beneath the program root
+under the same parent, still frozen and uncontested, verify equal, no pin, no live socket) and re-runs no rule; a root that
+fails stays. Nothing moves means no cut receipt and no export to perform. `--move-root-to HANDLE` moves the root itself
+afterwards — after the cut, or with nothing cut — e.g. under the current Manager Session Dock so that Dock can be exported
+whole. `--list` prints every Working-notes title to move. An interrupted cut resumes into the same named sibling Dock; a
+repeat cut at the same `-NNN` whose archive file already exists gets the UTC date (then time) in its Dock name and file name.
+
 The live reader needs no Workflowy tab: it uses `node.scry` and markers-off ancestry, never recursive peeks or
 extension-config discovery. File transport is the default; `--read-route inband` is the explicit uncapped
 in-memory alternative. By default, each run uses a Windows-accessible temporary directory under `/mnt/c/tmp/oc-archive-cut-*`.
 `--scry-dir` (or `OC_ARCHIVE_CUT_SCRY_DIR`) chooses its temporary root, not retention. Raw terrain/Markdown/original
-files are removed after use, on success and failure, for the main read and every recheck. For keystones, the exact
-returned `nexus_backups` path wins. If absent, only the unique new filename (not present just before this read) whose
-size and streamed SHA-256 match this read's terrain JSON is removed. The backup directory follows NEXUS's Windows
-runtime precedence; `OC_ARCHIVE_CUT_KEYSTONE_DIR` explicitly overrides that directory (Windows or WSL path).
-Zero/several matches or an unavailable directory warn and delete no keystone; older names and different bytes stay.
-`--keep-scry` keeps raw files and the identified copy for inspection. Cleanup failures warn without failing the cut;
-removed bytes are printed. Explicit `--inventory-out` / `--plan-out` outputs remain, as does the zero-byte apply
-lock (removing a flock inode would let waiters overlap). Supplied Dock bases are `wfy-ns` and `mealplan-docks`,
-with local/favorite identity and no deprecated-only identity. Missing notes, truncation stamps, duplicate IDs
-or count mismatches report `inventory_incomplete` and produce no plan. Root-wrapper metadata stays unknown.
-The current valid `keep_writable` wins; if it was pruned, referenced ConductorState history supplies only the
-newest written/version keep-list, never historical scopes or writers. Only history/prune locators select history;
-role/dispatch prose does not. Missing/malformed evidence is reported; an unparseable history version warns
-`keep_writable_malformed` and ranks below known versions on a written-time tie, without stopping the run.
-Fixtures, explicit writable targets, unresolved in-flight targets/write regions and terminal open units stay
-whole. Only Boolean `resolved: true` or a string status beginning with the word `resolved` resolves a writer;
-handles in its role/what/on-return prose are not targets. Bare AP cores and numeric-looking UUID prefixes are
-preserved, including their YAML source spelling; every identifier-shaped keep token resolves or is named in a
-warning, including all-letter mnemonic continuations and tokens inside `subtree(...)`. Leading whitespace/emoji
-before an AP is identity; a mid-title citation is not. Backtick and tilde Markdown examples do not supply close
-evidence; genuine YAML-fenced own records still do.
+files are removed after use, on success and failure. For keystones, the exact returned `nexus_backups` path wins. If
+absent, only the unique new filename (not present just before this read) whose size and streamed SHA-256 match this read's
+terrain JSON is removed. The backup directory follows NEXUS's Windows runtime precedence; `OC_ARCHIVE_CUT_KEYSTONE_DIR`
+explicitly overrides that directory (Windows or WSL path). Zero/several matches or an unavailable directory warn and delete
+no keystone; older names and different bytes stay. `--keep-scry` keeps raw files and the identified copy for inspection.
+Cleanup failures warn without failing the cut; removed bytes are printed. Explicit `--inventory-out` / `--plan-out` outputs
+remain, as does the zero-byte apply lock (removing a flock inode would let waiters overlap). Dock-placement peeks during
+apply still require a connected Workflowy tab; dry runs and rechecks do not. Supplied Dock bases are `wfy-ns` and
+`mealplan-docks`, with local/favorite identity and no deprecated-only identity. Missing notes, truncation stamps, duplicate
+IDs or count mismatches report `inventory_incomplete` and produce no plan.
 
-Live scopes use the largest numeric `active_scopes_<digits>` suffix over the unsuffixed/smaller keys. The first
-token naming a real node is primary; later resolving handles are supports. Unresolved tokens are warned, never
-used to select or demote a primary. A primary newly recognized after skipping a label is a terminal subtree keep
-and never an inner anchor that makes another primary connective: old terminal subtree keeps are not softened.
-For handle-first entries, an unmarked enclosing primary, program root or global/local Dock is connective;
-a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. A structured entry,
-`{primary: …, supports: […], subtree: […], label: …, note: …}`, reads as its primary, then its supports, then
-`subtree(<handle>)` for each subtree handle; its label and note are prose. The old reader saw no handle in it, so
-its primary is newly recognized: a terminal subtree keep. Hard keeps
-override connective occurrences. Beneath a non-Dock primary ancestor, the preview also requires the recheck's
-existing FINAL proof inside the candidate itself; another anchor elsewhere in the enclosing scope is not enough.
-Missing scopes report `active_scopes_missing` without refusing the run, and
-admit only accepted-FINAL-covered candidates. A FINAL must have its own accepted Consolidation/FINAL gate record,
-not merely a matching title/dispatch. A completed socket needs `## Result` with no later `## PARTIAL`.
-`close_at` is the maximum modified/fallback-created time over that terminal record, linked Decision certifications
-and their child subtrees; only later non-lineage edits retain a finished candidate. There is no global written-date
-blanket keep of finished descendants. The planner selects maximal nonoverlapping closed subtrees at any depth,
-including finished units inside an open wave, while keeping the connective paths to live work.
-The report partitions eligible/kept UTF-8 name+note bytes by reason (decimal MB), and names every retained identity's
-reason, source and extent. A flat direct root child additionally closes on its own typed gate record
-(`Decision`, `Verdict`, `Result`, `Consolidation`, `Handoff`), `conductor_report` or `program_seal` block;
-its lineage includes its child subtrees. A root audit Dock needs one child with a settled `gate_record.verdict`
-(`GO`, `AMEND`, `NO-GO`, `REVISE`, `UPHOLD`); only that verdict and its child subtrees are lineage. Two or no
-verdict children is not close proof. At any depth, records written once also close at their own latest record
-time, with their own subtree: a node tagged in the `prog-steer` family (steers and Q&As, as `oc_steer`/`oc_ask`
-record them; C-6 [ap:2EDQIS] §6.5 kind 4) or the `prog-closed` family (finished by declaration), and a
-`prog-navigator` socket whose note ends with its `Steer:` line beside its `For the human →` pointer. A title alone,
-`#prog-steering` or `#prog-steer-x` never closes; with no record time there is no closure (`record_time_missing`).
-Untyped authorizations, old Briefs and plain notes remain reported as lacking close evidence. Dispatch/template/quoted
-blocks never supply it, and hard keeps/scopes still win. The Working-notes placement fixture is the root child titled
-`📁 Working notes` or `📁 Working notes · ‹scope›` (C-6 §6.7); its eligible children use its lane.
-A keep target that is the program root, a Working notes, Doctrine pointers or a Dock (or holds two or more finished
-pieces) warns `keep_writable_names_folder` with the finished pieces it holds. Two per-run overrides, printed and
-written into the earlier-record Dock's note, never change a record: `--narrow-keep HANDLE` (repeatable) keeps a node
-the list names as placement, so its children are judged one by one (the handle must be a program node the list names);
-`--empty-keep` uses an empty list when ConductorState records none (absent or `null`, no history list), and is refused
-for unreadable state or a recorded-but-malformed list. Scopes, writers, fixtures and close evidence still apply.
-`--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock; a repeat cut
-at the same `-NNN` whose archive file already exists gets the UTC date (then time) in its Dock name and file name.
-The Dock and its Working-notes lane are created only after a candidate passes its recheck; if nothing moves,
-there is no cut ledger entry or export to perform. Each sequential move rereads a depth-two program projection, current role-identified state and referenced Q3
-history, plus markers-off ancestry. A fully visible candidate is reused only when every child-set stamp is complete;
-otherwise it gets its own complete scry. Its own timestamps come from its parent's child row, never the timestamp-less
-candidate wrapper. Every candidate record must match the frozen plan, including lineage records; changed, newly kept,
-already-moved or insufficiently proved targets stay. Current ancestors use the planner's same root-fixture rules;
-placement fixtures stay connective, not blanket keeps. An ancestor scope is conservatively covering unless current
-root/Dock identity or an unchanged FINAL inside the candidate proves it connective. These factual projections never
-become partial plans. Recheck time/bytes are logged per target; all owned raw reads and returned or uniquely identified keystones
-are cleaned by default, including the main read and failed reads. Confirmed-move interruption accounting remains.
-Dock-placement peeks during apply still require a connected Workflowy tab; dry runs and rechecks do not.
-For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
-connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use the
-explicit installation vocabulary. `--inventory-out FILE --plan-out FILE` freezes the exact live input and a
-compact JSON plan without duplicating note bodies; first-read/full-plan timings are printed separately.
-Measured fresh-process live-daemon dry runs took 17.25 s wall on Swarm (state v1281: 15.035448 MB eligible, 21.10 MB
-kept) and 23.33 s on MCI (79.760635 MB eligible). Malformed running state instead keeps everything and says why.
-The former full recheck projected about 17 minutes and
-41.8 GB of scratch writes for MCI's 121 moves; narrow reads avoid that repeated full-tree transport. Actual live apply
-latency is not claimed by these read-only measurements.
+For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon connection
+or writes); a snapshot holds no register, journal or live sessions, so nothing ripens offline. `--dock-tags '#custom'`
+overrides the offline Dock base vocabulary; live reads use the explicit installation vocabulary. `--inventory-out FILE
+--plan-out FILE` freezes the exact live input and a compact JSON plan without duplicating note bodies; first-read/full-plan
+timings are printed separately.
 
-The script never edits the program root/state, exports or deletes Workflowy records. `--apply` appends the cut to the
-cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, `OC_ARCHIVE_LEDGER`) as pending export. Then
-either `oc.sh archive_daily --export-only --apply` archives every pending cut in one batch, or the Manager adds the
-root's earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
-the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program: every day, at a wave boundary, and when it is finished*.
+The script never edits the program root/state, exports or deletes Workflowy records. `--apply` appends the cut to the cut
+ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, `OC_ARCHIVE_LEDGER`) as pending export, each receipt naming
+the frozen roots it moved. Then either `oc.sh archive_daily --export-only --apply` archives every pending cut in one batch,
+or the Manager adds the root's earlier-record link and follows the printed calls: export, one cache refresh,
+`freeze.verify` of every frozen root, then `node.delete` naming the verified export, and `system.archives.list`. Only a
+`verified: true` export permits the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program:
+every day, at a wave boundary, and when it is finished*.
 
 ## Archive daily
 
-`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing to Workflowy.
-With `--apply`, the daily cuts clean unsealed full programs and seals done quick programs after two quiet days with
-no pending follow-up or active seat. A `carry_forward` move is not activity: Workflowy stamps the moved root's clock,
-so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic seal;
-the daily never clears a ★.
-Unsealed full programs still need Dan's seal. For cuts, the live keep list must parse and resolve without overrides,
-and at least `--min-mib` (default 1) must be movable. An all-kept recheck leaves no cut or pending export.
+`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing to Workflowy;
+the daily archive stays halted until Dan turns it back on (§11). With `--apply`, it seals done quick programs after two
+quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
+least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's
+clock, so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic
+seal; the daily never clears a ★. Unsealed full programs still need Dan's seal.
 
-After staging verified exports of sealed program roots, the batch refreshes the cache once, archives pending cuts,
-and deletes a sealed root only if the refreshed subtree still matches its verified file. The program's lock
-excludes Seal and Unseal from its export through deletion. GUI edits after the shared refresh are not covered.
-Changed or short exports leave the program in Workflowy for the next run. One `system.archives.list` reports the
-files' states; a file is `dormant` until the cache sees the root gone, then `active`. Archived program handles still
-read, but a seal archived with its program cannot be undone.
+For each full program it runs the freeze sweep first (§7.3; `oc.sh freeze_sweep`), a dry run unless `--sweep-apply` —
+`--apply` alone never applies it — whose per-program summary is what is quiet and not frozen. Then the cut's plan. Each
+line names what moved or would move, the frozen roots still waiting and why, and the sweep's summary. A plan with nothing
+ripe leaves no cut or pending export.
+
+The batch exports in one order. The pending Docks whose cut receipts name frozen roots are exported first (verified, with
+the node count the ledger expects), and the sealed program roots are staged, before the one `system.cache.refresh`. After
+it, each sealed root's refreshed subtree is compared with its file and then deleted — a head holding a frozen root only
+after `freeze.verify` answers equal, naming its verified export. A pending Dock whose receipts name frozen roots is
+verified the same way before its delete. A Dock the old planner cut (no frozen root) keeps the old order: export after the
+refresh, plain delete. A changed or unknown answer, or a daemon that does not know the verbs, deletes nothing. The
+program's lock excludes Seal and Unseal from its export through deletion. GUI edits after the shared refresh are not
+covered. Changed or short exports leave the program in Workflowy for the next run. One `system.archives.list` reports the
+files' states; a file is `dormant` until the cache sees the root gone, then `active`. Archived program handles still read,
+but a seal archived with its program cannot be undone.
 
 `oc-archive-daily.timer` is the only scheduled owner. It runs `oc.sh archive_daily --apply` at **19:00 UTC**
 (2 PM Eastern standard time, 3 PM daylight time), once a day with no catch-up runs. It is a **system** unit in
@@ -1343,10 +1317,10 @@ daemon and may need a connected tab; a run longer than 20 hours is stopped. It w
 `journalctl -u oc-archive-daily.service`.
 
 Every run prints and records each held or failed program with its Workflowy size (`tree_bytes`, the `tree:`
-metric), its exact reason (a ConductorState or quick-root YAML error names the node, the note line and every
-further line the same repair must fix; keep-list words such as `RESULT` after a handle, or a git hash, are read as
-prose, never as a missing handle) and its owner (the newest registry row and whether a steer reaches it now). A
-healthy quick program given with `--program` reads as quick, never planned as a full one.
+metric), its exact reason (a quick program whose root records do not parse names the node, the note line and every
+further line the same repair must fix; otherwise it is the freeze fact that could not be read — the register, the
+journal, `freeze.verify`, or who is live — or a parent cycle) and its owner (the newest registry row and whether a
+steer reaches it now). A healthy quick program given with `--program` reads as quick, never planned as a full one.
 
 **Surfacing comes first** (Dan's ruling [ap:32YZXP]). One notice per scheduled run goes to the Manager on duty
 or the inbox (`oc.sh steer --manager --asks`, never cropped below about 200,000 characters, `oc_steer.ARCHIVE_CAP`)
@@ -1359,7 +1333,7 @@ fixes under Dan's standing ruling [ap:G5MLJR] (any record, live or dead Conducto
 program; halt only when a fix is dangerous or ambiguous), and the notice says so. `daily/schedule/holds.json`
 keeps exactly the programs held now, with the day each was first held (a large one held a day or more gets a
 "held since" line). `oc.sh archive_schedule --repair "[ap:X]"` prints one program's reasons and hints. The next
-daily run reads the repaired records again.
+daily run reads the same facts again.
 
 **Do a program's records parse?** `oc.sh records_check "[ap:PROG]"` (read-only; `--note HANDLE` adds a note,
 `--json`) checks every YAML block of the root note (program_interface, policy/quick_state) and of its live
@@ -1410,9 +1384,12 @@ slot and while it runs, while a Seal all is queued or running, and while the dai
 (`/tmp/oc_archive_cut.lock`) is held. Then: the moves (each read live first; gone or already moved is normal), and,
 under the block's programs' seal locks, one verified export installed as `ManagerLibrary\workflowy\manager-sessions-
 NNN-MMM.json` (never replacing a file), the export checked again, one `system.cache.refresh`, a second export
-compared with the first (an edit between export and delete stops the run and removes its file), `node.delete`, and
-`system.archives.list` (the new file reads `dormant` until the daemon's next refresh). A re-run after any stop
-finishes the job. Exit 0 planned or done, 1 stopped (said plainly; nothing deleted unless it says so), 2 not now.
+compared with the first (an edit between export and delete stops the run and removes its file), then `node.delete`: a
+block holding a frozen root only after `freeze.verify` answers equal, through `node.delete` with `verified_export`; with
+no frozen root it deletes as before. A daemon that refuses `verified_export` deletes nothing, keeps the verified file and
+stops with that reason (it is never retried without it). Then `system.archives.list` (the new file reads `dormant` until
+the daemon's next refresh). A re-run after any stop finishes the job. Exit 0 planned or done, 1 stopped (said plainly;
+nothing deleted unless it says so), 2 not now.
 
 ## Archive measure
 

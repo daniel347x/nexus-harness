@@ -336,13 +336,14 @@ def test_allocator_compatibility_failure_warns_once_and_returns_live_rows(monkey
 def test_daily_cut_keeps_the_untagged_registry_fixture_even_when_finished():
     import oc_archive_cut as cut
     from test_oc_archive_cut import row
+    from test_oc_archive_frozen import ripe_facts
     archive_note = (registry.ARCHIVE_KEY + ':\n  schema_version: 1\n  program: "[ap:ROOT]"\n  sessions:\n'
                     + compose_row(9, "resume", False, "Dan", ["[ap:BRIEF1]"], "    "))
     fixture = row(1, registry.ARCHIVE_TITLE, ap=ARCHIVE, note=archive_note)
-    state = {"active_scopes": [], "keep_writable": {"nodes": [], "written": 100}}
-    plan = cut.plan_cut({"uuid": "root"}, [fixture], {registry.POINTER: ARCHIVE, "sessions": []},
-                        state, finished=True)
-    assert plan["program"] == []
-    assert plan["number"] == 9
-    kept = next(item for item in plan["stays"] if item["row"].get("ap_id") == ARCHIVE)
-    assert "fixture" in kept["reasons"] or "registry_fixture" in kept["reasons"]
+    plan = cut.plan_cut({"uuid": "root"}, [fixture], ripe_facts([]),
+                        interface={registry.POINTER: ARCHIVE, "sessions": []})
+    # The registry fixture is not a frozen root, so the cut never moves it, tagged or not.
+    assert plan["program"] == [] and plan["stays"] == [] and plan["candidates"] == []
+    assert plan["number"] == 9  # the earlier-record Dock's number still comes from the full registry
+    assert plan["summary"]["eligible"]["nodes"] == 0
+    assert plan["summary"]["kept"]["by_reason"]["not frozen"]["nodes"] == 2  # the program root too

@@ -281,7 +281,7 @@ def test_work_days_are_calendar_days_in_the_zone_with_a_work_write():
     ]
     got = F.work_days(lines, program_rows(), ROOT, zone="America/New_York", frozen_roots=FROZEN)
     assert got == {"days": ["2026-11-23", "2026-11-24"], "counted": 2, "excluded": {"control": 1, "steer": 1},
-                   "lines": 4}
+                   "lines": 4, "last": F._epoch("2026-11-24T15:00:20Z"), "last_unknown": None, "untimed": 0}
 
 
 def test_the_window_counts_complete_work_days_after_the_freeze_day_and_never_today():

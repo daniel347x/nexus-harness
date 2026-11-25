@@ -397,3 +397,64 @@ def test_promoted_quick_program_is_never_automatically_sealed(wf):
     report = run(wf)
     assert not report["quick_seals"] and not report["sealed_programs"]
     assert "point.capture" not in ops(wf) and "cache.refresh" not in ops(wf)
+
+
+# MasterSpec [ap:NMAS6N] §4.8, rev 2 ruling 4: a sealed head holding a frozen root is deleted only after
+# freeze.verify answers equal, naming its verified export; with none it is deleted exactly as before (rule 2).
+def frozen_daemon(wf, *, answer="equal", known=True, delete_code=None):
+    original = wf.call
+
+    async def call(family, verb, params):
+        if verb == "freeze.verify":
+            wf.calls.append((family, verb, params))
+            if not known:
+                return json.dumps({"success": False, "operation": None,
+                                   "error": {"code": "unknown_operation", "message": "Unknown node operation"}})
+            return json.dumps({"success": True, "results": [{"handle": h, "root": h, "answer": answer}
+                                                            for h in params["handles"]]})
+        if verb == "delete" and delete_code:
+            wf.calls.append((family, verb, params))
+            return json.dumps({"success": False, "error": {"code": delete_code, "message": "refused"}})
+        return await original(family, verb, params)
+    wf.call = call
+
+
+def test_a_sealed_head_without_a_frozen_root_is_deleted_exactly_as_before(wf):
+    install_seal(wf)
+    run(wf)
+    assert [p for _, v, p in wf.calls if v == "delete"] == [{"node_handle": "root"}]
+    assert "freeze.verify" not in ops(wf)
+
+
+def test_a_sealed_head_holding_a_frozen_root_is_verified_then_deleted_naming_its_export(wf):
+    install_seal(wf)
+    wf.nodes["job"]["name"] += " #frozen"
+    frozen_daemon(wf)
+    report = run(wf)
+    row = report["sealed_programs"][0]
+    assert ops(wf).index("cache.refresh") < ops(wf).index("freeze.verify") < ops(wf).index("delete")
+    assert [p for _, v, p in wf.calls if v == "freeze.verify"] == [{"handles": ["job"]}]
+    assert [p for _, v, p in wf.calls if v == "delete"] == [{"node_handle": "root", "verified_export": row["file"]}]
+    assert row["outcome"] == "archived"
+
+
+@pytest.mark.parametrize("answer, known", [("changed", True), ("unknown", True), (None, False)])
+def test_a_frozen_root_that_does_not_verify_equal_keeps_the_sealed_head(wf, answer, known):
+    install_seal(wf)
+    wf.nodes["job"]["name"] += " #frozen"
+    frozen_daemon(wf, answer=answer, known=known)
+    row = run(wf)["sealed_programs"][0]
+    assert "delete" not in ops(wf) and "root" in wf.nodes
+    assert row["outcome"] == "held" and "nothing deleted" in row["why"]
+    assert ("the daemon has no node.freeze.verify yet" in row["why"]) == (not known)
+    assert list(wf.folder.glob("program-*.json")) == []  # its own export removed: nothing was deleted
+
+
+def test_a_daemon_refusing_verified_export_deletes_nothing_and_keeps_the_verified_file(wf):
+    install_seal(wf)
+    wf.nodes["job"]["name"] += " #frozen"
+    frozen_daemon(wf, delete_code="forbidden_parameter")
+    row = run(wf)["sealed_programs"][0]
+    assert [p.get("verified_export") is not None for _, v, p in wf.calls if v == "delete"] == [True]  # never retried
+    assert row["outcome"] == "exported_not_deleted" and "verified_export" in row["why"]
+    assert "root" in wf.nodes and len(list(wf.folder.glob("program-*.json"))) == 1

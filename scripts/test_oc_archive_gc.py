@@ -1,13 +1,93 @@
 """Cut-owned artifact lifecycle, with four-file scry and exact keystone fakes."""
 import asyncio
 import json
+from copy import deepcopy
 from pathlib import Path
 import shutil
 
 import pytest
 
 import oc_archive_cut as A
-from test_oc_archive_narrow import Fake, IDS, planned
+
+IDS = {key:f"{n:08x}-1111-4111-8111-111111111111" for n,key in enumerate(
+    ("parent","root","state","wave","one","final1","edit1","two","final2","edit2","dock","history"),1)}
+
+
+def records():
+    """A complete program subtree beneath IDS['root']: a state record, two waves with their children, a Dock."""
+    def row(key,parent,note=""):
+        return {"id":IDS[key],"name":f"[ap:{key.upper()}] {key}","parent_id":IDS.get(parent),"note":note,
+                "createdAt":1,"modifiedAt":1,"completed":False}
+    rows = [row("parent",None),row("root","parent"),row("state","root"),row("wave","root")]
+    for n,key in enumerate(("one","two"),1):
+        rows.extend([row(key,"wave"),row(f"final{n}",key),row(f"edit{n}",key)])
+    rows.append(row("dock","parent"))
+    return rows
+
+
+class Fake:
+    """The file-scry daemon: an in-memory tree answered through node.scry/ancestors/move only."""
+    def __init__(self):
+        self.rows = {r["id"]:r for r in records()}
+        self.calls, self.moves = [], []
+        self.after_first = None
+        self.fail_second = False
+
+    def resolve(self,handle):
+        ids = [i for key,i in IDS.items() if handle in (i,f"[ap:{key.upper()}]")]
+        assert len(ids) == 1, handle
+        return ids[0]
+
+    def subtree(self,identifier):
+        result = [identifier]
+        for r in self.rows.values():
+            if r.get("parent_id") == identifier:
+                result.extend(self.subtree(r["id"]))
+        return result
+
+    async def read_note(self,handle):
+        r = self.rows[self.resolve(handle)]
+        return r["name"],r["note"]
+
+    async def call(self,family,verb,params):
+        self.calls.append((family,verb,deepcopy(params)))
+        if verb == "ancestors":
+            assert family == "node" and params["markers"] is False and params["metrics"] is False
+            chain,identifier = [],self.resolve(params["node_handle"])
+            while identifier in self.rows:
+                r=self.rows[identifier]
+                # Real markers-off ancestry has NO timestamps or note.
+                chain.insert(0,{k:r[k] for k in ("id","name","parent_id")})
+                identifier=r.get("parent_id")
+            return json.dumps({"success":True,"rows":chain})
+        if verb == "scry":
+            assert family == "node" and params["allow_anchor_dock"] is True and params["size_limit"] > len(self.rows)
+            identifier=self.resolve(params["root_handle"])
+            selected=self.subtree(identifier)
+            depth=params.get("depth")
+            def tree(i,level):
+                r=deepcopy(self.rows[i]);children=[c["id"] for c in self.rows.values() if c.get("parent_id")==i]
+                limited=depth is not None and level>=depth and bool(children)
+                r.update(children=[] if limited else [tree(c,level+1) for c in children],
+                         children_status="truncated_by_depth" if limited else "complete")
+                return r
+            root=self.rows[identifier]
+            terrain={"export_root_id":identifier,"export_root_name":root["name"],"export_root_note":root["note"],
+                     "nodes":[tree(c["id"],1) for c in self.rows.values() if c.get("parent_id")==identifier],
+                     "export_root_children_status":"complete","original_ids_seen":selected}
+            Path(params["output_file"]).write_text(json.dumps(terrain))
+            return json.dumps({"success":True,"mode":"file","node_count":len(selected)})
+        if verb == "dock.peek":
+            return json.dumps({"success":True,"rows":[{"uuid":IDS["dock"],"name":"root · earlier record, cut at -000","ap_id":"[ap:DOCK]"}]})
+        assert (family,verb)==("node","move")
+        if self.fail_second and self.moves:
+            raise RuntimeError("lost move acknowledgement")
+        identifier=params["node_handle"]
+        self.moves.append(identifier)
+        self.rows[identifier]["parent_id"]=params["parent_handle"]
+        if len(self.moves)==1 and self.after_first:
+            self.after_first(self)
+        return json.dumps({"success":True})
 
 
 class ReadAborted(BaseException):
@@ -30,6 +110,11 @@ class Files(Fake):
         pass
 
     async def call(self, family, verb, params):
+        if verb == "freeze.status":
+            self.calls.append((family, verb, params))
+            return json.dumps({"success": False, "operation": None,
+                               "error": {"code": "unknown_operation",
+                                         "message": "Unknown node operation 'freeze.status'."}})
         reply = await super().call(family, verb, params)
         if verb != "scry":
             return reply
@@ -77,61 +162,36 @@ def assert_clean(wf):
     assert all(not path.exists() for path in wf.backup_files)
 
 
-async def prepare(wf, mode):
-    if mode == "main":
-        return None
-    root, parent, plan = await planned(wf, A.SCRY_DIR)
-    if mode == "legacy":
-        root.pop("_snapshot_records")
-    entry = next(e for e in plan["program"] if e["row"]["id"] == IDS["two"])
-    return root, parent, plan, entry
+async def invoke(wf):
+    """The one remaining read path: one complete file-scry plus its keystone, cleaned by its own run owner."""
+    return await A.read_program(wf, IDS["root"])
 
 
-async def invoke(wf, mode, prepared=None):
-    if mode == "main":
-        return await A.read_program(wf, IDS["root"])
-    root, parent, plan, entry = prepared
-    if mode == "narrow":
-        return await A.read_move_evidence(wf, root, entry)
-    return await A.apply_cut(wf, root, parent, plan)
-
-
-@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
-def test_all_read_paths_remove_four_files_and_their_exact_keystones(mode, tmp_path, capsys):
+def test_all_read_paths_remove_four_files_and_their_exact_keystones(tmp_path, capsys):
     wf = Files(tmp_path)
     foreign = wf.backups / "another-call.json"
     foreign.write_text("not ours")
-    async def run():
-        result = await invoke(wf, mode, await prepare(wf, mode))
-        if mode == "main":
-            assert result[0]["_read_artifact"] is None
-        elif mode == "narrow":
-            assert result["eligible"] and result["artifact_bytes"] > 0
-    asyncio.run(run())
+    result = asyncio.run(invoke(wf))
+    assert result[0]["_read_artifact"] is None
     assert_clean(wf)
     assert foreign.read_text() == "not ours"
     out = capsys.readouterr().out
     assert "CLEANUP: removed " in out and "keystones 0 B" not in out
 
 
-@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
 @pytest.mark.parametrize("damage,exception", [
     ("inventory", A.InventoryIncomplete), ("json", json.JSONDecodeError),
     ("jcall", RuntimeError), ("transport", RuntimeError), ("aborted", ReadAborted),
 ])
-def test_failed_reads_clean_before_propagating_the_original_error(mode, damage, exception, tmp_path):
+def test_failed_reads_clean_before_propagating_the_original_error(damage, exception, tmp_path):
     wf = Files(tmp_path)
-    async def run():
-        prepared = await prepare(wf, mode)
-        wf.damage = damage
-        with pytest.raises(exception):
-            await invoke(wf, mode, prepared)
-    asyncio.run(run())
+    wf.damage = damage
+    with pytest.raises(exception):
+        asyncio.run(invoke(wf))
     assert_clean(wf)
 
 
-@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
-def test_rmtree_failure_is_warned_retried_and_does_not_skip_other_reads(mode, tmp_path, monkeypatch, capsys):
+def test_rmtree_failure_is_warned_retried_and_does_not_skip_other_reads(tmp_path, monkeypatch, capsys):
     wf = Files(tmp_path)
     real = shutil.rmtree
     failed = []
@@ -140,11 +200,8 @@ def test_rmtree_failure_is_warned_retried_and_does_not_skip_other_reads(mode, tm
             failed.append(path)
             raise OSError("injected rmtree failure")
         return real(path, *args, **kwargs)
-    async def run():
-        prepared = await prepare(wf, mode)
-        monkeypatch.setattr(shutil, "rmtree", transient)
-        await invoke(wf, mode, prepared)
-    asyncio.run(run())
+    monkeypatch.setattr(shutil, "rmtree", transient)
+    asyncio.run(invoke(wf))
     assert failed
     assert_clean(wf)
     assert "WARN: scry cleanup failed" in capsys.readouterr().out

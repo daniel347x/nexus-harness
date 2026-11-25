@@ -8,49 +8,75 @@ from unittest.mock import patch
 import pytest
 import oc_archive_cut as A
 import oc_archive_daily as D
+from test_oc_archive_frozen import NOW
 
 
-@pytest.mark.parametrize("change", ["keep", "scope", "structured_scope", "in_flight", "already_moved", "resolved"])
-def test_rechecks_each_move_new_keeps_writers_scopes_and_resume(change):
-    root = {"uuid": "root", "name": "[ap:ROOT] Program"}
-    parent = {"id": "parent", "name": "Session"}
-    rows = [{"uuid": i, "name": f"[ap:{i.upper()}] completed socket", "parent_id": "root", "note": "## Result\ndone", "modified_at": 1} for i in ("one", "two")]
-    state = {"active_scopes": [], "keep_writable": {"written": 1, "nodes": []}}
-    original = {"number": 0, "closed": "previous wave", "program": [{"row": r} for r in rows], "working": []}
-    calls, reads = [], []
+import oc_freeze as F
+from oc_archive_inventory import inventory_row
+from test_oc_archive_frozen import FROZEN_AT, DAYS, FreezeDaemon, ROOT, ROOT_ID, node, ripe_facts, uid
 
-    class WF:
-        async def call(self, family, verb, params):
-            calls.append((family, verb, params))
-            assert family in ("anchor", "node") and verb in ("dock.peek", "move")
-            return json.dumps({"success": True, "rows": [{"uuid": "dock", "name": "Program · earlier record, cut at -000", "ap_id": "[ap:DOCK]"}]})
 
-    async def read_current(wf, handle):
-        assert handle == "root"
-        reads.append(handle)
-        current_rows, current_state = rows, state
-        if len(reads) == 2:
-            if change == "keep":
-                current_state = {**state, "keep_writable": {"written": 2, "nodes": ["[ap:TWO]"]}}
-            elif change == "scope":
-                current_state = {**state, "active_scopes": "[ap:TWO]"}
-            elif change == "structured_scope":  # Conversation view's shape; its note's [ap:ONE] is prose
-                current_state = {**state, "active_scopes": [{"primary": "[ap:TWO]", "label": "U2 open",
-                                                              "note": "Accepted frontier [ap:ONE] rev 1"}]}
-            elif change in ("in_flight", "resolved"):
-                current_state = {**state, "in_flight": [{"socket": "[ap:TWO]", "status": "partial" if change == "in_flight" else "resolved (accepted)"}]}
-            elif change == "already_moved":
-                current_rows = [rows[0]]
-        return root, parent, current_rows, {}, current_state
+class Recheck(FreezeDaemon):
+    """The facts asked again before each move: node.ancestors, freeze.status, activity, freeze.verify; then the move."""
 
+    def __init__(self, parents, **kw):
+        super().__init__(**kw)
+        self.parents = parents
+
+    async def call(self, family, verb, params=None):
+        if verb == "ancestors":
+            self.calls.append((family, verb, params))
+            handle = params["node_handle"]
+            return json.dumps({"success": True, "rows": [{"id": "vault", "name": "Workflowy"},
+                                                         {"id": ROOT_ID, "name": ROOT["name"], "parent_id": "vault"},
+                                                         {"id": handle, "name": "⚡ done #frozen",
+                                                          "parent_id": self.parents.get(handle, ROOT_ID)}]})
+        if verb in ("dock.peek", "move", "dock.create", "point.assign_id"):
+            self.calls.append((family, verb, params))
+            return json.dumps({"success": True, "rows": [], "detail": {"uuid": "dock"}, "ap_id": "[ap:DOCK]"})
+        return await super().call(family, verb, params)
+
+
+@pytest.mark.parametrize("change", ["unchanged", "contested", "thawed", "refrozen", "verify_changed", "pinned",
+                                    "live_socket", "moved", "no_verbs"])
+def test_each_move_asks_again_for_the_facts_of_6_2(change):
+    """§6.3: before each move the cut asks again for §6.2's facts and re-runs no rule; the first root moves, the
+    second meets the change."""
+    rows = [inventory_row(r) for r in (ROOT, node(1, "⚡ one #frozen"), node(2, "⚡ two #frozen"))]
+    root = {**inventory_row(ROOT), "_rows": rows}
+    plan = A.plan_cut(ROOT, rows, ripe_facts([uid(1), uid(2)]), now=NOW)
+    assert [e["row"]["id"] for e in plan["program"]] == [uid(1), uid(2)]
+    entry = {"status": "frozen", "registered": True, "marked": True, "contested": False, "frozen_at": FROZEN_AT}
+    roots = [{"root": uid(1), **entry}, {"root": uid(2), **entry}]
+    lines = [{"t": f"{d}T15:00:00Z", "verb": "node.edit", "kind": "edit", "outcome": "accepted", "target": uid(9),
+              "ancestors": ["vault", ROOT_ID, uid(9)], "tags": []} for d in DAYS]
+    wf = Recheck({uid(2): "elsewhere"} if change == "moved" else {}, roots=roots, lines=lines, known=change != "no_verbs")
+    if change == "contested":
+        roots[1].update(contested=True, contest={"event": "refused", "at": "t", "verb": "node.edit"})
+    if change == "thawed":
+        roots[1].update(status="thawed", registered=False)
+    if change == "refrozen":
+        roots[1].update(frozen_at="2026-11-25T08:00:00Z")
+    if change == "verify_changed":
+        wf.answers[uid(2)] = "changed"
+    if change == "pinned":
+        wf.pins = [uid(2)]
+    live = {"readable": True, "notes": [], "sessions": [
+        {"id": "cc-live", "socket": uid(2)[:8], "live": change == "live_socket", "why": "input unanswered"}]}
     out = io.StringIO()
-    with patch.object(A, "read_program", read_current), contextlib.redirect_stdout(out):
-        asyncio.run(A.apply_cut(WF(), root, parent, original))
-    assert reads == ["root", "root"]
-    moved = [p["node_handle"] for _, v, p in calls if v == "move"]
-    assert moved == (["one", "two"] if change == "resolved" else ["one"])
-    assert ("KEPT NOW" in out.getvalue()) == (change != "resolved")
-    assert not any(v in ("edit", "export", "delete", "cache.refresh") for _, v, _ in calls)
+    with patch.object(F, "live_sessions", return_value=live), patch.object(A.time, "time", return_value=NOW), \
+            contextlib.redirect_stdout(out):
+        asyncio.run(A.apply_cut(wf, root, {"id": "parent", "name": "Session"}, plan))
+    moved = [p["node_handle"] for _, v, p in wf.calls if v == "move"]
+    assert moved == ([] if change == "no_verbs" else [uid(1)] if change != "unchanged" else [uid(1), uid(2)])
+    if change != "unchanged":
+        expected = {"contested": "contested (refused t, node.edit)", "thawed": "marked, but the register holds it thawed",
+                    "refrozen": "window 0/2 work days", "verify_changed": "verify: changed",
+                    "pinned": f"pinned: {uid(2)[:8]}", "live_socket": "live session cc-live (input unanswered)",
+                    "moved": "moved since the plan", "no_verbs": "the daemon has no node.freeze.status yet"}[change]
+        assert f"KEPT NOW (program): {uid(2)[:8]}" in out.getvalue() or "KEPT NOW (program)" in out.getvalue()
+        assert expected in out.getvalue()
+    assert not any(v in ("edit", "export", "delete", "cache.refresh", "freeze", "unfreeze") for _, v, _ in wf.calls)
 
 
 class LazyDestinationWorkflowy:
@@ -83,8 +109,7 @@ def planned_entry(identifier, level="program"):
 
 
 def proof(eligible):
-    return {"eligible": eligible, "reasons": [] if eligible else ["active_scope_ancestor_not_proven_connective"],
-            "read_seconds": 0, "artifact_bytes": 0}
+    return {"eligible": eligible, "reasons": [] if eligible else ["verify: changed"], "read_seconds": 0}
 
 
 def test_an_empty_plan_prepares_no_destination_or_export(capsys):
@@ -106,7 +131,7 @@ def test_all_rechecks_kept_create_no_dock_lane_id_ledger_or_export(lanes, capsys
     for lane in lanes:
         plan[lane].append(planned_entry(lane))
 
-    async def kept(wf, root, entry, **kwargs):
+    async def kept(wf, root, entry, plan):
         events.append(("recheck", entry["row"]["uuid"]))
         return proof(False)
 
@@ -127,10 +152,10 @@ def test_all_rechecks_kept_create_no_dock_lane_id_ledger_or_export(lanes, capsys
 def test_destinations_follow_the_first_allowed_move_in_each_lane(program_allowed, working_allowed):
     events = []
     root = {"uuid": "root", "name": "Program", "_snapshot_records": []}
-    plan = {"number": 1, "closed": "wave", "program": [planned_entry("p")],
+    plan = {"number": 1, "program": [planned_entry("p")],
             "working": [planned_entry("w1", "Working notes"), planned_entry("w2", "Working notes")]}
 
-    async def checked(wf, root, entry, **kwargs):
+    async def checked(wf, root, entry, plan):
         identifier = entry["row"]["uuid"]
         events.append(("recheck", identifier))
         return proof(program_allowed if identifier == "p" else working_allowed)
@@ -158,9 +183,9 @@ def test_destinations_follow_the_first_allowed_move_in_each_lane(program_allowed
 def test_confirmed_moves_still_record_a_stopped_cut_on_a_later_recheck_error():
     events = []
     root = {"uuid": "root", "name": "Program", "_snapshot_records": []}
-    plan = {"number": 1, "closed": "wave", "program": [planned_entry("p1"), planned_entry("p2")], "working": []}
+    plan = {"number": 1, "program": [planned_entry("p1"), planned_entry("p2")], "working": []}
 
-    async def checked(wf, root, entry, **kwargs):
+    async def checked(wf, root, entry, plan):
         if entry["row"]["uuid"] == "p2":
             raise RuntimeError("Fixture recheck interrupted")
         return proof(True)
@@ -173,26 +198,37 @@ def test_confirmed_moves_still_record_a_stopped_cut_on_a_later_recheck_error():
     assert receipt["bytes"] == 10
 
 
+SWEPT = {"apply": False, "matches": [], "would_freeze": [], "applied": [], "problems": [], "live": {"sessions": [], "notes": []},
+         "work": None, "title": "P", "program": "[ap:ROOT]", "settings": {}}
+
+
 def test_daily_all_kept_rechecks_are_held_without_a_pending_export():
     root = {"uuid": "root", "name": "Sample Swarm", "_snapshot_records": []}
-    row = {"uuid": "done", "name": "Finished socket", "parent_id": "root", "note": "## Result\ndone", "modified_at": 1}
-    state = {"active_scopes": [], "keep_writable": {"written": 1, "nodes": []}}
+    row = {"uuid": "done", "name": "Finished socket #frozen", "parent_id": "root", "note": "## Result\ndone", "modified_at": 1}
     args = type("Args", (), {"min_mib": 0, "apply": True})()
     events = []
     wf = LazyDestinationWorkflowy(events)
 
     async def read_program(wf, program):
-        return root, {"id": "parent"}, [row], {}, state
+        return root, {"id": "parent"}, [row], {}
+
+    async def read_facts(wf, program, root, rows, interface):
+        return ripe_facts(["done"])
 
     async def kept(*args, **kwargs):
         return proof(False)
 
-    with patch.object(A, "read_program", read_program), patch.object(A, "read_move_evidence", kept):
+    async def sweep(*args, **kwargs):
+        return SWEPT
+
+    with patch.object(A, "read_program", read_program), patch.object(A, "read_facts", read_facts), \
+            patch.object(A, "read_move_evidence", kept), patch.object(D.oc_freeze_sweep, "sweep", sweep), \
+            patch.object(A.time, "time", return_value=NOW):
         result = asyncio.run(D.one_program(wf, "[ap:ROOT]", args))
     assert result["outcome"] == "held"
     assert result["moved"] == result["moved_bytes"] == 0
     assert result["planned"] == 1
-    assert "all planned subtrees were kept by current evidence" in D.line_for(result)
+    assert "all planned frozen roots were kept by their recheck" in D.line_for(result)
     assert "dock" not in result
     assert not A.ledger_path().exists()
     assert asyncio.run(D.export_pending(wf, True)) == ([], {})
@@ -203,9 +239,15 @@ def test_daily_empty_plan_never_calls_apply_even_with_zero_minimum():
     args = type("Args", (), {"min_mib": 0, "apply": True})()
 
     async def read_program(wf, program):
-        return {"uuid": "root", "name": "Program"}, {"id": "parent"}, [], {}, {
-            "active_scopes": [], "keep_writable": {"written": 1, "nodes": []}}
+        return {"uuid": "root", "name": "Program"}, {"id": "parent"}, [], {}
 
-    with patch.object(A, "read_program", read_program), patch.object(A, "apply_cut", side_effect=AssertionError("No cut")):
+    async def read_facts(wf, program, root, rows, interface):
+        return ripe_facts([])
+
+    async def sweep(*args, **kwargs):
+        return SWEPT
+
+    with patch.object(A, "read_program", read_program), patch.object(A, "read_facts", read_facts), \
+            patch.object(D.oc_freeze_sweep, "sweep", sweep), patch.object(A, "apply_cut", side_effect=AssertionError("No cut")):
         result = asyncio.run(D.one_program(None, "[ap:ROOT]", args))
     assert result["outcome"] == "nothing_to_cut"

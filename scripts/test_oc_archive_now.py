@@ -1,4 +1,4 @@
-"""Archiving now: suffixed Working notes, write-once closures, per-run keep overrides and the daily runner.
+"""Archiving now: the Working-notes lane, the daily runner (its sweep, its holds) and its archive step.
 
 Pure planner checks plus a mocked Workflowy; never touches Workflowy or the live cut ledger.
 """
@@ -12,7 +12,9 @@ from unittest.mock import patch
 import oc_archive_cut as A
 import oc_archive_daily as D
 from oc_archive_inventory import inventory_row
+import oc_freeze as F
 from oc_freeze import is_working_notes
+from test_oc_archive_frozen import NOW, FreezeDaemon, ripe_facts
 
 
 def row(n, name, parent="root", ap=None, **kw):
@@ -46,189 +48,70 @@ class WorkingNotesFixture(unittest.TestCase):
 
     def test_suffixed_working_notes_children_use_the_working_notes_lane(self):
         working = row(1, "📁 Working notes · Sample Swarm")
-        socket = row(2, "⚡ QUICK · done", working["uuid"], note="## Result\ndone")
-        plan = A.plan_cut(ROOT, [working, socket], {}, state([]))
-        self.assertEqual(ids(plan["working"]), [socket["uuid"]])
+        socket = row(2, "⚡ QUICK · done #frozen", working["uuid"], note="## Result\ndone")
+        deeper = row(3, "📁 a unit's folder", working["uuid"])
+        inner = row(4, "⚡ QUICK · inner #frozen", deeper["uuid"])
+        plan = A.plan_cut(ROOT, [working, socket, deeper, inner], ripe_facts([socket["uuid"], inner["uuid"]]), now=NOW)
+        self.assertEqual(ids(plan["working"]), [socket["uuid"], inner["uuid"]])
         self.assertEqual(plan["program"], [])
-        self.assertIn("placement_fixture", {e["row"]["uuid"]: e for e in plan["stays"]}[working["uuid"]]["reasons"])
-
-    def test_two_working_notes_warn(self):
-        plan = A.plan_cut(ROOT, [row(1, "📁 Working notes"), row(2, "📁 Working notes · old")], {}, state([]))
-        self.assertTrue(any(w.startswith("working_notes_duplicate") for w in plan["warnings"]))
 
 
-class WriteOnceClosures(unittest.TestCase):
-    def setUp(self):
-        self.working = row(1, "📁 Working notes")
-
-    def plan(self, *rows, keep=None):
-        return A.plan_cut(ROOT, [self.working, *rows], {}, state(keep if keep is not None else []))
-
-    def test_steers_and_qas_close_by_their_tag_at_any_depth(self):
-        steer = row(2, "📨 Steer · for the Manager #prog-steer--expand", self.working["uuid"], note="message")
-        root_steer = row(3, "📨 Steer · root-level #prog-steer", note="message")
-        holder = row(4, "living page", self.working["uuid"])
-        deep_qa = row(5, "💬 Q&A · deep #prog-steer--expand", holder["uuid"], note="**Question:** q\n**Answer:** a")
-        plan = self.plan(steer, root_steer, holder, deep_qa)
-        self.assertEqual(ids(plan["working"]), [steer["uuid"], deep_qa["uuid"]])
-        self.assertEqual(ids(plan["program"]), [root_steer["uuid"]])
-        self.assertEqual(plan["closures"][steer["uuid"]]["kind"], "exchange_record")
-
-    def test_title_only_and_near_miss_tags_do_not_close(self):
-        rows = [row(2, "📨 Steer · no tag", self.working["uuid"]),
-                row(3, "💬 Q&A · no tag", self.working["uuid"]),
-                row(4, "x #prog-steering", self.working["uuid"]),
-                row(5, "y #prog-steer-x", self.working["uuid"]),
-                row(6, "z", self.working["uuid"], note="prog-steer in prose")]
-        plan = self.plan(*rows)
-        self.assertEqual(plan["working"], [])
-
-    def test_declared_closed_tag_closes(self):
-        page = row(2, "🗄️ ConductorState archive · v83 #prog-closed", self.working["uuid"], note="conductor_state_v83: {}")
-        self.assertEqual(ids(self.plan(page)["working"]), [page["uuid"]])
-
-    def test_missing_record_time_gives_no_closure_and_a_warning(self):
-        steer = row(2, "📨 Steer #prog-steer--expand", self.working["uuid"], created_at=None, modified_at=None)
-        plan = self.plan(steer)
-        self.assertEqual(plan["working"], [])
-        self.assertTrue(any(w.startswith("record_time_missing") for w in plan["warnings"]))
-
-    def test_keeps_still_win_over_write_once_closures(self):
-        steer = row(2, "📨 Steer #prog-steer--expand", self.working["uuid"], ap="[ap:STEER1]")
-        plan = self.plan(steer, keep=["[ap:STEER1]"])
-        self.assertEqual(plan["working"], [])
-        flight = A.plan_cut(ROOT, [self.working, steer], {}, {**state([]), "in_flight": [{"socket": "[ap:STEER1]"}]})
-        self.assertEqual(flight["working"], [])
-
-    def test_finished_navigator_socket_closes_unfinished_does_not(self):
-        done = row(2, "Navigator · U01 #prog-navigator--expand", self.working["uuid"], note=NAVIGATOR_DONE)
-        child = row(3, "🧭 🗣️ For the human · Navigator · U01 #prog-human", done["uuid"], note="account")
-        prompt_only = row(4, "Navigator · U02 #prog-navigator--expand", self.working["uuid"],
-                          note="Write an account.\nSteer: no | review_audit | ask_human as your manual\nThen stop.")
-        untagged = row(5, "Navigator · U03", self.working["uuid"], note=NAVIGATOR_DONE)
-        plan = self.plan(done, child, prompt_only, untagged)
-        self.assertEqual(ids(plan["working"]), [done["uuid"]])
-        self.assertEqual(plan["closures"][done["uuid"]]["kind"], "navigator_account")
-        self.assertEqual(plan["working"][0]["nodes"], 2)
-
-
-class KeepOverrides(unittest.TestCase):
-    def setUp(self):
-        self.working = row(1, "📁 Working notes · P")
-        self.done = row(2, "⚡ QUICK · done", self.working["uuid"], note="## Result\ndone")
-        self.living = row(3, "Resource coordination", self.working["uuid"], note="still written")
-        self.named = row(4, "⚡ QUICK · revised in place", self.working["uuid"], ap="[ap:NAMED1]", note="## Result\nv1")
-        self.rows = [self.working, self.done, self.living, self.named]
-
-    def test_a_keep_naming_the_whole_working_notes_holds_everything_and_warns(self):
-        plan = A.plan_cut(ROOT, self.rows, {}, state([self.working["uuid"][:8], "[ap:NAMED1]"]))
-        self.assertEqual(plan["working"], [])
-        folder = [w for w in plan["warnings"] if w.startswith("keep_writable_names_folder")]
-        self.assertEqual(len(folder), 1)
-        self.assertIn("Working notes", folder[0])
-        self.assertIn("--narrow-keep " + self.working["uuid"][:8], folder[0])
-
-    def test_a_kept_dock_with_nothing_finished_beneath_it_does_not_warn(self):
-        dock = row(5, "📁 Audit Dock", is_dock=True)
-        plan = A.plan_cut(ROOT, [*self.rows, dock, row(6, "open finding", dock["uuid"])], {}, state([dock["uuid"][:8]]))
-        self.assertFalse([w for w in plan["warnings"] if w.startswith("keep_writable_names_folder")])
-        empty_working = A.plan_cut(ROOT, [self.working], {}, state([self.working["uuid"][:8]]))
-        self.assertTrue([w for w in empty_working["warnings"] if w.startswith("keep_writable_names_folder")])
-
-    def test_narrow_keep_judges_children_one_by_one_and_hard_keeps_still_win(self):
-        handle = self.working["uuid"][:8]
-        plan = A.plan_cut(ROOT, self.rows, {}, state([handle + " Working notes", "[ap:NAMED1]"]), narrow=[handle])
-        self.assertEqual(ids(plan["working"]), [self.done["uuid"]])
-        stays = {e["row"]["uuid"]: e for e in plan["stays"]}
-        self.assertIn("keep_writable", stays[self.named["uuid"]]["reasons"])
-        self.assertIn("keep_writable_narrowed", stays[self.working["uuid"]]["reasons"])
-        self.assertEqual([o["override"] for o in plan["keep_overrides"]], ["--narrow-keep"])
-        self.assertTrue(A.override_lines(plan)[0].startswith("KEEP OVERRIDE (--narrow-keep " + handle))
-
-    def test_narrow_keep_refuses_a_handle_the_list_does_not_name(self):
-        with self.assertRaisesRegex(ValueError, "does not name"):
-            A.plan_cut(ROOT, self.rows, {}, state(["[ap:NAMED1]"]), narrow=[self.working["uuid"][:8]])
-        with self.assertRaisesRegex(ValueError, "not a node of this program"):
-            A.plan_cut(ROOT, self.rows, {}, state(["[ap:NAMED1]"]), narrow=["[ap:NOWHERE]"])
-
-    def test_narrowing_the_root_exposes_its_finished_children(self):
-        plan = A.plan_cut(ROOT, self.rows, {}, state(["[ap:ROOT] append records"]), narrow=["[ap:ROOT]"])
-        self.assertEqual(ids(plan["working"]), [self.done["uuid"], self.named["uuid"]])
-
-    def test_empty_keep_only_when_no_list_is_recorded(self):
-        unlisted = A.plan_cut(ROOT, self.rows, {}, state(None))
-        self.assertEqual(unlisted["working"], [])
-        self.assertIsNone(unlisted["keep_source"])
-        empty = A.plan_cut(ROOT, self.rows, {}, state(None), empty_keep=True)
-        self.assertEqual(empty["keep_source"], "--empty-keep")
-        self.assertEqual(ids(empty["working"]), [self.done["uuid"], self.named["uuid"]])
-        malformed = A.plan_cut(ROOT, self.rows, {}, state(["[ap:NAMED1]"], written="after U07 · prose, no timestamp"), empty_keep=True)
-        self.assertEqual(malformed["working"], [])
-        self.assertTrue(any(w.startswith("empty_keep_refused: a recorded list") for w in malformed["warnings"]))
-        unreadable = A.plan_cut(ROOT, self.rows, {}, None, empty_keep=True)
-        self.assertEqual(unreadable["working"], [])
-        self.assertTrue(any(w.startswith("empty_keep_refused: ConductorState unreadable") for w in unreadable["warnings"]))
+MATCHES = [{"rule": rule, "gate": gate, "ref": "[ap:REF]", "row": {"id": f"m{n}", "name": f"page {n}", "order": n}}
+           for n, (rule, gate) in enumerate([("S3", None), ("S1", "window 1/2 work days"), ("S2", "facts unreadable: x")])]
+SWEEP = {"apply": False, "matches": MATCHES, "would_freeze": MATCHES[:1], "applied": [], "problems": [],
+         "live": {"sessions": [], "notes": []}, "title": "Program", "program": "[ap:ROOT]", "work": None}
 
 
 class DailyRunner(unittest.TestCase):
-    def test_plan_holds(self):
-        clean = {"warnings": ["in_flight[0].target: X not found"], "keep_source": "live", "keep_overrides": []}
-        self.assertEqual(D.plan_holds(clean), [])
-        held = D.plan_holds({"warnings": ["conductor_state_missing_or_malformed", "keep_writable: [ap:X] not found (outside)"],
-                             "keep_source": None, "keep_overrides": [{"override": "--empty-keep"}]})
-        self.assertEqual(len(held), 4)
-        history = D.plan_holds({"warnings": [], "keep_source": "abc:conductor_state_v9:keep_writable_7"})
-        self.assertIn("keep list read from history", history[0])
+    def test_plan_holds_are_the_plans_own_holds(self):
+        self.assertEqual(D.plan_holds({"holds": [], "warnings": ["journal: 2 malformed lines skipped"]}), [])
+        self.assertEqual(D.plan_holds({"holds": ["live sessions unclear: x"]}), ["live sessions unclear: x"])
 
-    def test_a_keep_handle_outside_the_program_warns_every_other_unfound_one_holds(self):
-        unfound = "keep_writable: {} not found (outside the inventory or a typo)"
-        warnings = [unfound.format(h) for h in ("[ap:EXT1]", "[ap:IN1]", "[ap:ARC1]", "[ap:TYPO1]", "[ap:ERR1]")]
-        plan = {"warnings": [*warnings, "keep_writable: [ap:TWO] ambiguous: a, b"], "keep_source": "live"}
-        placed = {"[ap:EXT1]": {"where": "outside", "title": "Manager App"}, "[ap:IN1]": {"where": "inside", "title": "x"},
-                  "[ap:ARC1]": {"where": "archived", "title": "y"}, "[ap:TYPO1]": {"where": "nowhere"},
-                  "[ap:ERR1]": {"where": "unknown"}}
-        holds = D.plan_holds(plan, placed)
-        self.assertEqual(len(holds), 1)
-        self.assertNotIn("EXT1", holds[0])
-        for text in ("[ap:IN1] is under the program root", "[ap:ARC1] is only in an export archive",
-                     "[ap:TYPO1] not found", "[ap:ERR1] not found", "[ap:TWO] ambiguous"):
-            self.assertIn(text, holds[0])
-        self.assertEqual(D.plan_holds({"warnings": warnings[:1], "keep_source": "live"}, placed), [])
-        self.assertEqual(len(D.plan_holds({"warnings": warnings[:1], "keep_source": "live"})), 1)  # unplaced: held
-
-    def test_place_unfound_keeps_asks_the_daemon_once_per_unfound_handle(self):
-        wf = AncestorsWorkflowy()
-        warnings = ["keep_writable: [ap:EXT1] not found (outside the inventory or a typo)",
-                    "keep_writable: 3FAH7A not found (outside the inventory or a typo)",
-                    "keep_writable: [ap:IN1] not found (outside the inventory or a typo)",
-                    "keep_writable: [ap:ARC1] not found (outside the inventory or a typo)",
-                    "keep_writable: [ap:TYPO1] not found (outside the inventory or a typo)",
-                    "keep_writable: [ap:ERR1] not found (outside the inventory or a typo)",
-                    "keep_writable: [ap:TWO] ambiguous: a, b", "fixture: [ap:FIX1] not found (outside the inventory or a typo)"]
-        placed = asyncio.run(D.place_unfound_keeps(wf, ROOT, warnings + warnings[:1]))
-        self.assertEqual({h: p["where"] for h, p in placed.items()},
-                         {"[ap:EXT1]": "outside", "3FAH7A": "outside", "[ap:IN1]": "inside", "[ap:ARC1]": "archived",
-                          "[ap:TYPO1]": "nowhere", "[ap:ERR1]": "unknown"})
-        self.assertEqual([p["node_handle"] for _, _, p in wf.calls],
-                         ["[ap:EXT1]", "[ap:3FAH7A]", "[ap:IN1]", "[ap:ARC1]", "[ap:TYPO1]", "[ap:ERR1]"])
-        self.assertEqual(placed["[ap:EXT1]"]["title"], "🎙️ MANAGER APP — docs")
-        self.assertEqual(D.daemon_handle("146c03a6"), "146c03a6")
-
-    def test_one_program_cuts_past_an_outside_keep_and_prints_it(self):
+    def one_program(self, args, *, facts=None, sweeps=None):
         working = row(1, "📁 Working notes")
-        done = row(2, "⚡ QUICK · done", working["uuid"], note="## Result\ndone")
+        done = row(2, "⚡ QUICK · done #frozen", working["uuid"], note="## Result\ndone")
 
         async def read_program(wf, program):
-            return dict(ROOT), {"id": "parent"}, [working, done], {}, state(["[ap:EXT1]"])
-        args = type("Args", (), {"min_mib": 0, "apply": False})()
-        with patch.object(D.cut, "read_program", read_program):
-            result = asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
-        self.assertEqual((result["outcome"], result["holds"]), ("would_cut", []))
-        self.assertIn("⚠️ keep list names a node outside the program (never in the cut): [ap:EXT1] 🎙️ MANAGER APP",
-                      D.line_for(result))
-        with patch.object(D.cut, "read_program", read_program):
-            typo = AncestorsWorkflowy(chains={})
-            self.assertEqual(asyncio.run(D.one_program(typo, "[ap:ROOT]", args))["outcome"], "held")
+            return dict(ROOT), {"id": "parent"}, [working, done], {}
+
+        async def read_facts(wf, program, root, rows, interface):
+            return ripe_facts([done["uuid"]]) if facts is None else facts
+
+        async def sweep(wf, program, *, apply=False, now=None, inventory=None):
+            sweeps.append((program, apply, [r["uuid"] for r in inventory[1]]))
+            return {**SWEEP, "apply": apply}
+
+        with patch.object(D.cut, "read_program", read_program), patch.object(D.cut, "read_facts", read_facts), \
+                patch.object(D.oc_freeze_sweep, "sweep", sweep), patch.object(A.time, "time", return_value=NOW):
+            return asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
+
+    def test_the_sweep_runs_before_each_plan_and_apply_alone_never_applies_it(self):
+        """§7.3: a dry run before the plan, with its own switch; --apply alone leaves it a dry run."""
+        sweeps = []
+        dry = self.one_program(type("Args", (), {"min_mib": 0, "apply": False})(), sweeps=sweeps)
+        self.assertEqual((dry["outcome"], dry["holds"], dry["moves"]), ("would_cut", [], 1))
+        held_apply = self.one_program(type("Args", (), {"min_mib": 0, "apply": True, "sweep_apply": False})(),
+                                      facts={**ripe_facts([]), "unavailable": "the daemon has no node.freeze.status yet"},
+                                      sweeps=sweeps)
+        swept = self.one_program(type("Args", (), {"min_mib": 0, "apply": False, "sweep_apply": True})(), sweeps=sweeps)
+        self.assertEqual([apply for _, apply, _ in sweeps], [False, False, True])
+        self.assertEqual(sweeps[0][2][1], "00000002-1111-2222-3333-444444444444")  # the cut's own inventory, no 2nd read
+        self.assertEqual(dry["sweep"], {"apply": False, "would_freeze": 1, "by_rule": {"S3": 1},
+                                        "held": {"window": 1, "facts unreadable": 1}, "frozen": 0, "problems": []})
+        self.assertIn("sweep: would freeze 1 (S3 ×1), held facts unreadable ×1, window ×1", D.line_for(dry))
+        self.assertEqual(swept["sweep"]["apply"], True)
+        self.assertIn("sweep: froze 0", D.line_for(swept))
+        # On a daemon before the restart the cut holds the program with the reason; the sweep still reported.
+        self.assertEqual(held_apply["outcome"], "held")
+        self.assertIn("the daemon has no node.freeze.status yet (Unit N is not live)", D.line_for(held_apply))
+        self.assertEqual(held_apply["owner"]["reach"], "none")
+
+    def test_a_frozen_root_still_waiting_is_named_with_its_reason(self):
+        facts = ripe_facts(["00000002-1111-2222-3333-444444444444"], days=["2026-11-24"])
+        result = self.one_program(type("Args", (), {"min_mib": 0, "apply": False})(), facts=facts, sweeps=[])
+        self.assertEqual(result["outcome"], "nothing_to_cut")
+        self.assertEqual(result["waiting"]["by"], {"window": 1})
+        self.assertIn("1 frozen roots waiting (0.0 MiB: window ×1)", D.line_for(result))
 
     def test_archive_target_never_reuses_a_taken_file(self):
         library = Path(os.environ["OC_ARCHIVE_LEDGER"]).parent / "library"
@@ -367,6 +250,100 @@ class ExportStep(unittest.TestCase):
         rows, _ = self.run_step(wf)
         self.assertEqual(rows[0]["outcome"], "held")
         self.assertNotIn("export", [v for _, v, _ in wf.calls])
+
+
+
+class FrozenWorkflowy(FakeWorkflowy):
+    """The archive step on a Dock holding frozen roots: the export writes its file; verify and delete as asked."""
+
+    def __init__(self, target, *, answers=None, known=True, refresh_ok=True):
+        super().__init__(6, refresh_ok)
+        self.target, self.answers, self.known = target, answers or {}, known
+
+    async def call(self, family, verb, params=None):
+        if verb == "export":
+            self.target.write_text(json.dumps({"nodes": [{"id": "dock-1", "name": "Dock"},
+                                                         {"id": "m1", "name": "⚡ moved #frozen", "parent_id": "dock-1"},
+                                                         {"id": "m9", "name": "an older frozen page #frozen"}]}))
+        if verb == "freeze.verify":
+            self.calls.append((family, verb, params))
+            if not self.known:
+                return FreezeDaemon.unknown(verb)
+            return json.dumps({"success": True, "results": [{"handle": h, "root": h, "answer": self.answers.get(h, "equal")}
+                                                            for h in params["handles"]]})
+        if verb == "delete" and "verified_export" in params and not self.known:
+            self.calls.append((family, verb, params))
+            return json.dumps({"success": False, "error": {"code": "forbidden_parameter", "message": "forbidden"}})
+        return await super().call(family, verb, params)
+
+
+class FrozenExportStep(unittest.TestCase):
+    """§6.3/§4.8: export, the one refresh, verify every frozen root in the Dock, then the delete naming its export."""
+
+    def setUp(self):
+        self.library = Path(os.environ["OC_ARCHIVE_LEDGER"]).parent / "library"
+        (self.library / "workflowy").mkdir(parents=True)
+        self.settings = patch.object(A.oc_history_settings, "load",
+                                     return_value=type("S", (), {"library_dir": str(self.library)})())
+        self.settings.start()
+        self.addCleanup(self.settings.stop)
+        self.file = "E:\\lib\\workflowy\\prog-ROOT-earlier-record-003.json"
+        self.target = self.library / "workflowy" / "prog-ROOT-earlier-record-003.json"
+        A.ledger_append({"event": "cut", "dock": "dock-1", "dock_ap": "[ap:DOCK1]", "program": "[ap:ROOT]",
+                         "name": "Program · earlier record, cut at -003", "nodes": 4, "moved": 2, "bytes": 40,
+                         "working_lane": 1, "file": self.file, "frozen_roots": ["m1", "m2"]})
+
+    def test_export_refresh_verify_then_the_delete_names_its_verified_export(self):
+        wf = FrozenWorkflowy(self.target)
+        rows, _ = asyncio.run(D.export_pending(wf, True))
+        self.assertEqual([v for _, v, _ in wf.calls], ["export", "cache.refresh", "freeze.verify", "delete", "archives.list"])
+        verify, delete = wf.calls[2][2], wf.calls[3][2]
+        self.assertEqual(sorted(verify["handles"]), ["m1", "m2", "m9"])  # the receipts' roots and every mark in the file
+        self.assertEqual(delete, {"node_handle": "dock-1", "verified_export": self.file})
+        self.assertEqual(rows[0]["outcome"], "archived")
+        self.assertEqual(D.pending_cuts(A.ledger_read()), [])
+
+    def test_a_changed_or_unknown_answer_deletes_nothing(self):
+        for answer in ("changed", "unknown"):
+            wf = FrozenWorkflowy(self.target, answers={"m2": answer})
+            rows, _ = asyncio.run(D.export_pending(wf, True))
+            self.assertNotIn("delete", [v for _, v, _ in wf.calls])
+            self.assertEqual(rows[0]["outcome"], "held")
+            self.assertIn(f"m2 {answer}", rows[0]["why"])
+            self.assertFalse(self.target.exists())  # our own export removed: the next run exports again
+            self.assertEqual(len(D.pending_cuts(A.ledger_read())), 1)
+
+    def test_a_daemon_without_freeze_verify_deletes_nothing(self):
+        """Rule 2: unknown_operation from freeze.verify is never read as equal."""
+        wf = FrozenWorkflowy(self.target, known=False)
+        rows, _ = asyncio.run(D.export_pending(wf, True))
+        self.assertNotIn("delete", [v for _, v, _ in wf.calls])
+        self.assertIn("the daemon has no node.freeze.verify yet", rows[0]["why"])
+        self.assertEqual(rows[0]["outcome"], "held")
+
+    def test_a_daemon_that_refuses_verified_export_deletes_nothing_and_keeps_the_file(self):
+        """Rule 2: forbidden_parameter on the delete stops it; the delete is never retried without the parameter."""
+        wf = FrozenWorkflowy(self.target, known=True)
+
+        async def call(family, verb, params=None, original=wf.call):
+            if verb == "delete":
+                wf.calls.append((family, verb, params))
+                return json.dumps({"success": False, "error": {"code": "forbidden_parameter", "message": "no"}})
+            return await original(family, verb, params)
+        wf.call = call
+        rows, _ = asyncio.run(D.export_pending(wf, True))
+        self.assertEqual([v for _, v, _ in wf.calls].count("delete"), 1)
+        self.assertEqual(rows[0]["outcome"], "exported_not_deleted")
+        self.assertIn("does not know node.delete verified_export", rows[0]["why"])
+        self.assertTrue(self.target.exists())
+
+    def test_a_failed_refresh_removes_the_own_export_and_deletes_nothing(self):
+        wf = FrozenWorkflowy(self.target, refresh_ok=False)
+        rows, _ = asyncio.run(D.export_pending(wf, True))
+        self.assertEqual(rows[0]["outcome"], "refresh_failed")
+        self.assertEqual(rows[1]["outcome"], "held")
+        self.assertEqual([v for _, v, _ in wf.calls], ["export", "cache.refresh"])
+        self.assertFalse(self.target.exists())
 
 
 if __name__ == "__main__":

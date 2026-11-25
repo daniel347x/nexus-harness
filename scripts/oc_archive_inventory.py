@@ -18,7 +18,6 @@ from oc_view import extract_yaml_block
 AP_RE = re.compile(r"\[ap:([a-z0-9]{3,})\]", re.I)
 EMOJI_VS16_BASES = frozenset({0x203C, 0x2049, 0x2139, *range(0x2194, 0x219A), 0x2934, 0x2935, 0x3030, 0x303D})
 TAGS_RE = re.compile(r"(?:^|\s)(#[\w-]+)(?=\s|$)")
-REFERENCE_RE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?(?![\w-])", re.I)
 HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
 TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles", "region", "regions",
                  "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
@@ -81,7 +80,7 @@ def target_field(key):
 #   id=oc-archive-cut@handle_tokens,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Tokenizes handle-valued fields with diagnostic continuations; tokens that resolve to nothing never select a scope primary; the shared scope helper uses pre-widening admission only to preserve old terminal keeps.,
+#   comment=Tokenizes handle-valued fields with diagnostic continuations (carry_forward's keep targets, the sweep's gate-record handles); ordinary description words after a handle are never mined into targets.,
 # ]
 def handle_tokens(value, known_cores=(), *, include_diagnostics=True):
     """Tokens in a handle-valued field, never a whole state's arbitrary prose.
@@ -92,9 +91,7 @@ def handle_tokens(value, known_cores=(), *, include_diagnostics=True):
     continuations are returned for diagnostics, not silently dropped. A compact
     uppercase handle list also admits short cores; ordinary description words
     after a handle are not mined into new targets. Wrappers use this same grammar.
-    Tokens that resolve to nothing never select the primary: scope_entry_handles
-    owns that decision. include_diagnostics=False reproduces ccdbc59 admission
-    solely to identify newly recognized primaries, not to drop their warnings.
+    include_diagnostics=False reproduces ccdbc59 admission (no mnemonic continuations).
     """
     if isinstance(value, dict):
         return [h for k in ("handle", "handles", "node_handle", "node") if k in value
@@ -166,62 +163,6 @@ class HandleIndex:
         return None
 
 
-STRUCTURED_SCOPE_KEYS = ("primary", "supports", "subtree")
-
-
-def structured_scope(value, known_cores=()):
-    """A structured `active_scopes` entry, written in the string grammar.
-
-    Conductors may list an open unit as `{primary: …, supports: […], subtree: […],
-    label: …, note: …}`. It reads as its primary, then its supports, then
-    `subtree(<handle>)` for each subtree handle; label and note are prose and never
-    mined. Any other value is returned unchanged. Only the scope readers call this:
-    `handle_tokens` stays as it was for every other field (close evidence included).
-    """
-    if not isinstance(value, dict) or not any(k in value for k in STRUCTURED_SCOPE_KEYS):
-        return value
-    parts = handle_tokens(value.get("primary"), known_cores) + handle_tokens(value.get("supports"), known_cores)
-    parts += [f"subtree({t})" for t in handle_tokens(value.get("subtree"), known_cores)]
-    parts += handle_tokens({k: v for k, v in value.items() if k not in STRUCTURED_SCOPE_KEYS}, known_cores)
-    return ", ".join(parts)
-
-
-# @beacon[
-#   id=oc-archive-cut@scope_entry_handles,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=The planner and recheck's one scope-role owner: first real match is primary; unresolved diagnostics never select or demote; newly recognized primaries are terminal keeps and never inner anchors that soften an old terminal. A structured {primary, supports, subtree} entry reads through structured_scope; its primary is newly recognized, so it is a terminal subtree keep.,
-# ]
-def scope_entry_handles(value, index):
-    """Resolve scope roles monotonically, separate from lexical diagnostics.
-
-    The first token naming any real candidate is primary (ambiguity retains every
-    candidate, never picks a collision). ccdbc59's first-token admission identifies
-    its old primary; any newly recognized primary is a forced terminal subtree
-    keep and cannot make another primary enclosing. Both readers consume these
-    same terminal/anchor obligations. With no real match all role sets are empty.
-    A structured entry is read as `structured_scope` writes it; the old reader saw
-    no handle in it, so its primary is newly recognized and terminal.
-    """
-    text = structured_scope(value, index.ap)
-    tokens = list(dict.fromkeys(handle_tokens(text, index.ap)))
-    matches = [index.candidates(token) for token in tokens]
-    primary = next((ids for ids in matches if ids), [])
-    legacy_tokens = handle_tokens(value, index.ap, include_diagnostics=False)
-    legacy_primary = index.candidates(legacy_tokens[0]) if legacy_tokens else []
-    terminal = set(primary) - set(legacy_primary)
-    explicit = set()
-    if isinstance(text, str):
-        for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", text):
-            for token in handle_tokens(wrapper[1], index.ap):
-                explicit.update(index.candidates(token))
-    return {"raw": value, "primary_ids": primary,
-            "anchor_primary_ids": [i for i in primary if i not in terminal],
-            "terminal_primary_ids": sorted(terminal),
-            "ids": list(dict.fromkeys(i for ids in matches for i in ids)),
-            "explicit_subtree_ids": sorted(explicit), "classifications": []}
-
-
 def decode_record(note, key):
     """Use the shared fenced-YAML reader, preserving source handle-valued scalars.
 
@@ -268,93 +209,6 @@ def decode_record(note, key):
     return restore(block[key], raw) if raw is not None else block[key]
 
 
-def keep_history_records(note):
-    """Q3 recognizes version/prune-named YAML ConductorState records by NOTE.
-
-    Real MCI preserves ``conductor_state_v933_pruned`` (and later sections), not
-    the live key verbatim. No title, quoted comment or prose keep-list is read.
-    """
-    keys = dict.fromkeys(re.findall(r"^\s*(conductor_state(?:_[a-zA-Z0-9_]+)?)\s*:", note or "", re.M))
-    return [(key, state) for key in keys if (state := decode_record(note, key)) is not None
-            and any(re.fullmatch(r"keep_writable(?:_\d+)?", str(k)) for k in state)]
-
-
-# @beacon[
-#   id=oc-archive-cut@decode_cut_state,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown; a written time may carry prose after its leading timestamp; --empty-keep supplies an empty list only when readable state records no list at all.,
-# ]
-def decode_cut_state(state, rows, state_note=None, finished=False, empty_keep=False):
-    """Select locator-only keep history without scopes; unknown versions warn, not raise.
-
-    Written time ranks first. On a written-time tie an unknown version ranks below
-    every known integer; the stable origin string breaks remaining ties.
-    empty_keep (one explicit run) reads an absent or null list as empty, never a
-    recorded-but-malformed one and never unreadable state; scopes still apply.
-    """
-    warnings, recorded = [], []
-    if state_note is not None:
-        state = decode_record(state_note, "conductor_state")
-    unreadable = not isinstance(state, dict) or not state
-    if unreadable:
-        warnings.append("conductor_state_missing_or_malformed")
-        state = {}
-    index = HandleIndex(rows)
-
-    def valid_keep(value, origin):
-        if value is not None:
-            recorded.append(origin)  # a written list, even a malformed one, is never read as empty
-        if not isinstance(value, dict) or not isinstance(value.get("nodes"), list):
-            warnings.append(f"keep_writable_malformed: {origin}: expected written and nodes list")
-            return None
-        try:
-            written = written_time(value["written"])
-            if written is None:
-                raise ValueError("null written")
-        except (KeyError, ValueError, TypeError, OverflowError):
-            warnings.append(f"keep_writable_malformed: {origin}: invalid written")
-            return None
-        return value
-
-    keep = valid_keep(state["keep_writable"], "live") if "keep_writable" in state else None
-    source = "live" if keep is not None else None
-    if keep is None and not finished:
-        histories = []
-        for handle in history_locator_references(state):
-            record = index.resolve(handle)
-            if not record:
-                continue
-            for record_key, historical in keep_history_records(record.get("note")):
-                for key, value in historical.items():
-                    if not re.fullmatch(r"keep_writable(?:_\d+)?", str(key)):
-                        continue
-                    origin = f"{record.get('id') or record['uuid']}:{record_key}:{key}"
-                    candidate = valid_keep(value, origin)
-                    if candidate is not None:
-                        try:
-                            suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
-                        except (ValueError, TypeError, OverflowError):
-                            suffix = None
-                            warnings.append(f"keep_writable_malformed: {origin}: unknown version {historical.get('version')!r}")
-                        histories.append((written_time(candidate["written"]), suffix is not None, suffix or 0, origin, candidate))
-        if histories:
-            _, _, _, source, keep = max(histories, key=lambda r: r[:4])
-        else:
-            warnings.append("keep_writable_missing: no valid live or referenced ConductorState history list")
-    if keep is None and finished:
-        keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "the whole program (--finished)", "nodes": []}
-        source = "--finished"
-    if keep is None and empty_keep:
-        if unreadable or recorded:
-            why = "ConductorState unreadable" if unreadable else "a recorded list is malformed: " + ", ".join(recorded)
-            warnings.append(f"empty_keep_refused: {why}; the whole program stays")
-        else:
-            keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "no recorded list (--empty-keep, this run only)", "nodes": []}
-            source = "--empty-keep"
-    return {"state": state, "keep": keep, "keep_source": source, "warnings": warnings}
-
-
 def unix_time(value):
     if value is None:
         return None
@@ -362,22 +216,6 @@ def unix_time(value):
         return float(value)
     dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
-
-
-WRITTEN_LEAD = re.compile(r"\s*(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?)\s*(Z|UTC|[+-]\d{2}:?\d{2})?(?![\d:])")
-
-
-def written_time(value):
-    """A keep list's written time; Conductors may annotate it ('2026-11-19 10:03Z, C192, at …'):
-    the leading timestamp is the time, the prose after it is commentary."""
-    try:
-        return unix_time(value)
-    except (ValueError, TypeError):
-        lead = WRITTEN_LEAD.match(str(value)) if isinstance(value, str) else None
-        if not lead:
-            raise
-        zone = lead.group(2) or "Z"
-        return unix_time(lead.group(1) + ("Z" if zone == "UTC" else zone))
 
 
 def inventory_row(record, order=0, dock_tags=()):
@@ -487,28 +325,6 @@ def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
     return {"root":rows[0],"rows":rows,"records":records,"warnings":[],"node_count":len(rows)}
 
 
-def history_locator_references(state):
-    """The one history/prune locator set for live, frozen and recheck readers.
-
-    Unrelated dispatch/role citations never select a historical keep-list, even
-    when their records happen to be cheap to read inside the inventory.
-    """
-    if isinstance(state,dict):
-        found = []
-        for key,value in state.items():
-            locator = bool(re.search(r"history|prun",str(key),re.I))
-            locator |= bool(isinstance(value,str) and (re.match(r"v\d+|session_",str(key)) or key == "authority")
-                            and re.search(r"history|prun|archived?",value,re.I))
-            if locator:
-                found.extend(history_references(value))
-            elif isinstance(value,(dict,list)):
-                found.extend(history_locator_references(value))
-        return list(dict.fromkeys(found))
-    if isinstance(state,list):
-        return list(dict.fromkeys(h for value in state for h in history_locator_references(value)))
-    return []
-
-
 def subtree_ids(identifier, children):
     """Iterative preorder, visiting an identity once even in malformed cycles."""
     seen, stack = set(), [identifier]
@@ -538,31 +354,14 @@ def parent_cycles(records):
     return cycles
 
 
-def history_references(state):
-    """Locate cited record candidates, not keep targets; Q3 tests their NOTE role.
-
-    History references can sit in pruned/version/carry prose. Inspect live state
-    values (never comments), but no such prose becomes a keep-list itself.
-    """
-    if isinstance(state, dict):
-        return [h for v in state.values() for h in history_references(v)]
-    if isinstance(state, list):
-        return [h for v in state for h in history_references(v)]
-    return REFERENCE_RE.findall(state) if isinstance(state, str) else []
-
-
-def is_keep_history(note):
-    return bool(keep_history_records(note))
-
-
 # @beacon[
 #   id=oc-archive-cut@inventory_from_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Projects complete ordered program rows and locator-only Q3 note-role history from an offline snapshot; preserves completed and decorated leading-AP identities and reports parent cycles.,
+#   comment=Projects complete ordered program rows from an offline snapshot (the cut's offline inventory: ids, parents, names, notes, bytes, times; no ConductorState is read); preserves completed and decorated leading-AP identities and reports parent cycles.,
 # ]
 def inventory_from_snapshot(snapshot, program, dock_tags):
-    """Pure snapshot adapter retaining completed rows and locator-only keep history."""
+    """Pure snapshot adapter retaining completed rows."""
     records = snapshot["nodes_export"]["nodes"]
     index = {r["id"]: r for r in records}
     if len(index) != len(records):
@@ -582,15 +381,6 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
     rows = [inventory_row(index[i], n, dock_tags) for n, i in enumerate(selected)]
     for row in rows:
         row["in_program"] = True
-    from oc_registry import state_record  # MasterSpec §9.2: the pointer, else the one titled child; never another page
-    state = state_record(rows[0], rows)["state"] or {}
-    for handle in history_locator_references(state):
-        record = handles.resolve(handle)
-        if record is None:
-            continue  # decoder reports unresolved actual keep entries, not prose refs
-        if record["id"] not in selected and is_keep_history(record.get("note")):
-            rows.append({**inventory_row(record, len(rows), dock_tags), "in_program": False})
-            selected.append(record["id"])
     cycles = parent_cycles(records)
     return {"root": rows[0], "parent": inventory_row(index[root_record["parent_id"]], dock_tags=dock_tags) if root_record.get("parent_id") in index else None,
             "rows": rows, "warnings": ["parent_pointer_cycle: " + " -> ".join(c) for c in cycles],

@@ -1,4 +1,8 @@
-"""The sweep (MasterSpec [ap:NMAS6N] §7.3, rev 4's per-program dry run) and the live-session reader (§8.3, rev 3)."""
+"""The sweep (MasterSpec [ap:NMAS6N] §7.3, rev 4's per-program dry run) and the live-session reader (§8.3, rev 3).
+
+The second half is the sweep's close-evidence readers (A-2): the cases that assert them moved here from the retired
+cut-planner tests, rewritten against `close_evidence` and `matches`, never the removed planner's keeps or scopes.
+"""
 import asyncio
 import json
 from types import SimpleNamespace
@@ -8,7 +12,7 @@ import pytest
 import oc_freeze as F
 import oc_freeze_sweep as S
 import oc_registry
-from oc_archive_inventory import inventory_row
+from oc_archive_inventory import HandleIndex, inventory_row
 
 ROOT, VAULT = "a0000000-0000-4000-8000-000000000000", "f0000000-0000-4000-8000-000000000000"
 T0 = F._epoch("2026-11-20T15:00:00Z")
@@ -186,3 +190,275 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
         ("ses_b", "[ap:OC0002]", False, "landed, nothing pending")}
     window.source_status["opencode"] = "unavailable"
     assert {s["why"] for s in F.live_sessions("[ap:PROGRM]")["sessions"] if s["backend"] == "opencode"} == {"unclear"}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The close-evidence readers, moved here from the cut (MasterSpec §7.3, A-2): the sweep is the one place that reads
+# headings and gate records. Every case asserts the same recognition through S.close_evidence (the closure and its
+# kind, or its absence) or S.matches (the rule), never the removed planner's lanes, keeps or scopes.
+# ---------------------------------------------------------------------------------------------------------------
+
+_UNSET = object()
+NAVIGATOR_FINISHED = ("SkyView: [ap:SKY]\nsession_role: NAVIGATOR\n\nWrite a concise account. Steer no / review_audit / "
+                      "ask_human as your manual.\n\nFor the human → [ap:CHILD]\n\nresolved_dispatch: |\n  read all\n\n"
+                      "Steer: no — nothing needs steering.")
+
+
+def ev_row(identifier, *, parent=ROOT, name=None, note="", modified=T0, created=_UNSET, is_dock=False):
+    """An inventory row for the readers: parent defaults to the program root, both times to `modified`."""
+    return inventory_row({"id": identifier, "name": name if name is not None else f"[ap:{identifier.upper()}] record",
+                          "note": note, "parent_id": parent, "is_dock": is_dock,
+                          "modifiedAt": modified, "createdAt": modified if created is _UNSET else created})
+
+
+def gate(**fields):
+    return "```yaml\ngate_record: " + json.dumps(fields) + "\n```"
+
+
+def evidence(rows, warnings=None):
+    """(closures, final_scopes) as the sweep reads them, beneath the program root."""
+    return S.close_evidence(rows, HandleIndex(rows), S._subtrees(rows), root_id=ROOT, warnings=warnings)
+
+
+def swept_rules(rows, window=2):
+    """{handle: rule} for every match, so a case says which S-rule now carries the behaviour."""
+    return {S.handle_of(m["row"]): m["rule"] for m in S.matches(rows, ROOT, window=window)}
+
+
+# --- C1: typed root records, settled audit Docks and the notes that close nothing (test_oc_archive_c1) -----------
+
+@pytest.mark.parametrize("artifact", ["Decision", "Verdict", "Result", "Consolidation", "Handoff"])
+def test_each_root_gate_record_kind_closes_without_title_or_written_cutoff(artifact):
+    record = ev_row("record", name="[ap:RECORD] arbitrary words", note=gate(artifact=artifact), modified=200)
+    human = ev_row("human", parent="record", modified=300)
+    closures, _finals = evidence([record, human])
+    assert closures["record"]["kind"] == "typed_gate_record"
+    assert closures["record"]["close_at"] == 300
+    assert closures["record"]["lineage"] == ["human", "record"]
+    assert swept_rules([record, human]) == {"[ap:RECORD]": "S4"}
+
+
+@pytest.mark.parametrize("key", ["conductor_report", "program_seal"])
+def test_other_typed_root_blocks_close_and_children_mean_subtrees(key):
+    record = ev_row("record", note=f"```yaml\n{key}: {{version: 1}}\n```", modified=100)
+    child = ev_row("child", parent="record", modified=101)
+    grandchild = ev_row("grandchild", parent="child", modified=103)
+    closures, _finals = evidence([record, child, grandchild])
+    assert closures["record"]["kind"] == key
+    assert closures["record"]["close_at"] == 103
+    assert closures["record"]["lineage"] == ["child", "grandchild", "record"]
+
+
+@pytest.mark.parametrize("verdict", ["GO", "AMEND", "NO-GO", "REVISE", "UPHOLD"])
+def test_root_dock_closes_from_one_settled_verdict_child(verdict):
+    dock = ev_row("dock", is_dock=True, modified=1)
+    result = ev_row("verdict", parent="dock", note=gate(artifact="Verdict", verdict=verdict), modified=10)
+    human = ev_row("human", parent="verdict", modified=12)
+    other = ev_row("other", parent="dock", modified=9)
+    closures, _finals = evidence([dock, result, human, other])
+    assert closures["dock"]["kind"] == "closed_audit_dock"
+    assert closures["dock"]["close_at"] == 12
+    assert closures["dock"]["lineage"] == ["human", "verdict"]
+    assert swept_rules([dock, result, human, other]) == {"[ap:DOCK]": "S4"}
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_root_audit_dock_with_no_or_two_verdicts_is_not_closed(count):
+    rows = [ev_row("dock", is_dock=True)]
+    rows.extend(ev_row(f"verdict{n}", parent="dock", note=gate(artifact="Verdict", verdict="GO"), modified=10)
+                for n in range(count))
+    assert evidence(rows)[0] == {}
+    assert S.matches(rows, ROOT, window=2) == []
+
+
+def test_a_later_edit_inside_a_settled_audit_dock_is_the_last_write_not_a_lineage_member():
+    """The planner's `later_edit_after_close` hard hold is gone with the cut's reader: a later sibling edit is not
+    lineage (close_at stays the verdict's time) and only makes the page's last write later, which the W window measures."""
+    dock = ev_row("dock", is_dock=True, modified=1)
+    verdict = ev_row("verdict", parent="dock", note=gate(artifact="Verdict", verdict="GO"), modified=10)
+    other = ev_row("other", parent="dock", modified=11)
+    closures, _finals = evidence([dock, verdict, other])
+    assert closures["dock"]["kind"] == "closed_audit_dock"
+    assert closures["dock"]["close_at"] == 10 and closures["dock"]["lineage"] == ["verdict"]
+    [match] = S.matches([dock, verdict, other], ROOT, window=2)
+    assert (match["rule"], match["kind"], match["last"]) == ("S4", "closed_audit_dock", 11)
+
+
+@pytest.mark.parametrize("note", ["authorization granted", "steer this", "old brief", "plain note",
+    "```yaml\ndispatch: {artifact: Decision}\n```", "> ```yaml\n> gate_record: {artifact: Decision}\n> ```",
+    "Example:\n```yaml\ngate_record: {artifact: Decision}\n```", "Example:\ngate_record:\n  artifact: Decision\n",
+    pytest.param("```markdown\ngate_record:\n  artifact: Decision\n```", id="markdown-quote"),
+    pytest.param("````markdown\n```yaml\ngate_record: {artifact: Decision}\n```\n````", id="nested-quote")])
+def test_untyped_dispatch_and_quoted_examples_close_nothing(note):
+    record = ev_row("record", name="[ap:RECORD] DECISION GO closed", note=note)
+    closures, finals = evidence([record])
+    assert closures == {} and finals == {}
+    assert S.matches([record], ROOT, window=2) == []
+
+
+def test_a_typed_record_below_the_root_level_is_not_swept_evidence():
+    container = ev_row("container")
+    record = ev_row("record", parent="container", note=gate(artifact="Decision"))
+    assert evidence([container, record])[0] == {}
+    assert S.matches([container, record], ROOT, window=2) == []
+
+
+def test_multitick_actual_yaml_record_is_not_a_markdown_example():
+    record = ev_row("record", note="````yaml\ngate_record: {artifact: Decision}\n````")
+    closures, _finals = evidence([record])
+    assert closures["record"]["kind"] == "typed_gate_record" and closures["record"]["close_at"] == T0
+
+
+# --- fence grammar: a fenced example is never an actual Result or gate record (test_oc_archive_hardening) --------
+
+def test_tilde_fenced_result_is_not_an_actual_result():
+    candidate = ev_row("socket", note="Still writing; example:\n~~~markdown\n## Result\nnot written yet\n~~~\n")
+    assert evidence([candidate])[0] == {}
+    assert S.matches([candidate], ROOT, window=2) == []
+
+
+def test_tilde_fenced_partial_does_not_cancel_the_actual_result():
+    candidate = ev_row("socket", note="## Result\nDelivered.\n~~~markdown\n## PARTIAL\nexample only\n~~~\n")
+    closures, _finals = evidence([candidate])
+    assert closures["socket"]["kind"] == "completed_result"
+
+
+def test_tilde_markdown_gate_is_not_authority_but_yaml_gate_still_is():
+    note = "~~~markdown\ngate_record:\n  artifact: Decision\n~~~\n"
+    assert evidence([ev_row("decision", note=note)])[0] == {}
+    closures, _finals = evidence([ev_row("decision", note=note.replace("~~~markdown", "~~~yaml"))])
+    assert closures["decision"]["kind"] == "typed_gate_record"
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize("prefix", ["   ", "\t", "inline "])
+def test_indented_or_inline_fenced_result_is_not_completion_and_yaml_own_records_survive(fence, prefix):
+    note = f"{prefix}{fence}markdown\n## Result\nexample\n{prefix}{fence}\n"
+    assert evidence([ev_row("socket", note=note)])[0] == {}
+    # YAML own records still count before the shared bare-fallback stripper;
+    # only actual line-leading whitespace, not an inline prose label, is a fence.
+    indent = prefix if not prefix.strip() else ""
+    yaml_note = f"{indent}{fence}yaml\ngate_record:\n  artifact: Decision\n{indent}{fence}\n"
+    closures, _finals = evidence([ev_row("decision", note=yaml_note)])
+    assert closures["decision"]["kind"] == "typed_gate_record"
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize("prefix", ["   ", "\t", "inline "])
+def test_indented_or_inline_fenced_partial_cannot_cancel_the_actual_result(fence, prefix):
+    note = f"## Result\nDelivered.\n{prefix}{fence}markdown\n## PARTIAL\nexample\n{prefix}{fence}\n"
+    closures, _finals = evidence([ev_row("socket", note=note)])
+    assert closures["socket"]["kind"] == "completed_result"
+
+
+# --- the actual Result section, the FINAL's lineage and its decoys (test_oc_archive_scopes) ---------------------
+
+@pytest.mark.parametrize("note,closed", [("## Result\ndone", True), ("## Result\ndone\n## PARTIAL\nunfinished", False),
+    ("## PARTIAL\nold\n## Result\ndone", True), ("```md\n## Result\n```", False), ("done label", False)])
+def test_socket_completion_is_the_actual_section_not_the_title(note, closed):
+    socket = ev_row("socket", name="[ap:SOCKET] RESULT · done", note=note)
+    closures, _finals = evidence([socket])
+    assert ("socket" in closures) == closed
+    if closed:
+        assert closures["socket"]["kind"] == "completed_result"
+        assert swept_rules([socket]) == {"[ap:SOCKET]": "S3"}
+    else:
+        assert S.matches([socket], ROOT, window=2) == []
+
+
+def test_final_dispatch_decoy_prefix_and_quoted_example_do_not_close_scope():
+    notes = ["```yaml\ndispatch: {artifact: Consolidation, kind: FINAL, status: accepted, scope: '[ap:UNIT]'}\n```",
+             gate(artifact="Consolidation", kind="PREFIX", status="accepted", scope="[ap:UNIT]"),
+             "> ```yaml\n> gate_record: {artifact: Consolidation, kind: FINAL, status: accepted, scope: '[ap:UNIT]'}\n> ```"]
+    for note in notes:
+        unit, record = ev_row("unit"), ev_row("f", parent="unit", note=note)
+        closures, finals = evidence([unit, record])
+        assert closures == {} and finals == {}
+        assert S.matches([unit, record], ROOT, window=2) == []
+
+
+def test_n02_prime_decision_lineage_is_what_the_finals_closure_records():
+    scope = ev_row("n02", name="[ap:TU079L] record", modified=1792864300)
+    certification = ev_row("1e1f9c06-1111-2222-3333-444444444444", parent="n02", name="[ap:PSEVN4] record",
+                           note=gate(artifact="Decision"), modified=1792864433)
+    human = ev_row("7045b18d-1111-2222-3333-444444444444", parent=certification["id"], name="[ap:ZBKLBJ] record",
+                   modified=1792864419)
+    verdict = ev_row("v", parent="n02", name="[ap:DAH6TT] record", note=gate(artifact="Verdict"), modified=1792864360)
+    result = ev_row("r", parent="n02", name="[ap:BZGCML] record", note=gate(artifact="Result"), modified=1792864360)
+    audit = ev_row("ba658cef-1111-2222-3333-444444444444", parent="n02", name="[ap:AUDIT] record", modified=1792864361)
+    terminal = ev_row("ae39137b-1111-2222-3333-444444444444", parent="n02", name="[ap:E45JKZ] record", modified=1792864425,
+                      note=gate(artifact="Consolidation", kind="FINAL", status="accepted",
+                                covers={"scope": "[ap:TU079L] and [ap:DAH6TT]",
+                                        "rows": ["[ap:PSEVN4]", "[ap:DAH6TT]", "[ap:BZGCML]", "ba658cef"]},
+                                accepted={"decision": "none (SELECT)"}, sources=["[ap:PSEVN4]"],
+                                evidence=["[ap:PSEVN4]"]))
+    rows = [scope, terminal, certification, human, verdict, result, audit]
+    closures, _finals = evidence(rows)
+    assert set(closures) == {"n02"}  # later scope tokens are references, not closures
+    assert closures["n02"]["kind"] == "accepted_final"
+    assert closures["n02"]["close_at"] == 1792864433
+    assert set(closures["n02"]["lineage"]) == {terminal["id"], certification["id"], human["id"]}
+    assert swept_rules(rows) == {"[ap:TU079L]": "S1"}
+
+
+# --- write-once records: the tag families at any depth and the finished Navigator socket (test_oc_archive_now) ---
+
+def test_steers_and_qas_close_by_their_tag_at_any_depth():
+    working = ev_row("working", name="📁 Working notes")
+    steer = ev_row("steer", parent="working", name="[ap:STEER] 📨 Steer · for the Manager #prog-steer--expand",
+                   note="message")
+    root_steer = ev_row("rootsteer", name="[ap:ROOTSTEER] 📨 Steer · root-level #prog-steer", note="message")
+    holder = ev_row("holder", parent="working", name="living page")
+    deep_qa = ev_row("qadeep", parent="holder", name="[ap:QADEEP] 💬 Q&A · deep #prog-steer--expand",
+                     note="**Question:** q\n**Answer:** a")
+    rows = [working, steer, root_steer, holder, deep_qa]
+    closures, _finals = evidence(rows)
+    assert {i: c["kind"] for i, c in closures.items()} == {
+        "steer": "exchange_record", "rootsteer": "exchange_record", "qadeep": "exchange_record"}
+    assert closures["steer"]["close_at"] == T0 and closures["steer"]["lineage"] == ["steer"]
+    assert swept_rules(rows) == {"[ap:STEER]": "S2", "[ap:ROOTSTEER]": "S2", "[ap:QADEEP]": "S2"}
+
+
+def test_title_only_and_near_miss_tags_do_not_close():
+    working = ev_row("working", name="📁 Working notes")
+    rows = [working,
+            ev_row("t1", parent="working", name="📨 Steer · no tag"),
+            ev_row("t2", parent="working", name="💬 Q&A · no tag"),
+            ev_row("t3", parent="working", name="x #prog-steering"),
+            ev_row("t4", parent="working", name="y #prog-steer-x"),
+            ev_row("t5", parent="working", name="z", note="prog-steer in prose")]
+    assert evidence(rows)[0] == {}
+    assert S.matches(rows, ROOT, window=2) == []
+
+
+def test_declared_closed_tag_closes():
+    page = ev_row("page", name="[ap:PAGE] 🗄️ ConductorState archive · v83 #prog-closed",
+                  note="conductor_state_v83: {}")
+    closures, _finals = evidence([page])
+    assert closures["page"]["kind"] == "declared_closed"
+    assert swept_rules([page]) == {"[ap:PAGE]": "S2"}
+
+
+def test_missing_record_time_gives_no_closure_and_a_warning():
+    steer = ev_row("steer", name="📨 Steer #prog-steer--expand", created=None, modified=None)
+    warnings = []
+    closures, _finals = evidence([steer], warnings=warnings)
+    assert closures == {}
+    assert [w for w in warnings if w.startswith("record_time_missing") and "steer (exchange_record)" in w]
+
+
+def test_finished_navigator_socket_closes_unfinished_prompt_only_and_untagged_do_not():
+    working = ev_row("working", name="📁 Working notes")
+    done = ev_row("navdone", parent="working", name="[ap:NAVD1] Navigator · U01 #prog-navigator--expand",
+                  note=NAVIGATOR_FINISHED)
+    child = ev_row("navchild", parent="navdone", name="[ap:NAVC1] 🧭 🗣️ For the human · Navigator · U01 #prog-human",
+                   note="account")
+    prompt_only = ev_row("navprompt", parent="working", name="[ap:NAVP1] Navigator · U02 #prog-navigator--expand",
+                         note="Write an account.\nSteer: no | review_audit | ask_human as your manual\nThen stop.")
+    untagged = ev_row("navuntagged", parent="working", name="[ap:NAVU1] Navigator · U03", note=NAVIGATOR_FINISHED)
+    rows = [working, done, child, prompt_only, untagged]
+    closures, _finals = evidence(rows)
+    assert list(closures) == ["navdone"] and closures["navdone"]["kind"] == "navigator_account"
+    assert closures["navdone"]["lineage"] == ["navchild", "navdone"]
+    assert swept_rules(rows) == {"[ap:NAVD1]": "S2"}
+

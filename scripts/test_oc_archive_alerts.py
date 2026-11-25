@@ -13,6 +13,12 @@ import oc_steer
 MIB = alerts.MIB
 NOW = datetime(2026, 11, 24, 19, 0, 5, tzinfo=timezone.utc)
 
+PARSE_HOLD = ("quick program records do not parse (root note policy/quick_state: found unknown escape character 'w' "
+              "at note line 17)")
+RECORD_HOLD = ("the daemon has no node.freeze.status yet (Unit N is not live): nothing ripens before Dan's attended "
+               "daemon restart")
+FACTS_HOLD = "the freeze facts cannot be read: the register and journal did not answer"
+
 BAD_QUICK_ROOT = """⚡ Quick program.
 
 ```yaml
@@ -33,15 +39,6 @@ quick_state:
 ```
 """
 
-BAD_STATE = """```yaml
-conductor_state:
-  version: 2
-  stage: implementation
-  note_c228: 'LAUNCHED 00:58Z; the reviewed prompt's explicit list'
-  keep_writable: null
-```
-"""
-
 
 def test_yaml_errors_name_the_problem_and_the_note_line():
     errors = alerts.yaml_errors(BAD_QUICK_ROOT, "policy")
@@ -57,53 +54,13 @@ def test_a_quick_root_whose_records_do_not_parse_is_named_not_read_as_full():
     assert alerts.quick_records_error({"seed": {"kind": "full"}}, "no policy here") is None
 
 
-def test_state_parse_reason_names_the_state_node_and_line():
-    rows = [{"id": "s1", "parent_id": "root", "name": "[ap:STATE1] ⚙️ ConductorState · v2", "note": BAD_STATE},
-            {"id": "h1", "parent_id": "root", "name": "history", "note": "conductor_state_v1:\n  a: 1\n"}]
-    reason = alerts.state_parse_reason(rows, "root")
-    assert reason.startswith("ConductorState [ap:STATE1] does not parse:") and "note line 5" in reason
-    assert alerts.state_parse_reason(rows[1:], "root") == "no ConductorState record under the root"
-
-
-@pytest.mark.parametrize("entry, token, prose", [
-    ("[ap:5CFOXZ] W1-U2 Leg 5 RESULT (continues)", "RESULT", True),
-    ("5d1f7f9a W1-U5; CLOSED: FINAL YV5HDF (SELECT ROE5YZ)", "SELECT", True),
-    ("merge seat Job 2 (fix ae18201 on the branch)", "ae18201", True),          # can never be a handle
-    ("URQYRN Working page", "URQYRN", False),                                    # the entry's leading atom
-    ("[ap:5CFOXZ] and [ap:URQYRN]", "URQYRN", False),                            # spelled as a handle
-    ("ABC123 URQYRN", "URQYRN", False),                                          # a compact handle list
-    ("[ap:5CFOXZ] see URQYR1", "URQYR1", False),                                 # handle-shaped, with a digit
-    ("Working notes RESULT", "RESULT", False),                                   # no handle before the word
-])
-def test_prose_keep_tokens(entry, token, prose):
-    placed = {token: {"where": "nowhere"}}
-    assert (token in alerts.prose_keep_tokens([entry], placed)) is prose
-
-
-def test_a_word_that_is_a_live_node_somewhere_is_never_prose():
-    entry = "[ap:5CFOXZ] W1-U2 RESULT"
-    assert alerts.prose_keep_tokens([entry], {"RESULT": {"where": "outside"}}) == set()
-    assert alerts.prose_keep_tokens([entry, "RESULT"], {"RESULT": {"where": "nowhere"}}) == set()
-
-
-def test_plan_holds_drops_prose_words_and_keeps_typos():
-    plan = {"warnings": ["conductor_state_missing_or_malformed",
-                         "keep_writable: RESULT not found (outside the inventory or a typo)",
-                         "keep_writable: URQYRN not found (outside the inventory or a typo)"],
-            "keep_source": "live"}
-    placed = {"RESULT": {"where": "nowhere"}, "URQYRN": {"where": "nowhere"}}
-    holds = daily.plan_holds(plan, placed, prose={"RESULT"}, state_reason="ConductorState [ap:S] does not parse: x")
-    assert holds[0] == "ConductorState [ap:S] does not parse: x"
-    assert "URQYRN" in holds[1] and "RESULT" not in holds[1]
-
-
 def row(program, outcome="held", holds=(), size=0, title="Program"):
     return {"program": program, "title": title, "outcome": outcome, "holds": list(holds), "tree_bytes": size}
 
 
 def test_classes_summary_and_issue_lines():
-    rows = [row("[ap:ERR001]", holds=["ConductorState [ap:S] does not parse: bad"], size=13 * MIB),
-            row("[ap:REC001]", holds=["no keep list recorded (keep_writable absent or null)"], size=24 * MIB),
+    rows = [row("[ap:ERR001]", holds=[PARSE_HOLD], size=13 * MIB),
+            row("[ap:REC001]", holds=[RECORD_HOLD], size=24 * MIB),
             row("[ap:FAIL01]", outcome="error", size=None) | {"error": "RuntimeError: scry failed"},
             row("[ap:CLEAN1]", outcome="nothing_to_cut")]
     report = {"programs": rows}
@@ -111,16 +68,16 @@ def test_classes_summary_and_issue_lines():
     assert [r["program"] for r in alerts.held_rows(report)] == ["[ap:ERR001]", "[ap:FAIL01]", "[ap:REC001]"]
     assert alerts.held_summary(report) == "held at least 37.0 MiB in 3 programs (1 size not recorded) (2 need a fix)"
     line = alerts.program_issue(rows[0])
-    assert "[ap:ERR001] · archived 0.0 MiB · remaining 13.0 MiB · ConductorState" in line and "records_check" in line
+    assert ("[ap:ERR001] · archived 0.0 MiB · remaining 13.0 MiB · quick program records" in line
+            and "records_check" in line)
     assert alerts.HINT not in line  # a parse repair is certain: records_check re-parses it
     assert alerts.HINT in alerts.program_issue(rows[1]) and "cause unknown" in alerts.program_issue(row("[ap:UNK001]"))
 
 
 def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
-    report = {"programs": [row("[ap:BIG001]", holds=["no keep list recorded (keep_writable absent or null)"],
-                               size=23 * MIB),
-                           row("[ap:SMALL1]", holds=["no keep list recorded"], size=1 * MIB),
-                           row("[ap:ERR001]", holds=["ConductorState does not parse"], size=13 * MIB)]}
+    report = {"programs": [row("[ap:BIG001]", holds=[RECORD_HOLD], size=23 * MIB),
+                           row("[ap:SMALL1]", holds=[RECORD_HOLD], size=1 * MIB),
+                           row("[ap:ERR001]", holds=[PARSE_HOLD], size=13 * MIB)]}
     assert alerts.standing_holds(report, tmp_path, NOW - timedelta(days=1)) == []
     issues = alerts.standing_holds(report, tmp_path, NOW)
     assert len(issues) == 1 and "[ap:BIG001] has been held since" in issues[0] and "(1 day)" in issues[0]
@@ -132,10 +89,8 @@ def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
 
 def test_report_issues_name_every_held_program_errors_first():
     report = {"apply": True, "archives": [],
-              "programs": [row("[ap:ERR001]", holds=["keep handles that do not resolve: URQYRN not found"],
-                               size=4 * MIB, title="MCI"),
-                           row("[ap:REC001]", holds=["no keep list recorded (keep_writable absent or null)"],
-                               size=24 * MIB)]}
+              "programs": [row("[ap:ERR001]", holds=[PARSE_HOLD], size=4 * MIB, title="MCI"),
+                           row("[ap:REC001]", holds=[RECORD_HOLD], size=24 * MIB)]}
     issues = schedule.report_issues(report)
     assert len(issues) == 2 and issues[0].startswith("MCI [ap:ERR001] · archived 0.0 MiB · remaining 4.0 MiB")
     assert "[ap:REC001]" in issues[1] and alerts.HINT in issues[1]  # every held program is named (ruling 32YZXP)
@@ -221,11 +176,13 @@ def test_owner_states_say_whether_a_steer_reaches_the_conductor():
 
 def test_repair_text_is_a_ready_to_send_instruction_for_the_owning_conductor():
     held = row("[ap:6MU3WV]", size=13 * MIB, title="Conversation view", holds=[
-        "ConductorState [ap:VMBC0W] does not parse: expected <block end>, but found '<scalar>' at note line 71 (x…)",
-        "no keep list recorded (keep_writable absent or null)"])
+        "quick program records do not parse (root note policy/quick_state: expected <block end>, but found "
+        "'<scalar>' at note line 71 (x…))",
+        FACTS_HOLD])
     text = alerts.repair_text(held)
-    assert "[ap:VMBC0W]" in text and "note line 71" in text and 'oc.sh records_check "[ap:6MU3WV]"' in text
-    assert "record keep_writable" in text and 'oc.sh archive_daily --program "[ap:6MU3WV]"' in text
+    assert ("quick program records do not parse" in text and "note line 71" in text
+            and 'oc.sh records_check "[ap:6MU3WV]"' in text)
+    assert "nothing in your records" in text and 'oc.sh archive_daily --program "[ap:6MU3WV]"' in text
     quick = alerts.repair_text(row("[ap:XBGJFE]", size=MIB // 4, holds=[
         "quick program records do not parse (root note policy/quick_state: found unknown escape character 'w' "
         "at note line 53 (record: …))"]))
@@ -255,15 +212,6 @@ def test_the_notice_carries_the_managers_standing_authority(tmp_path):
     assert "standing ruling [ap:G5MLJR]" in text and "[ap:XBGJFE]" in text
 
 
-def test_a_missing_conductor_state_is_a_record_hold_never_a_parse_failure():
-    missing = row("[ap:FULL01]", holds=["no ConductorState record under the root",
-                                        "no keep list recorded (keep_writable absent or null)"], size=5 * MIB)
-    broken = row("[ap:FULL02]", holds=["ConductorState [ap:S] does not parse: x at note line 3"], size=MIB)
-    assert alerts.hold_class(missing) == "record" and alerts.hold_class(broken) == "error"
-    named, = schedule.report_issues({"apply": True, "archives": [], "programs": [missing]})
-    assert "[ap:FULL01]" in named and "ConductorState does not parse" not in named
-
-
 class SizeOnlyWorkflowy:
     """one_program's only Workflowy call after the read is the size read."""
 
@@ -280,7 +228,7 @@ def test_one_program_reads_a_healthy_quick_program_as_quick_never_as_a_state_fai
     root = {"id": "root", "uuid": "root", "name": "[ap:QUICK1] ⚡ QUICK PROGRAM · X", "note": note}
 
     async def read_program(wf, program):
-        return root, {"id": "parent"}, [], {"seed": {"kind": "quick"}, "sessions": []}, None
+        return root, {"id": "parent"}, [], {"seed": {"kind": "quick"}, "sessions": []}
 
     monkeypatch.setattr(daily.cut, "read_program", read_program)
     monkeypatch.setattr(daily.cut, "plan_cut", lambda *a, **k: pytest.fail("a quick program is never planned"))
@@ -329,7 +277,7 @@ def test_a_dry_runs_would_cut_is_judged_by_what_it_would_move():
 
 
 def sized_report(sizes):
-    holds = ["ConductorState [ap:S] does not parse: x", "no keep list recorded", "keep handles that do not resolve: X"]
+    holds = [PARSE_HOLD, RECORD_HOLD, FACTS_HOLD]
     rows = []
     for n, size in enumerate(sizes):
         r = row(f"[ap:SZ{n:04}]", holds=[holds[n % 3]], size=size, title=f"Program {n}")
@@ -350,7 +298,7 @@ def test_the_line_shows_real_sizes_and_names_each_program_that_needs_a_fix(tmp_p
     state = status_for(tmp_path, sized_report([13 * MIB, 24 * MIB, 4 * MIB]))
     assert "held 41.0 MiB in 3 programs (2 need a fix)" in state["line"]
     assert state["fixes"] == ["Program 0 [ap:SZ0000] · 13.0 MiB · parse error",
-                              "Program 2 [ap:SZ0002] · 4.0 MiB · unresolved keep handle"]
+                              "Program 2 [ap:SZ0002] · 4.0 MiB · freeze facts unread"]
 
 
 def test_a_receipt_without_sizes_never_prints_zero(tmp_path):
@@ -362,7 +310,7 @@ def test_a_receipt_without_sizes_never_prints_zero(tmp_path):
 def test_one_program_missing_its_size_is_said_plainly(tmp_path):
     state = status_for(tmp_path, sized_report([13 * MIB, 24 * MIB, None]))
     assert "held at least 37.0 MiB in 3 programs (1 size not recorded)" in state["line"]
-    assert "Program 2 [ap:SZ0002] · size not recorded · unresolved keep handle" in state["fixes"]
+    assert "Program 2 [ap:SZ0002] · size not recorded · freeze facts unread" in state["fixes"]
 
 
 def test_five_programs_needing_a_fix_are_all_named_on_status_and_managers(tmp_path, capsys):
@@ -370,7 +318,7 @@ def test_five_programs_needing_a_fix_are_all_named_on_status_and_managers(tmp_pa
     report = sized_report([MIB * (n + 1) for n in range(15)])  # 10 of 15 need a fix (two of every three)
     state = status_for(tmp_path, report)
     assert len(state["fixes"]) == 10 and all(f"[ap:SZ{n:04}]" in " ".join(state["fixes"]) for n in range(15) if n % 3 != 1)
-    five = {"apply": True, "programs": [row(f"[ap:FX{n:04}]", holds=["ConductorState [ap:S] does not parse: x"],
+    five = {"apply": True, "programs": [row(f"[ap:FX{n:04}]", holds=[PARSE_HOLD],
                                             size=(n + 1) * MIB) for n in range(5)]}
     folder = tmp_path / "daily" / "schedule"
     (tmp_path / "daily" / "daily-20261124T200000Z.json").write_text(json.dumps(five))

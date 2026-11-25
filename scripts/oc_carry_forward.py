@@ -53,6 +53,7 @@ import time
 import oc_archive_alerts as alerts
 import oc_archive_cut as cut
 import oc_archive_sealed as sealed
+import oc_freeze
 from oc_archive_inventory import HandleIndex, decode_record, handle_tokens, subtree_ids
 from oc_common import MANAGER_SESSIONS_DOCK, SUB_SESSIONS_CONTAINER, find_yaml_key, note_json, program_short_name
 import oc_seal as seal
@@ -519,7 +520,7 @@ class Planner:
 #   id=oc-carry-forward@red_flags,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dan's red flag (Manager-Session-325): every program root of LARGE_BYTES or more (the peek's tree size) moving forward that the newest whole daily run held, failed on or left still large (oc_archive_alerts' own rule, with its program_issue line and labelled hint), or never planned (a quick program is never cut). Printed first in the plan and kept in the receipt; read-only.,
+#   comment=Dan's red flag (Manager-Session-325): every program root of LARGE_BYTES or more (the peek's tree size) moving forward that the newest whole daily run held (a freeze fact it could not read), failed on or left still large (nothing frozen and ripe: oc_archive_alerts' own rule, with its program_issue line and labelled hint), or never planned (a quick program is never cut). Printed first in the plan and kept in the receipt; read-only.,
 # ]
 def red_flags(plan, folder=None):
     """[{id, core, label, bytes, line}]: the forward program roots the daily cut is not slimming."""
@@ -557,7 +558,8 @@ def plan_lines(plan, *, apply, preconditions):
         lines += ["", f"🚩 RED FLAGS · {len(flags)} program{'s' if len(flags) != 1 else ''} of {large} or more move forward "
                       f"while the daily cut takes little or nothing from them ({size(sum(x['bytes'] for x in flags))}): "
                       "finished material is not leaving Workflowy. Look into each as you would a failed program; "
-                      "oc.sh archive_cut HANDLE (a dry run) shows what keeps it:"]
+                      "oc.sh archive_cut HANDLE (a dry run) shows which frozen pages wait and why, oc.sh freeze_sweep "
+                      "HANDLE what is finished and not frozen:"]
         lines += [f"  {x['line']}" for x in flags]
     else:
         lines += ["", f"🚩 Red flags: none (no program of {large} or more moves forward with little cut)"]
@@ -828,7 +830,7 @@ def rescan(records, plan, protected, from_id, known):
 #   id=oc-carry-forward@archive_block,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Under the archived programs' seal locks: a verified export into a private folder, installed by os.link under a fresh name (a stale export of this same live block is replaced, any other file never), its records re-scanned; one cache refresh, a second export compared with comparable(); node.delete only then. A stop before the delete removes its own file; after it, the file is kept for the re-run.,
+#   comment=Under the archived programs' seal locks: a verified export into a private folder, installed by os.link under a fresh name (a stale export of this same live block is replaced, any other file never), its records re-scanned; one cache refresh, a second export compared with comparable(); node.delete only then, and for a block holding a frozen root only after freeze.verify answers equal, naming its verified export (§4.8). A stop before the delete removes its own file; after it, the file is kept for the re-run.,
 # ]
 async def archive_block(wf, plan, report, *, from_id, protected, known, now):
     """Export, check, refresh, compare, delete. Every failure before node.delete removes our file and stops."""
@@ -890,9 +892,21 @@ async def archive_block(wf, plan, report, *, from_id, protected, known, now):
             if seal_all_busy():
                 raise Stop("a Seal all started in the Manager App during the run: nothing deleted. Run again when it "
                            "has finished", 2)
+            frozen = oc_freeze.marked_ids(records)  # §4.8: a block holding a frozen root goes only verified
+            if frozen:
+                try:
+                    await oc_freeze.check_frozen(wf, frozen)
+                except oc_freeze.ArchiveRefused as error:
+                    raise Stop(f"{error}: nothing deleted. A frozen page in the block changed or cannot be verified; "
+                               "settle it (oc.sh frozen, unfreeze or reaffirm), then run again") from None
+                out["frozen_roots"] = len(frozen)
             out["outcome"] = "exported_not_deleted"
             try:
-                ack = await cut.jcall(wf, "node", "delete", {"node_handle": from_id})
+                ack = await oc_freeze.archive_delete(wf, from_id, export=str(cut.workflowy_folder() / final.name)
+                                                     if frozen else None)
+            except oc_freeze.ArchiveRefused as error:
+                raise Stop(f"{error}: nothing deleted; the verified file {final.name} is kept. Run again after Dan's "
+                           "attended daemon restart") from None
             except Exception as error:  # noqa: BLE001
                 raise Stop(f"node.delete did not confirm ({sealed.error_line(error)[:300]}); the verified file "
                            f"{final.name} is kept. Run again: it finishes (or re-exports if the block is still live)") from None

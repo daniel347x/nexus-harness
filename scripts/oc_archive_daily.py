@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""The daily archive run: cut clean full programs, seal quiet done quick programs, archive sealed heads and pending cuts.
+"""The daily archive run: sweep and cut full programs, seal quiet done quick programs, archive sealed heads and cuts.
 
-    oc.sh archive_daily                         dry run: show cuts, quick seals and sealed archives
-    oc.sh archive_daily --apply                 apply those plans in one archive batch
+    oc.sh archive_daily                         dry run: show sweeps, cuts, quick seals and sealed archives
+    oc.sh archive_daily --apply                 apply the cuts, seals and archives in one batch (never the sweep)
+    oc.sh archive_daily --sweep-apply           also let each program's freeze sweep freeze what it matches
     oc.sh archive_daily --program "[ap:X]" …    only these programs (repeatable)
     oc.sh archive_daily --sealed-only           skip cuts and pending pieces; use --limit N for a smaller batch
-    oc.sh archive_daily --export-only [--apply] only the archive step, e.g. after attended
-                                                `oc.sh archive_cut --apply` runs with keep overrides
+    oc.sh archive_daily --export-only [--apply] only the archive step, e.g. after attended `oc.sh archive_cut --apply`
 
-The archive step is the documented hand procedure, once per run for the whole batch: one
-`system.cache.refresh` (only when something is pending; a failed refresh stops the step), then for
-each pending earlier-record Dock `node.export` with `output_file` into the Manager Library's
-workflowy/ folder, `node.delete` only on `verified: true` with the node count the cut ledger expects,
-then one `system.archives.list` naming each file's state (dormant until the daemon's next cache
-refresh has seen the Dock gone, then active). It never overrides a keep list: `oc.sh archive_cut
---narrow-keep/--empty-keep` are for an attended run. A plan is clean when ConductorState reads, its
-own live keep list is used and every keep handle resolves, and at least --min-mib would move. A keep
-handle naming a live node outside the program root (an external write target) is a printed warning,
-not a hold: it can never be in the cut.
+For each full program, first its freeze sweep (MasterSpec [ap:NMAS6N] §7.3, `oc.sh freeze_sweep`): a dry run unless
+--sweep-apply, whose per-program summary is what is quiet and not frozen (G7); --apply alone never applies it. Then
+its cut (§6, `oc.sh archive_cut`): only ripe frozen roots move, read from the freeze facts, never from a note (A-2).
+A program is held only when its register, journal, live sessions or inventory cannot be read (A-3), and it moves
+when at least --min-mib would.
+
+The archive step runs once per run for the whole batch (§6.3, §4.8). A pending earlier-record Dock whose cut
+receipts name frozen roots is exported (`node.export` with `output_file` into the Manager Library's workflowy/
+folder, verified, with the node count the cut ledger expects), then comes the one `system.cache.refresh`, then
+`node.freeze.verify` of every frozen root in it, and only when every answer is equal `node.delete` naming its verified
+export (`verified_export`); a changed or unknown answer, or a daemon that does not know the verbs, deletes nothing. A
+Dock the old planner cut (no frozen root) keeps the old order and plain delete: the refresh, export, delete. Then one
+`system.archives.list` names each file's state (dormant until the daemon's next cache refresh has seen the Dock
+gone, then active).
 
 Receipts: the cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, OC_ARCHIVE_LEDGER)
 and one report per run (`…/archive/daily/daily-‹UTC›.json`, with every program's captured output).
@@ -41,6 +45,8 @@ import html
 
 import oc_archive_alerts as alerts
 import oc_archive_cut as cut
+import oc_freeze
+import oc_freeze_sweep
 from oc_archive_inventory import InventoryIncomplete
 from oc_common import quick_policy
 from oc_archive_sealed import archive_batch
@@ -53,81 +59,15 @@ def report_dir():
     return cut.ledger_path().parent / "daily"
 
 
-UNFOUND_KEEP = re.compile(r"keep_writable: (\S+) not found \(outside the inventory or a typo\)$")
-PLACED_TEXT = {"inside": "{} is under the program root but missing from the inventory",
-               "archived": "{} is only in an export archive, not live"}
-
-
-def daemon_handle(token):
-    """The daemon's spelling of an inventory keep token: UUID-shaped stays, anything else is an AP core."""
-    value = token.strip()
-    if re.fullmatch(r"[a-f0-9]{8,}(?:-[a-f0-9]+)*", value, re.I):
-        return value
-    return "[ap:" + re.sub(r"^(?:\[ap:|ap:|\[)|\]$", "", value, flags=re.I).upper() + "]"
-
-
-async def place_unfound_keeps(wf, root, warnings):
-    """Where each keep handle the inventory could not find sits, by handle: one node.ancestors call each.
-
-    outside: a live node beyond the program root, which can never be in the cut · inside: under the
-    root yet missing from the inventory · archived: only in an export archive · nowhere: no node
-    carries it · unknown: the call failed otherwise (an ambiguous handle, a daemon error).
-    """
-    root_id, placed = root.get("id") or root["uuid"], {}
-    for warning in warnings:
-        match = UNFOUND_KEEP.match(warning)
-        if not match or match[1] in placed:
-            continue
-        try:
-            reply = await cut.jcall(wf, "node", "ancestors", {"node_handle": daemon_handle(match[1]), "detail": "full",
-                                                             "metrics": False, "markers": False})
-        except (RuntimeError, ValueError) as error:
-            placed[match[1]] = {"where": "nowhere" if "did not resolve" in str(error) else "unknown",
-                                "error": str(error)[:200]}
-            continue
-        chain = reply.get("rows") or []
-        where = ("archived" if reply.get("archived") or reply.get("archive_warning") else "unknown" if not chain
-                 else "inside" if root_id in [r.get("id") for r in chain] else "outside")
-        placed[match[1]] = {"where": where, "title": cut.title(chain[-1]) if chain else ""}
-    return placed
-
-
 # @beacon[
 #   id=oc-archive-daily@plan_holds,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Why an unattended run must not apply a plan: unreadable ConductorState (named with its YAML error when the caller found it), no live keep list (absent, null or read from history), an ambiguous keep handle or one the inventory cannot find that is not a live node outside the program root (such a node is only a warning: it can never be in the cut) and is not a description word (oc_archive_alerts.prose_keep_tokens), a parent cycle, or any keep override.,
+#   comment=Why an unattended run must not apply a plan: only the plan's own holds (§6.3, A-3), a fact it could not read: a daemon without the freeze verbs, an unreadable or partly malformed register, an unreadable journal, live sessions or a live socket that cannot be read, a failed freeze.verify, a parent cycle. Never a note, a keep list or a title.,
 # ]
-def plan_holds(plan, placed=None, *, prose=(), state_reason=None):
-    """Reasons an unattended run leaves this plan for a person; empty means clean.
-
-    placed (place_unfound_keeps) settles keep handles the inventory could not find: a live node
-    outside the program root never holds; one under the root, only archived, or nowhere still does,
-    unless `prose` names it a description word ('RESULT' after a handle, a git hash). state_reason
-    replaces the bare 'ConductorState does not parse' with where and why.
-    """
-    warnings, holds, placed = plan.get("warnings") or [], [], placed or {}
-    if any(w.startswith("conductor_state_missing_or_malformed") for w in warnings):
-        holds.append(state_reason or "ConductorState does not parse")
-    if plan.get("keep_source") is None:
-        holds.append("no keep list recorded (keep_writable absent or null)")
-    elif plan.get("keep_source") != "live":
-        holds.append(f"keep list read from history ({plan['keep_source'].split(':')[-1]}), not the live ConductorState")
-    unresolved = []
-    for w in warnings:
-        if w.startswith("keep_writable: "):
-            text = w.split(": ", 1)[1]
-            handle = text.split(" ", 1)[0]
-            where = (placed.get(handle) or {}).get("where")
-            if where != "outside" and handle not in prose:
-                unresolved.append(PLACED_TEXT[where].format(handle) if where in PLACED_TEXT else text)
-    if unresolved:
-        holds.append("keep handles that do not resolve: " + "; ".join(unresolved))
-    if any(w.startswith("parent_pointer_cycle") for w in warnings):
-        holds.append("parent-pointer cycle")
-    if plan.get("keep_overrides"):
-        holds.append("keep override in the plan")
-    return holds
+def plan_holds(plan):
+    """Reasons an unattended run leaves this plan for a person; empty means clean."""
+    return list(plan.get("holds") or [])
 
 
 def short(text, n=60):
@@ -135,17 +75,51 @@ def short(text, n=60):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
-def folder_notes(plan):
-    notes = []
-    for w in plan.get("warnings") or []:
-        match = re.match(r"keep_writable_names_folder: (\S+) (.*) \(([^()]*)\) keeps (.*?) beneath it", w)
-        if match:
-            notes.append(f"{match[1]} {short(match[2], 40)} ({match[3]}) keeps {match[4]}")
-    return notes
+WAIT_CLASSES = (("window", "window"), ("verify", "verify"), ("contested", "contested"), ("pinned", "pinned"),
+                ("live session", "live socket"), ("marked, but", "not registered"),
+                ("the register holds it frozen, but", "mark missing"), ("the program is held", "held"))
 
 
-def outside_notes(placed):
-    return [f"{handle} {short(p['title'], 40)}".strip() for handle, p in placed.items() if p["where"] == "outside"]
+def waiting(plan):
+    """{'roots', 'bytes', 'by': {class: roots}} of the frozen roots that stay, by their first reason (G7)."""
+    by = {}
+    for entry in plan.get("stays") or ():
+        first = (entry.get("reasons") or ["?"])[0]
+        word = next((w for prefix, w in WAIT_CLASSES if first.startswith(prefix)), first[:40])
+        by[word] = by.get(word, 0) + 1
+    return {"roots": len(plan.get("stays") or ()), "bytes": sum(e["bytes"] for e in plan.get("stays") or ()), "by": by}
+
+
+def sweep_summary(data):
+    """The sweep's per-program dry run (or apply) in a few fields: what is quiet and not frozen (G7)."""
+    held = {}
+    for match in data["matches"]:
+        if match["gate"] is not None:
+            word = re.match(r"[a-z ]+", match["gate"]).group().strip()
+            held[word] = held.get(word, 0) + 1
+    rules = {}
+    for match in data["would_freeze"]:
+        rules[match["rule"]] = rules.get(match["rule"], 0) + 1
+    return {"apply": data["apply"], "would_freeze": len(data["would_freeze"]), "by_rule": rules, "held": held,
+            "frozen": sum(1 for _, reply in data["applied"] if reply.get("success") is True),
+            "problems": data["problems"][:3]}
+
+
+# @beacon[
+#   id=oc-archive-daily@run_sweep,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The daily's call of the freeze sweep before a program's plan (§7.3): oc_freeze_sweep.sweep over the inventory the cut just read, a dry run unless --sweep-apply (archive_daily --apply alone never applies it); its output goes to the program's log and its summary into the row. It never stops the cut.,
+# ]
+async def run_sweep(wf, program, root, rows, args, log):
+    apply = bool(getattr(args, "sweep_apply", False))
+    try:
+        with redirect_stdout(log):
+            data = await oc_freeze_sweep.sweep(wf, program, apply=apply, inventory=(root, rows))
+            oc_freeze_sweep.print_sweep(data)
+        return sweep_summary(data)
+    except Exception as error:  # noqa: BLE001 - the sweep is a report or a reversible freeze; it never stops the cut
+        return {"apply": apply, "error": f"{type(error).__name__}: {str(error)[:200]}"}
 
 
 async def discover(wf, failures):
@@ -161,37 +135,33 @@ async def discover(wf, failures):
 
 # @beacon[
 #   id=oc-archive-daily@one_program,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One unsealed full program: plan and cut it when clean; a quick program whose root records do not parse is held as such (never planned as a full program); a held or failed program carries its Workflowy size (tree_bytes) and the exact reason (the ConductorState YAML error and line, keep-list words read as prose).,
+#   comment=One unsealed full program: its inventory, its freeze sweep (run_sweep, dry run unless --sweep-apply), its freeze facts (cut.read_facts) and its plan; cut when clean and at least --min-mib is ripe. A quick program whose root records do not parse is held as such; a held or failed program carries its Workflowy size (tree_bytes), the named fact that could not be read, and the frozen roots still waiting with their reasons.,
 # ]
 async def one_program(wf, program, args):
-    """Plan and cut a clean program; report an all-kept recheck as held, not a cut."""
+    """Sweep, plan and cut a clean program; report an all-kept recheck as held, not a cut."""
     log, row = io.StringIO(), {"program": program}
     try:
         with redirect_stdout(log):
-            root, parent, rows, interface, state = await cut.read_program(wf, program)
+            root, parent, rows, interface = await cut.read_program(wf, program)
         row["title"] = cut.title(root)
         misread = alerts.quick_records_error(interface, root.get("note"))
         if misread:
-            row.update(outcome="held", eligible=0, kept=0, holds=[misread], folders=[], outside=[], keep_placed={},
-                       moves=0, owner=alerts.owner_probe(interface))
+            row.update(outcome="held", eligible=0, kept=0, holds=[misread], moves=0, owner=alerts.owner_probe(interface))
             raise _Held
         if quick_policy(html.unescape(root.get("note") or "")):
             row.update(outcome="quick", eligible=0, kept=0, holds=[], moves=0)  # sealed and archived whole, never cut
             raise _Held
+        row["sweep"] = await run_sweep(wf, program, root, rows, args, log)
+        facts = await cut.read_facts(wf, program, root, rows, interface)
         with redirect_stdout(log):
-            plan = cut.plan_cut(root, rows, interface, state)
+            plan = cut.plan_cut(root, rows, facts, interface=interface)
             plan["warnings"] = root.get("_read_warnings", []) + plan["warnings"]
             cut.print_plan(plan)
-        placed = await place_unfound_keeps(wf, root, plan["warnings"])
-        prose = alerts.prose_keep_tokens(plan.get("keep_nodes"), placed)
-        unread = any(w.startswith("conductor_state_missing_or_malformed") for w in plan["warnings"])
         row.update(eligible=plan["summary"]["eligible"]["bytes"], kept=plan["summary"]["kept"]["bytes"],
-                   holds=plan_holds(plan, placed, prose=prose,
-                                    state_reason=alerts.state_parse_reason(rows, root["id"]) if unread else None),
-                   folders=folder_notes(plan), outside=outside_notes(placed), keep_placed=placed,
-                   keep_prose=sorted(prose), moves=len(plan["program"]) + len(plan["working"]))
+                   holds=plan_holds(plan), moves=len(plan["program"]) + len(plan["working"]),
+                   candidates=len(plan["candidates"]), waiting=waiting(plan))
         if row["holds"]:
             row["outcome"] = "held"
         elif not row["moves"] or row["eligible"] < args.min_mib * MIB:
@@ -206,7 +176,7 @@ async def one_program(wf, program, args):
             if receipt:
                 row.update(outcome="cut", dock=receipt["dock_ap"] or receipt["dock"])
             else:
-                row.update(outcome="held", holds=["all planned subtrees were kept by current evidence"])
+                row.update(outcome="held", holds=["all planned frozen roots were kept by their recheck"])
         if row["outcome"] == "held":
             row["owner"] = alerts.owner_probe(interface)
     except _Held:
@@ -229,9 +199,10 @@ def pending_cuts(events):
     for e in events:
         if e.get("event") != "cut" or e["dock"] in done:
             continue
-        p = pending.setdefault(e["dock"], {**e, "nodes": 0, "moved": 0, "bytes": 0, "working_lane": 0})
+        p = pending.setdefault(e["dock"], {**e, "nodes": 0, "moved": 0, "bytes": 0, "working_lane": 0, "frozen_roots": []})
         for key in ("nodes", "moved", "bytes", "working_lane"):
             p[key] += e.get(key, 0)
+        p["frozen_roots"] = list(dict.fromkeys([*p["frozen_roots"], *(e.get("frozen_roots") or [])]))
         if e.get("dock_nodes"):
             p["dock_nodes"] = e["dock_nodes"]  # the newest whole-Dock count wins
     return list(pending.values())
@@ -244,9 +215,9 @@ def expected_nodes(p):
 
 # @beacon[
 #   id=oc-archive-daily@export_pending,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The shared archive batch refreshes once for staged heads or pending cuts, runs verified earlier-record exports and the sealed heads' post-refresh check, then lists archive states once. With no heads the cut export behavior is unchanged.,
+#   comment=The archive step (§6.3, §4.8), once per batch: Docks whose cut receipts name frozen roots are exported from the cache first, then the one refresh, then freeze.verify of every frozen root in each (oc_freeze.check_frozen) and the delete naming its verified export (oc_freeze.archive_delete); a changed or unknown answer or a daemon without the verbs deletes nothing. A Dock the old planner cut keeps refresh, export, plain delete. The sealed heads' post-refresh pass and one archive listing follow.,
 # ]
 async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
     """Archive pending cuts and run an optional staged-head pass before the single archive listing."""
@@ -257,19 +228,19 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
     if not apply:
         return [{"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
                  "outcome": "pending", "bytes": p["bytes"]} for p in pending], {}
-    try:
-        refresh = await cut.jcall(wf, "system", "cache.refresh", {})
-    except (RuntimeError, ValueError) as error:
-        return [{"outcome": "refresh_failed", "error": str(error)[:300], "pending": len(pending)}], {}
-    for p in pending:
+
+    def local_of(p):
+        return Path(cut.oc_history_settings.load().library_dir) / "workflowy" / Path(p["file"].replace("\\", "/")).name
+
+    async def export_one(p):
+        """One Dock's verified export with the count its ledger expects → (row, True when it may go on)."""
         dock, row = p["dock"], {"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
                                 "bytes": p["bytes"]}
         rows.append(row)
-        expected = expected_nodes(p)
-        local = Path(cut.oc_history_settings.load().library_dir) / "workflowy" / Path(p["file"].replace("\\", "/")).name
+        expected, local = expected_nodes(p), local_of(p)
         if local.exists():
             row.update(outcome="held", why=f"{local.name} already exists; never overwritten")
-            continue
+            return row, False
         try:
             ack = await cut.jcall(wf, "node", "export", {"node_handle": dock, "output_file": p["file"],
                                                           "archive_name": p["name"]})
@@ -279,12 +250,12 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
                 row.update(outcome="gone", why="the Dock no longer exists; nothing to archive")
             else:
                 row.update(outcome="export_failed", why=str(error)[:300])
-            continue
+            return row, False
         count = ack.get("node_count")
         if count == 1 and expected > 1:
             row.update(outcome="held", why="the export holds only the Dock: the cache has not caught up; retried next run")
             local.unlink(missing_ok=True)
-            continue
+            return row, False
         if ack.get("verified") is not True or count != expected:
             if isinstance(count, int) and count < expected:
                 local.unlink(missing_ok=True)  # our own short file from a stale cache; the next run retries
@@ -293,16 +264,58 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
                 why = f"verified={ack.get('verified')}, {count} nodes where the ledger expects {expected}; kept, not deleted"
             cut.ledger_append({"event": "export_held", "dock": dock, "file": p["file"], "why": why})
             row.update(outcome="held", why=why)
-            continue
+            return row, False
         cut.ledger_append({"event": "exported", "dock": dock, "file": p["file"], "nodes": count,
                            "bytes_written": ack.get("bytes_written"), "nodes_sha256": ack.get("nodes_sha256")})
+        row.update(nodes=count, bytes_written=ack.get("bytes_written"))
+        return row, True
+
+    async def delete_one(p, row, export=None):
         try:
-            await cut.jcall(wf, "node", "delete", {"node_handle": dock})
+            await oc_freeze.archive_delete(wf, p["dock"], export=export)
+        except oc_freeze.ArchiveRefused as error:
+            row.update(outcome="exported_not_deleted", why=f"{error}; nothing deleted, the verified file is kept")
+            return
         except RuntimeError as error:
-            row.update(outcome="exported_not_deleted", why=str(error)[:300], nodes=count)
+            row.update(outcome="exported_not_deleted", why=str(error)[:300])
+            return
+        cut.ledger_append({"event": "deleted", "dock": p["dock"], "file": p["file"]})
+        row["outcome"] = "archived"
+
+    staged = []  # Docks holding frozen roots: exported before the refresh, verified and deleted after it (§4.7)
+    for p in [p for p in pending if p.get("frozen_roots")]:
+        row, ok = await export_one(p)
+        if ok:
+            staged.append((p, row))
+    try:
+        refresh = await cut.jcall(wf, "system", "cache.refresh", {})
+    except (RuntimeError, ValueError) as error:
+        for p, row in staged:
+            local_of(p).unlink(missing_ok=True)  # our own export: the next run exports again
+            row.update(outcome="held", why="cache refresh failed; own export removed, retried next run")
+        return [{"outcome": "refresh_failed", "error": str(error)[:300], "pending": len(pending)}, *rows], {}
+    for p in [p for p in pending if not p.get("frozen_roots")]:  # the old planner's cuts: no frozen root, as before
+        row, ok = await export_one(p)
+        if ok:
+            await delete_one(p, row)
+    for p, row in staged:
+        why = None
+        if refresh.get("deduplicated"):
+            why = "the cache refresh joined an earlier download, so it is no witness after the export"
+        else:
+            try:
+                records = json.loads(local_of(p).read_bytes()).get("nodes") or []
+                await oc_freeze.check_frozen(wf, set(p["frozen_roots"]) | oc_freeze.marked_ids(records))
+            except oc_freeze.ArchiveRefused as error:
+                why = str(error)
+            except (OSError, ValueError, AttributeError) as error:
+                why = f"the verified file cannot be read for its frozen roots ({str(error)[:120]})"
+        if why:
+            local_of(p).unlink(missing_ok=True)
+            cut.ledger_append({"event": "export_held", "dock": p["dock"], "file": p["file"], "why": why})
+            row.update(outcome="held", why=f"{why}; nothing deleted, own export removed, retried next run")
             continue
-        cut.ledger_append({"event": "deleted", "dock": dock, "file": p["file"]})
-        row.update(outcome="archived", nodes=count, bytes_written=ack.get("bytes_written"))
+        await delete_one(p, row, export=p["file"])
     if after_refresh is not None:
         await after_refresh(refresh)
     states = {}
@@ -324,15 +337,21 @@ def mib(n):
     return f"{(n or 0) / MIB:.1f} MiB"
 
 
+# @beacon[
+#   id=oc-archive-daily@line_for,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=One program's daily line (G7): what moved or would move (ripe frozen roots), a hold with the named fact it could not read, the frozen roots still waiting by reason, and the sweep's summary (what is quiet and not frozen); the owner when held.,
+# ]
 def line_for(row):
     name = f"{short(row.get('title') or '')} {row['program']}".strip()
     out = row["outcome"]
     if out == "cut":
-        text = f"cut {row['moved']} of {row['planned']} subtrees, {mib(row['moved_bytes'])} → {row['dock']}"
+        text = f"cut {row['moved']} of {row['planned']} ripe frozen roots, {mib(row['moved_bytes'])} → {row['dock']}"
     elif out == "would_cut":
-        text = f"would cut {row['moves']} subtrees, {mib(row['eligible'])}"
+        text = f"would cut {row['moves']} ripe frozen roots, {mib(row['eligible'])}"
     elif out == "nothing_to_cut":
-        text = f"nothing to cut ({mib(row['eligible'])} eligible)"
+        text = f"nothing to cut ({mib(row['eligible'])} ripe)"
     elif out == "quick":
         text = "a quick program whose records parse: sealed and archived whole when done, never cut"
     elif out == "held":
@@ -341,14 +360,21 @@ def line_for(row):
     else:
         size = f" ({mib(row['tree_bytes'])} in Workflowy)" if row.get("tree_bytes") is not None else ""
         text = f"error{size}: " + row.get("error", "")
-    if row.get("keep_prose"):
-        text += " · keep-list words read as prose, not handles: " + ", ".join(row["keep_prose"])
+    wait = row.get("waiting") or {}
+    if wait.get("roots"):
+        text += (f" · {wait['roots']} frozen roots waiting ({mib(wait['bytes'])}: "
+                 + ", ".join(f"{k} ×{v}" for k, v in sorted(wait["by"].items())) + ")")
+    sweep = row.get("sweep") or {}
+    if sweep.get("error"):
+        text += f" · sweep failed: {sweep['error']}"
+    elif sweep:
+        verb = "froze" if sweep.get("apply") else "would freeze"
+        count = sweep.get("frozen") if sweep.get("apply") else sweep.get("would_freeze")
+        text += (f" · sweep: {verb} {count}"
+                 + (" (" + ", ".join(f"{k} ×{v}" for k, v in sorted(sweep["by_rule"].items())) + ")" if sweep.get("by_rule") else "")
+                 + (", held " + ", ".join(f"{k} ×{v}" for k, v in sorted(sweep["held"].items())) if sweep.get("held") else ""))
     if row.get("owner"):
         text += f" · {alerts.owner_short(row['owner'])}"
-    if row.get("outside"):
-        text += " · ⚠️ keep list names a node outside the program (never in the cut): " + "; ".join(row["outside"])
-    if row.get("folders"):
-        text += " · ⚠️ keep list names a whole folder: " + "; ".join(row["folders"])
     return f"📦 {name} · {text}"
 
 
@@ -395,12 +421,16 @@ async def daily(args):
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads. The sealed-only and limit flags also allow a focused run.,
+#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run.,
 # ]
 def main(argv=None):
     """Run the archive preview or apply it under the existing cut lock."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--apply", action="store_true", help="apply cuts, quick seals and archives (default: dry run)")
+    parser.add_argument("--apply", action="store_true", help="apply cuts, quick seals and archives (default: dry run); "
+                        "never the freeze sweep")
+    parser.add_argument("--sweep-apply", action="store_true",
+                        help="let each program's freeze sweep (oc.sh freeze_sweep) freeze what it matches before its "
+                             "plan; without it the sweep is a dry run, whatever --apply says")
     parser.add_argument("--program", action="append", metavar="HANDLE", help="only this program (repeatable)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export-only", action="store_true", help="only the archive step for pending cuts")

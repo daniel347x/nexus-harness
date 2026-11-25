@@ -147,6 +147,80 @@ async def mark_quietly(wf, verb, handles, **params):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# Deleting archived material (§4.8): the cut's archive step and the whole-program paths share these
+# ---------------------------------------------------------------------------------------------------------------
+
+TRAILING_TAGS = re.compile(r"(?:(?:^|\s+)#[\w-]+)+\s*$")
+
+
+def marked_ids(records, tag=FREEZE_TAG):
+    """The ids of the records (raw export records or inventory rows) whose name carries `tag` as a trailing tag."""
+    out = set()
+    for record in records.values() if isinstance(records, dict) else records:
+        name = str(record.get("name", record.get("nm")) or "")
+        trailing = TRAILING_TAGS.search(name)
+        if trailing and tag in _norm(trailing.group().split()):
+            out.add(str(record.get("id") or record.get("uuid")))
+    return out
+
+
+class ArchiveRefused(RuntimeError):
+    """§4.8: frozen material that may not be deleted now; nothing was deleted (A-3)."""
+
+
+async def check_frozen(wf, roots):
+    """§4.7/§4.8 after the archive step's one refresh, before any delete: every frozen root answers `equal` to
+    freeze.verify, else ArchiveRefused naming each root and its answer. A daemon without freeze.verify refuses."""
+    roots = sorted({str(r) for r in roots})
+    try:
+        reply = await verify(wf, roots)
+    except FreezeUnavailable as error:
+        raise ArchiveRefused(f"{error}: frozen material is never deleted unverified") from None
+    if reply.get("success") is not True:
+        raise ArchiveRefused(f"freeze.verify failed: {json.dumps(reply.get('error'), ensure_ascii=False)[:200]}")
+    answers = {}
+    for result in reply.get("results") or ():
+        for key in (result.get("root"), result.get("handle")):
+            if key:
+                answers[str(key)] = result.get("answer")
+    bad = [f"{root[:8]} {answers.get(root) or 'no answer'}" for root in roots if answers.get(root) != "equal"]
+    if bad:
+        raise ArchiveRefused("freeze.verify does not answer equal (" + "; ".join(bad) + ")")
+    return reply
+
+
+# @beacon[
+#   id=oc-freeze@archive_delete,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused: nothing deleted, never retried without verified_export (A-3).,
+# ]
+async def archive_delete(wf, handle, *, export=None):
+    """node.delete of one archived subtree → the daemon's reply. `export` (the verified file, as the daemon's path)
+    is passed only for frozen material; without it the call is the plain delete the archive paths always made."""
+    params = {"node_handle": handle}
+    if export is not None:
+        params["verified_export"] = str(export)
+    text = await wf.call("node", "delete", params)
+    try:
+        reply = json.loads(text)
+    except (TypeError, ValueError):
+        reply = None
+    if not isinstance(reply, dict):
+        raise RuntimeError(f"node.delete: {str(text)[:400]}")
+    code = error_code(reply)
+    if export is not None and code in (UNKNOWN_PARAMETER, UNKNOWN_VERB):
+        raise ArchiveRefused("the daemon does not know node.delete verified_export yet (it arrives with Dan's "
+                             "attended restart): frozen material is never deleted without it")
+    if code == "frozen_target":
+        message = ((reply.get("error") or {}).get("message") or "")[:300]
+        raise ArchiveRefused(f"node.delete refused the frozen material: {message}")
+    if reply.get("error") or reply.get("success") is not True:
+        raise RuntimeError(f"node.delete: {str(text)[:400]}")
+    return reply
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # Control records (§5.2) and placements (§4.1)
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -180,7 +254,7 @@ def is_working_notes(row, root_id):
 #   id=oc-freeze@fixture_marks,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The companion's fixture identities: root control records (ConductorState, Ledger, card, Program Seal, the typed Conductor sessions archive, prog-ledger) and SkyViews keep their subtree; Doctrine-pointers and Working-notes placement is connective; standing Briefs at any depth. The base of control_records (§5.2); the cut imports it until C2 replaces its planner.,
+#   comment=The companion's fixture identities: root control records (ConductorState, Ledger, card, Program Seal, the typed Conductor sessions archive, prog-ledger) and SkyViews keep their subtree; Doctrine-pointers and Working-notes placement is connective; standing Briefs at any depth. The base of control_records (§5.2), for the work-day reader and the sweep; the cut reads none of it (A-2).,
 # ]
 def fixture_marks(row, root_id):
     """Keep writable control fixtures, including registry history, without planning descendants."""
@@ -357,21 +431,35 @@ def line_reason(line, facts):
 #   id=oc-freeze@work_days,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The one work-day reader (§5.2–§5.3) the frozen listing, the cut and the sweep share: a program's node.activity lines plus its inventory → the calendar days (day_zone) with at least one accepted work write. Never work: control records, prog-steer records, the program root node, freeze-family calls, allowed writes to frozen pages, the archive machinery (frozen roots moved, deletes); a fact it cannot read is unknown, never work (A-3).,
+#   comment=The one work-day reader (§5.2–§5.3) the frozen listing, the cut and the sweep share: a program's node.activity lines plus its inventory → the calendar days (day_zone) with at least one accepted work write, the newest work write, and the newest line it could not classify (the cut's release check, §5.5). Never work: control records, prog-steer records, the program root node, freeze-family calls, allowed writes to frozen pages, the archive machinery (frozen roots moved, deletes); a fact it cannot read is unknown, never work (A-3).,
 # ]
 def work_days(lines, rows, root_id, *, zone, frozen_roots=(), freeze_tag=FREEZE_TAG):
-    """{'days': sorted ISO dates with a work write, 'counted', 'excluded': {reason: lines}, 'lines'}."""
+    """{'days': sorted ISO dates with a work write, 'counted', 'excluded': {reason: lines}, 'lines', 'last': the
+    newest work write (epoch) or None, 'last_unknown': the newest line it could not classify or None, 'untimed':
+    unclassified lines with no readable time}. A release ends at a work write after it (§5.5); an unknown line after
+    it may be one, so the cut never takes a release past one (A-3)."""
     facts = _Facts(rows, root_id, frozen_roots, freeze_tag)
     tz = ZoneInfo(zone)
     days, excluded, counted = set(), Counter(), 0
+    last = last_unknown = None
+    untimed = 0
     for line in lines:
         why = line_reason(line, facts)
         if why:
             excluded[why] += 1
+            if why == "unknown":
+                t = _epoch(line.get("t"))
+                if t is None:
+                    untimed += 1
+                else:
+                    last_unknown = t if last_unknown is None else max(last_unknown, t)
             continue
         counted += 1
-        days.add(datetime.fromtimestamp(_epoch(line.get("t")), tz).date().isoformat())
-    return {"days": sorted(days), "counted": counted, "excluded": dict(excluded), "lines": len(lines)}
+        t = _epoch(line.get("t"))
+        last = t if last is None else max(last, t)
+        days.add(datetime.fromtimestamp(t, tz).date().isoformat())
+    return {"days": sorted(days), "counted": counted, "excluded": dict(excluded), "lines": len(lines),
+            "last": last, "last_unknown": last_unknown, "untimed": untimed}
 
 
 def day_of(moment, zone):
@@ -418,7 +506,8 @@ async def program_facts(wf, program, rows, root_id, *, journal="frozen"):
     if journal == "frozen":
         times = [t for t in (_epoch(r.get("frozen_at")) for r in facts["roots"]) if t is not None]
         if not times:
-            facts["work"] = {"days": [], "counted": 0, "excluded": {}, "lines": 0}
+            facts["work"] = {"days": [], "counted": 0, "excluded": {}, "lines": 0, "last": None,
+                             "last_unknown": None, "untimed": 0}
             facts["readable"] = bool(register.get("readable"))
             return facts
         since = datetime.fromtimestamp(min(times) - 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -535,6 +624,55 @@ def live_sessions(program, registry=()):
         readable = False
         notes.append(f"OpenCode sessions unreadable ({' '.join(str(error).split())[:160]}): its sessions are unclear")
     return {"readable": readable, "sessions": out, "notes": notes}
+
+
+def daemon_handle(token):
+    """The daemon's spelling of a recorded handle: UUID-shaped stays, any AP form becomes `[ap:CORE]`."""
+    value = str(token).strip().strip("`'\"")
+    if re.fullmatch(r"[a-f0-9]{8,}(?:-[a-f0-9]+)*", value, re.I):
+        return value
+    return "[ap:" + re.sub(r"^(?:\[ap:|ap:|\[)|\]$", "", value, flags=re.I).upper() + "]"
+
+
+# @beacon[
+#   id=oc-freeze@live_sockets,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=One reading of where live sessions write, for the cut's §6.2 item 4 and the sweep's live-socket gate: each live session's recorded socket, in whatever form it was recorded ([ap:CORE] in any case, ap:CORE, an 8-hex or full UUID), resolved to a node id through the program's inventory, else asked of the daemon (node.ancestors, a read). A socket that resolves nowhere or to several nodes is unclear, and unclear holds (A-3).,
+# ]
+async def live_sockets(wf, live, rows):
+    """{'ids': {node id: [session, …]}, 'unresolved': [{'session', 'socket', 'why'}]} for the live sessions of
+    `live` (live_sessions) that record a socket. A node the inventory lacks resolves through the daemon: wherever
+    it is, it protects only itself, so a node outside the program protects nothing in it."""
+    from oc_archive_inventory import HandleIndex
+    index = HandleIndex(rows)
+    out = {"ids": {}, "unresolved": []}
+    for session in (live or {}).get("sessions") or ():
+        socket = session.get("socket")
+        if not session.get("live") or not socket:
+            continue
+        token = str(socket).strip().strip("`'\"")
+        found = index.candidates(daemon_handle(token)) or index.candidates(token)
+        if len(found) > 1:
+            out["unresolved"].append({"session": session.get("id"), "socket": socket,
+                                      "why": f"names {len(found)} nodes of the program"})
+            continue
+        if not found:
+            try:
+                reply = json.loads(await wf.call("node", "ancestors", {"node_handle": daemon_handle(token),
+                                                                       "detail": "full", "metrics": False,
+                                                                       "markers": False}))
+            except Exception as error:  # noqa: BLE001 - an unread socket is unclear
+                reply = {"error": str(error)[:160]}
+            chain = reply.get("rows") if isinstance(reply, dict) and reply.get("success") else None
+            if not chain or not chain[-1].get("id"):
+                why = (reply.get("error") or {}).get("message") if isinstance(reply.get("error"), dict) else reply.get("error")
+                out["unresolved"].append({"session": session.get("id"), "socket": socket,
+                                          "why": f"resolves to no node ({str(why or 'no answer')[:120]})"})
+                continue
+            found = [str(chain[-1]["id"])]
+        out["ids"].setdefault(found[0], []).append(session)
+    return out
 
 
 async def read_rows(wf, program):

@@ -25,18 +25,89 @@ import re
 import sys
 
 import oc_freeze
-from oc_archive_inventory import HandleIndex, title
+from oc_archive_inventory import HandleIndex, decode_record, handle_tokens, title
 
 CONTINUING = re.compile(r"\bcontinu(?:es|ing)\b", re.I)
 STEER_KINDS = ("exchange_record", "declared_closed", "navigator_account", "conductor_report")
 ROOT_KINDS = ("typed_gate_record", "closed_audit_dock")
+# Write-once records closed by their own tag family at their own record time, at any depth (C-6 §6.5 kind 4 and its
+# proposed siblings). The readers below moved here from the cut (MasterSpec §7.3: the sweep is the one place that
+# reads headings and gate records); the cut reads none of them (A-2).
+TAG_CLOSURES = (("prog-steer", "exchange_record"), ("prog-closed", "declared_closed"))
+NAVIGATOR_STEER_RE = re.compile(r"^Steer:\s*(?:no|review_audit|ask_human)\b", re.I)
+FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
+STRIP_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n.*?\1", re.S)
+
+
+def handles(value):
+    """Normalize only handle-valued fields; ordinary prose is not a handle list."""
+    return handle_tokens(value)
+
+
+def strip_fences(note):
+    """Preserve legacy unanchored backtick stripping and extend it to tildes.
+
+    Own-record parsing classifies genuine YAML fences before using this one
+    stripper for its bare fallback, including indented genuine YAML fences.
+    """
+    return STRIP_FENCE_RE.sub("", note or "")
+
+
+def completed_result(note):
+    """A real Result section; legacy indented/inline fence stripping stays intact."""
+    prose = strip_fences(note)
+    sections = list(re.finditer(r"^##[ \t]+(Result|PARTIAL)\b", prose, re.M | re.I))
+    return bool(sections and sections[-1][1].lower() == "result")
+
+
+def record_time(row):
+    return row.get("modified_at") if row.get("modified_at") is not None else row.get("created_at")
+
+
+def own_record(note, key):
+    """Read an own record; genuine YAML fences (also indented) still count."""
+    if not isinstance(note,str) or key not in note:
+        return None
+    fences = list(FENCE_RE.finditer(note))
+    found = False
+    for fence in fences:
+        if fence[2].strip().lower() not in ("","yaml","yml"):
+            continue
+        if not re.search(rf"^\s*{re.escape(key)}\s*:",fence[3],re.M):
+            continue
+        found = True
+        prefix = note[:fence.start()].rstrip().splitlines()
+        previous = prefix[-1].strip() if prefix else ""
+        if re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",previous,re.I):
+            continue
+        record = decode_record("```yaml\n"+fence[3]+"```",key)
+        if record is not None:
+            return record
+    if found:
+        return None
+    # Shared reader handles genuinely bare record blocks. Blockquote prefixes
+    # are not removed: they must never promote a quoted key into authority.
+    bare_note = strip_fences(note)
+    bare = re.search(rf"^{re.escape(key)}\s*:",bare_note,re.M)
+    if bare:
+        prefix = bare_note[:bare.start()].rstrip().splitlines()
+        if prefix and re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",prefix[-1].strip(),re.I):
+            return None
+    return decode_record(bare_note,key)
+
+
+def navigator_finished(note):
+    """The Navigator manual's finished socket: a `For the human →` pointer, its `Steer:` line last."""
+    lines = [line.strip() for line in strip_fences(note).splitlines() if line.strip()]
+    return bool(lines and NAVIGATOR_STEER_RE.match(lines[-1]) and
+                any(line.startswith("For the human →") for line in lines))
 
 
 # @beacon[
 #   id=oc-freeze-sweep@close_evidence,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The sweep's reader of finished records (moved from the cut, one definition site): own accepted FINAL and Result close lineages, C1 typed root records and root audit Docks with one settled verdict child, then write-once records at any depth (prog-steer/prog-closed families, finished Navigator sockets), each at its own latest record time. The cut imports it until C2 replaces its planner.,
+#   comment=The sweep's reader of finished records (one definition site; the cut reads none of it, A-2): own accepted FINAL and Result close lineages, C1 typed root records and root audit Docks with one settled verdict child, then write-once records at any depth (prog-steer/prog-closed families, finished Navigator sockets), each at its own latest record time. Rules S1-S4 (matches) read it.,
 # ]
 def close_evidence(rows, index, members, root_id=None, warnings=None):
     """LG2 and C1 record-role evidence, never node-title or written-date proof.
@@ -48,7 +119,6 @@ def close_evidence(rows, index, members, root_id=None, warnings=None):
     manual's finished shape). Their lineage is their own subtree and close_at its
     latest record time; with no record time there is no closure (record_time_missing).
     """
-    from oc_archive_cut import TAG_CLOSURES, completed_result, handles, navigator_finished, own_record, record_time
     gates = {r["id"]: own_record(r.get("note"), "gate_record") for r in rows}
     final_scopes, closures = {}, {}
     for row in rows:
@@ -160,7 +230,6 @@ def handle_of(row):
 # ]
 def matches(rows, root_id, *, window):
     """[{'row', 'rule', 'ref', 'last', 'needs', 'kind'}] for every node a rule S1–S4 matches."""
-    from oc_archive_cut import record_time
     index, members = HandleIndex(rows), _subtrees(rows)
     closures, _finals = close_evidence(rows, index, members, root_id=root_id)
     by_id = {row["id"]: row for row in rows}
@@ -193,9 +262,10 @@ def matches(rows, root_id, *, window):
     return list(found.values())
 
 
-def gate(match, *, rows, root_id, control, pinned, frozen, live, facts, zone, now=None):
+def gate(match, *, rows, root_id, control, pinned, frozen, live, sockets, facts, zone, now=None):
     """§7.3's gate for one match, or None when nothing holds it: 'already frozen', 'control record', 'pin',
-    'live socket' (or its unclear reading), 'facts unreadable', 'no work day', or 'window k/n'."""
+    'live socket' (or its unclear reading), 'facts unreadable', 'no work day', or 'window k/n'. `sockets` is
+    oc_freeze.live_sockets: every live socket resolved to its node, whatever form it was recorded in."""
     by_id = {row["id"]: row for row in rows}
     chain, current = [], match["row"].get("parent_id")
     while current in by_id and current not in chain:
@@ -209,11 +279,13 @@ def gate(match, *, rows, root_id, control, pinned, frozen, live, facts, zone, no
         return "control record"
     if any(i in pinned for i in ids):
         return "pin"
-    sockets = {s.get("socket") for s in live["sessions"] if s["live"] and s.get("socket")}
-    if any(handle_of(by_id[i]) in sockets or i in sockets for i in ids):
+    if any(i in sockets["ids"] for i in ids):
         return "live socket"
     if not live["readable"]:
         return "live socket (unclear: the sessions could not be read)"
+    if sockets["unresolved"]:
+        return "live socket (unclear: " + "; ".join(f"{u['socket']} of {u['session']} {u['why']}"
+                                                     for u in sockets["unresolved"])[:200] + ")"
     if not facts["readable"] or facts["work"] is None:
         return "facts unreadable: " + "; ".join(facts["problems"])[:200]
     if match["last"] is None:
@@ -232,9 +304,10 @@ def gate(match, *, rows, root_id, control, pinned, frozen, live, facts, zone, no
 #   kind=ast,
 #   comment=One program's sweep (§7.3, rev 4's per-program dry run for B1): its inventory, its freeze facts (register, journal, work days) and its live sessions; every match of S1-S4 with the gate that holds it, plus the live-session list. Dry run by default; apply freezes only ungated outermost matches through the client, basis sweep_S1..S4, and never past a gate.,
 # ]
-async def sweep(wf, program, *, apply=False, now=None):
+async def sweep(wf, program, *, apply=False, now=None, inventory=None):
+    """`inventory` = (root, rows) already read (the daily passes the cut's own read); else one scry here."""
     from oc_registry import read_registry
-    root, rows = await oc_freeze.read_rows(wf, program)
+    root, rows = inventory or await oc_freeze.read_rows(wf, program)
     try:
         registry = (await read_registry(wf, root.get("note") or "", inventory=rows))[1]
     except Exception:  # noqa: BLE001 - the sessions are still found by their own labels
@@ -247,6 +320,7 @@ async def sweep(wf, program, *, apply=False, now=None):
                  "pins": [], "settings": oc_freeze.window_settings()}
     problems += facts["problems"]
     live = oc_freeze.live_sessions(program, registry)
+    sockets = await oc_freeze.live_sockets(wf, live, rows)
     settings = facts["settings"]
     control = oc_freeze.control_records(rows, root["id"])
     pinned = {row["id"] for row in rows if oc_freeze.PIN_TAG in oc_freeze._norm(row.get("tags"))}
@@ -256,7 +330,7 @@ async def sweep(wf, program, *, apply=False, now=None):
     found = matches(rows, root["id"], window=settings["window_work_days"])
     for match in found:
         match["gate"] = gate(match, rows=rows, root_id=root["id"], control=control, pinned=pinned, frozen=frozen,
-                             live=live, facts=facts, zone=settings["day_zone"], now=now)
+                             live=live, sockets=sockets, facts=facts, zone=settings["day_zone"], now=now)
     free = [m for m in found if m["gate"] is None]
     outer = [m for m in free if not any(m is not o and m["row"]["id"] in o["members"] for o in free)]
     applied = []
