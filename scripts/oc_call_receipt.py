@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oc_claude_view import queued_message
 
 NOTICE_GRACE = 120.0
 """After a call ends, how long its runtime may take to queue its notice before none is coming (a stopped or killed
@@ -190,13 +191,12 @@ def _text(value) -> str:
 
 
 def _said(record: dict) -> str:
-    """All model-facing text of one main-chain `user` or `attachment` record: its text, every tool result (the
-    Manager reading a call's output), or a queued command's prompt; '' for anything else."""
+    """Main-chain user text and tool results, or a delivered queued prompt recognized by the shared reader."""
     if record.get("isSidechain") is True or record.get("type") not in ("user", "attachment"):
         return ""
     if record["type"] == "attachment":
-        att = record.get("attachment") if isinstance(record.get("attachment"), dict) else {}
-        return _text(att.get("prompt"))
+        queued = queued_message(record)
+        return queued["text"] if queued else ""
     content = (record.get("message") if isinstance(record.get("message"), dict) else {}).get("content")
     if not isinstance(content, list):
         return _text(content)
@@ -205,8 +205,7 @@ def _said(record: dict) -> str:
 
 
 def _notice_text(record: dict) -> str | None:
-    """A model-facing task notice's text on the main chain: a `user` record whose origin is a task notification, or
-    a `queued_command` attachment carrying one; None for any other record."""
+    """Read a main-chain task notice from a user record or from the shared delivered-command reader."""
     if record.get("isSidechain") is True:
         return None
     if record.get("type") == "user":
@@ -215,24 +214,20 @@ def _notice_text(record: dict) -> str | None:
             message = record.get("message") if isinstance(record.get("message"), dict) else {}
             return _text(message.get("content"))
         return None
-    if record.get("type") == "attachment":
-        att = record.get("attachment") if isinstance(record.get("attachment"), dict) else {}
-        origin = att.get("origin") if isinstance(att.get("origin"), dict) else {}
-        if att.get("type") == "queued_command" and (att.get("commandMode") == "task-notification"
-                                                    or origin.get("kind") == "task-notification"):
-            return _text(att.get("prompt"))
-    return None
+    queued = queued_message(record)
+    return queued["text"] if queued and queued["origin"] == "task-notification" else None
 
 
 # @beacon[
 #   id=oc-call-receipt@receipt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only Manager-side receipt for one ended call: received only when the stop's own text (marker) is in a durable model-facing record of the Manager's conversation, never a bare notice. Claude: a main-chain tool result in which the Manager read the call's output, in its native transcript; the task notice alone is pending while its /tmp output exists and lost once that is gone; a queue enqueue while that Claude Code process lives is pending; the process gone, the notice removed unread, or none queued past NOTICE_GRACE is lost. OpenCode: the completed synthetic shell notice carrying the marker (received), in the session inbox or still settling (pending), without the marker, cancelled or failed (lost). Unreadable is unknown. Never writes.,
+#   comment=Read-only Manager-side receipt for one ended call. Claude requires the stop marker in main-chain user text or a tool result or a queued prompt recognized by the shared reader; other attachments and bare notices do not prove delivery. A notice alone is pending while its output exists. A dropped notice or gone output is lost. OpenCode requires its completed synthetic shell notice with the marker. Unreadable is unknown. Never writes.,
 # ]
 def receipt(call: dict, *, ended_for: float | None = None, now: float | None = None, marker: str = "") -> dict:
     """The receipt verdict for `call` (own_call's identity), whose process ended `ended_for` seconds ago (None: not
-    known to have ended; then nothing is called lost for want of a notice); `marker` is the stop's own text."""
+    known to have ended; then nothing is called lost for want of a notice); `marker` is the stop's own text.
+    A Claude attachment counts only when the shared transcript reader recognizes a delivered queued prompt."""
     now = time.time() if now is None else now
     if not marker:
         return _verdict("unknown", "no stop text to look for: a bare notice is never a receipt")

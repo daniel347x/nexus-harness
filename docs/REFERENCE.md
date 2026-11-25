@@ -985,8 +985,9 @@ it returns the linked native reply and live disposition or, at cutoff, the evide
 
 AT END waits, within what is left of `--max`, through the inbox's own watch while the inbox agent covers: the call
 claims the stop (`oc_inbox_agent.claim`; never batched), and it settles only on a Manager-side receipt, the stop's own
-text in the Manager's conversation (`oc_call_receipt`); a call that ends first leaves the stop to the batch. AT END
-rings now when no inbox covers or any piece of that receipt does not answer (`oc_seat.claim_identity`).
+text in the Manager's conversation (`oc_call_receipt`). On Claude, prompt-bearing attachments count only if the
+shared transcript reader recognizes them as delivered queued commands. A call that ends first leaves the stop to the
+batch. AT END rings now when no inbox covers or any piece of that receipt does not answer (`oc_seat.claim_identity`).
 `--doorbell launch` never waits for a stop; `--doorbell program` waits for one quick program's stop (with no inbox, on
 its Conductor's first stop); `--doorbell none` rings nothing. A STEERED pending route files one inbox item.
 Re-arm with `oc.sh seat wait --fork ses_… --max 3000` (`cc-…` on Claude; `--forklift` is the older spelling).

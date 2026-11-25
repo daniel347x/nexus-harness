@@ -401,5 +401,26 @@ def test_t3_only_the_shared_owner_recognises_queued_commands():
                        for n in ast.walk(tree)), path.name
 
 
+def test_only_a_delivered_attachment_can_settle_a_forklift_receipt(tmp_path, monkeypatch):
+    import oc_call_receipt as rc
+
+    marker = "its program stopped (📥7)"
+    transcript = tmp_path / "manager.jsonl"
+    frame = {"type": "attachment", "uuid": "report", "isSidechain": False,
+             "attachment": {"type": "total_tokens_reminder", "prompt": marker}}
+    call = {"runtime": "claude", "task_id": "fixture", "transcript": str(transcript),
+            "manager_pid": 123, "manager_start": "fixture-start"}
+    monkeypatch.setattr(rc, "_proc_start", lambda pid: "fixture-start" if pid == 123 else None)
+
+    transcript.write_text(json.dumps(frame) + "\n", encoding="utf-8")
+    unseen = rc.receipt(call, marker=marker, ended_for=rc.NOTICE_GRACE)
+    assert unseen["verdict"] == "lost" and "no notice was queued" in unseen["why"]
+
+    frame["attachment"]["type"] = "queued_command"
+    transcript.write_text(json.dumps(frame) + "\n", encoding="utf-8")
+    delivered = rc.receipt(call, marker=marker, ended_for=rc.NOTICE_GRACE)
+    assert delivered["verdict"] == "received" and delivered["evidence"]["uuid"] == "report"
+
+
 if __name__ == "__main__":
     unittest.main()
