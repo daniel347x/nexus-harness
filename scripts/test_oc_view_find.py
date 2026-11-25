@@ -131,6 +131,130 @@ def test_index_line_and_text_are_one_grep_friendly_line_per_program():
     assert "dates unknown" in lines[-1]
 
 
+def uid(n):
+    return f"{n:08x}-0000-4000-8000-000000000000"
+
+
+FORK = "cc-c20d41f8-6bae-48b6-8d43-11917d48da24"
+PAGE_NOTE = ("Created by quick fork worker \"Relay series: eight legs\" (" + FORK + ").\\n\\nROUTE: PROCEED\\nI compared "
+             "it [ap:A1QQ7E].\\n\\nWorker: " + FORK + " · fork of Manager-Session-327 (cc-a188f2e3)\\n\\nPrograms:\\n"
+             "- created [ap:QPROG1] · the relay leg-count change · quick program; its worker\\n- none · nothing else"
+             "\\n\\nFor the human → [ap:HUMAN1]\\n\\n## Outcome: done [see below]")
+RESULT_ROWS = [
+    f"[{uid(1)}] [WG-1        ] ⦿ 🛰️ MANAGER SESSIONS — the human side #mgr-sessions [# 🛰️ MANAGER SESSIONS\\n\\nLong note]",
+    f"[{uid(2)}] [WG-1.1      ]     ⦿ ARCHIVES #fog-dan--suppress ",
+    f"[{uid(3)}] [WG-1.1.1    ]         ⦿ 📦 Manager-Session-241 #wfy-ns--local #sift-sessions--expand [Dock note]",
+    f"[{uid(4)}] [WG-1.1.1.1  ]             • [ap:Y9JTNA] 📦 🚜 Forklift · Build oc.sh ask [Created by forklift "
+    "\"Build oc.sh ask\" (cc-40712bff-4cf2-4005-8a8d-ec01ad83ee5d).\\n\\nROUTE: STEERED → [ap:7HM0UO] (absorbed)]",
+    f"[{uid(5)}] [WG-1.1.1.2  ]             • [ap:DEAD01] 📦 🍴 Result · A fork that died [Created by quick fork worker "
+    "\"A fork that died\" (ses_abcdefghijklmnopqrstuv).]",
+    f"[{uid(6)}] [WG-1.1.1.3  ]             ⦿ [ap:QUICK1] 📦 ⚡ QUICK · a Manager-direct quick job [its prompt]",
+    f"[{uid(7)}] [WG-1.1.1.3.1]                 • 📦 🗣️ For the human · a quick job #prog-human [not a fork's]",
+    f"[{uid(8)}] [WG-1.2      ]     ⦿ Manager-Session-327 #wfy-ns--local #sift-sessions--expand",
+    f"[{uid(9)}] [WG-1.2.1    ]         ⦿ [ap:FRL5DN] 🍴 Result · Relay series: eight legs for [ap:A1QQ7E] "
+    f"#sift-programs--expand [{PAGE_NOTE}]",
+    f"[{uid(10)}] [WG-1.2.1.1  ]             • [ap:HUMAN1] 🗣️ For the human · Relay series: eight legs #prog-human "
+    "[Relay series can now run eight legs.\\nA second line.\\n\\nFull record → [ap:FRL5DN]]",
+]
+
+
+def test_parse_results_reads_pages_by_title_their_report_and_human_child():
+    pages = find.parse_results(RESULT_ROWS)
+    assert set(pages) == {"Y9JTNA", "DEAD01", "FRL5DN"}
+    page = pages["FRL5DN"]
+    assert (page["kind"], page["title"], page["archived"], page["ms"], page["fork"]) == (
+        "fork", "Relay series: eight legs for [ap:A1QQ7E]", False, "327", FORK)
+    assert page["route"] == "PROCEED" and page["humanHandle"] == "[ap:HUMAN1]" and page["uuid"] == uid(9)
+    assert page["programs"] == ["created [ap:QPROG1] · the relay leg-count change · quick program; its worker",
+                                "none · nothing else"]
+    assert page["human"] == "Relay series can now run eight legs.\nA second line."
+    old = pages["Y9JTNA"]   # before F1: untagged, no human child, no Programs block; its session from the heading
+    assert (old["kind"], old["archived"], old["ms"], old["fork"], old["programs"], old["human"]) == (
+        "forklift", True, "241", "cc-40712bff-4cf2-4005-8a8d-ec01ad83ee5d", [], None)
+    assert old["route"] == "STEERED → [ap:7HM0UO] (absorbed)"
+    assert pages["DEAD01"]["reported"] is False and pages["FRL5DN"]["reported"] is True
+
+
+def test_result_rows_join_the_index_dated_by_history_and_print_as_a_programs_do():
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE sessions (id TEXT, created_at INTEGER, last_at INTEGER)")
+    con.execute("INSERT INTO sessions VALUES (?,?,?)", (FORK, NOW_MS - 2 * 3600_000, NOW_MS - 3600_000))
+    pages = find.parse_results(RESULT_ROWS)
+    dates = find.fork_dates(con, [p["fork"] for p in pages.values()])
+    assert dates == {FORK: (NOW_MS - 2 * 3600_000, NOW_MS - 3600_000)}
+    results = find.result_index(pages, dates)
+    assert [e["core"] for e in results] == ["FRL5DN", "DEAD01", "Y9JTNA"]   # undated last
+    assert all(e["type"] == "result" for e in results)
+    entries = find.merged_index(index_entries(), results)
+    assert [e["core"] for e in entries][:2] == ["NEWNEW", "FRL5DN"]
+    line = find.index_line(entries[1])
+    assert line.startswith("[ap:FRL5DN] · fork result · MS-327 · ") and "ROUTE PROCEED · page live" in line
+    assert "‖ For the human: Relay series can now run eight legs. A second line." in line
+    assert "‖ Programs: created [ap:QPROG1] · the relay leg-count change" in line
+    dead = next(e for e in entries if e["core"] == "DEAD01")
+    assert "no report: the fork died before writing one" in find.index_line(dead)
+    text, recent = find.index_text(entries, now=NOW)
+    lines = text.splitlines()
+    assert lines[0].startswith("# Program index · 4 programs and 3 fork results")
+    assert find.RESULT_LINE in lines[1]
+    assert lines[2].startswith(f"# Lines 4 to {recent + 3} are the {recent} programs and fork results active")
+    match = find.match_lines(1, {"core": "FRL5DN", "reason": "the leg cap", "entry": entries[1]}, now=NOW)
+    assert match[0].startswith("1. 🍴 [ap:FRL5DN] Relay series: eight legs for [ap:A1QQ7E] · fork result · MS-327 · ")
+    assert "(last active 1h ago)" in match[0]
+    assert match[2] == "   🗣️ For the human: Relay series can now run eight legs. A second line."
+    assert match[3].startswith("   Programs: created [ap:QPROG1]")
+    assert match[-1] == ('   look closer: oc.sh view "[ap:FRL5DN]" · oc.sh human "[ap:FRL5DN]" · '
+                         f'oc.sh ask {FORK} (the fork still holds its context)')
+    forklift = find.match_lines(2, {"core": "Y9JTNA", "reason": "r", "entry": next(e for e in entries if e["core"] == "Y9JTNA")})
+    assert forklift[0].startswith("2. 🚜 [ap:Y9JTNA] Build oc.sh ask · forklift result · MS-241 · dates unknown")
+
+
+def test_program_index_callers_never_receive_a_result_page():
+    """NOW's trimmed rows and usage names call program_index and read cached_roots: result pages stay apart."""
+    entries = index_entries()
+    assert all(e.get("type") != "result" for e in entries)
+    find._save(find.STATE / "roots.json", {"at": NOW, "roots": {"OLDOLD": {"title": "t", "kind": "full"}}})
+    find._save(find.STATE / "results.json", {"at": NOW, "pages": find.parse_results(RESULT_ROWS)})
+    assert set(find.cached_roots()) == {"OLDOLD"} and set(find.cached_results()) == {"Y9JTNA", "DEAD01", "FRL5DN"}
+
+
+class FakeWorkflowy:
+    def __init__(self, reply=None, error=None):
+        self.reply, self.error, self.calls = reply, error, []
+
+    async def call(self, family, verb, params):
+        self.calls.append((family, verb, params))
+        if self.error:
+            raise self.error
+        return self.reply
+
+
+def test_read_results_is_one_cached_archive_inclusive_sift(monkeypatch):
+    import asyncio
+    wf = FakeWorkflowy(json.dumps({"success": True, "preview_tree": RESULT_ROWS}))
+    pages, note = asyncio.run(find.read_results(wf, now=NOW))
+    assert note is None and set(pages) == {"Y9JTNA", "DEAD01", "FRL5DN"}
+    family, verb, params = wf.calls[0]
+    assert (family, verb, params["lens"], params["include_archives"], params["headings_only"]) == (
+        "slice_group", "sift", find.SESSIONS_LENS, True, False)
+    assert params["query"] == find.RESULTS_QUERY and params["query_mode"] == "regex"
+    asyncio.run(find.read_results(wf, now=NOW + 60))
+    assert len(wf.calls) == 1   # kept six hours, like the root titles
+    broken = FakeWorkflowy(error=RuntimeError("daemon down"))
+    pages, note = asyncio.run(find.read_results(broken, now=NOW + find.ROOTS_SECONDS + 1))
+    assert set(pages) == {"Y9JTNA", "DEAD01", "FRL5DN"} and note.startswith("fork result pages from ")
+
+
+def test_find_prompt_allows_a_result_page_answer_only_when_the_index_has_some():
+    prompt = find.find_prompt("the relay leg change", index_path="i", answer_path="a", programs=500, recent=10,
+                              results=40)
+    assert "500 programs and 40 fork results" in prompt and find.SESSIONS_LENS in prompt
+    assert "a Manager fork's result page (🍴 Result or 🚜 Forklift)" in prompt
+    assert "a fork result's line takes its page's [ap:CORE]" in prompt
+    plain = find.find_prompt("q", index_path="i", answer_path="a", programs=500, recent=10)
+    assert "Programs only" in plain and find.SESSIONS_LENS not in plain
+
+
 def test_parse_answer_reads_match_and_none_lines():
     text = ("Here is what I found:\n- match [ap:abc123] · the proxy backoff program\nmatch [AP:ABC123] dup\n"
             "match [ap:XYZ789]: the earlier attempt\nnone · ignored once matches exist\n")

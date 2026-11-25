@@ -1,10 +1,11 @@
 """The boom's program search: `oc.sh view --find QUESTION` names zero, one or a few programs.
 
 Dan describes a program he ran ("a couple of weeks ago, the one about …"); the answer is the programs he may mean,
-each as a NOW-like row with the commands to look closer. Programs only, full and quick: a Manager-direct quick
-seat, fork, forklift or helper has no program and is never indexed.
+each as a NOW-like row with the commands to look closer. Programs, full and quick, and the result pages of Manager
+forks (🍴 Result · …, 🚜 Forklift · …); a Manager-direct quick seat or helper has neither and is never indexed.
 
-The index (program_index), local and deterministic, one line per program, newest activity first:
+The index, local and deterministic, one line per program (program_index) or fork result (result_index), newest
+activity first:
   * History's units (the oc_history archive, read-only): every program since the archive began, its trimmed ones
     included: first and last activity, conversations and how many were trimmed, its Conductor's title and Manager
     session. A program whose live sessions were trimmed is found here.
@@ -15,6 +16,10 @@ The index (program_index), local and deterministic, one line per program, newest
     with include_archives, kept six hours; --refresh renews it): the root title, quick or full, 📦 archived or live,
     its Manager session.
   * the seal ledger and the program stars, for the same four-group rule the NOW list uses (program_cards.group).
+  * the forks' result pages: one sift of the MANAGER SESSIONS lens by title, live and archived, notes included (kept
+    six hours like the root titles): each page's Manager session, ROUTE, `Programs:` lines and its human child's
+    first lines, dated by History's record of the fork. Kept apart from program_index, whose other callers (the
+    NOW list's trimmed rows, usage names) never see a result page.
 
 The search (start_find) writes the index and the fixed prompt (find_prompt), captures one socket
 (`🔎 Boom find · …`, untagged) in the caller's Manager-Session Dock and starts one programless quick seat, the
@@ -55,6 +60,8 @@ CARD_LENS = '{"tags": ["prog-card"], "root": "adee3c89"}'
 ROOT_LENS = '{"tags": ["prog-root"], "root": "adee3c89"}'
 PROGRAMS_LENS = "1b629c25"        # PROGRAMS for *SIFTING* by AGENT …: every node of every program
 HUMAN_LENS = "fe91e78a"           # PROGRAMS for *HUMAN REPORTS* …: the 🗣️ For the human accounts
+SESSIONS_LENS = "44437d2a"        # MANAGER SESSIONS for *SIFTING* …: every session Dock, its programs left out
+RESULTS_QUERY = "(🍴 Result|🚜 Forklift|🗣️ For the human) · "   # a fork's result page and its human child, by title
 ROOTS_SECONDS = 6 * 3600          # Workflowy root titles reused this long; --refresh renews them
 REUSE_SECONDS = 3600              # the same question within the hour shows the stored answer
 KEEP_SECONDS = 7 * 86400          # receipts and run files swept after a week
@@ -63,7 +70,7 @@ LIVE_DAYS = 7                     # live sessions scanned for running and needs-
 RECENT_DAYS = 7                   # the index head the finder reads whole ("more likely in the last week")
 MATCHES_MAX = 5
 WAIT_DEFAULT = 540
-CROP = {"title": 160, "purpose": 240, "result": 160, "owed": 100, "reason": 300}
+CROP = {"title": 160, "purpose": 240, "result": 160, "owed": 100, "reason": 300, "human": 240, "programs": 200}
 EASTERN = ZoneInfo("America/New_York")
 TERMINAL = ("ready", "failed")
 GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
@@ -73,6 +80,12 @@ _HEADING = re.compile(r"^(#+) \[[0-9a-f]+\] (.*)$")
 _METRICS = re.compile(r"\s+▸\S* · desc:.*$")
 _MATCH = re.compile(r"^\W*match\s+\[ap:([A-Za-z0-9]{6})\]\s*[·:\-–—]?\s*(.*)$", re.I)
 _NONE = re.compile(r"^\W*none\b\s*[·:\-–—]?\s*(.*)$", re.I)
+_TAGS = re.compile(r"(?:\s+#[\w-]+)+\s*$")
+_RESULT_TITLE = re.compile(r"^(?:\[ap:([A-Za-z0-9]{6})\]\s*)?((?:📦\s*)*)(🍴 Result|🚜 Forklift) · (.+)$")
+_HUMAN_TITLE = re.compile(r"^(?:\[ap:([A-Za-z0-9]{6})\]\s*)?(?:📦\s*)*🗣️ For the human · ")
+_ROW = re.compile(r"^\[([0-9a-f-]{36})\]\s+\[W[GS]-([\d.]+)\s*\]\s*[⦿•]\s+(.*)$")
+_STUB = re.compile(r"Created by (forklift|quick fork worker) \"(.*?)\" \(((?:cc-|ses_)[^)\s]+)\)")
+_WORKER = re.compile(r"(?m)^Worker:\s*((?:cc-|ses_)[^\s·]+)\s*·\s*(?:\S+\s+)?of Manager-Session-(\d+(?:-[a-z])?)")
 
 
 def crop(text, width) -> str:
@@ -198,6 +211,175 @@ def cached_roots() -> dict:
     return (_load(STATE / "roots.json") or {}).get("roots") or {}
 
 
+# ----------------------------------------------------------------------------- fork result pages
+
+def page_title(name) -> tuple[str, str, str, bool] | None:
+    """A node name → (core or '', kind fork|forklift, title, archived) when it is a fork's result page, else None."""
+    found = _RESULT_TITLE.match(_TAGS.sub("", str(name or "").strip()))
+    if not found:
+        return None
+    return ((found.group(1) or "").upper(), "forklift" if found.group(3) == "🚜 Forklift" else "fork",
+            found.group(4).strip(), "📦" in found.group(2))
+
+
+def human_text(note) -> str:
+    """A 🗣️ For the human note without its closing `Full record → [ap:…]` line."""
+    return re.sub(r"\n*Full record →[^\n]*\s*$", "", str(note or "")).strip()
+
+
+def page_facts(note) -> dict:
+    """What a result page's own note says (oc_seat.fork_receipt_stub, then `seat report`'s report): the fork's id and
+    kind from the stub (else the Worker line), its Manager session, ROUTE, the `Programs:` lines and the human
+    child's handle. A page holding only its stub is a fork that died before reporting."""
+    note = str(note or "")
+    stub, worker = _STUB.search(note), _WORKER.search(note)
+    route = re.search(r"(?m)^ROUTE:\s*(.+)$", note)
+    human = re.search(r"(?m)^For the human →\s*(\[ap:[A-Za-z0-9]{6}\])", note)
+    programs, block = [], re.search(r"(?m)^Programs:[ \t]*\n((?:[ \t]*\n)*(?:- .*\n?)+)", note)
+    for line in (block.group(1) if block else "").splitlines():
+        if line.startswith("- "):
+            programs.append(" ".join(line[2:].split()))
+    report = bool(re.sub(r"^\s*Created by [^\n]*", "", note).strip())
+    return {"fork": (stub and stub.group(3)) or (worker and worker.group(1)) or None,
+            "ms": manager_session(worker.group(2)) if worker else None,
+            "route": route.group(1).strip() if route else None, "programs": programs,
+            "humanHandle": human.group(1) if human else None, "reported": report}
+
+
+def split_row(text) -> tuple[str, str]:
+    """A JSON render row's text → (name, note): the note is the trailing `[…]`, its newlines written `\\n`. The first
+    ` [` that does not open an `[ap:CORE]` token starts it."""
+    text = str(text or "").rstrip()
+    if text.endswith("]"):
+        for found in re.finditer(r" \[", text):
+            if not re.match(r"ap:[A-Za-z0-9]{6}\]", text[found.end():]):
+                return text[:found.start()].strip(), text[found.end():-1].replace("\\n", "\n")
+    return text.strip(), ""
+
+
+def parse_results(rows) -> dict:
+    """core → one fork result page from the MANAGER SESSIONS sift's JSON rows (`[uuid] [WG-path] • name [note]`):
+    title, kind, archived, Manager session (its Worker line, else the nearest session heading above it), the fork's
+    id, ROUTE, `Programs:` lines and its `🗣️ For the human` child's handle and text."""
+    out, paths = {}, {}
+    for row in rows or []:
+        found = _ROW.match(str(row))
+        if not found:
+            continue
+        uuid, path = found.group(1), tuple(found.group(2).split("."))
+        name, note = split_row(found.group(3))
+        session = re.match(r"^(?:📦\s*)*Manager-Session-(\d+(?:-[a-z])?)\b", name)
+        if session:
+            paths[path] = {"ms": manager_session(session.group(1))}
+            continue
+        page = page_title(name)
+        if page and page[0]:
+            core, kind, title, archived = page
+            ms = next((paths[path[:i]]["ms"] for i in range(len(path) - 1, 0, -1)
+                       if (paths.get(path[:i]) or {}).get("ms")), None)
+            facts = page_facts(note)
+            out[core] = {"core": core, "uuid": uuid, "kind": kind, "title": title, "archived": archived,
+                         **facts, "ms": facts["ms"] or ms, "human": None}
+            paths[path] = {"page": core}
+            continue
+        parent = paths.get(path[:-1]) or {}
+        human = _HUMAN_TITLE.match(name)
+        if human and parent.get("page") in out and out[parent["page"]]["human"] is None:
+            page = out[parent["page"]]
+            page["human"] = human_text(note)
+            page["humanHandle"] = page["humanHandle"] or (f"[ap:{human.group(1).upper()}]" if human.group(1) else None)
+    return out
+
+
+async def read_results(wf, *, refresh=False, now=None) -> tuple[dict, str | None]:
+    """Every fork result page under the Manager Sessions Dock, live and archived, found by title (so the untagged
+    pages from before F1 count too): one sift of the MANAGER SESSIONS lens with include_archives, notes included (the
+    page's own report and its human child), kept ROOTS_SECONDS in STATE/results.json like the root titles."""
+    now = time.time() if now is None else now
+    path = STATE / "results.json"
+    cached = _load(path) or {}
+    if not refresh and cached.get("pages") is not None and now - (cached.get("at") or 0) < ROOTS_SECONDS:
+        return cached["pages"], None
+    try:
+        reply = await wf.call("slice_group", "sift", {
+            "lens": SESSIONS_LENS, "query": RESULTS_QUERY, "query_mode": "regex", "match_scope": "name",
+            "tier": "headings", "headings_only": False, "include_archives": True, "as_markdown": False})
+        data = json.loads(reply) if isinstance(reply, str) else reply
+        if not isinstance(data, dict) or data.get("success") is False:
+            raise RuntimeError(crop(json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else data, 200))
+        pages = parse_results(data.get("preview_tree") or [])
+        _save(path, {"at": now, "pages": pages})
+        return pages, None
+    except Exception as error:  # noqa: BLE001
+        if cached.get("pages") is not None:
+            return cached["pages"], f"fork result pages from {day(cached['at'] * 1000)} (sift failed: {crop(error, 120)})"
+        return {}, f"fork result pages unavailable ({crop(error, 160)})"
+
+
+def cached_results() -> dict:
+    """The result pages read_results last kept, whatever their age, for a reader that makes no Workflowy call."""
+    return (_load(STATE / "results.json") or {}).get("pages") or {}
+
+
+def fork_dates(con, forks) -> dict:
+    """fork id → (first, last) activity in ms from History's sessions (read-only; a fork History has not kept is
+    missing)."""
+    forks, out = [f for f in dict.fromkeys(forks) if f], {}
+    for start in range(0, len(forks), 500):
+        chunk = forks[start:start + 500]
+        for sid, created, last in con.execute(
+                f"SELECT id, created_at, last_at FROM sessions WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+            out[sid] = (created, last)
+    return out
+
+
+def read_fork_dates(forks) -> dict:
+    import oc_history
+    import oc_history_settings
+    try:
+        con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
+        if con is None:
+            return {}
+        try:
+            return fork_dates(con, forks)
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — an undated row is still a row
+        return {}
+
+
+# @beacon[
+#   id=oc-view-find@result_index,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=--find's rows for Manager forks: one per 🍴 Result / 🚜 Forklift page (live or archived) with its Manager session, History dates by fork id, title, ROUTE, its human child's first lines and its Programs lines. A list of its own beside program_index, so NOW and usage never see one.,
+# ]
+def result_index(pages, dates, *, since_ms=None) -> list[dict]:
+    """Index entries for fork result pages (type `result`), newest activity first; dates come from History by the
+    fork's id, and a page History has not dated sorts last."""
+    entries = []
+    for core, page in (pages or {}).items():
+        first, last = (dates or {}).get(page.get("fork") or "", (None, None))
+        if since_ms and (not last or last < since_ms):
+            continue
+        state = (f"ROUTE {page['route']}" if page.get("route") else "reported" if page.get("reported")
+                 else "no report: the fork died before writing one")
+        entries.append({
+            "core": core, "handle": f"[ap:{core}]", "type": "result", "kind": f"{page.get('kind') or 'fork'} result",
+            "title": page.get("title") or "(untitled)", "ms": page.get("ms"), "first": first, "last": last,
+            "fork": page.get("fork"), "state": state, "where": "page 📦 archived" if page.get("archived") else "page live",
+            "group": "finished", "human": (page.get("human") or "").strip(), "humanHandle": page.get("humanHandle"),
+            "programs": list(page.get("programs") or [])})
+    entries.sort(key=lambda e: (e["last"] is None, -(e["last"] or 0), -_ms_number(e), e["core"]))
+    return entries
+
+
+def merged_index(programs, results) -> list[dict]:
+    """Programs and fork results in one list, newest activity first, undated last (the index file's order)."""
+    return sorted(list(programs) + list(results),
+                  key=lambda e: (e.get("last") is None, -(e.get("last") or 0), -_ms_number(e), e["core"]))
+
+
 def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
     """core → the NOW classification of every program with a session in the last `days`, on both backends."""
     from oc_view_now import program_kind, program_rows, window_inventory
@@ -312,10 +494,17 @@ def span(entry) -> str:
 
 
 def index_line(entry) -> str:
-    """One grep-friendly line: handle · kind · MS · dates · state · where · title ‖ Purpose ‖ Result ‖ Owed."""
+    """One grep-friendly line: handle · kind · MS · dates · state · where · title ‖ Purpose ‖ Result ‖ Owed; a fork
+    result's row: handle · fork|forklift result · MS · dates · ROUTE · its page · title ‖ For the human ‖ Programs."""
     head = [entry["handle"], entry.get("kind"), f"MS-{entry['ms']}" if entry.get("ms") else "MS-?",
             span(entry), entry.get("state"), entry.get("where"), crop(entry["title"], CROP["title"])]
     line = " · ".join(part for part in head if part)
+    if entry.get("type") == "result":
+        if entry.get("human"):
+            line += " ‖ For the human: " + crop(entry["human"], CROP["human"])
+        if entry.get("programs"):
+            line += " ‖ Programs: " + crop("; ".join(entry["programs"]), CROP["programs"])
+        return line
     if entry.get("purpose"):
         line += " ‖ Purpose: " + crop(entry["purpose"], CROP["purpose"])
     if entry.get("result"):
@@ -325,43 +514,62 @@ def index_line(entry) -> str:
     return line
 
 
-def recent_phrase(recent) -> str:
-    """Where the last RECENT_DAYS days sit in the index file (its programs start on line 4)."""
+def recent_phrase(recent, results=0) -> str:
+    """Where the last RECENT_DAYS days sit in the index file (its rows start on line 4)."""
     if not recent:
-        return f"No program was active in the last {RECENT_DAYS} days."
-    return f"Lines 4 to {recent + 3} are the {recent} programs active in the last {RECENT_DAYS} days."
+        return f"No program{' or fork result' if results else ''} was active in the last {RECENT_DAYS} days."
+    return (f"Lines 4 to {recent + 3} are the {recent} programs{' and fork results' if results else ''} active in "
+            f"the last {RECENT_DAYS} days.")
+
+
+RESULT_LINE = ("A fork result's line (a Manager fork's 🍴 Result or 🚜 Forklift page, its own [ap:CORE]): handle · "
+               "fork|forklift result · Manager session · first → last activity of the fork · its ROUTE · its page · "
+               "title ‖ For the human (its account's first lines) ‖ Programs (the programs it engaged, resumed, created "
+               "or was declined by; older pages have none).")
 
 
 def index_text(entries, *, notes=(), since=None, now=None) -> tuple[str, int]:
-    """The index file: three header lines, then one line per program. Returns (text, programs in the last 14 days)."""
+    """The index file: three header lines, then one line per program or fork result. Returns (text, rows in the
+    last RECENT_DAYS days)."""
     now = time.time() if now is None else now
     recent = sum(1 for e in entries if e.get("last") and e["last"] >= (now - RECENT_DAYS * 86400) * 1000)
+    results = sum(1 for e in entries if e.get("type") == "result")
     dated = [e["last"] for e in entries if e.get("last")]
     header = [
-        f"# Program index · {len(entries)} programs" + (f" active in the last {since}" if since else "")
+        f"# Program index · {len(entries) - results} programs" + (f" and {results} fork results" if results else "")
+        + (f" active in the last {since}" if since else "")
         + (f" · {day(min(dated))} → {day(max(dated))}" if dated else "") + " · newest activity first · built "
         + datetime.fromtimestamp(now, EASTERN).strftime("%Y-%m-%d %H:%M") + " EST",
         "# One line per program: handle · quick|full · Manager session · first → last activity · state · its conversations "
-        "and Workflowy root · title ‖ Purpose ‖ Result ‖ Owed (its 📇 card, cropped; programs before 2026-10-28 have no card).",
-        "# " + recent_phrase(recent) + "".join(f" Note: {note}." for note in notes),
+        "and Workflowy root · title ‖ Purpose ‖ Result ‖ Owed (its 📇 card, cropped; programs before 2026-10-28 have no card)."
+        + (" " + RESULT_LINE if results else ""),
+        "# " + recent_phrase(recent, results) + "".join(f" Note: {note}." for note in notes),
     ]
     return "\n".join(header + [index_line(e) for e in entries]) + "\n", recent
 
 
 # ----------------------------------------------------------------------------- the finder: prompt, agent, launch
 
-def find_prompt(question, *, index_path, answer_path, programs, recent, no_chinese=False) -> str:
-    """The finder's fixed brief: the same words every time but for the paths, the counts and Dan's question."""
+def find_prompt(question, *, index_path, answer_path, programs, recent, no_chinese=False, results=0) -> str:
+    """The finder's fixed brief: the same words every time but for the paths, the counts and Dan's question. With
+    fork results in the index, the finder may answer with a result page's [ap:CORE] as it answers with a program's."""
     launcher = str(Path(__file__).resolve().with_name("oc.sh"))
     return "\n\n".join([
         "You are a QUICK WORKER finding programs for Dan: the boom's program search (`oc.sh view --find`). "
         "You read and search; you never change anything.",
         "Dan's question, verbatim (JSON): " + json.dumps(question, ensure_ascii=False),
-        "Find the programs Dan means: zero, one or a few. Programs only, full and quick, each with its own [ap:CORE] "
-        "root; never a quick worker, fork, helper or Manager job.",
-        f"1. The index: {index_path}. {programs} programs, one line each, newest activity first: handle · quick|full · "
+        ("Find what Dan means: zero, one or a few. A program, full or quick, with its own [ap:CORE] root; or a "
+         "Manager fork's result page (🍴 Result or 🚜 Forklift), with its own [ap:CORE], when the work was done by "
+         "a fork itself. When a fork launched a program, answer with the program, and with the fork's page too only "
+         "when Dan may mean the fork's own work. Never a quick worker, helper or other Manager job."
+         if results else
+         "Find the programs Dan means: zero, one or a few. Programs only, full and quick, each with its own [ap:CORE] "
+         "root; never a quick worker, fork, helper or Manager job."),
+        f"1. The index: {index_path}. {programs} programs" + (f" and {results} fork results" if results else "")
+        + ", one line each, newest activity first: handle · quick|full · "
         "Manager session · first → last activity · state · its conversations and Workflowy root · title ‖ Purpose ‖ "
-        "Result ‖ Owed (from its 📇 card, cropped; programs before 2026-10-28 have no card). " + recent_phrase(recent)
+        "Result ‖ Owed (from its 📇 card, cropped; programs before 2026-10-28 have no card). "
+        + (RESULT_LINE + " " if results else "") + recent_phrase(recent, results)
         + (" Read them whole." if recent else "") + " For anything older or vaguer, search the file (case-insensitive) "
         "for the question's distinctive words and their likely synonyms, and read further down when that is not "
         "enough: Dan's memory of a program is often loose.",
@@ -377,6 +585,9 @@ def find_prompt(question, *, index_path, answer_path, programs, recent, no_chine
         "heading carrying #prog-root);\n"
         f"   - the human-readable accounts: slice_group sift, lens \"{HUMAN_LENS}\", include_archives: true;\n"
         f"   - the program root titles: slice_group sift, lens {ROOT_LENS}, match_scope 'name', include_archives: true;\n"
+        + (f"   - the forks' result pages and every Manager Session's own records (programs left out): slice_group "
+           f"sift, lens \"{SESSIONS_LENS}\", include_archives: true, max_nodes 30; a result page's title starts "
+           "🍴 Result or 🚜 Forklift;\n" if results else "") +
         f"   - one program: node read \"[ap:CORE]\" (an archived root is answered from its archive), or `bash {launcher} "
         "card \"[ap:CORE]\" --show`.\n"
         "   Last resort, only for words said inside a conversation that none of these found, and at most once: "
@@ -384,6 +595,8 @@ def find_prompt(question, *, index_path, answer_path, programs, recent, no_chine
         "conversation, live and in History, and can take minutes); session titles start with their program's [ap:CORE].",
         f"3. Answer in the file {answer_path} (UTF-8), one line per match, best first, at most {MATCHES_MAX}:\n"
         "   match [ap:CORE] · why it matches, in one plain sentence Dan can check\n"
+        + ("   (a fork result's line takes its page's [ap:CORE], exactly as a program's takes its root's)\n"
+           if results else "") +
         "or the single line `none · what you looked for, and why nothing fits`. Zero when nothing clearly matches; "
         "one when one match is obvious and nothing else is relevant; several only when more than one might be what "
         "Dan means. Never pad. Then put the same lines under ## Result in your own socket.",
@@ -548,7 +761,9 @@ def sweep(*, now=None, force=False) -> int:
 # ----------------------------------------------------------------------------- start, collect, render
 
 async def build_index(wf, *, since=None, refresh=False, now=None) -> tuple[list[dict], list[str], dict]:
-    """All sources in parallel: the Workflowy root titles beside the local History, card, seal, star and live reads."""
+    """All sources in parallel: the Workflowy root titles and fork result pages beside the local History, card,
+    seal, star and live reads. Program entries come from program_index, fork results from result_index (dated by
+    History), merged newest first."""
     from oc_view_now import window_seconds
     import oc_seal_ledger
     from oc_pins import SessionPins
@@ -568,13 +783,17 @@ async def build_index(wf, *, since=None, refresh=False, now=None) -> tuple[list[
             pins = {}
         return history, history_note, ProgramCards().all(), live, live_notes, seals, pins
 
-    (roots, roots_note), (history, history_note, cards, live, live_notes, seals, pins) = await asyncio.gather(
-        read_roots(wf, refresh=refresh, now=now), asyncio.to_thread(local))
+    (roots, roots_note), (pages, pages_note), (history, history_note, cards, live, live_notes, seals, pins) = \
+        await asyncio.gather(read_roots(wf, refresh=refresh, now=now), read_results(wf, refresh=refresh, now=now),
+                             asyncio.to_thread(local))
     since_ms = (now - window_seconds(since)) * 1000 if since else None
-    entries = program_index(history, cards, live, roots, seals=seals, pins=pins, since_ms=since_ms,
-                            roots_known=bool(roots))
-    notes = [n for n in (history_note, roots_note, *live_notes) if n]
-    sources = {"history": len(history), "cards": len(cards), "live": len(live), "roots": len(roots)}
+    programs = program_index(history, cards, live, roots, seals=seals, pins=pins, since_ms=since_ms,
+                             roots_known=bool(roots))
+    dates = await asyncio.to_thread(read_fork_dates, [p.get("fork") for p in pages.values()])
+    entries = merged_index(programs, result_index(pages, dates, since_ms=since_ms))
+    notes = [n for n in (history_note, roots_note, pages_note, *live_notes) if n]
+    sources = {"history": len(history), "cards": len(cards), "live": len(live), "roots": len(roots),
+               "results": len(pages)}
     return entries, notes, sources
 
 
@@ -582,7 +801,7 @@ async def build_index(wf, *, since=None, refresh=False, now=None) -> tuple[list[
 #   id=oc-view-find@start_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One search: builds and writes the index (program_index) and the fixed prompt (find_prompt), captures the untagged 🔎 Boom find socket in the caller's Manager-Session Dock (result_parent) and starts the programless finder seat (launch_finder: quick-ds41go-flash by default, one start fallback, the no-Chinese rule), recording each step on the receipt; seat chatter goes to the run's log.,
+#   comment=One search: builds and writes the index (program_index's programs and result_index's fork result pages, merged) and the fixed prompt (find_prompt), captures the untagged 🔎 Boom find socket in the caller's Manager-Session Dock (result_parent) and starts the programless finder seat (launch_finder: quick-ds41go-flash by default, one start fallback, the no-Chinese rule), recording each step on the receipt; seat chatter goes to the run's log.,
 # ]
 async def start_find(run, *, refresh=False) -> dict:
     """Index, socket and seat for a new receipt; any failure is recorded on the receipt, never raised."""
@@ -598,11 +817,13 @@ async def start_find(run, *, refresh=False) -> dict:
             index_path.write_text(text, encoding="utf-8", newline="\n")
             _save(scratch / "program-index.json", {"entries": entries})
             dated = [e["last"] for e in entries if e.get("last")]
+            results = sum(1 for e in entries if e.get("type") == "result")
             save_run(run, state="starting", indexPath=str(index_path), answerPath=str(answer_path), logPath=str(log_path),
-                     index={"programs": len(entries), "recent": recent, "notes": notes, "sources": sources,
-                            "from": min(dated) if dated else None, "to": max(dated) if dated else None})
+                     index={"programs": len(entries) - results, "results": results, "recent": recent, "notes": notes,
+                            "sources": sources, "from": min(dated) if dated else None, "to": max(dated) if dated else None})
             prompt = find_prompt(run["question"], index_path=index_path, answer_path=answer_path,
-                                 programs=len(entries), recent=recent, no_chinese=run.get("noChinese"))
+                                 programs=len(entries) - results, recent=recent, no_chinese=run.get("noChinese"),
+                                 results=results)
             parent = await result_parent(wf, run)
             reply = await wf.call("anchor", "point.capture", {"parent_handle": parent,
                                   "name": "🔎 Boom find · " + crop(run["question"], 80), "content": prompt, "ap_id": "auto"})
@@ -684,7 +905,8 @@ def _age(ms, now) -> str:
 
 
 def match_lines(number, match, *, now=None) -> list[str]:
-    """One match: a NOW-like row, why it matches, its Purpose, and the commands to look closer."""
+    """One match: a NOW-like row, why it matches, its Purpose (a fork result: its human account's first lines and
+    its Programs lines), and the commands to look closer."""
     now = time.time() if now is None else now
     entry, handle = match.get("entry"), f"[ap:{match['core']}]"
     if not entry:
@@ -694,9 +916,20 @@ def match_lines(number, match, *, now=None) -> list[str]:
     facts = [entry.get("kind") or None, f"MS-{entry['ms']}" if entry.get("ms") else None,
              span(entry) + (f" (last active {_age(entry['last'], now)} ago)" if entry.get("last") else ""),
              entry.get("state"), entry.get("where")]
-    lines = [f"{number}. {GLYPH.get(entry.get('group'), '✓')} {handle} {crop(entry['title'], 110)} · "
-             + " · ".join(f for f in facts if f),
+    result = entry.get("type") == "result"
+    glyph = ("🚜" if entry.get("kind", "").startswith("forklift") else "🍴") if result else GLYPH.get(entry.get("group"), "✓")
+    lines = [f"{number}. {glyph} {handle} {crop(entry['title'], 110)} · " + " · ".join(f for f in facts if f),
              f"   why: {crop(match.get('reason'), CROP['reason'])}"]
+    if result:
+        if entry.get("human"):
+            lines.append(f"   🗣️ For the human: {crop(entry['human'], 200)}")
+        if entry.get("programs"):
+            lines.append(f"   Programs: {crop('; '.join(entry['programs']), 200)}")
+        looks = [f"oc.sh view \"{handle}\"", f"oc.sh human \"{handle}\""]
+        if entry.get("fork"):
+            looks.append(f"oc.sh ask {entry['fork']} (the fork still holds its context)")
+        lines.append("   look closer: " + " · ".join(looks))
+        return lines
     if entry.get("purpose"):
         lines.append(f"   📇 Purpose: {crop(entry['purpose'], 200)}")
     looks = [f"oc.sh view \"{handle}\" -v"]
@@ -716,7 +949,8 @@ def render_find(run, *, reused=False, now=None) -> list[str]:
         finder += f", after {who['requested']} refused to start"
     took = f"{int((run.get('finishedAt') or now) - (run.get('startedAt') or now))} s"
     count = (f"{len(matches)} possible matches" if len(matches) > 1 else "1 match" if matches else "no program clearly matches")
-    scope = f"{index.get('programs', '?')} programs indexed" + (f" ({day(index['from'])} → {day(index['to'])})" if index.get("from") else "")
+    scope = (f"{index.get('programs', '?')} programs" + (f" and {index['results']} fork results" if index.get("results") else "")
+             + " indexed" + (f" ({day(index['from'])} → {day(index['to'])})" if index.get("from") else ""))
     lines = [f"FIND · “{crop(run['question'], 120)}” · {count} · {scope}" + (f" · --since {run['since']}" if run.get("since") else "")
              + f" · {finder} · {took}" + (f" · answered {datetime.fromtimestamp(run['finishedAt'], EASTERN).strftime('%H:%M')}, reused (--refresh searches again)" if reused else "")]
     lines += [f"note: {n}" for n in index.get("notes") or []]
