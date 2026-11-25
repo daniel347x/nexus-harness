@@ -161,11 +161,29 @@ def account_key(program_uuid, hint, thread=None, tools=False):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+# Who is Dan ([ap:NO3P6I] §1.5): his Manager and its forks, and a caller with no session (a terminal, the App).
+DAN_ASKERS = frozenset({"manager", "fork", "unknown"})
+
+
+def agent_asker(asker, *, prompt_author=None):
+    """Who asked a stored question when it was an agent, not Dan (contract [ap:NO3P6I] §1.5): {"kind"} plus "own" (the
+    asker's program is this one) when its program is known; None when Dan asked it. `asker` is the stored
+    {kind, session, runtime, program, own} (oc_view_run.asker_of); `manager`, `fork` and `unknown` are Dan's, and so
+    is a legacy question with no asker. `prompt_author`, when given, is an entry's promptAuthor marker and decides a
+    prompt author's question on its own: an answer Dan asked for or already holds is his, though its asker says
+    prompt_author (oc_view_run._entry_after). A slim record has no marker and goes by its asker."""
+    asker = asker if isinstance(asker, dict) else {}
+    kind = "prompt_author" if prompt_author else asker.get("kind")
+    if not kind or kind in DAN_ASKERS or (kind == "prompt_author" and prompt_author is False):
+        return None
+    return {"kind": str(kind), **({"own": bool(asker.get("own"))} if asker.get("program") else {})}
+
+
 # @beacon[
 #   id=oc-view-cache@earlier_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The follow-up combiner's candidates: the program's newest stored questions with a usable answer, one per distinct words (the newest answer, either mode), never these words, oldest first by (answered, key); a question once stored standalone joins the shared history like any other; the window is the newest ten, plus Dan's own newest three when a prompt author's questions pushed them out (legacy, unmarked history is Dan's, so it is unchanged); each row says whether only a prompt author asked those words (promptAuthor).,
+#   comment=The follow-up combiner's candidates: the program's newest stored questions with a usable answer, one per distinct words (the newest answer, either mode), never these words, oldest first by (answered, key); a question once stored standalone joins the shared history like any other; the window is the newest ten, plus Dan's own newest three when agents' questions pushed them out (legacy, unmarked history is Dan's, so it is unchanged); each row says who asked those words when no entry for them is Dan's (asker: agent_asker's kind and own; promptAuthor when that agent is the prompt author).,
 # ]
 def earlier_questions(entries, hint, limit=THREAD_WINDOW, reserve=THREAD_HUMAN_RESERVE):
     """The program's newest stored questions with a usable answer, oldest first, one per distinct words: the
@@ -174,19 +192,21 @@ def earlier_questions(entries, hint, limit=THREAD_WINDOW, reserve=THREAD_HUMAN_R
     earlier one in its thread); a stored `standalone` mark (the retired --standalone) no longer keeps a question
     out: every question joins the program's shared history. The limit counts distinct words.
 
-    Each row's "promptAuthor" is True when only the program's prompt author asked those words (every usable entry
-    for them is marked `promptAuthor`); an unmarked entry, every entry from before the marker included, is Dan's.
-    Beside the newest `limit`, Dan's own newest `reserve` words are kept, so more than `limit` recent author
-    questions never crowd his antecedents out; with no author question the reserve is inside the window and the
-    rows are exactly the window. The order, (answered at, key), is deterministic, so the same entries always give
-    the same candidates (the follow-up decision kept per words depends on it)."""
+    Words are Dan's when any usable entry for them is Dan's (agent_asker: his Manager, its forks, a terminal, and
+    every legacy entry with no asker and no promptAuthor marker). Otherwise the row says who asked: "asker", the
+    newest entry's {"kind", "own"?}, and "promptAuthor" True when that agent is the program's prompt author; a
+    row of Dan's has "asker" None and "promptAuthor" False. Beside the newest `limit`, Dan's own newest `reserve`
+    words are kept, so more than `limit` recent agent questions never crowd his antecedents out; with none the
+    reserve is inside the window and the rows are exactly the window. The order, (answered at, key), is
+    deterministic, so the same entries always give the same candidates (the follow-up decision kept per words
+    depends on it)."""
     hint = effective_hint(hint)
     newest, dans = {}, set()
     for key, entry in entries.items():
         words = effective_hint(entry.get("hint"))
         if not _usable(entry) or words in (None, hint):
             continue
-        if not entry.get("promptAuthor"):
+        if agent_asker(entry.get("asker"), prompt_author=bool(entry.get("promptAuthor"))) is None:
             dans.add(words)
         row = {"key": key, "hint": words, "at": _generation(entry), "entry": entry}
         if words not in newest or (row["at"], row["key"]) > (newest[words]["at"], newest[words]["key"]):
@@ -195,10 +215,13 @@ def earlier_questions(entries, hint, limit=THREAD_WINDOW, reserve=THREAD_HUMAN_R
     if not limit:
         return []
     for row in rows:
-        row["promptAuthor"] = row["hint"] not in dans
+        entry = row["entry"]
+        row["asker"] = None if row["hint"] in dans else \
+            agent_asker(entry.get("asker"), prompt_author=bool(entry.get("promptAuthor")))
+        row["promptAuthor"] = (row["asker"] or {}).get("kind") == "prompt_author"
     kept = {row["key"] for row in rows[-limit:]}
     if reserve:
-        kept |= {row["key"] for row in [row for row in rows if not row["promptAuthor"]][-reserve:]}
+        kept |= {row["key"] for row in [row for row in rows if row["asker"] is None][-reserve:]}
     return [row for row in rows if row["key"] in kept]
 
 

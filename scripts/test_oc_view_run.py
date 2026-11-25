@@ -950,7 +950,9 @@ def test_a_prompt_author_question_is_an_ordinary_one_marked_on_its_receipt_its_b
     entry = cache.load_entry(run["key"])
     assert entry["promptAuthor"] is True and "standalone" not in entry
     # Dan's next question: the author's is offered beside his own, marked, and the combiner is told he asks.
+    import oc_managers
     as_caller(monkeypatch, "claude", "cc-manager")
+    monkeypatch.setattr(oc_managers, "caller_identity", lambda env, runtime=None: {"kind": "manager"})
     later = []
     tool_observe(cache, "Following up on that: why?", now=11001,
                  combiner=lambda h, rows, model, **kw: later.append(([(r["key"], r["promptAuthor"]) for r in rows], kw)) or picks())
@@ -1265,6 +1267,33 @@ def test_a_kept_decision_from_before_the_base_is_reused_as_it_is_and_keeps_its_k
     assert cache.load_thread(words) == {**legacy, "at": 9500}  # the stored decision is left as it is
     assert R.follow_up_key(PROGRAM, hint, kept, tools=True) == R.follow_up_key(PROGRAM, hint, legacy, tools=True) == \
         C.account_key(PROGRAM, hint, thread=[one], tools=True)
+
+
+def test_the_selector_is_told_which_agent_asks_and_which_agent_asked_each_earlier_question(cache, monkeypatch):
+    """[ap:NO3P6I] §1.5: the new question's asker comes from the caller's own identity (a --prompt-author flag still
+    makes it the author's); Dan's Manager and a terminal are Dan. An offered row an agent asked carries its asker."""
+    import oc_managers
+    seed(cache)
+    conductor = {"kind": "conductor", "session": "cc-c", "runtime": "claude", "program": HANDLE, "own": True}
+    asked, _ = seed(cache, hint="Which tests cover the lock?", at=9000, asker=conductor)
+    told = []
+
+    def combiner(hint, rows, model, **kw):
+        told.append(([row["asker"] for row in rows], kw))
+        return picks()
+    as_caller(monkeypatch, "claude", "cc-worker-1")
+    monkeypatch.setattr(oc_managers, "caller_identity",
+                        lambda env, runtime=None: {"kind": "worker", "program": "[ap:OTHER1]"})
+    thread = tool_follow_up(cache, "What does the next leg need?", combiner=combiner)
+    assert told[-1] == ([{"kind": "conductor", "own": True}],
+                        {"title": "Meaningful program", "effort": "xhigh", "asker": {"kind": "worker", "own": False}})
+    assert thread["offered"][0]["asker"] == {"kind": "conductor", "own": True} and "promptAuthor" not in thread["offered"][0]
+    monkeypatch.setattr(oc_managers, "caller_identity", lambda env, runtime=None: {"kind": "manager"})
+    tool_follow_up(cache, "And who reviewed it?", combiner=combiner)
+    assert told[-1][1] == {"title": "Meaningful program", "effort": "xhigh"}  # Dan's Manager: Dan, no asker passed
+    as_caller(monkeypatch, None, None)
+    tool_follow_up(cache, "Anything else?", combiner=combiner)
+    assert told[-1][1] == {"title": "Meaningful program", "effort": "xhigh"}  # a terminal: Dan
 
 
 def test_the_bypass_records_no_base(cache):

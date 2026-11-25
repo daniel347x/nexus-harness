@@ -210,16 +210,43 @@ COMBINER_RULES = (
     'Reply with one JSON object and nothing else: {"base": N or null, "related": [the numbers, oldest first]}, for '
     'example {"base": null, "related": [7]}, {"base": 3, "related": []} or {"base": null, "related": []}.')
 
-# Who asked (--prompt-author): shown to the combiner, and to the gatherer choosing with `earlier N`, only when a
-# prompt author's question is among the candidates or is the new one, so a history of Dan's alone reads as before.
+# Who asked ([ap:NO3P6I] §1.5; oc_view_cache.agent_asker): shown to the combiner, and to the gatherer choosing with
+# `earlier N`, only when an agent's question is among the candidates or is the new one, so a history of Dan's alone
+# reads as before. Dan is his Manager, its forks and a caller with no session; every other asker is an agent, named by
+# its kind and, where its program is known, as this program's own or from outside.
 AUTHOR_ASKER = "the program's prompt author"
-COMBINER_ASKERS = """Each question says who asked it: Dan, or the program's prompt author (an agent that writes the
-complete prompt for the program's next worker and asks to learn what that worker needs). Both kinds are questions in
-the same thread. Who asked decides only a bare reference: when Dan's own new question refers back without naming what
-it refers to, it means Dan's most recent question it fits, not a prompt author's question asked in between; select
-the author's question only when the new question plainly refers to it (its words, or what it was about). A question
-that clearly follows up on an author's question selects it, whoever asks; an author's new question follows the bar
-as it is."""
+AGENT_ASKERS = {"prompt_author": AUTHOR_ASKER, "conductor": "a Conductor", "worker": "a worker",
+                "lead_seat": "a lead seat", "helper": "a helper", "inbox": "the inbox agent", "session": "an agent"}
+COMBINER_ASKERS = """Each question says who asked it: Dan, or an agent (the program's prompt author, which writes the
+complete prompt for the program's next worker and asks to learn what that worker needs; a Conductor, a worker or a
+helper; this program's own or from outside it). All are questions about the same program. Who asked decides only a
+bare reference: when Dan's own new question refers back without naming what it refers to, it means Dan's most recent
+question it fits, not an agent's question asked in between; choose an agent's question only when the new question
+plainly refers to it (its words, or what it was about). A question that clearly builds on an agent's question chooses
+it, whoever asks; an agent's new question follows the bar as it is."""
+
+
+def asker_label(asker) -> str:
+    """Who asked, as the marks say it: "Dan" for None, else the agent's kind (AGENT_ASKERS; a kind not listed, by its
+    name) and, when "own" is known, "of this program" or "from outside this program"; the prompt author is always
+    AUTHOR_ASKER."""
+    if not asker:
+        return "Dan"
+    kind = str(asker.get("kind") or "")
+    if kind == "prompt_author":
+        return AUTHOR_ASKER
+    name = AGENT_ASKERS.get(kind) or f"an agent ({kind.replace('_', ' ')})"
+    own = asker.get("own")
+    return name + ("" if own is None else " of this program" if own else " from outside this program")
+
+
+def _row_asker(row) -> dict | None:
+    """A row's asker: its "asker" (oc_view_cache.earlier_questions, an offered row, a thread row), else a prompt
+    author when it carries only the older "promptAuthor" mark (a decision or receipt from before B2), else None (Dan)."""
+    asker = row.get("asker")
+    if isinstance(asker, dict) and asker.get("kind"):
+        return asker
+    return {"kind": "prompt_author"} if row.get("promptAuthor") else None
 
 # The answering agent's heading over the attached answers ([ap:ED8NGJ] Part C §2). oc_view_answer.prepare_answer finds
 # the thread by its first line and oc_view_research strips it from the gatherer's copy, both through this constant.
@@ -272,9 +299,10 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level and chooses by number, never rewriting: a base (the earlier question the new one repeats or nearly repeats) and the related ones (whose answers looked into what it asks; a mere mention never counts), COMBINER_RULES ([ap:NO3P6I] §1.7, E3's Fix B [ap:KLWN5E]); it returns {base, related} as keys, the base never in related, related oldest first, and also reads the older {related} reply. When a prompt author's question is a candidate or the new one, every question is marked with who asked it and a bare reference in Dan's own question prefers his own antecedent (COMBINER_ASKERS).,
+#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level and chooses by number, never rewriting: a base (the earlier question the new one repeats or nearly repeats) and the related ones (whose answers looked into what it asks; a mere mention never counts), COMBINER_RULES ([ap:NO3P6I] §1.7, E3's Fix B [ap:KLWN5E]); it returns {base, related} as keys, the base never in related, related oldest first, and also reads the older {related} reply. When an agent's question (any asker but Dan: oc_view_cache.agent_asker) is a candidate or the new one, every question is marked with who asked it and a bare reference in Dan's own question prefers his own antecedent (COMBINER_ASKERS).,
 # ]
-def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False) -> dict:
+def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False,
+                      asker=None) -> dict:
     """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question needs, as
     {"base": key or None, "related": [keys, oldest first]} (contract [ap:NO3P6I] §1.7).
 
@@ -284,12 +312,15 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
 
     Every answer is shown whole, within a limit that grows with the prompt and the level as the writer's does
     (call_limit); `model` and `effort` are the combiner's own (combiner_choice). The real writer
-    captures its route only here, with no early standing quota check. `author` (--prompt-author) says the new
-    question is the program's prompt author's. When it is, or a candidate's row says only an author asked it
-    (`promptAuthor`), every question is marked with who asked it and COMBINER_ASKERS joins the rules. An earlier
-    question answered with others attached says so (`it was answered with N attached`)."""
+    captures its route only here, with no early standing quota check. Who asks the new question: `asker` (an
+    agent's {"kind", "own"?}, oc_view_cache.agent_asker), or `author` (--prompt-author: the program's prompt
+    author), else Dan. When it is an agent, or a candidate's row says an agent asked it (its "asker", or the older
+    "promptAuthor"), every question is marked with who asked it (asker_label) and COMBINER_ASKERS joins the rules;
+    otherwise no question is marked. An earlier question answered with others attached says so (`it was answered
+    with N attached`)."""
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
-    askers = bool(author) or any(row.get("promptAuthor") for row in candidates)
+    new = asker if isinstance(asker, dict) and asker.get("kind") else {"kind": "prompt_author"} if author else None
+    askers = bool(new) or any(_row_asker(row) for row in candidates)
     program = f"one program{f' ({title})' if title else ''}"
     if askers:
         parts = [f"These are questions about {program}, asked by Dan or by agents. Below are the {len(candidates)} most "
@@ -303,10 +334,10 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
         followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
         answer = str(row["entry"]["account"].get("text") or "")
         parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
-                     + ((f" · asked by {AUTHOR_ASKER}" if row.get("promptAuthor") else " · asked by Dan") if askers else "")
+                     + (f" · asked by {asker_label(_row_asker(row))}" if askers else "")
                      + (f" · it was answered with {', '.join(followed)} attached" if followed else "")
                      + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
-    parts.append("### New question" + ((f" · asked by {AUTHOR_ASKER}" if author else " · asked by Dan") if askers else "")
+    parts.append("### New question" + (f" · asked by {asker_label(new)}" if askers else "")
                  + "\n" + json.dumps(hint, ensure_ascii=False))
     prompt = "\n\n".join(parts)
     args = (COMBINER_SYSTEM, prompt, model, effort)
@@ -336,9 +367,9 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
     return {"base": keys[base] if base is not None else None, "related": [keys[n] for n in sorted(picked)]}
 
 
-def _earlier_section(number, question, at, text, *, label="verbatim", author=False) -> str:
-    """One earlier question with its answer; `author` (only a prompt author asked it) marks who asked."""
-    return (f"### Earlier question {number} · answered {_asked(at)}" + (f" · asked by {AUTHOR_ASKER}" if author else "")
+def _earlier_section(number, question, at, text, *, label="verbatim", asker=None) -> str:
+    """One earlier question with its answer; `asker` (an agent asked it: {"kind", "own"?}) marks who asked."""
+    return (f"### Earlier question {number} · answered {_asked(at)}" + (f" · asked by {asker_label(asker)}" if asker else "")
             + "\nQuestion (JSON string): " + json.dumps(question, ensure_ascii=True) + f"\n\nAnswer ({label}):\n" + text)
 
 
@@ -350,7 +381,7 @@ THREAD_ASKERS = "Each was asked by Dan unless it is marked with who asked it."
 #   id=oc-view-summary@thread_block,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); a prompt author's question is marked as asked by it; an older question whose cache entry was swept is read from its slim record; one in neither is recorded as missing.,
+#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); an agent's question is marked with who asked it (its entry's asker and promptAuthor marker, or its slim record's asker) and THREAD_ASKERS joins the head; an older question whose cache entry was swept is read from its slim record; one in neither is recorded as missing.,
 # ]
 def thread_block(entries, related, records=None) -> dict:
     """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
@@ -359,20 +390,21 @@ def thread_block(entries, related, records=None) -> dict:
     only as its last step. A key with no stored entry is read from `records` ({key: slim record}: an older question
     the gatherer attached, whose cache entry was swept); one in neither is recorded as missing. `text` is "" when
     nothing is attached; `dropped` is always empty here (the ceiling fills it)."""
-    from oc_view_cache import _usable, effective_hint, opus_tokens
+    from oc_view_cache import _usable, agent_asker, effective_hint, opus_tokens
     rows, missing = [], []
     for key in related:
         entry, record = entries.get(key), (records or {}).get(key)
         if _usable(entry) and effective_hint(entry.get("hint")) is not None:
             rows.append({"key": key, "hint": effective_hint(entry["hint"]), "at": entry["account"].get("at"),
-                         "text": entry["account"]["text"], "author": bool(entry.get("promptAuthor"))})
+                         "text": entry["account"]["text"],
+                         "asker": agent_asker(entry.get("asker"), prompt_author=bool(entry.get("promptAuthor")))})
         elif isinstance(record, dict) and record.get("answer") and effective_hint(record.get("question")) is not None:
             rows.append({"key": key, "hint": effective_hint(record["question"]), "at": record.get("answeredAt"),
-                         "text": record["answer"], "author": (record.get("asker") or {}).get("kind") == "prompt_author"})
+                         "text": record["answer"], "asker": agent_asker(record.get("asker"))})
         else:
             missing.append(key)
-    head = [THREAD_HEAD, THREAD_ASKERS] if any(row["author"] for row in rows) else [THREAD_HEAD]
-    text = "\n\n".join([*head, *(_earlier_section(n, row["hint"], row["at"], row["text"], author=row["author"])
+    head = [THREAD_HEAD, THREAD_ASKERS] if any(row["asker"] for row in rows) else [THREAD_HEAD]
+    text = "\n\n".join([*head, *(_earlier_section(n, row["hint"], row["at"], row["text"], asker=row["asker"])
                                  for n, row in enumerate(rows, 1))]) if rows else ""
     return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": [],
             "attached": [{"key": row["key"], "hint": row["hint"], "at": row["at"]} for row in rows]}
@@ -392,10 +424,10 @@ def elided_block(rows) -> str:
                     f"answer is at {row['path']}] …\n" + text[-ELIDE_TAIL:])
             label = "verbatim, its middle elided"
         sections.append(_earlier_section(row["n"], row["question"], row["at"], text, label=label,
-                                         author=bool(row.get("promptAuthor"))))
+                                         asker=_row_asker(row)))
     if not sections:
         return ""
-    askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
+    askers = [COMBINER_ASKERS] if any(_row_asker(row) for row in rows) else []
     return "\n\n".join([OFFER_HEAD.format(chars=ELIDE_CHARS, head=ELIDE_HEAD, tail=ELIDE_TAIL), COMBINER_BAR, *askers,
                         *sections])
 
@@ -404,7 +436,7 @@ def _net_line(row) -> str:
     """One safety-net line: `earlier N` · when it was answered · the question's first 200 characters · the answer's
     size · the path of its whole text."""
     return (f"- `earlier {row['n']}` · answered {_asked(row['at'])} · "
-            + (f"asked by {AUTHOR_ASKER} · " if row.get("promptAuthor") else "")
+            + (f"asked by {asker_label(_row_asker(row))} · " if _row_asker(row) else "")
             + json.dumps(row["question"][:200] + ("…" if len(row["question"]) > 200 else ""), ensure_ascii=False)
             + f" · {row['characters'] if isinstance(row.get('characters'), int) else len(row['text']):,} characters"
             + f" · {row['path']}")
@@ -415,7 +447,7 @@ def safety_net_lines(rows) -> str:
     line per earlier question the combiner did not attach (rows as elided_block's): `earlier N` · when it was answered
     · the question's first 200 characters · the answer's size · the path of its whole text; "" when there are none."""
     lines = [_net_line(row) for row in rows]
-    askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
+    askers = [COMBINER_ASKERS] if any(_row_asker(row) for row in rows) else []
     return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, *askers, "\n".join(lines)]) if lines else ""
 
 
@@ -432,7 +464,7 @@ def older_lines(rows, *, bar=True) -> str:
     """OLDER_HEAD, the bar unless a block above already carries it (`bar`), then one safety-net line per older slim
     record (rows as safety_net_lines', with "record", its path) ending ` · record ‹path›`; "" when there are none."""
     lines = [_net_line(row) + f" · record {row['record']}" for row in rows]
-    askers = [COMBINER_ASKERS] if any(row.get("promptAuthor") for row in rows) else []
+    askers = [COMBINER_ASKERS] if any(_row_asker(row) for row in rows) else []
     return "\n\n".join([OLDER_HEAD, *([COMBINER_BAR] if bar else []), *askers, "\n".join(lines)]) if lines else ""
 
 

@@ -342,8 +342,8 @@ def test_who_asked_reaches_the_combiner_only_when_a_prompt_author_is_involved():
     assert "· asked by the program's prompt author\nQuestion: " + json.dumps(authors["hint"]) in mixed
     assert "### New question · asked by Dan\n" + json.dumps("Following up on that, why?") in mixed
     rule = " ".join(S.COMBINER_ASKERS.split())
-    assert "it means Dan's most recent question it fits, not a prompt author's question asked in between" in rule
-    assert "A question that clearly follows up on an author's question selects it, whoever asks" in rule
+    assert "it means Dan's most recent question it fits, not an agent's question asked in between" in rule
+    assert "A question that clearly builds on an agent's question chooses it, whoever asks" in rule
     # The author asks now, with only Dan's questions to offer: the new question is marked, and his are too.
     S.combine_questions("For the Leg 6 prompt: what is still owed?", [dans], "m", write=write, author=True)
     assert "### New question · asked by the program's prompt author\n" in prompts[-1]
@@ -368,6 +368,60 @@ def test_the_gatherer_and_the_answering_agent_see_who_asked_each_earlier_questio
     assert both["text"].count("· asked by the program's prompt author") == 1
     assert both["attached"] == [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9},
                                 {"key": "k2", "hint": "For the Leg 5 prompt: which tests?", "at": 1.8e9 + 60}]
+
+
+def test_every_agent_s_question_is_marked_as_that_agent_s_never_dan_s():
+    """[ap:NO3P6I] §1.5: a question is Dan's only from his Manager, a fork or no session (or legacy and unmarked); any
+    other asker is an agent, named by its kind and, where its program is known, as this program's own or from outside.
+    The marks appear whenever a candidate or the new question is not Dan's."""
+    assert S.asker_label(None) == "Dan"
+    assert S.asker_label({"kind": "conductor", "own": True}) == "a Conductor of this program"
+    assert S.asker_label({"kind": "worker", "own": False}) == "a worker from outside this program"
+    assert S.asker_label({"kind": "helper"}) == "a helper"
+    assert S.asker_label({"kind": "lead_seat", "own": True}) == "a lead seat of this program"
+    assert S.asker_label({"kind": "inbox", "own": False}) == "the inbox agent from outside this program"
+    assert S.asker_label({"kind": "session"}) == "an agent"
+    assert S.asker_label({"kind": "prompt_author", "own": False}) == S.AUTHOR_ASKER
+    assert S.asker_label({"kind": "auditor"}) == "an agent (auditor)"
+    dans = {"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "Leg 2 failed."),
+            "asker": None, "promptAuthor": False}
+    conductors = {"key": "k2", "hint": "Which tests cover the lock?", "at": 1.8e9 + 60,
+                  "entry": stored("y", 0, "Two tests."), "asker": {"kind": "conductor", "own": True}, "promptAuthor": False}
+    prompts = []
+
+    def write(system, prompt, model, effort, limit):
+        prompts.append(prompt)
+        return {"text": '{"base": null, "related": []}'}
+    S.combine_questions("And who reviewed it?", [dans, conductors], "m", write=write)
+    assert "· asked by a Conductor of this program\nQuestion: " + json.dumps("Which tests cover the lock?") in prompts[-1]
+    assert "· asked by Dan\nQuestion: " + json.dumps("What happened in leg 2?") in prompts[-1]
+    assert "### New question · asked by Dan\n" in prompts[-1] and S.COMBINER_ASKERS in prompts[-1]
+    # An agent asks now, with only Dan's questions to offer: the new question is that agent's, never Dan's.
+    S.combine_questions("What does the next leg need?", [dans], "m", write=write,
+                        asker={"kind": "worker", "own": False})
+    assert "### New question · asked by a worker from outside this program\n" in prompts[-1]
+    assert "### New question · asked by Dan" not in prompts[-1] and S.COMBINER_ASKERS in prompts[-1]
+    # The gatherer's blocks and the answering agent's thread say the same.
+    row = {**offered_row(2, "Which tests cover the lock?", "Two tests.", "/x/earlier/02.md"),
+           "asker": {"kind": "conductor", "own": True}}
+    for block in (S.elided_block([row]), S.safety_net_lines([row])):
+        assert "asked by a Conductor of this program" in block and S.COMBINER_ASKERS in block
+    assert "· asked by a helper · " in S._net_line({**row, "asker": {"kind": "helper"}})
+    older = {**row, "record": "/x/r.json", "asker": {"kind": "worker", "own": False}}
+    assert "asked by a worker from outside this program · " in S.older_lines([older])
+    entries = {"k1": {**stored("What happened in leg 2?", 1.8e9, "Leg 2 failed."),
+                      "asker": {"kind": "manager", "program": None, "own": False}},
+               "k2": {**stored("Which tests cover the lock?", 1.8e9 + 60, "Two tests."),
+                      "asker": {"kind": "conductor", "program": "[ap:PROGRM]", "own": True}}}
+    plain = S.thread_block(entries, ["k1"])["text"]
+    assert S.THREAD_ASKERS not in plain and "asked by" not in plain  # Dan's Manager: his
+    both = S.thread_block(entries, ["k1", "k2"])["text"]
+    assert both.startswith(S.THREAD_HEAD + "\n\n" + S.THREAD_ASKERS + "\n\n### Earlier question 1")
+    assert both.count("· asked by a Conductor of this program\n") == 1
+    record = {"question": "Old?", "answer": "Old answer.", "answeredAt": 1.7e9,
+              "asker": {"kind": "helper", "program": "[ap:OTHER1]", "own": False}}
+    swept = S.thread_block({}, ["k9"], {"k9": record})["text"]
+    assert "· asked by a helper from outside this program\n" in swept and S.THREAD_ASKERS in swept
 
 
 def three_big_answers():

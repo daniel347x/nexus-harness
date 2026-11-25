@@ -209,6 +209,16 @@ def asker_of(cache, run, *, identify=None) -> dict:
             "own": bool(program) and _normal(program) in names}
 
 
+def _asker_now(cache):
+    """Who asks a question now, as the selector's marks need it: an agent's {"kind", "own"?} (oc_view_cache.agent_asker
+    on asker_of, from the caller's own environment, _caller_now), or None for Dan (his Manager, a fork, no session)."""
+    runtime, session = _caller_now()
+    if not session:
+        return None
+    from oc_view_cache import agent_asker
+    return agent_asker(asker_of(cache, {"callerSession": session, "callerRuntime": runtime}))
+
+
 def _record_id(run) -> str:
     """The slim record a run's publication writes: its run id, or ‹run›-N for its Nth publication cycle (a --refresh
     that arrived mid-build publishes again under the same run), so no answer replaces another's record."""
@@ -394,10 +404,11 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
     """Which earlier questions this question needs: the tool decision, or None (no question, or no earlier question
     with a usable answer).
 
-    The candidates are earlier_questions' rows (the newest ten, plus Dan's own newest three when a prompt author's
-    questions pushed them out); an offered row only a prompt author asked carries "promptAuthor", and
-    `prompt_author` (--prompt-author) tells the combiner the new question is the author's. The decision stays per
-    words: the same words share it whoever asks them.
+    The candidates are earlier_questions' rows (the newest ten, plus Dan's own newest three when agents' questions
+    pushed them out); an offered row an agent asked carries "asker" ({"kind", "own"?}; "promptAuthor" too when
+    it is the prompt author). The combiner is told who asks the new question: `prompt_author` (--prompt-author)
+    makes it the author's, else the caller's own identity (_asker_now: an agent's, or None for Dan). The decision
+    stays per words: the same words share it whoever asks them.
 
     The decision is kept per question's words with the candidates it saw (Cache.save_thread, key `words|tools`),
     so a re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
@@ -430,6 +441,7 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
                                                            for row, text in zip(candidates, answers))),
              "offered": [{"n": number, "key": row["key"], "question": row["hint"], "at": row["at"],
                           "characters": len(text), "path": None,
+                          **({"asker": row["asker"]} if row.get("asker") else {}),
                           **({"promptAuthor": True} if row.get("promptAuthor") else {})}
                          for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
     if offer["guardTokens"] > THREAD_GUARD_TOKENS:
@@ -440,9 +452,10 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
         try:
             from oc_view_summary import combiner_choice
             name, effort = combiner_choice(combiner_model)
+            asker = None if prompt_author else _asker_now(cache)
             with writer_slot(cache.directory.parent):
                 choice = combiner(hint, candidates, name, title=title, effort=effort,
-                                  **({"author": True} if prompt_author else {}))
+                                  **({"author": True} if prompt_author else {"asker": asker} if asker else {}))
             base, chosen = choice.get("base"), {choice.get("base"), *(choice.get("related") or [])}
         except Exception as error:
             return {"candidates": seen, "related": [], "base": None,
@@ -480,7 +493,7 @@ def follow_up_key(program, hint, thread, *, tools=False):
 #   id=oc-view-run@offer_thread,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Tool mode's earlier questions, offered in the run's scratch before the gatherer starts: every candidate follow_up offered is written whole (its question and stored answer) to earlier/01.md … 10.md and given that path, and run["thread"]["block"] becomes what the gatherer is shown: on the bypass all of them, an answer over 4,000 characters elided to its first 2,500 and last 1,000 around its path (elided_block), otherwise one line for each candidate the combiner did not attach (safety_net_lines); then up to 40 older slim records beyond them (older_questions: one per distinct words, never these words or a candidate's), written whole the same way and shown one line each naming the record (older_lines), so nothing asked is out of reach; saved on the receipt; a run with neither keeps its thread as it is.,
+#   comment=Tool mode's earlier questions, offered in the run's scratch before the gatherer starts: every candidate follow_up offered is written whole (its question and stored answer) to earlier/01.md … 10.md and given that path, and run["thread"]["block"] becomes what the gatherer is shown: on the bypass all of them, an answer over 4,000 characters elided to its first 2,500 and last 1,000 around its path (elided_block), otherwise one line for each candidate the combiner did not attach (safety_net_lines); then up to 40 older slim records beyond them (older_questions: one per distinct words, never these words or a candidate's), written whole the same way and shown one line each naming the record (older_lines), so nothing asked is out of reach; an agent's question is marked with who asked it (its asker); saved on the receipt; a run with neither keeps its thread as it is.,
 # ]
 def offer_thread(cache, run):
     """Fill run["thread"]'s "path"s and "block" in the run's scratch (contract [ap:547BDB] §6) and return it.
@@ -490,8 +503,8 @@ def offer_thread(cache, run):
     follow them, numbered on, each with "older", "recordId" and "record" (its path), written from its slim record;
     a run with no candidates gets a thread for them alone. Already offered (a block, and every file still there: an
     owner restarting while the gatherer may be reading them) is returned as it is."""
-    from oc_view_cache import _usable, effective_hint
-    from oc_view_summary import _earlier_section, elided_block, older_lines, safety_net_lines
+    from oc_view_cache import _usable, agent_asker, effective_hint
+    from oc_view_summary import _earlier_section, _row_asker, elided_block, older_lines, safety_net_lines
     thread = run.get("thread")
     if thread is not None and (not isinstance(thread, dict) or not isinstance(thread.get("offered"), list)):
         return thread
@@ -511,7 +524,7 @@ def offer_thread(cache, run):
             offered.append({**row, "path": None})
             continue
         text, path = entry["account"]["text"], folder / f"{row['n']:02d}.md"
-        path.write_text(_earlier_section(row["n"], row["question"], row["at"], text, author=bool(row.get("promptAuthor")))
+        path.write_text(_earlier_section(row["n"], row["question"], row["at"], text, asker=_row_asker(row))
                         + "\n", encoding="utf-8", newline="\n")
         offered.append({**row, "characters": len(text), "path": str(path)})
         rows.append({**offered[-1], "text": text})
@@ -520,14 +533,15 @@ def offer_thread(cache, run):
         safety_net_lines([row for row in rows if row["key"] not in selected])
     olds = []
     for number, record in enumerate(older, len(candidates) + 1):
-        author = (record.get("asker") or {}).get("kind") == "prompt_author"
+        asker = agent_asker(record.get("asker"))
         path = folder / f"{number:02d}.md"
         path.write_text(_earlier_section(number, effective_hint(record["question"]), record.get("answeredAt"),
-                                         record["answer"], author=author) + "\n", encoding="utf-8", newline="\n")
+                                         record["answer"], asker=asker) + "\n", encoding="utf-8", newline="\n")
         olds.append({"n": number, "key": record.get("key"), "question": effective_hint(record["question"]),
                      "at": record.get("answeredAt"), "characters": len(record["answer"]), "path": str(path),
                      "older": True, "recordId": record["runId"], "record": str(cache.question_path(record["runId"])),
-                     **({"promptAuthor": True} if author else {})})
+                     **({"asker": asker} if asker else {}),
+                     **({"promptAuthor": True} if (asker or {}).get("kind") == "prompt_author" else {})})
     olds = [row for row in olds if row["key"]]
     block = "\n\n".join(part for part in (block, older_lines(olds, bar=not block)) if part)
     base = thread if isinstance(thread, dict) else {"candidates": [], "related": [], "questions": [], "tools": True,
@@ -1735,6 +1749,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         record["dropped"] = [*(record.get("dropped") or []), *dropped]
         if thread.get("offered"):
             record.update(offered=[{**{name: row.get(name) for name in ("n", "key", "question", "at", "characters")},
+                                    **({"asker": row["asker"]} if isinstance(row.get("asker"), dict) else {}),
                                     **({"promptAuthor": True} if row.get("promptAuthor") else {}),
                                     **({"older": True, "recordId": row.get("recordId")} if row.get("older") else {})}
                                    for row in thread["offered"]],

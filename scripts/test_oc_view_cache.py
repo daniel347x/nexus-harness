@@ -480,6 +480,54 @@ def test_words_dan_asked_stay_his_when_a_prompt_author_asks_them_again(cache):
     assert dans not in [row["key"] for row in rows]
 
 
+@pytest.mark.parametrize("asker, marker, expected", [
+    (None, False, None),  # legacy, unmarked: Dan's
+    ({"kind": "manager", "program": None, "own": False}, False, None),
+    ({"kind": "fork", "program": None, "own": False}, False, None),
+    ({"kind": "unknown", "program": None, "own": False}, False, None),
+    ({"kind": "conductor", "program": "[ap:PROGRM]", "own": True}, False, {"kind": "conductor", "own": True}),
+    ({"kind": "worker", "program": "[ap:OTHER1]", "own": False}, False, {"kind": "worker", "own": False}),
+    ({"kind": "helper", "program": None, "own": False}, False, {"kind": "helper"}),  # its program unknown
+    ({"kind": "session", "program": None, "own": False}, False, {"kind": "session"}),
+    ({"kind": "inbox", "program": None, "own": False}, False, {"kind": "inbox"}),
+    (None, True, {"kind": "prompt_author"}),  # a legacy author's entry
+    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, True, {"kind": "prompt_author", "own": True}),
+    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, False, None),  # Dan claimed it (marker gone)
+])
+def test_who_asked_an_entry_is_dan_or_an_agent_by_its_asker_and_its_marker(asker, marker, expected):
+    """[ap:NO3P6I] §1.5: Dan is his Manager, its forks and a caller with no session; legacy and unmarked is his; any
+    other kind is an agent's, with "own" only when its program is known. An entry's promptAuthor marker decides a
+    prompt author's question; a slim record (no marker) goes by its asker."""
+    assert vc.agent_asker(asker, prompt_author=marker) == expected
+    if not asker:
+        assert vc.agent_asker(asker) is None
+    elif asker["kind"] == "prompt_author":
+        assert vc.agent_asker(asker) == {"kind": "prompt_author", "own": True}
+    else:
+        assert vc.agent_asker(asker) == expected
+
+
+def test_agents_questions_are_marked_and_never_crowd_out_dans_own(cache):
+    """Every agent kind, not only a prompt author, is marked on its row and kept out of Dan's reserve; his Manager's,
+    a fork's and legacy questions are his."""
+    save_account(cache, at=NOW - 3000)
+    manager = {"kind": "manager", "session": "cc-m", "runtime": "claude", "program": None, "own": False}
+    dans = [save_account(cache, hint=f"Dan's question {n}", at=NOW - 2000 + n, **({"asker": manager} if n % 2 else {}))
+            for n in range(4)]
+    conductor = {"kind": "conductor", "session": "cc-c", "runtime": "claude", "program": "[ap:PROGRM]", "own": True}
+    worker = {"kind": "worker", "session": "ses_w", "runtime": "opencode", "program": "[ap:OTHER1]", "own": False}
+    agents = [save_account(cache, hint=f"Agent question {n}", at=NOW - 1000 + n,
+                           asker=conductor if n % 2 else worker) for n in range(11)]
+    rows = vc.earlier_questions(cache.entries(), "Following up on that: why?")
+    assert [row["key"] for row in rows] == dans[1:] + agents[1:]
+    assert [row["asker"] for row in rows[:3]] == [None] * 3 and not any(row["promptAuthor"] for row in rows)
+    assert rows[3]["asker"] == {"kind": "conductor", "own": True} and rows[4]["asker"] == {"kind": "worker", "own": False}
+    # Words an agent and Dan both asked are Dan's.
+    save_tool_answer(cache, "Agent question 10", at=NOW - 100, asker=manager)
+    again = {row["hint"]: row for row in vc.earlier_questions(cache.entries(), "Next?")}
+    assert again["Agent question 10"]["asker"] is None
+
+
 def test_dans_look_claims_a_prompt_authors_answer_and_an_ordinary_use_keeps_it(cache):
     authors = save_account(cache, hint="An author's question", at=NOW - 10, promptAuthor=True)
     cache.touch(authors, now=NOW)  # an ordinary use (the author's own look, a --wait-on) keeps it the author's
