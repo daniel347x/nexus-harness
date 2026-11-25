@@ -5640,9 +5640,9 @@ window.opcHelpContent = {
           '**The seal.** And a ★ on a program keeps its conversations live.',
         ]},
         {section: 'ab-workflowy', kind: '8 · Workflowy', sub: 'cut, export, delete', cells: [
-          'Finished program records move out into archive files. Every handle still opens.',
-          'Once a day: the cut, the export and the delete, in one run.',
-          '**The seal** on a full program. Workflowy\'s own cloud copy is Workflowy\'s.',
+          'Finished pages are frozen; after two untouched work days they move out into archive files. Every handle still opens.',
+          'Once a day: the cut, the export and the delete, in one run. Halted today.',
+          '**Turning it back on**, each **release**, and **the seal** on a full program. Workflowy\'s own cloud copy is Workflowy\'s.',
         ]},
       ],
       whyTitle: 'What to hold on to',
@@ -5660,7 +5660,7 @@ window.opcHelpContent = {
         sub: 'the big picture, in plain words',
         lead: [
           '**The work is kept safe in three ways, and kept small in two.** A guard reads every agent\'s command and refuses a dangerous delete. A tripwire freezes every agent the moment a precious folder starts to go. And backups on a timer mean that a loss costs minutes, not months.',
-          'Old material does not pile up either. The conversations of a program you have sealed are removed from OpenCode and Claude Code a week later, and finished program records leave Workflowy every day. Nothing goes before a verified copy exists, and everything stays readable.',
+          'Old material does not pile up either. The conversations of a program you have sealed are removed from OpenCode and Claude Code a week later, and a finished program record leaves Workflowy once it is frozen and has stayed untouched through two work days of its program (the daily run that takes it is halted until you turn it back on). Nothing goes before a verified copy exists, and everything stays readable.',
           'All of it runs by itself. This tab takes the eight layers of the table above one at a time. Each section opens with the short answer. The rows under it open to the details, the exact paths and commands, and the file or page that owns each number.',
         ],
         cards: [
@@ -6444,7 +6444,7 @@ window.opcHelpContent = {
                 'The Manager repairs the program\'s records itself, whether its Conductor is alive or not, or forklifts a program on Claude Opus 5.5 to do it. The next daily run archives whatever is then clean.',
               ]},
               {title: 'Which holds are worth a message', lines: [
-                'A real error (records that do not parse, a handle that leads nowhere) is named at every run. A missing keep list is named only once the program is large and has been held about a day. An ordinary wait, such as a done quick program not yet quiet for two days, is never named.',
+                'A real error (a quick program\'s records that do not parse, a freeze register or journal the daemon cannot read, a failed `freeze.verify`) is named at every run. Any other hold, such as a daemon that does not know the freeze verbs yet or live sessions that cannot be read, is named only once the program is large and has been held about a day. An ordinary wait, such as a frozen page still waiting out its window or a done quick program not yet quiet for two days, is never named.',
               ]},
             ],
             fields: [
@@ -6598,18 +6598,18 @@ window.opcHelpContent = {
         title: 'Workflowy',
         sub: 'cut, export, delete',
         lead: [
-          '**A program keeps its whole record in Workflowy, so Workflowy is where finished material piles up. Every day, one run moves what is finished out of Workflowy into archive files on E:. It stays readable by the same handles.**',
-          'Archiving a running program has three stages, and they are three different things. **The cut** moves the finished pieces aside. **The export** writes them to a file. **The delete** takes them out of Workflowy. Each is explained on its own below. For convenience, one daily run does all three.',
+          '**A program keeps its whole record in Workflowy, so Workflowy is where finished material piles up. A finished page is frozen, and once it has stayed untouched through two work days of its program, it can move out of Workflowy into an archive file on E:. It stays readable by the same handle.**',
+          'Archiving a running program has three stages, and they are three different things. **The cut** moves the ripe frozen pages aside. **The export** writes them to a file. **The delete** takes them out of Workflowy. Each is explained on its own below. One daily run does all three; it stays halted until Dan turns it back on.',
         ],
         cards: [
           {cat: 'ab-archive', title: '1 · The cut', lines: [
-            'A script works out which parts of a running program are finished, and moves them into a new Dock beside it. The program stays where it is, and keeps running. Nothing has left Workflowy yet.',
+            'A script moves a running program\'s frozen pages that have waited out their window into a new Dock beside it. It never decides what is finished: a freeze does. The program stays where it is, and keeps running. Nothing has left Workflowy yet.',
           ]},
           {cat: 'ab-archive', title: '2 · The export', lines: [
             'That Dock is written to one new archive file in the Manager Library, and the file is verified. The pieces are now in both places.',
           ]},
           {cat: 'ab-archive', title: '3 · The delete', lines: [
-            'Only after a verified export, with the expected number of nodes, is the Dock deleted from Workflowy. Its handles still open, read-only, from the file.',
+            'Only after a verified export, with the expected number of nodes, and the daemon\'s word that every frozen page in it is unchanged, is the Dock deleted from Workflowy. Its handles still open, read-only, from the file.',
           ]},
         ],
         items: [
@@ -6667,30 +6667,29 @@ window.opcHelpContent = {
           },
           {
             id: 'ab-y-finished', cat: 'ab-archive', name: 'Finished, or still live: how it is told', toc: 'Finished, or still live',
-            in: 'By records, never by titles or guesses. A piece leaves only with proof that it closed, and stays if anything says it is still in use.',
-            lives: 'It **may leave** with real [[close evidence]] and no later edit. It **stays** if the Conductor put it on its [[keep list]], if it is one of the program\'s fixtures, or if unfinished work points into it.',
-            back: '**At every cut**, by a script, from the program\'s own records. The Conductor writes the keep list.',
+            in: 'By a freeze, never by the cut. A page is finished once it is frozen, and the cut moves only frozen pages that nothing has tried to write through two work days.',
+            lives: 'The act that accepts a piece of work **freezes it**: an accepted [[FINAL]] freezes the scope it closes, and a recorded steer or question and answer freezes itself. The **freeze sweep** freezes what the program\'s own records already show finished, from [[close evidence]]. A wrong freeze costs one refused write and an unfreeze; the page never left.',
+            back: '**At each act**, by the script that records it; **the sweep** before each daily plan, a dry run unless `--sweep-apply`.',
             brief: [
-              {title: 'Proof that a piece closed', lines: [
-                '- A piece of the program whose closing record is an accepted [[FINAL]].',
-                '- A worker\'s note with a `## Result` and no later `## PARTIAL`.',
-                '- A record written once and closed: a recorded steer, a question and its answer.',
-                'And nothing edited afterwards, apart from the closing records themselves.',
+              {title: 'What the sweep freezes', lines: [
+                '- A piece whose own closing record is an accepted [[FINAL]]: the scope it closes.',
+                '- Steer and closed records, finished Navigator accounts and Conductor Reports, one work day old.',
+                '- A worker\'s page ending in a `## Result`, not titled as continuing, untouched for two work days.',
+                '- A decision, a verdict or a handoff directly beneath the program root, untouched for two work days.',
               ]},
-              {title: 'What always stays', lines: [
-                '- **The keep list:** the pages that the Conductor says its next wave will still write. It rewrites the list each time a wave closes.',
-                '- **Fixtures:** the state record, the settings, the Ledger, the SkyView, standing Briefs, the card, the seal.',
-                '- **Anything in flight:** the note of a worker still running, and what it may write.',
-                '- **Open pieces:** a unit that is still open keeps everything beneath it.',
+              {title: 'What it never freezes', lines: [
+                '- **Control records:** the state record, the settings, the Ledger, the registry and every part of its sessions archive, the card.',
+                '- **A pinned page**, or a page a live session still writes.',
+                '- **Anything in a program with no work day** since the page was last written.',
               ]},
-              {title: 'When the records cannot be read', lines: [
-                'The daily run does not guess. A program whose state record does not parse, or that records no keep list, is held whole, and the Manager is told why: {{ab-messages/ab-m-archive|The archive\'s notice}}.',
+              {title: 'When the facts cannot be read', lines: [
+                'The cut does not guess. A program whose freeze register, journal or live sessions cannot be read is held whole, and the Manager is told why: {{ab-messages/ab-m-archive|The archive\'s notice}}.',
               ]},
             ],
             fields: [
-              ['Whole subtrees', 'It takes the largest finished subtrees that do not overlap: never both a parent and its child.'],
-              ['No model is asked', 'The same records give the same plan.'],
-              ['Where it is written', 'Archiving a live program [ap:6DVSJP], *What counts as kept*; [ap:8Z49BK], *Archiving a live program*. Code: `plan_cut` in `scripts/oc_archive_cut.py`; `plan_holds` in `scripts/oc_archive_daily.py`.'],
+              ['Whole subtrees', 'A frozen page leaves with everything beneath it, and never without its frozen root.'],
+              ['No model is asked', 'The same records give the same freezes, and the same freeze facts the same plan.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §7; [ap:8Z49BK], *Archiving a live program*. Code: `matches`, `gate` and `sweep` in `scripts/oc_freeze_sweep.py`; `ripeness` in `scripts/oc_archive_cut.py`.'],
             ],
           },
           {group: 'Stage 2 · The export', cat: 'ab-archive'},
@@ -6709,23 +6708,25 @@ window.opcHelpContent = {
           {
             id: 'ab-y-delete', cat: 'ab-archive', name: 'The delete',
             in: 'Only now do the pieces leave Workflowy, and the document gets smaller.',
-            lives: 'The Dock is deleted only when its export came back verified, with exactly the number of nodes that the cut recorded.',
-            back: '**Every day**, in the daily run, right after each verified export.',
+            lives: 'The Dock is deleted only when its export came back verified, with exactly the number of nodes that the cut recorded, and after the one cache refresh the daemon\'s `freeze.verify` answers *equal* for every frozen page in it. The delete names that verified file, so the daemon refuses it if anything changed.',
+            back: '**In the daily run**, right after each verified export, once Dan turns it back on.',
             fields: [
               ['What you can still do', 'Open any archived [[Anchor Point|handle]]: it reads from the file, under a ⚠️ ARCHIVED banner. Search and render with the archives included. You cannot edit it.'],
               ['No reference breaks', 'A move keeps every handle, and an archived handle still opens. So nothing that cites those pages goes dead.'],
-              ['Where it is written', '[ap:6DVSJP], *Why*; 📦 ARCHIVING, the whole picture [ap:8AWIWO]. Code: `export_pending` in `scripts/oc_archive_daily.py`.'],
+              ['If a frozen page changed', 'A *changed* or unknown answer deletes nothing, and a daemon that does not know the check yet deletes nothing either.'],
+              ['Where it is written', '[ap:6DVSJP], *Why*; 📦 ARCHIVING, the whole picture [ap:8AWIWO]. Code: `export_pending` in `scripts/oc_archive_daily.py`; `check_frozen` and `archive_delete` in `scripts/oc_freeze.py`.'],
             ],
           },
           {group: 'All three, once a day', cat: 'ab-clock'},
           {code: [
-            '# every day at 19:00 UTC:   oc.sh archive_daily --apply',
-            '1 · plan     every running full program: what is finished, what must stay',
-            '2 · cut      each clean plan: its finished pieces move into an earlier-record Dock',
-            '3 · seal     each quick program that is done and has been quiet for two days',
-            '4 · export   every pending cut and every sealed program, each to a new file',
-            '5 · delete   each of them, only after its export is verified',
-            '6 · report   one line a program; a notice to the Manager if anything was held',
+            '# every day at 19:00 UTC, once Dan turns it back on:   oc.sh archive_daily --apply',
+            '1 · sweep    every running full program: what its records show finished (a dry run unless --sweep-apply)',
+            '2 · plan     which frozen pages have waited out their window, and why the others still wait',
+            '3 · cut      each plan that is not held: its ripe frozen pages move into an earlier-record Dock',
+            '4 · seal     each quick program that is done and has been quiet for two days',
+            '5 · export   every pending cut and every sealed program, each to a new file',
+            '6 · delete   each of them, only after its export is verified and its frozen pages verify unchanged',
+            '7 · report   one line a program; a notice to the Manager if anything was held',
           ]},
           {
             id: 'ab-y-daily', cat: 'ab-clock', name: 'The daily archive', cmd: 'oc.sh archive_daily --apply',
@@ -6771,10 +6772,10 @@ window.opcHelpContent = {
           },
           {mark: 'Not yet', note: '**An archived program cannot be resumed.** Its record is read-only, and bringing a program\'s record back into Workflowy under its original handles is designed, not built. Archived material can be copied back as new nodes with new handles: that lifts knowledge out, it does not carry a program on. So seal a program when it is truly over.'},
           {code: [
-            '# oc.sh archive_schedule --status   (a real reading of 2026-11-24, shortened)',
+            '# oc.sh archive_schedule --status   (the shape of a reading of 2026-11-24, shortened; the hold reasons as the cut gives them now)',
             'Archive: ✅ daily timer on, the newest due slot ran · next run Wed 2026-11-25 14:00:00 EST · held 43.9 MiB in 8 programs (2 need a fix); 2 more still large (31.1 MiB)',
-            '  held since 2026-11-24 · 4.0 MiB · [ap:Z362II] 🧱 MCI · … · keep list read from history (keep_writable_077), not the live ConductorState',
-            '  held since 2026-11-24 · 1.4 MiB · [ap:RJWKG8] 🔁 PROGRAM · … · no keep list recorded (keep_writable absent or null)',
+            '  held since 2026-11-24 · 4.0 MiB · [ap:Z362II] 🧱 MCI · … · the freeze facts cannot be read: journal unavailable: the daemon has no archive folder',
+            '  held since 2026-11-24 · 1.4 MiB · [ap:RJWKG8] 🔁 PROGRAM · … · live sessions unclear: the Claude host does not answer (…): its sessions are unclear',
           ]},
           {group: 'Old Manager Sessions', cat: 'ab-archive'},
           {
@@ -7124,12 +7125,11 @@ window.opcHelpContent = {
         {term: 'History capture', also: ['capture'], text: 'The copy of every changed conversation into History, every 15 minutes, by a system timer: `oc.sh history capture`. It needs neither the App nor an agent.'},
         {term: 'History sweep', also: ['daily sweep'], text: 'The Manager App\'s once-a-day job: it rewrites the month\'s image in the Manager Library, then trims the conversations of programs sealed a week ago. It runs only while the App runs.'},
         {term: 'Full original', also: ['full originals'], text: 'A whole conversation, thinking and tool outputs included, saved to the Manager Library just before trimming removes its live copy. `oc.sh history restore` brings it back to life from there.'},
-        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its finished pieces are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
-        {term: 'Daily archive', also: ['daily archive run'], text: 'The run at 19:00 UTC that cuts every clean running program, seals the quick programs that are done and quiet, then exports and deletes every pending cut and every sealed program: `oc.sh archive_daily --apply`.'},
+        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its frozen pages that nothing has tried to write through two work days are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
+        {term: 'Daily archive', also: ['daily archive run'], text: 'The run at 19:00 UTC that sweeps every running full program and cuts its ripe frozen pages, seals the quick programs that are done and quiet, then exports and deletes every pending cut and every sealed program: `oc.sh archive_daily --apply`. Halted until Dan turns it back on.'},
         {term: 'Archive file', also: ['archive files'], text: 'One verified export of a Workflowy subtree, in the Manager Library\'s `workflowy\\` folder. Its nodes still open by handle, read-only.'},
-        {term: 'Keep list', also: ['`keep_writable`'], text: 'The pages a Conductor says its next wave will still write, kept in its state record as `keep_writable`. The cut never moves them. With none recorded, the daily archive holds the whole program.'},
-        {term: 'Close evidence', text: 'What proves that a piece of a program finished: an accepted FINAL, a `## Result` with no later `## PARTIAL`, or a record written once and closed.'},
-        {term: 'Held program', also: ['held programs'], text: 'A program the daily archive would not cut, with the reason: records that do not parse, or no keep list. The Manager fixes it under your standing ruling. Not the allocator\'s hold.'},
+        {term: 'Close evidence', text: 'What the freeze sweep takes as proof that a piece of a program finished: an accepted FINAL, a `## Result` with no later `## PARTIAL`, or a record written once and closed.'},
+        {term: 'Held program', also: ['held programs'], text: 'A program the daily archive would not cut, with the reason: a fact it cannot read (the freeze register, the journal, who is live, a quick program\'s records), or a daemon that does not know the freeze verbs yet. The Manager fixes what can be fixed under your standing ruling. Not the allocator\'s hold.'},
         {term: '`carry_forward`', also: ['carry_forward'], text: 'The command that archives a block of old Manager Sessions: live work moves into the current session, handles unchanged, and the rest goes to one file. Run by hand, never by a timer.'},
       ]},
     ],

@@ -293,11 +293,15 @@ until the normal idle-only restart, then need post-activation certification.
 ## Conductor session registry
 
 A program root's `program_interface.sessions` holds only live rows and launch reservations.
-Closed rows stay whole in one untagged child fixture, reached by `sessions_archive`;
-`sessions_archive_version` invalidates readers' process-local history cache. Daily archive
-cuts keep that fixture writable. The shared `oc_registry` reader joins both places in numeric
-order for numbering, liveness checks, sealing and every historical boom view. Live note text
-is never expanded by a parser or written back with historical rows.
+Closed rows stay whole in an untagged child fixture written in parts (MasterSpec §9.1):
+`sessions_archive` names the open part, and each later part names every earlier one.
+A part that a write would take past 64 KiB (`PART_BYTES`) is closed: frozen, never written
+again, and free to leave Workflowy with a cut, after which it is still read by its handle.
+The open part is never frozen, so no cut moves it. `sessions_archive_version` invalidates
+readers' process-local history cache. The shared `oc_registry` reader joins the root and every
+part in numeric order for numbering, liveness checks, sealing and every historical boom view;
+a part it cannot read is an error, never a shorter registry. Live note text is never expanded
+by a parser or written back with historical rows.
 
 `oc.sh launch` compacts old closed rows before ignition; `--self-resume` closes and moves the
 predecessor after binding its successor. `oc.sh seal` closes every remaining row after the
