@@ -354,3 +354,28 @@ def test_every_part_stays_a_control_record():
     control = oc_freeze.control_records(rows, "root")
     assert {row["id"]: control.get(row["id"]) for row in rows[1:]} == {row["id"]: "subtree" for row in rows[1:]}
     assert all(("fixture", "subtree") in oc_freeze.fixture_marks(row, "root") for row in rows[1:])
+
+
+def test_the_writes_that_keep_the_parts_never_make_a_work_day():
+    from oc_archive_inventory import inventory_row as normal
+    vault, root = "f0000000-0000-4000-8000-000000000000", "a0000000-0000-4000-8000-000000000000"
+    _, parts = layouts()
+    rows = [normal({"id": root, "name": "[ap:PROG01] 🧊 PROGRAM · P #prog-root", "note": "", "parent_id": vault}),
+            normal({"id": "part1", "name": f"{P1} {registry.ARCHIVE_TITLE} #frozen", "note": parts[0],
+                    "parent_id": root}),
+            normal({"id": "part2", "name": f"{P2} {registry.ARCHIVE_TITLE} · part 2", "note": parts[1],
+                    "parent_id": root, "createdAt": "2026-11-24T15:00:00Z"})]
+
+    def line(t, kind, verb="node.edit", **fields):
+        return {"t": t, "verb": verb, "seam": verb, "kind": kind, "outcome": "accepted", "caller": None, "v": 1,
+                "target": None, "parent": None, "ancestors": [], "tags": None, **fields}
+
+    lines = [  # the writer closing part 1 and starting part 2 (close_part), then a row written into part 2
+        line("2026-11-24T15:00:05Z", "create", verb="anchor.point.capture", parent=root, ancestors=[vault, root]),
+        line("2026-11-24T15:00:10Z", "edit", target=root, ancestors=[vault, root]),
+        line("2026-11-24T15:00:15Z", "freeze", verb="node.freeze", target="part1", ancestors=[vault, root, "part1"]),
+        line("2026-11-25T15:00:00Z", "edit", verb="node.append_note", target="part2", ancestors=[vault, root, "part2"]),
+    ]
+    got = oc_freeze.work_days(lines, rows, root, zone="America/New_York")
+    assert got["days"] == [] and got["counted"] == 0
+    assert got["excluded"] == {"control": 2, "program_root": 1, "freeze_family": 1}
