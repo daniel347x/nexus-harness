@@ -598,15 +598,17 @@ running program by steer; its Conductor changes its own speed at its next self-r
 
 **A job that rests on this conversation: fork it.** For work that must carry the Manager's whole
 conversation so far — its reading this turn included — the Manager forks itself with one background call
-(Bash `run_in_background: true`, `timeout: 3600000`):
+(Bash `run_in_background: true`, `timeout: 3600000`). Dan's names for it, "engage …", "fork it",
+"forklift …", "fork boom", the Universal Engage tool and the Universal Program tool, all mean this one call,
+and so do "run", "kick off", "launch" or "start" a program:
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
-was asked just before the call; its first message (`manager_fork_prompt`) says it is a fork doing one
-job for the Manager: a quick fork worker, or the Manager for its one forklift job. The script finds the Manager from its own environment
+was asked just before the call; its first message (`manager_fork_prompt`, one text for every fork) says it
+is a fork doing one job for the Manager. The script finds the Manager from its own environment
 (`CC_CONTEXT_EXECUTION_ID`; its `CC_CONTEXT_BINDING` proves the call to the host), and finds its own call
 in the Manager's main-chain transcript by `--fork-self` and its exact `--title` (`manager_fork_call`), so
 a `manager-quick` or native subagent, whose calls live in its own sidechain file, is refused. The fork
@@ -639,100 +641,100 @@ offline from `quota_readings` in the usage database (`OC_USAGE_DB` supported), n
 `--login default` keeps ordinary default selection; `--login LABEL` deliberately chooses an enrolled,
 logged-in Max login under the existing quota guard, without the parent-room heuristic. Invalid or
 logged-out labels refuse before launch. Nothing changes the selector: fresh seats, helpers, Conductors,
-programs a forklift launches and non-fork resumes keep the default. An ended Manager fork follows its
+programs a fork launches and non-fork resumes keep the default. An ended Manager fork follows its
 own recorded login under the same room rule; a live fork stays on its process login. The 90% margin is
 admission only, not a runtime spending limit. An older host without health `fork_login` keeps legacy
 default selection with one line, never receives the new parameters, and needs a warm host restart to
 activate affinity. OpenCode Manager forks refuse `--login` and are otherwise unchanged.
 
-A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`)
-and its account to a `🗣️ For the human` child, which the Manager quotes and links. Its final message
-names the result's AP-ID first and gives the child's AP-ID on a `For the human →` line. The launch prints
-the AP-ID; the fork fills it in: before the first message, `fork_receipt` captures that Anchor Point (a
-forklift's receipt `🚜 Forklift · ‹title›`), holding one stub line, `Created by … "‹title›" (‹fork id›).`,
-in the session Dock the cache shows for certain (a stamp from the config must be the newest
-`Manager-Session-NNN` Dock; a deliberate `--session` may be older; `NNN-x` is its sub-Dock). Its AP-ID
-ends the fork's announce line and the first message names it as the place to write; a stub alone after
-the fork has ended means it died before reporting. No certain Dock, a Workflowy error or 20 s without a
-reply prints one `⚠️ … not pre-created` line, and the fork creates its own. On Claude the receipt is made
-before the launch, because the first message names it, and a launch refused before the fork exists
-deletes it (an unknown outcome keeps it); on OpenCode it is made just after the native fork.
-A **fork boom** (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the
-boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, is its material; it chooses
-`--hint` or `--hint-file`, one boom or several, redirects each to a file and appends it byte-exact to its
-`🍴 Result` (`node.append_note` with `text_file`). With no hint to draw on, the Manager runs a plain boom itself.
-On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
-a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
-can do, the Manager does not. The call gathers the forklift's fixed reads before its first message and
-appends them to it (the quick worker's rules, PARALLEL PROGRAMS with its two program views, posture,
-`oc.sh managers`, the codebook, QUICK PROGRAM's Manager part, the Project Maps index and the seed-step
-pages); under PLAN, THEN READ, which the message carries, the forklift plans and batches the rest,
-then routes and launches when called for. A real
-blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.
-Its writes remain its own program's records, one Board-row insert and its seed step's status-page entry;
-no other existing AP, no Residue.
-New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
-Dock, each opening with `Created by forklift "‹title›" (cc-…).` Whatever its route (launched, steered,
-waiting, asking Dan, refused or blocked), it ends by filling in its receipt `🚜 Forklift · ‹title›`
-(or, with no pre-created one, capturing it): ROUTE line and comparison, `Worker:` line, Purpose,
-`For the human →` and the child's AP-ID, then what it launched or steered, the other APs it created,
-its choices, minor issues and any question for Dan. Both fork kinds use `oc.sh seat report` to create
-the human child, append the linked report below the existing stub, and print the exact final message
-with the receipt's AP-ID first. The Manager reads the receipt and quotes and links its child to Dan.
-Both fork kinds route by PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation,
-on fresh program views (`oc.sh view --running --records` and `--recent 30 --records`: a forklift's come in its
-first message, a quick fork worker runs them in its first read batch) and the git overview each runs itself,
-never conversation copies.
-The opt-in cached-root records line points to SkyView, current Briefs, StageConfiguration, quick job
-and seal; doubtful routing/conflict calls for reading the related SkyView/Brief and job/config as
-needed, spending the throwaway fork's context rather than guessing.
-Small independent overlaps ordinarily proceed; small requests prefer STEER into an already-launched,
-unmerged small quick job in the same repository/area, keeping one writer for a sentence or passage.
-They may relay this request once and recorded to the Conductor of a running program that already owns
-its subject, instead of launching, and wait in the foreground with `oc.sh peek --wait-steer … --deadline …`
-for its reply and live disposition. The clause distinguishes an
-ordinary handover (that Conductor owns any declined request's fresh quick launch, even late) from a
-piggyback offer (the fork retains decline/timeout fallback, so the Conductor does not also launch).
-A permission ask is the third, when the owner must say whether a beside-it launch interferes: a timely
-go the fork has read is its launch; silence is not a launch; after the deadline a late answer never names
-the fork, and the Manager decides. A reported STEERED pending is not closed by the one-line relay and
-moves no launch to the Manager: an ordinary handover stays its Conductor's even late (the Manager
-launches it only after telling that Conductor by steer that it is taking it); after a permission ask the
-Manager launches from its ready line or says no, when the doorbell's 📥 line says (the inbox's batch, or
-that wake).
-That is the only steering exception; no other management or HALT/restart authority. Residue, curation,
-other steering and the rest of the Board stay the primary Manager's. The final message puts ROUTE and
-one sentence of comparison after its first line; a reported STEERED, WAITING or ASK DAN route
-ends cleanly: the Manager relays the outcome in one line without redoing reconnaissance. The call
-is its doorbell. Its start (the proof, the ready wait, the first message; normally under 10 s) runs
-before it waits, inside the background task's 1 h ceiling, and only the Manager's own process ending (a
-guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork runs on, and
-`oc.sh seat info cc-… --tail 20000` reads its result. A quick fork worker's rings when it finishes,
-printing its final message whole (up to 20,000 characters). A forklift's (a fork that prepares and
-launches one program) rings once: at its end for a reported no-launch route (exit 0 for STEERED, WAITING or ASK DAN;
-missing Results and unconfirmed launches stay non-zero) or a full program's launch. For a quick program the default,
-`--doorbell auto`, obeys the forklift's last line: `RING: NOW` rings with the launch line (`--doorbell launch`);
-`RING: AT END` waits, as `--doorbell program` does, for the program (the one whose `launched_by` label names the
-forklift) and rings once when it stops, the forklift's final message first, ending with `📌 result [ap:…]` from the
-root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor, whose final message it also prints whole).
-While the inbox agent covers, that wait claims the stop from the inbox's watch, so its batch never carries it too, and
-the stop is settled only once its own text is in the Manager's native transcript, read from the call's output (the
-`<task-notification>` only points into /tmp; `oc_call_receipt`); a call that ends first, or whose report is not read
-before its output is gone, leaves it to the batch. AT END rings now,
-as before, with no inbox, or while any piece of that receipt does not answer (`oc_seat.claim_identity`); no readable
-line rings now. `--doorbell none` rings nothing. Still running prints the re-arm
-(`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`) and exits 0 for a proven Manager; handed over also exits 0
-and means stop here. Read the outcome, not just exit 0. Workers and internal waits retain 2 running and 9 handed over;
-genuine needs attention (4), UNKNOWN (5) and refused launches remain non-zero. Refused with
+**What the fork may do.** It decides as it goes, on its own judgment: it does the job itself, runs a
+boom, steers, follows up with a program Dan named or offers the request to one it chose (`oc.sh ask` with
+`Offer from fork …`: the program may decline, and the request stays the fork's), and launches zero, one or
+several quick programs; a full program only when Dan's words ask for one (PROGRAM ENGAGEMENT [ap:FWSV8B]).
+`--forklift` is only a hint that his words ask for a program: the fork reads its launch group at once, its
+`--row` defaults to `FORKLIFT.seed_launch`, and its labels and title say forklift; any fork may launch
+without it. On any of Dan's names the Manager does zero preparation: one background call with a title
+naming its part, a one-line "which title does what" for several, and back to Dan in under 15 s. Any check
+the fork can do, the Manager does not.
+
+**Its reads.** The first message goes at once, without waiting for any gather: the one text, the `always`
+group (the quick worker's rules, carrying PLAN, THEN READ) and a menu of the held-back reads. The call
+gathers the `routing` group (PARALLEL PROGRAMS [ap:8TRTVQ] with its two program views, and PROGRAM
+ENGAGEMENT) and the `launch` group (posture, `oc.sh managers`, the codebook, QUICK PROGRAM's Manager part,
+the Project Maps index, the shape library, the seed-advice rules, the seat ladders and the launch doctrine)
+beside the start and saves each as a file (`oc_fork_packet`); inside the fork, `oc.sh seat fork-reads
+[--group routing|launch|all]` waits for them and lists them. The launch doctrine (`launch_doctrine`) holds
+what each launch obliges: the seed step, the program's own records (for a full program, its one Board-row
+insert and its status-page entry), no other existing AP and no Residue, one foreground launch, and the
+`RING:` line for one quick program. A real blocker means no launch; minor issues are mentioned, not a
+launch gate. Every fork routes by PARALLEL PROGRAMS before it launches, engages a program, or edits code or
+shared documentation, on its routing group's fresh views and the git overview it runs itself, never
+conversation copies; the clause carries the mechanics, its three asks included. A reported STEERED pending
+is not closed by the one-line relay and moves no launch to the Manager: an ordinary handover stays its
+Conductor's even late (the Manager launches it only after telling that Conductor by steer that it is taking
+it); after a permission ask the Manager launches from its ready line or says no, when the doorbell's 📥
+line says (the inbox's batch, or that wake). Residue, curation, other steering and the rest of the Board
+stay the primary Manager's.
+
+**What comes back.** Before the first message, `fork_receipt` captures the fork's result Anchor Point
+(`🍴 Result · ‹title›`; `🚜 Forklift · ‹title›` with the hint), tagged `sift-programs--expand`, holding one
+stub line, `Created by … "‹title›" (‹fork id›).`, in the session Dock the cache shows for certain (a stamp
+from the config must be the newest `Manager-Session-NNN` Dock; a deliberate `--session` may be older;
+`NNN-x` is its sub-Dock). Its AP-ID ends the fork's announce line and the first message names it as the
+place to write; a stub alone after the fork has ended means it died before reporting. No certain Dock, a
+Workflowy error or 20 s without a reply prints one `⚠️ … not pre-created` line, and the fork creates its
+own. On Claude the receipt is made before the launch, because the first message names it, and a launch
+refused before the fork exists deletes it (an unknown outcome keeps it); on OpenCode it is made just after
+the native fork. The fork ends with `oc.sh seat report`, which creates the `🗣️ For the human` child,
+appends the linked report below the stub and prints the exact final message: the result's AP-ID, then
+`ROUTE:` and one sentence of comparison, the `Worker: ‹id› · fork of Manager-Session-NNN (…)` line (the
+fork's own id; `forklift of` with the hint), a Purpose paragraph per launch, the `Programs:` block (each
+program engaged, resumed, created or declined, or `- none · ‹why›`; the command refuses a report without
+it), the `For the human →` line, the rest, and a `RING:` line last when the bell reads one. When the fork
+launched (`launched_conductors`: the Conductors whose `launched_by` is the fork), `seat report` retitles
+its `🍴 Result` to `🚜 Forklift`. The Manager reads the result, quotes and links its child to Dan, relays a
+reported route in one line without redoing reconnaissance, and adds every program on the `Programs:` lines
+to its phrase table at once. A **fork boom** (Dan says "fork boom", with or without a hint) is a fork whose
+job is the boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, is its material; it
+chooses `--hint` or `--hint-file`, one boom or several, redirects each to a file, appends it byte-exact to
+its `🍴 Result` (`node.append_note` with `text_file`) and finishes with `seat report --no-human`. With no
+hint to draw on, the Manager runs a plain boom itself. An engage fork already at work on a very similar
+topic may take the new request instead: `oc.sh ask ‹its id, from its report's Worker line› --max 540
+--when-idle 300` with Dan's words, in the background, when it is not near its context limit and, for a
+Claude fork, has been idle under about an hour (past that it starts cold and the saving erodes); otherwise
+start a new fork. A re-used fork owns the request again and ends its reply with its `Programs:` lines.
+
+**The call is its doorbell: one bell for every fork** (`fork_wait`; `forklift_wait` remains an alias). Its
+start (the proof, the ready wait, the first message; normally under 10 s) runs before it waits, inside the
+background task's 1 h ceiling, and only the Manager's own process ending (a guarded restart, a crash) stops
+it unheard, as it stops every waiter today; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads
+its result. It decides after the fork ends, by what the fork launched: nothing launched rings at once with
+its final message whole (up to 20,000 characters), on any route (exit 0 for STEERED, WAITING or ASK DAN;
+missing Results and unconfirmed launches stay non-zero); one full program rings at its launch; for one
+quick program the default, `--doorbell auto`, obeys the fork's `RING:` line: `RING: NOW` rings at the
+fork's end; `RING: AT END` waits, as `--doorbell program` does, for the program (the one whose
+`launched_by` label names the fork) and rings once when it stops, the fork's final message first, ending
+with `📌 result [ap:…]` from the root's `quick_state` (as does a Manager's `seat wait` on a quick
+Conductor, whose final message it also prints whole); two or more programs ring once at the fork's end,
+with every launch line. While the inbox agent covers, the AT END wait claims the stop from the inbox's
+watch, so its batch never carries it too, and the stop is settled only once its own text is in the
+Manager's native transcript, read from the call's output (the `<task-notification>` only points into /tmp;
+`oc_call_receipt`); a call that ends first, or whose report is not read before its output is gone, leaves
+it to the batch. AT END rings now, as before, with no inbox, or while any piece of that receipt does not
+answer (`oc_seat.claim_identity`); no readable line rings now. `--doorbell launch` rings at the first
+launch; `--doorbell none` rings nothing. Still running prints the re-arm (`oc.sh seat wait --fork cc-…
+--max 3000`; `--forklift` is the older spelling) and exits 0 for a proven Manager; handed over also exits 0
+and means stop here. Read the outcome, not just exit 0. Workers and internal waits retain 2 running and 9
+handed over; genuine needs attention (4), UNKNOWN (5) and refused launches remain non-zero. Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
 hold, a Manager past 65% of its window (in an emergency, `--allow-high-context` on the same call forks
-anyway, printing one `⚠️ forking at N% …` line; the refusal names the flag), 12 live forks of the same Manager (counted under the seat start
-lock), a call that already made a fork, `--socket` (there is no socket form; a Manager meeting this
-refusal has an old system prompt from before the merge, and a fresh Manager Session has the new one); then the quota guard and
-seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.
-`--fork-from` remains OpenCode-only.
+anyway, printing one `⚠️ forking at N% …` line; the refusal names the flag), 12 live forks of the same
+Manager (counted under the seat start lock), a call that already made a fork, `--socket` (there is no
+socket form; a Manager meeting this refusal has an old system prompt from before the merge, and a fresh
+Manager Session has the new one); then the quota guard and seat cap. Run in the foreground by mistake, it
+forks and returns with a warning instead of waiting. `--fork-from` remains OpenCode-only.
 
-**Normal background outcomes.** Tell Dan the outcome in one plain line: the forklift steered it; the program is
+**Normal background outcomes.** Tell Dan the outcome in one plain line: the fork steered it; the program is
 still running and its doorbell is re-armed; or the bell went to another Manager. Never report a normal call as
 “failed”, “wasn't a failure”, or by its exit code. A Manager's text boom/search wait, pending `ask` answer,
 mid-turn question deferral and known-busy `steer --queue` deadline also end cleanly; follow the printed re-arm.

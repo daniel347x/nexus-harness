@@ -2765,7 +2765,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "**Your reads.** The quick worker's rules follow this text. The call also gathers two groups of reads as you "
         "start and saves each as a file, listed in the table after the rules: *routing* (🚦 PARALLEL PROGRAMS "
         "[ap:8TRTVQ] and its two program views, `oc.sh view --running --records` and `oc.sh view --recent 30 "
-        "--records`, fresh as you started) and *launch* (posture, Manager and host health, the codebook, ⚡ QUICK "
+        "--records`, fresh as you started, and PROGRAM ENGAGEMENT [ap:FWSV8B]) and *launch* (posture, Manager and "
+        "host health, the codebook, ⚡ QUICK "
         "PROGRAM's *For the Manager*, the Project Maps index, the shape library, the seed-advice rules, the seat "
         "ladders, and the launch doctrine, which binds every launch). Read the routing group before you route, and "
         f"the launch group before you launch anything. In one Bash call, `oc.sh seat fork-reads {group}` waits up to "
@@ -4201,7 +4202,7 @@ def note_pending_relay(report: str, rest: str) -> str | None:
 
 
 def _wake_inbox_tick(held: str, what: str = "a pending relay") -> None:
-    """Ask the covering inbox (`steer --manager inbox`, this Manager's word) to arm its own tick for an item the forklift
+    """Ask the covering inbox (`steer --manager inbox`, this Manager's word) to arm its own tick for an item a fork's
     doorbell left held (a pending relay, or a stop it let go): the tick is its background command, so the tick's end
     (collect again, the next batch) wakes it."""
     import subprocess

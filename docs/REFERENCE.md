@@ -1023,7 +1023,7 @@ outcome instructions above.
 🛎️ No doorbell: nothing will wake you when ses_… stops (a top-level session sends no completion notice of its own). If you need to know, start `bash …/oc_seat.sh wait ses_… --max 3000` before you end your turn, with Bash run_in_background: true and timeout: 3600000 · exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · 9 handed over: stop
 ```
 
-The bracket says why nothing will wake the caller; the command is exact (the id, socket or forklift form, with the
+The bracket says why nothing will wake the caller; the command is exact (the id, socket or `--fork` form, with the
 caller's `--tail`, `--keep-others` and `--force`); the background form is the caller's own runtime's, told by its
 nearest process ancestor (OpenCode: the shell tool's `background: true`, which has no timeout), and both forms when
 neither (a terminal). A self-resume prints the handoff form instead: no doorbell on the successor. A done prints none.
