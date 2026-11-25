@@ -12,6 +12,11 @@
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait',n=900)=>{for(let i=0;i<n;i++){try{if(fn())return true;}catch(_){}await sleep(10);}throw new Error(what+' did not settle');};
+  const witnessOnly=new URLSearchParams(location.search).get('reopen-witness')==='1';
+  function publishResults() {
+    window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};
+    document.body.dataset.testPassed=String(testResults.failed===0&&checks.length>0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  }
     const fx=window.fx={requests:[],markWrites:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
     fx.writerTurn=(await (await fetch('fixtures/view-writer-turns.json')).json()).desktop;
   fx.roots=viewRootsFake();
@@ -133,6 +138,158 @@
     await new Promise(r=>frame.onload=r);await sleep(80);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
     w.fixture.api.setBackend('claude');
+    async function initSessionsFrame() {
+      const inner=el('claude-sessions-frame');
+      const markup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+        .replace('</body>',()=>`<script>${safe(mock('sessions'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script><script>${safe(linksJS)}<\/script></body>`);
+      inner.srcdoc=markup;await new Promise(r=>inner.onload=r);await sleep(80);
+    }
+    async function runReopenScrollWitness(inner) {
+      const hw=inner.contentWindow,hd=hw.document,api=hw.fixture.api,state=api.state;
+      const viewport=hd.getElementById('history-viewport'),host=hd.getElementById('history-events');
+      const identity=api.identityOf(manager);
+      const nodes=()=>[...host.querySelectorAll('article.history-event')];
+      const rows=mounted=>{
+        const byNode=new Map([...state.rows.values()].map(row=>[row.node,row]));
+        return mounted.map(node=>byNode.get(node));
+      };
+      const anchor=(node,row)=>({key:row.key,recordRef:row.speakEvent.recordRef,seq:row.seq,
+        offset:node.getBoundingClientRect().top-viewport.getBoundingClientRect().top});
+      const idle=()=>!state.loading&&!state.edgeBusy&&!state.navPending&&!state.blocked&&!state.resync;
+      const managerReads=requests=>requests.filter(url=>{
+        const u=new URL(url,location.href);
+        return u.pathname==='/api/claude/events'&&u.searchParams.get('sessionRef')===t.sessionRef&&u.searchParams.get('cursor')!==ref('D');
+      });
+      const image=()=>{
+        const snap=api.conversationSnapshot(),rect=viewport.getBoundingClientRect();
+        return {generation:state.generation,modelId:snap.modelId,bindingRevision:snap.bindingRevision,epoch:snap.epoch,
+          viewId:snap.viewId,viewOnly:state.viewOnly,coverage:snap.coverage,top:viewport.scrollTop,
+          clientWidth:viewport.clientWidth,readingWidth:state.readingWidth,clientHeight:viewport.clientHeight,
+          visible:rect.width>0&&rect.height>0&&hd.visibilityState==='visible'&&hw.getComputedStyle(viewport).visibility==='visible',
+          ownTop:state.readingOwnTop,idle:idle(),edgeBusy:state.edgeBusy,navPending:state.navPending,blocked:state.blocked,
+          loadingMode:state.loadingMode,reading:snap.reading,follow:snap.follow,
+          paused:!state.follow&&state.followPaused&&hd.getElementById('history-follow').getAttribute('aria-pressed')==='false',
+          stamp:state.scrollIntent};
+      };
+      const eligible=s=>s.visible&&s.clientWidth>0&&s.clientHeight>0&&s.clientWidth===s.readingWidth&&s.top===0&&
+        (s.ownTop===null||Math.abs(s.ownTop-s.top)>=1)&&s.coverage.lo===TAIL&&s.coverage.hi===133&&
+        s.coverage.earlierKnown&&!api.atStart()&&s.idle&&s.paused&&s.viewId===identity&&s.viewOnly===identity;
+      const atTime=(time,action)=>{
+        const now=hw.Date.now;
+        hw.Date.now=()=>time;
+        try{return action();}finally{hw.Date.now=now;}
+      };
+      const require=(ok,why)=>{if(!ok)throw new Error(why);};
+      const inputs=[],results=[];
+      let scroll=null,deliveries=0,suppressedScrolls=0;
+      const countInput=e=>inputs.push({type:e.type,trusted:e.isTrusted,time:hw.Date.now(),generation:state.generation});
+      const inputTypes=['pointerdown','wheel','touchmove','keydown'];
+      const isolateScroll=e=>{if(e===scroll)deliveries++;else{suppressedScrolls++;e.stopImmediatePropagation();}};
+      const stampInput=()=>{
+        const time=hw.Date.now(),count=inputs.length;
+        atTime(time,()=>viewport.dispatchEvent(new hw.PointerEvent('pointerdown',
+          {bubbles:true,pointerId:7,pointerType:'mouse',isPrimary:true,button:0,buttons:1})));
+        require(inputs.length===count+1&&state.scrollIntent===time,'the viewport did not stamp the single pointerdown');
+        return {event:inputs.at(-1),stamp:state.scrollIntent};
+      };
+      viewport.addEventListener('scroll',isolateScroll,true);
+      for(const type of inputTypes)viewport.addEventListener(type,countInput,true);
+      try {
+        let seedError=null;
+        try {
+          // Use the real presenter, in the existing Manager's view-only conversation, not the editor target path.
+          await until(()=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')]
+            .some(node=>node.textContent.includes(manager.title)),'the fixture Manager is listed');
+          await api.browse(manager,null,null,{readOnly:true});
+          api.setFollow(false,{byScroll:true});
+        } catch(e) {seedError=e;}
+        for(const arm of ['stale','fresh']) {
+          let phase='seed';
+          const observed={arm};
+          const inputStart=inputs.length,suppressedStart=suppressedScrolls;
+          try {
+            if(seedError)throw seedError;
+            phase='previous run';
+            await until(()=>idle()&&state.session?.sessionRef===t.sessionRef&&image().paused,'paused Manager before '+arm+' reopen');
+            viewport.scrollTop=200;
+            observed.previous=image();
+            require(observed.previous.top>0,'the reset must start from a nonzero scroll top');
+            if(arm==='stale')observed.input=stampInput();
+            const inputAtReset=inputs.length,openOffset=fx.requests.length,previousNodes=nodes();
+            phase='short reopen';
+            fx.shortManagerOpen=true;
+            await api.browse(manager,null,null,{readOnly:true});
+            await until(()=>eligible(observed.reopen=image()),'eligible short reopen for '+arm);
+            const before=nodes(),run=rows(before),openReads=managerReads(fx.requests.slice(openOffset));
+            observed.reopenReads=openReads;
+            observed.inputCounts={beforeReset:inputAtReset-inputStart,afterReset:inputs.length-inputAtReset};
+            require(observed.reopen.generation===observed.previous.generation+1&&
+              run.length===34&&run.every((row,i)=>row?.seq===TAIL+i)&&previousNodes.every(node=>!node.isConnected),
+              'the reopen did not replace the previous run with the short page');
+            require(!fx.shortManagerOpen&&openReads.length===1&&
+              !['cursor','fromSeq'].some(key=>new URL(openReads[0],location.href).searchParams.has(key)),
+              'the short open did not perform exactly its initial history read');
+            require(observed.inputCounts.beforeReset===(arm==='stale'?1:0)&&observed.inputCounts.afterReset===0,
+              'unexpected viewport input before the controlled fresh input or scroll');
+            if(arm==='fresh')observed.input=stampInput();
+            observed.preimage=image();
+            observed.anchorBefore=anchor(before[0],run[0]);
+            observed.requestOffset=fx.requests.length;
+            const markOffset=fx.markWrites.length,deliveredAt=observed.input.stamp+100,count=deliveries;
+            phase='controlled scroll';
+            require(eligible(observed.preimage)&&inputs.length===inputStart+1&&
+              observed.input.event.generation===(arm==='stale'?observed.previous.generation:observed.preimage.generation),
+              'the controlled scroll did not have the required preimage and input generation');
+            scroll=new hw.Event('scroll');
+            atTime(deliveredAt,()=>viewport.dispatchEvent(scroll));
+            observed.delivery={time:deliveredAt,trusted:scroll.isTrusted,count:deliveries-count,edgeBusy:state.edgeBusy,loadingMode:state.loadingMode};
+            scroll=null;
+            const started=observed.delivery.edgeBusy;
+            require(observed.delivery.count===1&&(!started||observed.delivery.loadingMode==='older'),
+              'the controlled scroll was not delivered once on the Earlier edge');
+            phase='settlement';
+            if(started)await until(idle,'the controlled Earlier walk to settle');
+            const after=nodes(),positioned=rows(after),retainedAt=after.indexOf(before[0]);
+            observed.after=image();
+            observed.requests=fx.requests.slice(observed.requestOffset);
+            observed.earlierRequests=managerReads(observed.requests);
+            observed.markWrites=fx.markWrites.slice(markOffset);
+            observed.retainedInOrder=retainedAt>=0&&before.every((node,i)=>node.isConnected&&after[retainedAt+i]===node);
+            observed.sameNodes=observed.retainedInOrder&&before.length===after.length;
+            observed.prepended=retainedAt<0?null:positioned.slice(0,retainedAt).map(row=>row?.seq);
+            observed.contiguous=positioned.every((row,i)=>row?.seq===positioned[0]?.seq+i);
+            observed.anchorAfter=retainedAt<0?null:anchor(after[retainedAt],positioned[retainedAt]);
+            require(inputs.length===inputStart+1&&observed.after.idle&&observed.after.paused&&
+              observed.after.viewId===identity&&observed.after.viewOnly===identity&&observed.after.generation===observed.preimage.generation&&
+              !observed.markWrites.length&&!w.fixture.errors.length&&!hw.fixture.errors.length&&!fx.errors.length,
+              'unexpected input, lane, ownership, marks or page errors after scroll');
+            const earlier=started&&observed.earlierRequests.length>0&&observed.after.coverage.lo<TAIL&&
+              observed.prepended?.length===TAIL-observed.after.coverage.lo&&observed.contiguous&&
+              observed.retainedInOrder&&observed.after.coverage.hi===133;
+            const passed=arm==='stale'?!started&&!observed.earlierRequests.length&&observed.sameNodes:!!earlier;
+            results.push({label:arm==='stale'?'stale input does not authorize Earlier':'fresh input loads Earlier',passed,observed});
+          } catch(e) {
+            results.push({label:'invalid witness',passed:false,observed,phase,reason:e.message});
+          } finally {
+            observed.inputs=inputs.slice(inputStart);
+            observed.suppressedScrolls=suppressedScrolls-suppressedStart;
+          }
+        }
+      } finally {
+        viewport.removeEventListener('scroll',isolateScroll,true);
+        for(const type of inputTypes)viewport.removeEventListener(type,countInput,true);
+      }
+      for(const {label,passed,observed,phase,reason} of results) {
+        const name=label==='invalid witness'?
+          `desktop reopen fixture: invalid witness (${observed.arm}, ${phase}): ${reason}`:`desktop reopen: ${label}`;
+        checks.push({name:name+' '+JSON.stringify(observed),passed});
+      }
+    }
+    if(witnessOnly) {
+      await initSessionsFrame();
+      await runReopenScrollWitness(el('claude-sessions-frame'));
+      publishResults();return;
+    }
     {
       const root=el('claude-account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');
       const details=a('[data-account-details]'),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
@@ -202,9 +359,7 @@
       w.sessionStorage.removeItem('pane_claude_account_switch_v1');await accountApi.refresh();details.open=false;el('usage-toggle').click();
     }
     const inner=el('claude-sessions-frame');
-    const markup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('sessions'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script><script>${safe(linksJS)}<\/script></body>`);
-    inner.srcdoc=markup;await new Promise(r=>inner.onload=r);await sleep(80);
+    await initSessionsFrame();
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
     // A session's row: in the list, or pinned above it (the selected Manager). Its ▤ opens the conversation.
     const rowOpen=text=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')].find(b=>b.textContent.includes(text));
@@ -486,8 +641,9 @@
       api.state.viewOnly==='host:'+t.executionId&&targetBinding()===targetBefore&&el('transcript').value===draftBefore&&
       JSON.stringify(hist.state)===beforeWriter&&JSON.stringify([...fx.viewStore])===viewStoreBefore&&viewOn()&&fx.writers.length===1);
     check('no page errors ['+[...w.fixture.errors,...hw.fixture.errors,...fx.errors].join('; ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length&&!fx.errors.length);
-  }catch(e){if(e.shot)checks.push({name:e.message,passed:true});else if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false});}
-  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};
-  document.body.dataset.testPassed=String(testResults.failed===0&&checks.length>0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+    await runReopenScrollWitness(inner);
+  }catch(e){if(e.shot)checks.push({name:e.message,passed:true});else if(!checks.some(c=>!c.passed))
+    checks.push({name:(witnessOnly||checks.length===52?'desktop reopen fixture: invalid witness (both, initialization): ':'fixture: ')+e.message,passed:false});}
+  publishResults();
 })();
 </script>
