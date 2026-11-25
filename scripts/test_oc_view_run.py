@@ -804,7 +804,7 @@ def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_or
     key = observed["update"]["key"]
     assert key == C.account_key(PROGRAM, hint, thread=[one, two], tools=True) != C.account_key(PROGRAM, hint, tools=True)
     assert observed["update"]["thread"]["related"] == [one, two] and len(seen[0]) == 3
-    assert any("follows up on 2 earlier question(s)" in note for note in observed["notes"])
+    assert any("This question draws on 2 earlier question(s)" in note for note in observed["notes"])
     result, prompt = build_question(cache, observed)
     block = prompt.index(S.THREAD_HEAD)
     first, second = prompt.index('"What happened in leg 2?"'), prompt.index('"Why did the audit fail?"')
@@ -1323,7 +1323,7 @@ def test_offer_thread_writes_the_bypass_s_ten_files_and_its_elided_block(cache):
         assert offer["offered"][n - 1] == {"n": n, "key": key, "question": f"Question {n - 1}?", "at": 9000 + n - 1,
                                            "characters": len(text), "path": str(path)}
     block = offer["block"]
-    assert block.startswith("## Earlier questions in Dan's thread: yours to choose")
+    assert block.startswith(S.OFFER_HEAD.splitlines()[0])
     for n, text in enumerate(texts, 1):
         if len(text) > C.ELIDE_CHARS:
             assert (text[:C.ELIDE_HEAD] + f"\n… [{len(text) - C.ELIDE_HEAD - C.ELIDE_TAIL:,} characters elided: the whole "
@@ -2229,7 +2229,7 @@ def test_the_gatherer_s_earlier_n_lines_attach_offered_answers_whole(tools_env):
     result = build.owner(cache, run)
     assert result["state"] == "ready", result.get("error")
     offered = build.gatherers[0]["thread"]
-    assert offered["block"].startswith("## Earlier questions in Dan's thread: yours to choose")
+    assert offered["block"].startswith(S.OFFER_HEAD.splitlines()[0])
     assert all(Path(row["path"]).name == f"{row['n']:02d}.md" for row in offered["offered"])
     prompt = build.prompts[0]
     assert ("EARLIER ANSWER 2 " + "e" * 60_000) in prompt and "EARLIER ANSWER 0 " not in prompt

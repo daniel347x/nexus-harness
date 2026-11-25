@@ -874,7 +874,7 @@ class ToolWF(FakeWF):
         return await super().call(family, verb, params)
 
 
-def offered_thread(tmp_path, *, block="## Earlier questions in Dan's thread: yours to choose\n- `earlier 1` · answered"):
+def offered_thread(tmp_path, *, block="## Earlier questions: yours to choose\n- `earlier 1` · answered"):
     path = tmp_path / "earlier" / "01.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("Earlier answer one, whole.", encoding="utf-8")
@@ -940,6 +940,34 @@ def test_the_outside_job_s_brief_and_first_message_carry_the_frame_the_thread_an
     assert attachment.endswith('# Dan\'s question (JSON string)\n"Why did unit 3 change its approach?"\n')
     assert Path(prepared["attachmentPath"]).read_text(encoding="utf-8") == attachment
     assert "writer" not in attachment.split("# The frame")[0].lower()
+
+
+def test_the_earlier_questions_paragraph_says_only_what_is_true_of_what_is_offered(tmp_path):
+    """B2 (B1's warning): the gatherer's account of the earlier questions is worded for any asker and the new bar, and
+    names attached answers only when there are some and the ones to choose only when they are offered."""
+    from oc_view_summary import OLDER_HEAD, THREAD_HEAD
+    older = OLDER_HEAD + "\n\n- `earlier 1` · answered then · \"Old?\" · 9 characters · /x/01.md · record /x/r.json"
+    only_older = research.prepare_research(tool_run(tmp_path / "older", thread=offered_thread(tmp_path, block=older)),
+                                           tool_bundle(), tools=TOOLS)
+    picks = tmp_path / "earlier-questions.md"
+    picks.write_text(THREAD_HEAD + "\n\n### Earlier question 1 · answered then\nQuestion (JSON string): \"Before?\"\n\n"
+                     "Answer (verbatim):\nThe picked answer, whole.", encoding="utf-8")
+    only_picks = research.prepare_research(tool_run(tmp_path / "picks", threadFile=str(picks),
+                                                    thread=offered_thread(tmp_path, block="")), tool_bundle(), tools=TOOLS)
+    both = research.prepare_research(tool_run(tmp_path / "both", threadFile=str(picks),
+                                              thread=offered_thread(tmp_path, block=older)), tool_bundle(), tools=TOOLS)
+    head = "# The earlier questions\nEarlier questions about this program, by Dan or by agents."
+    for prepared in (only_older, only_picks, both):
+        paragraph = prepared["attachment"].split(head, 1)[1].split("\n", 1)[0]
+        assert "follows up" not in paragraph and "Dan's" not in paragraph
+    assert head + " Those below are yours to attach, by the bar, with one line `earlier N`" in only_older["attachment"]
+    assert "Attached already" not in only_older["attachment"] and "attached already" not in only_older["attachment"]
+    assert head + " Those attached already hold something the new question needs" in only_picks["attachment"]
+    assert "yours to attach" not in only_picks["attachment"]
+    assert " The others below are yours to attach" in both["attachment"] and "## Attached already\nThe question selector" \
+        in both["attachment"]
+    assert "`earlier N` attaches an earlier question about this program; this question has none to offer." in \
+        only_picks["prompt"]
 
 
 def test_every_gatherer_s_first_message_carries_the_one_frame_with_the_whole_card(tmp_path):

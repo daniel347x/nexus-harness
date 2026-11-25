@@ -226,7 +226,7 @@ def test_the_brief_pastes_the_writers_rules_and_the_attachment_ends_with_the_que
                             "tools. Program: Gapless handoff ([ap:PROG]). Run boom-run-7.")
     assert "the program's whole deterministic packet (about " in brief and "rg -n" not in brief
     assert "under `## Gathered for this question`" in brief and "the newest Conductor messages in whole rounds" in brief
-    assert "the earlier questions this one follows up on" not in brief   # no thread in this material
+    assert "the earlier questions whose answers this one needs" not in brief   # no thread in this material
     assert answering.DAN_ON_ASKING in brief and "*semantic universe*" in brief and "It minimizes the tool calls." in brief
     launcher = str(Path(answering.__file__).resolve().with_name("oc.sh"))
     assert (f"bash {launcher} ask ‹id or \"[ap:PROG]\"› --max 540 --when-idle 300 --check-answer --check-model "
@@ -259,7 +259,7 @@ def test_the_brief_by_route_check_model_thread_and_the_no_chinese_rule(tmp_path)
     assert "a selection the gatherer made for this question (about " in brief
     assert "The whole packet is at /mnt/c/tmp/run/packet.txt; search it with `rg -n` before reaching for Workflowy." in brief
     assert prepared["paths"]["packet"] == "/mnt/c/tmp/run/packet.txt"
-    assert "the earlier questions this one follows up on, whole" in brief
+    assert "the earlier questions whose answers this one needs, whole" in brief
     assert "--max 540 --when-idle 300 --check-answer <<'EOF'" in brief and "--check-model" not in brief
     assert "No web lookups: this program is company-facing." in brief and "Web lookups: only public" not in brief
     company = answering.prepare_answer(run_record(tmp_path, target="[ap:SWSMP1]"), PROMPT, clauses=clauses())

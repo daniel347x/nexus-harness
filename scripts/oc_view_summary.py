@@ -180,23 +180,14 @@ EASTERN = ZoneInfo("America/New_York")
 COMBINER_SYSTEM = """You link a new question about one AI-agent program to the earlier questions whose answers it needs.
 You select; you never answer, rewrite or summarize anything."""
 
-# The bar, shared by the combiner and, in tool mode, the gatherer choosing with `earlier N` lines. The shared-fact
-# sentence matters because the combiner sees only the earlier answers: without it, a fact the new question names and
-# explains itself looks borrowed from the one answer that mentions it ([ap:5AUN6B]: 9 of 10 calls attached one).
-COMBINER_BAR = """Select every earlier question the new question follows up on: one without which the new question
-would be misunderstood, or answered worse. An explicit reference always counts ("that", "it", "the previous
-question", "following up", "as above", "the second one"); a bare reference usually means the most recent question it
-fits. When the new question depends on a question that itself followed up on earlier ones, select those too. Mere
-overlap of topic does not count: a new question understood and answered just as well on its own selects nothing. Nor
-does a shared fact: everything an earlier answer says comes from the program's own records, which the answering agent
-reads too, so a new question that names an event, decision, record or number an earlier answer also mentions, and
-says in its own words what it means, follows up on nothing."""
-
-# The selector's test (contract [ap:NO3P6I] §1.7: round 2's Part C [ap:ED8NGJ] with E3's Fix B [ap:KLWN5E]): an
-# earlier answer counts when it looked into what the new question asks, never for a mere mention. Part C's own last
-# sentence ("only shares a name, a record or a number") attached on a restated finding in 3 of 6 such cases, every
-# call; Fix B got all 18 cases right (36 calls), as the shared-fact sentence before it had on [ap:5AUN6B]'s 9-in-10
-# miss. The fragments are shared with the gatherer's one-choice form (COMBINER_BAR), so the two cannot drift.
+# The bar (contract [ap:NO3P6I] §1.7: round 2's Part C [ap:ED8NGJ] with E3's Fix B [ap:KLWN5E]): an earlier answer
+# counts when the new question repeats its question or when it looked into what the new question asks; a mere mention
+# never counts. The mention sentence matters because the combiner sees only the earlier answers: a fact the new question
+# names looks borrowed from the one answer that mentions it ([ap:5AUN6B]: 9 of 10 calls attached one before its
+# shared-fact sentence). Part C's own last sentence ("only shares a name, a record or a number") attached on a restated
+# finding in 3 of 6 such cases, every call; Fix B got all 18 cases right (36 calls), with no time cost. The selector
+# makes two choices (COMBINER_RULES, the text E3 tested); the gatherer choosing with `earlier N` lines makes one
+# (COMBINER_BAR). Both are built from the same fragments, so they cannot drift.
 _REPEATS = ("the new question repeats or nearly repeats: the same thing asked again, perhaps in other words, at a later "
             "time or with a narrower aim")
 _LOOKED_INTO = ("whose answer looked into what the new question asks, or part of it, and so holds something the new "
@@ -207,6 +198,9 @@ _REFERENCES = ('An explicit reference always counts ("that", "it", "the previous
 _MENTIONS = ("An earlier answer that looked into something else is not related, even when it mentions a name, a record, "
              "a file, a number or a fact that the new question also names or quotes, and even when the new question "
              "seems to have learned that from it: the answering agent can find such a thing again on its own.")
+
+COMBINER_BAR = (f"Attach every earlier question that {_REPEATS}; and every earlier question {_LOOKED_INTO}. "
+                f"{_REFERENCES} {_MENTIONS}")
 
 COMBINER_RULES = (
     "Choose two things among the earlier questions.\n\n"
@@ -227,28 +221,31 @@ the author's question only when the new question plainly refers to it (its words
 that clearly follows up on an author's question selects it, whoever asks; an author's new question follows the bar
 as it is."""
 
-THREAD_HEAD = """## Earlier questions in this thread
-Dan's question below follows up on these earlier questions about this program, oldest first, each attached with its
-stored answer verbatim so you know what the new question refers to. The answers are earlier model-written accounts,
-not evidence: where the source evidence above differs, the evidence wins. Answer the new question; do not repeat the
-earlier answers."""
+# The answering agent's heading over the attached answers ([ap:ED8NGJ] Part C §2). oc_view_answer.prepare_answer finds
+# the thread by its first line and oc_view_research strips it from the gatherer's copy, both through this constant.
+THREAD_HEAD = """## Earlier questions about this program
+These earlier questions were asked about this program, by Dan or by its own agents, oldest first. Each is attached
+with its stored answer verbatim because that answer holds something the new question needs. An earlier answer is a
+record of what its agent found at the time it was written: carry forward what still holds, and where the source
+evidence above differs, the evidence wins. Answer the new question; do not repeat the earlier answers."""
 
 # What tool mode's gatherer is shown of the earlier questions: all of them on the bypass (elided_block), or the
-# ones the combiner did not attach (safety_net_lines). It attaches one with a manifest line `earlier N`.
-OFFER_HEAD = """## Earlier questions in Dan's thread: yours to choose
-Dan's most recent earlier questions about this program follow, oldest first and numbered, each with the time it was
-answered and its stored answer. Together they are too long for the follow-up combiner, so you choose: attach each one
-the new question follows up on, by the bar below, with one manifest line `earlier N` (N its number here), and the
-answering agent gets its whole answer; attach none when none fits. An answer over {chars:,} characters shows its first
-{head:,} and last {tail:,} characters around the path of its whole text: read that file when your choice turns on the
-middle. The answers are earlier model-written accounts, not evidence."""
+# ones the combiner did not attach (safety_net_lines). It attaches one with a manifest line `earlier N`, by the
+# gatherer's one-choice form of the bar (COMBINER_BAR). No head here may contain THREAD_HEAD's first line.
+OFFER_HEAD = """## Earlier questions: yours to choose
+The program's most recent earlier questions follow, oldest first and numbered, each with the time it was answered and
+its stored answer. Together they are too long for the question selector, so you choose: attach each one the new
+question needs, by the bar below, with one manifest line `earlier N` (N its number here), and the answering agent gets
+its whole answer; attach none when none fits. An answer over {chars:,} characters shows its first {head:,} and last
+{tail:,} characters around the path of its whole text: read that file when your choice turns on the middle. The
+answers are earlier model-written accounts, not evidence."""
 
-SAFETY_NET_HEAD = """## Earlier questions the combiner did not attach
-The follow-up combiner chose which of Dan's earlier questions about this program the new question follows up on; the
-ones it chose reach the answering agent whole. These are the others, one line each: its number, when it was answered,
-the question's first 200 characters, the answer's size and the path of its whole text. If what you read shows that
-the new question follows up on one of them after all, by the bar below, attach it with one manifest line `earlier N`,
-and the answering agent gets its whole answer."""
+SAFETY_NET_HEAD = """## Earlier questions the selector did not attach
+The question selector chose which of this program's earlier questions the new question needs; the ones it chose reach
+the answering agent whole. These are the others, one line each: its number, when it was answered, the question's first
+200 characters, the answer's size and the path of its whole text. If what you read shows that the new question needs
+one of them after all, by the bar below, attach it with one manifest line `earlier N`, and the answering agent gets its
+whole answer."""
 
 
 def _asked(at) -> str:
@@ -345,8 +342,8 @@ def _earlier_section(number, question, at, text, *, label="verbatim", author=Fal
             + "\nQuestion (JSON string): " + json.dumps(question, ensure_ascii=True) + f"\n\nAnswer ({label}):\n" + text)
 
 
-# Beside THREAD_HEAD when an attached question is a prompt author's (--prompt-author).
-THREAD_ASKERS = "Each was asked by Dan, unless it is marked as asked by the program's prompt author."
+# Beside THREAD_HEAD when an attached question is not Dan's (marked with who asked it).
+THREAD_ASKERS = "Each was asked by Dan unless it is marked with who asked it."
 
 
 # @beacon[
@@ -425,10 +422,10 @@ def safety_net_lines(rows) -> str:
 # The older questions (contract [ap:NO3P6I] §1.6): beyond the newest ten the combiner reads, up to OLDER_QUESTIONS of the
 # program's slim records, one line each, for the gatherer alone.
 OLDER_HEAD = """## Older questions about this program
-The program's older questions, beyond the newest ones the follow-up combiner reads, oldest first, one line each: its
+The program's older questions, beyond the newest ones the question selector reads, oldest first, one line each: its
 number, when it was answered, the question's first 200 characters, the answer's size, the path of its whole text and
-its permanent record. Open one when what you read shows it may bear on the new question; attach it, by the bar, with
-one manifest line `earlier N`, and the answering agent gets its whole answer."""
+its permanent record. Open one when what you read shows the new question may need it; attach it when it meets the bar,
+with one manifest line `earlier N`, and the answering agent gets its whole answer."""
 
 
 def older_lines(rows, *, bar=True) -> str:

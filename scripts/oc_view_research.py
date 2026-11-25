@@ -520,10 +520,10 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
                       "the FINALs first, then whole Conductor Reports, decisions and the Ledger for the journey around "
                       "them, and any leg Result that holds something material they leave out.")
     if earlier:
-        prompt.append(f"Dan's question follows up on earlier questions in a thread: {earlier_path} holds them with their "
-                      "answers, verbatim, oldest first (the writer receives it too). Read it first: it says what the new "
-                      "question refers to. Select for the new question read in that light; a follow-up often needs more "
-                      "depth on what an earlier answer only touched.")
+        prompt.append(f"Earlier questions about this program come with this one, because their answers hold something it "
+                      f"needs: {earlier_path} holds them with their answers, verbatim, oldest first (the writer receives "
+                      "it too). Read it first. Select for the new question read in that light; it often needs more depth "
+                      "on what an earlier answer only touched.")
     prompt += _finals_paragraphs(bundle)
     prompt.append(READ_EVERY_MESSAGE)
     prompt += _legs_paragraphs(bundle)
@@ -718,7 +718,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "‹handles›`, then every Q&A you used, each under `### Q&A · ‹agent id› (‹its row›) · ‹asked at›`: the "
         "question, then `oc.sh ask`'s output verbatim. "
         + ("An earlier question you attach takes one line `earlier N`, N its number in the list below this brief." if block
-           else "`earlier N` attaches an earlier question of Dan's thread; this question has none to offer."),
+           else "`earlier N` attaches an earlier question about this program; this question has none to offer."),
         f"**The budget, measured.** The answering agent's first message may not exceed about {ceiling:,} tokens (C); "
         + (f"without your hand-off it is about {packet_tokens:,}, so your hand-off has about {room:,} tokens (about "
            f"{int(room * CHARS_PER_TOKEN):,} characters at {CHARS_PER_TOKEN} characters a token). "
@@ -774,11 +774,14 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         parts.append("# The packet\nThe deterministic packet, whole: the same bytes as " + packet_path + ".\n\n"
                      + packet_text.strip("\n"))
     if picks or block:
-        earlier = ["# The earlier questions\nDan's question follows up on earlier questions in his thread: they say "
-                   "what the new question refers to, so read them first and gather for the new question read in that "
-                   "light; a follow-up often needs more depth on what an earlier answer only touched."]
+        earlier = ["# The earlier questions\nEarlier questions about this program, by Dan or by agents."
+                   + (" Those attached already hold something the new question needs: read them first, and gather for "
+                      "the new question read in that light; it often needs more depth on what an earlier answer only "
+                      "touched." if picks else "")
+                   + ((" The others below" if picks else " Those below") + " are yours to attach, by the bar, with one "
+                      "line `earlier N`, when what you read shows the new question needs one." if block else "")]
         if picks:
-            earlier.append("## Attached already\nThe follow-up combiner attached these, oldest first, each with its "
+            earlier.append("## Attached already\nThe question selector attached these, oldest first, each with its "
                            "stored answer verbatim; the answering agent gets them whole (no `earlier` line needed). The "
                            "answers are earlier model-written accounts, not evidence.\n\n" + picks.strip("\n"))
         if block:

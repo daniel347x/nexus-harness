@@ -282,7 +282,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     if CURRENT_HEAD in prompt:
         held.append("the newest Conductor messages in whole rounds")
     if THREAD_HEAD.splitlines()[0] in prompt:
-        held.append("the earlier questions this one follows up on, whole")
+        held.append("the earlier questions whose answers this one needs, whole")
     material = ("**Your material is already in this message**, below `# The material`: " + "; ".join(held)
                 + "; and Dan's question, last. You hold it: do not re-read it, and you need not read your socket, "
                 "which holds this brief.")

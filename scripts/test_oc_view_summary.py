@@ -268,6 +268,39 @@ def test_the_selector_s_rules_are_part_c_with_fix_b_and_the_reply_e3_tested():
     assert "select those too" not in S.COMBINER_RULES  # the chain sentence stays out, as E3 tested it
 
 
+def test_the_gatherer_s_bar_is_the_same_test_as_one_choice_built_from_the_selector_s_own_text():
+    """E3's build note 4: the gatherer acts with one manifest line `earlier N`, so it gets the test as one choice; the
+    two forms share their text, so they cannot drift."""
+    bar = S.COMBINER_BAR
+    assert bar.startswith("Attach every earlier question that the new question repeats or nearly repeats: the same thing "
+                          "asked again, perhaps in other words, at a later time or with a narrower aim; and every earlier "
+                          "question whose answer looked into what the new question asks, or part of it, and so holds "
+                          "something the new question needs: ")
+    for shared in (S._REPEATS, S._LOOKED_INTO, S._REFERENCES, S._MENTIONS):
+        assert shared in bar and shared in S.COMBINER_RULES
+    assert "`base`" not in bar and "Reply with" not in bar and "Dan" not in bar
+    assert bar.endswith("even when the new question seems to have learned that from it: the answering agent can find "
+                        "such a thing again on its own.")
+
+
+def test_the_headings_are_worded_for_any_asker_and_the_new_test():
+    assert S.THREAD_HEAD == (
+        "## Earlier questions about this program\n"
+        "These earlier questions were asked about this program, by Dan or by its own agents, oldest first. Each is attached\n"
+        "with its stored answer verbatim because that answer holds something the new question needs. An earlier answer is a\n"
+        "record of what its agent found at the time it was written: carry forward what still holds, and where the source\n"
+        "evidence above differs, the evidence wins. Answer the new question; do not repeat the earlier answers.")
+    heads = (S.OFFER_HEAD, S.SAFETY_NET_HEAD, S.OLDER_HEAD, S.THREAD_ASKERS)
+    for head in heads:
+        assert "Dan's" not in head and "follows up" not in head and "thread" not in head, head
+    for head in heads[:3]:  # prepare_answer and the gatherer's copy find the thread by THREAD_HEAD's first line
+        assert S.THREAD_HEAD.splitlines()[0] not in head and "`earlier N`" in head
+    offer, net, older = (" ".join(head.split()) for head in heads[:3])
+    assert "attach each one the new question needs, by the bar below" in offer
+    assert "the new question needs one of them after all, by the bar below" in net
+    assert "the new question may need it; attach it when it meets the bar" in older
+
+
 def test_the_selector_gets_its_two_choices_and_the_gatherer_its_bar():
     rows = [{"key": "k1", "hint": "How was it archived?", "at": 1.8e9, "entry": stored("x", 0, "A five-minute lag.")}]
     seen = {}
@@ -372,7 +405,7 @@ def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_
     _big, entries = three_big_answers()
     block = S.thread_block(entries, ["k1", "k2", "k3"])
     assert hashlib.sha256(json.dumps(block, sort_keys=True).encode("utf-8")).hexdigest() == \
-        "f41c48241febb5d9126d1e7ba70f6faaf70a93b38cf22e1045efb014cb7ed708"
+        "ed32c41608c1648adeae7ace1c84903f9c5439a1aab47870d008d6d5c440dd5f"  # B2's THREAD_HEAD (was f41c4824…)
 
 
 def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its_prompt_and_level():
@@ -426,7 +459,7 @@ def test_elided_block_shows_each_long_answer_s_head_and_tail_around_the_path_of_
     block = S.elided_block(rows)
     head = S.OFFER_HEAD.format(chars=4_000, head=2_500, tail=1_000)
     assert block.startswith(head + "\n\n" + S.COMBINER_BAR + "\n\n### Earlier question 1 · answered ")
-    assert "## Earlier questions in Dan's thread: yours to choose" in head and "`earlier N`" in head
+    assert head.startswith("## Earlier questions: yours to choose\n") and "`earlier N`" in head and "Dan" not in head
     assert "4,000" in head and "2,500" in head and "1,000" in head
     assert 'Question (JSON string): "First?"\n\nAnswer (verbatim):\n' + at_the_line + "\n\n### Earlier question 2" in block
     assert ('Question (JSON string): "Second?\\nTwo lines"\n\nAnswer (verbatim, its middle elided):\n' + "H" * 2_500

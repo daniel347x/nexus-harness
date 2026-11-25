@@ -714,14 +714,14 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         result = summary_result("skipped" if not failed or quota else "unavailable", model=model, effort=effort,
                                 error=(run.get("error") if failed else waiting))
     if (thread or {}).get("error"):
-        notes.append(f"The follow-up selector was unavailable ({thread['error']}); this question is answered on its own.")
+        notes.append(f"The question selector was unavailable ({thread['error']}); this question is answered on its own.")
     elif related and not own:
-        notes.append(f"This question follows up on {len(related)} earlier question(s), attached with their answers: "
+        notes.append(f"This question draws on {len(related)} earlier question(s), attached with their answers: "
                      + "; ".join(json.dumps(q[:120] + ("…" if len(q) > 120 else ""), ensure_ascii=False)
                                  for q in thread.get("questions") or []) + ".")
     elif tool and (thread or {}).get("bypass") and not own:
-        notes.append(f"Its {len(thread.get('offered') or [])} earlier questions are too long together for the follow-up "
-                     "combiner; the gatherer chooses which of them this question follows up on.")
+        notes.append(f"Its {len(thread.get('offered') or [])} earlier questions are too long together for the question "
+                     "selector; the gatherer chooses which of them this question needs.")
     if run and run.get("warning"):
         notes.append(run["warning"])
     if run and run.get("error"):
@@ -1728,8 +1728,9 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
                     "at": ((entries.get(key) or {}).get("account") or {}).get("at"),
                     "reason": "Dropped (oldest first) to fit the answering agent's ceiling"}
                    for key in (run.get("ceiling") or {}).get("earlierDropped") or []]
-        # The entry's thread: what was attached (related = the chosen keys, so the combiner's "it followed up on N"
-        # stays true), what was offered and who selected (§2.4); the offered answers' scratch paths die with the run.
+        # The entry's thread: what was attached (related = the chosen keys, so the combiner's "it was answered with N
+        # attached" stays true), what was offered and who selected (§2.4); the offered answers' scratch paths die with
+        # the run.
         record = {"attached": [], "dropped": [], "missing": [], **material["threadRecord"], "related": material["chosen"]}
         record["dropped"] = [*(record.get("dropped") or []), *dropped]
         if thread.get("offered"):
