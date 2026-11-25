@@ -1348,8 +1348,9 @@ def last_words(sid: str | None, budget: int = 1500) -> tuple[str | None, int | N
 # ]
 async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
     """Print each named result page's view (or, with --json, one object per page) → 0; 2 when no page reads."""
+    from datetime import datetime
     from oc_view_cache import effective_hint
-    from oc_view_find import page_facts, page_title, human_text, read_fork_dates
+    from oc_view_find import EASTERN, page_facts, page_title, human_text, read_fork_dates
     from oc_view_now import activity_text
     views = []
     async with Workflowy(lightweight=True) as wf:
@@ -1393,8 +1394,8 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
             lines.append(f"   ROUTE: {view['route']}")
         if not view.get("reported"):
             lines.append("   No report: the page holds only its stub, so the fork ended before writing one.")
-        lines.append("   Programs: " + ("" if view["programs"] else "none listed (a page from before the Programs "
-                                                                          "block, or no report)"))
+        lines.append("   Programs:" + ("" if view["programs"] else " none listed (a page from before the Programs "
+                                                                         "block, or no report)"))
         lines += [f"   - {line}" for line in view["programs"]]
         if view.get("human"):
             lines.append(f"🗣️ For the human {view['humanHandle']}:")
@@ -1403,7 +1404,8 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
             lines.append("🗣️ For the human: none written (a boom-only result, an older page, or no report)")
         words, at = last_words(fork)
         if words:
-            lines.append(f"Its last words ({fork}" + (f", {activity_text(at, at, compact=True)}" if at else "") + "):")
+            when = datetime.fromtimestamp(at / 1000, EASTERN).strftime("%Y-%m-%d %H:%M ET") if at else None
+            lines.append(f"Its last words ({fork}" + (f", {when}" if when else "") + "):")
             lines += _indent(words)
         else:
             lines.append("Its last words: its conversation is not readable here (trimmed or gone); the page is the record.")
