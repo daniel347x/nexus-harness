@@ -1235,7 +1235,10 @@ token naming a real node is primary; later resolving handles are supports. Unres
 used to select or demote a primary. A primary newly recognized after skipping a label is a terminal subtree keep
 and never an inner anchor that makes another primary connective: old terminal subtree keeps are not softened.
 For handle-first entries, an unmarked enclosing primary, program root or global/local Dock is connective;
-a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
+a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. A structured entry,
+`{primary: …, supports: […], subtree: […], label: …, note: …}`, reads as its primary, then its supports, then
+`subtree(<handle>)` for each subtree handle; its label and note are prose. The old reader saw no handle in it, so
+its primary is newly recognized: a terminal subtree keep. Hard keeps
 override connective occurrences. Beneath a non-Dock primary ancestor, the preview also requires the recheck's
 existing FINAL proof inside the candidate itself; another anchor elsewhere in the enclosing scope is not enough.
 Missing scopes report `active_scopes_missing` without refusing the run, and

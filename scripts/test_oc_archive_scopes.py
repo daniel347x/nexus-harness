@@ -231,3 +231,25 @@ def test_explicit_target_region_field_variants_not_version_or_prose():
                                  "target_version": "[ap:PROSE]", "region_note": "[ap:PROSE]", "what": "[ap:PROSE]"}])
     assert moved(output) == {"prose"}
     assert output["in_flight_rows"][0]["targets"] == ["target", "region"]
+
+
+def test_structured_scope_entry_keeps_its_open_unit_supports_and_subtrees():
+    """Conversation view's shape {primary, supports, subtree, label, note}: once read as no handle at all."""
+    rows = [node("unit"), node("impl", parent="unit", is_dock=True),
+            node("leg", parent="impl", note="## Result\ndone"), node("cont", parent="impl", note="## Result\ncontinues"),
+            node("unitfinal", parent="unit"), final("uf", "unitfinal"),
+            node("support", note="## Result\ndone"), node("supchild", parent="support", note="## Result\ndone"),
+            node("extra", note="## Result\ndone"), node("extrachild", parent="extra", note="## Result\ndone"),
+            node("cited", note="## Result\ndone")]
+    entry = {"primary": "[ap:UNIT]", "supports": ["[ap:SUPPORT]", "[ap:IMPL]"], "subtree": ["[ap:EXTRA]"],
+             "label": "U21 accepted PREFIX", "note": "Accepted frontier [ap:CITED] rev 1"}
+    output = plan(rows, active_scopes=[entry])
+    assert not any("no handle in entry" in w for w in output["warnings"])
+    assert output["scope_entries"][0]["terminal_primary_ids"] == ["unit"]
+    extents = {c["id"]: c["extent"] for c in output["scope_entries"][0]["classifications"]}
+    assert extents == {"unit": "subtree", "support": "connective", "impl": "subtree", "extra": "subtree"}
+    # The open unit stays whole, its FINAL-closed piece included; a support keeps only itself; prose is not mined.
+    assert moved(output) == {"supchild", "cited"}
+    assert {"leg", "cont", "unitfinal", "uf", "support", "extra", "extrachild"} <= set(kept(output))
+    plain = plan(rows, active_scopes=["[ap:UNIT] [ap:SUPPORT] [ap:IMPL] subtree([ap:EXTRA])"])
+    assert {"leg", "cont"} <= set(kept(plain))  # the string grammar it mirrors keeps the open legs too

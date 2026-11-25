@@ -177,11 +177,31 @@ class HandleIndex:
         return None
 
 
+STRUCTURED_SCOPE_KEYS = ("primary", "supports", "subtree")
+
+
+def structured_scope(value, known_cores=()):
+    """A structured `active_scopes` entry, written in the string grammar.
+
+    Conductors may list an open unit as `{primary: …, supports: […], subtree: […],
+    label: …, note: …}`. It reads as its primary, then its supports, then
+    `subtree(<handle>)` for each subtree handle; label and note are prose and never
+    mined. Any other value is returned unchanged. Only the scope readers call this:
+    `handle_tokens` stays as it was for every other field (close evidence included).
+    """
+    if not isinstance(value, dict) or not any(k in value for k in STRUCTURED_SCOPE_KEYS):
+        return value
+    parts = handle_tokens(value.get("primary"), known_cores) + handle_tokens(value.get("supports"), known_cores)
+    parts += [f"subtree({t})" for t in handle_tokens(value.get("subtree"), known_cores)]
+    parts += handle_tokens({k: v for k, v in value.items() if k not in STRUCTURED_SCOPE_KEYS}, known_cores)
+    return ", ".join(parts)
+
+
 # @beacon[
 #   id=oc-archive-cut@scope_entry_handles,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The planner and recheck's one scope-role owner: first real match is primary; unresolved diagnostics never select or demote; newly recognized primaries are terminal keeps and never inner anchors that soften an old terminal.,
+#   comment=The planner and recheck's one scope-role owner: first real match is primary; unresolved diagnostics never select or demote; newly recognized primaries are terminal keeps and never inner anchors that soften an old terminal. A structured {primary, supports, subtree} entry reads through structured_scope; its primary is newly recognized, so it is a terminal subtree keep.,
 # ]
 def scope_entry_handles(value, index):
     """Resolve scope roles monotonically, separate from lexical diagnostics.
@@ -191,16 +211,19 @@ def scope_entry_handles(value, index):
     its old primary; any newly recognized primary is a forced terminal subtree
     keep and cannot make another primary enclosing. Both readers consume these
     same terminal/anchor obligations. With no real match all role sets are empty.
+    A structured entry is read as `structured_scope` writes it; the old reader saw
+    no handle in it, so its primary is newly recognized and terminal.
     """
-    tokens = list(dict.fromkeys(handle_tokens(value, index.ap)))
+    text = structured_scope(value, index.ap)
+    tokens = list(dict.fromkeys(handle_tokens(text, index.ap)))
     matches = [index.candidates(token) for token in tokens]
     primary = next((ids for ids in matches if ids), [])
     legacy_tokens = handle_tokens(value, index.ap, include_diagnostics=False)
     legacy_primary = index.candidates(legacy_tokens[0]) if legacy_tokens else []
     terminal = set(primary) - set(legacy_primary)
     explicit = set()
-    if isinstance(value, str):
-        for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value):
+    if isinstance(text, str):
+        for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", text):
             for token in handle_tokens(wrapper[1], index.ap):
                 explicit.update(index.candidates(token))
     return {"raw": value, "primary_ids": primary,

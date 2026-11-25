@@ -24,7 +24,8 @@ import time
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
 from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, decode_record,
-                                  handle_tokens, inventory_row, parent_cycles, scope_entry_handles, subtree_ids, target_field)
+                                  handle_tokens, inventory_row, parent_cycles, scope_entry_handles, structured_scope,
+                                  subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
 from oc_archive_inventory import WORKING, is_working_notes
@@ -641,7 +642,7 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
         primaries = []
         for entry in entries or []:
             scope = scope_entry_handles(entry, index)
-            scope["ids"] = resolve_targets(entry, "active_scope")  # all diagnostics remain visible
+            scope["ids"] = resolve_targets(structured_scope(entry, index.ap), "active_scope")  # all diagnostics remain visible
             primaries.extend(scope["anchor_primary_ids"])
             scope_rows.append(scope)
         anchors = set(primaries) | set(finals)
@@ -1151,7 +1152,7 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
             for scope in entries or []:
                 roles = scope_entry_handles(scope, index)
                 primary = set(roles["primary_ids"])
-                scope_ids = targets(scope)
+                scope_ids = targets(structured_scope(scope, diagnostic_index.ap))
                 if scope_ids & ids:
                     return kept("active_scope")
                 explicit = set(roles["explicit_subtree_ids"])

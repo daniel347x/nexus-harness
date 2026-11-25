@@ -10,7 +10,7 @@ import oc_archive_cut as A
 import oc_archive_daily as D
 
 
-@pytest.mark.parametrize("change", ["keep", "scope", "in_flight", "already_moved", "resolved"])
+@pytest.mark.parametrize("change", ["keep", "scope", "structured_scope", "in_flight", "already_moved", "resolved"])
 def test_rechecks_each_move_new_keeps_writers_scopes_and_resume(change):
     root = {"uuid": "root", "name": "[ap:ROOT] Program"}
     parent = {"id": "parent", "name": "Session"}
@@ -34,6 +34,9 @@ def test_rechecks_each_move_new_keeps_writers_scopes_and_resume(change):
                 current_state = {**state, "keep_writable": {"written": 2, "nodes": ["[ap:TWO]"]}}
             elif change == "scope":
                 current_state = {**state, "active_scopes": "[ap:TWO]"}
+            elif change == "structured_scope":  # Conversation view's shape; its note's [ap:ONE] is prose
+                current_state = {**state, "active_scopes": [{"primary": "[ap:TWO]", "label": "U2 open",
+                                                              "note": "Accepted frontier [ap:ONE] rev 1"}]}
             elif change in ("in_flight", "resolved"):
                 current_state = {**state, "in_flight": [{"socket": "[ap:TWO]", "status": "partial" if change == "in_flight" else "resolved (accepted)"}]}
             elif change == "already_moved":
