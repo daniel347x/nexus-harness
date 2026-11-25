@@ -12,7 +12,7 @@ OpenCode tool spelling and the 20000-character fork bells (a native forklift wit
 
 Every test is inert: fakes for the server, the history, the fork/send/model calls and the bell registry.
 No live session, host, socket, Workflowy call, stdin or network. `oc_seat` is exercised only through its
-public helpers (`manager_fork_prompt`, `fork_doorbell`, `wait_any`, `forklift_wait`, `cmd_wait`).
+public helpers (`manager_fork_prompt`, `launch_doctrine`, `wait_any`, `fork_wait`, `cmd_wait`).
 """
 import json
 import sys
@@ -42,14 +42,12 @@ NOW_MS = 1_800_000_000_000
 MODEL = {"providerID": "openrouter", "id": "deepseek-v4.1-flash-1017", "variant": "high"}
 
 BELLS = {
-    "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
-    "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with your program's launch line if you launched one.",
-    "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message if you launched nothing or a full program; for a quick program it waits for that program's stop and rings once then, printing your final message with the program's.",
-    "auto": "It runs on in the Manager's background as its doorbell, and you choose when it rings (your RING line, below): when you finish, or once, when the quick program you launch stops, printing your final message with the program's. If you launch nothing or a full program, it rings when you finish.",
+    "auto": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with every launch line if you launched programs; for the one quick program you launch, your RING line (the launch doctrine) may make it ring once instead, when that program stops.",
+    "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with every launch line if you launched programs.",
+    "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message; if you launched exactly one quick program, it waits for that program's stop and rings once then, printing your final message with the program's.",
     "none": "It has returned, ringing nothing: the Manager reads your final message when it looks.",
     "foreground": "It has returned; the Manager rings its own doorbell on you.",
 }
-
 
 class Clock:
     """A monotonic clock whose sleep advances it, so the proof's polls are counted, never waited on."""
@@ -388,12 +386,26 @@ def native(tmp_path, monkeypatch):
     state.update(packet_kinds=[], packet_saves=[], packet_label="fixture · ok 1",
                  packet_text="===== FIXED READS · fake =====\nLeave the Agent and SendMessage tools unused"
                              "\n===== END OF FIXED READS =====")
-    packet = SimpleNamespace(text=state["packet_text"], label=state["packet_label"], save=state["packet_saves"].append)
+    packet = SimpleNamespace(text=state["packet_text"], parts={"always": state["packet_text"]},
+                             label=state["packet_label"])
+    pending = SimpleNamespace(until=0.0, result=lambda texts=None: pytest.fail("the starter waited for the gather"))
 
-    def begin(kind):
-        state["packet_kinds"].append(kind)
-        return SimpleNamespace(result=lambda: packet)
+    def begin(groups=forks.oc_fork_packet.GROUPS, **kw):
+        state["packet_kinds"].append(groups)
+        return pending
+
+    def gather(groups=forks.oc_fork_packet.GROUPS, **kw):
+        assert groups == "always"
+        return packet
+
+    def save_when_ready(got, fork_id, texts=None):
+        assert got is pending
+        state["packet_saves"].append(fork_id)
+        state.setdefault("packet_texts", []).append(texts)
+        return None
     monkeypatch.setattr(forks.oc_fork_packet, "begin", begin)
+    monkeypatch.setattr(forks.oc_fork_packet, "gather", gather)
+    monkeypatch.setattr(forks.oc_fork_packet, "save_when_ready", save_when_ready)
     api = Api(state)
     monkeypatch.setenv("OC_MANAGER_FORK_DIR", str(tmp_path / "manager-forks"))
     monkeypatch.setattr(oc_seat, "_SESSION_OVERRIDE", "227")
@@ -465,10 +477,12 @@ def expected_metadata(**over):
 def test_start_forks_before_the_exact_next_message_with_native_metadata(native, capsys):
     fork = start(native)
     meta = expected_metadata()
-    assert fork == oc_seat.ManagerFork(NEW, CALL, True)
+    assert fork == oc_seat.ManagerFork(NEW, CALL, True, None)
     assert native["forks"] == [{"source": ME, "title": f"Manager-Session-227 ▸ ⚡ quick fork worker · {TITLE}",
                                 "metadata": meta, "before": NEXT}]
     assert native["events"] == ["fork", "send", "patch"]        # the boundary is proved before anything is written
+    assert native["packet_texts"] == [{forks.oc_fork_packet.LAUNCH_DOCTRINE: oc_seat.launch_doctrine(
+        sid=NEW, session="227", title=TITLE, forklift=False, bell="auto", runtime="opencode")}]
     assert native["models"] == []                               # a native fork copies the Manager's model: no switch
     assert native["session"]["model"] == MODEL                  # the Manager itself is never switched
     assert native["sends"][0]["sid"] == NEW
@@ -484,7 +498,7 @@ def test_start_forks_before_the_exact_next_message_with_native_metadata(native, 
     assert f"   first message {FIRST} · context 200,000/1,000,000 · boundary before {NEXT}" in out
 
 
-def test_the_native_packet_starts_before_proof_and_is_appended_verbatim_after_foreground(native, monkeypatch):
+def test_the_native_gather_starts_before_proof_and_the_first_message_never_waits_for_it(native, monkeypatch):
     check, proof = oc_running.is_manager_session, forks.call_proof
     native["proof"] = (ENTRY, CALL, False, ENTRY)
 
@@ -494,20 +508,18 @@ def test_the_native_packet_starts_before_proof_and_is_appended_verbatim_after_fo
             return fn(*args, **kwargs)
         return call
 
-    def begin(kind):
-        assert kind == "forklift"
-        packet = SimpleNamespace(text=native["packet_text"], label=native["packet_label"],
-                                 save=watch("save", native["packet_saves"].append))
-        return SimpleNamespace(result=watch("join", lambda: packet))
-
+    packet = forks.oc_fork_packet
     monkeypatch.setattr(oc_running, "is_manager_session", watch("Manager check", check))
-    monkeypatch.setattr(forks.oc_fork_packet, "begin", watch("begin", begin))
+    monkeypatch.setattr(packet, "begin", watch("begin", packet.begin))
+    monkeypatch.setattr(packet, "gather", watch("always", packet.gather))
+    monkeypatch.setattr(packet, "save_when_ready", watch("save when ready", packet.save_when_ready))
     monkeypatch.setattr(forks, "call_proof", watch("proof", proof))
     start(native, forklift=True)
-    assert native["events"] == ["Manager check", "begin", "proof", "fork", "join", "save", "send", "patch"]
+    assert native["events"] == ["Manager check", "begin", "proof", "fork", "save when ready", "always", "send", "patch"]
     assert native["packet_saves"] == [NEW]
-    assert native["sends"][0]["prompt"].endswith(
-        "the creating call is identified above.\n\n" + native["packet_text"])
+    prompt = native["sends"][0]["prompt"]
+    assert ("the creating call is identified above.\n\n" + native["packet_text"] + "\n\n===== HELD-BACK READS") in prompt
+    assert prompt.endswith("===== END OF HELD-BACK READS =====")
 
 
 @pytest.mark.parametrize("forklift", [False, True])
@@ -587,12 +599,12 @@ def test_a_variant_switches_only_the_forks_own_launch_level(native):
 def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys):
     fork = start(native, forklift=True)
     meta = expected_metadata(forklift=True)
-    assert fork == oc_seat.ManagerFork(NEW, CALL, True)
+    assert fork == oc_seat.ManagerFork(NEW, CALL, True, None)
     assert native["forks"][0]["metadata"] == meta
     assert native["forks"][0]["title"] == f"Manager-Session-227 ▸ 🚜 forklift · {TITLE}"
     assert BELLS["auto"] in native["sends"][0]["prompt"]
-    assert "You are now the Manager's FORKLIFT" in native["sends"][0]["prompt"]
-    for words in (f"`🚜 Forklift · {TITLE}` (`ap_id: auto`)", "whatever your route",      # the same receipt as on Claude
+    assert "The call carries `--forklift`" in native["sends"][0]["prompt"]
+    for words in (f"`🚜 Forklift · {TITLE}`, `ap_id: auto`", f"forklift of Manager-Session-227 ({ME})",  # as on Claude
                   'oc.sh seat report --receipt "[ap:RECEIPT]"', "the receipt's AP-ID first, then the report "
                   "starting with ROUTE", "`verb: point.capture`, with `ap_id: auto`"):
         assert words in native["sends"][0]["prompt"], words
@@ -600,7 +612,8 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
 
 
 @pytest.mark.parametrize("forklift,background,doorbell,bell", [
-    (False, True, None, "done"), (False, True, "none", "none"), (False, False, None, "foreground"),
+    (False, True, None, "auto"), (False, True, "launch", "launch"), (False, True, "none", "none"),
+    (False, False, None, "foreground"),
     (True, True, None, "auto"), (True, True, "launch", "launch"), (True, True, "program", "program"),
     (True, True, "none", "none"),
     (True, False, None, "foreground")])
@@ -805,7 +818,7 @@ def test_twelve_live_forks_stop_the_thirteenth_and_eleven_let_it_through(native,
 # ------------------------------------------------------------------------------------ the shared note, natively spelled
 
 
-def note(*, forklift=False, bell="done", runtime="opencode"):
+def note(*, forklift=False, bell="auto", runtime="opencode"):
     return oc_seat.manager_fork_prompt(sid=NEW, manager=ME, session="227", model="openrouter/deepseek-v4.1-flash-1017#high",
                                        effort="high", cwd="/mnt/e/repo", title="X", tool_use_id=CALL,
                                        forklift=forklift, bell=bell, runtime=runtime)
@@ -827,41 +840,38 @@ def test_the_native_note_names_the_actual_opencode_tools_and_not_the_claude_ones
                   "(Bash `timeout` 300000)"):
         assert words not in text, words
     assert "context_status` measures you" in text            # the native occupancy tool is real, not the Claude one
-    if forklift:
-        assert "(the `shell` tool, `timeout: 300000`; --row is the job's codebook row" in text
-        assert "write its job file and launch it in one `shell` call" in text
-        assert "Bash `timeout`" not in text
-        assert "one `workflowy_node` (`verb: edit`) search/replace" in text
+    doctrine = oc_seat.launch_doctrine(sid=NEW, session="227", title="X", forklift=forklift, bell="auto",
+                                       runtime="opencode")
+    assert "(the `shell` tool, `timeout: 300000`; --row is the job's codebook row" in doctrine
+    assert "write its job file and launch it in one `shell` call" in doctrine
+    assert "Bash `timeout`" not in doctrine and "Bash call" not in doctrine
+    assert "one `workflowy_node` (`verb: edit`) search/replace" in doctrine
     assert text.endswith("never a native subagent for program work.")
 
 
 @pytest.mark.parametrize("forklift", [False, True])
 def test_the_native_note_keeps_every_duty_of_the_shared_doctrine(forklift):
     text = note(forklift=forklift)
+    doctrine = oc_seat.launch_doctrine(sid=NEW, session="227", title="X", forklift=forklift, bell="auto",
+                                       runtime="opencode")
     for words in ("You are a FORK (session ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9) of ses_7c1f0e2a9b3d4e5f6001122334455aab",
                   "Never run it, or any `--fork-self`, again", "There is no socket and no job note",
-                  "if that call was one of several made together, yours is the one titled \"X\"" if forklift else
                   "if that call was one of several made together, yours is the part titled \"X\", and only that",
-                  f"Never pass {ME} to any script.",
-                  "start quick helpers with `oc.sh seat quick … --parent-seat"):
+                  f"Never pass {ME} to any script.", "start quick helpers with `oc.sh seat quick … --parent-seat",
+                  "write your result, and any PARTIAL, to a local Anchor Point",
+                  "you do not talk to Dan, create no session Dock or sub-session, edit no Residue, Board or "
+                  ".oc_config.json, and curate and hand off nothing",
+                  "Beyond that request you steer, wait on, seal, resume, cancel or restart nothing",
+                  "A program you chose is offered it, and may decline", "**What this fork may turn into.**",
+                  "Leave the `subagent` tool unused (never for program work)"):
         assert words in text, words
-    if forklift:
-        for words in ("you are the Manager for this one job", "only local Anchor Points in this session's Dock",
-                      "Created by forklift \"X\" (ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9).",
-                      "Edit no other existing Anchor Point", "its one Board-row insert",
-                      "the clause's one recorded relay", "wait on, steer and ring nothing",
-                      "launch exactly that program, once, in the foreground",
-                      "Skip QUICK PROGRAM's background launch and its doorbell step",
-                      "You do not talk to Dan, curate, or create a session Dock or sub-session."):
-            assert words in text, words
-    else:
-        for words in ("write your result, and any PARTIAL, to a local Anchor Point",
-                      "you do not talk to Dan, create no session Dock or sub-session, edit no Residue, Board or "
-                      ".oc_config.json, curate and hand off nothing, launch no program",
-                      "steer, wait on, seal, resume, cancel or restart nothing the request does not name",
-                      "Leave the `subagent` tool unused (never for program work)"):
-            assert words in text, words
-    assert "You are no longer the Manager" not in text
+    for words in ("You are the Manager for each program you launch", "only local Anchor Points in this session's Dock",
+                  f"Created by {'forklift' if forklift else 'quick fork worker'} \"X\" (ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9).",
+                  "Edit no other existing Anchor Point", "its one Board-row insert",
+                  "Launch each program once, in the foreground",
+                  "Skip QUICK PROGRAM's background launch and its doorbell step"):
+        assert words in doctrine, words
+    assert "launch no program" not in text and "You are no longer the Manager" not in text
 
 
 @pytest.mark.parametrize("bell", list(BELLS))
@@ -878,9 +888,9 @@ def test_the_default_claude_note_is_not_touched_by_the_native_spelling():
     assert "the Claude Manager conversation" in text and "role worker, Claude Code" in text
     assert "Leave the Agent and SendMessage tools unused" in text
     assert "Use the tools you actually have" not in text and "`workflowy_anchor`" not in text
-    forklift = note(runtime="claude", forklift=True)
-    assert "(Bash `timeout` 300000; --row is the job's codebook row" in forklift
-    assert "the `shell` tool" not in forklift
+    doctrine = oc_seat.launch_doctrine(sid=NEW, session="227", title="X", forklift=True, bell="auto")
+    assert "(Bash `timeout` 300000; --row is the job's codebook row" in doctrine
+    assert "the `shell` tool" not in doctrine
 
 
 def test_the_native_start_receives_the_cli_modules_own_session_stamp(monkeypatch):
@@ -897,7 +907,11 @@ def test_seat_quick_reaches_the_native_leg_without_a_claude_host(monkeypatch):
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_quick_caller")
     monkeypatch.setattr(oc_seat, "manager_session", lambda: "219")
     monkeypatch.setattr(forks, "start", lambda **kw: (seen.append(kw), oc_seat.ManagerFork(NEW, CALL, True))[1])
-    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: pytest.fail("the native call read a Claude host"))
+
+    def no_host(*a, **k):   # the bell's launch lookup tries the host once and needs none
+        raise oc_backend.SeatError("❌ no usable Claude host", oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_claude, "connect", no_host)
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (None, None))
     def done(*args, result_text=None, **kwargs):
         if result_text is not None:
@@ -939,8 +953,9 @@ class FakeBell:
 
 
 @pytest.mark.parametrize("code", [2, 5])
-def test_a_native_quick_forks_doorbell_waits_with_the_full_20000_tail(monkeypatch, capsys, code):
+def test_a_native_forks_doorbell_waits_with_the_full_20000_tail(monkeypatch, capsys, code):
     waits, log = [], []
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda fork: ([], None))
 
     def wait(sid, max_s, superseded=None, tail=None, result_text=None):
         waits.append((sid, max_s, superseded, tail))
@@ -949,12 +964,12 @@ def test_a_native_quick_forks_doorbell_waits_with_the_full_20000_tail(monkeypatc
     monkeypatch.setattr(oc_doorbell, "arm", lambda target, caller, **k: (log.append(("arm", target)),
                                                                         FakeBell(log, target))[1])
     caller = oc_doorbell.Caller(ME, "opencode", 1.0, "Manager-Session-227")
-    assert oc_seat.fork_doorbell(NEW, max_s=60, caller=caller) == code
+    assert oc_seat.fork_wait(NEW, doorbell=None, max_s=60, caller=caller) == code
     assert [(w[0], w[1], w[3]) for w in waits] == [(NEW, 60, 20000)] and callable(waits[0][2])
     assert log == [("arm", NEW), ("disarm", NEW)]
     out = capsys.readouterr().out
     assert f"🛎️ No doorbell: nothing will wake you when {NEW} stops" in out
-    assert f"oc_seat.sh wait {NEW} --max 60 --tail 20000`" in out
+    assert f"oc_seat.sh wait --fork {NEW} --max 60`" in out
 
 
 def test_wait_any_passes_an_explicit_tail_to_the_native_waiter_and_keeps_the_ordinary_default(monkeypatch):
@@ -976,7 +991,7 @@ def test_wait_cli_passes_the_tail_and_a_native_forklifts_own_id(monkeypatch, cap
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (None, None))
     monkeypatch.setattr(oc_seat, "do_wait", lambda sid, max_s, superseded=None, tail=1500:
                         (waits.append((sid, max_s, tail)), 0)[1])
-    monkeypatch.setattr(oc_seat, "forklift_wait", lambda fork, **kw: (forklifts.append((fork, kw)), 2)[1])
+    monkeypatch.setattr(oc_seat, "fork_wait", lambda fork, **kw: (forklifts.append((fork, kw)), 2)[1])
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "wait", NEW, "--tail", "20000"])
     assert oc_seat.main() == 0
     assert waits == [(NEW, 540, 20000)]
@@ -987,7 +1002,7 @@ def test_wait_cli_passes_the_tail_and_a_native_forklifts_own_id(monkeypatch, cap
 
 
 def rearm(doorbell):
-    return (f"oc_seat.sh wait --forklift {NEW}" + (f" --doorbell {doorbell}" if doorbell in ("launch", "program") else "")
+    return (f"oc_seat.sh wait --fork {NEW}" + (f" --doorbell {doorbell}" if doorbell in ("launch", "program") else "")
             + " --max 60")
 
 
@@ -997,7 +1012,7 @@ def test_a_native_forklift_is_rearmed_with_its_own_id_and_bell(monkeypatch, caps
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
     monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None, result_text=None:
                         (waits.append((sid, max_s, tail)), 2)[1])
-    assert oc_seat.forklift_wait(NEW, doorbell=doorbell, max_s=60, caller=None) == 2
+    assert oc_seat.fork_wait(NEW, doorbell=doorbell, max_s=60, caller=None) == 2
     assert waits == [(NEW, 60, 20000)]
     out = capsys.readouterr().out
     assert f"{rearm(doorbell)}`" in out and "not the plain wait above" in out and "🛎️ No doorbell" in out
@@ -1013,27 +1028,32 @@ def test_a_native_forklift_finds_its_opencode_conductor_with_the_claude_host_dow
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [{"id": "msg_ignition"}])
     waits = []
     monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None, result_text=None:
-                        (waits.append((sid, max_s, tail)), 0)[1])
-    assert oc_seat.forklift_wait(NEW, doorbell="program", max_s=61, caller=None) == 0
+                        (waits.append((sid, max_s, tail)), result_text is not None and result_text.append(
+                            "[ap:RESULT] Launched.\nROUTE: PROCEED"), 0)[2])
+    assert oc_seat.fork_wait(NEW, doorbell="program", max_s=61, caller=None) == 0
     assert [w[0] for w in waits] == [NEW, COND] and waits[1][2] == 20000
     out = capsys.readouterr().out
     assert "🚀 launched: ses_11aa22bb33cc44dd55ee66ff77008899 · [ap:ROOT] · quick" in out
     assert "Claude host could not be read" not in out
-    assert "Claude host unavailable:" in out and "a second, Claude Conductor is not ruled out" in out
+    assert "Claude host unavailable:" in out and "could not check every runtime for programs this fork launched" in out
 
 
-def test_a_native_forklift_that_launched_nothing_is_4_without_reading_the_host(monkeypatch, capsys):
+def test_a_native_fork_that_launched_nothing_is_clean_with_the_claude_host_down(monkeypatch, capsys):
     def down(*a, **k):
         raise oc_backend.SeatError("❌ Claude host unavailable: no socket", oc_backend.EXIT_NO_HOST)
     monkeypatch.setattr(oc_claude, "connect", down)
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
-    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **k: 0)
-    assert oc_seat.forklift_wait(NEW, doorbell=None, max_s=60, caller=None) == oc_backend.EXIT_ATTENTION
+
+    def wait(sid, max_s, superseded=None, tail=None, result_text=None):
+        result_text.append("[ap:RESULT] Done.\nROUTE: PROCEED")
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    code = oc_seat.fork_wait(NEW, doorbell=None, max_s=60, caller=None)
+    assert code == 0 and code.headline == "🍴 fork done: [ap:RESULT] Done."
     out = capsys.readouterr().out
-    # The lookup must not raise (the native id tolerates a missing Claude host); the exit-4 line names the outcome.
-    assert f"🚜 forklift {NEW} ended" in out and "its final message above says why, its receipt's AP-ID first" in out
-    assert "could not check the Claude host" in out and "could not check OpenCode" not in out
-    assert "Traceback" not in out
+    # The lookup must not raise (the native id tolerates a missing Claude host); the gap is one line.
+    assert "could not check every runtime for programs this fork launched (Claude host unavailable:" in out
+    assert "needs attention" not in out and "Traceback" not in out
 
 
 def test_an_unavailable_claude_host_still_fails_a_claude_forklifts_lookup(monkeypatch):

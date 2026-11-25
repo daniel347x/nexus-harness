@@ -1,8 +1,9 @@
-"""A socketless forklift's doorbell, offline (UnitSpec [ap:MAUHDF] P6 with CF-02 and CF-10): `forklift_wait` (the one call's, and
-`oc_seat wait --forklift cc-…`) over a fake host, a fake OpenCode, a scripted wait and a fake doorbell registry. Phase 1
-watches the fork; the Conductor is found once, only by its `launched_by` label, and counts once it was ignited; phase 2
-watches that one Conductor under its own Bell only with --doorbell program; default is launch. Whole final messages,
-lookup-time handover and the remaining phase-2 budget. No registry is ever read. No host, no network."""
+"""Every Manager fork's one doorbell, offline (UnitSpec [ap:MAUHDF] P6 with CF-02 and CF-10, contract [ap:NO3P6I]
+§2.7): `fork_wait` (the one call's, and `oc_seat wait --fork cc-…`, alias --forklift) over a fake host, a fake OpenCode,
+a scripted wait and a fake doorbell registry. Phase 1 watches the fork; its Conductors are found once, only by their
+`launched_by` label, and count once ignited: none rings now, cleanly; one quick program by its doorbell (phase 2
+watches it under its own Bell with --doorbell program); two or more ring once with every launch line. Whole final
+messages, lookup-time handover and the remaining phase-2 budget. No registry is ever read. No host, no network."""
 import json
 import sys
 import time
@@ -135,7 +136,7 @@ def run(world, monkeypatch, codes, *, doorbell=None, max_s=3000, caller=CALLER, 
         clock=time.monotonic):
     waits = Waits(codes, world["registry"], final=final)
     monkeypatch.setattr(oc_seat, "wait_any", waits)
-    code = oc_seat.forklift_wait(FORK, doorbell=doorbell, max_s=max_s, caller=caller, sleep=sleep, clock=clock)
+    code = oc_seat.fork_wait(FORK, doorbell=doorbell, max_s=max_s, caller=caller, sleep=sleep, clock=clock)
     return code, waits
 
 
@@ -170,7 +171,7 @@ def steered(monkeypatch, route, result, *, wake_error=None):
     monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
     monkeypatch.setattr(oc_seat, "_wake_inbox_tick", wake)
     monkeypatch.setattr(oc_seat, "wait_any", wait)
-    return oc_seat.forklift_wait(FORK, doorbell="launch", max_s=60, caller=CALLER), filed, wakes
+    return oc_seat.fork_wait(FORK, doorbell="launch", max_s=60, caller=CALLER), filed, wakes
 
 
 def test_a_pending_steer_is_held_for_the_batch_and_the_inbox_is_woken_to_arm_its_own_tick(world, monkeypatch, capsys):
@@ -230,14 +231,19 @@ def test_the_inbox_wake_is_this_managers_word_to_the_inbox(monkeypatch):
         oc_seat._wake_inbox_tick("📥8")
 
 
-def test_a_forklift_that_ends_without_a_conductor_is_4(world, monkeypatch, capsys):
-    code, waits = run(world, monkeypatch, {FORK: 0})
-    assert code == oc_backend.EXIT_ATTENTION and [w[0] for w in waits.calls] == [FORK]
-    out = capsys.readouterr().out
-    assert (f"🚜 forklift {FORK} ended without a running Conductor: its final message above says why, its receipt's "
-            "AP-ID first") in out
-    assert "read [ap:" not in out              # the receipt surfaces as a fork's result does: first in the final message
-    assert world["registry"].log == [("arm", FORK), ("disarm", FORK)]
+def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch, capsys):
+    """[ap:872WY3] §1 item 7: "ended, no launched Conductor, route PROCEED" was needs attention; it is a clean
+    outcome, whichever doorbell the call carries."""
+    for doorbell in (None, "launch", "program"):
+        code, waits = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell)
+        assert code == 0 and code.headline == "🍴 fork done: [ap:RECEIPT] A completed forklift report."
+        assert [w[0] for w in waits.calls] == [FORK]
+        out = capsys.readouterr().out
+        assert "needs attention" not in out and "read [ap:" not in out
+        assert world["registry"].log[-2:] == [("arm", FORK), ("disarm", FORK)]
+    final = "[ap:RECEIPT] Report.\nROUTE: PROCEED\nWorker: cc-x · forklift of Manager-Session-219 (cc-m)\n"
+    code, _ = run(world, monkeypatch, {FORK: 0}, final=final)
+    assert code == 0 and code.headline.startswith("🚜 forklift done: ")   # the hint keeps its word
 
 
 @pytest.mark.parametrize("route,words", [("STEERED → [ap:OTHER] (absorbed)", "steered"),
@@ -250,27 +256,28 @@ def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatc
         print("Native wait details.")
         return 0
     monkeypatch.setattr(oc_seat, "wait_any", wait)
-    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *_: pytest.fail("a reported route needs no launch lookup"))
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *_: ([], None))
     code = oc_doorbell.manager_notice(
-        lambda: oc_seat.forklift_wait(fork, doorbell="program", max_s=60, caller=CALLER),
+        lambda: oc_seat.fork_wait(fork, doorbell="program", max_s=60, caller=CALLER),
         manager=True, target=fork)
     out = capsys.readouterr().out
-    assert code == 0 and out.startswith(f"🚜 forklift {words}:")
+    assert code == 0 and out.startswith(f"🍴 fork {words}:")
     assert "[ap:RECEIPT]" in out and "failed" not in out and "failure" not in out
     assert "needs attention" not in out and "Native wait details." in out
     assert not world["registry"].armed
 
 
-@pytest.mark.parametrize("text,code", [("", 0), ("Created by forklift.", 0),
-                                      ("ROUTE: STEERED → [ap:OTHER]", 0),
-                                      ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 4),
-                                      ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 5)])
-def test_missing_or_failed_reports_never_become_successful_routes(world, monkeypatch, text, code):
+@pytest.mark.parametrize("text,code,expected", [("", 0, 4), ("  \n", 0, 4), ("Created by forklift.", 0, 0),
+                                               ("ROUTE: STEERED → [ap:OTHER]", 0, 0),
+                                               ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 4, 4),
+                                               ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 5, 5)])
+def test_no_final_result_or_a_failed_wait_needs_attention_and_any_final_result_is_clean(
+        world, monkeypatch, text, code, expected):
     def wait(*args, result_text=None, **kwargs):
         result_text.append(text)
         return code
     monkeypatch.setattr(oc_seat, "wait_any", wait)
-    assert oc_seat.forklift_wait(FORK, doorbell="program", max_s=0, caller=CALLER) == (5 if code == 5 else 4)
+    assert oc_seat.fork_wait(FORK, doorbell="program", max_s=0, caller=CALLER) == expected
 
 
 def test_a_quick_conductor_moves_the_bell_to_it_and_rings_when_it_stops(world, monkeypatch, capsys):
@@ -316,18 +323,30 @@ def test_a_quick_programs_default_doorbell_rings_at_its_launch_when_the_forklift
     assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out
 
 
-def test_two_conductors_are_4_and_one_claude_plus_one_sol_counts_as_two(world, monkeypatch, capsys):
-    add(world, conductor(10), conductor(11))
-    assert run(world, monkeypatch, {FORK: 0})[0] == oc_backend.EXIT_ATTENTION
-    assert "launched 2 Conductors, not one" in capsys.readouterr().out
+@pytest.mark.parametrize("doorbell", [None, "program"])
+def test_two_programs_ring_once_now_with_every_launch_line_and_one_claude_plus_one_sol_counts_as_two(
+        world, monkeypatch, capsys, doorbell):
+    (a, sa), (b, sb) = conductor(10), conductor(11, quick=False)
+    add(world, (a, sa), (b, sb))
+    final = "[ap:RECEIPT] Report.\nROUTE: PROCEED\nRING: AT END · routine\n"
+    code, waits = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell, final=final)
+    assert code == 0 and [w[0] for w in waits.calls] == [FORK]             # no AT END wait follows several
+    assert code.headline == (f"🚜 forklift launched 2 programs: [ap:ROOT10] · {a['execution_id']}; "
+                             f"[ap:ROOT11] · {b['execution_id']}")
+    out = capsys.readouterr().out
+    assert f"🚀 launched: {a['execution_id']} · [ap:ROOT10] · quick\n" in out
+    assert f"🚀 launched: {b['execution_id']} · [ap:ROOT11] · full\n" in out
+    assert f"🛎️ No doorbell: nothing will wake you when {a['execution_id']} stops" in out   # the unwatched quick one
+    assert f"nothing will wake you when {b['execution_id']} stops" not in out
     world["host"] = Host()
     add(world, conductor(12))
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: world["host"])
     world["sessions"] = [{"id": "ses_sol1", "metadata": {"kind": "conductor", "launched_by": FORK,
                                                          "program": "[ap:ROOT99]", "quick_program": True}}]
     world["messages"] = {"ses_sol1": [{"type": "user", "text": "ignition"}]}
-    assert run(world, monkeypatch, {FORK: 0})[0] == oc_backend.EXIT_ATTENTION      # CF-10
-    assert "launched 2 Conductors, not one" in capsys.readouterr().out
+    code, _ = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell)       # CF-10
+    assert code == 0 and code.headline.startswith("🚜 forklift launched 2 programs: [ap:ROOT12]")
+    assert "🚀 launched: ses_sol1 · [ap:ROOT99] · quick" in capsys.readouterr().out
 
 
 def test_a_sol_conductor_is_found_by_its_opencode_metadata(world, monkeypatch, capsys):
@@ -341,24 +360,33 @@ def test_a_sol_conductor_is_found_by_its_opencode_metadata(world, monkeypatch, c
     assert "🚀 launched: ses_sol1 · [ap:ROOT99] · quick" in capsys.readouterr().out
 
 
-def test_an_unreadable_opencode_with_no_host_match_is_4(world, monkeypatch, capsys):
+def test_an_unreadable_runtime_rings_now_cleanly_and_says_so(world, monkeypatch, capsys):
+    """Its report's Programs: lines (seat report requires them) name what it created; the lookup gap is said."""
     def down():
         raise ConnectionRefusedError("connection refused")
     monkeypatch.setattr(oc_seat, "oc_sessions", down)
-    assert run(world, monkeypatch, {FORK: 0})[0] == oc_backend.EXIT_ATTENTION
+    code, _ = run(world, monkeypatch, {FORK: 0})
+    assert code == 0 and code.headline.startswith("🍴 fork done: ")
     out = capsys.readouterr().out
-    assert "could not check OpenCode for a Sol Conductor (connection refused): its final message above says why" in out
+    assert ("⚠️ could not check every runtime for programs this fork launched (connection refused): its `Programs:` "
+            "lines above name what it created") in out
     assert "read [ap:" not in out
     add(world, conductor(13))                                  # a host match still launches; the gap is said
     row = world["host"].rows[0]
     code, waits = run(world, monkeypatch, {FORK: 0, row["execution_id"]: 0})
-    assert code == 0 and "a second, Sol Conductor is not ruled out" in capsys.readouterr().out
+    assert code == 0 and "could not check every runtime" in capsys.readouterr().out
+
+    def host_down(*a, **k):
+        raise oc_backend.SeatError("❌ no usable Claude host", oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_claude, "connect", host_down)
+    code, _ = run(world, monkeypatch, {FORK: 0})
+    assert code == 0 and "(❌ no usable Claude host)" in capsys.readouterr().out
 
 
 def test_max_in_either_phase_is_2_with_the_exact_re_arm(world, monkeypatch, capsys):
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="launch")
     assert code == 2
-    assert f"oc_seat.sh wait --forklift {FORK} --doorbell launch --max 60`" in capsys.readouterr().out
+    assert f"oc_seat.sh wait --fork {FORK} --doorbell launch --max 60`" in capsys.readouterr().out
     row, st = conductor(14)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -370,7 +398,7 @@ def test_max_in_either_phase_is_2_with_the_exact_re_arm(world, monkeypatch, caps
         assert "📌" not in out and world["reads"] == []                      # still running: no result line
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="program")
     assert code == 2
-    assert f"oc_seat.sh wait --forklift {FORK} --doorbell program --max 60`" in capsys.readouterr().out
+    assert f"oc_seat.sh wait --fork {FORK} --doorbell program --max 60`" in capsys.readouterr().out
 
 
 def test_a_forklift_still_running_after_its_launch_names_its_program(world, monkeypatch, capsys):
@@ -381,15 +409,15 @@ def test_a_forklift_still_running_after_its_launch_names_its_program(world, monk
     for code in (2, 5):
         assert run(world, monkeypatch, {FORK: code}, max_s=60)[0] == code
         out = capsys.readouterr().out
-        assert f"oc_seat.sh wait --forklift {FORK} --max 60`" in out
-        assert f"its program is already running: {cid} · [ap:ROOT15] · quick; its own re-arm: " \
+        assert f"oc_seat.sh wait --fork {FORK} --max 60`" in out
+        assert f"a program it launched is already running: {cid} · [ap:ROOT15] · quick; its own re-arm: " \
                f"`oc.sh seat wait {cid} --max 60 --tail 20000`" in out
 
 
 def test_superseded_is_9_and_unknown_is_5(world, monkeypatch, capsys):
     world["registry"].handed.add(FORK)
     assert run(world, monkeypatch, {FORK: 0})[0] == oc_backend.EXIT_HANDED_OVER
-    assert "--forklift" not in capsys.readouterr().out                   # no re-arm after a handover
+    assert "--fork " not in capsys.readouterr().out                      # no re-arm after a handover
     world["registry"] = Registry(refuse={FORK})
     code, waits = run(world, monkeypatch, {FORK: 0})
     assert code == oc_backend.EXIT_HANDED_OVER and waits.calls == []    # refused at the arm: nothing waited
@@ -443,19 +471,20 @@ def test_a_caller_that_is_not_a_manager_waits_unregistered(world, monkeypatch):
     assert code == 0 and world["registry"].log == [] and [w[0] for w in waits.calls] == [FORK, row["execution_id"]]
 
 
-@pytest.mark.parametrize("doorbell", ["launch", "program"])
-def test_wait_forklift_is_the_re_arm(world, monkeypatch, doorbell):
-    """`oc_seat wait --forklift cc-… [--doorbell launch|program] --max N` → forklift_wait; it never forks."""
+@pytest.mark.parametrize("flag", ["--fork", "--forklift"])
+@pytest.mark.parametrize("doorbell", ["auto", "launch", "program"])
+def test_wait_fork_is_the_re_arm_and_forklift_its_alias(world, monkeypatch, doorbell, flag):
+    """`oc_seat wait --fork cc-… [--doorbell auto|launch|program] --max N` → fork_wait; it never forks."""
     seen = []
-    monkeypatch.setattr(oc_seat, "forklift_wait", lambda fork, **k: (seen.append((fork, k)), 0)[1])
+    monkeypatch.setattr(oc_seat, "fork_wait", lambda fork, **k: (seen.append((fork, k)), 0)[1])
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (CALLER, None))
     monkeypatch.setattr(oc_seat, "start_manager_fork", lambda **k: pytest.fail("a re-arm forked"))
-    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "wait", "--forklift", FORK, "--doorbell", doorbell, "--max", "60"])
+    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "wait", flag, FORK, "--doorbell", doorbell, "--max", "60"])
     assert oc_seat.main() == 0
     assert seen == [(FORK, {"doorbell": doorbell, "max_s": 60, "caller": CALLER, "keep_others": False,
                             "force": False})]
-    for argv, match in ((["wait", FORK, "--doorbell", doorbell], "belongs to --forklift"),
-                        (["wait", "--forklift", "not-a-session"], "--forklift takes the forklift's own id")):
+    for argv, match in ((["wait", FORK, "--doorbell", doorbell], "belongs to a fork's bell"),
+                        (["wait", flag, "not-a-session"], "--fork takes the fork's own id")):
         monkeypatch.setattr(sys, "argv", ["oc_seat.py", *argv])
         with pytest.raises(SystemExit, match=match):
             oc_seat.main()
@@ -577,7 +606,7 @@ def test_phase_two_gets_only_the_budget_remaining_after_phase_one_and_lookup(wor
         return original(fork)
     monkeypatch.setattr(oc_seat, "wait_any", wait)
     monkeypatch.setattr(oc_seat, "launched_conductors", lookup)
-    assert oc_seat.forklift_wait(FORK, doorbell="program", max_s=60, caller=CALLER, clock=lambda: t[0]) == 0
+    assert oc_seat.fork_wait(FORK, doorbell="program", max_s=60, caller=CALLER, clock=lambda: t[0]) == 0
     assert [(sid, max_s) for sid, max_s, _ in calls] == [(FORK, 60), (row["execution_id"], 40)]
 
 
@@ -697,8 +726,9 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
 
         human_file, report_file = tmp_path / "human.md", tmp_path / "report.md"
         human_file.write_text("The quick program started.", encoding="utf-8")
-        report_file.write_text("ROUTE: PROCEED\nNo overlap.\nFor the human →\nRING: AT END · routine\n",
-                               encoding="utf-8")
+        report_file.write_text("ROUTE: PROCEED\nNo overlap.\nPrograms:\n- created [ap:ROOT21] · a routine quick "
+                               "program · quick program; its worker; it needed an owner\nFor the human →\n"
+                               "RING: AT END · routine\n", encoding="utf-8")
         capsys.readouterr()
         with monkeypatch.context() as report_patch:
             report_patch.setattr(oc_seat, "WorkflowyHTTP", ReportWrites)
@@ -737,7 +767,7 @@ def test_the_report_is_marked_printed_only_after_the_whole_notice_is_written_the
     monkeypatch.setattr(oc_seat, "wait_any", Waits({FORK: 0, cid: 0}, world["registry"], final=None))
 
     def call():
-        return oc_seat.forklift_wait(FORK, doorbell="program", max_s=3000, caller=CALLER,
+        return oc_seat.fork_wait(FORK, doorbell="program", max_s=3000, caller=CALLER,
                                      sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))
     real = ia.delivered_printed
     monkeypatch.setattr(ia, "delivered_printed", lambda n: seen.append(capsys.readouterr().out) or real(n))
@@ -920,3 +950,9 @@ def test_a_stop_it_cannot_take_is_left_to_the_inbox_never_retried_in_a_loop(worl
     assert code == 0 and "its stop is the inbox's" in code.headline and len(refused) == 1
     assert "its stop is already Inbox-001's (📥1, claimed)" in capsys.readouterr().out
     assert [i["n"] for i in ia.waiting(ia.load())] == [1] and woke == ["📥1"]   # released: the batch carries it
+
+
+def test_the_older_names_are_the_one_bell():
+    assert oc_seat.forklift_wait is oc_seat.fork_wait and oc_seat.forklift_flag is oc_seat.fork_flag
+    assert not hasattr(oc_seat, "fork_doorbell")
+    assert (oc_seat.FORKLIFT_DOORBELLS, oc_seat.DEFAULT_FORKLIFT_DOORBELL) == (oc_seat.FORK_DOORBELLS, "auto")

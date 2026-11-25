@@ -36,7 +36,7 @@ def test_manager_fork_openings_try_subscription_pools_before_cash(runtime, forkl
     text = oc_seat.manager_fork_prompt(
         sid="ses_child", manager="ses_parent", session="305", model="openai/gpt-6.1-sol",
         effort="max", cwd="/fixture", title="Helper order fixture", tool_use_id="call_fixture",
-        forklift=forklift, bell="done", runtime=runtime)
+        forklift=forklift, bell="auto", runtime=runtime)
     assert_order(text.split("the helper default is", 1)[1])
     assert "Each step is for an outage or provider refusal only" in text
     assert "including a later provider error, on the same socket" in text

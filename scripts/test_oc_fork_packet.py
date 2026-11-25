@@ -20,6 +20,7 @@ import pytest
 
 import oc_fork_packet as f
 
+TEXTS = {f.LAUNCH_DOCTRINE: "Launch doctrine for this fork\n"}
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
@@ -96,18 +97,28 @@ def test_read_table():
         ("Shape library", "note", "[ap:XSCRU6]", 20_000),
         ("Seed-advice rules", "note", "[ap:51IP7G]", 6_000),
         ("Seat ladders", "note", "[ap:UM3CSW]", 24_000),
+        ("Launch doctrine", "text", "Launch doctrine", 24_000),
     ]
-    assert [r.kinds for r in f.READS] == [{"forklift", "fork"}] + [{"forklift"}] * 11
-    assert [r.fallback for r in f.READS] == [None] * 4 + [("usage",)] + [None] * 7
-    assert (f.FORK_PACKET_WAIT_S, f.PACKET_CAP, f.CUT_ORDER) == (120.0, 200_000, (12, 10, 4, 8))
+    assert [r.group for r in f.READS] == ["always"] + ["routing"] * 3 + ["launch"] * 9
+    assert [r.fallback for r in f.READS] == [None] * 4 + [("usage",)] + [None] * 8
+    assert (f.FORK_PACKET_WAIT_S, f.PACKET_CAP, f.GROUPS, f.LATER) == (
+        120.0, 200_000, ("always", "routing", "launch"), ("routing", "launch"))
+    assert f.CUT_ORDER == ("Seat ladders", "Shape library", "Recent programs", "QUICK PROGRAM, the Manager's part")
 
 
-def test_fork_reads_only_rules_and_keeps_file_bytes(fake):
+def test_always_group_reads_only_rules_and_keeps_file_bytes(fake):
     fake.rules.write_bytes("Quick doctrine 🧭\r\n\n".encode("utf-8"))
-    pkt = f.gather("fork")
+    pkt = f.gather("always")
     assert "Quick doctrine 🧭\r\n\n" in pkt.text
-    assert "· fork · 1 of 1 items =====" in pkt.text
+    assert "===== FIXED READS · always · gathered by your launch at " in pkt.text
+    assert "· 1 of 1 items =====" in pkt.text
+    assert list(pkt.parts) == ["always"] and pkt.parts["always"] == pkt.text
     assert fake.opened == 0 and fake.calls == []
+
+
+def test_unknown_group_is_a_callers_error():
+    with pytest.raises(ValueError, match="unknown packet group fork"):
+        f.gather("fork")
 
 
 def test_reads_run_beside_each_other_and_use_one_session(fake):
@@ -121,8 +132,12 @@ def test_reads_run_beside_each_other_and_use_one_session(fake):
         return "Command output\n"
 
     fake.commands = dict.fromkeys(commands, overlap)
-    pkt = f.gather("forklift")
-    assert [r["status"] for r in pkt.summary["items"]] == ["ok"] * 12
+    pkt = f.gather(texts=TEXTS)
+    assert [r["status"] for r in pkt.summary["items"]] == ["ok"] * 13
+    assert [r["group"] for r in pkt.summary["items"]] == [r.group for r in f.READS]
+    assert list(pkt.parts) == ["always", "routing", "launch"]
+    assert pkt.text == "\n\n".join(pkt.parts.values())
+    assert "### 13 · Launch doctrine · the call that started you · written " in pkt.parts["launch"]
     assert pkt.summary["wall_ms"] < 650  # Not six sleeps plus asynchronous Workflowy reads.
     assert fake.opened == fake.closed == 1
     wf = [call for call in fake.calls if isinstance(call[-1], dict)]
@@ -137,7 +152,7 @@ def test_reads_run_beside_each_other_and_use_one_session(fake):
 
 
 def test_sections_use_their_exact_boundaries(fake):
-    pkt = f.gather("forklift")
+    pkt = f.gather()
     assert "Template\n## For the Manager\nSeed it\n" in pkt.text
     assert "#### §P5a · Seed rules\nTake this\n##### Detail\nAlso this\n" in pkt.text
     for dropped in ("Not in the packet", "§P5ab", "Preamble", "### Next part"):
@@ -153,7 +168,7 @@ def test_independent_errors_and_missing_sections(fake):
     fake.notes["[ap:XUWU84]"] = "Template without the ending"
     fake.notes["[ap:51IP7G]"] = "No seed section"
     fake.commands[("view", "--running", "--records")] = "invalid text \ud800\n"
-    pkt = f.gather("forklift")
+    pkt = f.gather()
     items = pkt.summary["items"]
     assert items[2]["status"] == "error"
     assert [r["status"] for r in items[5:11]] == ["error", "error", "missing", "error", "error", "missing"]
@@ -185,7 +200,7 @@ def test_usage_starts_beside_posture_and_is_only_used_on_a_miss(fake, posture):
         return (2, "", "usage's first error\nnot this line") if posture == "both miss" else "Fallback quota output\n"
 
     fake.commands = {("usage",): usage, ("posture",): primary}
-    pkt = f.gather("forklift", deadline_s=0.6)
+    pkt = f.gather(deadline_s=0.6)
     item = pkt.summary["items"][4]
     assert usage_started.is_set() and posture_started.is_set()
     assert item["fallback"]["used"] == (posture in {"error", "timeout"})
@@ -222,7 +237,7 @@ def test_subprocess_at_deadline_is_killed(fake, tmp_path, monkeypatch):
 
     monkeypatch.setattr(f.subprocess, "run", run)
     started = time.monotonic()
-    pkt = f.gather("forklift", deadline_s=0.4)
+    pkt = f.gather(deadline_s=0.4)
     elapsed = time.monotonic() - started
     try:
         assert finished.wait(1)
@@ -242,7 +257,7 @@ def test_subprocess_at_deadline_is_killed(fake, tmp_path, monkeypatch):
 def test_item_cap_counts_utf8_and_keeps_whole_lines(fake):
     row = "🧪" * 1000 + "\n"
     fake.rules.write_bytes((row * 12).encode("utf-8"))
-    pkt = f.gather("fork")
+    pkt = f.gather("always")
     item = pkt.summary["items"][0]
     assert item["status"] == "cut"
     assert item["bytes"] <= 40_000
@@ -252,9 +267,12 @@ def test_item_cap_counts_utf8_and_keeps_whole_lines(fake):
 
 @pytest.mark.parametrize("cap", [200_000, 185_000])
 def test_whole_packet_cuts_in_order_and_only_those_items(fake, cap, monkeypatch):
+    texts = {}
     for read in f.READS:
         text = ("x" * 999 + "\n") * (read.cap // 1000)
-        if read.kind == "file":
+        if read.kind == "text":
+            texts[read.target] = "Launch doctrine, short\n"
+        elif read.kind == "file":
             fake.rules.write_text(text, encoding="utf-8")
         elif read.kind == "command":
             fake.commands[read.target] = text
@@ -274,9 +292,11 @@ def test_whole_packet_cuts_in_order_and_only_those_items(fake, cap, monkeypatch)
         return render(*args)
 
     monkeypatch.setattr(f, "_render", track)
-    pkt = f.gather("forklift")
+    pkt = f.gather(texts=texts)
+    order = [next(i for i, read in enumerate(f.READS, 1) if read.name == name) for name in f.CUT_ORDER]
+    assert order == [12, 10, 4, 8]
     assert len(pkt.text.encode("utf-8")) == pkt.summary["bytes"] <= cap
-    assert seen == [set(f.CUT_ORDER[:i]) for i in range(len(seen))]
+    assert seen == [set(order[:i]) for i in range(len(seen))]
     assert len(seen) == (5 if cap == 185_000 else 4)
     for i, (item, read) in enumerate(zip(pkt.summary["items"], f.READS), 1):
         if i in seen[-1]:
@@ -284,7 +304,7 @@ def test_whole_packet_cuts_in_order_and_only_those_items(fake, cap, monkeypatch)
             assert item["bytes"] <= read.cap // 2
         else:
             assert item["status"] == "ok"
-            assert item["bytes"] == read.cap
+            assert item["bytes"] == (len(texts[read.target]) if read.kind == "text" else read.cap)
 
 
 def test_gather_internal_failure_gives_full_unavailable_frame(fake, monkeypatch):
@@ -292,38 +312,49 @@ def test_gather_internal_failure_gives_full_unavailable_frame(fake, monkeypatch)
         raise RuntimeError("internal fault\ntrace")
 
     monkeypatch.setattr(f, "run_bounded", broken)
-    pkt = f.gather("forklift")
-    assert all(r["status"] == "missing" for r in pkt.summary["items"])
-    assert "· forklift · 0 of 12 items =====" in pkt.text
+    pkt = f.gather(texts=TEXTS)
+    assert [r["status"] for r in pkt.summary["items"]] == ["missing"] * 12 + ["ok"]   # its own text never fails
+    for group, n, of in (("always", 0, 1), ("routing", 0, 3), ("launch", 1, 9)):
+        assert f"FIXED READS · {group} · " in pkt.parts[group] and f"· {n} of {of} items =====" in pkt.parts[group]
     assert "internal fault" in pkt.text and "trace" not in pkt.text
     assert "oc.sh posture" in pkt.text and "oc.sh usage" in pkt.text
 
 
 def test_begin_returns_a_gathered_packet(fake):
-    pkt = f.begin("fork", deadline_s=1).result()
+    pkt = f.begin("always", deadline_s=1).result()
     assert pkt.summary["items"][0]["status"] == "ok"
+
+
+def test_begin_renders_the_starters_texts_given_late(fake):
+    pending = f.begin(("routing", "launch"), deadline_s=1)
+    pkt = pending.result(TEXTS)
+    assert list(pkt.parts) == ["routing", "launch"]
+    assert "Launch doctrine for this fork" in pkt.parts["launch"]
+    assert "Launch doctrine for this fork" not in pkt.parts["routing"]
+    assert "its starter supplied no text" in pending.result().parts["launch"]
 
 
 def test_begin_catches_exception_in_gatherer(monkeypatch):
     def broken(*a, **kw):
         raise RuntimeError("gather thread failed")
 
-    monkeypatch.setattr(f, "gather", broken)
-    assert "gather thread failed" in f.begin("fork", deadline_s=1).result().text
+    monkeypatch.setattr(f, "_outcomes", broken)
+    pkt = f.begin("always", deadline_s=1).result()
+    assert "gather thread failed" in pkt.text
 
 
 def test_begin_returns_unavailable_at_deadline_plus_two(monkeypatch):
     release = threading.Event()
 
-    def stalled(kind, *, deadline_s):
+    def stalled(groups, deadline_s):
         release.wait()
-        return f.unavailable(kind, "late packet")
+        raise RuntimeError("late packet")
 
-    monkeypatch.setattr(f, "gather", stalled)
+    monkeypatch.setattr(f, "_outcomes", stalled)
     try:
         started = time.monotonic()
-        pending = f.begin("fork", deadline_s=0.05)
-        assert "the gather overran its deadline" in pending.result().text
+        pending = f.begin("always", deadline_s=0.05)
+        assert "the gather overran its deadline" in pending.result(TEXTS).text
         assert 2.0 <= time.monotonic() - started < 2.55
     finally:
         release.set()
@@ -335,7 +366,7 @@ def test_single_flight_reuses_each_item_with_its_time_and_expires(fake):
 
     def gather():
         barrier.wait(timeout=2)
-        return f.gather("forklift")
+        return f.gather(texts=TEXTS)
 
     with ThreadPoolExecutor(2) as pool:
         packets = pool.submit(gather), pool.submit(gather)
@@ -353,13 +384,13 @@ def test_single_flight_reuses_each_item_with_its_time_and_expires(fake):
     older = time.time() - 70
     path.write_text(json.dumps({**prior, "at": older}), encoding="utf-8")
     fake.calls.clear()
-    pkt = f.gather("forklift")
+    pkt = f.gather()
     clock = datetime.fromtimestamp(older, timezone.utc).strftime("%H:%M:%S")
     assert f"### 5 · Posture · `oc.sh posture` · gathered {clock} UTC" in pkt.text
     assert not fake.calls
     path.write_text(json.dumps({**prior, "at": time.time() - 91}), encoding="utf-8")
     fake.calls.clear()
-    assert f.gather("forklift").summary["items"][4]["status"] == "ok"
+    assert f.gather().summary["items"][4]["status"] == "ok"
     assert fake.calls == [("posture",)]
 
 
@@ -373,9 +404,9 @@ def test_single_flight_does_not_repeat_a_command_that_timed_out(fake):
         raise subprocess.TimeoutExpired(command, timeout)
 
     fake.commands[command] = time_out
-    first = f.begin("forklift", deadline_s=0.45)
+    first = f.begin(deadline_s=0.45)
     assert entered.wait(1)
-    second = f.begin("forklift", deadline_s=1.5)
+    second = f.begin(deadline_s=1.5)
     assert first.result().summary["items"][2]["status"] == "timeout"
     assert second.result().summary["items"][2]["status"] == "timeout"
     assert fake.calls.count(command) == 1
@@ -385,41 +416,92 @@ def test_render_and_scalar_label(fake):
     from claude_headless.host import validate_labels
 
     fake.peek = RuntimeError("no connected Workflowy tab")
-    pkt = f.gather("forklift")
+    pkt = f.gather(texts=TEXTS)
     s = pkt.summary
-    assert re.match(r"===== FIXED READS · gathered by your launch at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC · forklift · 11 of 12 items =====\n", pkt.text)
-    assert pkt.text.endswith("===== END OF FIXED READS =====")
-    assert f.FRAME in pkt.text
-    assert "| # | Read | Source | Gathered (UTC) | Size |" in pkt.text
-    assert re.findall(r"^\| (\d+) \|", pkt.text, re.MULTILINE) == list(map(str, range(1, 13)))
+    assert re.match(r"===== FIXED READS · always · gathered by your launch at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC · 1 of 1 items =====\n", pkt.text)
+    assert re.match(r"===== FIXED READS · launch · gathered by your launch at [-\d :]+ UTC · 8 of 9 items =====\n",
+                    pkt.parts["launch"])
+    for part in pkt.parts.values():
+        assert part.endswith("===== END OF FIXED READS =====") and f.FRAME in part
+        assert "| # | Read | Source | Gathered (UTC) | Size |" in part
+    assert re.findall(r"^\| (\d+) \|", pkt.text, re.MULTILINE) == list(map(str, range(1, 14)))
     assert " | `289782c6` (Dock peek) | ✗ error: no connected Workflowy tab: peek 289782c6 yourself | — |" in pkt.text
     assert re.search(r"^### 3 · Running programs · `oc\.sh view --running --records` · gathered \d\d:\d\d:\d\d UTC$", pkt.text, re.MULTILINE)
     assert s["bytes"] == len(pkt.text.encode("utf-8")) and s["est_tokens"] == s["bytes"] // 4
-    assert pkt.label.endswith(" · ok 11 · cut — · missing 9")
+    assert pkt.label.startswith("always+routing+launch · ")
+    assert pkt.label.endswith(" · ok 12 · cut — · missing 9")
     assert len(pkt.label) < 200 and len(pkt.label.splitlines()) == 1
     assert validate_labels({"fork_packet": pkt.label}) == {"fork_packet": pkt.label}
 
 
-def test_save_receipt_prunes_to_300_and_never_raises(fake, monkeypatch):
-    pkt = f.gather("fork")
+def test_save_writes_each_group_then_its_receipt_and_prunes_whole_forks(fake, monkeypatch):
+    pkt = f.gather(texts=TEXTS)
+    f.PACKET_DIR.mkdir(parents=True, exist_ok=True)
     for n in range(301):
-        for suffix in (".md", ".json"):
-            path = f.PACKET_DIR / f"old-{n:03}{suffix}"
+        for name in (f"old-{n:03}.json", f"old-{n:03}.routing.md", f"old-{n:03}.launch.md", f"old-{n:03}.md"):
+            path = f.PACKET_DIR / name
             path.write_text("old", encoding="utf-8")
             os.utime(path, (n, n))
     path = Path(pkt.save("cc-example"))
-    assert path.read_bytes() == pkt.text.encode("utf-8")
-    receipt = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    assert receipt == {**pkt.summary, "items": [
-        {**pkt.summary["items"][0], "sha256": sha256(fake.rules.read_bytes()).hexdigest()}]}
-    assert len(list(f.PACKET_DIR.glob("*.md"))) == len(list(f.PACKET_DIR.glob("*.json"))) == 300
-    assert not (f.PACKET_DIR / "old-001.json").exists() and (f.PACKET_DIR / "old-002.json").exists()
+    assert path == f.PACKET_DIR / "cc-example.json"
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    for group in f.GROUPS:
+        saved = f.PACKET_DIR / f"cc-example.{group}.md"
+        assert saved.read_bytes() == pkt.parts[group].encode("utf-8")
+        assert receipt["files"][group] == {"path": str(saved), "bytes": saved.stat().st_size,
+                                           "items": [r.name for r in f.READS if r.group == group]}
+    assert receipt["fork"] == "cc-example"
+    assert [(r["name"], r["group"]) for r in receipt["items"]] == [(r.name, r.group) for r in f.READS]
+    assert receipt["items"][0]["sha256"] == sha256(fake.rules.read_bytes()).hexdigest()
+    assert len(list(f.PACKET_DIR.glob("*.json"))) == 300
+    assert not list(f.PACKET_DIR.glob("old-001.*"))    # the oldest fork goes whole
+    assert len(list(f.PACKET_DIR.glob("old-002.*"))) == 4
+    assert f.wait_saved("cc-example", time.monotonic()) == receipt
 
     def refuses(*a, **kw):
         raise PermissionError("cannot write")
 
     monkeypatch.setattr(f.mark_files, "publish", refuses)
     assert pkt.save("ses_example") is None
+    assert pkt.save("../escape") is None
+
+
+def test_wait_saved_polls_until_the_receipt_lands_or_the_deadline(fake):
+    clock = [0.0]
+    naps = []
+
+    def sleep(seconds):
+        naps.append(seconds)
+        clock[0] += seconds
+        if len(naps) == 3:
+            f.gather("always").save("cc-late")
+
+    receipt = f.wait_saved("cc-late", 10, clock=lambda: clock[0], sleep=sleep)
+    assert receipt["fork"] == "cc-late" and naps == [f.SAVED_POLL_S] * 3
+    naps.clear()
+    start = clock[0]
+    assert f.wait_saved("cc-never", start + 1.2, clock=lambda: clock[0], sleep=sleep) is None
+    assert naps and abs(sum(naps) - 1.2) < 1e-9
+    assert f.wait_saved("../x", 10) is None
+
+
+def test_save_when_ready_saves_after_the_gather_with_the_starters_texts(fake):
+    pending = f.begin(deadline_s=1)
+    thread = f.save_when_ready(pending, "cc-saver", TEXTS)
+    thread.join(5)
+    assert not thread.is_alive()
+    launch = (f.PACKET_DIR / "cc-saver.launch.md").read_text(encoding="utf-8")
+    assert "Launch doctrine for this fork" in launch and "Seat ladders" in launch
+    assert (f.PACKET_DIR / "cc-saver.routing.md").is_file() and (f.PACKET_DIR / "cc-saver.json").is_file()
+
+
+def test_menu_lists_every_held_back_read_with_its_groups_file():
+    menu = f.menu("cc-m")
+    rows = menu.splitlines()[2:]
+    assert len(rows) == 12
+    assert rows[0] == f"| 2 | 🚦 PARALLEL PROGRAMS | routing | ≤ 24 KB | `{f.PACKET_DIR}/cc-m.routing.md` |"
+    assert rows[-1] == f"| 13 | Launch doctrine | launch | ≤ 24 KB | `{f.PACKET_DIR}/cc-m.launch.md` |"
+    assert "Quick worker rules" not in menu
 
 
 # A fresh interpreter must exit normally while real WorkflowyHTTP is inside
@@ -476,7 +558,7 @@ CHILD = textwrap.dedent("""\
     if mode == "control":
         f._DaemonExecutor = concurrent.futures.ThreadPoolExecutor
     started = time.monotonic()
-    pending = f.begin("forklift", deadline_s=0.55 if mode == "result" else 30)
+    pending = f.begin(deadline_s=0.55 if mode == "result" else 30)
     assert stalled.wait(2), "the fake never reached its blocking I/O"
     print("stalled " + phase, flush=True)
     if mode == "result":
