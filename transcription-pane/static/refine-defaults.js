@@ -278,6 +278,25 @@ const REFINE_DRAFT_AFTER_PREAMBLE = [
   '</draft-after>',
 ].join('\n');
 
+// A fixed read-only block, not an editable part, sent only with a 🎙 chunk whose recogniser (ElevenLabs Scribe) doubted
+// some of its words (m.js doubtedWords, from dictation.py doubted_spans): after the chat history, before the draft and
+// the transcription (opcRefineCore.buildRequest's `between`, not cached). Without doubted words it is not sent at all.
+const REFINE_DOUBTED_WORDS_PREAMBLE = [
+  '===== WORDS THE SPEECH RECOGNISER DOUBTED (READ-ONLY) =====',
+  'The transcription below came from a speech recogniser that scores its own confidence in every word it writes. The',
+  'words marked ⟦like this⟧ between the <doubted-words> tags, each shown with a few of its neighbours from the',
+  'transcription, are the ones it was LEAST sure of: they are LIKELY MIS-TRANSCRIPTIONS. Take an easy hand with them:',
+  'wherever the CONTEXT (the chat history, the draft, the rest of the transcription) points to a different word or phrase',
+  'the user must have said (often a sound-alike: a project name, a tool, a model or a technical term from the',
+  'conversation), change it readily, even when the recogniser\'s word is a real word that fits the sentence. Where the',
+  'context does not point elsewhere, keep the word: the recogniser is often right even when it is unsure. Every word NOT',
+  'marked here gets exactly the treatment your instructions already give it. This list is guidance, not more text to',
+  'clean: NEVER echo it, and never write the ⟦ ⟧ marks in your output.',
+  '<doubted-words>',
+  '{{doubted_words}}',
+  '</doubted-words>',
+].join('\n');
+
 // ===== The Edit Note window's Refine (note-editor.js): fixed read-only wrappers, not editable parts =====
 // A note's Refine sends the same four editable parts (so saved overrides keep working) plus these, in reading order:
 // <chat-history> (the noted item's OWN conversation before it, in the editable chat-history part) · NOTED ITEM ·

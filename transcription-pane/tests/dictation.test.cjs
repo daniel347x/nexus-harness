@@ -86,7 +86,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
   root.kids = [finish, send, cancel];
   const recorder = ctx.opcDictation.create({ button: b, menu: { root, finish, send, cancel }, pauseButton: pause, keyboardButton: keyboard,
     notice: (text, error) => log.notes.push({ text, error }), draftId: () => r.draft,
-    deliver: (text, id) => { log.delivers.push({ text, id, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
+    deliver: (text, id, doubted) => { log.delivers.push({ text, id, doubted, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
       return new Promise(done => timerApi.setTimeout(() => { log.inFlight--; done(typeof outcome === 'function' ? outcome(text) : outcome); }, deliverMs)); },
     send: id => { log.sends.push({ id, at: clock }); },
     pending: (id, on) => log.pending.push([id, on]), finished: id => log.finished.push(id),
@@ -157,6 +157,20 @@ test('each tap on ⏎ beside the box while recording sends a chunk and keeps rec
   await r.tap();
   assert.equal(r.log.gum, 1, 'a second recording reuses the held microphone: no new prompt or announcement');
   assert.equal(r.recorder.state(), 'recording');
+});
+
+test('the words ElevenLabs doubted ride along to deliver with their chunk, and its note counts them; a reply without them gives null', async () => {
+  const doubted = [{ start: 13, end: 18, text: 'Boone', logprob: -1.02 }];
+  const r = rig({ replies: [{ status: 200, body: { text: 'It needs the Boone tool.', seconds: 0.4, doubted } },
+    { status: 200, body: { text: 'An older server.', seconds: 0.4 } }, { status: 200, body: { text: 'Nothing doubted.', seconds: 0.4, doubted: [] } }] });
+  await r.tap(); r.node().say({ rate: 16000 });
+  for (let i = 0; i < 3; i++) { r.talk(16000); await r.side(); }
+  await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => [d.text, d.doubted]),
+    [['It needs the Boone tool.', doubted], ['An older server.', null], ['Nothing doubted.', []]]);
+  assert.match(r.log.notes.find(n => /Chunk 1:/.test(n.text)).text, /Chunk 1: 5 words, 1 doubted \(/);
+  assert.match(r.log.notes.find(n => /Chunk 2:/.test(n.text)).text, /Chunk 2: 3 words \(/);
+  assert.match(r.log.notes.find(n => /Chunk 3:/.test(n.text)).text, /Chunk 3: 2 words \(/);
 });
 
 test('strict order: a slow first transcription and a fast second land first then second, and Refines run one at a time', async () => {

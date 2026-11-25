@@ -6,7 +6,7 @@ as 16 kHz mono 16-bit WAV. ElevenLabs Scribe turns it into text with the key in
 ~/.config/opencode-companion/dictation.json (mode 600); the key never reaches the browser, a response or a log.
 
     {"provider": "elevenlabs", "elevenlabs": {"api_key": "sk_…", "model_id": "scribe_v3", "language_code": "en",
-                                              "no_verbatim": true, "keyterms": []}}
+                                              "no_verbatim": true, "keyterms": [], "doubt_logprob": -0.3}}
 
 Everything but the key is optional (the defaults below); the file is read on every request, so config edits need no
 restart. Keyterms are billed by ElevenLabs and bias recognition toward those words or phrases, not a replacement rule.
@@ -14,11 +14,17 @@ Use a short list of terms relevant to the current dictation; omit it or set it t
 The batch API takes keyterms but no free-text chat history. Every
 recording is written under ~/.local/state/opencode-companion/dictation/ before ElevenLabs is called, with its outcome
 beside it, so a failed transcription loses nothing; the newest KEEP recordings stay.
+
+Scribe scores every word it writes (`words[].logprob`, the log of the probability it gave that word, 0 = certain). The
+words it doubted come back beside the text (`doubted`, see doubted_spans) and the phone hands them to ✨ Refine as likely
+mis-transcriptions. `doubt_logprob` sets the line (null: none are reported); -0.3 was chosen on Dan's own recordings.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import struct
 import threading
 import time
@@ -35,8 +41,14 @@ MIN_SECONDS = 0.3
 KEEP = 40
 ELEVENLABS_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 # scribe_v3, no_verbatim: ElevenLabs drops filler words and false starts, as Wispr did; Refine does the rest.
-DEFAULTS = {"model_id": "scribe_v3", "language_code": "en", "no_verbatim": True}
+# doubt_logprob -0.3 (p ≈ 0.74), measured on 16 of Dan's saved recordings (2,412 words, 2026-11-25): the misheard words
+# there ("Boone" for boom -1.02) and the project terms Scribe was unsure of ("DeepSeek" -1.01, "Opus" -0.32) fall below
+# it, while nine words in ten score above -0.02; about 1.7% of words fall below it, two or three a minute of speech.
+# What it cannot see: a sound-alike written confidently as real words ("open code" for OpenCode, -0.08).
+DEFAULTS = {"model_id": "scribe_v3", "language_code": "en", "no_verbatim": True, "doubt_logprob": -0.3}
+MAX_DOUBTED = 60                # spans per recording at most (the most doubtful), so a noisy one cannot swamp Refine
 _prune_lock = threading.Lock()
+_EDGE = re.compile(r"^[^\w]*(.*?)[^\w]*$", re.S)  # a word without the punctuation around it ("DeepSeek," → DeepSeek)
 
 
 class DictationError(Exception):
@@ -112,13 +124,67 @@ def _multipart(fields: list[tuple[str, str]], file_name: str, file_type: str, fi
     return b"".join(parts) + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
 
 
+def _u16(text: str) -> int:
+    """The length of `text` in UTF-16 code units: the browser's string offsets."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+# @beacon[
+#   id=opc-pane@dictation.doubted_spans,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=🎙 The words Scribe itself doubted, for ✨ Refine: a word is doubted when its logprob, or that of the spacing entry just before it (Scribe often puts a word's first-token doubt there: the space before DeepSeek -1.01, the word itself -0.51), is below the threshold. Neighbouring doubted words with no punctuation between them merge into one span, its punctuation trimmed; at most MAX_DOUBTED, the most doubtful. Offsets are UTF-16 units into the stripped text the page receives. Anything it cannot place (the words not joining to the text, a malformed entry) gives an empty list, never an error.,
+# ]
+def doubted_spans(answer: dict, threshold: float | None) -> list[dict]:
+    """[{start, end, text, logprob}] for the words of a Scribe answer scored below `threshold`, in text order."""
+    if threshold is None:
+        return []
+    try:
+        words, text = answer.get("words"), answer["text"]
+        if not isinstance(words, list) or not words or "".join(w["text"] for w in words) != text:
+            return []
+        lead = _u16(text) - _u16(text.lstrip())
+        size = _u16(text.strip())
+        spans, at, before, joined = [], 0, 0.0, False  # before: the spacing's logprob; joined: the last word was doubted
+        for word in words:
+            piece, kind, logprob = word["text"], word.get("type"), float(word["logprob"])
+            if not math.isfinite(logprob):
+                logprob = -math.inf
+            start, at = at, at + _u16(piece)
+            if kind == "spacing":
+                before = logprob
+                continue
+            score, before = min(logprob, before), 0.0
+            edge = _EDGE.match(piece)
+            core = edge.group(1)
+            if kind != "word" or not core or score >= threshold:
+                joined = False
+                continue
+            head = start + _u16(piece[:edge.start(1)]) - lead
+            span = [head, head + _u16(core), score]
+            if joined and spans and edge.start(1) == 0:
+                spans[-1][1], spans[-1][2] = span[1], min(spans[-1][2], score)
+            else:
+                spans.append(span)
+            joined = edge.end(1) == len(piece)  # punctuation after it ends the span ("tool," | "DeepSeek")
+        spans = [s for s in spans if 0 <= s[0] < s[1] <= size]
+        if len(spans) > MAX_DOUBTED:
+            spans = sorted(sorted(spans, key=lambda s: s[2])[:MAX_DOUBTED])
+        stripped = text.strip().encode("utf-16-le")
+        return [{"start": s, "end": e, "text": stripped[2 * s:2 * e].decode("utf-16-le"),
+                 "logprob": round(max(score, -99.0), 3)} for s, e, score in spans]
+    except (KeyError, TypeError, ValueError, AttributeError, UnicodeDecodeError):
+        return []
+
+
 def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.urlopen) -> dict:
     """Send one Scribe batch request with configured keyterms and raw 16 kHz mono PCM where possible.
 
-    Other audio goes as the WAV itself. Failures come back as DictationError in plain words, without the key.
+    Other audio goes as the WAV itself. Word timestamps are asked for: each word comes with its logprob, and the doubted
+    ones go back beside the text (doubted_spans). Failures come back as DictationError in plain words, without the key.
     """
     fields = [("model_id", settings["model_id"]), ("tag_audio_events", "false"),
-              ("timestamps_granularity", "none")]
+              ("timestamps_granularity", "word")]
     if settings.get("language_code"):
         fields.append(("language_code", settings["language_code"]))
     if settings.get("no_verbatim"):
@@ -158,7 +224,18 @@ def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.
         raise DictationError(502, "provider", "ElevenLabs answered something that is not JSON")
     if not isinstance(answer, dict) or not isinstance(answer.get("text"), str):
         raise DictationError(502, "provider", "ElevenLabs answered without a transcript")
-    return {"text": answer["text"].strip(), "model": settings["model_id"]}
+    return {"text": answer["text"].strip(), "model": settings["model_id"],
+            "doubted": doubted_spans(answer, _threshold(settings))}
+
+
+def _threshold(settings: dict) -> float | None:
+    """doubt_logprob from the settings: null turns the doubted words off; anything but a negative number is the default."""
+    value = settings.get("doubt_logprob", DEFAULTS["doubt_logprob"])
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not -50 <= value < 0:
+        return DEFAULTS["doubt_logprob"]
+    return float(value)
 
 
 def _prune(state_dir: Path, keep: int | None = None):
@@ -177,11 +254,11 @@ def _prune(state_dir: Path, keep: int | None = None):
 #   id=opc-pane@dictation.transcribe,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, optional keyterms from dictation.json). Write the outcome beside the audio and keep the newest KEEP recordings. DictationError carries the saved recording's id, not the key.,
+#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, word timestamps, optional keyterms from dictation.json). Returns the text and, beside it, the words Scribe doubted (doubted: spans below doubt_logprob, for ✨ Refine; [] when none or unreadable). Write the outcome beside the audio and keep the newest KEEP recordings. DictationError carries the saved recording's id, not the key.,
 # ]
 def transcribe(data: bytes, *, config_path: Path | None = None, state_dir: Path | None = None,
                opener=urllib.request.urlopen, clock=time.time) -> dict:
-    """Save one recording and return its Scribe transcript, using any configured vocabulary hints."""
+    """Save one recording and return its Scribe transcript and doubted words, using any configured vocabulary hints."""
     wav = parse_wav(data)
     settings = load_config(config_path)
     state_dir = Path(state_dir or STATE_DIR)

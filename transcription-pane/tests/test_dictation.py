@@ -79,8 +79,10 @@ class Module(unittest.TestCase):
         self.assertEqual(request.get_header('Xi-api-key'), KEY)
         body = request.data
         for field, value in (('model_id', 'scribe_v3'), ('language_code', 'en'), ('no_verbatim', 'true'),
-                             ('file_format', 'pcm_s16le_16'), ('tag_audio_events', 'false')):
+                             ('file_format', 'pcm_s16le_16'), ('tag_audio_events', 'false'),
+                             ('timestamps_granularity', 'word')):
             self.assertIn(f'name="{field}"\r\n\r\n{value}\r\n'.encode(), body)
+        self.assertEqual(reply['doubted'], [], 'an answer without words doubts nothing')
         self.assertNotIn(b'name="keyterms"', body)
         self.assertIn(b'filename="dictation.pcm"', body)
         self.assertNotIn(b'RIFF', body, 'raw PCM, not the WAV, goes for 16 kHz mono')
@@ -148,6 +150,67 @@ class Module(unittest.TestCase):
             self.run_one(wav(), Opener({'no': 'text'}))
         self.assertEqual(caught.exception.status, 'provider')
 
+    # Scribe's own shape (2026-11-25, real answers): word and spacing entries joining to the text, each with a logprob;
+    # a spacing entry often carries the doubt of the word after it.
+    BOONE = {'text': ' It needs the "Boone tool," DeepSeek said.', 'words': [
+        {'text': ' ', 'type': 'spacing', 'logprob': 0.0}, {'text': 'It', 'type': 'word', 'logprob': -0.001},
+        {'text': ' ', 'type': 'spacing', 'logprob': -0.001}, {'text': 'needs', 'type': 'word', 'logprob': -0.001},
+        {'text': ' ', 'type': 'spacing', 'logprob': -0.01}, {'text': 'the', 'type': 'word', 'logprob': -0.01},
+        {'text': ' ', 'type': 'spacing', 'logprob': -1.02}, {'text': '"Boone', 'type': 'word', 'logprob': -1.02},
+        {'text': ' ', 'type': 'spacing', 'logprob': -0.4}, {'text': 'tool,"', 'type': 'word', 'logprob': -0.05},
+        {'text': ' ', 'type': 'spacing', 'logprob': -1.006}, {'text': 'DeepSeek', 'type': 'word', 'logprob': -0.508},
+        {'text': ' ', 'type': 'spacing', 'logprob': -0.2}, {'text': 'said.', 'type': 'word', 'logprob': -0.2}]}
+
+    def test_the_words_scribe_doubted_come_back_beside_the_text_merged_and_trimmed(self):
+        self.configure()
+        reply = self.run_one(wav(), Opener(self.BOONE))
+        text = reply['text']
+        self.assertEqual(text, 'It needs the "Boone tool," DeepSeek said.')
+        self.assertEqual(reply['doubted'], [
+            {'start': 14, 'end': 24, 'text': 'Boone tool', 'logprob': -1.02},     # its spacing doubted "tool": one span
+            {'start': 27, 'end': 35, 'text': 'DeepSeek', 'logprob': -1.006}])     # the spacing's doubt, not the word's
+        for span in reply['doubted']:
+            self.assertEqual(text[span['start']:span['end']], span['text'], 'offsets into the stripped text')
+        kept = json.loads((self.state / (reply['saved'] + '.json')).read_text())
+        self.assertEqual(kept['doubted'], reply['doubted'], 'kept beside the recording, for tuning the line')
+        # The line is doubt_logprob: a stricter one keeps fewer; null reports none; nonsense keeps the default.
+        self.configure(doubt_logprob=-1.01)
+        self.assertEqual([s['text'] for s in self.run_one(wav(), Opener(self.BOONE))['doubted']], ['Boone'])
+        self.configure(doubt_logprob=None)
+        self.assertEqual(self.run_one(wav(), Opener(self.BOONE))['doubted'], [])
+        for nonsense in ('high', True, 0, 3):
+            self.configure(doubt_logprob=nonsense)
+            self.assertEqual(len(self.run_one(wav(), Opener(self.BOONE))['doubted']), 2, nonsense)
+
+    def test_doubted_words_that_cannot_be_placed_are_left_out_and_the_words_still_come_back(self):
+        self.configure()
+        words = self.BOONE['words']
+        for answer in ({**self.BOONE, 'text': 'Something else entirely.'},          # the words do not join to the text
+                       {**self.BOONE, 'words': words[:4] + [{'text': ' ', 'type': 'spacing'}] + words[5:]},  # no logprob
+                       {**self.BOONE, 'words': 'not a list'}, {'text': 'No words at all.'}):
+            reply = self.run_one(wav(), Opener(answer))
+            self.assertEqual(reply['doubted'], [])
+            self.assertEqual(reply['text'], answer['text'].strip())
+        # An emoji is two UTF-16 units, as the page counts: the span still lands on its word there.
+        emoji = {'text': '😀 Boone', 'words': [{'text': '😀', 'type': 'word', 'logprob': 0.0},
+                                                {'text': ' ', 'type': 'spacing', 'logprob': 0.0},
+                                                {'text': 'Boone', 'type': 'word', 'logprob': -2.0}]}
+        self.assertEqual(dictation.doubted_spans(emoji, -0.3), [{'start': 3, 'end': 8, 'text': 'Boone', 'logprob': -2.0}])
+
+    def test_at_most_max_doubted_spans_the_most_doubtful_in_text_order(self):
+        words, text = [], ''
+        for i in range(dictation.MAX_DOUBTED + 10):
+            if i:
+                words.append({'text': ' ', 'type': 'spacing', 'logprob': 0.0})
+                words.append({'text': 'fine', 'type': 'word', 'logprob': 0.0})
+                words.append({'text': ' ', 'type': 'spacing', 'logprob': 0.0})
+            words.append({'text': f'w{i}', 'type': 'word', 'logprob': -1.0 - (i % 2)})
+        text = ''.join(w['text'] for w in words)
+        spans = dictation.doubted_spans({'text': text, 'words': words}, -0.3)
+        self.assertEqual(len(spans), dictation.MAX_DOUBTED)
+        self.assertEqual(spans, sorted(spans, key=lambda s: s['start']))
+        self.assertEqual(sum(s['logprob'] == -2.0 for s in spans), 35, 'every -2.0 kept before any -1.0')
+
     def test_refusals_before_any_call(self):
         opener = Opener()
         with self.assertRaises(dictation.DictationError) as caught:
@@ -188,7 +251,7 @@ class Route(unittest.TestCase):
                 if isinstance(test.answer, Exception):
                     raise test.answer
                 return {'text': 'Hello there.', 'provider': 'elevenlabs', 'model': 'scribe_v3', 'seconds': 0.9,
-                        'audioSeconds': 1.0, 'saved': 'x'}
+                        'audioSeconds': 1.0, 'saved': 'x', 'doubted': [{'start': 6, 'end': 11, 'text': 'there', 'logprob': -0.5}]}
 
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.dictation = Engine
@@ -215,7 +278,8 @@ class Route(unittest.TestCase):
         status, reply = self.request(body=wav())
         self.assertEqual(status, 200)
         self.assertEqual(reply, {'schemaVersion': 1, 'text': 'Hello there.', 'provider': 'elevenlabs', 'model': 'scribe_v3',
-                                 'seconds': 0.9, 'audioSeconds': 1.0, 'saved': 'x'})
+                                 'seconds': 0.9, 'audioSeconds': 1.0, 'saved': 'x',
+                                 'doubted': [{'start': 6, 'end': 11, 'text': 'there', 'logprob': -0.5}]})
         self.assertEqual(self.calls, [wav()])
         self.assertEqual(self.request('GET')[1], {'schemaVersion': 1, 'ready': True, 'provider': 'elevenlabs',
                                                   'model': 'scribe_v3', 'maxSeconds': 1200})

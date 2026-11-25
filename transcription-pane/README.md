@@ -5366,12 +5366,22 @@ come back empty says so ("No speech heard in that 3:38 chunk … its recording i
 dropped silently. Each chunk lands at the end of the box as it stands, whatever was typed or put in by Wispr meanwhile
 (`tests/phone-dictation-landing.test.cjs`); with the keyboard up the chunk is not left selected during its Refine, so a
 key or Wispr's words never replace it. The screen stays awake while it records; with no sound at all it records nothing
-and says so. Each chunk's note in Status messages gives its round trip and ElevenLabs' share.
+and says so. Each chunk's note in Status messages gives its round trip and ElevenLabs' share, and how many of its
+words ElevenLabs doubted. **The recogniser's own doubt goes to Refine** (2026-11-25): Scribe scores every word it
+writes (`logprob`, 0 = certain); a word below **−0.3** (its own score or that of the space before it; merged with a
+doubted neighbour) comes back beside the text as `doubted` (`dictation.py` `doubted_spans`, at most 60 a chunk), and
+that chunk's Refine gets a read-only block after the chat history naming each one, marked ⟦…⟧ among its neighbours, as
+a likely mis-transcription to change readily where the context points elsewhere (`m.js` `doubtedWords`,
+`refine-defaults.js` `REFINE_DOUBTED_WORDS_PREAMBLE`). The chunk lands in the box unmarked, and any mark the model echoes
+is taken out of its result. A reply without the field (an older server), spans that no longer match the chunk, or
+none below the line: the request is exactly the one without. The line is `doubt_logprob` in `dictation.json` (`null`
+reports none), chosen on 16 of Dan's recordings: 1.7% of words, about 2.4 a minute of speech ("Boone" for boom −1.02,
+"DeepSeek" −1.01). A sound-alike written confidently as real words ("open code", −0.08) scores high and is not caught.
 Code: `static/dictation.js` (`opcDictation.create`: getUserMedia, an AudioContext started inside the tap,
 `static/dictation-worklet.js` bringing it to 16 kHz mono 16-bit PCM off the main thread, paused between recordings, one
 WAV per chunk) and
 `POST /api/dictation` (`Handler._dictation_route`, `dictation.py` `transcribe`): ElevenLabs Scribe (`scribe_v3`,
-`no_verbatim`, raw PCM) with the key in WSL `~/.config/opencode-companion/dictation.json` (mode 600; never in the
+`no_verbatim`, raw PCM, word timestamps) with the key in WSL `~/.config/opencode-companion/dictation.json` (mode 600; never in the
 browser, a reply or a log); every recording is kept first under `~/.local/state/opencode-companion/dictation/` with
 its outcome (the newest 40), so a failed transcription loses nothing. What it lacks against Wispr: Wispr's own
 corrections, dictionary and styles (Refine does the cleanup), and the words arrive after the stop, not as you talk
@@ -6319,7 +6329,8 @@ box's own context (`between`, and without it as before), and the bar naming the 
 Reply view's pass after a region Refine (none after a whole-box one), their requests, Save or Send waiting with Save now or
 Send now and ✕ Cancel, a closed note window saving nothing, ↶ and the word check;
 `test_dictation.py` `dictation.py` over a fake opener (raw PCM to ElevenLabs, settings, every recording kept and pruned,
-failures in plain words without the key) and `/api/dictation` (origin, type, size, query, the restart hold). None of
+failures in plain words without the key, the doubted words: merged, trimmed, capped, left out when they cannot be
+placed) and `/api/dictation` (origin, type, size, query, the restart hold). None of
 them is Chrome on iOS. Normal and maximized draft checks also model a stale inner
 scroll offset during focus: keyboard resizes restore the previously visible end without a focus-time scroll,
 while an already scrolled-up draft, a deliberate inner scroll, range selection or mid-text edit releases/avoids

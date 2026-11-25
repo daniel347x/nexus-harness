@@ -75,7 +75,7 @@ function fixture() {
     // What the box's input listener does with a key or Wispr's words: the text at the selection, then into the draft.
     type: words => { const v = box.value, a = box.selectionStart, b = box.selectionEnd; box.value = v.slice(0, a) + words + v.slice(b);
       box.setSelectionRange(a + words.length, a + words.length); drafts.setText(drafts.activeId(), box.value); },
-    deliver: (text, id) => ctx.phone.deliverDictated(text, id ?? drafts.activeId()),
+    deliver: (text, id, doubted) => ctx.phone.deliverDictated(text, id ?? drafts.activeId(), doubted),
     status: () => el('m-status').textContent };
 }
 const tick = async (n = 40) => { for (let i = 0; i < n; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -132,6 +132,44 @@ test('the keyboard up (⌨, Wispr): a key or Wispr\'s words during a chunk\'s Re
   h.held.shift()();
   assert.equal(await quiet, 'applied');
   assert.equal(h.box.value, 'Above.\n\nBelow, refined.');
+});
+
+// The text of the user turn the provider was sent (every content block, in order).
+const userText = call => call.messages.map(m => (Array.isArray(m.content) ? m.content.map(c => c.text || '').join('') : String(m.content))).join('\n');
+
+test('🎙 the words ElevenLabs doubted go to the chunk\'s Refine as likely mis-transcriptions, marked only there: the box never shows a mark, even one the model echoes', async () => {
+  const f = fixture();
+  f.box.value = 'We use the boom tool.'; f.drafts.setText(f.id(), f.box.value);
+  f.answers.push({ text: 'And it doesn\'t need the ⟦boom⟧ tool.' });
+  const chunk = 'And it doesn\'t need the Boone tool.', doubted = [{ start: 24, end: 29, text: 'Boone', logprob: -1.02 }];
+  assert.equal(await f.deliver(chunk, undefined, doubted), 'applied');
+  assert.equal(f.box.value, 'We use the boom tool.\n\nAnd it doesn\'t need the boom tool.', 'the echoed marks are taken out');
+  assert.equal(f.drafts.get(f.id()).text, f.box.value);
+  const user = userText(f.calls.at(-1));
+  const block = user.indexOf('===== WORDS THE SPEECH RECOGNISER DOUBTED (READ-ONLY) =====');
+  assert.ok(block > user.indexOf('</chat-history>') && block < user.indexOf('<draft-before>'), 'after the history, before the draft and the chunk');
+  assert.match(user, /LIKELY MIS-TRANSCRIPTIONS\. Take an easy hand with them/);
+  assert.match(user, /<doubted-words>\n- And it doesn't need the ⟦Boone⟧ tool\.\n<\/doubted-words>/);
+  assert.match(user, /<transcription>\nAnd it doesn't need the Boone tool\.\n<\/transcription>/, 'the chunk itself goes unmarked');
+  // Spans that do not match the chunk (an older reply, a shifted offset) and no spans at all: the request of today.
+  const plain = fixture(), shifted = fixture();
+  for (const g of [plain, shifted]) { g.box.value = 'We use the boom tool.'; g.drafts.setText(g.id(), g.box.value); }
+  assert.equal(await plain.deliver(chunk), 'applied');
+  assert.equal(await shifted.deliver(chunk, undefined, [{ start: 23, end: 28, text: 'Boone' }, { start: 'x' }, null]), 'applied');
+  assert.doesNotMatch(userText(plain.calls.at(-1)), /DOUBTED|⟦/);
+  assert.deepEqual(shifted.calls.at(-1), plain.calls.at(-1), 'byte for byte the request without doubted words');
+});
+
+test('🎙 a detached turn\'s chunk (its draft not in the box) takes its doubted words to its own Refine too, and lands unmarked', async () => {
+  const f = fixture();
+  f.box.value = 'Turn one.'; f.drafts.setText(f.id(), f.box.value);
+  const first = f.id();
+  f.drafts.add('');                                                  // ＋: the next turn's pill is the box's now
+  assert.notEqual(f.id(), first);
+  f.answers.push({ text: 'The DeepSeek ⟦run⟧.' });
+  assert.equal(await f.deliver('The deep sync run.', first, [{ start: 4, end: 13, text: 'deep sync', logprob: -1.0 }]), 'applied');
+  assert.equal(f.drafts.get(first).text, 'Turn one.\n\nThe DeepSeek run.');
+  assert.match(userText(f.calls.at(-1)), /<doubted-words>\n- The ⟦deep sync⟧ run\.\n<\/doubted-words>/);
 });
 
 test('a recording whose draft is gone: its words go to the end of the draft in the box, and the status line says so', async () => {

@@ -190,9 +190,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@deliverDictated,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on as it stands now (typed or Wispr text anywhere in it simply stays where it is), after a blank line (none in an empty draft); the box's draft, with a status line saying so, if that one is gone. Then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. With the keyboard up (⌨, Wispr) the chunk is selected only while phoneRefine reads its passage: then Dan's own caret comes back (one at the old end moves past the chunk), so a key or Wispr's words never replace the chunk; an edit during its Refine parks the result, the chunk's words staying in the box. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. Since Leg 18 a draft not shown in the box (＋ opened the next turn's pill while this one finishes) takes its chunk through the SAME Refine by id (phoneRefine's forDraft: the passage the appended words, the context the text above), so a detached turn's last chunk lands refined too.,
+  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on as it stands now (typed or Wispr text anywhere in it simply stays where it is), after a blank line (none in an empty draft); the box's draft, with a status line saying so, if that one is gone. Then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. With the keyboard up (⌨, Wispr) the chunk is selected only while phoneRefine reads its passage: then Dan's own caret comes back (one at the old end moves past the chunk), so a key or Wispr's words never replace the chunk; an edit during its Refine parks the result, the chunk's words staying in the box. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. Since Leg 18 a draft not shown in the box (＋ opened the next turn's pill while this one finishes) takes its chunk through the SAME Refine by id (phoneRefine's forDraft: the passage the appended words, the context the text above), so a detached turn's last chunk lands refined too. doubted (the words ElevenLabs doubted in this chunk, dictation.py doubted_spans) rides along to that Refine, which tells the model they are likely mis-transcriptions (phoneRefine, doubtedWords); the chunk's words land in the box exactly as they came, never marked.,
   // ]
-  async function deliverDictated(text, id) {
+  async function deliverDictated(text, id, doubted=null) {
     const words=String(text || '').trim(); if (!words) return 'empty';
     const key=drafts ? (id && drafts.get(id) ? id : drafts.activeId()) : null;
     if (drafts && id && key !== id) notice('🎙 The draft this recording began on is gone: its words went to the end of the draft in the box.',true);
@@ -206,14 +206,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const base=(drafts.get(key)?.text || '').replace(/\s+$/,''), whole=join(drafts.get(key)?.text || '');
         drafts.setText(key,whole);
         const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,
-          {id:key,value:whole,start:base ? base.length+2 : 0,end:whole.length}))();
+          {id:key,value:whole,start:base ? base.length+2 : 0,end:whole.length},doubted))();
         return await refining;
       }
       const box=$('draft'), before=box.value.replace(/\s+$/,''), start=before ? before.length+2 : 0;
       const typing=document.activeElement === box, a=box.selectionStart, b=box.selectionEnd;
       box.value=join(box.value); changedDraft(); markBreakButton();
       box.setSelectionRange(start,box.value.length); box.scrollTop=box.scrollHeight;  // no focus(): no keyboard
-      const refining=paneActivity('refine',()=>phoneRefine('refine'))();  // it reads its passage (the chunk) at once
+      const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,null,doubted))();  // it reads its passage (the chunk) at once
       // The keyboard up (⌨, Wispr): the selected chunk would be replaced by the next key or by Wispr's words. Dan's caret
       // comes back instead; one at the old end goes past the chunk, so what he says or types next follows it.
       if (typing && document.activeElement === box) {
@@ -3543,23 +3543,50 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one phone Refine request assembly (chat history with its per-block boundaries, draft before/after a selection, prompt parts) through opcRefineCore.buildRequest; phoneRefine sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+  //   comment=The one phone Refine request assembly (chat history with its per-block boundaries, draft before/after a selection, prompt parts) through opcRefineCore.buildRequest; phoneRefine sends it and the Refine-context View's Full prompt shows it, so the two never drift. doubt (a 🎙 chunk's DOUBTED WORDS block, doubtedWords) goes as buildRequest's one `between` block, after the history (not cached); without it the request is exactly as before.,
   // ]
-  function refineRequest(passage, history, boundaries=[], partSet=null) {
+  function refineRequest(passage, history, boundaries=[], partSet=null, doubt='') {
     const {original,usingSelection,start,end,transcription}=passage;
     return opcRefineCore.buildRequest({transcription,history,historyBoundaries:history.trim() ? boundaries : [],parts:partSet || parts(),
-      draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : ''});
+      draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : '',
+      ...(doubt ? {between:[{text:doubt}]} : {})});
   }
+  const DOUBTED_MAX=60, DOUBTED_AROUND=5;  // spans one chunk's block names at most (dictation.py MAX_DOUBTED); words either side
+  // @beacon[
+  //   id=opc-pane@phoneDoubtedWords,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=🎙 → ✨ The words ElevenLabs doubted in one dictated chunk (dictation.py doubted_spans: {start, end, text} in UTF-16 offsets into the chunk) as the read-only block Refine reads (refine-defaults.js REFINE_DOUBTED_WORDS_PREAMBLE: likely mis-transcriptions, to change readily where the context points elsewhere): one line per span, marked ⟦…⟧ among up to DOUBTED_AROUND words either side. Only spans that match the passage exactly, in order, count, so an old reply without the field, a malformed one or a passage that is not the chunk gives no block and Refine runs exactly as before. The marks live in that block alone: unmarkDoubted takes out any the model echoes, so none reaches the box or Send.,
+  // ]
+  function doubtedWords(transcription, spans) {
+    if (!Array.isArray(spans) || !spans.length || typeof REFINE_DOUBTED_WORDS_PREAMBLE !== 'string') return '';
+    const text=String(transcription ?? ''), tokens=[...text.matchAll(/\S+/g)].map(m=>[m.index,m.index+m[0].length]), lines=[];
+    let past=0;
+    for (const s of spans.slice(0,DOUBTED_MAX)) {
+      if (!s || !Number.isInteger(s.start) || !Number.isInteger(s.end) || s.start < past || s.end <= s.start || s.end > text.length
+        || typeof s.text !== 'string' || text.slice(s.start,s.end) !== s.text || /[⟦⟧\n]/.test(s.text)) continue;
+      const first=tokens.findIndex(t=>t[1] > s.start);
+      if (first < 0) continue;
+      let last=first; while (last+1 < tokens.length && tokens[last+1][0] < s.end) last++;
+      const from=tokens[Math.max(0,first-DOUBTED_AROUND)][0], to=Math.max(s.end,tokens[Math.min(tokens.length-1,last+DOUBTED_AROUND)][1]);
+      lines.push('- '+((from > 0 ? '…' : '')+text.slice(from,s.start)+'⟦'+s.text+'⟧'+text.slice(s.end,to)+(to < text.length ? '…' : '')).replace(/\s+/g,' '));
+      past=s.end;
+    }
+    return lines.length ? REFINE_DOUBTED_WORDS_PREAMBLE.replace('{{doubted_words}}',()=>lines.join('\n')) : '';
+  }
+  // A Refine result never keeps a ⟦ ⟧ mark the DOUBTED WORDS block put in front of the model (unless the passage had one).
+  const unmarkDoubted=(text,doubt,passage)=>doubt && !/[⟦⟧]/.test(passage) ? text.replace(/[⟦⟧]/g,'') : text;
   // @beacon[
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Settings are one activation snapshot taken before the first await (model, thinking, output cap, budget and parts); a later edit in this origin does not change this job. Genuine whole/budgeted Manager prose, or explicit no-context without target validation. With drafts it is bound to the Manager selected at its start (originHolds): selecting another Manager meanwhile neither discards nor retargets it, and RA&S sends to that Manager (chain.origin); its own conversation, still selected, must still be that generation. A host Claude target re-checks the server frozen pin (GET /api/claude/events with that read's targetRef, leafRef and fileEpoch (contextIdentity is compared from the reply, never sent; never leafUuid)) after the context read and again before apply: a replaced generation or targetRef (bindManager, even with no selection bump), a rewritten prefix, or a pin read that cannot finish never applies, while append-only growth and a streaming leaf taking its record UUID still do. At the second check the desktop's order holds: an edited draft (drafts present and its text changed) whose pin read fails for a non-stale reason parks the finished result (Use Refine result, outcome discarded) instead of failing; an unedited draft's outage still fails, parks nothing and applies nothing. The context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
+  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Settings are one activation snapshot taken before the first await (model, thinking, output cap, budget and parts); a later edit in this origin does not change this job. Genuine whole/budgeted Manager prose, or explicit no-context without target validation. With drafts it is bound to the Manager selected at its start (originHolds): selecting another Manager meanwhile neither discards nor retargets it, and RA&S sends to that Manager (chain.origin); its own conversation, still selected, must still be that generation. A host Claude target re-checks the server frozen pin (GET /api/claude/events with that read's targetRef, leafRef and fileEpoch (contextIdentity is compared from the reply, never sent; never leafUuid)) after the context read and again before apply: a replaced generation or targetRef (bindManager, even with no selection bump), a rewritten prefix, or a pin read that cannot finish never applies, while append-only growth and a streaming leaf taking its record UUID still do. At the second check the desktop's order holds: an edited draft (drafts present and its text changed) whose pin read fails for a non-stale reason parks the finished result (Use Refine result, outcome discarded) instead of failing; an unedited draft's outage still fails, parks nothing and applies nothing. The context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session. doubted (deliverDictated: the words ElevenLabs doubted in the chunk that is the passage) goes to Refine as its DOUBTED WORDS block (doubtedWords; nothing when they do not match the passage), and any ⟦ ⟧ mark the model echoes is taken out of the result (unmarkDoubted).,
   // ]
-  async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null) {
+  async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null, doubted=null) {
     // forDraft (Leg 18): a Refine of a draft the box does not show — a detached turn's chunk (deliverDictated). Its id,
     // its whole text and the passage's span come in already; every read, guard and apply below is by that id, and the
     // box is touched only if it happens to show that draft again unchanged when the result lands.
+    // doubted: a 🎙 chunk's words ElevenLabs doubted, offsets into that chunk (the passage); see doubtedWords.
     if (!forDraft) $('draft').classList.remove('m-refined');
     // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
     const id=forDraft ? forDraft.id : (drafts ? drafts.activeId() : null);
@@ -3573,7 +3600,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
     const box=$('draft'), passage=forDraft ? opcRefineCore.passage(forDraft.value,forDraft.start,forDraft.end)
       : (sinceBreak ? breakPassage(box) : refinePassage(box)), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
-      rev=draftRev(id), omit=noContext();
+      rev=draftRev(id), omit=noContext(), doubt=doubtedWords(transcription,doubted);
     // With drafts this job is bound to the Manager selected now (t): selecting another never stops or retargets it, and RA&S
     // sends to t (chain.origin). Without drafts (one box) the selection must still hold, as before.
     const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
@@ -3605,13 +3632,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       if (!holds() || !draftSame(id,rev,original))
         throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
-      const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved));
+      const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved),doubt);
       say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context')+'…'+(backupNote ? ' '+backupNote : ''),false,!backupNote);
       const result=await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,
         system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,routerCache:true,
         cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      const cleaned=result.text.replace(/\s+$/,''), next=original.slice(0,start)+cleaned+original.slice(end);
+      const cleaned=unmarkDoubted(result.text.replace(/\s+$/,''),doubt,transcription), next=original.slice(0,start)+cleaned+original.slice(end);
       // Checkpoint 2: the same pin, after inference and before apply. A known-stale result follows the
       // existing park (never presented as current). An outage fails with the words left as they are,
       // except an edited draft, which takes that same edit park (the desktop's order: edited first).
