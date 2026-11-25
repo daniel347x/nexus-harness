@@ -121,3 +121,60 @@ def test_wire_format_by_path():
     assert models.wire_format("/openai/v1/responses") == "responses"
     assert models.wire_format("/v1/messages") == "messages"
     assert models.wire_format("/go/zen/go/v1/chat/completions") == "chat"
+
+
+# --- round 2 ------------------------------------------------------------------------------------------------------
+def test_every_arm_is_only_a_model_and_every_keyed_route_has_a_host():
+    for arm, model in models.MODEL_ARMS.items():
+        assert set(model) == {"providerID", "id", "variant"}, arm       # it becomes the session's model verbatim
+        assert not model["id"].endswith("-fast"), arm                   # GPT stays on the standard tier
+    keyed = {m["providerID"] for m in models.MODEL_ARMS.values()} - {"openai"}
+    assert keyed <= set(models.KEYED)
+    assert set(models.ARM_NOTES) <= set(models.MODEL_ARMS)
+
+
+def test_catalog_rate_takes_the_context_tier_a_request_exceeds():
+    entry = {"cost": [{"input": 2, "output": 6, "cache": {"read": 0.5, "write": 0}},
+                      {"tier": {"type": "context", "size": 200000}, "input": 4, "output": 12, "cache": {"read": 1}}]}
+    assert models.catalog_rate(entry, 150_000) == (2, 0.5, 0, 6)
+    assert models.catalog_rate(entry, 300_000) == (4, 1, 0, 12)
+    assert models.catalog_rate({"cost": []}, 300_000) is None and models.catalog_rate(None, 1) is None
+
+
+def _run(tmp_path, messages, entry=None):
+    class Run:
+        out = tmp_path
+    (tmp_path / "session-export.json").write_text(json.dumps({"data": {"messages": messages}}))
+    if entry:
+        (tmp_path / "model-entry.json").write_text(json.dumps(entry))
+    return Run()
+
+
+def test_usage_prices_an_unlisted_model_from_its_own_catalog_entry(tmp_path):
+    call = {"type": "assistant", "model": {"providerID": "opencode-go", "id": "grok-4.7", "variant": "xhigh"},
+            "tokens": {"input": 1_000_000, "output": 1_000_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}}
+    entry = {"providerID": "opencode-go", "id": "grok-4.7",
+             "cost": [{"input": 2, "output": 6, "cache": {"read": 0.5}},
+                      {"tier": {"type": "context", "size": 200000}, "input": 4, "output": 12, "cache": {"read": 1}}]}
+    u = models.usage(_run(tmp_path, [{"type": "user"}] * 54 + [call], entry))
+    assert u["calls"] == 1 and u["usd_api"] == 16.0                      # the long tier: 1M × $4 + 1M × $12
+    assert u["price_basis"] == {"opencode-go/grok-4.7": "the box catalog's own price (model-entry.json)"}
+
+
+def test_final_answer_points_at_the_last_assistant_text_after_the_cut(tmp_path):
+    msgs = [{"type": "user", "id": f"u{i}"} for i in range(54)] + [
+        {"type": "assistant", "id": "msg_a", "content": [{"type": "text", "text": "first"}]},
+        {"type": "assistant", "id": "msg_b", "content": [{"type": "text", "text": "the answer"}]},
+        {"type": "assistant", "id": "msg_c", "content": [{"type": "tool", "name": "shell"}]},
+        {"type": "idle", "id": "msg_d"}]
+    fa = models.final_answer(_run(tmp_path, msgs))
+    assert fa["final_message_id"] == "msg_b" and fa["final_message_index"] == 55
+    assert (tmp_path / "grader/final-message.md").read_text() == "the answer\n"
+
+
+def test_mounts_parse_mode_fs_and_source_root():
+    info = ("36 35 0:31 /__daniel347x/runs/r2-x/home /home/daniel347x rw,nosuid,relatime - 9p drvfs rw\n"
+            "40 35 8:32 /usr /usr ro,relatime - ext4 /dev/sdc ro\n")
+    assert models._mounts(info) == [
+        {"at": "/home/daniel347x", "mode": "rw", "fs": "9p", "root": "/__daniel347x/runs/r2-x/home"},
+        {"at": "/usr", "mode": "ro", "fs": "ext4", "root": "/usr"}]

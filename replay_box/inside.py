@@ -10,6 +10,7 @@ runs) and drives one mode:
   probe3, capture3, option3  start with the job's original empty session and repository, not a worktree or history
   capturem, optionm  the model A/B (models.py): the rebuilt history without thinking, the arm's model, #54 verbatim;
             every route's request bodies recorded, provider keys sent by the proxy
+  sandboxm  every service up with every route closed, no session: where a run can write (models.sandbox_check)
 Everything it starts is stopped on exit.
 """
 from __future__ import annotations
@@ -101,8 +102,23 @@ git -C {wt} status --short
     return {"worktree_status": r.stdout.strip()}
 
 
+def inotify_room() -> bool:
+    """Whether this user can still create an inotify instance. OpenCode 2.3.2 needs one for its file watcher, and
+    when the per-user limit is used up its first request deadlocks (seen 2026-11-25, with ~130 Claude Code processes
+    holding one each): the box refuses to start instead of hanging."""
+    import ctypes
+    fd = ctypes.CDLL(None, use_errno=True).inotify_init1(0)
+    if fd < 0:
+        return False
+    os.close(fd)
+    return True
+
+
 def start_services(run: box.Run, *, capture_only: bool, arm: str | None = None,
                    opening_fixture: bool = False, models: bool = False) -> OpenCodeAPI:
+    if not inotify_room():
+        raise RuntimeError("this user has no inotify instance free (fs.inotify.max_user_instances is used up): the "
+                           "box's OpenCode would deadlock on its first request, so the box does not start")
     if run.option3:
         from replay_box.option3 import start_stub
         start_stub(run, arm or "A", start)
@@ -130,13 +146,17 @@ def start_services(run: box.Run, *, capture_only: bool, arm: str | None = None,
     start("opencode", box.bwrap(run, [str(box.AGENT_HOME / ".opencode/bin/opencode"), "serve", "--service"], env), run)
     wait_port(4096, timeout=180)
     api = OpenCodeAPI("http://127.0.0.1:4096", run.password)
-    end = time.time() + 120
+    end = time.time() + 300
     while time.time() < end:
-        code, _ = api.call("GET", "/api/agent", timeout=30)
+        try:
+            code, _ = api.call("GET", "/api/agent", timeout=60)
+        except OSError:          # its first answer can outlast one socket timeout while it loads: ask again
+            code = None
         if code == 200:
+            write_json(run.out / "opencode-ready.json", {"seconds": round(300 - (end - time.time()), 1)})
             return api
         time.sleep(1)
-    raise RuntimeError("the box's OpenCode did not answer /api/agent")
+    raise RuntimeError("the box's OpenCode did not answer /api/agent within 300 s")
 
 
 def box_credentials() -> list[dict]:
@@ -283,7 +303,7 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
 #   id=oc-replay-box@inside.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Starts the isolated services and supervises both OpenCode cuts; the job-start modes include the offline side-channel and helper launch proof; the model A/B modes import the rebuilt history under the arm's model and deliver #54 verbatim.,
+#   comment=Starts the isolated services and supervises both OpenCode cuts; the job-start modes include the offline side-channel and helper launch proof; the model A/B modes import the rebuilt history under the arm's model and deliver #54 verbatim, or (sandboxm) check where a run can write.,
 # ]
 def main(argv=None) -> int:
     """Supervise both OpenCode cuts, including the job-start side-channel proof and the model A/B, and stop the
@@ -292,14 +312,14 @@ def main(argv=None) -> int:
     ap.add_argument("--run", required=True)
     ap.add_argument("--mode", required=True,
                     choices=("probe", "capture", "option1", "probe3", "capture3", "script3", "option3",
-                             "capturem", "optionm"))
+                             "capturem", "optionm", "sandboxm"))
     ap.add_argument("--arm", choices=sorted(ARMS))
     ap.add_argument("--model-arm", help="the model A/B's arm (models.MODEL_ARMS)")
     ap.add_argument("--deadline", type=int, default=5400)
     ap.add_argument("--opening-reference", action="store_true")
     a = ap.parse_args(argv)
-    models_mode = a.mode in ("capturem", "optionm")
-    if models_mode and not a.model_arm:
+    models_mode = a.mode in ("capturem", "optionm", "sandboxm")
+    if a.mode in ("capturem", "optionm") and not a.model_arm:
         ap.error("--model-arm is required for the model A/B modes")
     if a.opening_reference and a.mode != "capture3":
         ap.error("--opening-reference requires an offline Option 3 capture")
@@ -322,11 +342,13 @@ def main(argv=None) -> int:
             from replay_box import models
             models.write_provider_keys(run)
         api = start_services(run, capture_only=a.mode in ("capture", "probe", "capture3", "probe3", "script3",
-                                                          "capturem"),
+                                                          "capturem", "sandboxm"),
                              arm=a.arm, opening_fixture=a.mode == "capture3", models=models_mode)
         if run.option3:
             launch = read_json(run.kit / "launch.json")
             sid = option3.start_session(run, api, launch, capture=a.mode == "capture3", reference=a.opening_reference)
+        elif a.mode == "sandboxm":
+            sid = None
         elif models_mode:
             sid = models.import_rebuilt(run, api, a.model_arm)
         else:
@@ -370,6 +392,9 @@ def main(argv=None) -> int:
             summary["delivered"] = deliver(api, sid, "A")
             summary["outcome"] = wait_idle(api, sid, a.deadline)
             summary.update(collect(run, api, sid))
+        elif a.mode == "sandboxm":
+            server = next((p for p in PROCS if "serve" in p.args), None)
+            summary["sandbox"] = models.sandbox_check(run, in_box, server.pid if server else None)
         else:
             summary["delivered"] = deliver(api, sid, a.arm)
             summary["outcome"] = wait_idle(api, sid, a.deadline)

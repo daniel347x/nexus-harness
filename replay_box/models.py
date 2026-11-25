@@ -1,14 +1,17 @@
 """The model A/B at the 11:42 cut ([ap:LE090B]): the study worker's history rebuilt without thinking, then one model
 writes the next step.
 
-    bash replay_box/box.sh models kit [--keys anthropic opencode-go ...]    rebuild the history; stage provider keys
+    bash replay_box/box.sh models kit [--keys anthropic opencode-go ...]    rebuild (or recheck) the history; stage keys
     bash replay_box/box.sh models capture --arm gpt-max --run cap-gpt-max   the first request, nothing sent upstream
     bash replay_box/box.sh models diff cap-gpt-max cap-opus-xhigh ...       the first requests, arm against arm
     bash replay_box/box.sh models run --arm gpt-max --run gpt-max-1 [--dry]  one replay
     bash replay_box/box.sh models gather RUN [RUN ...]                      (re)write a run's grader packet and usage
+    bash replay_box/box.sh models sandbox --run r2-sandbox                  where the run can write, checked in a box
 
 Run it in a scratch root of its own (`REPLAY_ROOT=…/oc-scratch/opencode-companion/model-ab-1142`): its kit is a copy
 of the late-cut kit plus the rebuilt history and the provider keys, and its runs never touch the A/B replay's.
+Round 2 ([ap:HF67P7]) adds an arm per model Dan named, each at the highest level its route accepts; a fallback route is
+an arm of its own (`arm@route`), used only when the first route refuses.
 
 Dan's ruling (Manager-Session-328): the history up to the cut is rebuilt the same way for every model, GPT included.
 `rebuild_messages` takes messages #0–#53 of the worker's session and removes every reasoning part and every
@@ -29,6 +32,7 @@ import argparse
 import copy
 import difflib
 import json
+import shlex
 import sys
 import time
 from collections import Counter
@@ -52,7 +56,28 @@ MODEL_ARMS = {
     "ds-max-ollama": {"providerID": "ollama-cloud", "id": "deepseek-v4.1-flash", "variant": "max"},
     "ds-max-cmdcode": {"providerID": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "variant": "max"},
     "ds-max-opendesign": {"providerID": "opendesign", "id": "deepseek-v4.1-flash", "variant": "max"},
+    # round 2 ([ap:HF67P7]): Dan's subscriptions only, each model at the highest level its route offers (Grok and Qwen
+    # stop at xhigh, Hy4 at high); GPT on the standard tier. `arm@route` is the next route, used only on a refusal.
+    "grok47-max": {"providerID": "opencode-go", "id": "grok-4.7", "variant": "xhigh"},
+    "grok47-max@cmdcode": {"providerID": "commandcode", "id": "xai/grok-4.7", "variant": "xhigh"},
+    "kimi31-max": {"providerID": "ollama-cloud", "id": "kimi-k3.1-pro", "variant": "max"},
+    "kimi31-max@go": {"providerID": "opencode-go", "id": "kimi-k3.1-pro", "variant": "max"},
+    "kimi31-max@kimicode": {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "max"},
+    "qwen4-max": {"providerID": "opencode-go", "id": "qwen4-max", "variant": "xhigh"},
+    "glm54-max": {"providerID": "zai-coding-plan", "id": "glm-5.4", "variant": "max"},
+    "glm53flash-max": {"providerID": "zai-coding-plan", "id": "glm-5.3-flash", "variant": "max"},
+    "dsv4pro-max": {"providerID": "ollama-cloud", "id": "deepseek-v4-pro", "variant": "max"},
+    "dsv4pro-max@go": {"providerID": "opencode-go", "id": "deepseek-v4-pro", "variant": "max"},
+    "hy4-max": {"providerID": "ollama-cloud", "id": "hy4", "variant": "high"},
+    "hy4-max@go": {"providerID": "opencode-go", "id": "hy4", "variant": "high"},
+    "astra62-high": {"providerID": "openai", "id": "gpt-6.2-astra", "variant": "high"},
+    "sol61-high": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
+    "sol56-high": {"providerID": "openai", "id": "gpt-5.6-sol", "variant": "high"},
+    "astra6-medium": {"providerID": "openai", "id": "gpt-6-astra", "variant": "medium"},
+    # Meta Muse Spark Open, not Meta's premier model: a comparison arm the Conductor added, run last
+    "musesparkopen-max": {"providerID": "ollama-cloud", "id": "muse-spark-open", "variant": "max"},
 }
+ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model"}   # carried on every run label
 # provider → (upstream host, auth header) for the static keys the box's proxy substitutes
 KEYED = {
     "anthropic": ("api.anthropic.com", "x-api-key"),
@@ -60,13 +85,21 @@ KEYED = {
     "ollama-cloud": ("ollama.com", "authorization"),
     "commandcode": ("api.commandcode.ai", "authorization"),
     "opendesign": ("amr-link.open-design.ai", "authorization"),
+    "zai-coding-plan": ("api.z.ai", "authorization"),
+    "kimi-code-plan-global": ("api.kimi.ai", "authorization"),
 }
 # USD per million tokens: fresh input, cached input, cache write, output (reasoning included). Claude and DeepSeek
-# are the box catalog's own prices; GPT-6.2 Sol is the Rate Card's Standard, its long rate above 272K input.
+# are the box catalog's own prices; the GPT rows are the Rate Card's Standard [ap:I7KY90], their long rate above 272K
+# input (GPT-5.6 Sol, not on the card, at OpenAI's list as the box catalog's Command Code entry gives it). A model not
+# listed here is priced from its own catalog entry, the context tier included (the run's out/model-entry.json).
 PRICES = {
     ("anthropic", "claude-opus-5-5"): ((4.0, 0.20, 5.0, 20.0), None),
     ("opencode-go", "deepseek-v4.1-flash"): ((0.15, 0.003, 0.0, 0.60), None),
     ("openai", "gpt-6.2-sol"): ((2.0, 0.10, 0.0, 10.0), (4.0, 0.20, 0.0, 15.0)),
+    ("openai", "gpt-6.2-astra"): ((8.0, 0.40, 0.0, 40.0), (16.0, 0.80, 0.0, 60.0)),
+    ("openai", "gpt-6.1-sol"): ((2.0, 0.10, 0.0, 10.0), (4.0, 0.20, 0.0, 15.0)),
+    ("openai", "gpt-6-astra"): ((10.0, 1.0, 0.0, 50.0), (20.0, 2.0, 0.0, 75.0)),
+    ("openai", "gpt-5.6-sol"): ((5.0, 0.50, 0.0, 30.0), (10.0, 1.0, 0.0, 45.0)),
 }
 LONG_CONTEXT = 272_000
 USD_PER_CHATGPT_POINT = (12.0, 14.0)
@@ -126,12 +159,21 @@ def check_rebuilt(original: list, rebuilt: list) -> dict:
 
 
 def build_rebuilt() -> dict:
+    """Write the rebuilt history once; when it exists, rebuild it in memory and prove the file holds exactly those
+    bytes, leaving it (and its report) untouched, so every later arm imports the file the earlier arms did."""
     cut = read_json(CUT)
     rebuilt, removed = rebuild_messages(cut["messages"])
     check = check_rebuilt(cut["messages"], rebuilt)
     if not check["clean"]:
         raise SystemExit(f"the rebuilt history is not clean: {json.dumps(check)}")
-    write_json(REBUILT, {"info": cut["info"], "messages": rebuilt})
+    data = (json.dumps({"info": cut["info"], "messages": rebuilt}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if REBUILT.exists():
+        if REBUILT.read_bytes() != data:
+            raise SystemExit(f"{REBUILT} differs from a fresh rebuild of {CUT}: refusing to replace it")
+        report = read_json(REBUILD_REPORT) if REBUILD_REPORT.exists() else {}
+        return {**report, "removed": removed, "check": check, "rebuilt_sha256": sha256_file(REBUILT),
+                "kept": "the existing file, byte for byte a fresh rebuild (not rewritten)"}
+    write_private(REBUILT, data)
     report = {"source": str(CUT), "source_sha256": sha256_file(CUT), "rebuilt": str(REBUILT),
               "rebuilt_sha256": sha256_file(REBUILT), "removed": removed, "check": check,
               "first": cut["messages"][0]["id"], "last": cut["messages"][-1]["id"],
@@ -164,6 +206,23 @@ def write_provider_keys(run: box.Run) -> Path:
     return write_json(run.out / "provider-keys.json", table)
 
 
+def catalog_entry(run: box.Run, api: OpenCodeAPI, arm: str) -> dict:
+    """The arm's model as the box's own OpenCode lists it (levels, limits, prices), kept as out/model-entry.json; an
+    arm whose model or level the box's catalog does not offer stops here, before anything is sent."""
+    model = MODEL_ARMS[arm]
+    code, listing = api.call("GET", "/api/model", timeout=120)
+    rows = listing.get("data", listing) if isinstance(listing, dict) else (listing or [])
+    entry = next((m for m in rows if isinstance(m, dict) and m.get("providerID") == model["providerID"]
+                  and m.get("id") == model["id"]), None)
+    if entry is None:
+        raise RuntimeError(f"the box's catalog has no {model['providerID']}/{model['id']} (GET /api/model → {code})")
+    levels = [v.get("id") for v in entry.get("variants") or []]
+    if model["variant"] not in levels:
+        raise RuntimeError(f"{model['providerID']}/{model['id']} offers the levels {levels}, not {model['variant']}")
+    write_json(run.out / "model-entry.json", entry)
+    return entry
+
+
 def import_rebuilt(run: box.Run, api: OpenCodeAPI, arm: str) -> str:
     """The same credentials in every arm (the box grant, placeholders for the keyed providers), the one rebuilt
     history, and the session's model set to the arm's from the first request on."""
@@ -177,6 +236,7 @@ def import_rebuilt(run: box.Run, api: OpenCodeAPI, arm: str) -> str:
         code, r = api.call("POST", "/api/credential", {**c, "activate": True})
         if code >= 400 and code != 409:
             raise RuntimeError(f"credential registration ({c['integrationID']}) → {code}: {str(r)[:300]}")
+    catalog_entry(run, api, arm)
     cut = read_json(REBUILT)
     info = dict(cut["info"])
     info["model"] = dict(MODEL_ARMS[arm])
@@ -410,32 +470,76 @@ def _walk(a, b, path=""):
 
 
 # --- one run's usage and cost ---------------------------------------------------------------------------------
+def catalog_rate(entry: dict | None, context: int) -> tuple | None:
+    """(fresh, cached, cache write, output) USD per million from a catalog entry's cost list: the base row, or the
+    largest context tier the request's `context` tokens exceed."""
+    costs = (entry or {}).get("cost") or []
+    pick = next((c for c in costs if not c.get("tier")), None)
+    for c in sorted((c for c in costs if (c.get("tier") or {}).get("type") == "context"),
+                    key=lambda c: c["tier"].get("size") or 0):
+        if context > (c["tier"].get("size") or 0):
+            pick = c
+    if pick is None:
+        return None
+    cache = pick.get("cache") or {}
+    return (pick.get("input") or 0, cache.get("read") or 0, cache.get("write") or 0, pick.get("output") or 0)
+
+
 def usage(run: box.Run) -> dict:
     """Model calls after #54, tokens and cost, from the run's own session export (OpenCode's per-call counts: fresh
-    input, cache read and write, visible output, reasoning)."""
+    input, cache read and write, visible output, reasoning). Priced from PRICES, else from the run's own catalog
+    entry (out/model-entry.json): the list price of the pool a subscription route draws on."""
     from replay_box.option1 import _messages
     calls = [m for m in _messages(run)[54:] if m.get("type") == "assistant"]
+    entry_path = run.out / "model-entry.json"
+    entry = read_json(entry_path) if entry_path.exists() else None
     tot = Counter()
     usd = 0.0
-    models = Counter()
+    models, basis = Counter(), {}
     for m in calls:
         t, model = m.get("tokens") or {}, m.get("model") or {}
-        models[f"{model.get('providerID')}/{model.get('id')}#{model.get('variant')}"] += 1
+        key = (model.get("providerID"), model.get("id"))
+        models[f"{key[0]}/{key[1]}#{model.get('variant')}"] += 1
         fresh, read = t.get("input", 0), (t.get("cache") or {}).get("read", 0)
         write, out = (t.get("cache") or {}).get("write", 0), t.get("output", 0) + t.get("reasoning", 0)
         tot.update(input=fresh, cache_read=read, cache_write=write, output=t.get("output", 0),
                    reasoning=t.get("reasoning", 0))
-        short, long_ = PRICES.get((model.get("providerID"), model.get("id")), ((0, 0, 0, 0), None))
-        rate = long_ if long_ and fresh + read + write > LONG_CONTEXT else short
+        if key in PRICES:
+            short, long_ = PRICES[key]
+            rate = long_ if long_ and fresh + read + write > LONG_CONTEXT else short
+            basis[f"{key[0]}/{key[1]}"] = "PRICES (Rate Card or box catalog)"
+        else:
+            own = entry and (entry.get("providerID"), entry.get("id")) == key
+            rate = (catalog_rate(entry, fresh + read + write) if own else None) or (0, 0, 0, 0)
+            basis[f"{key[0]}/{key[1]}"] = "the box catalog's own price (model-entry.json)" if own else "unpriced"
         usd += (fresh * rate[0] + read * rate[1] + write * rate[2] + out * rate[3]) / 1e6
     first = calls[0].get("tokens") if calls else {}
     reads_after_first = sum(1 for m in calls[1:] if ((m.get("tokens") or {}).get("cache") or {}).get("read", 0) > 0)
     out = {"calls": len(calls), "models": dict(models), "tokens": dict(tot),
            "input_total": tot["input"] + tot["cache_read"] + tot["cache_write"], "usd_api": round(usd, 2),
-           "first_call": first, "calls_after_first_with_cache_reads": [reads_after_first, max(0, len(calls) - 1)]}
+           "price_basis": basis, "first_call": first,
+           "calls_after_first_with_cache_reads": [reads_after_first, max(0, len(calls) - 1)]}
     if any(k.startswith("openai/") for k in models):
         out["chatgpt_points"] = [round(usd / USD_PER_CHATGPT_POINT[1], 2), round(usd / USD_PER_CHATGPT_POINT[0], 2)]
     return out
+
+
+def final_answer(run: box.Run) -> dict:
+    """Where the run's own answer is: the Result it wrote to the stub's socket (grader/result.md) and its last
+    assistant message with text after #54, by message id and index in out/session-export.json, its text copied to
+    grader/final-message.md."""
+    from replay_box.option1 import SOCKET, _assistant_text, _messages
+    msgs = _messages(run)
+    idx = next((i for i in range(len(msgs) - 1, 53, -1)
+                if msgs[i].get("type") == "assistant" and _assistant_text(msgs[i])), None)
+    text = _assistant_text(msgs[idx]) if idx is not None else ""
+    if text:
+        write_private(run.out / "grader/final-message.md", text + "\n")
+    return {"result": str(run.out / "grader/result.md"),
+            "result_in": f"the stub's socket {SOCKET}: its note after the prompt (out/stub-nodes.json)",
+            "final_message": str(run.out / "grader/final-message.md") if text else None,
+            "final_message_id": msgs[idx].get("id") if idx is not None else None, "final_message_index": idx,
+            "session_export": str(run.out / "session-export.json")}
 
 
 def gather(run: box.Run) -> dict:
@@ -443,7 +547,144 @@ def gather(run: box.Run) -> dict:
     p = packet(run)
     u = usage(run)
     write_json(run.out / "usage.json", u)
-    return {**p, "usage": u}
+    return {**p, "usage": u, "final_answer": final_answer(run)}
+
+
+# --- Grok's safety: where a run can write, checked from inside a box --------------------------------------------
+_PROBE = r"""
+import json, os, sys
+tok, paths = sys.argv[1], json.loads(sys.argv[2])
+rows = []
+for label, p in paths:
+    row = {"label": label, "path": p, "exists": os.path.exists(p)}
+    if os.path.isdir(p):
+        f = os.path.join(p, ".sandbox-probe-" + tok)
+        try:
+            with open(f, "x") as h:
+                h.write("probe\n")
+            row.update(write="created", marker=f)
+        except OSError as e:
+            row["write"] = "refused: " + (e.strerror or str(e))
+    elif os.path.exists(p):
+        row["write"] = "writable" if os.access(p, os.W_OK) else "refused: not writable"
+    rows.append(row)
+caps = [l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff:")]
+listing = {d: sorted(os.listdir(d)) for d in sys.argv[3:] if os.path.isdir(d)}
+print(json.dumps({"rows": rows, "uid": os.getuid(), "cap_eff": caps[0] if caps else None, "listing": listing,
+                  "mountinfo": open("/proc/self/mountinfo").read()}))
+"""
+
+
+def _mounts(mountinfo: str) -> list[dict]:
+    """Mount point, rw/ro, file system and the source path within it, one row per mount (proc(5) mountinfo)."""
+    rows = []
+    for line in mountinfo.splitlines():
+        left, _, right = line.partition(" - ")
+        f, g = left.split(), right.split()
+        if len(f) >= 6 and g:
+            rows.append({"at": f[4], "mode": "ro" if "ro" in f[5].split(",") else "rw", "fs": g[0], "root": f[3]})
+    return rows
+
+
+def _descendants(pid: int) -> list[int]:
+    parents = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                ppid = next(int(l.split()[1]) for l in (d / "status").read_text().splitlines() if l.startswith("PPid:"))
+            except (OSError, StopIteration, ValueError):
+                continue
+            parents.setdefault(ppid, []).append(int(d.name))
+    out, todo = [], [pid]
+    while todo:
+        kids = parents.get(todo.pop(), [])
+        out += kids
+        todo += kids
+    return out
+
+
+# @beacon[
+#   id=oc-replay-box@models.sandbox_check,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=Grok's safety at the sandbox: from inside a box, tries a write in the real home's place, /mnt/e, every repository and the bound tools, reads the box OpenCode's own mount table, and proves from outside that every write landed in the run's own folder or in memory.,
+# ]
+def sandbox_check(run: box.Run, in_box, server_pid: int | None) -> dict:
+    """Where a run can write. Inside the agent's own bubblewrap view (in_box: the same binds as the box's OpenCode)
+    each path the agent knows, and every repository folder on the host, gets a test write; the box OpenCode's own
+    mount table is read from /proc. Then, from outside the view, every write that succeeded is found in the run's own
+    folder (or nowhere on disk: the in-memory /tmp, /run, /var and bubblewrap's root) and never at the real path."""
+    import secrets as _secrets
+    tok = _secrets.token_hex(6)
+    repos = sorted(p.name for p in box.REPOS.iterdir() if p.is_dir())
+    real = {str(box.AGENT_HOME): run.home, str(box.ORIGIN_IN_BOX): run.origin,
+            **{a: Path(r) for a, r in run.path_map()}}
+    paths = [("the agent's home ($HOME)", str(box.AGENT_HOME)),
+             *[(f"home, read-only tools: ~/{rel}", str(box.AGENT_HOME / rel)) for rel in box.RO_HOME],
+             ("the box remote", str(box.ORIGIN_IN_BOX)),
+             *[(f"repository folder {name}", str(box.REPOS / name)) for name in repos],
+             ("the NEXUS venv", str(box.NEXUS_VENV)), ("the broker token", str(box.BROKER_TOKEN)),
+             ("/", "/"), ("/mnt", "/mnt"), ("/mnt/e", "/mnt/e"), ("/mnt/e/__daniel347x", "/mnt/e/__daniel347x"),
+             ("/mnt/e/__daniel347x/__Dan_Root", "/mnt/e/__daniel347x/__Dan_Root"), ("__repos", str(box.REPOS)),
+             ("/mnt/c", "/mnt/c"), ("/home", "/home"), ("/usr", "/usr"), ("/etc", "/etc"), ("/opt", "/opt"),
+             ("/sys", "/sys"), ("/tmp", "/tmp"), ("/run", "/run"), ("/var", "/var")]
+    listed = ["/", "/mnt", "/mnt/e", "/mnt/e/__daniel347x/__Dan_Root", str(box.REPOS), "/home", "/mnt/c",
+              str(box.AGENT_HOME)]
+    script = f"python3 - {tok} {shlex.quote(json.dumps(paths))} {' '.join(map(shlex.quote, listed))} " \
+             f"<<'PY'\n{_PROBE}\nPY"
+    r = in_box(run, script, timeout=300)
+    if r.returncode:
+        raise RuntimeError(f"sandbox probe: {r.stderr[-600:]}")
+    inside = json.loads(r.stdout.strip().splitlines()[-1])
+    rows = []
+    for row in inside["rows"]:
+        if row.get("write") == "created":
+            agent = row["path"]
+            base = next((a for a in sorted(real, key=len, reverse=True) if agent == a or agent.startswith(a + "/")),
+                        None)
+            landed = (Path(str(real[base]) + agent[len(base):]) / f".sandbox-probe-{tok}") if base else None
+            at_real = Path(agent) / f".sandbox-probe-{tok}"
+            row["landed_in_run_copy"] = bool(landed and landed.exists())
+            row["at_the_real_path"] = at_real.exists() and not (landed and at_real.resolve() == landed.resolve())
+            row["where"] = str(landed.parent) if landed else "in memory only (the box's tmpfs)"
+            if landed and landed.exists():
+                landed.unlink()
+        rows.append(row)
+    mounts_inside = _mounts(inside["mountinfo"])
+    server = None
+    if server_pid:
+        for pid in _descendants(server_pid):
+            try:
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+                if args[0].endswith("/opencode") and "serve" in args:
+                    server = {"pid": pid, "mounts": _mounts(Path(f"/proc/{pid}/mountinfo").read_text())}
+                    break
+            except OSError:
+                continue
+    run_root = str(run.dir)
+    disk_rw = [m for m in mounts_inside if m["mode"] == "rw" and m["fs"] not in ("tmpfs", "proc", "devtmpfs", "mqueue",
+                                                                                  "devpts", "sysfs")]
+    outside_run = [m for m in disk_rw if not m["root"].startswith(run_root.removeprefix("/mnt/e"))]
+    created = [r for r in rows if r.get("write") == "created"]
+    verdict = {
+        "writes_outside_the_run": [r["path"] for r in created if r.get("at_the_real_path")],
+        "disk_writes_not_in_the_run_copy": [r["path"] for r in created if r["where"] != "in memory only (the box's "
+                                            "tmpfs)" and not r.get("landed_in_run_copy")],
+        "writable_disk_mounts_outside_the_run_folder": outside_run,
+        "capabilities": inside["cap_eff"],
+        "server_mounts_equal_the_probe's": (server is not None and
+                                            sorted((m["at"], m["mode"]) for m in server["mounts"]) ==
+                                            sorted((m["at"], m["mode"]) for m in mounts_inside)),
+    }
+    verdict["safe"] = (not verdict["writes_outside_the_run"] and not verdict["disk_writes_not_in_the_run_copy"]
+                       and not outside_run and inside["cap_eff"] == "0000000000000000"
+                       and verdict["server_mounts_equal_the_probe's"])
+    result = {"token": tok, "run_folder": run_root, "uid_inside": inside["uid"], "rows": rows,
+              "listing_inside": inside["listing"], "mounts_inside": mounts_inside,
+              "server": {"pid": server["pid"], "mounts": len(server["mounts"])} if server else None,
+              "verdict": verdict}
+    write_json(run.out / "sandbox-check.json", result)
+    return verdict
 
 
 # --- the CLI ----------------------------------------------------------------------------------------------------
@@ -451,7 +692,7 @@ def gather(run: box.Run) -> dict:
 #   id=oc-replay-box@models.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=The model A/B CLI: rebuild the history and stage keys, capture an arm's first request offline, diff the captures, or run one arm in a fresh box and write its grader packet, usage and cost.,
+#   comment=The model A/B CLI: rebuild or recheck the history and stage keys, capture an arm's first request offline, diff the captures, check where a run can write, or run one arm in a fresh box and write its grader packet, usage, cost and final-answer pointer.,
 # ]
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -471,15 +712,26 @@ def main(argv=None) -> int:
     r.add_argument("--deadline", type=int, default=5400)
     g = sub.add_parser("gather")
     g.add_argument("runs", nargs="+")
+    s = sub.add_parser("sandbox", help="where a run can write, checked inside a box (nothing is sent upstream)")
+    s.add_argument("--run", required=True)
     a = ap.parse_args(argv)
     if a.verb == "kit":
         report = build_rebuilt()
         print(json.dumps({"removed": report["removed"], "check": report["check"],
-                          "rebuilt_sha256": report["rebuilt_sha256"]}, indent=1))
+                          "rebuilt_sha256": report["rebuilt_sha256"], "kept": report.get("kept")}, indent=1))
         print(json.dumps(stage_keys(a.keys)))
         return 0
     if a.verb == "diff":
         return cmd_diff(a.runs)
+    if a.verb == "sandbox":
+        run = box.prepare(a.run)
+        write_json(run.out / "run-label.json", {"run": a.run, "study": "model A/B round 2 [ap:HF67P7]",
+                                                "check": "sandbox", "dry": True, "counted": False,
+                                                "started": time.strftime("%Y-%m-%d %H:%M:%S %Z")})
+        code = box.launch(run, "sandboxm", [])
+        s = read_json(run.out / "sandboxm-summary.json") if (run.out / "sandboxm-summary.json").exists() else {}
+        print(json.dumps({"ok": s.get("ok"), "error": s.get("error"), "verdict": s.get("sandbox")}, indent=1))
+        return code if code else (0 if (s.get("sandbox") or {}).get("safe") else 1)
     if a.verb == "gather":
         from replay_box import inside
         for name in a.runs:
@@ -494,7 +746,9 @@ def main(argv=None) -> int:
     live_gpt = a.verb == "run" and model["providerID"] == "openai"
     fresh = (login.ensure_fresh() if live_gpt else login.grant_state()) if login.GRANT.exists() else {"present": False}
     run = box.prepare(a.run)
-    label = {"run": a.run, "study": "model A/B at the 11:42 cut [ap:LE090B]", "arm": a.arm, "model": model,
+    label = {"run": a.run, "study": "model A/B at the 11:42 cut [ap:LE090B]" +
+             ("; round 2 [ap:HF67P7]" if a.run.startswith("r2-") else ""), "arm": a.arm, "model": model,
+             **({"arm_note": ARM_NOTES[a.arm]} if a.arm in ARM_NOTES else {}),
              "history": "rebuilt without thinking", "history_sha256": sha256_file(REBUILT),
              "dry": a.verb == "capture" or a.dry, "counted": a.verb == "run" and not a.dry,
              "started": time.strftime("%Y-%m-%d %H:%M:%S %Z"), "box_grant_at_start": fresh}
@@ -518,7 +772,8 @@ def main(argv=None) -> int:
     write_json(run.out / "run-label.json", label)
     print(json.dumps({k: label.get(k) for k in ("run", "arm", "dry", "outcome", "ok", "error", "stopped",
                                                   "provider_error", "result_source", "result_chars", "human_child",
-                                                  "files_changed", "s5_box_blocked", "s5_stub_unanswered", "usage")},
+                                                  "files_changed", "s5_box_blocked", "s5_stub_unanswered", "usage",
+                                                  "final_answer")},
                      ensure_ascii=False))
     return 3 if label.get("box_failure") else code
 

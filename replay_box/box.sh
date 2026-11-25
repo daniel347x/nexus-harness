@@ -6,7 +6,7 @@
 #   bash replay_box/box.sh option1 --arm A --run N   one Option-1 replay (add --dry for a dry run)
 #   bash replay_box/box.sh option2 --from RUN        the chained Option-2 replay of the Conductor's close
 #   bash replay_box/box.sh option3 --arm A --run N   one replay from the job's launch (add --dry for a dry run)
-#   bash replay_box/box.sh models kit|capture|diff|run|gather ...   the model A/B at the 11:42 cut (models.py)
+#   bash replay_box/box.sh models kit|capture|diff|run|gather|sandbox ...   the model A/B at the 11:42 cut (models.py)
 #   bash replay_box/box.sh login                     Dan's one sign-in: the box's own ChatGPT login
 #   bash replay_box/box.sh refresher                 the one refresher of that login (keep it running during runs)
 # It picks a Python that has the MCP SDK (the stub needs it), as scripts/run_tests.sh does.
