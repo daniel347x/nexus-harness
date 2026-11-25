@@ -126,6 +126,7 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
         with open(os.environ['COLLECTOR_PIDS'], 'a') as pids:
             pids.write(str(os.getpid()) + '\\n')
     log = DiagnosticLog(args[-1])""")
+    assert "COLLECTOR_PIDS" in logger, "fixture did not instrument the log collector"
     (scripts / "diagnostic_log.py").write_text(logger)
     (pane / "server.py").write_text("""import os, sys, time
 print('stdout startup', flush=True)
@@ -178,6 +179,7 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert Path(env["QUIET_CALLS"]).read_text().splitlines() == ["--max 0", "", "--ready"]
         assert call("stop").returncode == 0
         assert not pidfile.exists()
+        assert len(set(Path(env["COLLECTOR_PIDS"]).read_text().splitlines())) == 2
     finally:
         for pid in servers:
             try:

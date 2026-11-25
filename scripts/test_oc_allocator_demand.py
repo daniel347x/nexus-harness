@@ -746,8 +746,16 @@ def test_f4_fresh_live_compile_and_both_geometries_keep_base_bytes(tmp_path, mon
         baseline = json.load(source)
     # Use the same cast and Go pool as the saved input (19c1bacc). New routes such
     # as those added in 995bc532 are not demand-planning changes.
-    archive = subprocess.check_output(["git", "archive", "19c1bacc", "agents/agent"],
-                                      cwd=Path(__file__).resolve().parents[1])
+    # The allocator's subprocess.run stays blocked for this entire test. This
+    # one read of a pinned Git tree is fixture input, not allocator actuation.
+    with subprocess.Popen(["git", "archive", "19c1bacc", "agents/agent"],
+                          cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE) as git:
+        try:
+            archive, _ = git.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            git.kill()
+            raise
+        assert git.returncode == 0, "could not read the frozen agent manifests"
     with tarfile.open(fileobj=BytesIO(archive)) as manifests:
         manifests.extractall(tmp_path, filter="data")
     monkeypatch.setattr(compiler, "_ledger_settings", lambda: {"ledger:go": {"providers": ["opencode-go"]}})

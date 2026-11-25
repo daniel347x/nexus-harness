@@ -56,6 +56,11 @@ function global:Start-ScheduledTask {
     param($TaskName)
     $global:started = $TaskName
 }
+foreach ($name in 'Register-ScheduledTask', 'Start-ScheduledTask') {
+    if ((Get-Command $name).CommandType -ne 'Function') {
+        throw "Scheduler test double is not in effect: $name"
+    }
+}
 & '__SCRIPT__' -Install | Out-Null
 $global:registration['started'] = $global:started
 $global:registration | ConvertTo-Json -Depth 5 -Compress
