@@ -14,7 +14,13 @@
 // (its own organizing table: seven questions, a quick program beside a full one; contents and sections; the start
 // messages word for word as the launcher composes them, the one deciding field, the two ways a Conductor continues, the
 // labels, the next worker's check and the three ways a worker fills up, every number named with its owner; and no link
-// into the program shapes tab: it is a pass of its own), the Glossary and
+// into the program shapes tab: it is a pass of its own), the Archiving and backups tab (its own organizing table: eight
+// layers, each by what it does, when, and what stays yours; contents and sections; where our system ends, with the
+// external backup marked as not ours; the timetable and every limit read from its owner at test time: the unit files and
+// the three config files; the complete list of what is copied; the delete guard and the tripwire, frozen and not killed;
+// who is told of what; the three things that happen to a conversation; the three stages of archiving a program and the
+// direction of the cut; its two sketches, the map kept to one line a line on the phone), the Glossary (no key or alias
+// naming two terms) and
 // its terms' definitions, on the desktop (wide) and at phone width. Each tab's
 // At a glance choice survives close/reopen and actual document reloads, independently even when tabs share a table.
 (async()=>{
@@ -63,8 +69,8 @@
       JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
       content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
       content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: six tabs, the kinds, the allocator, the inbox, the program shapes, the Conductors, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,conductors,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
+    check('content: seven tabs, the kinds, the allocator, the inbox, the program shapes, the Conductors, Archiving and backups, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.map(t=>t.id).join()==='kinds,allocator,inbox,shapes,conductors,archiving,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
       kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
       kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
@@ -78,8 +84,13 @@
     const entryFields=e=>(e.fields||[]).map(f=>f[0]);
     check('content: every entry opens to where the long answer lives and what comes back, in the table\'s own words',
       all.every(e=>entryFields(e).includes('The long answer lives')&&entryFields(e).includes('What comes back')));
-    const terms=new Map(),plain=t=>String(t).replace(/[`*]/g,'').trim().toLowerCase();
-    for(const g of gloss.glossary)for(const t of g.terms)for(const k of [t.term,...(t.also||[])])terms.set(plain(k),t);
+    const terms=new Map(),plain=t=>String(t).replace(/[`*]/g,'').trim().toLowerCase(),twice=[];
+    for(const g of gloss.glossary)for(const t of g.terms)for(const k of [t.term,...(t.also||[])]){
+      if(terms.has(plain(k))&&terms.get(plain(k))!==t)twice.push(plain(k));
+      terms.set(plain(k),t);
+    }
+    // help.js keeps the last term to claim a key, so a reused key or alias would silently change a definition in every tab.
+    check('content: no Glossary key or alias names two terms ('+terms.size+' keys'+(twice.length?'; twice: '+twice.join(', '):'')+')',!twice.length);
     const texts=[];(function walk(v){if(typeof v==='string')texts.push(v);else if(v&&typeof v==='object')Object.values(v).forEach(walk);})(content);
     const refs=texts.flatMap(t=>[...t.matchAll(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g)].map(m=>plain(m[1])));
     const missing=[...new Set(refs.filter(r=>!terms.has(r)))];
@@ -405,8 +416,8 @@
     const cdCode=id=>cdSec(id).items.filter(i=>i.code).flatMap(i=>i.code),cdTables=id=>cdSec(id).items.filter(i=>i.table).map(i=>i.table);
     const cdEveryEntry=content.tabs.flatMap(t=>(t.sections||[]).flatMap(entriesOf)).map(e=>e.id),cdText=JSON.stringify(cdTab);
     const cdLinks=[...cdText.matchAll(/\{\{([\w-]+)(?:\/([\w-]+))?\|/g)].map(m=>m[1]);
-    check('conductors: a tab of its own, the last before the Glossary, titled 🎼 Conductors, its rows answering in plain words · exactly · who does it; its own organizing table: a Conductor in seven questions, each answered for a quick program, for a full program and for both, each opening its section, and four things to hold on to; its ids are its own, and no entry id is used twice in any tab',
-      cdTab.title==='🎼 Conductors'&&cdTab.columns.join('|')==='In plain words|Exactly|Who does it'&&cdTab.jump===true&&content.tabs.indexOf(cdTab)===content.tabs.length-2&&
+    check('conductors: a tab of its own, after the program shapes and before Archiving and backups, titled 🎼 Conductors, its rows answering in plain words · exactly · who does it; its own organizing table: a Conductor in seven questions, each answered for a quick program, for a full program and for both, each opening its section, and four things to hold on to; its ids are its own, and no entry id is used twice in any tab',
+      cdTab.title==='🎼 Conductors'&&cdTab.columns.join('|')==='In plain words|Exactly|Who does it'&&cdTab.jump===true&&content.tabs.indexOf(cdTab)===content.tabs.length-3&&
       cdTab.glance.columns.join('|')==='The question|In a quick program|In a full program|The same in both'&&
       cdTab.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='1 · Quick or full?>cd-modes|2 · How does it start?>cd-start|3 · How does it continue?>cd-continue|4 · How do you reach it?>cd-reach|5 · Who writes the prompts?>cd-prompts|6 · Who works next?>cd-next|7 · How full is it?>cd-context'&&
       cdTab.glance.rows.every(r=>r.cells.length===3&&r.cells.every(c=>c&&c.replace(/[*`]|\[\[[^|\]]*\||\[\[|\]\]/g,'').length<=120))&&cdTab.glance.why.length===4&&
@@ -508,6 +519,165 @@
       !/receipt/i.test(cdText)&&/the Conductors tab/.test(content.checked)&&/d11e1d39/.test(content.checked)&&/without reference to the program shapes tab/.test(content.checked)&&
       /whichever pieces the work needs/.test(terms.get('full program').text)&&!/how many further workers/.test(terms.get('policy').text)&&/the same worker if it has room/.test(terms.get('continuation').text)&&
       has(said('follow-up'),/`CONTEXT_PROFILES` in `plugins\/context-status\.ts`/,/it does take your next request/)&&/even when it is done/.test(said('quick-program'))&&!/takes no second job: start a new one|takes no second job\. Start a new one/.test(everything));
+    // ---- The Archiving and backups tab: every layer that keeps the work safe and keeps Workflowy small, as it runs on main
+    // at 82b85754 and as installed on this machine (docs/backup.md, tripwire.md, delete-guard.md and session-history.md;
+    // oc_archive_daily.py, oc_archive_cut.py, oc_archive_sealed.py, oc_archive_schedule.py; the unit files). The pins hold
+    // what is easy to blur: where our system ends (an external backup is never ours), the three things that happen to a
+    // conversation (two copies, one removal), the three stages of archiving a program and the direction of the cut, frozen
+    // and not killed; and every schedule and limit the tab states is read from the file that owns it, at test time.
+    const abTab=content.tabs.find(t=>t.id==='archiving')||{sections:[],glance:{rows:[],columns:[],why:[]},columns:[]};
+    const abSec=id=>abTab.sections.find(s=>s.id===id)||{items:[],lead:[]},abAll=abTab.sections.flatMap(entriesOf),abEnt=id=>JSON.stringify(abAll.find(e=>e.id===id)||{});
+    const abCode=id=>abSec(id).items.filter(i=>i.code).map(i=>i.code),abTables=id=>abSec(id).items.filter(i=>i.table).map(i=>i.table),abText=JSON.stringify(abTab);
+    const abGroups=id=>abSec(id).items.filter(i=>i.group).map(i=>i.group),abMarks=(mark,id)=>(id?[abSec(id)]:abTab.sections).flatMap(s=>s.items.filter(i=>i.mark===mark));
+    const abCats=['ab-copy','ab-guard','ab-archive','ab-clock','ab-tell','ab-check','ab-yours'],abIds=id=>entriesOf(abSec(id)).map(e=>e.id).join(' ');
+    check('archiving: a tab of its own, the last before the Glossary, titled 🗄️ Archiving and backups, its rows answering in plain words · exactly · when, and who; its own organizing table: eight layers, each by what it does, when, and what stays yours, each opening its section, and four things to hold on to; its ids are its own',
+      abTab.title==='🗄️ Archiving and backups'&&abTab.columns.join('|')==='In plain words|Exactly|When, and who'&&abTab.jump===true&&content.tabs.indexOf(abTab)===content.tabs.length-2&&
+      abTab.glance.columns.join('|')==='The layer|In plain words|When|What stays yours'&&
+      abTab.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='1 · Where our system ends>ab-edge|2 · The timers>ab-timers|3 · File backups>ab-files|4 · The delete guard>ab-guard|5 · The sentinel tripwire>ab-tripwire|6 · How problems surface>ab-messages|7 · Conversations>ab-sessions|8 · Workflowy>ab-workflowy'&&
+      abTab.glance.rows.every(r=>r.cells.length===3&&r.cells.every(c=>c&&c.replace(/[*`]|\[\[[^|\]]*\||\[\[|\]\]/g,'').length<=95))&&abTab.glance.why.length===4&&
+      has(abTab.glance.why.join(' '),/ends at its own copies/,/Three chances against a bad delete/,/Nothing is removed before a verified copy exists/,/No number lives here/)&&
+      abTab.sections.every(s=>s.id.startsWith('ab-'))&&abAll.every(e=>e.id.startsWith('ab-'))&&new Set(cdEveryEntry).size===cdEveryEntry.length);
+    check('archiving: its sections: the big picture, then the eight layers in the table\'s own order, then one aside ('+abTab.sections.map(s=>s.id).join(' · ')+'); each of the nine opens with its short answer in bold; every entry has one of the tab\'s seven categories, a name, the three cells (the third opening, in bold, on when or who) and its fields in pairs, the last of them Where it is written, naming a file or a page ('+abAll.length+' entries)',
+      abTab.sections.map(s=>s.id).join(' ')==='ab-how ab-edge ab-timers ab-files ab-guard ab-tripwire ab-messages ab-sessions ab-workflowy ab-pages'&&
+      abTab.sections.slice(1,9).map(s=>s.id).join()===abTab.glance.rows.map(r=>r.section).join()&&
+      abTab.sections.slice(0,9).every(s=>!s.aside&&/^\*\*[^*]+\*\*/.test(s.lead[0])&&(s.cards||[]).length===3)&&abTab.sections.slice(9).every(s=>s.aside)&&abAll.length>=30&&
+      abAll.every(e=>e.id&&e.name&&e.in&&e.lives&&e.back&&abCats.includes(e.cat)&&(e.fields||[]).length>=1&&
+        e.fields.every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])&&e.fields.at(-1)[0]==='Where it is written'&&/\[ap:[A-Z0-9]{6}\]|`(scripts|config|docs)\//.test(e.fields.at(-1)[1]))&&
+      abAll.every(e=>/^\*\*[^*]+\*\*/.test(e.back))&&abTab.sections.flatMap(s=>(s.cards||[]).concat(s.items.filter(i=>i.group))).every(x=>abCats.includes(x.cat))&&
+      !/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(abAll.flatMap(e=>[e.name,e.tag||'',e.in,e.lives,e.back]).join('\n').replace(/\[\[[^\]]*\]\]/g,'')));
+    check('archiving: the big picture: three ways it is kept safe and two it is kept small; what protects the work, what happens to old material and what stays yours as its three cards; a day on this machine and a map of where everything is kept, the line where our system ends drawn in it, short enough for the phone (40 characters a line) and free of markup; who does what; orange is yours',
+      has(abSec('ab-how').lead.join(' '),/kept safe in three ways, and kept small in two/,/Nothing goes before a verified copy exists/)&&
+      abSec('ab-how').cards.map(c=>c.title+'>'+c.cat).join('|')==='What protects the work>ab-copy|What happens to old material>ab-archive|What stays yours>ab-yours'&&
+      abGroups('ab-how').join('|')==='A day on this machine|Where everything is kept|Who does what'&&abCode('ab-how').length===2&&!entriesOf(abSec('ab-how')).length&&
+      has(abCode('ab-how')[0].join('\n'),/^:10 :25 :40 :55 +History copies/m,/^:00 :15 :30 :45 +the backup takes a snapshot/m,/^05:15 /m,/^09:00 +not ours/m,/19:00 UTC all year/,/^Sunday 05:45 /m,/28 sentinel files/)&&
+      abCode('ab-how')[1].length===14&&abCode('ab-how')[1].every(l=>[...l].length<=40&&!/`|\*\*|\[\[|\]\]/.test(l))&&abCode('ab-how')[1].some(l=>/our system ends here/.test(l))&&
+      abCode('ab-how')[1].join('\n').indexOf('our system ends here')<abCode('ab-how')[1].join('\n').indexOf('your own backup tool')&&
+      abTables('ab-how')[0].rows.length===11&&abTables('ab-how')[0].rows.every(r=>/^\*\*(A timer|The delete guard|The tripwire|The Manager App|The Manager|You)\*\*/.test(r[1]))&&
+      /Orange is yours/.test(JSON.stringify(abSec('ab-how').items.filter(i=>i.note))));
+    check('archiving: where our system ends: at our own scripts and the copies they write, every one on this machine; what it makes, place by place; built aside then moved in by one rename under a new name, never an overwrite, never between 08:45 and 09:15; a copy off this machine is yours; SyncBack Pro and Backblaze only as the developer\'s own example, dated, never run, configured or checked by this system',
+      has(abSec('ab-edge').lead.join(' '),/ends at our own scripts and the copies they write/,/on this machine, on its E: drive/,/Nothing in this system runs, configures or checks such a tool/)&&
+      abSec('ab-edge').cards.map(c=>c.cat).join()==='ab-copy,ab-yours,ab-yours'&&/It is not part of this system/.test(abSec('ab-edge').cards[2].lines.join(' '))&&
+      (()=>{const t=abTables('ab-edge')[0];return !!t&&t.columns.join('|')==='Where, on E:|What is there|Written|Kept'&&t.rows.length===6&&t.rows.every(r=>r.length===4&&r.every(Boolean));})()&&
+      abIds('ab-edge')==='ab-e-local ab-e-rename ab-e-yours ab-e-example'&&
+      has(abEnt('ab-e-rename'),/one rename, under a new dated name/,/never between 08:45 and 09:15/,/`SYNCBACK_WINDOW`, `refuse_in_syncback_window` and `_move_in` in `scripts\/oc_backup\.py`/,/Not one rename for everything/)&&
+      has(abEnt('ab-e-yours'),/Nothing in this system runs it or checks it/,/your own backup is the only place those things are/)&&
+      (abAll.find(e=>e.id==='ab-e-example')||{}).tag==='an example, not part of this system'&&
+      has(abEnt('ab-e-example'),/SyncBack Pro mirrors/,/Backblaze uploads/,/As read on 2026-11-23/,/E: is not watched/,/A mirror copies deletions too/,/never runs, configures or checks either tool/)&&
+      abAll.filter(e=>/SyncBack|Backblaze/.test(JSON.stringify(e))).every(e=>e.cat==='ab-yours')&&
+      abTab.sections.flatMap(s=>s.cards||[]).filter(c=>/SyncBack|Backblaze/.test(JSON.stringify(c))).every(c=>c.cat==='ab-yours')&&
+      abMarks('Yours','ab-edge').length===1&&/Backing this machine up to somewhere else is yours/.test(abMarks('Yours','ab-edge')[0].note));
+    const repoFile=async path=>(await fetch(new URL('../../'+path,location.href))).text();
+    const [abBackup,abHistory,abGuard,...abTimers]=await Promise.all(['config/backup.json','config/session-history.json','config/delete-guard.json',
+      ...['wsl-backup-15m','oc-history-capture','wsl-backup-1h','wsl-backup-6h','wsl-backup-daily','wsl-backup-weekly','oc-archive-daily'].map(u=>'scripts/systemd/'+u+'.timer')].map(repoFile));
+    const abConf=JSON.parse(abBackup),abHist=JSON.parse(abHistory),abGuardConf=JSON.parse(abGuard),abCal=abTimers.map(t=>(t.match(/^OnCalendar=(.*)$/m)||[])[1]);
+    const abTimetable=abTables('ab-timers')[0]||{columns:[],rows:[]},abRow=unit=>(abTimetable.rows.find(r=>r[3].includes(unit))||[]).join('\n');
+    check('archiving: the timers: everything of ours on a clock in one table, each row naming its unit; and each schedule it states is the unit file\'s own, read now ('+abCal.join(' · ')+'): History\'s copy five minutes before each snapshot, the hourly, six-hourly, daily and weekly runs, the archive fixed in UTC and started through archive_schedule; then how each layer is installed and checked on a brand-new system, the delete guard\'s switch starting off',
+      abSec('ab-timers').cards.length===3&&!entriesOf(abSec('ab-timers')).length&&abTimetable.columns.join('|')==='When|What runs|What it does|Its unit'&&abTimetable.rows.length===14&&
+      abTimetable.rows.every(r=>r.length===4&&r.every(Boolean)&&/^\*\*/.test(r[0]))&&
+      abCal.join('|')==='*:0/15|*:10/15|*-*-* *:05:00|*-*-* 00/6:20:00|*-*-* 05:15:00|Sun *-*-* 05:45:00|*-*-* 19:00:00 UTC'&&
+      has(abRow('wsl-backup-15m.timer'),/at :00 :15 :30 :45/,/`oc\.sh backup run --tier 15m`/)&&has(abRow('oc-history-capture.timer'),/at :10 :25 :40 :55/,/`oc\.sh history capture`/)&&
+      has(abRow('wsl-backup-1h.timer'),/at :05/,/--library-catch-up/)&&has(abRow('wsl-backup-6h.timer'),/00:20, 06:20, 12:20, 18:20/)&&
+      has(abRow('wsl-backup-daily.timer'),/05:15/,/--tier daily --library/)&&has(abRow('wsl-backup-weekly.timer'),/Sunday 05:45/,/`oc\.sh backup verify`/)&&
+      has(abRow('oc-archive-daily.timer'),/19:00 UTC/,/`oc\.sh archive_schedule --apply`/,/`oc\.sh archive_daily --apply`/)&&
+      ['usage-db-sample.timer','usage-db-build.timer','usage-db-backup.timer','wsl-backup-watchdog','oc-tripwire.service','oc-tripwire-e'].every(u=>abRow(u))&&
+      has(abRow('usage-db-build.timer'),/Accounting, not conversations/)&&/None: the Manager App starts it/.test(JSON.stringify(abTimetable.rows))&&
+      (()=>{const t=abTables('ab-timers')[1];return !!t&&t.columns.join('|')==='Layer|Install it|Check it|Healthy looks like'&&t.rows.length===7&&t.rows.every(r=>r.length===4&&r.every(Boolean))&&
+        has(JSON.stringify(t.rows),/`oc\.sh backup units --install`/,/`oc\.sh archive_schedule --install`/,/`oc\.sh tripwire install --mode halt`/,/`oc\.sh usage_db timers --install`/,/`oc\.sh delete_guard mode enforce`/,/All sentinels present and watched\./);})()&&
+      has(JSON.stringify(abSec('ab-timers').items.filter(i=>i.note)),/19:00 UTC all year: 14:00 in New York in winter, 15:00 in summer/,/The archive does not catch up/,/\[ap:MESGYS\]/)&&
+      /^Persistent=false$/m.test(abTimers[6])&&abTimers.slice(0,6).every(t=>/^Persistent=true$/m.test(t))&&
+      abMarks('Today','ab-timers').length===1&&has(abMarks('Today','ab-timers')[0].note,/The delete guard is off until someone switches it on/,/no `oc\.sh` installer/)&&abGuardConf.mode==='off');
+    check('archiving: file backups: the complete list, groups A to K exactly as config/backup.json has them, every source of group A named; where it goes and how long it is kept, each number the config\'s own (the ladder, at most 4 removals a run, when status turns red, the shrink alarm\'s 30 %, Git\'s 14 daily and 4 weekly); Git as standard fare with the one thing that is yours marked: files that Git ignores, repository by repository; restoring into a side folder; the status command, the weekly verify, the shrink alarm',
+      has(abSec('ab-files').lead.join(' '),/`oc\.sh backup`/,/a different physical disk/,/at most 15 minutes of most things/)&&abSec('ab-files').cards.map(c=>c.cat).join()==='ab-copy,ab-copy,ab-yours'&&
+      /Files that Git ignores/.test(abSec('ab-files').cards[2].lines.join(' '))&&/Files that Git ignores/.test(abTab.glance.rows[2].cells[2])&&
+      (()=>{const t=abTables('ab-files')[0],a=t&&t.rows[0][1];return !!t&&t.columns.join('|')==='Group|What is copied|From|How often'&&t.rows.every(r=>r.length===4&&r.every(Boolean))&&
+        t.rows.map(r=>r[0].replace(/\*/g,'')).join('')===Object.keys(abConf.groups).join('')&&Object.keys(abConf.groups).join('')==='ABCDEFGHIJK'&&
+        abConf.groups.A.sources.filter(s=>!s.startsWith('.local/state/')).every(s=>a.includes(s))&&/state folders under `~\/\.local\/state`/.test(a)&&
+        ['15m','15m','15m','15m','6h','6h','1h','daily','daily','daily','daily'].join()===Object.values(abConf.groups).map(g=>g.tiers[0]).join()&&
+        [0,1,2,3].every(i=>/^Every 15 minutes/.test(t.rows[i][3]))&&[4,5].every(i=>t.rows[i][3]==='Every 6 hours')&&t.rows[6][3]==='Every hour'&&[7,8,9,10].every(i=>/^Every day/.test(t.rows[i][3]));})()&&
+      has(JSON.stringify(abSec('ab-files').items.filter(i=>i.note&&!i.mark)),/Deliberately not copied/,/never copied as a raw file/,/`groups` in `config\/backup\.json`/)&&
+      abIds('ab-files')==='ab-f-snapshots ab-f-library ab-f-git ab-f-ignored ab-f-restore ab-f-status ab-f-verify ab-f-alarm'&&
+      (()=>{const L=abConf.ladder,S=abConf.stale_minutes,K=abConf.groups.K;return [L['15m'],L.hourly,L['6h'],L.daily,L.weekly,L.monthly].join()==='8,12,8,14,8,12'&&
+        /Kept: 8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly and 12 monthly/.test(abEnt('ab-f-snapshots'))&&abConf.max_removals_per_run===4&&/at most 4 snapshots a run/.test(abEnt('ab-f-snapshots'))&&
+        [S['15m'],S['1h'],S['6h'],S.daily,S.library,S.verify].join()==='45,150,420,1560,1560,11520'&&has(abEnt('ab-f-status'),/45 minutes for the 15-minute groups, 150 for the hourly one, 7 hours for the six-hourly, 26 hours for the daily ones and the Library set, 8 days for the verify/)&&
+        abConf.shrink.limit===0.3&&has(abEnt('ab-f-alarm'),/over 30 % fewer files/,/over 30 % smaller/,/oc\.sh backup ack/)&&
+        K.retention.daily===14&&K.retention.weekly===4&&/14 daily and 4 weekly copies/.test(abEnt('ab-f-git'))&&JSON.stringify(K.allow_ignored)==='{}'&&K.second_root===null&&
+        abConf.groups.I.repo_local.every(p=>abEnt('ab-f-ignored').includes(p.split('opencode-companion/')[1]))&&abConf.library_retention.daily===14&&abConf.library_retention.weekly===4;})()&&
+      abMarks('Yours','ab-files').length===1&&/Files that Git ignores are yours to back up, repository by repository/.test(abMarks('Yours','ab-files')[0].note)&&
+      (abAll.find(e=>e.id==='ab-f-ignored')||{}).cat==='ab-yours'&&has(abEnt('ab-f-ignored'),/`allow_ignored`/,/It is empty today/,/A tool cannot tell which of them is precious\. You can\./)&&
+      has(abEnt('ab-f-git'),/Standard fare/,/For most repositories that is all you need/,/`second_root`/)&&has(abEnt('ab-f-library'),/The scrub is best effort/,/`library_credentials`/)&&
+      has(abEnt('ab-f-restore'),/Nothing live is overwritten/,/--in-place/,/never deleted/)&&/^# oc\.sh backup status/.test((abCode('ab-files')[0]||[''])[0])&&/· OK$/.test((abCode('ab-files')[0]||['',''])[1]));
+    check('archiving: the delete guard: it refuses one command and kills nothing; what the agent reads in place of the command\'s output; what it refuses and where a delete is allowed; its blind spot, a delete inside a script, which is the tripwire\'s; the reviewer (Claude, never GPT; ALLOW once within the config\'s own 15 minutes, DENY held its 24 hours); both hooks; one switch, starting off on a new machine',
+      has(abSec('ab-guard').lead.join(' '),/the guard refuses that one command\. It kills nothing/,/we did not run it, here is why, here is what to do/)&&
+      (()=>{const l=(abSec('ab-guard').items.find(i=>i.list)||{list:[[]]}).list[0];return has(l[1]||'',/^Refused by the delete guard: /,/Nothing in this command ran\./,/A reviewing agent is checking this exact command now/,/within 15 minutes and it will run once/,/Never rephrase a refused delete to get past the guard\.$/);})()&&
+      abIds('ab-guard')==='ab-g-refuses ab-g-blind ab-g-reviewer ab-g-hooks ab-g-switch'&&
+      has(abEnt('ab-g-refuses'),/A target it cannot work out without running the command is refused/,/Never, whatever else allows it/,/`delete_guard_shell\.py`/)&&
+      has(abEnt('ab-g-blind'),/inside a script the command runs/,/\{\{ab-tripwire\|/)&&/That is what the tripwire is for/.test(JSON.stringify(abSec('ab-guard').cards))&&
+      abGuardConf.allow_window_minutes===15&&abGuardConf.deny_hold_hours===24&&abGuardConf.reviewer.every(r=>/^claude-/.test(r.model))&&
+      has(abEnt('ab-g-reviewer'),/A Claude model, never GPT/,/run \*\*once\*\*, within 15 minutes/,/refused for 24 hours/,/leaves the command refused/,/`config\/delete-guard\.json`/)&&
+      has(abEnt('ab-g-hooks'),/workers, Conductors and Managers alike/,/`plugins\/delete-guard\.ts`/,/never passed unread/)&&
+      (abAll.find(e=>e.id==='ab-g-switch')||{}).cmd==='oc.sh delete_guard mode off|shadow|enforce'&&has(abEnt('ab-g-switch'),/the switch starts `off`/,/a change needs no restart/));
+    check('archiving: the sentinel tripwire: 28 sentinels, 17 in WSL and 11 on E:, each folder named; a trip in order (freeze, record, pause, name, interrupt, tell); frozen by exact process and not killed, killing only by choice afterwards; its speed as measured by the drill, never guessed, and no real trip yet; a system service in WSL and a sign-in task on Windows; resuming; mode off before you move a guarded folder yourself; its halt is not a Conductor\'s HALT',
+      has(abSec('ab-tripwire').lead.join(' '),/\[\[sentinel\]\]/,/every agent's running tools are frozen at once/,/a delete inside a script, or one made from Windows/)&&
+      has(JSON.stringify(abSec('ab-tripwire').cards),/17 in the WSL home/,/11 on the E: drive/,/Nothing is killed, and one command undoes it/,/Measured by its drill\. No real trip has happened yet/)&&
+      (()=>{const c=abCode('ab-tripwire')[0]||[],steps=c.filter(l=>/^\d · /.test(l)).map(l=>l.split(/\s+/)[2]);return steps.join()==='freeze,record,pause,name,interrupt,tell'&&c.at(-1)==='oc.sh tripwire resume';})()&&
+      abIds('ab-tripwire')==='ab-w-freeze ab-w-speed ab-w-wsl ab-w-windows ab-w-resume ab-w-modes'&&
+      has(abEnt('ab-w-freeze'),/Frozen, not killed/,/one exact process id/,/`oc\.sh tripwire resume --kill-culprits`/,/Never by name/,/`plan_freeze`, `pause_timers`, `interrupt_turns` and `Watcher\.trip` in `scripts\/oc_tripwire\.py`/)&&
+      has(abEnt('ab-w-speed'),/On WSL: 12 to 20 milliseconds/,/On E:: 200 to 265 milliseconds/,/\*\*Measured\*\* by the drill/,/No real trip has happened yet/,/`docs\/tripwire\.md`/)&&
+      (()=>{const t=abTables('ab-tripwire')[0];return !!t&&t.rows.length===2&&/· 17$/.test(t.rows[0][0])&&/· 11$/.test(t.rows[1][0])&&t.rows[0][1]==='`OC-SENTINEL-DO-NOT-DELETE`'&&t.rows[1][1]==='`+OC-SENTINEL-DO-NOT-DELETE`'&&
+        has(t.rows[1][2],/`E:\\WSL-Backup`/,/`__Files\\ManagerLibrary`/,/`quick-worker`/);})()&&
+      has(abEnt('ab-w-windows'),/WSL cannot see a delete on the E: drive/,/into the Recycle Bin/,/Signed out, the E: sentinels are not watched/,/WSL NOT REACHED/)&&has(abEnt('ab-w-wsl'),/Always on/,/still works with the home gone/)&&
+      has(abEnt('ab-w-resume'),/`resume --kill-culprits`/,/needs a message to carry on/)&&has(abEnt('ab-w-modes'),/That is not a Conductor's \[\[HALT\]\]/,/All sentinels present and watched\./)&&
+      abMarks('Yours','ab-tripwire').length===1&&has(abMarks('Yours','ab-tripwire')[0].note,/`oc\.sh tripwire mode off`/,/Windows Explorer/)&&
+      abMarks('Today','ab-tripwire').length===1&&/Drilled, not yet seen live/.test(abMarks('Today','ab-tripwire')[0].note));
+    check('archiving: how problems surface: which event tells whom (a trip: your pop-up, and the primary at once, never through the inbox\'s batch; the archive: the Manager on duty; the backup: you and no agent; a refused delete: the agent alone); what the Manager may fix itself under your two standing rulings, each quoted in your words with its page; the amber box after the code\'s own five minutes; the Windows watchdog',
+      has(abSec('ab-messages').lead.join(' '),/only when something is wrong\. A quiet day sends nothing/)&&
+      (()=>{const t=abTables('ab-messages')[0];return !!t&&t.columns.join('|')==='When this happens|Who hears, and how|What they may do'&&t.rows.length===7&&t.rows.every(r=>r.length===3&&r.every(Boolean))&&
+        has(t.rows[0].join('\n'),/SENTINEL TRIPWIRE · HALT/,/straight to the \[\[primary\]\], never through the inbox's batch/)&&has(t.rows[2].join('\n'),/The Manager on duty/,/\[\[inbox agent\]\]/)&&
+        has(t.rows[3].join('\n'),/You, and no agent/,/five unbroken minutes/,/Windows watchdog/)&&/Only the agent that ran it/.test(t.rows[6][1]);})()&&
+      abIds('ab-messages')==='ab-m-trip ab-m-archive ab-m-box ab-m-watchdog'&&
+      has(abEnt('ab-m-trip'),/Sentinel tripwire writes:/,/keep things halted for me to return/,/I don't want to lose the whole night if possible/,/\[ap:9P73OJ\]/,/Not through the inbox/,/authorizes nothing/,/`TRIPWIRE_SENDER` in `scripts\/oc_steer\.py`/)&&
+      has(abEnt('ab-m-archive'),/A clean run sends nothing/,/I want the Manager empowered every time it learns a program failed to archive/,/\[ap:G5MLJR\]/,/\{\{ib-reaches\|/,/archive_schedule --pending/,/is never named/)&&
+      has(abEnt('ab-m-box'),/WSL backup needs attention/,/five unbroken minutes/,/`GRACE_MS` and `POLL_MS` in `static\/backup-warning\.js`/)&&has(abEnt('ab-m-watchdog'),/over 45 minutes old/,/at :07/,/when WSL is gone/));
+    check('archiving: conversations: three different things on three clocks, kept apart: the compact history (every 15 minutes, with or without the App; not the usage database\'s load), the full copy in the backup (the live conversation never moved), and the removal (only a sealed program\'s, the config\'s own 7 days after the seal, a full original written and read back first); side by side in one table; what is never trimmed; bringing one back',
+      has(abSec('ab-sessions').lead.join(' '),/Three different things happen to a conversation, on three different clocks/,/the first two only copy/,/\[\[seal\|sealed\]\] for a week/)&&
+      abSec('ab-sessions').cards.map(c=>c.title).join('|')==='1 · The compact history: always|2 · The full copy: backed up, never moved|3 · The removal: only after a seal'&&
+      (()=>{const t=abTables('ab-sessions')[0],row=name=>t.rows.find(r=>r[0].includes(name))||[];return !!t&&t.columns.join('|')==='|1 · The compact history|2 · The full copy|3 · The removal'&&t.rows.length===6&&
+        t.rows.every(r=>r.length===4&&r.every(Boolean))&&row('Does the live conversation stay?').slice(1,3).join()==='Yes.,Yes.'&&/^\*\*No\.\*\*/.test(row('Does the live conversation stay?')[3])&&
+        /:10 :25 :40 :55/.test(row('When')[1])&&/once the seal is 7 days old/.test(row('When')[3])&&/Never a Manager's, never one outside a program/.test(row('Which conversations')[3]);})()&&
+      abIds('ab-sessions')==='ab-s-capture ab-s-full ab-s-trim ab-s-restore'&&abHist.trim_sealed_days===7&&abHist.sweep_every_hours===24&&
+      has(abEnt('ab-s-capture'),/It needs neither the App nor an agent/,/Not the usage database/,/It holds no conversation/,/120-character preview/,/oc\.sh uncaptured --backend all/,/`stale` past 45 minutes/)&&
+      has(abEnt('ab-s-full'),/This is a backup, not archiving: the live conversations are not touched/)&&
+      has(abEnt('ab-s-trim'),/sealed for 7 days/,/reads it back, and only then deletes the live copy/,/A Manager's own conversations/,/Only a ★ on the program does/,/means a skip, never a delete/,/`trim_sealed_days`/,/R1 to R7/)&&
+      (abAll.find(e=>e.id==='ab-s-restore')||{}).cmd==='oc.sh history restore KEY'&&/compared, never overwritten/.test(abEnt('ab-s-restore'))&&
+      abMarks('Today','ab-sessions').length===1&&/proven in tests only/.test(abMarks('Today','ab-sessions')[0].note)&&/\{\{ab-workflowy\/ab-y-survive\|/.test(JSON.stringify(abSec('ab-sessions').items.filter(i=>i.text))));
+    check('archiving: Workflowy: three stages, each a card, a heading and an entry of its own (the cut moves the finished pieces aside and the live program stays in place; the export; the delete only after a verified export with the expected count), then all three in one daily run; finished told from live by records, never by titles, held whole when the records cannot be read; a sealed program archived whole, a done quick program sealing itself after the code\'s two quiet days; old Manager Sessions by carry_forward, the one that carries forward; how many files; monthly merging planned, not built',
+      has(abSec('ab-workflowy').lead.join(' '),/three stages, and they are three different things/,/one daily run does all three/)&&
+      abSec('ab-workflowy').cards.map(c=>c.title).join('|')==='1 · The cut|2 · The export|3 · The delete'&&/Nothing has left Workflowy yet/.test(abSec('ab-workflowy').cards[0].lines.join(' '))&&
+      abGroups('ab-workflowy').join('|')==='Why archive Workflowy|Stage 1 · The cut|Stage 2 · The export|Stage 3 · The delete|All three, once a day|Old Manager Sessions|How many files'&&
+      abIds('ab-workflowy')==='ab-y-survive ab-y-cut ab-y-finished ab-y-export ab-y-delete ab-y-daily ab-y-sealed ab-y-carry'&&
+      has(abEnt('ab-y-survive'),/by design, most programs would carry on/,/\*\*By design\*\*, not by test/,/their service, not ours/,/\{\{cd-continue\|/)&&
+      has(abEnt('ab-y-cut'),/The program does not move/,/The finished material moves out\. The live program stays in place/,/Nothing has left yet/,/A \[\[quick program\]\] is never cut/,/`plan_cut` and `apply_cut` in `scripts\/oc_archive_cut\.py`/)&&
+      has(abEnt('ab-y-finished'),/By records, never by titles or guesses/,/\[\[close evidence\]\]/,/\[\[keep list\]\]/,/is held whole/,/No model is asked/,/never both a parent and its child/)&&
+      has(abEnt('ab-y-export'),/A file is never overwritten/,/Nothing is deleted/)&&has(abEnt('ab-y-delete'),/exactly the number of nodes that the cut recorded/,/⚠️ ARCHIVED/,/nothing that cites those pages goes dead/)&&
+      (()=>{const c=abCode('ab-workflowy')[0]||[];return /19:00 UTC/.test(c[0]||'')&&c.filter(l=>/^\d · /.test(l)).map(l=>l.split(/\s+/)[2]).join()==='plan,cut,seal,export,delete,report';})()&&
+      has(abEnt('ab-y-daily'),/normally exported and deleted in the same run/,/at least 1 MiB would move/,/It never moves a program's root/,/archive_daily --export-only --apply/)&&
+      has(abEnt('ab-y-sealed'),/seals itself once it has been quiet for two days/,/waits for your seal/,/its `QUIET_SECONDS` owns the two days/)&&
+      has(abEnt('ab-y-carry'),/This is the one that carries forward/,/It is on no timer/,/manager-sessions-NNN-MMM\.json/)&&
+      abMarks('Not yet','ab-workflowy').length===2&&has(abMarks('Not yet','ab-workflowy').map(i=>i.note).join(' '),/An archived program cannot be resumed/,/Monthly merging is planned, not built/,/\[ap:ZN65YR\]/,/\[ap:BBUMVS\]/)&&
+      abMarks('Today','ab-workflowy').length===1&&/The daily run is interim/.test(abMarks('Today','ab-workflowy')[0].note)&&/\[ap:X6ZCP8\]/.test(JSON.stringify(abSec('ab-workflowy').items.filter(i=>i.text))));
+    check('archiving: its marks say what each note is (Yours: three, one in each place where the system stops; Today, each with what ends it; Not yet); then the aside: pages, commands (each saying whether it changes anything), where each number lives (each with its owner), code; it links into the Conductors and inbox tabs; its Glossary terms; never a receipt; checked names the tab and its commit',
+      (()=>{const marks=abTab.sections.flatMap(s=>s.items.filter(i=>i.mark));return marks.every(i=>['Today','Not yet','Yours'].includes(i.mark)&&i.note)&&abMarks('Yours').length===3&&
+        abMarks('Today').length===4&&abMarks('Today').every(i=>/\*Ends when\*/.test(i.note))&&abMarks('Not yet').length===2;})()&&
+      !entriesOf(abSec('ab-pages')).length&&abTables('ab-pages').length===2&&abSec('ab-pages').items.filter(i=>i.list).length===2&&
+      (()=>{const [cmds,nums]=abTables('ab-pages');return cmds.columns.join('|')==='Command|What it does|Does it change anything?'&&cmds.rows.length>=12&&cmds.rows.every(r=>r.length===3&&/^`oc\.sh /.test(r[0])&&/^(No|Yes|It writes)/.test(r[2]))&&
+        nums.columns.join('|')==='The number or setting|Its owner'&&nums.rows.length>=14&&nums.rows.every(r=>r.length===2&&/`[\w./-]+`|\[ap:[A-Z0-9]{6}\]|\{\{/.test(r[1]));})()&&
+      abSec('ab-pages').items.filter(i=>i.list)[0].list.length>=10&&
+      (()=>{const to=[...abText.matchAll(/\{\{([\w-]+)(?:\/([\w-]+))?\|/g)].map(m=>m[1]),of=id=>new Set((content.tabs.find(t=>t.id===id)||{sections:[]}).sections.map(s=>s.id));
+        return to.length>=40&&to.some(l=>of('conductors').has(l))&&to.some(l=>of('inbox').has(l))&&!to.some(l=>of('shapes').has(l));})()&&
+      ['snapshot','backup group','daily base','thinning','shrink alarm','verify','watchdog','manager library','library set','external backup','sentinel','tripwire','trip','delete guard','guard reviewer','history',
+        'history capture','history sweep','full original','archive cut','daily archive','archive file','keep list','close evidence','held program','carry_forward'].every(t=>terms.has(t))&&
+      /not a Conductor's HALT/.test(terms.get('trip').text)&&/Not the allocator's hold/.test(terms.get('held program').text)&&/Not the inbox's watch/.test(terms.get('watchdog').text)&&
+      terms.get('history')!==terms.get('trimmed')&&!/receipt/i.test(abText)&&/the Archiving and backups tab/.test(content.checked)&&/82b85754/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -542,8 +712,9 @@
     check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
       rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
       /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
-    check('desktop: six tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line, the last inside the bar',tabs().length===6&&tabs()[0].getAttribute('aria-selected')==='true'&&
-      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='🧭 Program shapes'&&tabs()[4].textContent==='🎼 Conductors'&&tabs()[5].textContent==='Glossary'&&
+    check('desktop: seven tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected, on one line, the last inside the bar',tabs().length===7&&tabs()[0].getAttribute('aria-selected')==='true'&&
+      tabs()[1].textContent==='The allocator'&&tabs()[2].textContent==='📥 Inbox · batched Manager messages'&&tabs()[3].textContent==='🧭 Program shapes'&&tabs()[4].textContent==='🎼 Conductors'&&
+      tabs()[5].textContent==='🗄️ Archiving and backups'&&tabs()[6].textContent==='Glossary'&&
       tabs().slice(1).every(t=>t.getAttribute('aria-selected')==='false')&&new Set(tabs().map(t=>Math.round(rect(t).top))).size===1&&
       rect(tabs().at(-1)).right<=rect(q('.opc-help-tabs')).right);
     const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec',pane());
@@ -802,11 +973,57 @@
       (dw.managerHelp.show('cd-context','cd-x-targets'),shown(cdp())&&cdcur()==='cd-context'&&entry('cd-x-targets').open&&shown(cdg())&&tabs()[4].getAttribute('aria-selected')==='true')&&
       (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(cdg())&&tabs()[0].getAttribute('aria-selected')==='true'));
 
-    // ---- the Glossary
+    // ---- the Archiving and backups tab: its own organizing table, contents and sections; a link into another tab, and
+    // back; the other tabs left as they were
     tabs()[5].click();await sleep(10);
+    const abp=()=>q('.opc-help-kinds-pane[data-tab="archiving"]'),abg=()=>q('.opc-help-glance[data-tab="archiving"]'),absecs=()=>qa('.opc-help-toc-sec',abp());
+    const abcur=()=>absecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),abmain=()=>q('.opc-help-main',abp());
+    check('desktop: the Archiving and backups tab shows its own organizing table in place of the others (eight layers, a row each, every row in view without scrolling the table, the bar naming it, four things to hold on to), its own contents ('+absecs().length+' sections, the aside under a rule), How it fits together on show first with its three cards, its two sketches shown as written and its three headings as chips; no row of the table marked',
+      tabs()[5].getAttribute('aria-selected')==='true'&&shown(abp())&&!shown(pane())&&!shown(cdp())&&shown(abg())&&!shown(glance())&&!shown(cdg())&&
+      rect(abg()).bottom<=rect(q('.opc-help-tabs')).top+1&&
+      qa('tbody tr',abg()).map(r=>r.querySelector('th button').textContent).join('|')==='1 · Where our system ends|2 · The timers|3 · File backups|4 · The delete guard|5 · The sentinel tripwire|6 · How problems surface|7 · Conversations|8 · Workflowy'&&
+      qa('thead th',abg()).map(t=>t.textContent).join('|')===abTab.glance.columns.join('|')&&/eight layers/.test(q('.opc-help-glance-toggle').textContent)&&
+      (()=>{const w=qa('thead th',abg()).slice(1).map(t=>rect(t).width);return Math.max(...w)-Math.min(...w)<2;})()&&rect(qa('tbody tr',abg()).at(-1)).bottom<=rect(abg()).bottom+1&&
+      qa('li',q('.opc-help-why',abg())).length===4&&absecs().length===abTab.sections.length&&qa('.opc-help-toc-rule',abp()).length===1&&abcur()==='ab-how'&&
+      qa('.opc-help-page',abp()).filter(shown).length===1&&shown(pageOf('ab-how'))&&!qa('tbody tr',abg()).some(r=>r.classList.contains('opc-help-here'))&&
+      qa('.opc-help-card',pageOf('ab-how')).length===3&&qa('.opc-help-run',pageOf('ab-how')).length===2&&qa('.opc-help-run',pageOf('ab-how')).every(r=>r.tagName==='PRE')&&
+      /^# this machine's own clock/.test(qa('.opc-help-run',pageOf('ab-how'))[0].textContent)&&/our system ends here/.test(qa('.opc-help-run',pageOf('ab-how'))[1].textContent)&&
+      qa('.opc-help-jump button',pageOf('ab-how')).map(b=>b.textContent).join('|')==='A day on this machine|Where everything is kept|Who does what');
+    q('th button',qa('tbody tr',abg())[7]).click();await sleep(10);
+    check('desktop: a row of its table (Workflowy) opens its section, marks only its row and lists its entries in the contents; its rows line up under the tab\'s own three columns; its three stages are three of its chips; what is planned and what is interim carry their badges',
+      abcur()==='ab-workflowy'&&shown(pageOf('ab-workflowy'))&&!shown(pageOf('ab-how'))&&qa('tbody tr',abg()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,false,false,false,false,false,true'&&
+      qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',abp()).length===entriesOf(abSec('ab-workflowy')).length&&
+      qa('.opc-help-cols span',pageOf('ab-workflowy')).slice(1).map(c=>c.textContent).join('|')===abTab.columns.join('|')&&abmain().scrollTop===0&&
+      ['Stage 1 · The cut','Stage 2 · The export','Stage 3 · The delete'].every(n=>qa('.opc-help-jump button',pageOf('ab-workflowy')).some(b=>b.textContent===n))&&
+      qa('.opc-help-note[data-mark="not-yet"]',pageOf('ab-workflowy')).length===2&&q('.opc-help-note[data-mark="not-yet"] .opc-help-mark',pageOf('ab-workflowy')).textContent==='Not yet'&&
+      qa('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).length===1);
+    const abcut=entry('ab-y-cut');q('summary',abcut).click();await sleep(10);
+    check('desktop: an Archiving entry opens to its reasons, then the labelled details ending on Where it is written; a colour to each kind of thing (a copy, a guard, old material, a timer, a message, a check) and orange for what is yours; a note marked Yours carries that orange on its edge and its badge',
+      abcut.open&&qa('.opc-help-brief .opc-help-block h4',abcut).map(h=>h.textContent).join('|')==='Which way it goes|Checked again at the last moment|Only a running full program'&&
+      qa('.opc-help-fields dt',abcut).at(-1).textContent==='Where it is written'&&/oc\.sh archive_cut "\[ap:PROG\]"/.test(q('summary .opc-help-cmd',abcut).textContent)&&
+      new Set(['ab-e-local','ab-g-refuses','ab-y-cut','ab-w-wsl','ab-m-trip','ab-f-restore','ab-e-yours'].map(colour)).size===7&&
+      colour('ab-e-yours')===colour('ab-f-ignored')&&colour('ab-e-example')===colour('ab-e-yours')&&
+      (()=>{const notes=qa('.opc-help-note[data-mark="yours"]',abp());return notes.length===3&&notes.every(n=>q('.opc-help-mark',n).textContent==='Yours'&&dw.getComputedStyle(n).borderLeftColor===colour('ab-e-yours')&&
+        dw.getComputedStyle(q('.opc-help-mark',n)).backgroundColor===colour('ab-e-yours'));})());
+    absecs()[0].click();await sleep(10);
+    const abgo=qa('.opc-help-go',pageOf('ab-how'));
+    check('desktop: How it fits together links down ('+abgo.length+' links); a link opens its section in place and marks its row; a link into the Conductors tab opens that tab, and show() comes back, an entry opened; nothing in the Archiving and backups tab is left as a raw asterisk or a raw link; the page never widens',
+      abgo.length>=12&&abgo.every(a=>a.tagName==='A'&&a.dataset.go)&&
+      (()=>{const a=abgo.find(l=>l.dataset.go==='ab-timers'&&!l.dataset.entry);if(!a)return false;a.click();
+        return abcur()==='ab-timers'&&qa('tbody tr',abg())[1].classList.contains('opc-help-here');})()&&
+      (()=>{const text=[abp(),abg()].map(n=>{const c=n.cloneNode(true);c.querySelectorAll('code, pre').forEach(x=>x.remove());return c.textContent;}).join('\n');
+        return !/\*/.test(text)&&!/\{\{|\}\}/.test(text);})()&&
+      abmain().scrollWidth<=abmain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1&&
+      (()=>{dw.managerHelp.show('ab-workflowy','ab-y-survive');const a=q('.opc-help-go[data-go="cd-continue"]',entry('ab-y-survive'));if(!a)return false;a.click();
+        return shown(cdp())&&!shown(abp())&&cdcur()==='cd-continue'&&shown(cdg())&&!shown(abg())&&tabs()[4].getAttribute('aria-selected')==='true';})()&&
+      (dw.managerHelp.show('ab-files','ab-f-ignored'),shown(abp())&&abcur()==='ab-files'&&entry('ab-f-ignored').open&&shown(abg())&&tabs()[5].getAttribute('aria-selected')==='true')&&
+      (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(abg())&&tabs()[0].getAttribute('aria-selected')==='true'));
+
+    // ---- the Glossary
+    tabs()[6].click();await sleep(10);
     const gp=()=>q('.opc-help-glossary'),gterms=()=>qa('.opc-help-gloss-term',gp()).filter(shown);
     const count=gloss.glossary.reduce((n,g)=>n+g.terms.length,0);
-    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[5].getAttribute('aria-selected')==='true'&&shown(gp())&&
+    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[6].getAttribute('aria-selected')==='true'&&shown(gp())&&
       !shown(pane())&&shown(glance())&&gterms().length===count&&count>=40&&qa('.opc-help-gloss-group h3',gp()).length===gloss.glossary.length&&
       new Set(gterms().map(t=>Math.round(rect(t).left))).size>=2&&gterms().some(t=>q('dt',t).textContent==='Job'));
     const find=q('.opc-help-find',gp()),type=async v=>{find.value=v;find.dispatchEvent(new dw.Event('input',{bubbles:true}));await sleep(10);};
@@ -854,7 +1071,7 @@
     check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
       pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
       pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===3);
-    check('phone: then the six tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===6&&
+    check('phone: then the seven tabs, scrolling sideways in their own row rather than widening the screen, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===7&&
       pq('.opc-help-tabs').scrollWidth>pq('.opc-help-tabs').clientWidth&&new Set(pqa('[role="tab"]').map(t=>Math.round(rect(t).top))).size===1&&pbody.scrollWidth<=pbody.clientWidth+1&&
       rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set([...pq('.opc-help-toc').querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&
       !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
@@ -952,6 +1169,33 @@
       pw.getComputedStyle(pcnext.querySelector('.opc-help-table tbody tr')).display==='block'&&
       [...pcnext.querySelectorAll('details.opc-help-entry, .opc-help-card, .opc-help-run, .opc-help-table td, .opc-help-note')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[5].click();await sleep(10);
+    const pab=pq('.opc-help-kinds-pane[data-tab="archiving"]'),pabg=pq('.opc-help-glance[data-tab="archiving"]'),pabrow=pabg.querySelector('tbody tr'),pabhow=pab.querySelector('.opc-help-page[data-section="ab-how"]');
+    check('phone: the Archiving and backups tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, How it fits together under them with its headings as a second row of chips kept in view, its day wrapping inside the screen and its map of where everything is kept one line a line, nothing wider than the screen',
+      shown(pab)&&shown(pabg)&&!shown(pcd)&&!shown(pcg)&&!shown(pq('.opc-help-glance'))&&pw.getComputedStyle(pabrow).display==='block'&&pw.getComputedStyle(pabrow.cells[1],'::before').content==='"In plain words"'&&
+      pw.getComputedStyle(pabrow.cells[3],'::before').content==='"What stays yours"'&&[...pabrow.cells].every(inside)&&
+      new Set([...pab.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pabhow)&&
+      pw.getComputedStyle(pabhow.querySelector('.opc-help-jump')).position==='sticky'&&
+      (()=>{const map=pabhow.querySelectorAll('.opc-help-run')[1],lines=[...map.querySelectorAll('span')],line=parseFloat(pw.getComputedStyle(lines[0]).lineHeight);
+        return lines.length===14&&lines.every(s=>rect(s).height<line*1.5);})()&&
+      psfits(pabhow));
+    for(const px of [390,375]){
+      await width(px);
+      let ok=true;
+      for(const sec of [...pab.querySelectorAll('.opc-help-toc-sec')]){
+        sec.click();await sleep(10);const page=pab.querySelector('.opc-help-page[data-section="'+sec.dataset.section+'"]');
+        ok=ok&&shown(page)&&psfits(page);
+      }
+      check('phone: at '+px+' px every Archiving and backups section fits: every card, table cell, note, list, sketch and row inside the screen',ok);
+    }
+    await width(390);
+    [...pab.querySelectorAll('.opc-help-toc-sec')].find(s=>s.dataset.section==='ab-sessions').click();await sleep(10);
+    const pabses=pab.querySelector('.opc-help-page[data-section="ab-sessions"]'),pabtrim=pabses.querySelector('#opc-help-e-ab-s-trim'),pabcells=[...pabtrim.querySelectorAll('summary .opc-help-cell')];
+    check('phone: Conversations: the three things side by side are cards, a cell under its column\'s name; each row\'s cells stack under its name with the tab\'s own labels; nothing wider than the screen',
+      shown(pabses)&&!shown(pabhow)&&rect(pabcells[0]).top>=rect(pabtrim.querySelector('.opc-help-name')).bottom-1&&rect(pabcells[2]).top>=rect(pabcells[1]).bottom-1&&
+      pabcells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"In plain words"|"Exactly"|"When, and who"'&&
+      pw.getComputedStyle(pabses.querySelector('.opc-help-table tbody tr')).display==='block'&&
+      pw.getComputedStyle(pabses.querySelector('.opc-help-table tbody tr').cells[3],'::before').content==='"3 · The removal"'&&psfits(pabses));
+    pqa('[role="tab"]')[6].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     const soft=()=>pw.getComputedStyle(pq('.opc-help-gloss-term dd')).color,dim=soft();

@@ -37,7 +37,7 @@ At its top, always, the organizing table (*At a glance*): the selected tab's own
 `window.opcHelpContent.glance` when it has none. It folds into the bar; each tab remembers its own open or folded
 choice in this browser across closes and page reloads (`pane_help_glance_v1`), on desktop and `/m`.
 Untouched tabs start unfolded; separate browsers keep separate choices.
-Six tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
+Seven tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`:
 - **Jobs · Questions · Messages** (`id: 'kinds'`, `sections`): a table of contents beside one section (Jobs, Questions or
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
@@ -71,8 +71,20 @@ Six tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.js`
   and code. Its own `glance` is those seven questions, a quick program beside a full one; its row `columns` are *In plain
   words · Exactly · Who does it*; an entry's colour names its mode, and its last field is always *Where it is written*.
   It is a pass of its own: it links into the first three tabs, never into Program shapes.
+- **🗄️ Archiving and backups** (`id: 'archiving'`, `sections`): every layer that keeps the work safe and keeps Workflowy
+  small, as it runs: the big picture (a day on this machine, a map of where everything is kept with the line where our
+  system ends, who does what), then eight layers, one section each: where our system ends (our copies on E:; an
+  off-machine backup is the user's, the developer's SyncBack Pro and Backblaze shown only as an example); the timers
+  (the timetable, and installing and checking each layer on a new machine); file backups (the complete list A to K,
+  snapshots, the Library set, Git and the files Git ignores, restoring, checking); the delete guard; the sentinel
+  tripwire; how problems surface (who is told of what, and Dan's two standing rulings); conversations (the compact
+  history, the full copy, trimming); Workflowy (the cut, the export, the delete, the daily run, sealed programs, old
+  Manager Sessions, the file count); then an aside of pages, commands, where each number lives, and code. Its own
+  `glance` is those eight layers by *in plain words · when · what stays yours*; its row `columns` are *In plain words ·
+  Exactly · When, and who*; a colour says what kind of thing a row is, orange (and a note's `Yours` mark) what the system
+  leaves to the user; an entry's last field is always *Where it is written*.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for every tab, with a box that narrows them. A `[[term]]`
-  anywhere in the content is dotted and shows its definition on hover or tap.
+  anywhere in the content is dotted and shows its definition on hover or tap. No key or alias may name two terms.
 
 Add a tab as another data object in `tabs`: `id`, `title`, and either `sections` with three `columns` or grouped `glossary`
 terms; an optional four-column `glance` replaces the shared table while that tab is open. Keep tab, section and entry ids
@@ -98,6 +110,12 @@ Program Interface [ap:O2QNOF] (the registry, Briefs), CONTEXT REGIME [ap:EZ6JGQ]
 [ap:24DKOF] or BOOM-FED AUTHOR [ap:A1WY8J], or to the code behind them (`oc_launch.py`'s start messages, `oc_seat.py`'s
 dispatch, fork, quick and follow-up messages and its resume check, `oc_self_resume.sh`, `plugins/context-status.ts`),
 updates that tab, its Glossary terms and `checked` too; the test pins its start messages to the launcher's own words.
+The Archiving and backups tab describes the backups, the delete guard, the tripwire, History and the Workflowy archive
+as built and installed: a change to `oc_backup.py` or `config/backup.json`, `oc_tripwire.py`, the delete guard, `oc_history.py`
+or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `oc_archive_cut.py`, `oc_archive_sealed.py`,
+`oc_archive_schedule.py`, `oc_carry_forward.py`), a unit file in `scripts/systemd/`, or to 🛡️ THE SAFETY NET [ap:SDSOWU]
+and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
+the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
@@ -5948,14 +5966,14 @@ it, the kept choice, its busy count, sideways and iPad-sized frames). `help-moda
 `/m` top row with `help.js`, `help-content.js` and `help.css`: the button last in each row with the existing order kept, the five
 phone views, ☀ and ? on one line at 390 and 375 px; the content's shape (the table's three kinds and their sections, the Jobs
 order, every entry's three cells and its two table-named fields, every `[[term]]` in the Glossary, no bare internal name in a
-closed row); the wide modal with the selected tab's organizing table on top, all four tabs, the contents beside one section, a colour to each
+closed row); the wide modal with the selected tab's organizing table on top, all seven tabs, the contents beside one section, a colour to each
 category, rows under their column header, an opened entry (the reasons, the command, the labelled details, the fine print
 folded), a term's definition, the table's rows and the contents leading to sections and entries, Doorbells and Edge cases, the
 Glossary and its filter, the fold, the kept place, Escape, Close and the backdrop; the allocator tab's sections, three columns,
 own organizing table, links down to sections and entries, cross-tab section navigation, raw worked examples, its worked
 example recomputed from its readings, and the formulas, thresholds and no-solver verdict it states; the inbox tab's
 sections, own organizing table and navigation, and the reply grammar, relay labels, cadence and start line it states; and at
-phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the four
+phone width one scrolling column (the table as cards, the contents as chips, rows and fields stacked, glare) with the seven
 tabs scrolling sideways. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
 where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
 keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
