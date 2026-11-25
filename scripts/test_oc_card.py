@@ -204,3 +204,55 @@ def test_birth_unknown_prints_read_back_not_blind_write_repair(env, capsys):
     assert asyncio.run(cli.write_birth(wf, ROOT, purpose='Purpose')) is None
     out = capsys.readouterr().out
     assert 'upstream_outcome_unknown' in out and 'Read back' in out and 'Repair:' not in out
+
+
+def _pin_answers(wf, reply):
+    """The in-memory Workflowy answers node.pin with `reply` (MasterSpec §8.2's pins)."""
+    original, pins = wf.call, []
+
+    async def call(family, verb, params):
+        if (family, verb) == ('node', 'pin'):
+            pins.append(params)
+            return json.dumps(reply)
+        return await original(family, verb, params)
+    wf.call = call
+    return pins
+
+
+def test_halt_pins_the_pages_the_program_writes_when_it_resumes(env, capsys):
+    wf, cards = env
+    wf.root['note'] = ''
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    pins = _pin_answers(wf, {'success': True, 'operation': 'node.pin', 'changed': True, 'warnings': [],
+                             'detail': {'success': True, 'refused': [],
+                                        'pinned': [{'handle': '[ap:HALT01]', 'node': 'h', 'already': False}]}})
+    capsys.readouterr()
+    assert cli.main([ROOT, '--result', 'Halted for Dan.', '--halted', '--pin', '[ap:HALT01]', '--pin', '[ap:HUMAN1]',
+                     '--by', 'Conductor -001']) == 0
+    assert pins == [{'handles': ['[ap:HALT01]', '[ap:HUMAN1]'], 'reason': 'halted: written when the program resumes',
+                     'by': 'Conductor -001'}]
+    out = capsys.readouterr().out
+    assert '📇 Card updated' in out and '📌 pinned for the resume: [ap:HALT01], [ap:HUMAN1]' in out
+    assert cards.load(ROOT)['result']['state'] == 'halted'
+
+
+def test_halt_on_a_daemon_without_node_pin_still_writes_the_card(env, capsys):
+    wf, cards = env
+    wf.root['note'] = ''
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    _pin_answers(wf, {'success': False, 'operation': None,
+                      'error': {'code': 'unknown_operation', 'message': "Unknown node operation 'pin'.",
+                                'describe_hint': {'tool': 'node', 'verb': 'describe', 'detail': 'index'}}})
+    capsys.readouterr()
+    assert cli.main([ROOT, '--result', 'Halted for Dan.', '--halted', '--pin', '[ap:HALT01]']) == 0
+    out = capsys.readouterr().out
+    assert '📇 Card updated' in out and '(not pinned: the daemon has no node.pin yet)' in out
+    assert cards.load(ROOT)['result']['state'] == 'halted'
+
+
+def test_pin_accompanies_halted(env, capsys):
+    wf, cards = env
+    wf.root['note'] = ''
+    assert cli.main([ROOT, '--result', 'Landed', '--done', '--pin', '[ap:HALT01]']) == 1
+    assert '--pin accompanies --halted' in capsys.readouterr().err
+    assert not wf.children

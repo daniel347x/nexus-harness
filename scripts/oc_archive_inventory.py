@@ -30,21 +30,10 @@ class InventoryIncomplete(ValueError):
     """Observed incomplete source evidence; no plan may consume this inventory."""
 
 
-def is_working_notes(row, root_id):
-    """C-6 §6.7: a root child titled exactly `📁 Working notes`, or that plus ` · ‹scope›`.
-
-    Placement only (connective, the Working-notes lane), never closure. Near misses
-    (`📁 Working notes2`, a bare ` ·`, no folder emoji, a deeper node) do not match.
-    """
-    if row.get("parent_id") != root_id:
-        return False
-    text = row.get("title")
-    if text is None:
-        name = row.get("name") or ""
-        ap = leading_ap(name)
-        text = re.sub(r"(?:\s+#[\w-]+)+\s*$", "", name[ap.end():] if ap else name)
-    text = text.strip()
-    return text == WORKING or (text.startswith(WORKING + " · ") and bool(text[len(WORKING) + 3:].strip()))
+def title(row):
+    """Ordinary title, without its AP-ID or trailing tags."""
+    text = row.get("title") or row.get("name") or ""
+    return re.sub(r"\s+#[\w-]+", "", re.sub(r"^\[ap:[^\]]+\]\s*", "", text)).strip()
 
 
 # @beacon[

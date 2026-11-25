@@ -16,10 +16,15 @@ _OC_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   echo "usage: bash $_OC_HERE/oc.sh ‹name› [args…]   (e.g. view, sessions, steer, launch, standing, preflight, seal, peek, search, session, shelves, seat)"
   echo "scripts:"; for f in "$_OC_HERE"/oc_*.py; do n="$(basename "$f" .py)"; echo "  ${n#oc_}"; done
+  echo "  (freeze also answers as: unfreeze, frozen, pin, unpin, release)"
   exit 2
 fi
 
 _OC_NAME="${1%.py}"; _OC_NAME="${_OC_NAME#oc_}"; shift
+# The frozen state's commands share one script (MasterSpec [ap:NMAS6N] §7.1, §8.1): oc_freeze.py ‹command› …
+case "$_OC_NAME" in
+  freeze|unfreeze|frozen|pin|unpin|release) set -- "$_OC_NAME" "$@"; _OC_NAME=freeze ;;
+esac
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
 [ -f "$_OC_SCRIPT" ] || { echo "oc.sh: no script oc_${_OC_NAME}.py in $_OC_HERE (run oc.sh with no arguments for the list)" >&2; exit 2; }
 

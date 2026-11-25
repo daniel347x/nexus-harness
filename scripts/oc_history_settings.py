@@ -40,6 +40,12 @@ DEFAULTS = {
     'seals_dock': '28738ef5-af91-48e5-a70c-8ac757727068',
     # The Manager's Board: a full program sealed from the Manager App loses its row there.
     'seal_board': '[ap:QHUADA]',
+    # The frozen state's window (MasterSpec [ap:NMAS6N] §5.3-§5.5): W complete work days of the program in
+    # day_zone; a release's grace in calendar days; idle_release_after_days 0 = off (idle time is not evidence).
+    'window_work_days': 2,
+    'day_zone': 'America/New_York',
+    'release_grace_days': 2,
+    'idle_release_after_days': 0,
 }
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'session-history.json'
 _PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'library_dir', 'lock_dir', 'measure_dir')
@@ -87,6 +93,10 @@ class Settings:
     trim_plans_keep: int | float
     seals_dock: str
     seal_board: str
+    window_work_days: int | float
+    day_zone: str
+    release_grace_days: int | float
+    idle_release_after_days: int | float
     problems: tuple[str, ...] = ()
 
     @property

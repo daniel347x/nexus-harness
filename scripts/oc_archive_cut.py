@@ -28,37 +28,12 @@ from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, deco
                                   subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
-from oc_archive_inventory import WORKING, is_working_notes
+from oc_archive_inventory import WORKING, title
 from oc_archive_inventory import unix_time as timestamp
 from oc_registry import ARCHIVE_KEY, POINTER, read_registry, registry_in_inventory
+from oc_freeze import fixture_marks, is_working_notes
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
-
-
-# @beacon[
-#   id=oc-archive-cut@fixture_marks,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=The planner and narrow recheck keep root control records and the typed Conductor sessions archive writable; Doctrine-pointers and Working-notes placement stays connective and standing Briefs keep at any depth. The archive has no human-view or expanded program tag.,
-# ]
-def fixture_marks(row, root_id):
-    """Keep writable control fixtures, including registry history, without planning descendants."""
-    marks, tags = [], row["tags"]
-    if row.get("parent_id") == root_id:
-        if (decode_record(row["note"], "conductor_state") is not None or
-                decode_record(row["note"], ARCHIVE_KEY) is not None or
-                title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or
-                re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags):
-            marks.append(("fixture", "subtree"))
-        if title(row).startswith("📚 Doctrine pointers") or is_working_notes(row, root_id):
-            marks.append(("placement_fixture", "connective"))
-        if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
-            marks.append(("fixture", "subtree"))
-        if any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
-            marks.append(("SkyView", "subtree"))
-    if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
-        marks.append(("Brief", "subtree"))
-    return marks
 
 
 # @beacon[
@@ -297,12 +272,6 @@ TAG_CLOSURES = (("prog-steer", "exchange_record"), ("prog-closed", "declared_clo
 NAVIGATOR_STEER_RE = re.compile(r"^Steer:\s*(?:no|review_audit|ask_human)\b", re.I)
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
 STRIP_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n.*?\1", re.S)
-
-
-def title(row):
-    """Ordinary title, without its AP-ID or trailing tags."""
-    text = row.get("title") or row.get("name") or ""
-    return re.sub(r"\s+#[\w-]+", "", re.sub(r"^\[ap:[^\]]+\]\s*", "", text)).strip()
 
 
 def handles(value):

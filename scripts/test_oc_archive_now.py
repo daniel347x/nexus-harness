@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 import oc_archive_cut as A
 import oc_archive_daily as D
-from oc_archive_inventory import inventory_row, is_working_notes
+from oc_archive_inventory import inventory_row
+from oc_freeze import is_working_notes
 
 
 def row(n, name, parent="root", ap=None, **kw):

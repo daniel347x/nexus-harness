@@ -20,5 +20,9 @@
   "retention_rules_enabled": false,
   "trim_plans_keep": 3,
   "seals_dock": "28738ef5-af91-48e5-a70c-8ac757727068",
-  "seal_board": "[ap:QHUADA]"
+  "seal_board": "[ap:QHUADA]",
+  "window_work_days": 2,
+  "day_zone": "America/New_York",
+  "release_grace_days": 2,
+  "idle_release_after_days": 0
 }

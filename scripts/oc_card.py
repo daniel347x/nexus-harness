@@ -62,6 +62,9 @@ def parser():
     state.add_argument('--done', dest='state', action='store_const', const='done')
     state.add_argument('--halted', dest='state', action='store_const', const='halted')
     state.add_argument('--running', dest='state', action='store_const', const='running')
+    p.add_argument('--pin', action='append', metavar='HANDLE',
+                   help='with --halted, repeatable: pin the halt record, its page for the human and every page the '
+                        'program writes when it resumes (MasterSpec §8.2)')
     p.add_argument('--by', default=default_writer(), help='writer stamp (default: caller or oc.sh card)')
     p.add_argument('--why', default='revised', help='Purpose revision reason, e.g. steered or discovery')
     p.add_argument('--show', action='store_true', help='print the card after writing, or open/heal it')
@@ -73,14 +76,16 @@ def parser():
 #   id=oc-card@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback.,
+#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code.,
 # ]
 async def run(args):
     cards = ProgramCards()
     writing = any(value is not None for value in (args.purpose, args.result, args.owed))
     if args.state and args.result is None:
         raise ValueError('--done/--halted accompanies --result')
-    note = None
+    if args.pin and args.state != 'halted':
+        raise ValueError('--pin accompanies --halted')
+    note, pinned = None, None
     try:
         async with WorkflowyHTTP() as wf:
             if writing:
@@ -93,6 +98,11 @@ async def run(args):
                     card = await cards.sync(wf, args.program, source='sync')
                     if card is None:
                         raise
+                if args.pin:
+                    from oc_freeze import mark_quietly
+                    _reply, missing = await mark_quietly(
+                        wf, 'pin', args.pin, reason='halted: written when the program resumes', by=args.by)
+                    pinned = missing or f'📌 pinned for the resume: {", ".join(args.pin)}'
             else:
                 card = await cards.sync(wf, args.program, source='fresh')
             if card and not args.json and (args.show or not writing):
@@ -119,6 +129,8 @@ async def run(args):
         print(f'📇 Card · {card["title"]} · {card["root"]}\n\n{note or render_note(card)}')
     else:
         print(f'📇 Card updated · {card["root"]} · {card["title"]}')
+    if pinned:
+        print(pinned, file=sys.stderr if args.json else sys.stdout)
     return 0
 
 
