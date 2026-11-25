@@ -1,0 +1,602 @@
+"""📊 Tokens (pane_tokens.py) and its route (POST /api/tokens): a synthetic ledger only, never the live usage.sqlite.
+
+The ledger is built in tmp_path with usage_db_store.connect and labelled with usage_db_lines.label_lines, as the builds
+do; HOME and the XDG folders point at tmp_path too. The pane itself opens it read-only.
+"""
+import scratch_settings  # noqa: F401  (a scratch Library before any pane import)
+import hashlib
+import http.client
+import json
+import math
+import pathlib
+import sqlite3
+import sys
+import threading
+from contextlib import closing
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'scripts'))
+import oc_view_usage  # noqa: E402
+import pane_tokens  # noqa: E402
+import server  # noqa: E402
+import usage_db_lines  # noqa: E402
+from usage_db_store import connect, update_session_bounds  # noqa: E402
+
+T0, H = 1_800_000_000.0, 3600.0          # 2027-01-15T08:00:00Z, on every bucket's grid
+FULL, QUICK = '[ap:FULLAA]', '[ap:QUICKA]'
+MANAGER, FORK, JOB, BOOM = 'manager:cc-mgr', 'job:manager:cc-mgr:cc-fork1', 'job:manager-label:255:[ap:JOBAAA]', 'job:manager-label:255:[ap:BOOMAA]'
+A, B, C, ALL = (T0, T0 + H), (T0 + H, T0 + 2 * H), (T0 + 2 * H, T0 + 3 * H), (T0, T0 + 3 * H)
+N_ALL = 23                                # the round trips in ALL; four more came before it
+
+# (id, root, program kind, seat role, stamp row, parent, title, metadata)
+SESSIONS = [
+    ('cond', FULL, 'program', 'Conductor', 'CONDUCTOR', None, f'{FULL}-001 · PROGRAM · the full fixture', {'quick_program': False}),
+    ('impl21', FULL, 'program', 'implementer', 'IMPL.primary', 'cond', '▸ ⚡ quick worker · [ap:X2S49S] · IMPLEMENTER · U21 · Leg 1', {}),
+    ('help21', FULL, 'program', 'helper', 'HELPER.Implementer', 'impl21', '▸ ⚡ quick helper · [ap:RAZEIA] · helper · U99 rig', {}),
+    ('rem', FULL, 'program', 'implementer', None, 'cond', '▸ ⚡ quick worker · [ap:L3FQHB] · REMEDIATION · IMPLEMENTER · implementer · U21 Chain 1 r1', {}),
+    ('impl24', FULL, 'program', 'implementer', 'IMPL.primary', 'cond', '▸ ⚡ quick worker · [ap:92MMKI] · IMPLEMENTER · U24 · stage 0', {}),
+    ('ta', FULL, 'program', 'test analyst', 'ANALYST.test_analyst', 'cond', '▸ ⚡ quick worker · [ap:02TBTY] · TEST ANALYST · U21 A/B/repair + U24 stage 0', {}),
+    ('recon', FULL, 'program', 'RECON', 'RECON_FALLBACK', 'cond', '▸ ⚡ quick worker · [ap:77X4AZ] · RECON · recon · a measured profile', {}),
+    ('odd', FULL, 'program', 'quick worker', None, 'cond', 'Quick worker · socket XKICP0', {}),
+    ('qcond', QUICK, 'program', 'Conductor', 'CONDUCTOR', None, f'{QUICK}-001 · PROGRAM · the quick fixture', {'quick_program': True, 'launched_by': 'cc-fork1'}),
+    ('qw', QUICK, 'program', 'quick worker', 'RESEARCH.design', 'qcond', '▸ ⚡ quick worker · [ap:QW1AAA] · QUICK · design · Leg 2', {}),
+    ('mgr', MANAGER, 'manager', 'Manager', 'MANAGER', None, 'Manager-Session-255', {}),
+    ('cc-fork1', FORK, 'job', 'fork / forklift', 'FORKLIFT.seed_launch', None, 'Manager-Session-255 ▸ 🚜 forklift · the quick fixture', {}),
+    ('job', JOB, 'job', 'quick worker', None, None, '▸ ⚡ quick worker · a small job', {}),
+    ('boom', BOOM, 'job', 'quick worker', None, None, '▸ ⚡ quick worker · Boom answer · what is running', {}),
+    ('tap', None, None, 'unknown', None, None, 'probe', {}),
+]
+CLAUDE = dict(provider='anthropic', model='claude-opus-5-5', level='max', account='personal', reasoning=None)
+GPT = dict(provider='openai', model='gpt-6.2-sol', level='xhigh', account='work', reasoning=500)
+GLM = dict(provider='zai-coding-plan', model='glm-5.3', level='high', account='main', reasoning=40, usd=None, credits=3.5)
+GO = dict(provider='opencode-go', model='deepseek-v4.1-flash', level=None, account='go', reasoning=20)
+# (id, session, timestamp, seconds from the start to the timestamp (None = no start recorded), the family's columns)
+CALLS = [
+    ('c1', 'cond', T0 - 6 * H + 10, 8, CLAUDE), ('c2', 'cond', T0 + 600, 8, CLAUDE),
+    ('c3', 'cond', T0 + H + 5, 35, CLAUDE),                       # starts 30 s before B, answered inside it
+    ('c4', 'cond', T0 + 2 * H + 100, 8, CLAUDE), ('c5', 'cond', T0 + 2 * H + 1500, 1000, CLAUDE),   # a 1,002 s round trip
+    ('i1', 'impl21', T0 - 5 * H, 12, CLAUDE), ('i2', 'impl21', T0 + 1200, 12, CLAUDE), ('i3', 'impl21', T0 + 2 * H + 700, 12, CLAUDE),
+    ('h1', 'help21', T0 + 1300, 0, GLM), ('r1', 'rem', T0 + H + 900, 20, CLAUDE),
+    ('j1', 'impl24', T0 - 4 * H, 0, GPT), ('j2', 'impl24', T0 + 2000, 0, GPT), ('j3', 'impl24', T0 + H + 1800, 0, GPT),
+    ('a1', 'ta', T0 + H + 2400, 0, GPT),
+    ('n1', 'recon', T0 + 3000, 0, GO), ('n2', 'recon', T0 + 2 * H + 3000, 0, GO),
+    ('o1', 'odd', T0 + H + 3300, 0, dict(provider='openrouter', model='google/gemini-4-carbon', level=None, account=None,
+                                         reasoning=None, usd=None, known=0)),
+    ('q1', 'qcond', T0 - H, 5, {**CLAUDE, 'model': 'claude-haiku-5-5', 'level': 'high'}),
+    ('q2', 'qcond', T0 + 2 * H + 200, 5, {**CLAUDE, 'model': 'claude-haiku-5-5', 'level': 'high'}),
+    ('w1', 'qw', T0 + 2 * H + 900, None, GO),                      # no start recorded: filed at its recorded time
+    ('m1', 'mgr', T0 + 100, 6, {**CLAUDE, 'model': 'claude-fable-5-2'}), ('m2', 'mgr', T0 + 2 * H + 3500, 6, {**CLAUDE, 'model': 'claude-fable-5-2'}),
+    ('f1', 'cc-fork1', T0 + 50, 4, CLAUDE), ('b1', 'job', T0 + H + 100, 0, GPT), ('x1', 'boom', T0 + H + 200, 4, CLAUDE),
+    ('t1', 'tap', T0 + 2 * H + 50, 0, GPT), ('g1', 'ghost', T0 + 10, 3, CLAUDE),                  # no session row at all
+]
+
+
+def tokens_of(index):
+    """Deterministic, distinct token counts for the call at `index` (fresh, cache read, cache write, output)."""
+    return 100 + index, 100_000 + 1000 * index, 2000 + 10 * index, 300 + index
+
+
+def build_ledger(path):
+    db = connect(path)
+    for root, name, kind in ((FULL, 'The full fixture', 'program'), (QUICK, 'The quick fixture', 'program'),
+                             (MANAGER, 'Manager cc-mgr · conversation', 'manager'), (FORK, 'Quick job · forklift', 'job'),
+                             (JOB, 'Quick job · a small job', 'job'), (BOOM, 'Quick job · boom', 'job')):
+        db.execute('INSERT INTO programs(id, name, kind) VALUES (?,?,?)', (root, name, kind))
+    for sid, root, _kind, role, row, parent, title, meta in SESSIONS:
+        db.execute('INSERT INTO sessions(id, backend, program_root, conductor_number, seat_role, stamp_row, parent_session, '
+                   'title, metadata, model) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                   (sid, 'proxy' if sid == 'tap' else 'claude', root, 1 if role == 'Conductor' else None, role, row, parent,
+                    title, json.dumps(meta), 'claude-opus-5-5'))
+    for index, (cid, sid, at, lead, cols) in enumerate(CALLS):
+        fresh, read, write, output = tokens_of(index)
+        known = cols.get('known', 1)
+        start = None if lead is None else at - lead
+        db.execute(
+            'INSERT INTO calls(id, session_id, timestamp, provider, model, thinking_level, billing_account, input_uncached, '
+            'cache_read, cache_write, output, reasoning, context_tokens, tool_count, usage_known, api_proxy_usd, glm_credits, '
+            'phase, segment_id, model_start, model_end) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (cid, sid, at, cols['provider'], cols['model'], cols['level'], cols['account'],
+             fresh if known else None, read if known else None, write if known else None, output if known else None,
+             cols['reasoning'], (fresh + read + write) if known else None, 2, known,
+             cols.get('usd', 0.5 + index / 100), cols.get('credits'), 'active' if sid == 'cond' else None,
+             f'{sid}#{0 if index % 2 else 1}', start, None if start is None else at + 2))
+    update_session_bounds(db)
+    usage_db_lines.label_lines(db)
+    db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (1, ?, ?, ?, ?)',
+               (T0 + 3 * H, T0 + 3 * H + 30, T0 - 8 * H, T0 + 3 * H))
+    db.commit()
+    db.close()
+    return path
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'):
+        monkeypatch.setenv(name, str(tmp_path / name.lower()))
+    path = build_ledger(tmp_path / 'usage.sqlite')
+    monkeypatch.setenv('OC_USAGE_DB', str(path))
+    return path
+
+
+def ask(path, window=ALL, **body):
+    return pane_tokens.read({'schemaVersion': 1, 'from': window[0], 'to': window[1], **body}, path)
+
+
+def members(window, pick=lambda sid: True):
+    return [(i, c) for i, c in enumerate(CALLS) if window[0] <= c[2] < window[1] and pick(c[1])]
+
+
+def expected_tokens(calls, cache=True):
+    total = 0
+    for index, (_cid, _sid, _at, _lead, cols) in calls:
+        if cols.get('known', 1):
+            fresh, read, write, output = tokens_of(index)
+            total += fresh + write + output + (read if cache else 0) + (cols['reasoning'] or 0)
+    return total
+
+
+def cli(path, window, program=None):
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.execute('BEGIN')
+        return oc_view_usage.build_usage(conn, window[0], window[1], program)
+
+
+def close_to(a, b):
+    return (a is None and b is None) or (a is not None and b is not None and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9))
+
+
+def same_cost(mine, theirs):
+    assert set(mine) == set(theirs)
+    for key, value in theirs.items():
+        assert (close_to(mine[key], value) if isinstance(value, float) or value is None else mine[key] == value), key
+
+
+RATES = {'claude': {'basis': 'api_proxy_usd', 'points_per_unit': 0.05}, 'glm': {'basis': 'glm_credits', 'points_per_unit': 0.001}}
+
+
+# ------------------------------------------------------------------------------------------------ the numbers
+
+@pytest.mark.parametrize('window', [A, B, C, ALL, (T0 - 7 * H, T0 + 3 * H)])
+def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, monkeypatch, window):
+    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+    report, answer = cli(ledger, window), ask(ledger, window)
+    same_cost(answer['windowTotals']['cost']['total'], report['window_total']['total'])
+    assert set(answer['windowTotals']['cost']['families']) == set(report['window_total']['families'])
+    for family, cost in report['window_total']['families'].items():
+        same_cost(answer['windowTotals']['cost']['families'][family], cost)
+    rows = {row['key']: row for row in answer['rows']}
+    assert len(rows) == len(report['rows'])
+    for theirs in report['rows']:
+        mine = rows[theirs['program'] or 'lane:' + theirs['lane']]
+        assert mine['label'] == theirs['title'] and mine['trips'] == theirs['total']['calls']
+        same_cost(mine['cost']['total'], theirs['total'])
+        for family, cost in theirs['families'].items():
+            same_cost(mine['cost']['families'][family], cost)
+    assert answer['totals']['trips'] == report['window_total']['total']['calls'] == len(members(window))
+    assert answer['totals']['tokens'] == expected_tokens(members(window))
+    assert answer['totals']['tokensNoCache'] == expected_tokens(members(window), cache=False)
+
+
+def test_a_forklifts_sessions_count_in_the_program_it_launched_and_outside_traffic_has_a_lane(ledger):
+    rows = {row['key']: row for row in ask(ledger, A)['rows']}
+    assert rows[QUICK]['trips'] == 1 and rows[QUICK]['label'] == 'The quick fixture'       # f1, the forklift's own call
+    assert rows['lane:managers']['trips'] == 1 and rows['lane:unattributed']['trips'] == 1  # m1; g1 has no session row
+    rows = {row['key']: row for row in ask(ledger, B)['rows']}
+    assert rows['lane:boom']['label'] == 'Boom seats' and rows['lane:unattributed']['trips'] == 1   # the plain job
+
+
+@pytest.mark.parametrize('bucket', ['auto', 30, 300, 3600])
+def test_adjacent_windows_add_up_exactly_and_buckets_sum_to_the_totals(ledger, bucket):
+    parts = [ask(ledger, window, bucket=bucket) for window in (A, B, C)]
+    whole = ask(ledger, ALL, bucket=bucket)
+    for name in ('trips', 'toolCalls', 'tokens', 'tokensNoCache', 'fresh', 'cacheRead', 'cacheWrite', 'output', 'reasoning',
+                 'reasoningInOutput', 'unpriced', 'usageUnknown', 'filedByRecordedTime', 'longTrips'):
+        assert sum(part['totals'][name] for part in parts) == whole['totals'][name], name
+    assert math.isclose(sum(part['totals']['usd'] for part in parts), whole['totals']['usd'])
+    assert sum(part['totals']['credits'] or 0 for part in parts) == whole['totals']['credits'] == 3.5
+    for answer in parts + [whole]:
+        for name, total in (('trips', 'trips'), ('fresh', 'fresh'), ('cacheRead', 'cacheRead'), ('output', 'output')):
+            assert sum(sum(series['values'][name]) for series in answer['series']) == answer['totals'][total]
+        assert all(len(series['values']['trips']) == answer['bucket']['count'] for series in answer['series'])
+
+
+def test_a_round_trip_is_filed_whole_in_the_bucket_of_its_start_clamped_to_the_window(ledger):
+    answer = ask(ledger, B, bucket=300, groupBy=['session'])
+    cond = next(series for series in answer['series'] if series['key'] == 'cond')
+    assert cond['values']['trips'][0] == 1 and sum(cond['values']['trips']) == 1     # c3 began before B: its first bucket
+    assert answer['totals']['filedAtEdge'] == 1
+    whole = ask(ledger, ALL, bucket=300, groupBy=['session'])
+    cond = next(series for series in whole['series'] if series['key'] == 'cond')
+    assert [i for i, n in enumerate(cond['values']['trips']) if n] == [1, 11, 24, 25]   # c2 · c3 at its start · c4 · c5 at its start
+    assert whole['totals']['filedAtEdge'] == 0 and whole['totals']['filedByRecordedTime'] == 1   # w1 has no start
+    assert whole['totals']['longTrips'] == 1 and whole['flags'] == [[25, 1]]            # ⚑ c5, at its start, never smeared
+    assert whole['bucket'] == {'seconds': 300, 'count': 36, 't0': T0, 'auto': False, 'adjusted': False, 'asked': 300}
+    first = whole['peakSessions'][whole['peaks'][11][0][0]]
+    assert first['id'] == 'cond' and first['kind'] == 'conductor'                       # the bucket's top contributor
+
+
+def test_claudes_reasoning_is_in_its_output_and_unknown_usage_and_unpriced_trips_are_counted(ledger):
+    families = {row['key']: row for row in ask(ledger, ALL, groupBy=['family'])['rows']}
+    claude = families['claude']
+    assert claude['reasoning'] == 0 and claude['reasoningInOutput'] == claude['trips'] == 13
+    assert families['chatgpt']['reasoning'] == 500 * families['chatgpt']['trips'] and families['chatgpt']['reasoningInOutput'] == 0
+    assert families['openrouter']['unpriced'] == 1 and families['openrouter']['usageUnknown'] == 1
+    assert families['openrouter']['tokens'] == 0 and families['openrouter']['usd'] is None
+    assert families['glm']['credits'] == 3.5 and families['glm']['usd'] is None
+
+
+def test_points_never_mix_dollar_only_families(ledger, monkeypatch):
+    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+    answer = ask(ledger, ALL, groupBy=['family'], measure='points:claude')
+    rows = {row['key']: row for row in answer['rows']}
+    claude_usd = math.fsum(0.5 + i / 100 for i, c in members(ALL) if c[4]['provider'] == 'anthropic')
+    assert math.isclose(rows['claude']['cost']['total']['points'], claude_usd * 0.05)
+    assert rows['claude']['cost']['total']['usd_without_points'] is None
+    assert math.isclose(rows['glm']['cost']['total']['points'], 3.5 * 0.001) and rows['glm']['cost']['total']['credits_without_points'] is None
+    for family in ('chatgpt', 'go'):                              # no rate: dollars, never points
+        cost = rows[family]['cost']['total']
+        assert cost['points'] is None and math.isclose(cost['usd_without_points'], rows[family]['usd'])
+    total = answer['totals']['cost']['total']
+    assert math.isclose(total['points'], claude_usd * 0.05 + 3.5 * 0.001)
+    assert math.isclose(total['usd_without_points'], rows['chatgpt']['usd'] + rows['go']['usd'])
+    points = {series['key']: sum(series['values']['points']) for series in answer['series']}
+    assert math.isclose(points['claude'], claude_usd * 0.05, rel_tol=1e-5) and points['chatgpt'] == 0 and points['go'] == 0
+    assert 'points' not in ask(ledger, ALL, groupBy=['family'])['series'][0]['values']
+
+
+# ------------------------------------------------------------------------------------------------ selection and dimensions
+
+def test_programs_quick_full_and_named_select_and_filters_narrow(ledger):
+    full, quick = ask(ledger, ALL, programs='full'), ask(ledger, ALL, programs='quick')
+    assert full['totals']['trips'] == len(members(ALL, lambda sid: sid in ('cond', 'impl21', 'help21', 'rem', 'impl24', 'ta', 'recon', 'odd')))
+    assert quick['totals']['trips'] == len(members(ALL, lambda sid: sid in ('qcond', 'qw', 'cc-fork1')))
+    assert [row['key'] for row in quick['rows']] == [QUICK]
+    assert full['windowTotals']['trips'] == len(members(ALL)) and full['windowTotals']['outsideSelection'] == len(members(ALL)) - full['totals']['trips']
+    named = ask(ledger, ALL, programs=[FULL, 'lane:managers'], groupBy=['kind'])
+    assert {row['key']: row['trips'] for row in named['rows']} == {
+        'conductor': 4, 'implementation': 5, 'remediation': 1, 'sidecar': 3, 'manager': 2, 'unknown': 1}
+    assert next(row for row in named['rows'] if row['key'] == 'unknown')['tag'] == 'missing'
+    audit = ask(ledger, ALL, programs=[FULL], filters={'kind': ['implementation'], 'family': ['chatgpt']}, groupBy=['model'])
+    assert [(row['key'], row['trips']) for row in audit['rows']] == [('gpt-6.2-sol', 2)]
+    picker = {row['key']: row for row in ask(ledger, C, programs=[FULL])['programs']}
+    assert picker[FULL]['shape'] == 'full' and picker[QUICK]['shape'] == 'quick' and picker['lane:managers']['lane']
+    assert picker[FULL]['life']['trips'] == 17 and picker[FULL]['trips'] == 4 and picker[FULL]['life']['first'] == T0 - 6 * H + 10
+
+
+def test_lines_keep_program_wide_several_and_unplaced_as_their_own_rows(ledger):
+    answer = ask(ledger, ALL, programs=[FULL], groupBy=['line'])
+    rows = {row['label'] + ('' if not row['detail'] or row['tag'] == 'value' else ' · ' + row['detail']): row for row in answer['rows']}
+    assert rows['U21']['trips'] == 4 and rows['U21']['tag'] == 'value' and rows['U24']['trips'] == 2
+    assert rows['program-wide · Conductors and pre-pass bases: they serve the whole program']['tag'] == 'whole'
+    assert rows['several units · serves U21,U24']['tag'] == 'several' and rows['several units · serves U21,U24']['trips'] == 1
+    assert rows['unplaced · no unit named']['tag'] == 'missing' and rows['unplaced · no unit named']['trips'] == 3
+    one_line = {row['key']: row for row in ask(ledger, ALL, groupBy=['line'])['rows']}
+    assert one_line[QUICK + pane_tokens.SEP + QUICK]['label'] == 'The quick fixture' and one_line[QUICK + pane_tokens.SEP + QUICK]['oneLine']
+    assert one_line['~unplaced' + pane_tokens.SEP + 'no program']['trips'] == 1      # the tap
+    assert one_line['~unplaced' + pane_tokens.SEP + 'no session row in the ledger']['trips'] == 1
+    components = {row['label']: row for row in ask(ledger, ALL, programs=[FULL], groupBy=['component'])['rows']}
+    assert components['Chain 1 · r1']['detail'] == 'remediation · U21 · The full fixture'
+    assert components['Leg 1']['trips'] == 3 and components['(unnamed)']['tag'] == 'missing'    # the helper sits in Leg 1
+
+
+def test_unplaced_unknown_program_wide_and_several_survive_the_top_n_fold(ledger):
+    answer = ask(ledger, ALL, programs=[FULL], groupBy=['line'], top=1)
+    tags = [series['tag'] for series in answer['series']]
+    assert tags.count('value') == 1 and {'whole', 'several', 'missing', 'other'} <= set(tags)
+    assert answer['seriesFolded'] == 1 and answer['series'][-1]['label'] == 'other (1 more)'
+    assert sum(sum(series['values']['trips']) for series in answer['series']) == answer['totals']['trips'] == 14
+    assert answer['rowsFolded'] == 0 and sum(row['trips'] for row in answer['rows']) == 14
+    kinds = ask(ledger, ALL, groupBy=['kind'], top=1)
+    assert [s['key'] for s in kinds['series'] if s['tag'] == 'missing'] == ['unknown']
+    rows = ask(ledger, ALL, groupBy=['row'], top=1)
+    assert next(series for series in rows['series'] if series['key'] == '~none')['label'] == 'no row'
+
+
+def test_call_dimensions_pivot_and_missing_labels(ledger):
+    answer = ask(ledger, ALL, groupBy=['family', 'level'])
+    pivot = answer['pivot']
+    assert pivot['dimension'] == 'level' and {c['label'] for c in pivot['columns']} == {'max', 'xhigh', 'high', 'level unknown'}
+    cells = {(c['row'], c['column']): c['trips'] for c in pivot['cells']}
+    assert cells['claude', 'max'] == 12 and cells['claude', 'high'] == 1 and cells['go', '~none'] == 3
+    assert sum(cells.values()) == answer['totals']['trips'] and sum(c['trips'] for c in pivot['columns']) == answer['totals']['trips']
+    accounts = {row['label']: row['tag'] for row in ask(ledger, ALL, groupBy=['account'])['rows']}
+    assert accounts['Claude · personal'] == 'value' and accounts['OpenRouter · account unknown'] == 'missing'
+    phases = {row['label']: row['trips'] for row in ask(ledger, ALL, groupBy=['phase'])['rows']}
+    assert phases == {'active': 4, 'no phase reading': N_ALL - 4}
+    legs = {row['label'] for row in ask(ledger, ALL, groupBy=['leg'])['rows']}
+    assert legs == {'leg 1', 'leg 2'}
+    hours = {row['label']: row['trips'] for row in ask(ledger, ALL, groupBy=['hour'])['rows']}
+    # 08:00Z is 03:00 in New York; c3 started at 03:59:35 and was answered at 04:00:05
+    assert hours == {'03:00': len(members(A)) + 1, '04:00': len(members(B)) - 1, '05:00': len(members(C))}
+    assert sum(hours.values()) == N_ALL
+
+
+# ------------------------------------------------------------------------------------------------ whole pieces
+
+def test_whole_pieces_go_back_to_a_lines_first_round_trip_and_never_further(ledger):
+    window, pieces = ask(ledger, C, programs=[FULL]), ask(ledger, C, programs=[FULL], mode='pieces', groupBy=['session'])
+    # C holds the Conductor (program-wide: its own session), U21's implementer (the whole line U21) and the RECON (unplaced:
+    # its own session); U24 and the test analyst were not touched, so nothing of theirs is counted.
+    expected = [c for c in CALLS if c[1] in ('cond', 'impl21', 'help21', 'rem', 'recon') and c[2] < C[1]]
+    assert pieces['totals']['trips'] == len(expected) == 12 and window['totals']['trips'] == 4
+    assert {row['key'] for row in pieces['rows']} == {'cond', 'impl21', 'help21', 'rem', 'recon'}
+    assert pieces['window']['pieces'] == {'lines': 1, 'sessions': 2, 'from': T0 - 6 * H + 10, 'windowTrips': 4,
+                                          'windowTokens': window['totals']['tokens']}
+    assert pieces['before'] == {'trips': 8, 'tokens': pieces['totals']['tokens'] - window['totals']['tokens']}
+    assert pieces['window']['from'] == C[0] and pieces['bucket']['t0'] <= T0 - 6 * H + 10 - 8     # the chart starts at the first start
+    rows = {row['key']: row for row in pieces['rows']}
+    assert rows['impl21']['first'] == T0 - 5 * H - 12 and rows['impl21']['before']['trips'] == 2
+    assert rows['help21']['before']['trips'] == 1                 # the line's helper, though it made no call in the window
+    assert sum(sum(s['values']['trips']) for s in pieces['series']) == 12
+    one_line = ask(ledger, C, programs='quick', mode='pieces')
+    assert one_line['totals']['trips'] == 3 and one_line['window']['pieces']['lines'] == 1       # q1 q2 w1: a quick program is one line
+    assert ask(ledger, C, mode='pieces')['windowTotals']['trips'] == len(members(C))             # the window's own total is unchanged
+
+
+# ------------------------------------------------------------------------------------------------ one program's lines
+
+def test_the_lines_of_one_program_are_coverages_numbers_with_each_sessions_bar(ledger):
+    answer = ask(ledger, C, programs=[FULL], lines=True, bucket=300)
+    lines = answer['lines']
+    with closing(pane_tokens.open_ledger(ledger)) as conn:
+        cov = usage_db_lines.coverage(conn, FULL)
+    assert lines['tokens'] == cov['tokens'] and lines['rules'] == 'l1' and lines['basis'] == cov['full_line_basis']
+    assert [lane['label'] for lane in lines['lanes']] == ['program-wide', 'U21', 'U24', 'several units', 'unplaced']
+    by_line = {entry['line']: entry for entry in cov['lines']}
+    for lane in lines['lanes']:
+        theirs = by_line[lane['line']]
+        assert (lane['sessions'], lane['tokens'], lane['first'], lane['last']) == (theirs['sessions'], theirs['tokens'], theirs['first_at'], theirs['last_at'])
+        assert [(c['kind'], c['component'], c['sessions'], c['tokens'], c['first'], c['last']) for c in lane['components']] == [
+            (c['kind'], c['component'], c['sessions'], c['tokens'], c['first_at'], c['last_at']) for c in theirs['components']]
+        for part in lane['components']:
+            assert sum(m['tokens'] for m in part['members']) == part['tokens'] and len(part['members']) == part['sessions']
+    u21 = next(lane for lane in lines['lanes'] if lane['label'] == 'U21')
+    leg, chain = u21['components']
+    assert (leg['component'], leg['kind'], [m['id'] for m in leg['members']]) == ('Leg 1', 'implementation', ['impl21', 'help21'])
+    assert leg['members'][1]['parent'] == 'impl21' and (leg['startSession'], leg['endSession']) == ('impl21', 'impl21')
+    assert leg['window']['trips'] == 1 and leg['spark'] == [[2, leg['window']['tokens']]]       # i3 began 688 s into the window
+    assert (chain['component'], chain['kind'], chain['window']['trips']) == ('Chain 1 · r1', 'remediation', 0)
+    placed = lines['placed']
+    assert placed['tokens'] + placed['unplaced'] == placed['workers'] == cov['tokens'] - placed['whole']
+    assert 0 < placed['share'] < 1 and u21['basis'] == ["helper: its parent's line", 'title: one declared unit']
+    assert ask(ledger, C, programs=[FULL, QUICK], lines=True)['lines'] is None                   # one program only
+    quick = ask(ledger, ALL, programs=[QUICK], lines=True)['lines']
+    assert [lane['label'] for lane in quick['lanes']] == ['The quick fixture'] and quick['lanes'][0]['basis'] == ['quick program: one line']
+
+
+def test_histograms_count_every_selected_round_trip_once(ledger):
+    answer = ask(ledger, ALL, hist='kind')
+    hist = answer['hist']
+    per_trip = sum(count for stack in hist['tokensPerTrip'] for _bin, count in stack['bins'])
+    assert per_trip == answer['totals']['trips'] == N_ALL
+    context = {stack['key']: dict(stack['bins']) for stack in hist['contextPerTrip']}
+    assert context['unknown'][-1] == 1 and sum(context['unknown'].values()) == 5   # no context reading: its own bin
+    assert sum(count for stack in hist['tokensPerSession'] for _bin, count in stack['bins']) == answer['totals']['sessions']
+    assert {stack['key'] for stack in ask(ledger, ALL, hist='model')['hist']['tokensPerTrip']} >= {'claude-opus-5-5', 'gpt-6.2-sol'}
+
+
+# ------------------------------------------------------------------------------------------------ honesty about the ledger
+
+def test_a_ledger_without_line_labels_still_shows_programs_and_kinds_and_says_so(ledger):
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute('DROP TABLE session_lines')
+        db.commit()
+    answer = ask(ledger, ALL, groupBy=['kind'])
+    assert answer['linesAvailable'] is False and answer['rules'] is None and 'no line labels' in answer['linesNote']
+    assert {row['key']: row['trips'] for row in answer['rows']}['conductor'] == 5 and answer['totals']['trips'] == N_ALL
+    lines = ask(ledger, ALL, programs=[FULL], groupBy=['line'], lines=True)
+    assert lines['unavailable'] == ['line'] and [row['label'] for row in lines['rows']] == ['not labelled']
+    assert lines['lines'] == {'program': FULL, 'available': False, 'note': answer['linesNote'], 'lanes': []}
+    assert ask(ledger, ALL, programs='quick')['totals']['trips'] == 0            # no shape without the labels: nothing guessed
+
+
+def test_labels_under_other_rules_are_not_read_as_lines(ledger):
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute("UPDATE session_lines SET rules = 'l0'")
+        db.commit()
+    answer = ask(ledger, ALL)
+    assert answer['linesAvailable'] is False and 'carry rules l0' in answer['linesNote'] and answer['totals']['trips'] == N_ALL
+
+
+def test_last_ends_at_the_newest_completed_build_and_says_as_of(ledger):
+    answer = pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)
+    assert (answer['window']['from'], answer['window']['to']) == C and answer['asOf'] == T0 + 3 * H
+    assert answer['asOfSource'] == 'build' and answer['builtAt'] == T0 + 3 * H + 30 and answer['window']['toIso'] == '2027-01-15T11:00:00Z'
+    assert answer['bucket']['seconds'] == 30 and answer['bucket']['auto'] is True and answer['totals']['trips'] == len(members(C))
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute('DELETE FROM builds')
+        db.commit()
+    bare = pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)
+    assert bare['asOfSource'].startswith('newest round trip') and bare['asOf'] == max(c[2] for c in CALLS)
+
+
+def test_the_ledger_is_opened_read_only_and_never_changes(ledger):
+    before = hashlib.sha256(ledger.read_bytes()).hexdigest()
+    for body in ({}, {'mode': 'pieces'}, {'programs': [FULL], 'lines': True, 'hist': 'kind', 'groupBy': ['line', 'kind']}):
+        ask(ledger, ALL, **body)
+    assert hashlib.sha256(ledger.read_bytes()).hexdigest() == before
+    wal = ledger.with_name(ledger.name + '-wal')                  # a WAL ledger's reader may create its empty log, never fill it
+    assert not wal.exists() or wal.stat().st_size == 0
+    with closing(pane_tokens.open_ledger(ledger)) as conn:
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            conn.execute("UPDATE calls SET model = 'x'")
+
+
+@pytest.mark.parametrize('span, want, expected', [
+    (3600, 0, (30, False)), (6 * 3600, 0, (60, False)), (86400, 0, (300, False)), (7 * 86400, 0, (3600, False)),
+    (30 * 86400, 0, (21600, False)), (400 * 86400, 0, (86400, False)), (86400, 30, (30, False)), (7 * 86400, 30, (300, True)),
+    (3600, 86400, (86400, False))])
+def test_bucket_choice(span, want, expected):
+    assert pane_tokens.choose_bucket(span, want) == expected
+
+
+@pytest.mark.parametrize('body', [
+    None, [], {}, {'schemaVersion': 2, 'last': 3600}, {'schemaVersion': True, 'last': 3600}, {'schemaVersion': 1},
+    {'schemaVersion': 1, 'last': 3600, 'from': 1, 'to': 2}, {'schemaVersion': 1, 'last': 5}, {'schemaVersion': 1, 'last': '6h'},
+    {'schemaVersion': 1, 'from': 10, 'to': 5}, {'schemaVersion': 1, 'from': 0, 'to': float('inf')},
+    {'schemaVersion': 1, 'last': 3600, 'bucket': 45}, {'schemaVersion': 1, 'last': 3600, 'mode': 'programs'},
+    {'schemaVersion': 1, 'last': 3600, 'programs': 'rm -rf /'}, {'schemaVersion': 1, 'last': 3600, 'programs': []},
+    {'schemaVersion': 1, 'last': 3600, 'programs': ['job:x']}, {'schemaVersion': 1, 'last': 3600, 'programs': [FULL, FULL]},
+    {'schemaVersion': 1, 'last': 3600, 'groupBy': ['title']}, {'schemaVersion': 1, 'last': 3600, 'groupBy': ['kind', 'kind']},
+    {'schemaVersion': 1, 'last': 3600, 'groupBy': []}, {'schemaVersion': 1, 'last': 3600, 'filters': {'sql': ['x']}},
+    {'schemaVersion': 1, 'last': 3600, 'filters': {'kind': 'audit'}}, {'schemaVersion': 1, 'last': 3600, 'measure': 'dollars'},
+    {'schemaVersion': 1, 'last': 3600, 'top': 0}, {'schemaVersion': 1, 'last': 3600, 'hist': True},
+    {'schemaVersion': 1, 'last': 3600, 'lines': 1}, {'schemaVersion': 1, 'last': 3600, 'db': '/etc/passwd'}])
+def test_bad_bodies_are_refused_before_any_read(body):
+    with pytest.raises(pane_tokens.TokensError) as refused:
+        pane_tokens.plan(body)
+    assert refused.value.code == 400
+
+
+def test_a_plan_is_canonical_whatever_order_the_browser_sent():
+    one = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:boom'], 'filters': {'kind': ['b', 'a']}})
+    two = pane_tokens.plan({'filters': {'kind': ['a', 'b', 'a']}, 'programs': ['lane:boom', 'FULLAA'], 'last': 3600.0, 'schemaVersion': 1, 'refresh': True})
+    assert one['key'] == two['key'] and one['programs'] == ['[ap:FULLAA]', 'lane:boom'] and two['refresh'] is True
+
+
+# ------------------------------------------------------------------------------------------------ the owner
+
+def inline(work):
+    threading.Thread(target=work, daemon=True).start()
+
+
+def owner(path, clock=lambda: 1_800_100_000.0):
+    return pane_tokens.PaneTokens(path=path, clock=clock)
+
+
+BODY = {'schemaVersion': 1, 'from': ALL[0], 'to': ALL[1]}
+
+
+def test_an_answer_is_kept_until_a_new_build_lands_or_refresh_asks(ledger):
+    tokens = owner(ledger)
+    code, first = tokens.answer(BODY)
+    assert code == 200 and first['cacheHit'] is False and first['servedAt'] == 1_800_100_000_000 and first['totals']['trips'] == N_ALL
+    assert tokens.answer(dict(BODY))[1]['cacheHit'] is True and tokens.reads == 1
+    assert tokens.answer({**BODY, 'groupBy': ['kind']})[1]['cacheHit'] is False and tokens.reads == 2
+    assert tokens.answer({**BODY, 'refresh': True})[1]['cacheHit'] is False and tokens.reads == 3
+    with closing(sqlite3.connect(ledger)) as db:                  # a new build lands: one more call, a newer frontier
+        db.execute("INSERT INTO calls(id, session_id, timestamp, provider, usage_known) VALUES ('new', 'cond', ?, 'anthropic', 1)", (T0 + 3 * H - 1,))
+        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (2, ?, ?, ?, ?)', (T0 + 4 * H, T0 + 4 * H + 30, T0, T0 + 4 * H))
+        db.commit()
+    code, later = tokens.answer(BODY)
+    assert later['cacheHit'] is False and later['asOf'] == T0 + 4 * H and later['totals']['trips'] == N_ALL + 1 and tokens.reads == 4
+    assert len(tokens.kept) == 1                                  # the older build's answers are gone
+
+
+def test_a_failed_read_is_a_plain_502_and_is_never_kept(ledger, tmp_path):
+    missing = owner(tmp_path / 'nowhere.sqlite')
+    code, payload = missing.answer(BODY)
+    assert code == 502 and payload['status'] == 'error' and 'no usage ledger at' in payload['error'] and payload['cacheHit'] is False
+    broken = tmp_path / 'broken.sqlite'
+    broken.write_bytes(b'not a database at all' * 100)
+    code, payload = owner(broken).answer(BODY)
+    assert code == 502 and payload['error'].startswith('cannot read the usage ledger')
+    tokens = owner(ledger)
+    assert tokens.answer(BODY)[0] == 200
+    with pytest.raises(pane_tokens.TokensError):
+        tokens.answer({'schemaVersion': 1})
+
+
+def test_identical_requests_share_one_read_and_a_gone_page_stops_waiting(ledger, monkeypatch):
+    tokens, gate, real = owner(ledger), threading.Event(), pane_tokens.compute
+
+    def held(*args, **kwargs):
+        gate.wait(5)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(pane_tokens, 'compute', held)
+    replies = []
+    threads = [threading.Thread(target=lambda: replies.append(tokens.answer(BODY, wait=0.02))) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    assert tokens.answer(BODY, gone=lambda: True, wait=0.02) is None      # the page left: no answer, the read goes on
+    gate.set()
+    for thread in threads:
+        thread.join(5)
+    assert len(replies) == 3 and {code for code, _ in replies} == {200} and tokens.reads == 1
+    assert tokens.answer(BODY)[1]['cacheHit'] is True
+
+
+# ------------------------------------------------------------------------------------------------ the route
+
+@pytest.fixture
+def pane(ledger):
+    httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+    httpd.tokens = owner(ledger)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield httpd
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join()
+
+
+def request(httpd, data=None, method='POST', headers=(), path='/api/tokens', raw=None):
+    connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=10)
+    body = raw if raw is not None else (json.dumps(data).encode() if data is not None else None)
+    connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    sent = dict(headers)
+    if 'Host' not in sent:
+        connection.putheader('Host', f'127.0.0.1:{httpd.server_port}')
+    for key, value in headers:
+        connection.putheader(key, value)
+    if body is not None:
+        if 'Content-Type' not in sent:
+            connection.putheader('Content-Type', 'application/json')
+        connection.putheader('Content-Length', str(len(body)))
+    connection.endheaders(body)
+    response = connection.getresponse()
+    raw_reply = response.read()
+    code, reply_headers = response.status, dict(response.getheaders())
+    connection.close()
+    try:
+        return code, reply_headers, json.loads(raw_reply)
+    except ValueError:
+        return code, reply_headers, raw_reply
+
+
+def test_route_answers_the_ledger_with_served_at_and_cache_hit(pane):
+    code, headers, payload = request(pane, BODY)
+    assert code == 200 and headers['Cache-Control'] == 'no-store' and 'Access-Control-Allow-Origin' not in headers
+    assert payload['status'] == 'ok' and payload['cacheHit'] is False and payload['totals']['trips'] == N_ALL
+    assert payload['asOf'] == T0 + 3 * H and payload['window']['mode'] == 'window' and payload['rules'] == 'l1'
+    assert request(pane, BODY)[2]['cacheHit'] is True
+
+
+def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane):
+    assert request(pane, method='GET', data=None)[0] == 405
+    assert request(pane, BODY, headers=[('Content-Type', 'text/plain')])[0] == 403
+    assert request(pane, BODY, path='/api/tokens?last=3600')[0] == 403
+    assert request(pane, raw=b'{"schemaVersion":1,"last":')[0] == 400
+    assert request(pane, raw=b'{"schemaVersion":1,"last":3600,"pad":"' + b'x' * 20000 + b'"}')[0] == 413
+    code, _, payload = request(pane, {'schemaVersion': 1, 'last': 3600, 'programs': ['rm -rf /']})
+    assert code == 400 and payload['status'] == 'error' and 'a program is a handle' in payload['error']
+    assert request(pane, method='OPTIONS', data=None)[0] == 403
+    assert request(pane, method='OPTIONS', data=None, path='/tokens.html')[0] == 403
+    assert pane.tokens.reads == 0
+
+
+def test_route_keeps_the_loopback_and_configured_serve_origin_policy(pane, tmp_path):
+    for extra in ([('Origin', 'http://foreign.invalid')], [('Sec-Fetch-Site', 'cross-site')], [('Host', 'evil.example')],
+                  [('Origin', 'http://localhost:1')]):
+        assert request(pane, BODY, headers=extra)[0] == 403, extra
+    assert request(pane, BODY, headers=[('Origin', f'http://127.0.0.1:{pane.server_port}'), ('Sec-Fetch-Site', 'same-origin')])[0] == 200
+    origin, login = 'https://pane.example.ts.net', 'dan@example.test'
+    serve = [('Host', 'pane.example.ts.net'), ('Origin', origin), ('Tailscale-User-Login', login)]
+    assert request(pane, BODY, headers=serve)[0] == 403           # no remote policy configured: refused
+    config = tmp_path / 'pane-remote.json'
+    config.write_text(json.dumps({'origin': origin, 'login': login}))
+    pane.remote_origin_policy = server.load_remote_policy(config)
+    assert request(pane, BODY, headers=serve)[0] == 200
+    assert request(pane, BODY, headers=serve + [('Sec-Fetch-Site', 'cross-site')])[0] == 403
+
+
+def test_the_existing_telemetry_route_is_untouched_and_the_page_is_a_guarded_page(pane):
+    code, _, payload = request(pane, method='GET', path='/api/telemetry')
+    assert code == 400 and payload['backend'] == 'telemetry'      # GET /api/telemetry is still PaneTelemetry's
+    assert request(pane, method='GET', path='/tokens.html', headers=[('Origin', 'http://foreign.invalid')])[0] == 403
+    assert request(pane, method='GET', path='/tokens', headers=[('Sec-Fetch-Site', 'cross-site')])[0] == 403
+    assert {'tokens', 'tokens.html'} <= server.NAVIGATION_PAGES and 'tokens.js' in server.TOKENS_PAGES
+    assert isinstance(server._tokens, pane_tokens.PaneTokens) and server._tokens.path is None    # production: the default ledger path

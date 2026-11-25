@@ -189,6 +189,7 @@ import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot C
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
+import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
 import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
 import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
@@ -218,7 +219,7 @@ CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
 CLOUDFLARE_EDGE_HEADERS = ("Cf-Access-Jwt-Assertion", "Cf-Connecting-Ip", "Cf-Ray", "Cf-Warp-Tag-Id")
 # Fixed pages a Cloudflare login's cross-site redirect may land on as a top-level document navigation.
 NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs.html", "sessions",
-                              "sessions.html", "glimpse.html"))
+                              "sessions.html", "glimpse.html", "tokens", "tokens.html"))
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
@@ -343,6 +344,7 @@ class PaneActivity:
 
 _activity = PaneActivity()
 _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
+_tokens = pane_tokens.PaneTokens()  # 📊 Tokens' one owner: read-only ledger answers, kept until the next build
 _standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
 _backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
 
@@ -1274,6 +1276,8 @@ NEXUS_MD_FILES = frozenset(("glimpse-md-render.js", "glimpse-md-render.css", "ma
                           # the image lightbox beside the renderer, and its vendored PhotoSwipe 5
                           "glimpse-lightbox.js", "glimpse-lightbox.css", "photoswipe/photoswipe.umd.min.js", "photoswipe/photoswipe.css"))
 GLIMPSE_PAGES = ("glimpse.html", "glimpse.js", "glimpse.css")
+# 📊 Tokens: its page (also /tokens) and assets, behind the same origin policy as the other guarded pages.
+TOKENS_PAGES = ("tokens", "tokens.html", "tokens.js", "tokens-core.js", "tokens.css")
 FILE_CHUNK = 256 * 1024          # /files/ streams in chunks, never a whole file in memory
 FILES_META_LIMIT = 4096          # paths per /api/files/meta call (one rendered document's images)
 FILES_META_BODY = 2 * 1024 * 1024
@@ -3372,6 +3376,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
 
     # @beacon[
+    #   id=opc-pane@Handler._tokens_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=POST /api/tokens behind the shared loopback/Serve origin guard, same-origin JSON only within pane_tokens.BODY_LIMIT: PaneTokens (server.tokens in tests, else the one _tokens) reads the usage ledger read-only off the request thread and the answer goes out under the 16 MiB final-wire convention (200 the answer plus servedAt/cacheHit; 502 a plain error; 400 a bad body). A page gone while waiting gets no answer. It never writes, and the existing GET /api/telemetry is another route.,
+    # ]
+    def _tokens_route(self, query):
+        """📊 Tokens: the browser's body only; the ledger, its path and every query belong to pane_tokens."""
+        try:
+            self._claude_origin()
+            if self.command != 'POST':
+                raise ToolError(405, 'Tokens is POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ToolError(403, 'same-origin JSON Tokens request only')
+            owner = getattr(self.server, 'tokens', None) or _tokens
+            reply = owner.answer(self._bounded_json(pane_tokens.BODY_LIMIT), gone=self._client_gone)
+            if reply is None:
+                return None  # nobody is listening any more; the read finishes and is kept for the next ask
+            return self._glimpse_json(*reply)
+        except pane_tokens.TokensError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
+
+    # @beacon[
     #   id=opc-pane@Handler._standing_agents_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -5001,6 +5029,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._dictation_route(parsed.query)
         if parsed.path == "/api/boom":
             return self._boom_route(parsed.query)
+        if parsed.path == "/api/tokens":
+            return self._tokens_route(parsed.query)
         if parsed.path == "/api/standing-agents" or parsed.path.startswith("/api/standing-agents/"):
             return self._standing_agents_route(parsed.path, parsed.query)
         if parsed.path == "/api/backup/status":
@@ -5066,13 +5096,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
-        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html", *GLIMPSE_PAGES):
+        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html", *GLIMPSE_PAGES, *TOKENS_PAGES):
             try:
                 self._claude_origin(page=rel in NAVIGATION_PAGES)
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
             if rel == "sessions":
                 rel = "sessions.html"  # fixed page, never an outside-static resolver
+            elif rel == "tokens":
+                rel = "tokens.html"  # 📊 Tokens' fixed page
             elif rel in ("m", "m/"):
                 rel = "m.html"  # fixed phone page through the same Claude origin policy
         if rel in ("tool-record-text.js", "tool-preview-core.js"):
@@ -5151,6 +5183,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/boom":
             return self._json(403, {"schemaVersion": 1, "status": "error",
                                     "error": "Boom grants no cross-origin preflight"})
+        if path == "/api/tokens" or path.lstrip("/") in TOKENS_PAGES:
+            return self._json(403, {"schemaVersion": 1, "status": "error",
+                                    "error": "Tokens grants no cross-origin preflight"})
         if path == "/api/standing-agents" or path.startswith("/api/standing-agents/"):
             return self._json(403, {"schemaVersion": 1, "ok": False,
                                     "error": "standing agents grant no cross-origin preflight"})
