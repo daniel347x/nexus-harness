@@ -48,7 +48,7 @@
     const keyOf=word=>E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'))?.star.key;
     return {E,add,tools,reply,round,keyOf,later(){late=true;}};};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js'].map(read));
@@ -196,7 +196,7 @@
     dotOf('Seventh').click();await sleep(20);
     check('phone ●: another tap marks it unread again: ●, its write '+say(),state('Seventh')===false&&dotOf('Seventh').textContent==='●'&&dotOf('Seventh').dataset.read==='false'&&
       rounds().total===3&&JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Seventh')]:false}));
-    // Mark all read: every unread round in one write, the sheet closed, an Undo that writes back what there was.
+    // Mark all read: every unread round in one write, with the sheet left open for inline Undo of the exact prior marks.
     pill.click();await sleep(20);
     check('phone: with a store and the outline settled, the sheet offers Mark all read',!el('rounds-seen').hidden&&!el('rounds-seen').disabled&&el('rounds-seen').textContent==='Mark all read');
 let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.length===writes+1,'Mark all read');await sleep(20);
@@ -208,7 +208,7 @@ let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.le
       toast()?.textContent==='Marked 3 readUndo'&&toast().querySelector('.rounds-undo-act')?.textContent==='Undo'&&!d.querySelector('.rounds-toast'));
     toast().querySelector('.rounds-undo-act').click();await until(()=>RR.posts.length===writes+2,'Undo');await sleep(20);
     check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the offer gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2 ●1'&&
-      JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
+      JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
     // Same-view receipt/legacy controls complement the real A -> B CV-06 walks in round-reads.html.
     const phoneReads=w.opcMarks.kind('round-reads'),phoneReceipt=await phoneReads.setMany({[P.keyOf('Seventh')]:true});
     record('phone U10: the shared client returns captured owner and exact previous false in its receipt',phoneReceipt?.session==='claude:cc-'+uuid&&
@@ -368,9 +368,11 @@ let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.le
 
     // Mark all read: the deliberate act that clears this conversation's rounds.
     writes=RR.posts.length;pill.click();await sleep(40);el('rounds-seen').click();await until(()=>RR.posts.length===writes+1,'Mark all read');await sleep(40);
-    check('phone: Mark all read clears every unread round and closes the sheet; the last reply on screen, the pill grey '+say(),
-      sheet.hidden&&rounds().total===0&&!pill.hidden&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&!api.state.follow&&
-      JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifteenth')]:true,[P.keyOf('Sixteenth')]:true}));toast()?.remove();
+    check('phone: Mark all read makes one exact two-key write, keeps the sheet open with inline Undo, the pill grey Rounds and Paused '+say(),
+      !sheet.hidden&&rounds().total===0&&!pill.hidden&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&!api.state.follow&&
+      RR.posts.length===writes+1&&JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifteenth')]:true,[P.keyOf('Sixteenth')]:true})&&
+      toast()?.textContent==='Marked 2 readUndo'&&toast().querySelector('.rounds-undo-act')?.textContent==='Undo'&&!d.querySelector('.rounds-toast'));
+    toast()?.remove();el('rounds-close').click();
 
     // A round no longer loaded (⤒ First's opening page stops before it): the jump reads the window around it. The
     // conversation chosen again holds only its newest page, so ⤒ First reads its opening page afresh.
@@ -540,9 +542,12 @@ let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.le
       deskReceipt.session==='claude:cc-u1'&&deskReceipt.ok===true&&deskReceipt.disposition==='confirmed');
     await deskReads.setMany(deskReceipt);await sleep(20);
     check('desktop U10: legacy receipt Undo restores absence without changing the pill rule',drounds().total===3&&RR.posts.at(-1).set[D.keyOf('Delta')]===null);
-    badge.click();await sleep(30);dwrites=RR.posts.length;de('history-rounds-seen').click();await until(()=>RR.posts.length===dwrites+1,'desktop Mark all read again');await sleep(20);
-    dtoast()?.remove();
-    check('desktop: Mark all read again clears them all '+dsay(),dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen);
+    await sleep(30);dwrites=RR.posts.length;de('history-rounds-seen').click();await until(()=>RR.posts.length===dwrites+1,'desktop Mark all read again');await sleep(20);
+    check('desktop: Mark all read again makes one exact three-key write and keeps the panel open with inline Undo '+dsay(),
+      !dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen&&
+      RR.posts.length===dwrites+1&&JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[D.keyOf('Delta')]:true,[D.keyOf('Eta')]:true,[D.keyOf('Theta')]:true})&&
+      dtoast()?.textContent==='Marked 3 readUndo'&&dtoast().querySelector('.rounds-undo-act')?.textContent==='Undo'&&!dd.querySelector('.rounds-toast'));
+    dtoast()?.remove();de('history-rounds-close').click();
     badge.click();await sleep(60);de('history-rounds-latest').click();await sleep(400);
     check('desktop: the panel\'s ↓ Latest returns to the newest, Following, the pill grey '+dsay(),dpanel.hidden&&dapi.state.follow&&
       v.scrollHeight-v.scrollTop-v.clientHeight<=1&&!badge.hidden&&!badge.dataset.unseen);

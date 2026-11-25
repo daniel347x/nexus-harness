@@ -8,7 +8,7 @@
 (async()=>{
   const results=[],timings={},check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const [html, conversationReader, conversation, viewer, css, md]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'message-markdown.js'].map(read));
     const js=conversation+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -129,10 +129,13 @@
     d.getSelection().removeAllRanges();await until(()=>target.textContent.includes('new text'),3000);
     check('the deferred replacement lands in place once the selection ends',proseRow.node.isConnected&&target.textContent.includes('new text'));
     // ⤒ First reaches the first prompt; the window stays one contiguous run.
-    el('nav-start').click();await until(()=>api.state.rows.get(api.state.order[0])?.seq===0 && !api.state.loading,8000);await sleep(200);
+    const keptTail=rowOf(736)?.node;
+    el('nav-start').click();await until(()=>api.state.rows.get(api.state.order[0])?.seq===0 && !api.state.loading,14000);await sleep(200);
     const first=rowOf(0);
     check('⤒ First reaches row 0 (the first prompt), held still at the top',!!first&&first.node.classList.contains('turn-user')&&el('history-follow').getAttribute('aria-pressed')==='false'&&
-      Math.abs(first.node.getBoundingClientRect().top-el('history-viewport').getBoundingClientRect().top)<40&&w.fixture.requests.some(u=>/events\?id=ses_bigsession001&fromSeq=0$/.test(u)));
+      Math.abs(first.node.getBoundingClientRect().top-el('history-viewport').getBoundingClientRect().top)<40&&
+      w.fixture.requests.some(u=>/events\?id=ses_bigsession001&fileEpoch=oc_big&fromSeq=0$/.test(u)));
+    check('desktop U21: First keeps the previously loaded OpenCode tail node',!!keptTail&&rowOf(736)?.node===keptTail);
     // The child link opens the unlisted child in the same viewer.
     const back=rowOf(5);back.node.querySelector('.oc-child-link').focus();check('the child link is keyboard-focusable',d.activeElement===back.node.querySelector('.oc-child-link'));
     back.node.querySelector('.oc-child-link').click();await until(()=>api.state.session?.id==='ses_child000001' && api.state.order.length===4);

@@ -111,8 +111,8 @@
       const opened=finish(start);
       Object.assign(opened,observeRun(api.conversationSnapshot()),io());
       sample.openMs=opened.ms;sample.openRows=opened.rows;
-      start=begin('fromStart');
-      await api.fromStart();
+      start=begin('First bridge');
+      await api.toFirst();
       const first=finish(start);
       Object.assign(first,observeRun(api.conversationSnapshot()),io());
       sample.firstMs=first.ms;
@@ -960,6 +960,15 @@
       check('scheduled HTTP failures retain the actual last-good row identities',errorObservations.every(o=>o.passed));
       check('fixture receipts record nonempty errors rather than a successful empty page',reader.requests.filter(r=>r.reply?.error==='Scheduled page failure').length===3&&
         reader.requests.filter(r=>r.reply?.error==='Scheduled page failure').every(r=>r.status===503&&r.reply.events===undefined));
+      const residentShow=desktop.snapshot(),target=residentShow.rows.find(row=>row.kind==='assistant'&&row.sourceText);
+      const showStart=reader.requests.length;
+      await desktop.dispatch({type:'show',rowId:target.rowId});
+      const showRequests=reader.requests.slice(showStart).filter(request=>request.tab===desktop.id);
+      const shown=desktop.snapshot();
+      check('U21 desktop resident positional Show flashes its exact row without reading or writing marks',
+        shown.rows.some(row=>row.rowId===target.rowId&&row.flash)&&
+        residentShow.rows.every(row=>shown.rows.some(next=>next.rowId===row.rowId))&&
+        !showRequests.some(request=>request.lane==='read'||request.method==='POST'&&request.path.startsWith('/api/marks')));
       for(const actor of actors)reader.plan({id:'short-'+actor.id,lane:'read',tab:actor.id,short:7,partial:true});
       await drive([{type:'first'}]);
       observations.push({matrix:'short-partial-pages',snapshots:actors.map(a=>a.snapshot())});
@@ -983,6 +992,11 @@
       reader.plan({id:'u11-provider-i',path:'/__fixture__/refine',tab:phone.id,hold:true});
       const rasA=phone.api.refineSend('refine');
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-provider-i'),'(i) tab A provider held');
+      const backgroundDraft=phone.snapshot().draftText;
+      await desktop.dispatch({type:'first',source:'host-stored'});
+      check('U21 a desktop First can land while the other actor’s RA&S remains held and keeps its words',
+        desktop.snapshot().coverage.lo===0&&phone.snapshot().draftText===backgroundDraft&&
+        [...reader.pending.values()].some(p=>p.request.rule==='u11-provider-i')&&sendsOf(phone.id).length===0);
       // Dan's real timing: the phone's own list refresh rebinds the target underneath the held Refine.
       const targetBeforeRefresh=phone.api.state.target;
       await phone.dispatch({type:'inventory'});
@@ -1204,6 +1218,16 @@
       await until(()=>actors.every(a=>a.snapshot().outline.some(o=>o.unsupported)),'actual lean-400 observation');
       observations.push({probe:'MN9-lean400',snapshots:actors.map(a=>a.snapshot()),future_full_outline:false});
       check('lean-400 remains explicit actual-builder baseline evidence, not a counterfeit complete outline',actors.every(a=>reader.requests.some(r=>r.rule==='lean400-'+a.id&&r.status===400)));
+      await u24FaultCase('outline interruption keeps the last good reply and its read witness',[desktop,other],async report=>{
+        const outline=failedOutlines[0].outline.find(o=>o.failed&&o.end>=100);
+        const reply=reader.datasets.get('host-replay').events[1];
+        report('failure after progress keeps the exact old reply witness',outline?.rows.some(r=>r.rowId===reply.uuid&&r.readKey===reply.star.key));
+        const retried=observations.findLast(o=>o.probe==='MN9-outline-fail-retry')?.after[0].outline.find(o=>o.end>=outline?.end);
+        report('supported pages after the failed continuation preserve its old key',retried?.rows.some(r=>r.rowId===reply.uuid&&r.readKey===reply.star.key)&&
+          reader.requests.some(r=>r.tab===desktop.id&&r.source==='host-replay'&&r.query.lean==='1'&&r.query.fromSeq==='100'&&r.status===200));
+        const fallback=desktop.snapshot();
+        report('a lean 400 does not publish a complete empty outline',fallback.outline.some(o=>o.unsupported&&!o.complete)&&fallback.rows.length>0);
+      });
       for(const actor of actors)actor.dispose();
       availability.push({measurement:'MN5',status:'partial',why:'Actual browser setter/editor/storage interleavings over an in-memory fixture Library; not proof of production file-lock publication or durable kept-version semantics.'});
       window.conversationFixtureEvidence={runs,observations,timings,availability,errors,environment:{userAgent:navigator.userAgent,origin:location.origin,deviceEvidence:'headless desktop Chrome only'}};
@@ -1220,13 +1244,20 @@
     for(const source of H.SOURCES){
       const trace=traceFile.common.map(action=>({...action,source}));
       const fixture=reader.datasets.get(source);
-      trace.splice(1,0,{type:'observe',expect:Object.fromEntries([desktop,phone].map(actor=>[actor.id,
-        {viewId:fixture.viewId,rowIds:fixture.oracles.cold[actor.device],words:fixture.oracles.cold.words,paintedContains:fixture.oracles.cold.paintedContains,
-          coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}}]))});
+      // Observe each presenter's own first useful page. The shared settle after
+      // both opens can otherwise let a native Following poll replace that sample.
+      const open=trace.shift();
+      const cold=await Promise.all([desktop,phone].map(async actor=>{
+        const snapshot=await actor.dispatch({...open,captureFirstPage:true});
+        return H.observePresenter({id:actor.id,snapshot:()=>snapshot},
+          {viewId:fixture.viewId,rowIds:fixture.oracles.cold[actor.device],words:fixture.oracles.cold.words,
+            paintedContains:fixture.oracles.cold.paintedContains,coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}});
+      }));
       trace.push({type:'observe',expect:{all:{viewId:reader.datasets.get(source).viewId,draftText:'Unsent fixture words — not a Send.'}}});
       const result=await H.runTrace({trace,presenters:[desktop,phone],reader,clock:desktop.clock});
-      runs.push({source,...result});observations.push(...result.observations);
-      check(source+': the same trace drives both actual presenters and records rows/coverage/words',result.passed&&result.observations.every(o=>o.snapshot.rows.length&&o.snapshot.rows.every(r=>r.connected)));
+      runs.push({source,cold,...result});observations.push(...cold,...result.observations);
+      check(source+': the same trace drives both actual presenters and records rows/coverage/words',
+        cold.every(o=>o.passed)&&result.passed&&result.observations.every(o=>o.snapshot.rows.length&&o.snapshot.rows.every(r=>r.connected)));
       check(source+': each action was dispatched identically to desktop and phone',
         JSON.stringify(result.dispatches.filter(x=>x.actor===desktop.id).map(x=>x.action.type))===JSON.stringify(result.dispatches.filter(x=>x.actor===phone.id).map(x=>x.action.type)));
     }
@@ -1252,6 +1283,148 @@
     desktop.dispose();phone.dispose();
     }
   }catch(error){checks.push({name:error.stack || error.message,passed:false});window.conversationFixtureEvidence={...window.conversationFixtureEvidence,runs,observations,timings,availability,errors,stopped:String(error.stack || error)};}
+  // Keep the underlying C13 snapshot and trace oracles unchanged. These observers read the actual views.
+  async function u24FaultCase(name, actors, body){
+    const report=(detail,passed,failureKind='behavioral red')=>checks.push({
+      name:'U24: '+name+' · '+detail,passed:!!passed,...(passed?{}:{failureKind})
+    });
+    const desktop=actors.filter(actor=>actor.device==='desktop');
+    const projection=desktop.length>0&&desktop.every(actor=>typeof actor.w.opcConversationRow?.projectEvent==='function');
+    report('desktop projection export',projection,'interface absent');
+    try{await body(report,projection);}catch(error){report(String(error.stack || error),false,'unperformed');}
+  }
+  if(scenario==='faults'){
+    const sample=H.makeScaleFixture({source:'host-stored',rows:13});
+    const source=sample.source, original=sample.events.at(-1), noteKey=sample.events[1].star.key;
+    const latest={...original,text:'Settled U24 reply',textBytes:H.bytes('Settled U24 reply'),partial:false,
+      semanticKind:'assistant',prose:{availability:'stored',hasProse:true}};
+    const partial={...latest,text:'Selected U24 prefix',textBytes:H.bytes('Selected U24 prefix'),partial:true,star:null};
+    sample.events[partial.seq]=partial;
+    const library=await H.makeLibraryFixture({count:8,fixture:sample});
+    const reader24=H.makeReader({fixtures:[sample],library,origin:location.origin});
+    const settings={refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'};
+    const storage=H.makeStorage(settings),actors24=[];
+    const pane24=async (device,id,opts={})=>{
+      const actor=await mountConversationShell({device,id,reader:reader24,storage,...opts});
+      actors24.push(actor);return actor;
+    };
+    const replyPage=(fixture,events,fields={})=>({schemaVersion:1,backend:'claude',source:fixture.descriptor.source,
+      sessionRef:fixture.descriptor.sessionRef,scopeRef:fixture.descriptor.scopeRef,fileEpoch:fixture.epoch,
+      executionId:fixture.descriptor.executionId,generation:fixture.descriptor.generation,targetRef:fixture.descriptor.targetRef,
+      status:'complete',change:'append',hasMore:false,rowsAhead:false,events,eventUpdates:[],summaryUpdates:[],branches:[],...fields});
+    const clear=actor=>{actor.w.getSelection().removeAllRanges();actor.api.flushRepaints();};
+    try{
+      const a=await pane24('desktop','u24-tab-A'), b=await pane24('desktop','u24-tab-B'),
+        phone=await pane24('phone','u24-phone',{storage:H.makeStorage(settings)});
+      await u24FaultCase('a held desktop tab and other viewers agree on facts during background RA&S',[a,b,phone],async(report,projection)=>{
+        await Promise.all([a,b,phone].map(actor=>actor.dispatch({type:'open',source})));
+        await b.dispatch({type:'draft',text:'Independent draft while the reply settles'});
+        await a.dispatch({type:'noteOpen',key:noteKey,text:'U24 note awaiting background Refine'});
+        reader24.plan({id:'u24-note-refine',path:'/__fixture__/refine',tab:a.id,hold:true});
+        await a.dispatch({type:'noteRAS'});
+        await until(()=>[...reader24.pending.values()].some(p=>p.request.rule==='u24-note-refine'),'U24 inert note Refine');
+        a.api.setFollow(false,{byScroll:true});
+        const row=a.api.state.rows.get(partial.recordRef),range=a.d.createRange(),selection=a.w.getSelection();
+        range.selectNodeContents(row.prose);selection.addRange(range);
+        const anchor=selection.anchorNode,offset=selection.anchorOffset,words=selection.toString();
+        const meta={uuid:'u24-c13-meta',recordRef:'u24-c13-meta',seq:partial.seq+1,kind:'assistant',isMeta:true,originKind:'future-part',
+          semanticKind:'meta',prose:{availability:'stored',hasProse:false},text:'Recorded detail only',textBytes:H.bytes('Recorded detail only'),calls:[],thinking:[]};
+        const receipt={uuid:'u24-c13-result',recordRef:'u24-c13-result',seq:partial.seq+2,kind:'result',semanticKind:'receipt',
+          prose:{availability:'stored',hasProse:false},text:'',textBytes:0,calls:[],thinking:[],receipt:{subtype:'success',is_error:false}};
+        const view=reader24.datasets.get(source);
+        reader24.change(source,{finalize:[latest],insert:[{at:meta.seq,event:meta},{at:receipt.seq,event:receipt}]});
+        for(const actor of [a,b,phone]){
+          const cursor=actor.device==='desktop'?actor.api.state.delta:null;
+          reader24.plan({id:'u24-settle-'+actor.id,tab:actor.id,lane:'read',source,hold:true,
+            match:r=>!r.query.lean&&!r.query.targetRef&&(!cursor||r.query.cursor===cursor),
+            short:2});
+        }
+        const reads=Promise.all([a,b,phone].map(actor=>actor.dispatch({type:'read'})));
+        await until(()=>[a,b,phone].every(actor=>[...reader24.pending.values()].some(p=>p.request.rule==='u24-settle-'+actor.id)),
+          'U24 independent reply reads held');
+        const release=actor=>{
+          const p=[...reader24.pending.values()].find(p=>p.request.rule==='u24-settle-'+actor.id);
+          // Keep the real fixture cursor valid while supplying the resident replacement in the live envelope.
+          const ordinary=reader24.requests.findLast(r=>r.tab===actor.id&&r.path==='/api/claude/events'&&r.reply?.deltaCursor);
+          reader24.release(p.request.id,{reply:replyPage(view,[meta,receipt],{eventUpdates:[latest],deltaCursor:ordinary?.reply.deltaCursor || null})});
+        };
+        release(b);release(phone);release(a);await reads;
+        report('only the held tab keeps its exact selected words and mounted body',words===partial.text&&selection.toString()===words&&
+          selection.anchorNode===anchor&&selection.anchorOffset===offset&&row.prose.textContent===partial.text&&
+          b.api.state.rows.get(partial.recordRef)?.copySource===latest.text);
+        const observe=actor=>{
+          const r=actor.api.state.rows.get(partial.recordRef),f=r?.facts,items=actor.api.state.roundItems || [];
+          return {partial:f?.partial,stamp:f?.star?.key || null,availability:f?.prose?.availability,
+            read:actor.snapshot().rounds.entries.find(entry=>entry.uuid===latest.uuid)?.readKey,
+            end:items.find(item=>item.uuid===receipt.uuid)?.receipt?.subtype,meta:items.find(item=>item.uuid===meta.uuid)?.star || null};
+        };
+        const at=observe(a),bt=observe(b);
+        report('the unheld desktop has the exact settled item fact',bt.partial===false&&bt.stamp===latest.star.key);
+        report('the held desktop has the same current settled item fact',at.partial===false&&at.stamp===latest.star.key);
+        report('both existing rounds consumers see the exact reply and a distinct receipt',at.end==='success'&&bt.end==='success'&&
+          at.read===latest.star.key&&bt.read===latest.star.key&&at.meta===null&&bt.meta===null);
+        if(projection)report('stored availability is the same in both desktop fact views',at.availability==='stored'&&bt.availability==='stored');
+        const settled=phone.snapshot().rounds.entries.find(entry=>entry.uuid===latest.uuid);
+        report('phone retains the same settled round read witness',settled?.readKey===latest.star.key);
+        availability.push({measurement:'U24 phone facts during a hold',status:'unperformed',why:'Phone projection belongs to U30; the fixture compares settled round observations only.'});
+        report('neither the projection nor the held job has made a write',reader24.mutations.length===0);
+        reader24.release('u24-note-refine');
+        await until(()=>reader24.library.entries[noteKey].note==='Refined fixture note — complete inert response.','U24 inert note saved');
+        report('only the captured note is saved and the other draft is untouched',reader24.mutations.length===1&&
+          reader24.mutations[0].kind==='item'&&reader24.mutations[0].key===noteKey&&
+          b.snapshot().draftText==='Independent draft while the reply settles');
+        clear(a);
+      });
+      await u24FaultCase('progressive pages keep place and seen cues with an independent read mark',[a],async(report,projection)=>{
+        const view=reader24.datasets.get(source),api=a.api,base=view.events;
+        const initial=base.slice(0,4),more=base.slice(4,8);
+        const expanded={...initial[1],text:'History words tall enough to preserve a real reading anchor.\n\n'.repeat(36)};
+        expanded.textBytes=H.bytes(expanded.text);initial[1]=expanded;
+        const nextRef='u24-later-page',deltaRef='u24-delta';
+        reader24.plan({id:'u24-first-page',tab:a.id,lane:'read',source,match:r=>!r.query.lean&&!r.query.targetRef&&!r.query.cursor,
+          reply:replyPage(view,initial,{hasMore:true,rowsAhead:true,nextCursor:nextRef,deltaCursor:deltaRef,change:'snapshot'})});
+        await api.browse(view.descriptor,null,null,{readOnly:true});api.setFollow(false,{byScroll:true});
+        const anchor=api.state.rows.get(expanded.recordRef),viewport=a.d.getElementById('history-viewport');
+        const range=a.d.createRange(),selection=a.w.getSelection();
+        viewport.scrollTop=0;range.selectNodeContents(anchor.prose);selection.addRange(range);
+        const offset=anchor.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top;
+        const settled={...expanded,model:'claude-opus-5-5',effort:'high',text:'Accepted replacement'};
+        settled.textBytes=H.bytes(settled.text);
+        reader24.plan({id:'u24-next-page',tab:a.id,lane:'read',source,match:r=>r.query.cursor===nextRef,hold:true,
+          reply:replyPage(view,more,{eventUpdates:[settled],deltaCursor:deltaRef})});
+        const reads=reader24.mutations.length,pending=api.page(api.state.next,'forward');
+        await until(()=>[...reader24.pending.values()].some(p=>p.request.rule==='u24-next-page'),'U24 progressive page held');
+        report('first page is usable while the next response is still held',api.state.rows.size===4&&anchor.prose.textContent.includes('History words')&&
+          api.state.rows.get(expanded.recordRef)===anchor);
+        reader24.release('u24-next-page');await pending;
+        const historical=api.state.rows.get(more[0].recordRef);
+        report('next page extends contiguous coverage without moving the selected row',api.state.rows.size===8&&api.conversationSnapshot().coverage.hi===7&&
+          anchor.deferred&&selection.toString().includes('History words')&&
+          Math.abs(anchor.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-offset)<1);
+        if(projection)report('the first row adopts current model and source while the inserted page is visible',anchor.facts.model===settled.model&&
+          anchor.facts.effort===settled.effort&&anchor.facts.prose.source===settled.text&&historical.node.isConnected);
+        report('historical arrival is born seen without a read mutation',api.state.seen.isSeen(historical.node)&&reader24.mutations.length===reads);
+        const arriving={...base[8],kind:'assistant',isMeta:false,partial:true,text:'Live words below the viewport',textBytes:H.bytes('Live words below the viewport'),star:null};
+        reader24.plan({id:'u24-live-arrival',tab:a.id,lane:'read',source,match:r=>r.query.cursor===deltaRef,reply:replyPage(view,[arriving],{deltaCursor:deltaRef})});
+        await api.page(api.state.delta,'delta');
+        const live=api.state.rows.get(arriving.recordRef);
+        report('offscreen live arrival remains unseen, not marked read',live?.node.getBoundingClientRect().top>viewport.getBoundingClientRect().bottom&&
+          !api.state.seen.isSeen(live.node)&&api.state.seen.below()>0&&api.state.rounds.working&&reader24.mutations.length===reads);
+        viewport.scrollTop=viewport.scrollHeight;api.controls();
+        report('bringing the live row end on screen quiets the cue without marking it read',api.state.seen.isSeen(live.node)&&
+          !api.state.rounds.working&&reader24.mutations.length===reads);
+        await a.dispatch({type:'mark',key:expanded.star.key,read:true});
+        const marks=reader24.mutations.slice(reads);
+        report('one explicit read writes only its captured key',marks.length===1&&marks[0].kind==='round-reads'&&
+          Object.keys(marks[0].committed.entries).length===1&&marks[0].committed.entries[expanded.star.key]?.read===true);
+        clear(a);
+      });
+    }catch(error){checks.push({name:'U24: actual fault fixture setup · '+String(error.stack || error),passed:false,failureKind:'unperformed'});}
+    finally {
+      for(const actor of actors24)actor.dispose();
+      for(const {request} of reader24.pending.values())reader24.release(request.id);
+    }
+  }
   const evidence=window.conversationFixtureEvidence,failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks,...evidence},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&failed===0);
