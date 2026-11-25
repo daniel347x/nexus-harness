@@ -50,8 +50,10 @@ Usage:
                                                 #   exit 0 for proven Manager text, 2 for others/JSON; never resend. A Manager
                                                 #   runs every -v, question, --find or --wait boom in the background
                                                 #   (its own foreground wait stops at 30 s); a fork boom may wait in its
-                                                #   own foreground (--wait 540); a follow-up ("following up on that …")
-                                                #   gets the earlier questions it refers to attached with their answers
+                                                #   own foreground (--wait 540); the question selector attaches, with
+                                                #   their answers, the earlier question it repeats or nearly repeats
+                                                #   (answered as a delta on that answer) and those whose answers looked
+                                                #   into what it asks, whoever asked them
     oc.sh view "[ap:PROG]" -v --tools medium --hint-file - --wait 3000 <<'EOF'  # --tools SIZE (implies -v) sets the
     What does the code do now?                  #   question's size: small 60K, medium 150K, large 250K (the
     EOF                                         #   default) or 30K-300K; one program, a question; --helper-agent,
@@ -2051,7 +2053,7 @@ def main(argv: list[str] | None = None) -> None:
                          "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, the same words within the hour shown as stored, later checked and brought up to date (--refresh builds it afresh); a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v; no effect without a summary")
+                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, the same words within the hour shown as stored, later checked and brought up to date (--refresh builds it afresh); the question selector attaches the earlier question it repeats or nearly repeats (answered as a delta on that answer) and every other whose answer looked into what it asks (a mere mention never counts), whoever asked them, and their keys join its own; also --json -v; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--standalone", action="store_true",
@@ -2075,7 +2077,7 @@ def main(argv: list[str] | None = None) -> None:
                          "socket. A failed write prints one ⚠️ line and never fails the answer")
     ap.add_argument("--prompt-author", action="store_true",
                     help="the program's prompt author asks (BOOM-FED AUTHOR): an ordinary question, persisted in the "
-                         "program's question history and marked as the author's, so the follow-up selector tells it "
+                         "program's question history and marked as the author's, so the question selector tells it "
                          "from Dan's; the asking session (read from its own environment, never a flag) is named to "
                          "the gatherer and the answering agent as waiting on the answer: they never ask it or ask "
                          "anyone to pause it; no effect without a question")

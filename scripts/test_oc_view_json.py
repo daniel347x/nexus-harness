@@ -783,6 +783,10 @@ def test_help_advertises_the_summary_default(capsys):
     assert "--standalone" in output.out and "accepted and ignored" in " ".join(output.out.split())
     for flag in ("--asked", "--answer RUN", "--limit N", "--keep-under HANDLE"):  # B1: the boom's history
         assert flag in output.out
+    # H4: --hint and --prompt-author name the question selector, its base (a delta) and related, never a "follow-up"
+    assert "the question selector attaches the earlier question it repeats or nearly repeats" in words
+    assert "as a delta on that answer" in words and "the question selector tells it" in words
+    assert "follow-up" not in words and "follow- up" not in words  # argparse may wrap at the hyphen
 
 
 def test_research_is_an_ordinary_argparse_error_never_a_research_agent(world, capsys):

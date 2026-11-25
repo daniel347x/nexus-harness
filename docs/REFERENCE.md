@@ -361,7 +361,7 @@ budget and for every question (default `quick-grok47sub-high`, Grok 4.7 at high;
 the next default, and never refuses. **`--no-chinese`** (or
 `OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
 for company-facing programs (`NO_CHINESE_PROGRAMS` in `oc_view_research.py`, e.g. `rule:no_chinese`),
-whoever starts the boom. The writer and the follow-up selector are Claude-only either way (the sealed writer
+whoever starts the boom. The writer and the question selector are Claude-only either way (the sealed writer
 accepts only `claude-…` ids). A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
