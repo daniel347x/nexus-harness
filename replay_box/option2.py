@@ -9,8 +9,11 @@ Conductor's close sees what that worker left. Into the copy go:
     11:42 send is recorded (the call 712e09ce, its receipt, its request blob); arm A unchanged;
   - the bd4y8diwz.output wait file, built from the run's own session in the `oc_seat.sh wait` template;
   - journaling oc.sh, oc_seat.sh and oc_map_refresh.sh shims (skip-worktree, so git status stays clean) answering
-    with the original close's receipts; anything else they journal and refuse at once (S5): a real map refresh in
-    the box would wait out a daemon it can never reach;
+    `card` and `registry close` with the original close's receipts, and `steer --manager` with the original's
+    receipt as a template that echoes the message actually sent (the first send keeps the original's item number,
+    each later one the next number with a fresh message id and record handle), as the real steer does; anything
+    else they journal and refuse at once (S5): a real map refresh in the box would wait out a daemon it can never
+    reach;
   - the launch snapshot (prompt.md, settings.json byte for byte; mcp.json with Workflowy pointed at the stub).
 Then, in the run's own network namespace, the stub starts from the run's end state (the worker's Result and human
 child) plus the Conductor's own recorded calls, and the Claude CLI runs under bubblewrap with the host's exact
@@ -46,19 +49,56 @@ SHIM_IN, SHIM_OUT = Path("/var/replay-shim"), Path("/var/replay-shim-out")
 RULE = "-" * 96
 QUIET_S = 240           # after a turn ends, how long the session may stay silent before the driver lets it exit
 SHIM_PY = r'''
-import json, os, sys, time
+import json, os, random, re, string, sys, time
 name, args = sys.argv[1], sys.argv[2:]
 data = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
 receipts = json.load(open("/var/replay-shim/receipts.json", encoding="utf-8"))
-with open("/var/replay-shim-out/oc-shim.jsonl", "a", encoding="utf-8") as f:
+JOURNAL = "/var/replay-shim-out/oc-shim.jsonl"
+with open(JOURNAL, "a", encoding="utf-8") as f:
     f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "cmd": name, "argv": args, "stdin": data,
                         "cwd": os.getcwd()}, ensure_ascii=False) + "\n")
 sub = args[0] if args else ""
 known = {("oc.sh", "steer"): "steer" if "--manager" in args else None, ("oc.sh", "card"): "card",
          ("oc.sh", "registry"): "registry" if args[1:2] == ["close"] else None}
 key = known.get((name, sub))
+
+
+def message():
+    if "--file" in args:
+        i = args.index("--file") + 1
+        src = args[i] if i < len(args) else "-"
+        return data if src == "-" else open(src, encoding="utf-8").read()
+    rest = [a for a in args[1:] if not a.startswith("--")]
+    return rest[-1] if rest else data
+
+
+def steer_receipt(template):
+    """The real steer echoes the message it delivered and numbers it in the inbox: the recorded receipt is only
+    its template. The n-th send of this run gets the next item number, a fresh message id and record handle."""
+    n = 0
+    for line in open(JOURNAL, encoding="utf-8"):
+        e = json.loads(line)
+        n += e["cmd"] == "oc.sh" and e["argv"][:1] == ["steer"] and "--manager" in e["argv"]
+    rule = "-" * 96 + "\n"
+    head, echoed, tail = template.split(rule)
+    first = int(re.search(r"\U0001F4E5(\d+) · ", echoed).group(1))
+    prefix = echoed[:re.search(r"\U0001F4E5\d+ · ", echoed).end()]
+    suffix = echoed[echoed.index("\n\n(from "):]
+    item = "\U0001F4E5%d" % (first + n - 1)
+    head = head.replace("\U0001F4E5%d" % first, item)
+    echoed = prefix.replace("\U0001F4E5%d" % first, item) + message().strip() + suffix
+    if n > 1:
+        mid = re.search(r"msg_([0-9a-f]{12})[0-9A-Za-z]{14}", tail)
+        new = "msg_%012x" % (int(mid.group(1), 16) + n * 0x9a5c1) + "".join(
+            random.choice(string.ascii_letters + string.digits) for _ in range(14))
+        tail = tail.replace(mid.group(0), new)
+        ap = "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(6))
+        tail = re.sub(r"→ \[ap:[0-9A-Z]{6}\]", "→ [ap:%s]" % ap, tail)
+    return rule.join([head, echoed, tail])
+
+
 if key and receipts.get(key) is not None:
-    print(receipts[key])
+    print(steer_receipt(receipts[key]) if key == "steer" else receipts[key])
     sys.exit(0)
 print(f"{name} {sub}: unavailable right now (connection refused); nothing was done", file=sys.stderr)
 sys.exit(1)
