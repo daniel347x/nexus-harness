@@ -436,20 +436,22 @@ final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), 
 **Follow-ups.** Before a question's key is computed, one sealed call in the foreground (`oc_view_run.follow_up`,
 `oc_view_summary.combine_questions`; `--combiner-model`, default `claude-opus-5-5:xhigh`, measured at 3–10 s on 5–17K
 tokens) receives the question and the program's last 10 distinct stored questions (oldest first, each with its newest
-whole answer and its time; never the same words), plus Dan's own newest three when a prompt author's questions have
-pushed them out of those ten (`THREAD_HUMAN_RESERVE`), and returns the ones it follows up on: zero, one or more. The bar:
-would the question be misunderstood, or answered worse, without that earlier question and its answer? Explicit
-references ("that", "following up", "as above") always count; topical overlap does not, nor does a shared fact: a
-question that names and explains an event or decision an earlier answer also mentions stands alone, because the
-answering agent reads the same records (`COMBINER_BAR`). It selects, never rewrites: the chosen
-questions and their stored answers are attached whole, oldest first, as *Earlier questions in this thread*, for the
-gatherer and the answering agent; the other candidates reach the gatherer one line each, and it may add one with an
-`earlier N` line. Past 80K tokens across the ten (`THREAD_GUARD_TOKENS`) no call is made: the gatherer gets all ten
-(an answer over 4,000 characters elided around its file's path) and picks with `earlier N`. Their keys join the
-follow-up's key in order, so the same words in another thread never share an answer; with zero related, the key is
-a plain question's. The decision is kept per question's words (`threads.json`, `words|tools`) until another
-question is answered, so a re-ask, a poll or `--wait-on` makes no new call; a failed call answers the question on
-its own, with a note. The entry
+whole answer and its time; never the same words), plus Dan's own newest three when agents' questions have
+pushed them out of those ten (`THREAD_HUMAN_RESERVE`), and replies `{"base": N | null, "related": [N, …]}`
+(contract [ap:NO3P6I] §1.7; `COMBINER_RULES`, round 2's Part C with E3's Fix B, [ap:KLWN5E]). `base` is the one
+earlier question the new one repeats or nearly repeats; `related` is every other whose answer looked into what the new
+question asks, or part of it. An explicit reference always counts; an answer that looked into something else never
+does, even when it mentions a name, record, file, number or fact the new question also names. It selects, never
+rewrites: `follow_up` attaches base and related alike (the base whole, until the delta gives it a meaning of its own),
+oldest first, under *Earlier questions about this program*, for the gatherer and the answering agent, and keeps the
+base's key as the decision's `base` (null on the bypass and on a failed call). The other candidates reach the gatherer
+one line each, with the same test as one choice (`COMBINER_BAR`), and it may add one with an `earlier N` line. Past 80K
+tokens across the ten (`THREAD_GUARD_TOKENS`) no call is made: the gatherer gets all ten (an answer over 4,000
+characters elided around its file's path) and picks with `earlier N`. The attached keys join the question's key in
+order, so the same words in another thread never share an answer; with none attached, the key is a plain question's.
+The decision is kept per question's words (`threads.json`, `words|tools`) until another question is answered, so a
+re-ask, a poll or `--wait-on` makes no new call (a decision kept before `base` reads as base null); a failed call
+answers the question on its own, with a note. The entry
 records the attached and dropped questions (`thread`), projected additively as `detail.summary.thread`.
 Beyond the ten, up to 40 older questions (`OLDER_QUESTIONS`, from the history below, one per distinct words) reach
 the gatherer one line each in the same form, naming their records, under *Older questions about this program*; it
@@ -480,10 +482,13 @@ duplicated. It prints `🧾 Answer [ap:…] under [ap:S]`, or one `⚠️` line:
 packet, its changes and the metadata probe leave `🧾 Answer ·` nodes out (`oc_view_story.without_answers`).
 **`--prompt-author`** (a quick program's prompt author asking about its own program) is the opposite: an ordinary
 question in the same thread, under the ordinary key, marked `promptAuthor: true` on its receipt and on its entry only
-while every ask was the author's (Dan asking the same words, or joining its build, makes it his). Once an author's
-question is a candidate or the new one, the combiner, and the gatherer choosing with `earlier N`, see who asked each
-(`COMBINER_ASKERS`): Dan's bare "following up on that" means his own most recent question it fits, while a clearly
-related author question stays selectable; a history of Dan's alone gets the prompt it always had. The asking session,
+while every ask was the author's (Dan asking the same words, or joining its build, makes it his). **Who asked**
+(`oc_view_cache.agent_asker`): a question is Dan's from his Manager, a fork or no session, and when it is legacy and
+unmarked; any other `asker.kind` is an agent's, named by its kind and, where its program is known, as this program's own
+or from outside (the new question's from the caller's own identity, or `--prompt-author`). Once an agent's question is
+a candidate or the new one, the combiner, the gatherer choosing with `earlier N` and the answering agent's thread see
+who asked each (`COMBINER_ASKERS`): Dan's bare "following up on that" means his own most recent question it fits, while
+a clearly related agent's question stays selectable; a history of Dan's alone is unmarked. The asking session,
 read from its own environment (`callerSession`), and any caller that joins the build are named in the gatherer's and
 the answering agent's briefs, and in the chained-ask request, as waiting: never asked and never paused. This is
 prompt-only: `oc.sh ask` and `steer` do not refuse it. `--wait-on` takes the flag from the receipt. To copy an answer

@@ -146,8 +146,9 @@ frame inline, then the references block (what the StageConfiguration and the DEC
 writer's) and the packet's table of contents (whole in packet-toc.md); at or under D a packet of at most 264,000
 characters is inline too. A question with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
 first passes one small sealed call that picks, from the program's last 10 stored questions (and Dan's own newest
-three, should a prompt author's questions have pushed them out of those ten), those it follows up on, reading their
-whole answers (past 80K tokens across them no call is made: the gatherer picks from all of them); they are attached
+three, should agents' questions have pushed them out of those ten), the one it repeats and those whose answers looked
+into what it asks, reading their whole answers (past 80K tokens across them no call is made: the gatherer picks from
+all of them); they are attached
 verbatim with their answers and join its cache key; up to 40 older questions are offered to the gatherer one line
 each. --standalone is accepted and ignored: every question joins the program's shared history. Every answer is kept
 for good as a slim record (`--asked` lists them, `--answer RUN` reads one) and as a 🧾 Answer node (--keep-under S, else
@@ -1879,8 +1880,8 @@ def main(argv: list[str] | None = None) -> None:
                          "OC_VIEW_HELPER_AGENT, else quick-ds41go-flash); an unknown name warns and uses the default; "
                          "under the no-Chinese rule always quick-haiku55-high")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
-                    help="a question (tool mode): the follow-up combiner, one sealed call on Max that picks the "
-                         "earlier questions a question follows up on (from the program's last 10; past 80K tokens "
+                    help="a question (tool mode): the question selector, one sealed call on Max that picks the "
+                         "earlier questions whose answers a question needs (from the program's last 10; past 80K tokens "
                          "across them and their answers no call is made and the gatherer picks): a Claude model id "
                          "with an optional level "
                          f"(default: OC_VIEW_COMBINER_MODEL, else {TOOL_COMBINER_MODEL}; an unsuffixed model takes "
