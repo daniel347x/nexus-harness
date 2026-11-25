@@ -807,6 +807,17 @@ def test_c4_start_refuses_a_check_without_a_dependant(process_fixture):
         R.validate_start(start_args(), runtime)
 
 
+@pytest.mark.parametrize("legs,ok", [(0, False), (1, True), (8, True), (9, False)])
+def test_c4_start_takes_one_to_eight_legs_and_defaults_to_eight(process_fixture, legs, ok):
+    assert start_args().legs == 8
+    runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
+    if ok:
+        assert R.validate_start(start_args("--legs", str(legs)), runtime)["legs"][0]["leg"] == 1
+    else:
+        with pytest.raises(R.FormError, match="--legs is between 1 and 8"):
+            R.validate_start(start_args("--legs", str(legs)), runtime)
+
+
 def test_rtm_prose_changes_nothing_parsed(process_fixture):
     """Dan's rows ([ap:R5P3MF] section 9, lane C) are prose outside the piece block: the same pieces, the same
     standing lines and the same arming, each prompt on its own exact digest. Rows are D<n>, because S<n> is the

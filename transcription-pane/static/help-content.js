@@ -3229,7 +3229,7 @@ window.opcHelpContent = {
         ]},
         {section: 'ps-relay', kind: '3 · The relay series', sub: 'cheap legs, DeepSeek first, a script between them', cells: [
           'A Claude pre-pass; its fork, the [[series author]], writes the zero-decision spec and every prompt. GPT tests, one reading on the legs\' own seat, the [[spec audit]], then [[LOCK]].',
-          'Up to four legs a [[relay series|series]], step-up legs included, on one [[standing prompt]]: cheap step-down legs (DeepSeek first), GPT for a step-up or a frontier piece. The relay, a script, starts and checks each leg, with no Conductor between.',
+          'Up to eight legs a [[relay series|series]], step-up legs included, on one [[standing prompt]]: cheap step-down legs (DeepSeek first), GPT for a step-up or a frontier piece. The relay, a script, starts and checks each leg, with no Conductor between.',
           'A free scripted [[pre-screen]], then the split series audit: GPT finds blind-first, Claude rules. The series author amends the prompt for the next series.',
         ]},
         {section: 'ps-heavy', kind: '4 · Without pre-passes', sub: 'the older full program · not used now', cells: [
@@ -3571,7 +3571,7 @@ window.opcHelpContent = {
             ['The relay script', 'No script runs between legs: the Conductor is woken at every landing, so the landing checks are its own, by hand.'],
             ['The pre-screen', 'It reads an armed series\' saved state and cannot run outside one; the landing checks and the finder\'s blind phase gather the same facts.'],
             ['One standing prompt', 'Each leg here has its own prompt, read before it runs.'],
-            ['A series\' rhythm', 'The four-leg cap, lumping after two clean series, the off-by-one start: the program\'s own audit placement stands in for it.'],
+            ['A series\' rhythm', 'The leg cap, lumping after two clean series, the off-by-one start: the program\'s own audit placement stands in for it.'],
           ]},
         ],
       },
@@ -3665,7 +3665,7 @@ window.opcHelpContent = {
           },
           {
             id: 'ps-r-down', cat: 'ib-answer', name: 'Step-down legs', tag: 'the legs\' default seat',
-            in: 'Up to four legs a series, step-up legs included, each taking the pieces its header lists in order, two or three to a leg, on the one standing prompt, and landing with a capped report the relay checks.',
+            in: 'Up to eight legs a series, step-up legs included, each taking the pieces its header lists in order, two or three to a leg, on the one standing prompt, and landing with a capped report the relay checks.',
             lives: 'DeepSeek V4.1 Flash · max: `quick-ds41go-flash`, then Ollama, Command Code, Open Design and OpenRouter, then `quick-glm53sub-flash-max`.',
             back: 'The relay template [ap:L3WEGW], *The cast, by ladder row* (an interim list: no `step_down` row yet); armed with `relay start --agent`.',
             fields: [
@@ -6425,7 +6425,7 @@ window.opcHelpContent = {
         {term: 'Verdict', also: ['GO', 'AMEND'], text: 'An audit\'s one ruling: GO (the work stands) or AMEND (repairs first, through a remediation chain).'},
         {term: 'Blind-first', text: 'The finder\'s mode for a cheap implementer\'s work: it writes and runs its own tests of the contract, with the legs\' test changes undone, before it reads their tests or story.'},
         {term: 'Remediation chain', also: ['remediation', 'chain'], text: 'The repairs after an AMEND: rounds of fixes, each closed by a focused recheck, at soft targets of five chains and six rounds a chain.'},
-        {term: 'Relay series', also: ['series', 'oc.sh relay'], text: 'A unit\'s pieces built by cheap legs on one standing prompt, up to four legs a series, with a script, `oc.sh relay`, starting and checking each leg and no Conductor between. Not the inbox\'s relay of an answer line.'},
+        {term: 'Relay series', also: ['series', 'oc.sh relay'], text: 'A unit\'s pieces built by cheap legs on one standing prompt, up to eight legs a series, with a script, `oc.sh relay`, starting and checking each leg and no Conductor between. Not the inbox\'s relay of an answer line.'},
         {term: 'Standing prompt', text: 'A relay series\' one prompt, written by the series author and free of state, read by every leg of the series. No leg edits it; the relay checks its hash.'},
         {term: 'Series author', text: 'In a relay series, the one Claude seat that holds the unit\'s design from the first draft to the last series: a fork of the pre-pass that writes the spec, the standing prompt and every test and audit prompt, and answers every report.'},
         {term: 'Pre-screen', text: '`oc.sh relay prescreen`: the facts at a series\' end, gathered by script before any auditor reads, with no model. Evidence, never a verdict.'},
