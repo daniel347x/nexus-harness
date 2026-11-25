@@ -127,6 +127,13 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs :is(.program-card-status,.program-card-stamp,.program-card-source,.program-cards-asof) { font-size:12.5px; }
 .phone-programs .program-card.collapsed .program-card-name { font-size:14px; }
 .phone-programs :is(.program-card-actions,.program-cards-top,.program-seal-paused,.program-seal-line,.seal-filter-head) button { min-width:48px; min-height:44px; font-size:15px; }
+/* Selecting several programs (sessions.js selectMode): thumb-sized tick boxes, Select all and the bar's buttons. */
+.phone-programs .program-select-bar { font-size:14px; }
+.phone-programs .program-select-bar :is(button,.sidebar-menu-toggle) { min-width:48px; min-height:44px; padding:4px 12px; font-size:15px; }
+.phone-programs .program-select { width:40px; height:44px; margin:0; }
+.phone-programs .program-select::before { width:22px; height:22px; font-size:16px; line-height:19px; }
+.phone-programs .program-title.with-select > .name-text { flex-basis:calc(100% - 46px); }
+.phone-programs .section-select { padding:8px 6px; margin:-6px 0 -6px 6px; font-size:12px; }
 .phone-programs .seal-filter-head { font-size:13px; }
 .phone-programs .program-card.collapsed .program-card-actions button { min-width:48px; min-height:44px; font-size:14px; }
 .phone-programs :is(.program-seal-line,.program-card .program-seal-line) { font-size:13px; }

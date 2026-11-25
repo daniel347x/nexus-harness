@@ -255,7 +255,7 @@
       api.compactHeader(true);await sleep(20);check(prefix+': compact/maximized hides the scope row without losing Show',!el('sessions-view-row').checkVisibility()&&el('sessions-role').checkVisibility());
       el('sessions-actions').querySelector('.sidebar-menu-toggle').click();await sleep(10);
       check(prefix+': global menu has no special History or live-scope shortcuts',!d.querySelector('.sidebar-view-choice')&&
-        [...d.querySelectorAll('body > .sidebar-menu-panel [role="menuitem"]')].filter(n=>!n.hidden).length===2); // Refresh, Cards (★ Starred items waits for its store)
+        [...d.querySelectorAll('body > .sidebar-menu-panel [role="menuitem"]')].filter(n=>!n.hidden).length===3&&!!d.querySelector('body > .sidebar-menu-panel #sessions-select-mode')); // Refresh, Cards, ☑ Select programs (★ Starred items waits for its store)
       d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));api.compactHeader(false);
       el('sessions-view').value='history';el('sessions-view').dispatchEvent(new w.Event('change'));await sleep(50);
       check(prefix+': restored header uses the ordinary selector to reach History',api.state.view==='history'&&!!api.state.archive&&

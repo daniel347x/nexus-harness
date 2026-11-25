@@ -1084,8 +1084,19 @@ Its right-side **⋯** holds **⊟ Collapse everything**, **⊞ Expand everythin
 **☆/★**, **📌**, **🔖 Bookmark / Remove bookmark**, the one-line heading toggle, **📇** where a card exists, and the seal
 items: **🔒 Seal** (recorded `stopped`), **✓ Seal and accept** (`completed`, only when its card says done with nothing
 owed), **🔒 Seal again** for a reopened program, or **🔓 Unseal** for a sealed one (*Sealing from the Manager App*,
-under Cards below). The same menus work on desktop
-and phone; phone targets are at least 44 px high. Choices close the menu; Escape or a tap outside dismisses
+under Cards below), and **☑ Select**. The same menus work on desktop
+and phone; phone targets are at least 44 px high.
+**☑ Selecting several programs** (live list, desktop and phone Programs alike): global **⋯ → ☑ Select programs**, or a
+program's **⋯ → ☑ Select** (it starts ticked). Each program head then draws a tick box, and each program section's
+heading (Favorite programs, 📌 Pinned, Running now, Full and Quick programs, a seal filter) offers **Select all N shown**
+for the program rows it draws, not its stubs. Ticks are program cores, so a repaint, a program moving section or a fold
+keeps them. One bar above the list says **N selected** (and how many are not shown here) and holds **Actions ▾**, **Select
+none** and **Done** (which clears the ticks). Each action says how many of the selection it changes, and acts through
+the single items' own paths: **☆ Unstar** (the cards' Clear of exactly the starred ones; **Undo** in the bar puts every
+star back whole), **★ Star**, **📌 Pin** and **📌 Unpin** (a mixed selection offers both, e.g. *Pin 5 of 8* and *Unpin 3 of 8*;
+one marks write each), **🔒 Seal** (`stopped`) and **✓ Seal and accept** (`completed`, only where the row's ⋯ offers it), each
+one batch on the seal queue, followed in the bar (*Queued N*, *Sealing X of N* with Cancel, *Sealed X of N* with refusals
+on their own rows). No confirmation; the ticks stay for the next action; a seal's Undo is each row's ⋯ → 🔓 Unseal. Choices close the menu; Escape or a tap outside dismisses
 it, arrow keys move between its actions, and background list replacement waits while it is open,
 including a hover exit when a menu near the list's bottom fits upward over its own button.
 **⊟** closes every expander and quiet bar; reopening shows only the first level. **⊞** opens every descendant
@@ -5837,7 +5848,12 @@ touch-lift targets, finger-held refreshes, reading anchors and glare. Their iner
 clear, Accept it, Just stop it, Seal & clear all N; Seal all shown and its batch Cancel), the marker without a trim date
 while ★, Queued/Sealing rows, no seal toast ever, ⋯ Unseal and restore ★ as the seal's Undo, refusal rows, the paused bar and Resume, the three seal filters'
 membership, status words, 🗄️, the preview line and the A8/C8 rows, 🔒's one tap to Everything live for a program sealed
-outside the window, and each ⋯ seal item's visible words (its text and the menu's `::after`) said once. `history-marks` checks that 📦 History offers
+outside the window, and each ⋯ seal item's visible words (its text and the menu's `::after`) said once.
+`programs-bulk-select` and `phone-programs-bulk-select` use the same actual sidebar and inert fakes for ☑ selection: entering
+from global ⋯ and from a row's ⋯, tick boxes and each section's Select all N shown, ticks kept across a full repaint and a
+move out of Favorite programs, every Actions item's count (a mixed pin selection: Pin 6 of 8 and Unpin 2 of 8), one marks
+write per Pin, Unpin and Star, Unstar's exact cores and Undo, Seal and accept and Seal as one batch each (Queued, Sealing X of
+N, Cancel, a refusal on its row), Select none, Done, no confirmation, and thumb-sized targets on the phone. `history-marks` checks that 📦 History offers
 only the read-only 🔒 Sealed filter and never a seal press. `tests/test_seal_queue.py` holds the queue (a part-run
 queue after a restart, every pause class, Seal all over live and archived rows) and the route. Run those two suites through
 the same runner; also check `phone-program-cards.html` in Playwright WebKit at 390×844 with touch,
