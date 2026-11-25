@@ -113,6 +113,7 @@ def start_services(run: box.Run, *, capture_only: bool, arm: str | None = None,
     go_key = run.kit / "secrets/go-key"
     start("proxy", [PY, "-m", "replay_box.proxy_run", "--proxy-dir", str(KIT / "proxy"), "--capture",
                      str(run.out / "requests"), *(["--capture-only"] if capture_only else []),
+                     *(["--all-offline"] if run.option3 and capture_only else []),
                      *(["--opening-fixture", str(run.kit / "launch.json")] if opening_fixture else []),
                      *(["--go-key-file", str(go_key)] if run.option3 and go_key.is_file() and not capture_only else []),
                      *(["--bearer-file", str(bearer)] if bearer.exists() else [])], run, penv)
@@ -277,10 +278,10 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
 #   id=oc-replay-box@inside.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Starts the isolated services and drives a probe, capture or run at either OpenCode cut; Option 3 starts with no worker history or worktree.,
+#   comment=Starts the isolated services and supervises both OpenCode cuts; the job-start modes include the offline side-channel and helper launch proof.,
 # ]
 def main(argv=None) -> int:
-    """Supervise the late-cut and job-start OpenCode modes, stopping all private services on exit."""
+    """Supervise both OpenCode cuts, including the job-start side-channel proof, and stop the private services."""
     ap = argparse.ArgumentParser(prog="inside")
     ap.add_argument("--run", required=True)
     ap.add_argument("--mode", required=True,
@@ -320,7 +321,7 @@ def main(argv=None) -> int:
             summary["negative"] = prove.negative_tests(run, in_box)
         elif a.mode == "script3":
             from replay_box.option3_proof import script_proof
-            summary["script"] = script_proof(run, sid, in_box)
+            summary["script"] = script_proof(run, api, sid, in_box)
             if not all(summary["script"]["checks"].values()):
                 raise RuntimeError("a scripted side-channel proof failed")
         elif a.mode == "capture3":

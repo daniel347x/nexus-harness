@@ -102,7 +102,7 @@ def opening(api, sid: str, launch: dict) -> dict:
 
 
 def wait_for_finish(api, sid: str, conductor: ScriptedConductor, deadline_s: int) -> str:
-    """An idle boundary with an own background shell or a pending scripted reply is not completion."""
+    """An idle boundary with an own background shell or any pending scripted delivery is not completion."""
     end = time.monotonic() + deadline_s
     idle = None
     while time.monotonic() < end:
@@ -111,7 +111,7 @@ def wait_for_finish(api, sid: str, conductor: ScriptedConductor, deadline_s: int
         _, active = api.call("GET", "/api/session/active", timeout=30)
         busy = sid in (active.get("data") or active) if isinstance(active, dict) else any(
             r.get("id") == sid for r in active or [])
-        if not busy and not conductor.worker_replies_pending:
+        if not busy and not conductor.has_pending_delivery():
             shell_data = api.get("/api/shell", {"location[directory]": str(box.QUICK_WORKER)}, timeout=30)
             shells = shell_data.get("data", shell_data) if isinstance(shell_data, dict) else shell_data
             bg = any(s.get("status") == "running" and (s.get("metadata") or {}).get("sessionID") == sid for s in shells)
@@ -146,6 +146,8 @@ def run_worker(run: box.Run, api, sid: str, arm: str, launch: dict, deadline_s: 
         if outcome == "deadline":
             api.call("POST", f"/api/session/{sid}/interrupt", timeout=20)
         collected = collect(run, api, sid)
+        if collected["export_status"] != 200:
+            raise RuntimeError(f"worker transcript export returned HTTP {collected['export_status']}")
         children = api.get("/api/session", {"limit": 100}, timeout=30)
         children = children.get("data", children) if isinstance(children, dict) else children
         helper_ids = [s["id"] for s in children if (s.get("metadata") or {}).get("parent_seat") == sid]

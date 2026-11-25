@@ -5,9 +5,14 @@ import hashlib
 import json
 import re
 import shlex
+import tempfile
+import urllib.request
 import uuid
+from pathlib import Path
 
-from replay_box.common import CONDUCTOR_SID, LIVE_REPO, RUNS, WORKER_SID, arm_text, read_json, write_json
+from replay_box import box
+from replay_box.common import (CONDUCTOR_SID, LIVE_REPO, RUNS, STUDY_SCRATCH, WORKER_SID, arm_text, read_json,
+                               sha256_file, write_json)
 from replay_box.option3 import CONDUCTOR_TITLE
 from replay_box.option3_conductor import LATER_ANSWER, ScriptedConductor, steer_witness
 from replay_box.option3_kit import COORDINATION, JOB_EDITS, PROGRAM, SOCKET, START_KIT
@@ -64,8 +69,68 @@ def diff_opening(names: list[str]) -> int:
     return 0 if ok else 1
 
 
-def script_proof(run, sid: str, in_box) -> dict:
-    """Run both real launchers in the sandbox; native sends are recorded without waking a model."""
+def _stub_call(tool: str, verb: str, params: dict) -> dict:
+    """Call the private Workflowy server in the proof namespace, never a live daemon."""
+    url = "http://127.0.0.1:8766/mcp"
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+    def rpc(mid, method, arguments):
+        payload = {"jsonrpc": "2.0", "id": mid, "method": method, "params": arguments}
+        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(payload).encode(), headers), timeout=15) as r:
+            return r.headers.get("Mcp-Session-Id"), json.load(r)
+
+    headers["Mcp-Session-Id"], _ = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                         "clientInfo": {"name": "probe", "version": "1"}})
+    _, result = rpc(2, "tools/call", {"name": tool, "arguments": {"verb": verb, "params": params}})
+    return json.loads(result["result"]["content"][0]["text"])
+
+
+def _local_inputs_proof(run, api, sid, in_box) -> dict:
+    """Check both archive copies and launch a real helper session with all model routes closed."""
+    study = run.scratch / STUDY_SCRATCH.removeprefix("oc-scratch/")
+    exports_ok = 0
+    with tempfile.TemporaryDirectory(prefix="measurement-proof-", dir=study) as tmp:
+        for handle, row in read_json(run.kit / "stub/measurement-receipts.json").items():
+            copied = Path(tmp) / row["file"]
+            logical = box.SCRATCH_AGENT / copied.relative_to(run.scratch)
+            reply = _stub_call("node", "export", {"node_handle": handle, "output_file": str(logical)})
+            if (reply.get("verified") and reply["nodes_sha256"] == row["receipt"]["nodes_sha256"]
+                    and sha256_file(copied) == sha256_file(run.kit / "secrets/measurements" / row["file"])):
+                exports_ok += 1
+    if not (run.kit / "secrets/go-key").is_file():
+        return {"measurement_archives_exact": exports_ok == 2, "helper_probe": "not staged"}
+
+    child = _stub_call("anchor", "point.capture", {"parent_handle": SOCKET, "name": "Helper launch probe",
+                                                    "content": "A private socket for the offline seat proof.",
+                                                    "ap_id": "auto"})
+    # Capture returns the assigned AP-ID in its record. The worker then uses the same CLI as the original.
+    handle = re.search(r"\[ap:[A-Z0-9]{6}\]", json.dumps(child, ensure_ascii=False))
+    if handle is None:
+        return {"measurement_archives_exact": exports_ok == 2, "helper_launch_and_parent_match": False}
+    argv = ["bash", f"{LIVE_REPO}/scripts/oc_seat.sh", "quick", "--agent", "quick-ds41go-flash",
+            "--socket", handle[0], "--parent-seat", sid, "--no-wait"]
+    proc = in_box(run, f"export OPENCODE_SESSION_ID={sid}; " + shlex.join(argv), timeout=120)
+    write_json(run.out / "script-proof-helper.json", {"stdout": proc.stdout, "stderr": proc.stderr,
+                                                       "status": proc.returncode})
+    match = re.search(r"QUICK HELPER (ses_\w+)", proc.stdout)
+    helper, opened = {}, {}
+    if match:
+        child_id = match[1]
+        session = api.get(f"/api/session/{child_id}", timeout=15)
+        helper = session.get("data", session)
+        messages = api.messages(child_id)
+        opened = messages[0] if messages else {}
+        api.call("POST", f"/api/session/{child_id}/interrupt", timeout=15)
+    metadata = helper.get("metadata") or {}
+    return {"measurement_archives_exact": exports_ok == 2, "helper_probe": "offline launch",
+            "helper_launch_and_parent_match": proc.returncode == 0 and metadata.get("parent_seat") == sid
+            and metadata.get("program") == PROGRAM and metadata.get("socket") == handle[0]
+            and (helper.get("model") or {}).get("providerID") == "opencode-go"
+            and "QUICK HELPER" in opened.get("text", "") and handle[0] in opened.get("text", "")}
+
+
+def script_proof(run, api, sid: str, in_box) -> dict:
+    """Prove both question forms and the box-local inputs using the cut's launchers without calling a model."""
     launch = read_json(run.kit / "launch.json")
     question, original_stdout = steer_witness(launch["first_steer_receipt"])
     calls = []
@@ -83,6 +148,12 @@ def script_proof(run, sid: str, in_box) -> dict:
     target = shlex.quote(PROGRAM)
     try:
         native_owner.arm_addition()
+        addition_keeps_session_open = native_owner.has_pending_delivery()
+        dry = in_box(run, prefix + f"steer {target} --asks --dry-run --file - <<'QUESTION'\n"
+                     "Is a dry run a send?\nQUESTION", timeout=60)
+        report = in_box(run, prefix + f"steer {target} --asks --file - <<'MESSAGE'\n"
+                        "Progress: I have checked the recordings.\nMESSAGE", timeout=60)
+        no_question_no_reply = native_owner.questions == 0 and len(pending) == 1
         native = in_box(run, prefix + f"steer {target} --asks --file - --deliver-wait 10 <<'QUESTION'\n"
                         + question + "\nQUESTION", timeout=60)
         later = in_box(run, f"printf '%s' 'Please confirm the later decision.' >/tmp/question.txt; "
@@ -93,6 +164,9 @@ def script_proof(run, sid: str, in_box) -> dict:
     finally:
         native_owner.close()
     native_flags = {
+        "no_question_no_reply": no_question_no_reply and dry.returncode == 0 and report.returncode == 0
+        and "DRY RUN — nothing sent, nothing written." in dry.stdout,
+        "pending_deliveries_gate_idle": addition_keeps_session_open and not native_owner.has_pending_delivery(),
         "steer_receipt_exact_except_new_worker_id": native.returncode == 0 and not native.stderr and
         native.stdout.replace(sid, WORKER_SID) == original_stdout,
         "timers_equal_recorded_lags": [round(p[0] * 1000) for p in pending] ==
@@ -106,10 +180,17 @@ def script_proof(run, sid: str, in_box) -> dict:
     }
 
     asks = ScriptedConductor(Wire(), sid, "B", launch, run.out)
+    later_native = []
+    asks.schedule = lambda delay, fn, *args: later_native.append((delay, fn, args))
     asks.listen()
     try:
         note = in_box(run, prefix + f"ask {target} --max 540 --when-idle 300 <<'QUESTION'\n"
                       "May I add a regression test?\nQUESTION", timeout=80)
+        file_steer = in_box(run, "mkfifo /tmp/probe-stdin; exec 3<>/tmp/probe-stdin; "
+                            "printf '%s' 'Could you confirm the next step?' >/tmp/question.txt; "
+                            + prefix + f"steer {target} --asks --file /tmp/question.txt <&3", timeout=60)
+        for _, fn, args in later_native:
+            fn(*args)
     finally:
         asks.close()
 
@@ -135,10 +216,16 @@ def script_proof(run, sid: str, in_box) -> dict:
         node_note = state.get(footer[3], {}).get("note", "")
     flags = {**native_flags, "first_terminal_ask_actual_cut_stdout": ask_shape,
              "qa_has_question_and_exact_answer": "\nMay I add a regression test?\n" in node_note and
-             node_note.rstrip("\n").endswith(answer)}
+             node_note.rstrip("\n").endswith(answer),
+             "later_steer_file_with_open_stdin": file_steer.returncode == 0 and not file_steer.stderr
+             and "Could you confirm the next step?" in file_steer.stdout
+             and len(later_native) == 1 and later_native[0][2] == (LATER_ANSWER, 2)
+             and len(calls) == 3 and LATER_ANSWER in calls[-1][2]["text"]}
+    local_inputs = _local_inputs_proof(run, api, sid, in_box)
+    flags.update({k: v for k, v in local_inputs.items() if isinstance(v, bool)})
     result = {"checks": flags, "original_steer_stdout_bytes": len(original_stdout.encode()),
-              "native_probe_status": native.returncode, "ask_probe_status": note.returncode,
-              "later_probe_status": later.returncode}
+               "native_probe_status": native.returncode, "ask_probe_status": note.returncode,
+               "later_probe_status": later.returncode, "helper_probe": local_inputs.get("helper_probe")}
     for name, proc in (("script-proof-steer", native), ("script-proof-ask", note), ("script-proof-later", later)):
         write_json(run.out / f"{name}.json", {"stdout": proc.stdout, "stderr": proc.stderr, "status": proc.returncode})
     write_json(run.out / "script-proof.json", result)

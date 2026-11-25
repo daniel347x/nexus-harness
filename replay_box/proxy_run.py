@@ -1,7 +1,7 @@
 """Run the box's private payload proxy (the kit's copy of proxy/oc_payload_proxy.py at bc8638d9), unchanged, on the
 box's own 127.0.0.1:4097, recording every OpenAI /v1/responses body exactly as OpenCode sent it (before the proxy's
-own transform) into --capture/NNNN.json. With --capture-only nothing goes upstream (the openai route points at a
-closed port), so a first request can be recorded without a model call: the first-request diff across arms. With
+own transform) into --capture/NNNN.json. With --capture-only the OpenAI route points at a closed port or a local
+fixture, so the first-request diff needs no model call. Option 3 proof runs also close the other provider routes. With
 --bearer-file, every api.openai.com request carries the box grant's current token (replay_box/login.py).
 Option 3 may substitute its static Go key or play the original opening tool call in offline capture mode.
 """
@@ -20,13 +20,14 @@ def main(argv=None) -> int:
     ap.add_argument("--proxy-dir", required=True)
     ap.add_argument("--capture", required=True)
     ap.add_argument("--capture-only", action="store_true")
+    ap.add_argument("--all-offline", action="store_true", help="close the other routes during an Option 3 proof")
     ap.add_argument("--port", default="4097")
     ap.add_argument("--bearer-file", help="the refresher's current token, sent on every api.openai.com request")
     ap.add_argument("--go-key-file", help="Option 3's static key, used only for OpenCode Go")
     ap.add_argument("--opening-fixture", help="Option 3's archived first tool call, only for capture without upstream")
     a, rest = ap.parse_known_args(argv)
-    if a.opening_fixture and not a.capture_only:
-        ap.error("--opening-fixture requires --capture-only")
+    if (a.opening_fixture or a.all_offline) and not a.capture_only:
+        ap.error("--opening-fixture and --all-offline require --capture-only")
     spec = importlib.util.spec_from_file_location("oc_payload_proxy", Path(a.proxy_dir) / "oc_payload_proxy.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules["oc_payload_proxy"] = mod
@@ -51,7 +52,7 @@ def main(argv=None) -> int:
         name, origin, up_path = original_route(path)
         if name == "openai":
             return name, f"http://127.0.0.1:{fixture.server_port if fixture else 9}", up_path
-        if fixture:
+        if a.all_offline or fixture:
             return name, "http://127.0.0.1:9", up_path
         return name, origin, up_path
 

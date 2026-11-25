@@ -56,10 +56,10 @@ def asks_a_question(text: str) -> bool:
 #   id=option3_conductor@ScriptedConductor,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Delivers the archived addition once at its launch-relative time and shares one answer sequence across native steers and terminal asks inside the box.,
+#   comment=Owns the scheduled archived addition and one sequence of answers across native steers and terminal asks; pending deliveries keep the worker session open.,
 # ]
 class ScriptedConductor:
-    """One run-local Conductor: shell asks and native steers share one locked answer sequence."""
+    """One run-local Conductor: the timed addition and both question routes share one delivery owner."""
 
     def __init__(self, api, sid: str, arm: str, launch: dict, out):
         self.api, self.sid, self.arm, self.launch, self.out = api, sid, arm, launch, out
@@ -68,6 +68,7 @@ class ScriptedConductor:
         self.questions = 0
         self.timers = []
         self.failure = None
+        self.addition_pending = False
         self.worker_replies_pending = 0
         self.started = time.monotonic()
         self.http = None
@@ -92,13 +93,20 @@ class ScriptedConductor:
 
     def arm_addition(self) -> None:
         self.started = time.monotonic()
+        self.addition_pending = True
         self.schedule(self.launch["addition_after_ms"] / 1000, self.addition)
+
+    def has_pending_delivery(self) -> bool:
+        with self.lock:
+            return self.addition_pending or self.worker_replies_pending > 0
 
     def addition(self) -> None:
         (self.out / "addition-ready").touch()
         m = self.launch["addition"]
         result = native_send(self.api, self.sid, m, delivery="steer")
         self.event("addition", original=m["id"], delivered=result.get("id"))
+        with self.lock:
+            self.addition_pending = False
 
     def reply(self, text: str, sequence: int) -> None:
         try:
