@@ -4,7 +4,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const conversation=fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');
+const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');})();
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
@@ -56,7 +56,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
   const elements=new Map(),requests=[],messages=[],timers=new Map(),observers=[];let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.listeners=new Map();this.scrollTop=0;this.clientHeight=100;this.clientWidth=800;this.clientTop=0;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
-      const classes=new Set();this.classes=classes;this.classList={add:k=>classes.add(k),contains:k=>classes.has(k),toggle:(k,v)=>{if(v===undefined)v=!classes.has(k);v?classes.add(k):classes.delete(k);}};}
+      const classes=new Set();this.classes=classes;this.classList={add:k=>classes.add(k),remove:k=>classes.delete(k),contains:k=>classes.has(k),toggle:(k,v)=>{if(v===undefined)v=!classes.has(k);v?classes.add(k):classes.delete(k);}};}
     set className(v){this.classes.clear();for(const k of String(v).split(/\s+/).filter(Boolean))this.classes.add(k);}get className(){return [...this.classes].join(' ');}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
     append(...nodes){for(const n of nodes){if(n.tag==='fragment'){this.append(...[...n.children]);continue;}n.remove();n.parentNode=this;this.children.push(n);}}
@@ -191,7 +191,7 @@ test('address carries only OpenCode keys: tail {id}, delta {id,fileEpoch,cursor}
   await f.api.loadOlder();await f.flush();
   const position=ocReads(f).find(q=>q.fromSeq!==undefined);assert.deepEqual(Object.keys(position).sort(),['fileEpoch','fromSeq','id']);assert.equal(position.fromSeq,'100');
   const before=ocReads(f).length;await f.api.toFirst();await f.flush();
-  assert.deepEqual(ocReads(f).slice(before)[0],{id:SID,fromSeq:'0'},'First reads position 0 (a fresh read: no stale epoch)');
+  assert.deepEqual(ocReads(f).slice(before)[0],{id:SID,fromSeq:'0',fileEpoch:EPOCH},'First reads position 0 on the same epoch');
   assert.equal(resident(f)[0].seq,0);assert.equal(f.api.atStart(),true);assert.equal(f.api.state.follow,false,'First holds still at the top');
   assert.equal(roleText(resident(f)[0]),'You','it lands on the first prompt');
   for(const q of ocReads(f))for(const key of Object.keys(q))assert.ok(['id','fileEpoch','cursor','fromSeq'].includes(key),'no Claude key '+key);
@@ -247,19 +247,21 @@ test('First ownership: a cold First supersedes the remembered tail before a pend
   assert.equal(resident(f)[0],first);assert.equal(ocReads(f).at(-1).fromSeq,'0');
 });
 
-test('First ownership: reset discards the old anchor and own-scroll token while the first page is still pending',async()=>{
+test('First ownership: a held bridge keeps its old rows and reading place until landing',async()=>{
   const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,limits:{},observeReading:true});
   await f.api.openOpenCode(SID);await f.flush();f.resize();
-  f.api.state.readingOwnTop=1234;
+  const viewport=f.el('history-viewport'),top=viewport.scrollTop,before=resident(f);
   const handle=srv.handle;let release;
-  srv.handle=(url,body)=>url.includes('fromSeq=0')?new Promise(resolve=>{release=()=>resolve(handle(url,body));}):handle(url,body);
-  const pending=f.api.fromStart();
+  srv.handle=(url,body)=>url.includes('fromSeq=100')?new Promise(resolve=>{release=()=>resolve(handle(url,body));}):handle(url,body);
+  const pending=f.api.toFirst();
   try{
-    assert.equal(f.api.state.reading,null,'reset invalidates the old reading point before awaiting IO');
-    assert.equal(f.api.state.readingOwnTop,null,'an old restore write cannot own a new window scroll');
-  }finally{release();await pending;}
-  const viewport=f.el('history-viewport');viewport.clientWidth=720;f.resize();
-  assert.equal(viewport.scrollTop,0,'the new first page owns the top before First chooses its prompt');
+    assert.ok(release,'First reads the adjacent earlier page');
+    assert.equal(f.api.state.reading.end,true);
+    assert.equal(viewport.scrollTop,top);
+    assert.deepEqual(resident(f),before);
+  }finally{release?.();await pending;}
+  const landing=viewport.scrollTop;viewport.clientWidth=720;f.resize();
+  assert.equal(viewport.scrollTop,landing,'the pending resize keeps the new reading place');
   assert.equal(f.api.state.follow,false);assert.equal(resident(f)[0].seq,0);
 });
 
@@ -270,13 +272,53 @@ test('First ownership: in-place First and queued next/previous moves replace a p
   f.api.setFollow(false,{byScroll:true});viewport.scrollTop=4000;f.resize();
   assert.ok(f.api.state.reading.holds.length,'a paused row is remembered');
   const users=before.filter(row=>row.node.classList.contains('turn-user')),moves=[];
-  const move=task=>f.api.navigate(async()=>{viewport.clientWidth-=10;await task();f.resize();viewport.dispatchEvent({type:'scroll'});moves.push(f.api.state.lastJump.key);});
-  await Promise.all([move(f.api.toFirst),move(()=>f.api.jumpLoading('turn-user',1)),move(()=>f.api.jumpLoading('turn-user',1)),move(()=>f.api.jumpLoading('turn-user',-1))]);
+  const move=task=>f.api.navigate(async intent=>{viewport.clientWidth-=10;await task(intent);f.resize();viewport.dispatchEvent({type:'scroll'});moves.push(f.api.state.lastJump.key);});
+  await Promise.all([move(f.api.toFirst),move(intent=>f.api.jumpLoading('turn-user',1,intent)),move(intent=>f.api.jumpLoading('turn-user',1,intent)),move(intent=>f.api.jumpLoading('turn-user',-1,intent))]);
   assert.deepEqual(moves,[users[0].key,users[1].key,users[2].key,users[1].key],'each queued click owns its landing, in order');
   assert.equal(viewport.scrollTop,before.indexOf(users[1])*100-6,'the last move, not the older resize anchor, wins');
   assert.equal(ocReads(f).length,reads,'First with row 0 loaded and these moves read nothing');
   assert.deepEqual(resident(f),before,'every loaded row object and mounted node is retained');
   assert.equal(f.api.state.follow,false);assert.equal(f.api.state.navPending,0);
+});
+
+test('U21 CV-07: hold a read-required jump in A, choose B, then release A at B’s numeric position',async()=>{
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(315)},[CHILD]:{...fixturePage(),rows:rows(60)}});
+  const f=fixture({oc:srv,limits:{}});
+  await f.api.openOpenCode(SID);
+  const handle=srv.handle;
+  let release;
+  srv.handle=(url,body)=>url.includes('id='+SID) && url.includes('fromSeq=') ?
+    new Promise(resolve=>{release=()=>resolve(handle(url,body));}) : handle(url,body);
+  const turn={session:{descriptor:{identity:'opencode:'+SID,backend:'opencode',id:SID}},seq:31,uuid:'r31',readOnly:true};
+  const pending=f.api.showTurn(turn);
+  await f.flush();
+  assert.ok(release,'the turn was outside the resident run');
+  await f.api.openOpenCode(CHILD);
+  const viewport=f.el('history-viewport'),top=viewport.scrollTop,nodes=resident(f).map(row=>row.node);
+  release();
+  assert.equal(await pending,false);
+  assert.equal(f.api.state.follow,true);
+  assert.equal(viewport.scrollTop,top);
+  assert.deepEqual(resident(f).map(row=>row.node),nodes);
+  assert.ok(nodes.every(node=>!node.classList.contains('reveal-flash')));
+});
+
+test('U21 Find the writer opens an exact read-only tool, then a resident Show reads and writes nothing',async()=>{
+  const data=rows(330), event=data.find(row=>row.seq>=24 && row.seq<=50 && row.calls.length);
+  const key='opencode:ses_writer0001:call:writer';
+  event.calls[0].star={key};
+  const srv=ocServer({[SID]:{...fixturePage(),rows:data}}),f=fixture({oc:srv,limits:{}});
+  const turn={session:{kind:'viewer',title:'Writer',descriptor:{identity:'opencode:'+SID,backend:'opencode',id:SID}},
+    seq:event.seq,key,call:event.calls[0].id,kind:'tool',readOnly:true};
+  assert.equal(await f.api.showTurn(turn),true);
+  const found=resident(f).find(row=>row.seq===event.seq);
+  assert.ok(found.calls[0].node.classList.contains('reveal-flash'));
+  assert.deepEqual(resident(f).map(row=>row.seq),Array.from({length:330},(_,i)=>i));
+  assert.equal(f.api.state.viewOnly,'opencode:'+SID);
+  const reads=ocReads(f).length;
+  assert.equal(await f.api.showTurn(turn),true);
+  assert.equal(ocReads(f).length,reads);
+  assert.equal(f.requests.filter(([url,method])=>method==='POST' && url.startsWith('/api/marks/')).length,0);
 });
 
 test('an empty session has a delta cursor and grows by the poll; following stays pinned',async()=>{

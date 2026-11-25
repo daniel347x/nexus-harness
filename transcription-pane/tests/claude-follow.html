@@ -9,14 +9,14 @@
 (async()=>{
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
     const [html, conversationReader, conversation, viewer, css, md, seenLatest, marks]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'message-markdown.js', 'seen-latest.js', 'marks.js'].map(read));
     const js=conversation+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const [marked,purify]=await Promise.all(['vendor/marked.umd.js','vendor/purify.min.js'].map(read));
     const mock=`
-      window.fixture={errors:[],events:{},epoch:{},generation:{},context:{},reads:{},readPosts:[],readRevision:0};
+      window.fixture={errors:[],events:{},epoch:{},generation:{},context:{},reads:{},readPosts:[],readRevision:0,eventReads:[]};
       addEventListener('error',e=>fixture.errors.push(e.message));
       const envelope=x=>({schemaVersion:1,backend:'claude',...x});
       const host=(n,uuid)=>({sessionRef:'s'+n,uuid,title:'Manager-Session-'+n,sessionLabel:'Manager-Session-'+n,cwd:'/work',source:'host',role:'Manager',
@@ -39,6 +39,8 @@
         else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:fixture.sessions,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]),ref=q.get('sessionRef'),scope=q.get('scopeRef');
+          fixture.eventReads.push(url);
+          if(fixture.failEarlier && q.has('fromSeq'))return new Response(JSON.stringify(envelope({status:'unavailable',error:'fixture Earlier failed'})),{status:502});
           data=envelope({sessionRef:ref,scopeRef:scope,fileEpoch:fixture.epoch[ref],leafRef:'leaf',targetRef:'target-'+ref,events:fixture.events[ref].slice(-90),
             branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta',
             ...(fixture.context[ref]?{contextReadout:fixture.context[ref]}:{})});}
@@ -79,6 +81,16 @@
     await open(0);
     const ref=()=>api.state.session.sessionRef;
     check('new session: lands Following on the last pixel of a conversation taller than the view',following()&&el('history-viewport').scrollHeight>el('history-viewport').clientHeight*2&&gap()<=1);
+    {
+      api.setFollow(false,{byScroll:true});
+      el('history-viewport').scrollTop=100;
+      w.fixture.failEarlier=true;await api.loadOlder();w.fixture.failEarlier=false;
+      const before=w.fixture.eventReads.length,writes=w.fixture.readPosts.length;
+      const wasUnavailable=/fixture Earlier failed/.test(el('history-status').textContent);
+      await api.latest();
+      check('desktop U21: after Earlier fails, resident Latest uses no history read and changes no mark',
+        wasUnavailable&&w.fixture.eventReads.length===before&&w.fixture.readPosts.length===writes&&following()&&gap()<=1);
+    }
     await grow(ref());
     check('new session: a new turn arriving by the poll stays pinned',following()&&gap()<=1&&el('history-events').textContent.includes('Turn 100'));
     // A turn growing in place (streaming text replaced under the same record).
