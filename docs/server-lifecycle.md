@@ -320,7 +320,8 @@ restart without the caller's **session identity** (`scripts/service_env.py`, `SE
 session's `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`, messaging socket and token, the Claude host's
 `CC_CONTEXT_*` binding and `AI_AGENT`, and an OpenCode session's `OPENCODE_SESSION_ID`. Everything else is kept:
 credentials, `PATH`, `HOME`, `XDG_*`, proxy settings. One line names what was dropped, only when something was.
-`start_after_reboot.sh` starts the service and the proxy through the same helper. Nothing needs stripping by hand.
+`start_after_reboot.sh` starts the service and the proxy through the same helper. The upgrade smoke probe can also
+start a missing service, so it uses the same host placement and identity cleanup as reboot. Nothing needs stripping by hand.
 
 ## Claude host: a different warm boundary
 

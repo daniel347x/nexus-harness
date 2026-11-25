@@ -77,4 +77,6 @@ def test_the_boot_and_upgrade_scripts_start_the_service_and_proxy_through_it():
     assert 'CLEAN=(python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py")' in boot
     assert '"${CLEAN[@]}" "$OPENCODE_BIN" service start' in boot
     assert '"${CLEAN[@]}" bash "$HERE/../proxy/oc_payload_proxy.sh" start' in boot
-    assert 'python3 "$REPO/scripts/service_env.py" "$BIN" api get /api/info' in (HERE / 'oc_upgrade.sh').read_text()
+    upgrade = (HERE / 'oc_upgrade.sh').read_text().replace(' \\\n    ', ' ')
+    assert ('python3 "$REPO/scripts/memory_cap_host.py" '
+            'python3 "$REPO/scripts/service_env.py" "$BIN" api get /api/info') in upgrade
