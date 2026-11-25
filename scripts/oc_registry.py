@@ -1,4 +1,4 @@
-"""One Conductor registry: live root rows and an untagged writable archive fixture.
+"""One Conductor registry: live root rows and an untagged writable archive fixture, written in parts.
 
 Use ``oc.sh registry read|compact|close|register|activate|state PROGRAM``. ``state`` writes the root's
 program_interface.state pointer to its one ConductorState (MasterSpec §9.2; --apply). Closed rows are copied
@@ -6,6 +6,11 @@ and read back before their exact source spans are removed. Repeating an interrup
 move adopts the existing fixture and converges without duplicating a row. Readers
 merge by number, with a still-present root row winning during that copy/delete seam.
 The source note strings are never hydrated or reformatted by a reader.
+
+The archive is a sequence of parts (MasterSpec §9.1, A-10). The root's ``sessions_archive`` names the open part.
+A part that a write would take past PART_BYTES is closed: the next part is created naming every earlier part,
+the root's pointer moves to it, and the closed part is frozen and never written again. Every reader follows the
+parts in order and reads exactly what one archive would hold.
 """
 from __future__ import annotations
 
@@ -16,6 +21,7 @@ import copy
 import json
 from pathlib import Path
 import re
+import sys
 import textwrap
 import threading
 
@@ -26,6 +32,10 @@ ARCHIVE_KEY = "conductor_sessions_archive"
 ARCHIVE_TITLE = "🗃️ Conductor sessions archive"
 POINTER = "sessions_archive"
 VERSION = "sessions_archive_version"
+# §9.1: a part closes when a write would take it past this size, the spec's page-turn size (turn_page_kib, 64).
+PART_BYTES = 64 * 1024
+PART = "part"  # a later part's place in the archive (2, 3, …); the first part, schema 1, carries none
+EARLIER = "earlier"  # a later part's earlier parts, oldest first: written once, when the part is created
 STATE = "state"  # program_interface.state: the program's one ConductorState (MasterSpec §9.2)
 STATE_TITLE = re.compile(r"^\W*ConductorState(?:\s*·|\s*$)")  # `⚙️ ConductorState · …`; the emoji is optional
 _cache = {}
@@ -46,7 +56,11 @@ def live_registry(note):
     return interface, [row for row in interface.get("sessions") or [] if isinstance(row, dict)]
 
 
-def archive_rows(note):
+def archive_record(note):
+    """One archive part → {'part', 'earlier', 'sessions', 'program'}; a part that does not parse raises (§9.1).
+
+    Schema 1 is a first part (every archive written before §9.1 is one); schema 2 is a later part, which names its
+    place (`part: N`) and every earlier part, oldest first (`earlier`), as they were when it was created."""
     from oc_view import extract_yaml_block
     try:
         block = yaml.safe_load(note or "")
@@ -55,12 +69,25 @@ def archive_rows(note):
     if not isinstance(block, dict) or ARCHIVE_KEY not in block:
         block = extract_yaml_block(note or "", ARCHIVE_KEY)
     value = (block or {}).get(ARCHIVE_KEY)
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
-        raise RegistryError("The Conductor sessions archive has no readable version 1 record")
+    if not isinstance(value, dict) or value.get("schema_version") not in (1, 2):
+        raise RegistryError("The Conductor sessions archive has no readable version 1 or 2 record")
     rows = value.get("sessions") or []
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise RegistryError("The Conductor sessions archive has an unreadable sessions list")
-    return rows
+    place, earlier = value.get(PART, 1), value.get(EARLIER) or []
+    if value["schema_version"] == 1:
+        valid = place == 1 and not earlier
+    else:
+        valid = (type(place) is int and place >= 2 and isinstance(earlier, list) and len(earlier) == place - 1
+                 and all(isinstance(handle, str) and handle for handle in earlier))
+    if not valid:
+        raise RegistryError("The Conductor sessions archive part names its place or its earlier parts unreadably")
+    return {"part": place, "earlier": list(earlier), "sessions": rows, "program": value.get("program")}
+
+
+def archive_rows(note):
+    """One part's own rows, in note order: a whole archive's rows only when it was never split (§9.1)."""
+    return archive_record(note)["sessions"]
 
 
 def _numbers(rows):
@@ -70,13 +97,64 @@ def _numbers(rows):
     return numbers
 
 
+def _identity(row):
+    """A row without its lifecycle fields: what no later copy of the same session may change."""
+    return {key: value for key, value in row.items() if key not in ("state", "report")}
+
+
+# @beacon[
+#   id=oc-registry@history_rows,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=§9.1's one reading of the archive's parts: every part's rows in chain order as one numeric history, exactly as one archive. Each part must stand at its place and name exactly the parts before it, and every part the open part names must be given; a session copied again into a later part (closed again after its part was closed) takes that later copy, which may differ only in state and report. Anything else is a RegistryError naming the parts, never a shorter registry (A-3).,
+# ]
+def history_rows(notes, handles=None):
+    """[row, …] by number across `notes`: every part of one archive in chain order, the open part last (§9.1).
+
+    `handles`, in the same order, only names the parts in errors; without them the open part's own list does."""
+    notes = list(notes)
+    if not notes:
+        return []
+    names = list(handles) if handles is not None else []
+
+    def parse(index):
+        try:
+            return archive_record(notes[index])
+        except RegistryError as error:
+            where = names[index] if index < len(names) else f"part {index + 1}"
+            raise RegistryError(f"Cannot read registry history at {where}: {error}") from error
+
+    last = parse(len(notes) - 1)
+    chain = last["earlier"]
+    names = names or [*chain, "the open part"]
+    if len(chain) != len(notes) - 1:
+        raise RegistryError(f"The Conductor sessions archive has {len(chain) + 1} parts and {len(notes)} were read: "
+                            "every part is read (§9.1)")
+    by_number, where = {}, {}
+    for index, record in enumerate([*map(parse, range(len(notes) - 1)), last]):
+        if record["part"] != index + 1 or record["earlier"] != chain[:index]:
+            raise RegistryError(f"Registry archive part {names[index]} does not stand at place {index + 1} of its chain")
+        _numbers(record["sessions"])
+        for row in record["sessions"]:
+            number = int(row["number"])
+            if number in by_number and _identity(by_number[number]) != _identity(row):
+                raise RegistryError(f"Session -{number:03d} differs between registry archive parts "
+                                    f"{names[where[number]]} and {names[index]}")
+            by_number[number], where[number] = row, index
+    return [by_number[number] for number in sorted(by_number)]
+
+
 def merged_registry(note, archive_note=None):
-    """Pure full-registry projection. Root duplicates win until the move finishes."""
+    """Pure full-registry projection. Root duplicates win until the move finishes.
+
+    `archive_note` is the archive: one note (an archive never split) or every part's note in chain order, the open
+    part last (§9.1). An open part that names parts it was not given is an error, never a partial registry."""
     interface, live = live_registry(note)
     if interface is None:
         return None, []
-    history = archive_rows(archive_note) if archive_note is not None else []
-    return merge_rows(interface, history)
+    if archive_note is None:
+        return merge_rows(interface, [])
+    return merge_rows(interface, history_rows([archive_note] if isinstance(archive_note, str) else archive_note))
 
 
 def merge_rows(interface, history):
@@ -91,22 +169,72 @@ def merge_rows(interface, history):
 
 
 def registry_in_inventory(interface, rows):
-    """Resolve history from an already-read complete subtree, without more I/O."""
+    """Resolve history from an already-read complete subtree, without more I/O.
+
+    Every archive part comes from the inventory. A part it does not hold (one a cut has already taken out of the
+    program, §9.1) comes from the parts this process read for the same root revision (read_registry's cache); a
+    part found in neither is a RegistryError naming it, never a shorter registry (A-3)."""
     key = _key(interface or {})
     if not key:
         return interface
-    return merge_rows(interface, archive_rows(archive_from_inventory(interface, rows)))[0]
-
-
-def archive_from_inventory(interface, rows):
-    """Exact handle resolution of the archive note in a complete row inventory."""
-    key = _key(interface or {})
     from oc_archive_inventory import HandleIndex
     index = HandleIndex(rows)
-    candidates = index.candidates(key[0])
-    if len(candidates) != 1:
-        raise RegistryError(f"Registry archive {key[0]} is not uniquely present in the complete inventory")
-    return index.rows[next(iter(candidates))].get("note") or ""
+    with _cache_lock:
+        known = dict(_cache.get(key) or ())
+
+    def note_of(handle):
+        note = _inventory_note(index, handle)
+        note = known.get(handle) if note is None else note
+        if note is None:
+            raise RegistryError(f"Registry archive {handle} is not uniquely present in the complete inventory")
+        return note
+
+    open_note = note_of(key[0])
+    chain = _chain(key[0], open_note)
+    return merge_rows(interface, history_rows([*map(note_of, chain[:-1]), open_note], chain))[0]
+
+
+def _inventory_note(index, handle):
+    """The note of `handle` in a complete row inventory when exactly one row is it, else None."""
+    found = index.candidates(handle) if index is not None else []
+    return (index.rows[found[0]].get("note") or "") if len(found) == 1 else None
+
+
+def _chain(pointer, note):
+    """[every earlier part…, pointer]: the parts the open part names, oldest first (§9.1)."""
+    try:
+        return [*archive_record(note)["earlier"], str(pointer)]
+    except RegistryError as error:
+        raise RegistryError(f"Cannot read registry history at {pointer}: {error}") from error
+
+
+# @beacon[
+#   id=oc-registry@archive_parts,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=Reads every part of a program's Conductor sessions archive (§9.1) from the root's pointer: the open part, then each earlier part it names, oldest first. Each part comes from the caller's complete inventory when it holds it exactly, else from this process's cache for the root revision, else by handle (a part a cut has taken out of Workflowy is answered read-only by the daemon). The parts are checked as one chain; a part it cannot read is a RegistryError naming it, never an empty part (A-3).,
+# ]
+async def archive_parts(wf, pointer, *, inventory=None, cached=None):
+    """[(handle, note)] of every part, oldest first, ending with the open part `pointer` names."""
+    from oc_archive_inventory import HandleIndex
+    index = HandleIndex(inventory) if inventory is not None else None
+    known = dict(cached or ())
+
+    async def note_of(handle):
+        note = _inventory_note(index, handle)
+        note = known.get(handle) if note is None else note
+        if note is None:
+            try:
+                _, note = await wf.read_note(handle)
+            except Exception as error:
+                raise RegistryError(f"Cannot read registry history at {handle}: {error}") from error
+        return note
+
+    open_note = await note_of(str(pointer))
+    chain = _chain(pointer, open_note)
+    parts = [*[(handle, await note_of(handle)) for handle in chain[:-1]], (chain[-1], open_note)]
+    history_rows([note for _, note in parts], chain)  # one chain, every part readable, or a named problem
+    return parts
 
 
 def _key(interface):
@@ -258,37 +386,26 @@ async def write_state_pointer(wf, program):
 #   id=oc-registry@read_registry,
 #   slice_labels=opc-basic,opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=The shared full or live-only Conductor registry reader; resolves exact inventory handles before archive I/O, loads history only on demand, caches by root-published revision, preserves numeric order and root-authoritative copies, and reports unavailable history rather than returning a partial registry.,
+#   comment=The shared full or live-only Conductor registry reader; follows every archive part in order (§9.1, archive_parts), resolving exact inventory handles before archive I/O, loads history only on demand, caches every part by root-published revision, preserves numeric order and root-authoritative copies, and reports unavailable history (any part) rather than returning a partial registry.,
 # ]
 async def read_registry(wf, note, *, history=True, cache=True, inventory=None):
-    """Full or live-only registry, using a supplied inventory before any archive I/O."""
+    """Full or live-only registry, using a supplied inventory before any archive I/O, across every part (§9.1)."""
     interface, rows = live_registry(note)
     key = _key(interface or {}) if history else None
     if not key:
         return interface, rows
-    saved = None
-    if inventory is not None:
-        try:
-            saved = archive_from_inventory(interface, inventory)
-        except RegistryError:
-            pass
-    if saved is None:
+    cached = None
+    if cache:
         with _cache_lock:
-            saved = _cache.get(key) if cache else None
-    if saved is None:
-        try:
-            _, saved = await wf.read_note(key[0])
-            archive_rows(saved)
-        except Exception as error:
-            raise RegistryError(f"Cannot read registry history at {key[0]}: {error}") from error
-    archive_rows(saved)
+            cached = _cache.get(key)
+    parts = await archive_parts(wf, key[0], inventory=inventory, cached=cached)
     if cache:
         with _cache_lock:
             for old in list(_cache):
                 if old[0] == key[0]:
                     del _cache[old]
-            _cache[key] = saved
-    return merged_registry(note, saved)
+            _cache[key] = tuple(parts)
+    return merged_registry(note, [part for _, part in parts])
 
 
 def registry_from_note(note, *, history=True):
@@ -306,7 +423,7 @@ def registry_from_note(note, *, history=True):
     with _cache_lock:
         saved = _cache.get(key)
     if saved is not None:
-        return merged_registry(note, saved)
+        return merged_registry(note, [part for _, part in saved])
 
     async def read():
         from oc_common import WorkflowyHTTP
@@ -442,15 +559,13 @@ def _pointer_edit(note, handle, version):
 
 
 async def _archive(wf, program, note):
-    """Adopt a linked fixture, including a fixture left unlinked by an interrupted create."""
+    """The archive's parts, the open part last → (parts, note): every part of a linked archive (§9.1), or the first
+    part adopted (a fixture left unlinked by an interrupted create) or created, then linked."""
     from oc_common import note_json
     interface, _ = live_registry(note)
     key = _key(interface or {})
     if key:
-        handle = key[0]
-        _, archive = await wf.read_note(handle)
-        archive_rows(archive)
-        return handle, archive, note
+        return await archive_parts(wf, key[0]), note
     found = []
     for child in await wf.children(program):
         if ARCHIVE_TITLE in child.get("name", ""):
@@ -480,52 +595,137 @@ async def _archive(wf, program, note):
         archive = saved
     old, new = _pointer_edit(note, handle, 0)
     await _edit(wf, program, old, new)
-    return handle, archive, note.replace(old, new, 1)
+    return [(handle, archive)], note.replace(old, new, 1)
 
 
-async def _publish_rows(wf, handle, archive, records):
-    """Write closed rows in row-boundary chunks, then verify the complete ordered set."""
-    old, indent, existing = sessions_block(archive, archive=True)
-    have = {int(row["number"]): (row, raw) for row, raw in existing}
+def _bytes(text):
+    return len(text.encode("utf-8"))
+
+
+def _latest(parts):
+    """{number: (row, raw text, place)}: each session's newest copy across the parts (a later part supersedes)."""
+    out = {}
+    for place, (_, text) in enumerate(parts):
+        for row, raw in sessions_block(text, archive=True)[2]:
+            out[int(row["number"])] = (row, raw, place)
+    return out
+
+
+# @beacon[
+#   id=oc-registry@close_part,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=§9.1: closes the open part of a program's Conductor sessions archive and starts the next. The next part names every earlier part (created once with point.capture, or adopted when an interrupted start already made it), the root's pointer moves to it, then the closed part is frozen (mark_quietly, basis write_once, its basis_ref the next part); on a daemon without node.freeze it is closed anyway, with one line saying so. A closed part is never written again.,
+# ]
+async def close_part(wf, program, parts):
+    """→ (parts with the new open part last, {'part', 'next', 'frozen', 'note'}) for the part just closed."""
+    from oc_common import note_json
+    from oc_freeze import mark_quietly
+    closing, earlier, place = str(parts[-1][0]), [str(handle) for handle, _ in parts], len(parts) + 1
+    content = (f"{ARCHIVE_KEY}:\n  schema_version: 2\n  program: {json.dumps(program)}\n  {PART}: {place}\n"
+               f"  {EARLIER}: {json.dumps(earlier)}\n  sessions: []")
+    name = f"{ARCHIVE_TITLE} · part {place}"
+    found = []
+    for child in await wf.children(program):
+        if not re.search(re.escape(name) + r"(?!\d)", child.get("name", "")):
+            continue
+        candidate = child.get("uuid") or child.get("id")
+        _, text = await wf.read_note(candidate)
+        try:
+            record = archive_record(text)
+        except RegistryError:
+            continue
+        if record["part"] == place and record["earlier"] == earlier:
+            found.append((str(candidate), text))  # an interrupted start already created it
+    if len(found) > 1:
+        raise RegistryError(f"More than one part {place} of this program's Conductor sessions archive exists")
+    if found:
+        handle, text = found[0]
+    else:
+        reply = note_json(await wf.call("anchor", "point.capture", {
+            "parent_handle": program, "name": name, "content": content, "ap_id": "auto"}))
+        detail = (reply or {}).get("detail") or {}
+        handle = detail.get("ap_id") or (reply or {}).get("ap_id") or (detail.get("root_node_ids") or [None])[0]
+        if not reply or reply.get("success") is False or not handle:
+            raise RegistryError(f"Registry archive part creation was not acknowledged: {reply}")
+        _, text = await wf.read_note(handle)
+        if text not in (content, "\n" + content):
+            raise RegistryError(f"Registry archive part {handle} did not read back exactly")
+    _, note = await wf.read_note(program)
+    interface, _ = live_registry(note)
+    key = _key(interface or {})
+    if not key or key[0] != closing:
+        raise RegistryError("The registry archive pointer changed; no part was closed")
+    old, new = _pointer_edit(note, handle, int((interface or {}).get(VERSION) or 0) + 1)
+    await _edit(wf, program, old, new)
+    # The pointer has left the part, so nothing writes it again; the freeze makes the daemon refuse any write.
+    _, line = await mark_quietly(wf, "freeze", [closing], basis="write_once", basis_ref=str(handle),
+                                 by="oc.sh registry")
+    if line:
+        print(f"🗃️ registry archive part {closing} is closed, part {place} {handle} is open {line}", file=sys.stderr)
+    return [*parts, (str(handle), text)], {"part": closing, "next": str(handle), "frozen": line is None, "note": line}
+
+
+def _fits(text, addition):
+    return _bytes(text) + 1 + _bytes(addition) <= PART_BYTES
+
+
+async def _publish_rows(wf, program, parts, records):
+    """Write closed rows into the archive's open part in row-boundary chunks, a part at a time (§9.1) → (parts,
+    closed): the parts after the write, the open part last, and one entry per part this write closed.
+
+    A full part (PART_BYTES) is closed before anything is written. A row whose newest copy is in the open part is
+    updated in place; a row new to the archive, or whose copy is in a closed part, goes into the open part in
+    numeric place, and a copy there supersedes the closed one. A row that would take a part holding rows past
+    PART_BYTES closes it and starts the next. Then the complete ordered history is verified."""
+    from oc_common import note_json
+    history, start, closed = _latest(parts), len(parts) - 1, []
+    if _bytes(parts[-1][1]) >= PART_BYTES and sessions_block(parts[-1][1], archive=True)[2]:
+        parts, entry = await close_part(wf, program, parts)
+        closed.append(entry)
+    pending = []
     for row, raw in records:
         number = int(row["number"])
-        if number in have and have[number][0] != row:
-            # A source row may have gained its final report during a failed move.
-            prior = {key: value for key, value in have[number][0].items() if key not in ("state", "report")}
-            current = {key: value for key, value in row.items() if key not in ("state", "report")}
-            if prior != current:
-                raise RegistryError(f"Session -{number:03d} differs between the root and archive; neither row was removed")
-            before = have[number][1]
-            after = _row_text(raw, re.match(r"\s*", before).group())
-            await _edit(wf, handle, before, after)
-            archive = archive.replace(before, after, 1)
-        have[number] = (row, raw)
-    wanted = [have[number] for number in sorted(have)]
-    old, indent, existing = sessions_block(archive, archive=True)
-    existing_numbers = [int(row["number"]) for row, _ in existing]
-    if existing_numbers and existing_numbers != sorted(existing_numbers):
-        raise RegistryError("The archive's rows are not in numeric order")
-    pending = [(row, raw) for row, raw in wanted if int(row["number"]) not in existing_numbers]
-    from oc_common import note_json
+        known = history.get(number)
+        if known and known[0] == row:
+            continue
+        if known and _identity(known[0]) != _identity(row):
+            # A source row may have gained its final report during a failed move; nothing else may differ.
+            raise RegistryError(f"Session -{number:03d} differs between the root and archive; neither row was removed")
+        if known and known[2] == len(parts) - 1:
+            before = known[1]
+            await _edit(wf, parts[-1][0], before, _row_text(raw, re.match(r"\s*", before).group()))
+        else:
+            pending.append((row, raw))
+    pending.sort(key=lambda item: int(item[0]["number"]))
     while pending:
+        handle = parts[-1][0]
         _, current = await wf.read_note(handle)
         old, indent, present = sessions_block(current, archive=True)
-        later = next(((row, raw) for row, raw in present
-                      if int(row["number"]) > int(pending[0][0]["number"])), None)
-        if later:
-            # A delayed close inserts before the next row, without rewriting history.
-            row, raw = pending.pop(0)
-            await _edit(wf, handle, later[1], _row_text(raw, indent + "  ") + "\n" + later[1])
+        numbers = [int(row["number"]) for row, _ in present]
+        if numbers != sorted(numbers):
+            raise RegistryError("The archive's rows are not in numeric order")
+        first = _row_text(pending[0][1], indent + "  ")
+        if present and not _fits(current, first):
+            parts, entry = await close_part(wf, program, parts)
+            closed.append(entry)
             continue
-        chunk, size = [], 0
-        while pending and (not chunk or size + len(pending[0][1]) < 60000):
-            item = pending.pop(0)
-            chunk.append(item)
-            size += len(item[1])
+        later = next(((row, raw) for row, raw in present if int(row["number"]) > int(pending[0][0]["number"])), None)
+        if later:
+            # A delayed close inserts before the open part's next row, without rewriting history.
+            pending.pop(0)
+            await _edit(wf, handle, later[1], first + "\n" + later[1])
+            continue
+        chunk, addition = [], ""
+        while pending:
+            joined = (addition + "\n" if chunk else "") + _row_text(pending[0][1], indent + "  ")
+            if chunk and (len(joined) >= 60000 or not _fits(current, joined)):
+                break
+            chunk.append(pending.pop(0))
+            addition = joined
         if not present:
             await _edit(wf, handle, old, _session_text(indent, chunk))
             continue
-        addition = "\n".join(_row_text(raw, indent + "  ") for _, raw in chunk)
         separator = "" if current.endswith("\n") else "\n"
         reply = note_json(await wf.call("node", "append_note", {
             "node_handle": handle, "text": addition, "separator": separator}))
@@ -534,20 +734,26 @@ async def _publish_rows(wf, handle, archive, records):
         _, after = await wf.read_note(handle)
         if after != current + separator + addition:
             raise RegistryError(f"Registry append at {handle} did not read back exactly")
-    _, saved = await wf.read_note(handle)
-    if archive_rows(saved) != [row for row, _ in wanted]:
-        raise RegistryError(f"Registry archive {handle} does not contain the exact ordered rows")
-    return saved
+    fresh = list(parts[:start])
+    for handle, _ in parts[start:]:
+        fresh.append((handle, (await wf.read_note(handle))[1]))
+    wanted = {number: known[0] for number, known in history.items()}
+    wanted.update((int(row["number"]), row) for row, _ in records)
+    if history_rows([text for _, text in fresh], [handle for handle, _ in fresh]) != [wanted[n] for n in sorted(wanted)]:
+        raise RegistryError(f"Registry archive {fresh[-1][0]} does not contain the exact ordered rows")
+    return fresh, closed
 
 
 # @beacon[
 #   id=oc-registry@move_closed_rows,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-archive,
 #   kind=ast,
-#   comment=Moves closed Conductor rows to one untagged writable fixture with exact row comments intact; archive acknowledgement and readback precede targeted root removal, interrupted copies converge by number, and the full reader retains numeric history.,
+#   comment=Moves closed Conductor rows to the untagged sessions archive's open part with exact row comments intact, closing a part that would pass PART_BYTES and starting the next (§9.1, close_part: frozen, never written again); archive acknowledgement and readback precede targeted root removal, interrupted copies converge by number, and the full reader retains numeric history across every part.,
 # ]
 async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason=None, close_all=False):
-    """Close selected rows and compact all already-closed rows; never infer closure from idle."""
+    """Close selected rows and compact all already-closed rows; never infer closure from idle.
+
+    → {'moved', 'archive' (the open part), 'live', 'rows'}, plus 'closed' when this move closed a part (§9.1)."""
     _, note = await wf.read_note(program)
     interface, live = live_registry(note)
     if interface is None:
@@ -568,10 +774,9 @@ async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason
     if requested and report is not None and requested - set(_numbers(live)):
         key = _key(interface)
         if key:
-            _, history_note = await wf.read_note(key[0])
-            _, _, history = sessions_block(history_note, archive=True)
-            for row, raw in history:
-                if int(row["number"]) in requested and int(row["number"]) not in _numbers(live) and row.get("report") != report:
+            history = _latest(await archive_parts(wf, key[0]))  # each session's newest copy, in any part
+            for number, (row, raw, _) in sorted(history.items()):
+                if number in requested and number not in _numbers(live) and row.get("report") != report:
                     moving.append(_changed_row(row, raw, report=report, reason=reason))
     if not moving:
         if requested:
@@ -582,8 +787,9 @@ async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason
     _, before_rows = await read_registry(wf, note, cache=False)
     if requested - set(_numbers(before_rows)):
         raise RegistryError("The requested session number is not in this program's registry")
-    handle, archive, _ = await _archive(wf, program, note)
-    saved = await _publish_rows(wf, handle, archive, moving)
+    parts, _ = await _archive(wf, program, note)
+    parts, closed_parts = await _publish_rows(wf, program, parts, moving)
+    handle = parts[-1][0]
     # No source row is removed unless the exact row copied is still present.
     _, current = await wf.read_note(program)
     if sessions_block(current)[2] != records:
@@ -611,13 +817,16 @@ async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason
     _, final = await wf.read_note(program)
     expected = {int(row["number"]): row for row in before_rows}
     expected.update((int(row["number"]), row) for row, _ in moving)
-    _, combined = merged_registry(final, saved)
+    _, combined = merged_registry(final, [text for _, text in parts])
     if combined != [expected[number] for number in sorted(expected)]:
         raise RegistryError("The full registry changed during the move; inspect both notes")
     with _cache_lock:
-        _cache[(str(handle), version)] = saved
-    return {"moved": [int(row["number"]) for row, _ in moving], "archive": handle, "live": len(retained),
-            "rows": len(combined)}
+        _cache[(str(handle), version)] = tuple(parts)
+    result = {"moved": [int(row["number"]) for row, _ in moving], "archive": handle, "live": len(retained),
+              "rows": len(combined)}
+    if closed_parts:
+        result["closed"] = closed_parts
+    return result
 
 
 async def register(wf, program, *, session_id=None, authority, action="resume", human_present=True, briefs=(),
@@ -679,12 +888,10 @@ async def activate(wf, program, number):
         key = _key(interface or {})
         if not key:
             raise RegistryError(f"Session -{int(number):03d} is not in the registry")
-        _, archived = await wf.read_note(key[0])
-        _, _, history = sessions_block(archived, archive=True)
-        found = next(((row, raw) for row, raw in history if int(row["number"]) == int(number)), None)
+        found = _latest(await archive_parts(wf, key[0])).get(int(number))  # its newest copy, in any part (§9.1)
         if not found:
             raise RegistryError(f"Session -{int(number):03d} is not in the registry")
-        records.append(_changed_row(*found, state="running"))
+        records.append(_changed_row(found[0], found[1], state="running"))
         records.sort(key=lambda item: int(item[0]["number"]))
     await _edit(wf, program, old, _session_text(indent, records))
     return {"number": int(number), "state": "running", "changed": True}

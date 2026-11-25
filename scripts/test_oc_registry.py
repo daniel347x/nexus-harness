@@ -204,7 +204,10 @@ def test_unreadable_archive_is_not_silently_a_live_only_registry():
 
 def test_chunked_archive_writes_and_late_closure_keep_numeric_order():
     note = root([(1, "running"), (2, "stopped"), (3, "stopped")])
-    note = note.replace('authority: "[ap:AUTH01]"', 'authority: "' + "Large retained evidence. " * 3000 + '"')
+    # Rows 2 and 3 are too large for one write chunk but fit one archive part together (§9.1, PART_BYTES); row 1,
+    # small, closes late and lands before them in the same part.
+    head, first, rest = note.partition('authority: "[ap:AUTH01]"')
+    note = head + first + rest.replace('authority: "[ap:AUTH01]"', 'authority: "' + "Large retained evidence. " * 1240 + '"')
     wf = FakeWorkflowy(note)
     before = registry.live_registry(note)[1]
     asyncio.run(registry.move_closed_rows(wf, PROGRAM))
