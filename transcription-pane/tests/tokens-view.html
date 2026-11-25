@@ -142,7 +142,7 @@
     open.click();document.getElementById('close').click();check('Close closes it',sheet.hidden);
     const text=async path=>await (await fetch(path)).text(),desk=await text('../static/index.html'),phone=await text('../static/m.html'),page=await text('../static/tokens.html');
     check('the desktop page carries the 📊 Tokens button, the sheet and its script',/id="tokens-open"[^>]*data-tokens-open/.test(desk)&&/id="tokens-sheet"/.test(desk)&&/src="tokens-open\.js"/.test(desk)&&/href="tokens-open\.css"/.test(desk));
-    check('/m carries the button in its Context view, the sheet and its script',/id="m-context"[\s\S]{0,400}data-tokens-open/.test(phone)&&/id="tokens-sheet"/.test(phone)&&/src="\/tokens-open\.js"/.test(phone));
+    check('/m carries the button in its Context view, the sheet and its script',/id="m-context"[\s\S]{0,700}data-tokens-open/.test(phone)&&/id="tokens-sheet"/.test(phone)&&/src="\/tokens-open\.js"/.test(phone));
     check('the page itself loads the core, the component and mounts it',/src="\/tokens-core\.js"/.test(page)&&/src="\/tokens\.js"/.test(page)&&/opcTokens\.mount/.test(page)&&/href="\/tokens\.css"/.test(page));
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);

@@ -4086,7 +4086,7 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 
 ### 📊 Tokens: where every subscription's tokens go
 
-**📊 Tokens** in the desktop header (beside Usage), or **📊 Tokens: where they go** at the top of `/m`'s Context view, opens
+**📊 Tokens** in the desktop header (the last button of the pane toggles, in either mode), or **📊 Tokens: where they go** in `/m`'s Context view (under Manager context), opens
 a sheet over the whole page; Close or Escape returns to everything as it was. The same pane is a page of its own at
 `/tokens` (↗ own tab). It reads the usage ledger (`usage.sqlite`, `docs/usage-db.md`) and nothing else; it never writes.
 - **Pick a window and programs:** presets (1 h … 30 d, Today, Yesterday, All, each Claude login's week), ‹ ›, zoom out, exact

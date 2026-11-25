@@ -31,11 +31,11 @@
       <button type="button" class="mini" data-pane-toggle="rounds" aria-pressed="false" title="Show or hide Rounds beside the conversation: the pill's same list, kept open while you jump">🔔 Rounds</button>
       <button type="button" class="mini" data-pane-toggle="stars" aria-pressed="false" title="Show or hide ★ Starred, right of the conversation: the messages and tool calls you starred or noted (This conversation · This program · All). Hidden, it keeps its place">★ Starred</button>
       <button type="button" class="mini" data-pane-toggle="view" aria-pressed="false" title="Show or hide View, at the right: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. A handle clicked anywhere in the Manager App opens it">📄 View</button>
+      <!-- 📊 Tokens (tokens-open.js, not a pane toggle of app.js): opens the Tokens sheet over this page, in either mode; it changes no pane, draft or target. -->
+      <button id="tokens-open" type="button" class="mini" data-tokens-open aria-pressed="false" aria-haspopup="dialog" title="Tokens: where every subscription's tokens go, by program, line and part over any window (read-only, from the usage ledger)">📊 Tokens</button>
     </span>
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
-    <!-- 📊 Tokens (tokens-open.js): opens the Tokens sheet over this page; it changes no pane, draft or target. -->
-    <button id="tokens-open" type="button" class="mini" data-tokens-open aria-pressed="false" aria-haspopup="dialog" title="Tokens: where every subscription's tokens go, by program, line and part over any window (read-only, from the usage ledger)">📊 Tokens</button>
     <!-- Usage (app.js usageToggle): shows or hides the account widgets after it, as a group (they wrap together); collapsed
          by default and remembered. Hidden, they keep working; a Claude account switch in progress marks the button. -->
     <button id="usage-toggle" type="button" class="mini" aria-pressed="false" aria-controls="account-usage" title="Show or hide the Claude and GPT accounts: active login, quota and switching">Usage</button>
