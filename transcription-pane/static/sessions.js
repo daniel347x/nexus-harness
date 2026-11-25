@@ -105,6 +105,8 @@
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
+      // Selecting several programs (selectMode): ticked program cores, never DOM nodes, so a repaint keeps them.
+      select:{on:false,cores:new Set(),drawn:new Set(),busy:'',batch:null,undo:null},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -1412,7 +1414,7 @@
       if(stars)void loadStars();
       // A newer status scan finished on the server: read it once (a failed read waits for the next newer scan).
       if(block.scan_as_of && block.scan_as_of!==seals.scanTried && !seals.scanBusy){seals.scanTried=block.scan_as_of;void loadSealScan();}
-      paintSealPaused();
+      paintSealPaused();paintSelectBar(); // a bulk seal's progress moves with the queue, even while the list is held
     }
     // @beacon[
     //   id=opc-pane@loadSealScan,
@@ -1511,8 +1513,9 @@
       head.dataset.anchor='scan:'+row.core;title.append(element('span',row.title || row.core,'name-text'));
       const rare=[];
       if(state.cards.cores.has(row.core)){const card=cardButton('📇','program-card-open',()=>openProgramCards(row.core));card.setAttribute('aria-label','Open program card');rare.push(card);}
-      rare.push(...sealControl(row.core,'menu'));
-      if(rare.length)title.append(overflowMenu(rare,'Program actions','program-menu'));
+      rare.push(...sealControl(row.core,'menu'),selectItem(row.core));
+      if(state.select.on && !state.archive){title.prepend(selectBox(row.core));title.classList.add('with-select');box.classList.toggle('program-selected',state.select.cores.has(row.core));}
+      if(rare.some(Boolean))title.append(overflowMenu(rare,'Program actions','program-menu'));
       head.append(title,element('span',['[ap:'+row.core+']',row.kind==='full'?'full program':row.kind==='quick'?'quick program':'program','no sessions in the live list'].join(' · '),'program-meta'));
       head.title=(row.title || row.core)+'\n[ap:'+row.core+'] · known to the status scan; none of its sessions is in the live list (outside the time window, or only in 📦 History)';
       box.append(head);const line=sealControl(row.core,'line',undefined,true);if(line)box.append(line);
@@ -1548,6 +1551,157 @@
       if(old && bar && old.dataset.message===bar.textContent)return;
       old?.remove();if(!bar || !anchor)return;
       bar.id='sessions-seal-paused';bar.dataset.message=bar.textContent;anchor.after(bar);
+    }
+    // ------------------------------------------------------------- selecting several programs: one ⋯ action for all of them
+    // @beacon[
+    //   id=opc-pane@selectMode,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Selection mode in Programs, desktop and phone, live list only: global ⋯ → ☑ Select programs, or a program's ⋯ → ☑ Select (it starts ticked). Ticks are program cores in state.select.cores, never DOM nodes, so the tree's repaints, a program leaving Favorite programs after Unstar, or a folded section keep them. Each program head draws a tick box (selectBox), each program section's heading Select all N shown (sectionSelect: the rows it draws, not stubs), and paintSelectBar one bar above the list: N selected, how many are not shown here, Actions ▾ (bulkPlan's counted items, bulkRun), Select none, Done (leaves and clears), a bulk seal's Queued / Sealing X of N with Cancel, and a bulk Unstar's Undo. Done or ⋯ → Stop selecting clears the ticks.,
+    // ]
+    function selectMode(on,core=null) {
+      const select=state.select;
+      if(on && (state.archive || !marks))return;
+      select.on=!!on;
+      if(on && core)select.cores.add(core);
+      if(!on){select.cores.clear();select.batch=null;select.undo=null;}
+      paintSelectBar();inventory(true);
+    }
+    function selectTick(cores,on) {
+      for(const core of cores)if(on)state.select.cores.add(core);else state.select.cores.delete(core);
+      paintSelectBar();inventory(true);
+    }
+    // A program head's tick box while selecting (programBlock, scanProgramRow); drawn: the cores this render shows.
+    function selectBox(core) {
+      const on=state.select.cores.has(core),box=element('span',on?'✓':'','program-select');
+      box.dataset.select=core;box.title=(on?'Unselect':'Select')+' this program for the Actions above the list';
+      pressable(box,()=>selectTick([core],!on));
+      box.setAttribute('role','checkbox');box.setAttribute('aria-checked',String(on));box.setAttribute('aria-label',(on?'Unselect':'Select')+' program '+core);
+      state.select.drawn.add(core);return box;
+    }
+    // ⋯ → ☑ Select on a program row: selection mode with this program ticked; while selecting, its tick toggles.
+    function selectItem(core) {
+      if(state.archive || !marks)return null;
+      const on=state.select.on && state.select.cores.has(core);
+      const item=cardButton('☑','program-select-item',()=>state.select.on?selectTick([core],!on):selectMode(true,core));
+      item.dataset.menuLabel=on?'Unselect':'Select';
+      item.title=on?'Unselect this program':'Select several programs, starting with this one, then apply one action to all of them';
+      return item;
+    }
+    // A section heading's Select all N shown while selecting: the program rows this render draws in it (cores, filled as
+    // they are drawn; paint() once they are), so a long Favorite programs list is ticked in one tap.
+    function sectionSelect(cores) {
+      const control=element('span',undefined,'section-select');control.hidden=true;
+      pressable(control,()=>selectTick(cores,!cores.every(core=>state.select.cores.has(core))));
+      control.paint=()=>{
+        const n=cores.length,all=n>0 && cores.every(core=>state.select.cores.has(core));
+        control.hidden=!n;control.textContent=(all?'Unselect all ':'Select all ')+n+' shown';control.setAttribute('aria-pressed',String(all));
+        control.title=all?'Unselect every program shown in this section':'Select every program shown in this section (not its stubs): unselect the few to keep, then choose one of the Actions';
+      };
+      return control;
+    }
+    // What each bulk action would do for the ticked programs, from the facts the row's own ⋯ reads: ★ and 📌 from the
+    // marks; Seal for every program its ⋯ offers a seal (Finish for a seal missing its index line, Seal again for a
+    // lost seal record), none already queued or sealing; Seal and accept only where its ⋯ offers it (cardDone, or the
+    // status scan says finished).
+    function bulkPlan() {
+      const seals=state.seals,live=!state.archive && !!seals.data?.queue;
+      const plan={total:state.select.cores.size,unstar:[],star:[],pin:[],unpin:[],seal:[],accept:[],busy:0};
+      for(const core of state.select.cores) {
+        if(state.starsAvailable===true)(Object.hasOwn(state.stars,'program:'+core)?plan.unstar:plan.star).push(core);
+        if(marks)(Object.hasOwn(state.showcase,'program:'+core)?plan.unpin:plan.pin).push(core);
+        const facts=live?sealFacts(core):null;if(!facts)continue;
+        if(facts.active){plan.busy++;continue;}
+        const row=seals.scanRows.get(core);
+        if(facts.sealed){if(seals.notes.get(core)?.state==='lost')plan.seal.push({core,outcome:'stopped'});continue;}
+        if(row?.finish){plan.seal.push({core,outcome:'auto'});continue;}
+        plan.seal.push({core,outcome:'stopped'});
+        if(cardDone(state.cards.byCore.get(core)) || row?.finished)plan.accept.push({core,outcome:'completed'});
+      }
+      return plan;
+    }
+    // @beacon[
+    //   id=opc-pane@bulkRun,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One Actions ▾ item for every ticked program it applies to (bulkPlan), through the paths the single ⋯ items use: Unstar through the cards' Clear (changeProgramCards: one POST of exactly the starred cores, its exact Undo kept for the bar), Star as one stars write (marks setMany, in starWrite's order), Pin and Unpin as one showcase write, Seal (stopped) and Seal and accept (completed) as one batch POST /api/program-seal that the server's SealQueue runs one at a time (Queued, Sealing…, refusals on their own rows, Cancel). No confirmation; the ticks stay for the next action. The seal's Undo is each row's ⋯ → 🔓 Unseal.,
+    // ]
+    async function bulkRun(what) {
+      const select=state.select,targets=bulkPlan()[what];
+      if(!targets?.length || select.busy || state.archive || !marks)return;
+      select.busy=what;paintSelectBar();
+      try {
+        if(what==='unstar') {
+          const before=state.cards.undo.at(-1);await changeProgramCards('clear',targets);
+          const top=state.cards.undo.at(-1);if(top!==before)select.undo=top;
+        } else if(what==='star') {
+          const op=await starWrite(()=>marks.stars.setMany(Object.fromEntries(targets.map(core=>['program:'+core,{}]))));
+          if(op?.ok){void list();void ocList();}
+          inventory();void loadProgramCards(true);
+        } else if(what==='pin' || what==='unpin') {
+          await marks.showcase.setMany(Object.fromEntries(targets.map(core=>['program:'+core,what==='pin'?{}:null])));inventory(true);
+        } else {
+          const data=await sealPost({action:'seal',via:SEAL_VIA,batch:true,items:targets.map(({core,outcome})=>({core,outcome,clear_star:false}))},targets.map(item=>item.core));
+          const batch=data?.queued?.find(e=>e.batch)?.batch;if(batch)select.batch=batch;
+        }
+      } finally {select.busy='';paintSelectBar();}
+    }
+    // The selection bar above the list (beside the seal queue's paused bar), rebuilt only when what it says changes and
+    // never under its own open Actions menu, so a tap is never rebuilt away. Also keeps global ⋯'s ☑ item current.
+    function paintSelectBar() {
+      const select=state.select,old=$('sessions-select-bar'),anchor=$('sessions-notice'),toggle=$('sessions-select-mode');
+      if(toggle){toggle.hidden=!!state.archive || !marks;toggle.dataset.menuLabel=select.on?'Stop selecting programs':'Select programs';toggle.setAttribute('aria-pressed',String(select.on));}
+      if(!select.on || state.archive || !anchor){old?.remove();return;}
+      const plan=bulkPlan(),entries=(state.seals.data?.queue?.entries || []).filter(e=>!!select.batch && e.batch===select.batch && e.state!=='cancelled');
+      const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,hidden=[...select.cores].filter(core=>!select.drawn.has(core)).length;
+      const kinds=['unstar','star','pin','unpin','seal','accept'];
+      const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy]);
+      if(old && (old.dataset.signature===signature || state.actionMenu && old.contains(state.actionMenu.home)))return;
+      const bar=element('div',undefined,'program-select-bar');bar.id='sessions-select-bar';bar.dataset.signature=signature;
+      bar.setAttribute('role','region');bar.setAttribute('aria-label','Selected programs');
+      const line=element('div',undefined,'select-bar-line');bar.append(line);
+      line.append(element('span',plan.total+' selected','select-bar-count'));
+      if(hidden)line.append(element('span',hidden+' not shown here','select-bar-hidden'));
+      // Each item says how many of the selected programs it changes: a mixed selection offers Pin 5 of 8 and Unpin 3 of 8.
+      const items=[],item=(what,glyph,words,title)=>{
+        const n=plan[what].length;if(!n)return;
+        const button=cardButton(glyph,'select-bulk-'+what,()=>void bulkRun(what));button.dataset.bulk=what;button.disabled=!!select.busy;
+        button.dataset.menuLabel=words+' '+n+(n<plan.total?' of '+plan.total:'');button.title=title;items.push(button);
+      };
+      item('unstar','☆','Unstar','Remove these programs from Favorite programs (★ off). Undo, here, puts every star back whole.');
+      item('star','★','Star','Add these programs to Favorite programs (★ on)');
+      item('pin','📌','Pin','Pin these programs to 📌 Pinned · visual only; stars and cards stay unchanged');
+      item('unpin','📌','Unpin','Unpin these programs from 📌 Pinned · visual only');
+      item('seal','🔒','Seal','Seal each as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on. One at a time on the server; Undo is each row’s ⋯ → 🔓 Unseal.');
+      item('accept','✓','Seal and accept','Seal each as completed: its record says finished. Only the programs whose card says done with nothing owed, or whose status scan says finished. Undo is each row’s ⋯ → 🔓 Unseal.');
+      if(items.length) {
+        const menu=overflowMenu(items,'Actions for the selected programs','select-bar-menu');
+        menu.querySelector('.sidebar-menu-toggle').textContent=select.busy?'Working…':'Actions ▾';line.append(menu);
+      } else if(plan.total)line.append(element('span',plan.busy?'already on their way to a seal':'no action applies to them','select-bar-hint'));
+      if(plan.total)line.append(cardButton('Select none','select-bar-none',()=>selectTick([...select.cores],false)));
+      line.append(cardButton('Done','select-bar-done',()=>selectMode(false)));
+      if(entries.length) {
+        const row=element('div',undefined,'select-bar-line select-bar-progress'),open=entries.filter(e=>e.state==='queued' || e.state==='running');
+        if(open.length) {
+          const started=entries.filter(e=>e.state!=='queued').length,batch=select.batch;
+          row.append(element('span',started?'Sealing '+started+' of '+entries.length:'Queued '+entries.length),
+            cardButton('Cancel','select-bar-cancel',()=>void sealPost({action:'cancel',batch})));
+        } else {
+          const refused=entries.filter(e=>e.state==='refused' || e.state==='uncertain').length;
+          row.append(element('span','Sealed '+(entries.length-refused)+' of '+entries.length+(refused?' · '+refused+' not sealed: each says why on its row':'')),
+            cardButton('✕','select-bar-dismiss',()=>{select.batch=null;paintSelectBar();}));
+        }
+        bar.append(row);
+      }
+      if(undo) {
+        const row=element('div',undefined,'select-bar-line select-bar-undo');
+        const button=cardButton('Undo','select-bar-undo-button',()=>{
+          if(state.cards.undoBusy)return;state.cards.undoBusy=true;button.disabled=true;
+          void changeProgramCards('restore',undo.map(p=>p.core),undo).then(()=>{select.undo=null;paintSelectBar();});
+        });
+        button.disabled=state.cards.undoBusy;row.append(element('span','Unstarred '+undo.length),button);bar.append(row);
+      }
+      old?.remove();anchor.after(bar);
     }
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
@@ -3837,7 +3991,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. Favorite programs order by latest activity, full and quick together, unknown below; other sections keep their placement. The live Running filter shows only the existing Running now group, with the same placements and folds. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
+    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. Favorite programs order by latest activity, full and quick together, unknown below; other sections keep their placement. The live Running filter shows only the existing Running now group, with the same placements and folds. While selecting (selectMode), each program section's heading gets Select all N shown over the program rows it draws, and the selection bar is repainted after the swap. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3885,6 +4039,8 @@
       if(now!==true && (state.actionMenu || !state.listHint && listBusy())){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
       closeActionMenu();
       state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
+      // Selecting: the cores this render draws with a tick box, and each program section's own (its Select all N shown).
+      state.select.drawn=new Set();const sectionCores=new Map(),selecting=state.select.on && !state.archive;
       autoFold(tree); // before the runs and the open states are read for this draw
       const folds=new Map(tree.programs.map(p=>[p.key,quietRuns(p.top,p)]));
       const programGroup=kind=>kind==='showcase'?{key:'programs:showcase',label:'📌 Pinned',programs:true,
@@ -4166,7 +4322,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-      //   comment=One desktop/phone program row: stored title (its brightness by days since the last activity, programFacts; a program busy or waiting now is active today), Last from that same activity evidence rather than only a complete turn ledger, meters, shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
+      //   comment=One desktop/phone program row: stored title (its brightness by days since the last activity, programFacts; a program busy or waiting now is active today), Last from that same activity evidence rather than only a complete turn ledger, meters, shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter) and ⋯ → ☑ Select; while selecting (selectMode) a tick box leads the title and its section's Select all N shown counts it. History retains read-only cards and the 🔒 marker and hides program stars/showcase, seal presses and selection; live placement is unchanged.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
@@ -4177,6 +4333,9 @@
         const facts=p.facts,name=element('span',p.title,'name-text'),fade=facts.nameFade===null?null:p.active?0:facts.nameFade;
         if(fade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+fade*100+'%');}
         title.append(name);
+        // Selecting (selectMode): its tick box leads the title, and its section's Select all N shown counts it.
+        if(state.select.on && !state.archive){title.prepend(selectBox(p.core));title.classList.add('with-select');
+          box.classList.toggle('program-selected',state.select.cores.has(p.core));sectionCores.get(groupKey)?.push(p.core);}
         if(Object.hasOwn(state.bookmarks,'program:'+p.core)){const mark=element('span','🔖','program-bookmark-mark');
           mark.title='Bookmarked program · Remove bookmark in ⋯';mark.setAttribute('aria-label','Bookmarked program');title.append(mark);}
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
@@ -4206,7 +4365,7 @@
         const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core),bookmarkButton('program:'+p.core)];
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
-        rare.push(...sealControl(p.core,'menu'));
+        rare.push(...sealControl(p.core,'menu'),selectItem(p.core));
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
         const countBucket=1+[4,8,16,32,64].filter(edge=>p.count>=edge).length;count.dataset.bucket=String(countBucket);
@@ -4280,16 +4439,19 @@
           active.title='Show only entries with something busy or waiting; once shown, an entry stays until you turn this off';
           pressable(active,()=>{if(on){state.sections.activeOnly.delete(group.key);state.activeOnly.delete(group.key);}else{state.sections.activeOnly.add(group.key);state.activeOnly.set(group.key,{shown:new Set(),open:new Map()});}storeSections();inventory();});heading.append(active);
         }
+        // Selecting: Select all N shown for the program rows drawn below (filled by programBlock; painted once they are).
+        const picks=[],selectAll=selecting && (group.programs || group.seal)?sectionSelect(picks):null;
+        if(selectAll){sectionCores.set(group.key,picks);heading.append(selectAll);}
         box.append(heading);
         if(collapsed){fragment.append(box);continue;}
         if(group.seal) {
           // A seal filter: its header, then every member unpaged (Seal all shown means exactly these rows); 📦 History pages on.
           box.append(sealHead(group));
           for(const p of group.programs)box.append(programBlock(p,group.key));
-          for(const row of group.scanOnly)box.append(scanProgramRow(row));
+          for(const row of group.scanOnly){box.append(scanProgramRow(row));if(selectAll)picks.push(row.core);}
           if(!group.shown.length)box.append(element('div',state.archive?'No sealed program among the loaded History units.':'Nothing here.','showcase-empty'));
           if(state.archive){const more=foot(group,group.programs.length,group.programs.length,Infinity,'programs');if(more)box.append(more);}
-          fragment.append(box);continue;
+          selectAll?.paint();fragment.append(box);continue;
         }
         const includeEntry=entry=>{
           const overlay=activeOverlay({...entry,groupKey:group.key});if(!overlay)return true;
@@ -4334,7 +4496,7 @@
           box.append(element('div','No running programs or sessions in the current list.','showcase-empty'));
         if(showcase){for(const entry of group.entries)box.append(drawEntry(entry,group.key));
           if(!group.programs.length && !group.entries.length)box.append(element('div','Nothing pinned yet. Use 📌 beside an entry in Show: every session to pin it.','showcase-empty'));}
-        fragment.append(box);
+        selectAll?.paint();fragment.append(box);
       }
       // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
@@ -4348,6 +4510,7 @@
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
       favoritesLabel();
+      paintSelectBar(); // its "N not shown here" reads this render's tick boxes
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
       teleFlush();
     }
@@ -6880,7 +7043,11 @@
         // ★ Starred messages and tool calls: the pane at All (the phone's Programs page, /m's ★ view); shown once the server has them.
         const stars=cardButton('★','item-stars-open',()=>openStars('all'));stars.dataset.menuLabel='★ Starred messages and tool calls';stars.hidden=true;
         $('sessions-refresh').dataset.menuLabel='Refresh the session list';
-        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards,stars],'Programs actions','global-menu'));
+        // ☑ Select programs: selection mode (selectMode), live list only; paintSelectBar keeps its words and hides it in History.
+        const choose=cardButton('☑','sessions-select-mode',()=>selectMode(!state.select.on));choose.id='sessions-select-mode';
+        choose.title='Select several programs, then apply one action (Unstar, Pin, Seal, Seal and accept …) to all of them';
+        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards,choose,stars],'Programs actions','global-menu'));
+        paintSelectBar();
       }
       void globalThis.opcItemStars?.ready.then(ok=>{for(const node of doc.querySelectorAll('.item-stars-open, #ribbon-stars'))node.hidden=!ok;if(ok)starsChanged();});
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
@@ -7030,7 +7197,8 @@
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,
-      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation};
+      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
+      selectMode,bulkPlan,bulkRun};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
     PAGE_BYTES:DEFAULT_LIMITS.pageBytes,WINDOW_BYTES:DEFAULT_LIMITS.maxWindowBytes,

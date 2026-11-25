@@ -539,6 +539,13 @@
       if (!entries.has(key) && !pending.has(key)) return Promise.resolve(true);
       return postDocument({[key]: null}).then(result => result.ok);
     }
+    // Several keys in one ordered operation ({key: value | null}; chunks of DOCUMENT_BATCH, one POST each, the server's
+    // one promised batch per POST): one optimistic paint, then its receipt (ok, chunks, previousValues), as undo answers.
+    function setMany(map) {
+      const keys = Object.keys(map || {}).filter(key => fits(key) && (map[key] === null || object(map[key])));
+      if (lane.gone || !keys.length) return Promise.resolve(null);
+      return postDocument(Object.fromEntries(keys.map(key => [key, copy(map[key])])));
+    }
     function undo(receipt) {
       if (typeof receipt?.operationId !== 'string' || !Array.isArray(receipt.chunks) || !receipt.previousValues) return Promise.resolve(null);
       const keys = receipt.chunks.filter(chunk => chunk.state === 'confirmed' || chunk.state === 'uncertain').flatMap(chunk => chunk.keys);
@@ -590,7 +597,7 @@
     const api = {available: false, shape: 'document', name,
       get: key => entries.has(key) ? copy(entries.get(key)) : null, has: key => entries.has(key), keys: () => [...entries.keys()],
       entries: () => Object.fromEntries([...entries].map(([key, value]) => [key, copy(value)])),
-      set, remove, undo, refresh, recoverRead, send, lookup, status: () => lane.readStatus,
+      set, remove, setMany, undo, refresh, recoverRead, send, lookup, status: () => lane.readStatus,
       noteResult: () => copy(lane.lastNoteSave), meta: () => copy(lane.extras), gone: () => lane.gone,
       writesUsable: () => !lane.gone, listKnown: () => lane.available,
       error: () => lane.lastError, received: () => lane.lastReceived, receipt: () => lane.lastOp,
@@ -617,7 +624,7 @@
   //   id=opc-pane@opcMarks.document,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Forwards a single-document kind to the one ordered core. No refresh loop, timer or adoption of its own: the core reads with rev, keeps last-good on a failed read, and serializes optimistic writes. Saved-note and session-note commands still project note text onto the complete entry.,
+  //   comment=Forwards a single-document kind to the one ordered core. No refresh loop, timer or adoption of its own: the core reads with rev, keeps last-good on a failed read, and serializes optimistic writes. set/remove answer a boolean; setMany({key: value | null}) is one ordered operation of several keys (one optimistic paint, one POST per 100 keys) answering its receipt, which undo takes. Saved-note and session-note commands still project note text onto the complete entry.,
   // ]
   function documentKind(name, spec) {
     return openKind(name, spec);

@@ -610,6 +610,20 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program.scan-only > .program-head { cursor:default; }
 .program-seal-paused { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; margin:0 2px 4px; padding:4px 8px; border:1px solid #e8bd58; border-radius:6px; color:#ffe6b0; font-size:12px; }
 .program-cards-top .program-seal-paused { flex-basis:100%; margin:0; }
+/* Selecting several programs (sessions.js selectMode): the bar above the list, each head's tick box, a section's Select all. */
+.program-select-bar { display:flex; flex-direction:column; gap:3px; margin:0 2px 4px; padding:4px 8px; border:1px solid var(--focus); border-radius:6px; color:var(--text); font-size:12px; }
+.select-bar-line { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; }
+.select-bar-count { font-weight:650; }
+.select-bar-hidden,.select-bar-hint { color:var(--side-meta); }
+.select-bar-progress { color:#e8bd58; }
+.program-select-bar button, .program-select-bar .sidebar-menu-toggle { min-height:24px; padding:2px 9px; color:var(--text); border:1px solid var(--line-strong); border-radius:5px; background:var(--surface-3); cursor:pointer; font:inherit; font-size:12px; line-height:1.2; touch-action:manipulation; }
+.program-select-bar .sidebar-menu-toggle { min-width:0; font-weight:600; }
+.program-select { flex:none; align-self:center; display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; margin:0 3px 0 -3px; cursor:pointer; user-select:none; }
+.program-select::before { content:""; display:block; box-sizing:border-box; width:14px; height:14px; border:1.5px solid var(--side-group); border-radius:3px; color:var(--bg); font-size:11px; font-weight:800; line-height:11px; text-align:center; }
+.program-select[aria-checked=true]::before { content:"✓"; background:var(--focus); border-color:var(--focus); }
+.program-select:focus-visible { outline:1px solid var(--focus); border-radius:3px; }
+.program.program-selected > .program-head { box-shadow:inset 3px 0 0 var(--focus); }
+.section-select { float:right; margin-left:8px; font-size:9.5px; font-weight:600; letter-spacing:0; text-transform:none; color:var(--focus); cursor:pointer; user-select:none; }
 @media (max-width:1050px) { .program-cards-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:600px) { .program-cards-grid { grid-template-columns:minmax(0,1fr); } }
 .session-rename-input { display:block; grid-column:1; grid-row:1; width:auto; margin:3px 4px 3px var(--row-gutter); font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
