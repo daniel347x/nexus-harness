@@ -1194,3 +1194,45 @@ def test_listener_broker_transfers_the_exact_live_kernel_socket(monkeypatch, tmp
         if received is not None:
             received.close()
         broker.stop(); server.server_close()
+
+
+def test_upstream_socket_arms_tcp_keepalive():
+    """[ap:OKUCEJ] A far end that dies while its model is silent is found by keepalive probes in about two minutes."""
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+    try:
+        conn = proxy.HTTPConnection("127.0.0.1", srv.getsockname()[1], timeout=5)
+        conn._create_connection = proxy.upstream_socket
+        conn.connect()
+        s = conn.sock
+        assert s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+        assert (s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE), s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT)) == proxy.UPSTREAM_KEEPALIVE == (60, 10, 6)
+        assert s.gettimeout() == 5          # the read timeout stays the caller's (UPSTREAM_TIMEOUT_S in the relay)
+        conn.close()
+    finally:
+        srv.close()
+
+
+def test_every_relayed_upstream_connection_carries_keepalive(run_proxy, monkeypatch):
+    """The relay's own upstream connections (each attempt) go through upstream_socket; the answer is unchanged."""
+    made = []
+
+    def recording(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+        sock = proxy.socket.create_connection(address, timeout, source_address)
+        made.append(sock)
+        idle, interval, probes = proxy.UPSTREAM_KEEPALIVE
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, probes)
+        return sock
+
+    monkeypatch.setattr(proxy, "upstream_socket", recording)
+    up = Upstream([503, 200])
+    try:
+        base = run_proxy(up.origin)
+        status, body = post(base, "/openrouter/api/v1/chat/completions")
+        assert status == 200 and b"data: two" in body
+        assert len(made) == 2 == len(up.calls)      # the first attempt and its retry, each on a fresh socket
+    finally:
+        up.close()

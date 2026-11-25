@@ -1523,6 +1523,19 @@ alarms and the install are in [`docs/backup.md`](backup.md); History's own 15-mi
 E:), every check it runs and what to do after a trip: [`docs/tripwire.md`](tripwire.md). How the backups, the delete
 guard and the tripwire fit together, and what to do after a loss: Workflowy [ap:SDSOWU].
 
+## Dead connections: `oc.sh net_sysctl`
+
+`oc.sh net_sysctl --install` (as the user; it calls `sudo -n` itself; safe to rerun) writes
+`/etc/sysctl.d/90-opencode-companion-net.conf` with `net.ipv4.tcp_retries2 = 8` and applies it live; `--status`
+checks it (exit 1 when missing), `--uninstall` restores the kernel default 15. Data the far end never acknowledges
+then fails its connection in about two minutes instead of 15–17, and its owner retries on a fresh connection (Claude
+Code at once, the payload proxy before any byte is relayed). With nothing in flight, keepalive probes find a dead far
+end: Claude Code's runtime arms them on every API socket (60 s idle, 10 probes 1 s apart), the payload proxy on every
+upstream socket (`UPSTREAM_KEEPALIVE`: 60 s idle, 6 probes 10 s apart). A live far end acknowledges data and probes
+whatever its model is doing, so silent models and long streams are never cut; the one-hour application timeouts stay.
+A dead request socket in `ss -tnpoi`: ESTAB, a non-zero Send-Q, `timer:(on,…)`, `backoff` climbing, `lastrcv`
+growing. Why, and the proof: Workflowy [ap:OKUCEJ].
+
 ## What does NOT live here
 
 - **Workflowy MCP tooling**: `workflowy-nexus-mcp-tools` (separate, open-source).

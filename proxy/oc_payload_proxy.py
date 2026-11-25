@@ -176,6 +176,10 @@ ROUTES = {
 }
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
+# TCP keepalive on every upstream socket (idle s, probe interval s, probes): a far end that dies while its model is
+# silent and nothing of ours is unacknowledged fails the read in about two minutes (60 + 6 x 10 s), not an hour. A live
+# far end's kernel answers every probe whatever its model is doing, so a silent model is never cut ([ap:OKUCEJ]).
+UPSTREAM_KEEPALIVE = (60, 10, 6)
 
 # Kimi Code's 429s (its Error Reference, read 2026-11-08): only these two are transient. The rest are account-side:
 # the risk-control "You've reached your concurrent request limit" and the quota / credit / Extra Usage limits.
@@ -247,6 +251,23 @@ def parse_retry_after(headers) -> float | None:
     except Exception:  # noqa: BLE001
         return None
     return None
+
+
+# @beacon[
+#   id=opc@upstream_socket,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Every upstream connection's TCP socket, made through http.client's own connect hook (conn._create_connection) with keepalive armed (UPSTREAM_KEEPALIVE 60 s idle, 6 probes 10 s apart) before TLS: a far end that dies while its model is silent fails the read in about two minutes instead of the one-hour read timeout; a live far end answers every probe, so a silent model is never cut. Data the far end never acknowledges is bounded by the kernel's tcp_retries2 (oc.sh net_sysctl).,
+# ]
+def upstream_socket(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """socket.create_connection with TCP keepalive armed (UPSTREAM_KEEPALIVE): probes a live far end always answers."""
+    sock = socket.create_connection(address, timeout, source_address)
+    idle, interval, probes = UPSTREAM_KEEPALIVE
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, probes)
+    return sock
 
 
 # @beacon[
@@ -670,7 +691,7 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. Kimi and Z.AI classify 429s; Go Ollama Command Code and Open Design classify every error: account limits pass at once and capacity retries within each route's budget then passes with x-should-retry false. Each read body's own code or marker lands in refusal_code for the usage database.,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. Kimi and Z.AI classify 429s; Go Ollama Command Code and Open Design classify every error: account limits pass at once and capacity retries within each route's budget then passes with x-should-retry false. Each read body's own code or marker lands in refusal_code for the usage database. Upstream sockets carry TCP keepalive (upstream_socket).,
 # ]
 class Relay(BaseHTTPRequestHandler):
     """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""
@@ -759,6 +780,7 @@ class Relay(BaseHTTPRequestHandler):
                 witness.attempt(attempt)
                 conn = conn_cls(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S,
                                 **({"context": ssl.create_default_context()} if upstream.scheme == "https" else {}))
+                conn._create_connection = upstream_socket   # http.client's own connect hook: keepalive before TLS
                 err = None; resp = None; head = b""; stop = None; kind = None
                 try:
                     conn.request(self.command, up_path, body=body or None, headers=headers)
