@@ -22,10 +22,13 @@ import time
 # `.oauth_refresh.lock` is the CLI's lock directory guarding one folder's own token refresh
 # (its .credentials.json): per-login state, often left behind empty, never a shared store.
 # Backup artifacts stay local too: they are snapshots, not active shared stores.
+# The safety net's tripwire sentinel (oc_tripwire.SENTINEL_NAME) is one file per folder,
+# watched where it lies: never linked, moved or replaced.
 # All other existing children are shared, including future user-authored stores.
 PRIVATE = {'.credentials.json', '.claude.json', 'backups', 'cache', 'telemetry',
            'statsig', 'remote-settings.json', 'policy-limits.json',
-           'policy-limits.json.stamp.json', '.oauth_refresh.lock', '.oauth_refresh.lock.owner'}
+           'policy-limits.json.stamp.json', '.oauth_refresh.lock', '.oauth_refresh.lock.owner',
+           'OC-SENTINEL-DO-NOT-DELETE'}
 RELINKABLE = {'.last-cleanup', '.last-update-result.json'}  # disposable installation housekeeping
 PROJECT_KEYS = {'allowedTools', 'hasTrustDialogAccepted', 'mcpServers', 'mcpContextUris',
                 'enabledMcpjsonServers', 'disabledMcpjsonServers',

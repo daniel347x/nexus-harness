@@ -57,7 +57,8 @@ def test_conflicting_history_never_hidden(isolated_home):
 
 
 @pytest.mark.parametrize('name', ['settings.json.bak-222', 'settings.json.bak',
-                                  'settings.json.backup.20261027', 'settings.json~'])
+                                  'settings.json.backup.20261027', 'settings.json~',
+                                  'OC-SENTINEL-DO-NOT-DELETE'])
 def test_backup_artifacts_stay_private_and_do_not_block_switch(isolated_home, name):
     home = isolated_home
     native(home)
