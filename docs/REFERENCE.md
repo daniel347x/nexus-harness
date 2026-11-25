@@ -451,10 +451,33 @@ a plain question's. The decision is kept per question's words (`threads.json`, `
 question is answered, so a re-ask, a poll or `--wait-on` makes no new call; a failed call answers the question on
 its own, with a note. The entry
 records the attached and dropped questions (`thread`), projected additively as `detail.summary.thread`.
-**`--standalone`** (for agents' questions) skips the selector, keeps the plain question's key and stores the entry
-with `standalone: true`, which `earlier_questions` never offers, so an agent's question never joins Dan's thread;
-the same words later asked without it make the account an ordinary one, and a rebuild by a standalone ask never
-takes an ordinary one back. Without a question the flag does nothing; `--wait-on` takes it from the receipt.
+Beyond the ten, up to 40 older questions (`OLDER_QUESTIONS`, from the history below, one per distinct words) reach
+the gatherer one line each in the same form, naming their records, under *Older questions about this program*; it
+attaches one with `earlier N` too. **`--standalone`** is accepted and ignored, with one line on stderr: every
+question joins the program's shared history (a stored `standalone` mark no longer keeps one out; `--wait-on` still
+takes a legacy receipt's mark, so its second look keeps its key).
+
+**The history** (contract [ap:NO3P6I] §1). Every answered question is kept for good as a slim record,
+`view-summaries/v2/‹program›/questions/‹run id›.json` (`v`, `runId`, `program`, `key`, `question`, `answer`,
+`askedAt`, `answeredAt`, `asker`, `nodes`, `size`, `partial`), written at publication beside the entry, one file per
+run (a second publication cycle of one run is `‹run›-2`), so a `--refresh` never loses the earlier answer. The sweep
+never removes it; the heavy entry beside it (cut, manifest, fingerprints) still ages out. `asker` is `{kind, session,
+runtime, program, own}`: `kind` is `oc_managers.caller_identity` on the receipt's caller (`manager`, `fork`,
+`conductor`, `worker`, `lead_seat`, `helper`, `inbox`, `session`, `unknown`), `prompt_author` with
+`--prompt-author`; `own` when the asker's program is this one. Entries stored before the history are backfilled once,
+on a program's first history read and by every sweep before an entry can go (legacy asker: `prompt_author` when
+marked, else `manager`). `Cache.questions(since, limit)` reads them, newest first. Looking is free (no build, no model,
+no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N] [--json]`** lists them, 30 by
+default, one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] ‹session, 12› · "‹question, 160›" · ‹size› ·
+‹[ap:node] | no node›` (`--json`: the records without their answers); **`oc.sh view --answer RUN [--json]`** prints one
+word for word (a header, `Question:`, `Answer:`; over 400 lines, its head and tail and where the whole text is; an
+unknown run: exit 1, one line). **The answer node** `🧾 Answer · ‹run› · ‹the question's first words›` (its note: the
+header line, `Question:` and the question, `---`, then the answer byte for byte, verified by an exact read) is written
+by the boom under every **`--keep-under S`** (repeatable; also with `--answer RUN`; a joiner's are appended to the
+receipt's `keepUnder`): a build's by its owner at publication, a stored answer's by the command at once; with none,
+under the run's own `🧰 Boom answer` socket. One node per (parent, run): an existing one is verified, never
+duplicated. It prints `🧾 Answer [ap:…] under [ap:S]`, or one `⚠️` line: a failed write never fails the answer. The
+packet, its changes and the metadata probe leave `🧾 Answer ·` nodes out (`oc_view_story.without_answers`).
 **`--prompt-author`** (a quick program's prompt author asking about its own program) is the opposite: an ordinary
 question in the same thread, under the ordinary key, marked `promptAuthor: true` on its receipt and on its entry only
 while every ask was the author's (Dan asking the same words, or joining its build, makes it his). Once an author's
@@ -464,10 +487,10 @@ related author question stays selectable; a history of Dan's alone gets the prom
 read from its own environment (`callerSession`), and any caller that joins the build are named in the gatherer's and
 the answering agent's briefs, and in the chained-ask request, as waiting: never asked and never paused. This is
 prompt-only: `oc.sh ask` and `steer` do not refuse it. `--wait-on` takes the flag from the receipt. To copy an answer
-byte for byte, take its run id (JSON `detail.summary.update.runId`, or `build.runId` when `cache.focusMatched`), wait
-with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure wait: 0 ready, 4 failed, 2 still building), then
-take the text of the entry whose `account.runId` is RUN (`jq -j .account.text`), never `summary.text`, which carries a
-fallback label or the live messages. The JSON receipt example requires `jq` in WSL (`sudo apt-get install -y jq`).
+byte for byte, keep it with `--keep-under`, or take its run id (JSON `detail.summary.update.runId`, or `build.runId`
+when `cache.focusMatched`), wait with `oc.sh view --wait-on RUN --no-summary --wait 3000` (a pure wait: 0 ready, 4
+failed, 2 still building), then `oc.sh view --answer RUN --json` (its `answer` field), never `summary.text`, which
+carries a fallback label or the live messages.
 
 **Immediate display and the common background owner.** Without `--wait`, a verbose request displays its requested account first,
 else a labelled fallback: for the standing account, the newest standing account (an earlier boom version's accounts
@@ -571,10 +594,12 @@ local publication/flock claims coalesce work; owner loss resumes the same run an
 run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
 Successful publication removes transient scratch. One six-hour-throttled global sweep covers **all** owned
 program caches and run scratch after seven idle days, including abandoned programs: the packet, `threads.json`
-and finished runs by the program's last use, each account by its own (a question unused for a week is gone, so a
-follow-up sees only that week's questions). It protects the standing fallback (or newest usable other if none),
+and finished runs by the program's last use, each account by its own (a question's entry unused for a week is gone,
+so the selector sees only that week's questions; the older ones reach the gatherer from the history). It never
+removes the history (`questions/`): it first writes the record of every stored question lacking one, and keeps an
+entry whose record could not be written. It protects the standing fallback (or newest usable other if none),
 active owners and waits. The boom's seat sockets (the gatherer's and the answering agent's, with their 💬 Q&As),
-older answer APs, marker APs and native History are not cache garbage.
+`🧾 Answer` nodes, older answer APs, marker APs and native History are not cache garbage.
 
 **The standing account's gatherer.** A visible programless quick seat: default `quick-grok47sub-high`
 (`xai/grok-4.7#high`; a question's, below, `quick-grok47sub-xhigh`);
@@ -701,7 +726,7 @@ caller closing does not cancel work.
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
 `--all`, `-v`, `--no-summary`, `--summary-model`, `--tools` and its overrides, `--research-agent`, `--no-chinese`,
-`--hint`, `--hint-file`, `--standalone`, `--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr). An answer stays
+`--hint`, `--hint-file`, `--keep-under`, `--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr; `--keep-under`'s rows are `detail.summary.kept`). An answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
 actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. A tool answer has

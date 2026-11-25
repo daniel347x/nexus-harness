@@ -57,8 +57,14 @@ Usage:
     EOF                                         #   default) or 30K-300K; one program, a question; --helper-agent,
                                                 #   --combiner-model, --check-model; a stored answer is never
                                                 #   rebuilt on its own (--refresh asks again)
-    oc.sh view "[ap:PROG]" -v --standalone --hint-file - --wait 540   # an agent's question, kept out of Dan's
-                                                #   follow-up thread: no selector call, never an earlier question
+    oc.sh view "[ap:PROG]" -v --keep-under "[ap:S]" --hint-file - --wait 540   # the answer also kept as one node
+                                                #   `🧾 Answer · ‹run› · ‹first words›` under S (repeatable), verified;
+                                                #   without it, under the run's own 🧰 Boom answer socket.
+                                                #   --standalone is accepted and ignored: every question joins the
+                                                #   program's shared history
+    oc.sh view "[ap:PROG]" --asked [--since 7d] [--limit N] [--json]   # every stored question, newest first, one
+                                                #   row each; free: no build, no model, no write
+    oc.sh view --answer RUN [--keep-under "[ap:S]"] [--json]   # one stored question and its answer, word for word
     oc.sh view --json -v "[ap:PROG]" --prompt-author --hint-file -   # the program's prompt author asks: an
                                                 #   ordinary question in its history, marked as the author's; its own
                                                 #   session is named to the boom's agents, who never ask or pause it
@@ -142,12 +148,16 @@ characters is inline too. A question with several programs, or none, is refused;
 first passes one small sealed call that picks, from the program's last 10 stored questions (and Dan's own newest
 three, should a prompt author's questions have pushed them out of those ten), those it follows up on, reading their
 whole answers (past 80K tokens across them no call is made: the gatherer picks from all of them); they are attached
-verbatim with their answers and join its cache key; a --standalone question skips that call and is never offered to
-it. A --prompt-author question is an ordinary one, kept in the same history and marked as the author's: the selector
+verbatim with their answers and join its cache key; up to 40 older questions are offered to the gatherer one line
+each. --standalone is accepted and ignored: every question joins the program's shared history. Every answer is kept
+for good as a slim record (`--asked` lists them, `--answer RUN` reads one) and as a 🧾 Answer node (--keep-under S, else
+the run's 🧰 Boom answer socket); the heavy cache entry beside it still ages out.
+A --prompt-author question is an ordinary one, kept in the same history and marked as the author's: the selector
 sees who asked each question, so Dan's own "following up on that" attaches his own question, and the gatherer and
 the answering agent are told the asking session is waiting (never ask it, never have it paused). Its answer has its own key (the question plus the "tools"
-marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. Questions unused for 7 days
-are swept, so a follow-up sees only that week's. The agents and models: --research-agent, --answer-agent,
+marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. A question's cache entry
+unused for 7 days is swept (its slim record stays), so the selector sees only that week's; the gatherer's older lines
+reach the rest. The agents and models: --research-agent, --answer-agent,
 --helper-agent, --combiner-model, --check-model, each beating its OC_VIEW_* twin. A boom seat itself (the answering
 agent, the gatherer) only looks: any summary build it asks for is refused.
 
@@ -1693,6 +1703,45 @@ def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list
     sys.exit(run_find(args))
 
 
+HISTORY_FLAGS = {"--asked": {"--since", "--limit", "--json"}, "--answer": {"--json", "--keep-under"}}
+KEEP_UNDER = re.compile(r"\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,32}")
+
+
+def route_history(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str]) -> None:
+    """--asked and --answer RUN: the boom's history, read from the slim records alone (oc_view_run.show_asked,
+    show_answer): no build, no model, no Workflowy write (but --answer's own --keep-under node)."""
+    if args.asked and args.answer is not None:
+        ap.error("--asked lists a program's questions and --answer RUN reads one: give one of them")
+    verb = "--asked" if args.asked else "--answer"
+    allowed = HISTORY_FLAGS[verb] | {verb, "--standalone", "-v", "--verbose"}  # the last three change nothing here
+    stray = [arg.split("=", 1)[0] for arg in argv if arg.startswith("-") and arg.split("=", 1)[0] not in allowed
+             and arg not in (args.answer, args.since)]
+    if stray:
+        ap.error(f"{stray[0]} does not combine with {verb}, which only looks; it takes "
+                 + ", ".join(sorted(HISTORY_FLAGS[verb])))
+    from oc_view_run import show_answer, show_asked
+    if args.answer is not None:
+        if len(args.program) > 1:
+            ap.error("--answer RUN reads one stored answer: name at most its program")
+        for handle in args.keep_under or []:
+            if not KEEP_UNDER.fullmatch(handle.strip()):
+                ap.error(f"--keep-under {handle!r}: give a Workflowy handle, [ap:CORE], a UUID or its 8-hex segment")
+        sys.exit(show_answer(args.answer.strip(), program=(args.program or [None])[0], keep_under=args.keep_under,
+                             json_mode=args.json))
+    if len(args.program) != 1:
+        ap.error('--asked lists one program\'s questions: name it, e.g. oc.sh view "[ap:PROG]" --asked')
+    if args.limit is not None and args.limit < 0:
+        ap.error("--limit expects 0 (every question) or a positive number")
+    since = None
+    if args.since:
+        from oc_view_cache import since_epoch
+        try:
+            since = since_epoch(args.since)
+        except ValueError as error:
+            ap.error(str(error))
+    sys.exit(show_asked(args.program[0], since=since, limit=args.limit, json_mode=args.json))
+
+
 BOOM_SEAT_LAUNCHERS = ("oc_view.answer", "oc_view.research")   # the boom's own seats: the answering agent, the gatherer
 
 
@@ -1767,7 +1816,7 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Route --usage to the local ledger before loading any summary options. Otherwise route the existing selectors and --find, the sealed standing account with -v, and tool questions with one named program. --no-summary wins; --wait-on restores the receipt without resending.,
+#   comment=Route --usage to the local ledger before loading any summary options. Otherwise route the boom's history (--asked, --answer RUN: route_history, read-only), the existing selectors and --find, the sealed standing account with -v, and tool questions with one named program (--keep-under keeps the answer as a node). --standalone is accepted and ignored with one line. --no-summary wins; --wait-on restores the receipt without resending.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route usage, classic selectors, standing accounts and tool questions."""
@@ -1873,7 +1922,24 @@ def main(argv: list[str] | None = None) -> None:
     hints.add_argument("--hint-file", metavar="PATH",
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--standalone", action="store_true",
-                    help="agents: a question outside Dan's follow-up thread: no follow-up selector call, the plain question's key, and never offered to a later follow-up as an earlier question; no effect without a question")
+                    help="accepted and ignored (it prints one line saying so): every question joins the program's "
+                         "shared history")
+    ap.add_argument("--asked", action="store_true",
+                    help="one named program: every stored question about it, newest first, one row each (run id · "
+                         "answered · who asked · the question's first 160 characters · the answer's size · its "
+                         "🧾 Answer node); --since T (an ISO time, or 7d, 12h) and --limit N (default 30, 0 all) narrow "
+                         "it; --json gives the records without their answers. Free: no build, no model, no write")
+    ap.add_argument("--answer", metavar="RUN", default=None,
+                    help="one stored question and its answer, exactly as stored (a run id from --asked or a build's "
+                         "receipt): never builds, never summarizes; an answer over 400 lines shows its head and tail "
+                         "and where the whole text is; --json the whole record; --keep-under S writes its node")
+    ap.add_argument("--limit", metavar="N", type=int, default=None, help="--asked: how many rows (default 30; 0 all)")
+    ap.add_argument("--keep-under", metavar="HANDLE", action="append", default=None,
+                    help="a question (-v with --hint or --hint-file), or --answer RUN: keep the answer as one node "
+                         "`🧾 Answer · ‹run› · ‹first words›` under HANDLE (repeatable), its note the question and the "
+                         "answer byte for byte, verified; a stored answer's at once, a build's when it publishes; one "
+                         "node per (HANDLE, run). Without it a question's answer is kept under its own 🧰 Boom answer "
+                         "socket. A failed write prints one ⚠️ line and never fails the answer")
     ap.add_argument("--prompt-author", action="store_true",
                     help="the program's prompt author asks (BOOM-FED AUTHOR): an ordinary question, persisted in the "
                          "program's question history and marked as the author's, so the follow-up selector tells it "
@@ -1920,6 +1986,17 @@ def main(argv: list[str] | None = None) -> None:
     if any(arg == "--research" for arg in argv):
         ap.error("unrecognized arguments: --research")
     args = ap.parse_args(argv)
+    if args.standalone:
+        # Dan: "no standalone mode". Accepted and ignored, never refused (a legacy receipt's mark, on --wait-on, below).
+        print("--standalone is ignored: every question joins the program's shared history.", file=sys.stderr)
+        args.standalone = False
+    if args.asked or args.answer is not None:
+        route_history(ap, args, argv)
+    if args.limit is not None:
+        ap.error("--limit belongs to --asked")
+    for handle in args.keep_under or []:
+        if not KEEP_UNDER.fullmatch(handle.strip()):
+            ap.error(f"--keep-under {handle!r}: give a Workflowy handle, [ap:CORE], a UUID or its 8-hex segment")
     finds = [run_id for run_id in args.wait_on or [] if str(run_id).startswith("find-")]
     if args.find is not None or finds:
         route_find(ap, args, argv, finds)
@@ -1966,6 +2043,9 @@ def main(argv: list[str] | None = None) -> None:
         args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
     from oc_view_cache import effective_hint
     question = effective_hint(args.hint) is not None
+    if args.keep_under and not question:
+        ap.error("--keep-under keeps a question's answer: ask one (-v with --hint or --hint-file), or name a stored "
+                 "one with --answer RUN")
     if question and args.verbose and args.summary and not args.wait_on and args.tools is None:
         # One boom, look or ask ([ap:UZA2ED] §4): a question is a tool question, at the default size unless --tools
         # sets one (the receipt decides on --wait-on).
@@ -2001,7 +2081,7 @@ def main(argv: list[str] | None = None) -> None:
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
-                                          ("--standalone", args.standalone),
+                                          ("--keep-under", args.keep_under),
                                           ("--prompt-author", args.prompt_author), ("--refresh", args.refresh),
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
@@ -2026,8 +2106,9 @@ def main(argv: list[str] | None = None) -> None:
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
                      "--json, --records, --no-summary, --summary-model, --tools, --answer-agent, --research-agent, "
-                     "--helper-agent, --combiner-model, --check-model, --no-chinese, --hint, --hint-file, --standalone, "
-                     "--prompt-author, --refresh, --wait, --wait-on and --no-workflowy")
+                     "--helper-agent, --combiner-model, --check-model, --no-chinese, --hint, --hint-file, --keep-under, "
+                     "--prompt-author, --refresh, --wait, --wait-on and --no-workflowy (and, for one program's "
+                     "history, --asked or --answer RUN)")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         if args.verbose and args.summary:

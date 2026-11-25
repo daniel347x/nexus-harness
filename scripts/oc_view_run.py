@@ -169,6 +169,53 @@ def _caller_now():
     return runtime, os.environ.get("CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID") or None
 
 
+def _keep_under(run, parents) -> bool:
+    """Append `--keep-under` targets to the receipt's keepUnder (each once, as given): the starter's and every
+    joiner's, which the owner writes the answer node under at publication. True when the receipt changed."""
+    kept = [parent for parent in run.get("keepUnder") or [] if isinstance(parent, str)]
+    known = {_normal(parent) for parent in kept}
+    added = [parent for parent in dict.fromkeys(str(p).strip() for p in parents or [] if str(p).strip())
+             if _normal(parent) not in known]
+    if added:
+        run["keepUnder"] = kept + added
+    return bool(added)
+
+
+ASKER_KINDS = {"lead seat": "lead_seat"}
+
+
+def asker_of(cache, run, *, identify=None) -> dict:
+    """Who asked a question run ([ap:NO3P6I] §1.5) → {kind, session, runtime, program, own}: oc_managers.caller_identity
+    on the receipt's callerSession and callerRuntime, as result_parent resolves the caller (a Manager's fork is
+    `fork`, a lead seat `lead_seat`); a --prompt-author run is `prompt_author`; no session id is `unknown`, an
+    unreadable one `session`. `own`: the asker's program is this program. Never raises."""
+    session, runtime = run.get("callerSession") or None, run.get("callerRuntime") or None
+    who = {}
+    if session:
+        try:
+            if identify is None:
+                from oc_managers import caller_identity as identify
+            env = {"CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID": session}
+            who = identify(env, runtime=runtime) or {}
+        except Exception:  # noqa: BLE001 - an unreadable identity is a bare session, never a guess
+            who = {}
+    kind = "fork" if who.get("fork") else ASKER_KINDS.get(who.get("kind"), who.get("kind"))
+    kind = "prompt_author" if run.get("promptAuthor") else kind or ("session" if session else "unknown")
+    program = who.get("program") or None
+    meta = cache.load_program() or {}
+    names = {_normal(name) for name in [run.get("target"), run.get("program"), meta.get("handle"),
+                                         *(meta.get("aliases") or [])] if name}
+    return {"kind": kind, "session": session, "runtime": runtime, "program": program,
+            "own": bool(program) and _normal(program) in names}
+
+
+def _record_id(run) -> str:
+    """The slim record a run's publication writes: its run id, or ‹run›-N for its Nth publication cycle (a --refresh
+    that arrived mid-build publishes again under the same run), so no answer replaces another's record."""
+    cycle = len(run.get("priorCycles") or []) + 1
+    return run["runId"] if cycle == 1 else f"{run['runId']}-{cycle}"
+
+
 def _join(run, *, prompt_author=False, standalone=False):
     """Record a caller joining an active run for its key (request): a session other than the starter is kept in
     "joined" ({"session", "runtime", "promptAuthor"}, each once), so the briefs prepared after it name it as waiting
@@ -202,17 +249,19 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh. The caller (its runtime by nearest ancestor and that runtime's session id from its own environment) is the receipt's callerSession, a --prompt-author question also carries promptAuthor, and a caller joining an active question run is recorded on it (joined, humanJoined), so neither its wait nor its provenance is lost.,
+#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh. The caller (its runtime by nearest ancestor and that runtime's session id from its own environment) is the receipt's callerSession, a --prompt-author question also carries promptAuthor, and a caller joining an active question run is recorded on it (joined, humanJoined), so neither its wait nor its provenance is lost; --keep-under targets ride on the receipt (keepUnder), a joiner's appended, for the owner's answer nodes.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
             json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
             standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None, check_model=None,
-            combiner_model=None, prompt_author=False):
+            combiner_model=None, prompt_author=False, keep_under=None):
     """Only claims and small receipts here; expensive observation and admission belong to the owner.
     `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach;
-    `standalone` (an agent's --standalone question) is carried for the stored entry and --wait-on;
+    `standalone` (a legacy --standalone receipt's, on --wait-on) is carried for the stored entry and --wait-on;
     `no_chinese` (the no-Chinese rule) is carried for the owner's gatherer and --wait-on;
-    `prompt_author` (--prompt-author) is carried as "promptAuthor" for the stored entry, the briefs and --wait-on.
+    `prompt_author` (--prompt-author) is carried as "promptAuthor" for the stored entry, the briefs and --wait-on;
+    `keep_under` (--keep-under) goes on the receipt's keepUnder, a joiner's appended (_keep_under), for the owner
+    to write the answer node under at publication.
     The caller, from its own environment (_caller_now), is the receipt's callerRuntime and callerSession; a caller
     joining an active run is recorded on it (_join), so its provenance and its wait are never lost.
 
@@ -229,7 +278,8 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
         active = _active(cache, key, configuration, no_chinese=no_chinese)
         if active:
             run = active[0]
-            if hint is not None and _join(run, prompt_author=prompt_author, standalone=standalone):
+            joined = hint is not None and _join(run, prompt_author=prompt_author, standalone=standalone)
+            if (hint is not None and _keep_under(run, keep_under)) or joined:
                 cache.save_run(run["runId"], run)
             if refresh:
                 if run.get("kind") != "full" or not run.get("regather"):
@@ -292,6 +342,8 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                **({"thread": thread} if thread else {}), **({"standalone": True} if standalone else {}),
                **({"noChinese": True} if no_chinese else {}),
                **({"promptAuthor": True} if prompt_author and hint is not None else {})}
+        if hint is not None:
+            _keep_under(run, keep_under)
         if tool:
             from oc_view_cache import tool_numbers
             run.update(mode="tools", tools=tools if isinstance(tools, dict) else tool_numbers(None), answerAgent=answer_agent,
@@ -423,26 +475,32 @@ def follow_up_key(program, hint, thread, *, tools=False):
 #   id=oc-view-run@offer_thread,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Tool mode's earlier questions, offered in the run's scratch before the gatherer starts: every candidate follow_up offered is written whole (its question and stored answer) to earlier/01.md … 10.md and given that path, and run["thread"]["block"] becomes what the gatherer is shown: on the bypass all of them, an answer over 4,000 characters elided to its first 2,500 and last 1,000 around its path (elided_block), otherwise one line for each candidate the combiner did not attach (safety_net_lines); saved on the receipt; a run without a tool thread is left as it is.,
+#   comment=Tool mode's earlier questions, offered in the run's scratch before the gatherer starts: every candidate follow_up offered is written whole (its question and stored answer) to earlier/01.md … 10.md and given that path, and run["thread"]["block"] becomes what the gatherer is shown: on the bypass all of them, an answer over 4,000 characters elided to its first 2,500 and last 1,000 around its path (elided_block), otherwise one line for each candidate the combiner did not attach (safety_net_lines); then up to 40 older slim records beyond them (older_questions: one per distinct words, never these words or a candidate's), written whole the same way and shown one line each naming the record (older_lines), so nothing asked is out of reach; saved on the receipt; a run with neither keeps its thread as it is.,
 # ]
 def offer_thread(cache, run):
     """Fill run["thread"]'s "path"s and "block" in the run's scratch (contract [ap:547BDB] §6) and return it.
 
     Each offered candidate is written whole to ‹scratch›/earlier/NN.md from the stored entries; one no longer
-    stored keeps "path" None and is left out of the block. Already offered (a block, and every file still there:
-    an owner restarting while the gatherer may be reading them) is returned as it is."""
-    from oc_view_cache import _usable
-    from oc_view_summary import _earlier_section, elided_block, safety_net_lines
+    stored keeps "path" None and is left out of the block. The older questions ([ap:NO3P6I] §1.6, older_questions)
+    follow them, numbered on, each with "older", "recordId" and "record" (its path), written from its slim record;
+    a run with no candidates gets a thread for them alone. Already offered (a block, and every file still there: an
+    owner restarting while the gatherer may be reading them) is returned as it is."""
+    from oc_view_cache import _usable, effective_hint
+    from oc_view_summary import _earlier_section, elided_block, older_lines, safety_net_lines
     thread = run.get("thread")
-    if not isinstance(thread, dict) or not isinstance(thread.get("offered"), list):
+    if thread is not None and (not isinstance(thread, dict) or not isinstance(thread.get("offered"), list)):
         return thread
-    if isinstance(thread.get("block"), str) and all(row.get("path") is None or Path(row["path"]).is_file()
-                                                    for row in thread["offered"]):
+    if isinstance(thread, dict) and isinstance(thread.get("block"), str) and \
+            all(row.get("path") is None or Path(row["path"]).is_file() for row in thread["offered"]):
         return thread
+    candidates = [row for row in (thread or {}).get("offered") or [] if not row.get("older")]
+    older = older_questions(cache, run.get("hint"), [row["question"] for row in candidates])
+    if thread is None and not older:
+        return None
     folder = Path(run["scratch"]) / "earlier"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     entries, offered, rows = cache.entries(), [], []
-    for row in thread["offered"]:
+    for row in candidates:
         entry = entries.get(row["key"])
         if not _usable(entry):
             offered.append({**row, "path": None})
@@ -452,10 +510,43 @@ def offer_thread(cache, run):
                         + "\n", encoding="utf-8", newline="\n")
         offered.append({**row, "characters": len(text), "path": str(path)})
         rows.append({**offered[-1], "text": text})
-    selected = set(thread.get("selected") or [])
-    block = elided_block(rows) if thread.get("bypass") else safety_net_lines([row for row in rows if row["key"] not in selected])
-    _save_run(cache, run, thread={**thread, "offered": offered, "block": block})
+    selected = set((thread or {}).get("selected") or [])
+    block = elided_block(rows) if (thread or {}).get("bypass") else \
+        safety_net_lines([row for row in rows if row["key"] not in selected])
+    olds = []
+    for number, record in enumerate(older, len(candidates) + 1):
+        author = (record.get("asker") or {}).get("kind") == "prompt_author"
+        path = folder / f"{number:02d}.md"
+        path.write_text(_earlier_section(number, effective_hint(record["question"]), record.get("answeredAt"),
+                                         record["answer"], author=author) + "\n", encoding="utf-8", newline="\n")
+        olds.append({"n": number, "key": record.get("key"), "question": effective_hint(record["question"]),
+                     "at": record.get("answeredAt"), "characters": len(record["answer"]), "path": str(path),
+                     "older": True, "recordId": record["runId"], "record": str(cache.question_path(record["runId"])),
+                     **({"promptAuthor": True} if author else {})})
+    olds = [row for row in olds if row["key"]]
+    block = "\n\n".join(part for part in (block, older_lines(olds, bar=not block)) if part)
+    base = thread if isinstance(thread, dict) else {"candidates": [], "related": [], "questions": [], "tools": True,
+                                                    "selected": [], "selectedBy": None, "bypass": False}
+    _save_run(cache, run, thread={**base, "offered": offered + olds, "block": block})
     return run["thread"]
+
+
+def older_questions(cache, hint, offered_words, *, limit=None) -> list[dict]:
+    """The older questions ([ap:NO3P6I] §1.6): the program's slim records beyond the combiner's candidates, the newest
+    record for each distinct words, never these words or an offered candidate's, at most OLDER_QUESTIONS (the
+    newest), oldest first. A legacy --standalone question is among them like any other."""
+    from oc_view_cache import OLDER_QUESTIONS, effective_hint
+    hint = effective_hint(hint)
+    if hint is None:
+        return []
+    skip, newest = {hint, *(effective_hint(words) for words in offered_words)}, {}
+    for record in cache.questions():  # newest first
+        words = effective_hint(record.get("question"))
+        if words is None or words in skip or words in newest or not record.get("answer", "").strip():
+            continue
+        newest[words] = record
+    rows = list(newest.values())[:OLDER_QUESTIONS if limit is None else limit]
+    return rows[::-1]
 
 
 def _same_words(entries, hint):
@@ -477,12 +568,15 @@ def _same_words(entries, hint):
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
             combiner=None, standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None,
-            check_model=None, combiner_model=None, collected=None, prompt_author=False):
+            check_model=None, combiner_model=None, collected=None, prompt_author=False, keep_under=None, keeper=None):
     """Foreground account observation. No gathering, research agent or account writer is called here; a
     question may make one small follow-up selector call (follow_up) when earlier questions changed.
     `mode` is the request, "summary" or "tools" (anything else reads as "summary"); it is recorded, never keyed.
-    `standalone` (an agent's question, --standalone) makes no selector call and is stored apart from
-    Dan's thread: earlier_questions never offers it. `prompt_author` (--prompt-author) is an ordinary question in
+    `standalone` (only a legacy --standalone receipt's, on --wait-on: the flag itself is ignored) makes no selector
+    call, so that receipt's second look keeps its key. `keep_under` (--keep-under, a question only) keeps the
+    answer as a node under each target (keep_answer): a stored answer at once (`keeper`, default keep_lines), a
+    build's on its receipt for the owner to write at publication; the rows are the result's "kept".
+    `prompt_author` (--prompt-author) is an ordinary question in
     the same thread and key, marked as the program's prompt author's: the combiner is told so, the run carries it
     (request), and its look never claims an answer for Dan; Dan's own look at the same words does (Cache.touch
     `human`). `no_chinese` (--no-chinese), or a company-facing
@@ -557,6 +651,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                       refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
                       check_unknown=probe.get("changed") is None, research_agent=research_agent,
                       thread=carried, standalone=standalone, no_chinese=no_chinese, **authored,
+                      **({"keep_under": keep_under} if keep_under and hint is not None else {}),
                       **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
                           "check_model": check_model, "combiner_model": combiner_model} if tool else {}))
     # Start ordinary work first. Optional text notification is never its dependency.
@@ -566,6 +661,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         except Exception as error:
             run = {**run, "warning": f"Text wait marker unavailable ({error}); rerun view to poll the local update."}
     own = bool(displayed and displayed_key == key)
+    kept = _keep_now(cache, key, displayed if own else None, run, keep_under, keeper) \
+        if keep_under and hint is not None else []
     account = (displayed or {}).get("account")
     notes = []
     if account:
@@ -631,6 +728,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     at = (account or {}).get("at")
     if account and isinstance((displayed or {}).get("thread"), dict):
         result["thread"] = displayed["thread"]  # the earlier questions this displayed account was built with
+    if kept:
+        result["kept"] = kept
     result.update(mode=mode, live=live, update=run, notes=notes, _json=json_mode,
                   coverage=(displayed or {}).get("coverage"), build=(displayed or {}).get("build"),
                   cache={"action": "fallback" if account and not own else "pending" if run and run.get("state") not in TERMINAL else "hit" if account else "none",
@@ -647,6 +746,24 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     cache.touch(displayed_key, now=now, claim=own and hint is not None and not standalone,
                 human=own and hint is not None and not standalone and not prompt_author)
     return result
+
+
+def _keep_now(cache, key, stored, run, parents, keeper=None) -> list[dict]:
+    """observe's --keep-under: a build for this key still running keeps the targets on its receipt (request did), and
+    the owner writes them at publication: one pending row each. Otherwise the stored answer's node is written (or
+    verified) now, from its slim record (written first if the entry predates it)."""
+    from oc_view_cache import record_id
+    if run and run.get("key") == key and run.get("state") not in TERMINAL:
+        return [{"parent": parent, "ap": None, "ok": True, "pending": True,
+                 "line": f"🧾 Answer under {parent}: written when run {run['runId']} publishes it."} for parent in parents]
+    if not stored:
+        return [{"parent": parent, "ap": None, "ok": False,
+                 "line": f"⚠️ No answer to keep under {parent} yet: this question has no stored answer."}
+                for parent in parents]
+    record = record_id(key, stored)
+    if cache.load_question(record) is None:
+        cache.ensure_question(key)
+    return (keeper or keep_lines)(cache, record, list(parents))
 
 
 def typed_marker(run, *, state=None):
@@ -769,6 +886,128 @@ async def complete_markers(cache, run, *, wf=None):
             cache.save_run(run["runId"], latest)
 
 
+def _publish_question(cache, run, entry):
+    """Write the question's slim record (questions/‹record›.json) beside its just-stored entry: question, answer, who
+    asked (run["asker"], asker_of), when. A recovered publication of the same answer keeps the nodes already written."""
+    from oc_view_cache import effective_hint, is_partial, question_record
+    account, cycles = entry["account"], run.get("priorCycles") or []
+    record = question_record(record=entry["record"], program=run["program"], key=run["key"],
+                             question=effective_hint(run["hint"]), answer=account["text"],
+                             asked_at=(cycles[-1].get("finishedAt") if cycles else None) or run.get("startedAt"),
+                             answered_at=account.get("at"), asker=run.get("asker"), partial=is_partial(account))
+    existing = cache.load_question(record["runId"])
+    if existing and existing.get("answer") == record["answer"]:
+        record["nodes"] = existing.get("nodes") or []
+    cache.save_question(record)
+    return record
+
+
+async def _verified(wf, handle, record, folder) -> bool:
+    """Whether the answer node's note ends with the separator and the stored answer, byte for byte: one exact note-only
+    read (node.read output_file) into `folder`, removed after."""
+    from oc_view_cache import ANSWER_SEPARATOR
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = folder / f"answer-node-{uuid.uuid4().hex}.md"
+    try:
+        _reply(await wf.call("node", "read", {"node_handle": handle, "output_file": str(path)}))
+        return path.read_bytes().decode("utf-8").endswith(ANSWER_SEPARATOR + record["answer"])
+    finally:
+        path.unlink(missing_ok=True)
+
+
+# @beacon[
+#   id=oc-view-run@keep_answer,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The answer node writer ([ap:NO3P6I] §1.3): under each parent, one `🧾 Answer · ‹run› · ‹first words›` node per (parent, run): its note the header, the question verbatim and after `---` the stored answer byte for byte; an existing node (the slim record's nodes) is verified, never duplicated; each new node recorded in the record at once; verified by an exact note read; a failure is one ⚠️ line, never a failed answer. Called by the detached owner at publication and by the command for a stored answer (--keep-under, --answer RUN).,
+# ]
+async def keep_answer(cache, record_id, parents, *, wf, folder=None) -> list[dict]:
+    """Write or verify the answer node of slim record `record_id` under each of `parents` → one row per parent
+    {"parent", "ap", "ok", "line"}: `🧾 Answer [ap:…] under ‹parent›`, or one ⚠️ line. Serialized per record
+    (cache.lock("answer-‹record›")), so the owner and a command never write the same node twice. `folder` holds the
+    verification read's file (default: the boom's scratch). Never raises for one parent's failure."""
+    from oc_view_cache import SCRATCH, answer_note, answer_title
+    folder = Path(folder or Path(getattr(cache, "scratch", SCRATCH)) / "answer-nodes")
+    rows = []
+    with cache.lock("answer-" + record_id):
+        record = cache.load_question(record_id)
+        if record is None:
+            return [{"parent": parent, "ap": None, "ok": False,
+                     "line": f"⚠️ No stored answer for run {record_id}: no answer node under {parent}."}
+                    for parent in parents]
+        program = (cache.load_program() or {}).get("handle") or record.get("program")
+        for parent in dict.fromkeys(parents):
+            known = next((row for row in record["nodes"] if isinstance(row, dict)
+                          and _normal(row.get("parent") or "") == _normal(parent) and row.get("ap")), None)
+            handle, written = (known or {}).get("ap"), False
+            try:
+                if handle is None:
+                    reply = _reply(await wf.call("anchor", "point.capture", {
+                        "parent_handle": parent, "name": answer_title(record),
+                        "content": answer_note(record, program), "ap_id": "auto"}))
+                    handle = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
+                    if not handle:
+                        raise RuntimeError("the capture returned no AP-ID")
+                    written = True
+                    record = cache.load_question(record_id) or record
+                    record["nodes"] = [*record["nodes"], {"parent": parent, "ap": handle}]
+                    cache.save_question(record)
+                ok = await _verified(wf, handle, record, folder)
+                line = (f"🧾 Answer {handle} under {parent}" if ok else
+                        f"⚠️ The answer node {handle} under {parent} " + ("was written, but its note does not match "
+                        if written else "no longer matches ") + f"the stored answer byte for byte; it was not "
+                        f"rewritten (oc.sh view --answer {record_id} reads the stored answer).")
+            except Exception as error:  # noqa: BLE001 - a node never fails the answer
+                ok = False
+                line = (f"⚠️ The answer node " + (f"{handle} " if handle else "") + f"under {parent} was not "
+                        + ("verified" if handle else "written") + f" ({_brief_error(error)}); the answer itself is "
+                        f"stored: oc.sh view --answer {record_id}")
+            rows.append({"parent": parent, "ap": handle, "ok": ok, "line": line})
+    return rows
+
+
+def _brief_error(error) -> str:
+    text = " ".join((str(error) or type(error).__name__).split())
+    return text[:200] + ("…" if len(text) > 200 else "")
+
+
+def keep_lines(cache, record_id, parents, *, writer=None) -> list[dict]:
+    """keep_answer from synchronous code (observe, --answer RUN), with its own Workflowy client; a client that cannot
+    open is one ⚠️ row per parent."""
+    async def write():
+        from oc_view import Workflowy
+        async with Workflowy(lightweight=True) as wf:
+            return await keep_answer(cache, record_id, parents, wf=wf)
+    try:
+        return (writer or (lambda: asyncio.run(write())))()
+    except Exception as error:  # noqa: BLE001
+        return [{"parent": parent, "ap": None, "ok": False,
+                 "line": f"⚠️ The answer node under {parent} was not written ({_brief_error(error)}); the answer "
+                         f"itself is stored: oc.sh view --answer {record_id}"} for parent in parents]
+
+
+async def _answer_nodes(cache, run, wf, *, only_new=False):
+    """The owner's answer nodes for this publication: under every keepUnder target (the asker's and each joiner's,
+    read from the receipt now), else under the run's own 🧰 Boom answer socket (answerSocket). `only_new` (after
+    ready) writes only targets a late joiner added. Rows go on the receipt (answerNodes); a failure is a warning."""
+    latest = cache.load_run(run["runId"]) or run
+    parents = list(latest.get("keepUnder") or []) or ([latest["answerSocket"]] if latest.get("answerSocket") else [])
+    record_id = _record_id(latest)
+    if only_new:
+        known = {_normal(row.get("parent") or "") for row in (cache.load_question(record_id) or {}).get("nodes") or []
+                 if isinstance(row, dict)}
+        parents = [parent for parent in parents if _normal(parent) not in known]
+    if not parents:
+        return []
+    rows = await keep_answer(cache, record_id, parents, wf=wf, folder=Path(run["scratch"]) / "answer-nodes")
+    failed = [row["line"] for row in rows if not row["ok"]]
+    _save_run(cache, run, answerNodes=[*(latest.get("answerNodes") or [] if only_new else []),
+                                       *({key: row[key] for key in ("parent", "ap", "ok")} for row in rows)],
+              **({"warning": " ".join(failed)} if failed else {}))
+    return rows
+
+
 @contextlib.contextmanager
 def writer_slot(root, *, sleep=time.sleep):
     """Six existing sealed calls across processes/checkouts; preparation never takes a writer slot."""
@@ -814,7 +1053,9 @@ def _entry_after(run, previous, account, bundle, base=None):
     """The stored account. Only the standing account carries deltas; a question's account is always a full
     build, recording the earlier questions attached when it is a follow-up. A tool answer's build also records
     "tools" (its size's numbers and the hand-off that reached the answering agent, in tokens) and "answerer"; its
-    gatherer (investigator: its job, asks and hand-off) is kept on both routes, since it always runs (§2.4)."""
+    gatherer (investigator: its job, asks and hand-off) is kept on both routes, since it always runs (§2.4).
+    A question's entry names its slim record ("record", _record_id), which the publication writes beside it
+    (_publish_question): the heavy entry ages out, the record never does."""
     previous, base = previous or {}, base or {}
     delta = run["kind"] == "delta"
     plan = run.get("plan") or {}
@@ -851,6 +1092,13 @@ def _entry_after(run, previous, account, bundle, base=None):
         entry["thread"] = run["threadRecord"]
     else:
         entry.pop("thread", None)
+    # A question's slim record (questions/‹record›.json), the history's own copy of this answer, never swept.
+    if run.get("hint") is not None and str(run["hint"]).strip():
+        entry["record"] = _record_id(run)
+        if isinstance(run.get("asker"), dict):
+            entry["asker"] = run["asker"]  # who asked, on the entry too: a backfilled record keeps it
+    else:
+        entry.pop("record", None)
     # Standalone only while every ask was standalone: an answer Dan already holds stays in his thread.
     if run.get("standalone") and (previous.get("standalone") or not isinstance(previous.get("account"), dict)):
         entry["standalone"] = True
@@ -1392,9 +1640,9 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         # gatherer and the answering agent read them inline, never cropped (fit_frame ran before).
         packet["orientation"] = "\n\n".join(part for part in (packet.get("orientation"), block.get("text"), index["text"])
                                             if part)
-        # The earlier questions, before the gatherer: every offered one in the scratch with its block, the combiner's
-        # picks whole (both agents read them; the route budget counts them).
-        thread = offer_thread(cache, run) if isinstance(run.get("thread"), dict) else None
+        # The earlier questions, before the gatherer: every offered one in the scratch with its block, the older ones one
+        # line each, the combiner's picks whole (both agents read them; the route budget counts them).
+        thread = offer_thread(cache, run)
         picks = thread_block(cache.entries(), thread.get("selected") or [])["text"] if thread else ""
         path = scratch / "earlier-questions.md"
         if picks:
@@ -1481,7 +1729,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         record["dropped"] = [*(record.get("dropped") or []), *dropped]
         if thread.get("offered"):
             record.update(offered=[{**{name: row.get(name) for name in ("n", "key", "question", "at", "characters")},
-                                    **({"promptAuthor": True} if row.get("promptAuthor") else {})}
+                                    **({"promptAuthor": True} if row.get("promptAuthor") else {}),
+                                    **({"older": True, "recordId": row.get("recordId")} if row.get("older") else {})}
                                    for row in thread["offered"]],
                           selectedBy=thread.get("selectedBy"), selected=list(thread.get("selected") or []),
                           bypass=bool(thread.get("bypass")), earlier=list(rendered.get("earlier") or []))
@@ -1510,7 +1759,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One check or build: settle cache and probes before admitting new standing work; when the hour holds changes, retain a short metadata index and filter old records absent from the previous cut. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish once; a lost sealed result is not replayed. Tool mode shares publication but keeps its own gatherer and host-routed answerer.,
+#   comment=One check or build: settle cache and probes before admitting new standing work; when the hour holds changes, retain a short metadata index and filter old records absent from the previous cut. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish once; a lost sealed result is not replayed. Tool mode shares publication but keeps its own gatherer and host-routed answerer. A question's publication also resolves who asked (asker_of), writes its slim record beside the entry (_publish_question: questions/‹run›.json, never swept; a later cycle's ‹run›-N) and then its answer nodes (keep_answer: under every keepUnder target, else its answerSocket; again after ready for a late joiner); a node never fails the answer.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None, bind_quota=False):
@@ -1708,6 +1957,10 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
         _save_run(cache, run, state="publishing", usage={**(run.get("usage") or {}), ("answerer" if tool else "sealed"): {
                   "usage": account.get("usage") or {}, "model": account.get("model"), "effort": account.get("effort"),
                   "account": account.get("account"), "seconds": account.get("seconds")}})
+        question = effective_hint(run.get("hint")) is not None
+        if question and not isinstance(run.get("asker"), dict):
+            # Who asked, resolved once from the receipt's caller (as result_parent resolves it), for the history.
+            _save_run(cache, run, asker=await asyncio.to_thread(asker_of, cache, run))
         with cache.lock():
             current_entry = cache.load_entry(run["key"]) or {}
             old_at = (current_entry.get("account") or {}).get("at") or 0
@@ -1720,11 +1973,20 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                                    "accountPolicy": run["configuration"]["policy"]})
             entry = _entry_after(run, previous, account, bundle, base=base)
             cache.save_entry(run["key"], entry)
+            if question:
+                try:
+                    _publish_question(cache, run, entry)
+                except OSError as error:  # the entry holds the answer; the sweep writes its record before it can go
+                    _save_run(cache, run, warning=f"The question's history record was not written ({error}); the "
+                              "next sweep writes it from the stored entry.")
             meta = cache.load_program() or {}
             meta.update(handle=run["target"], registry=bundle.get("registry"), lastUse=clock(),
                         aliases=list(dict.fromkeys([*(meta.get("aliases") or []), run["target"], run["program"]])))
             cache.save_program(meta)
         _save_run(cache, run, localPublished=True)
+        if question:
+            # The answer nodes, after local publication: a node never holds up or fails the stored answer.
+            await _answer_nodes(cache, run, wf)
         latest = cache.load_run(run["runId"]) or run
         if latest.get("fullOwed"):
             (scratch / "generation.json").unlink(missing_ok=True)
@@ -1740,6 +2002,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                           "trimSocket": None} if tool else {}))
             continue
         _save_run(cache, run, state="ready", finishedAt=clock(), error=None, nextAutomaticAt=None)
+        if question:
+            # A caller that joined after the nodes were written and before `ready` added its target too late for them.
+            await _answer_nodes(cache, run, wf, only_new=True)
         await complete_markers(cache, run, wf=wf)
         shutil.rmtree(scratch)
         return run
@@ -1755,6 +2020,93 @@ def find_run(run_id, *, root=None, program=None):
         if value and value.get("runId") == run_id:
             return value
     return None
+
+
+ANSWER_GUARD_LINES, ANSWER_HEAD_LINES, ANSWER_TAIL_LINES = 400, 250, 100
+
+
+# @beacon[
+#   id=oc-view-run@show_asked,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=oc.sh view "[ap:PROG]" --asked [--since T] [--limit N] [--json]: every stored question about one program from its slim records (Cache.questions), newest first, one cropped row each (asked_row: run id · answered · asker · the question's first 160 characters · the answer's size · its node), 30 by default, a last line counting the rest; --json the records without their answers. Free: no build, no model, no Workflowy write.,
+# ]
+def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) -> int:
+    """`--asked` → exit code: 0, or 1 when the program cannot be identified (one line). `since` is epoch seconds;
+    `limit` None is ASKED_LIMIT, 0 every question."""
+    import sys
+    from oc_view_cache import ASKED_LIMIT, Cache, ROOT, asked_row
+    root = Path(root or ROOT)
+    try:
+        program = canonical_program(handle, root=root)
+    except Exception as error:  # noqa: BLE001 - a look never fails loudly
+        print(f"No question history for {handle}: {error}", file=sys.stderr if json_mode else sys.stdout)
+        return 1
+    rows = Cache(program, root=root).questions(since=since)
+    limit = ASKED_LIMIT if limit is None else limit
+    shown = rows[:limit] if limit else rows
+    if json_mode:
+        print(json.dumps([{key: value for key, value in row.items() if key != "answer"} for row in shown],
+                         ensure_ascii=False))
+        return 0
+    if not rows:
+        print(f"No stored questions about {handle}" + (" in that window." if since is not None else "."))
+        return 0
+    print(f"{len(rows)} stored question{'' if len(rows) == 1 else 's'} about {handle}, newest first"
+          + (f" (the newest {len(shown)})" if len(shown) < len(rows) else "") + ":")
+    for row in shown:
+        print(asked_row(row))
+    if len(shown) < len(rows):
+        print(f"… {len(rows) - len(shown)} older: --limit 0 lists every one; oc.sh view --answer RUN reads one.")
+    return 0
+
+
+# @beacon[
+#   id=oc-view-run@show_answer,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=oc.sh view --answer RUN [--keep-under S …] [--json]: one stored question and its answer exactly as its slim record holds them (find_question, any program): a header line, a Question block and an Answer block, an answer over 400 lines shown as its head and tail with where the whole text is; never builds, never summarizes; with --keep-under writes or verifies its answer node under each S (keep_lines); an unknown run is exit 1 and one line.,
+# ]
+def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=None, keeper=None) -> int:
+    """`--answer RUN` → exit code: 0, or 1 when no slim record has that run id (one line, naming a build of that id
+    that is still running)."""
+    import sys
+    from oc_view_cache import Cache, ROOT, answer_header, answer_size, find_question
+    root = Path(root or ROOT)
+    if program:
+        try:
+            program = canonical_program(program, root=root)
+        except Exception:  # noqa: BLE001 - search every program instead
+            program = None
+    folder, record = find_question(run_id, root=root, program=program)
+    if record is None:
+        receipt = find_run(run_id, root=root)
+        why = (f"its build is {receipt.get('state')}: oc.sh view --wait-on {run_id} --wait 540"
+               if receipt and receipt.get("state") not in TERMINAL else "no question history holds that run id")
+        print(f"No stored answer for run {run_id}: {why}.", file=sys.stderr if json_mode else sys.stdout)
+        return 1
+    cache = Cache(folder, root=root)
+    kept = (keeper or keep_lines)(cache, record["runId"], list(keep_under)) if keep_under else []
+    record = cache.load_question(record["runId"]) or record
+    if json_mode:
+        print(json.dumps({**record, **({"kept": kept} if keep_under else {})}, ensure_ascii=False))
+        return 0
+    handle = (cache.load_program() or {}).get("handle") or record.get("program")
+    nodes = [row["ap"] for row in record.get("nodes") or [] if isinstance(row, dict) and row.get("ap")]
+    print(answer_header(record, handle) + f" · {answer_size(record.get('size') or len(record['answer']))} characters"
+          + (" · partial" if record.get("partial") else "") + (" · node " + ", ".join(nodes) if nodes else ""))
+    print("\nQuestion:\n" + record["question"] + "\n\nAnswer:")
+    lines = record["answer"].split("\n")
+    if len(lines) > ANSWER_GUARD_LINES:
+        where = (f"node {nodes[0]} (node.read with start_line/end_line), or " if nodes else "") + \
+            f"the \"answer\" field of {cache.question_path(record['runId'])}"
+        lines = [*lines[:ANSWER_HEAD_LINES],
+                 f"… [lines {ANSWER_HEAD_LINES + 1}–{len(lines) - ANSWER_TAIL_LINES} of {len(lines)} elided: the whole "
+                 f"answer is {where}] …", *lines[-ANSWER_TAIL_LINES:]]
+    print("\n".join(lines))
+    for row in kept:
+        print(row["line"])
+    return 0
 
 
 # @beacon[
@@ -1792,7 +2144,8 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
     as `view_run --measure` composes it for the gatherer and the owner after it: {"bundle", "thread", "gathered",
     "chosen", "threadRecord"} for build_prompt(bundle, …, thread=, gathered=). Direct: the whole packet; gathered:
     the packet's frame with the gatherer's packet selection in place of its history, as the sealed gathered route
-    has it. The thread is every chosen earlier question whole (earlier_keys, thread_block); `chosen`
+    has it. The thread is every chosen earlier question whole (earlier_keys, thread_block; an older one from its slim
+    record when its cache entry is gone); `chosen`
     (the owner's ceiling, past its other steps) replaces that choice with the keys still attached. Confirmed
     incomplete research is labelled in the material and counted against the same ceiling."""
     from oc_view_research import RESEARCH_INCOMPLETE
@@ -1806,7 +2159,10 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
     else:
         bundle = whole
     chosen = earlier_keys(run.get("thread"), rendered.get("earlier")) if chosen is None else list(chosen)
-    thread = thread_block(cache.entries(), chosen) if chosen else {"text": ""}
+    # An older question the gatherer attached may have no cache entry left: its slim record holds the answer.
+    records = {row["key"]: cache.load_question(row["recordId"]) for row in (run.get("thread") or {}).get("offered") or []
+               if isinstance(row, dict) and row.get("older") and row.get("key") in chosen and row.get("recordId")}
+    thread = thread_block(cache.entries(), chosen, records) if chosen else {"text": ""}
     if (run.get("investigator") or {}).get("researchIncomplete"):
         note = (f"**{RESEARCH_INCOMPLETE}** — The gatherer stopped before finishing. "
                 "Use the evidence it saved, and check any gaps that matter to the answer.")

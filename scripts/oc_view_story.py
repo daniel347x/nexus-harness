@@ -143,6 +143,25 @@ def _registry_fixture(row):
     return isinstance(note, str) and note.lstrip().startswith(ARCHIVE_KEY + ":")
 
 
+def _answer_node(row):
+    """A boom answer node (`🧾 Answer · ‹run› · …`, oc_view_run.keep_answer): an asker's kept copy of an answer, never
+    a program record ([ap:NO3P6I] §1.3)."""
+    from oc_view_cache import ANSWER_TITLE
+    return _plain_title((row or {}).get("title") or (row or {}).get("name")).startswith(ANSWER_TITLE)
+
+
+def without_answers(rows):
+    """`rows` without the boom's answer nodes and anything under them, order kept: the packet, its changes and the
+    metadata probe leave them out, so a kept answer is never read back as a program record or counted as a change."""
+    dropped, kept = set(), []
+    for row in rows:
+        if _answer_node(row) or (row.get("parent_id") or row.get("parent")) in dropped:
+            dropped.add(row.get("id") or row.get("uuid"))
+        else:
+            kept.append(row)
+    return kept
+
+
 async def _full_registry(wf, rows):
     """(interface with archived rows, its rows) for the program's own root row in `rows`.
 
@@ -643,7 +662,7 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row.,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row; the boom's 🧾 Answer nodes and anything under them are never selected or counted as changes (without_answers).,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B"):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
@@ -666,7 +685,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     selected item gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the
     first field of its heading.
     """
-    rows = [row for row in rows if not _registry_fixture(row)]
+    rows = [row for row in without_answers(rows) if not _registry_fixture(row)]
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
     interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
     pointer = registry_pointer(interface)
@@ -1678,7 +1697,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is the shared full projection (live root rows merged with the untagged archive fixture the root names, taken from this same scry when it is there, else one revision-cached read; an unreadable fixture is a visible missing entry, never a partial registry).,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is the shared full projection (live root rows merged with the untagged archive fixture the root names, taken from this same scry when it is there, else one revision-cached read; an unreadable fixture is a visible missing entry, never a partial registry); the boom's 🧾 Answer nodes are left out of the inventory (without_answers).,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
@@ -1710,7 +1729,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
                                                           "allow_anchor_dock": True, "include_archives": True}))
         inventory = inventory_from_scry(reply)
-        rows = inventory["rows"]
+        rows = without_answers(inventory["rows"])  # the boom's 🧾 Answer nodes are never program records
     except Exception as error:
         missing.append({"handle": program, "class": "program", "reason": f"Complete cached program inventory unavailable: {error}", "pending": True})
         # A useful root/card/current view can survive a source gap. It is not
@@ -1865,7 +1884,7 @@ async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None)
             ancestry = _json_reply(await wf.call("node", "ancestors", {"node_handle": program, "detail": "full", "metrics": False, "markers": False}))
             root = ancestry["rows"][-1]
         root = {**root, "self_bytes": (reply.get("root_metrics") or {}).get("self_bytes", root.get("self_bytes"))}
-        metadata = [root, *metadata]
+        metadata = [root, *without_answers(metadata)]  # a kept 🧾 Answer node is never a change
     except Exception as error:
         errors.append(f"Program metadata inventory unavailable: {error}")
 

@@ -780,7 +780,9 @@ def test_help_advertises_the_summary_default(capsys):
     assert "quick-opus55-xhigh" in words and "claude-opus-5-5:xhigh" in words and "claude-haiku-5-5:xhigh" in words
     assert "--wait SECONDS" in output.out and "--wait-on RUN" in output.out
     assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
-    assert "--standalone" in output.out and "follow-up thread" in " ".join(output.out.split())
+    assert "--standalone" in output.out and "accepted and ignored" in " ".join(output.out.split())
+    for flag in ("--asked", "--answer RUN", "--limit N", "--keep-under HANDLE"):  # B1: the boom's history
+        assert flag in output.out
 
 
 def test_research_is_an_ordinary_argparse_error_never_a_research_agent(world, capsys):
@@ -806,8 +808,8 @@ def test_refresh_compact_and_disabled_tools_start_no_hidden_account_work(world, 
 
 @pytest.mark.parametrize("argv", [["--tools", "--running"], ["--tools", "--sid", "ses_old"],
                                   ["AAAAAA", "--tools", "--hint", "Q", "--running"],
-                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"], ["--standalone", "AAAAAA"],
-                                  ["--prompt-author", "AAAAAA"]])
+                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"],
+                                  ["--prompt-author", "AAAAAA"], ["--keep-under", "[ap:SOCKET]", "AAAAAA"]])
 def test_new_summary_options_do_not_extend_classic_selectors(world, capsys, argv):
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
@@ -919,14 +921,21 @@ def test_wait_on_resumes_the_build_without_resending_the_question(world, capsys,
     assert "give no program, question or --refresh" in capsys.readouterr().err
 
 
-def test_standalone_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):
+def test_standalone_is_accepted_and_ignored_and_wait_on_restores_a_legacy_receipt_s_mark(world, capsys, monkeypatch):
+    """B1 ([ap:NO3P6I] §1.1): --standalone is accepted, noted in one line and ignored (never refused); a legacy
+    standalone receipt still keeps its key on --wait-on's second look."""
     populated(world)
     calls = []
     monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
     monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
     with pytest.raises(SystemExit) as raised:
         V.main(["-v", "AAAAAA", "--standalone", "--hint", "An agent's question", "--wait", "30"])
-    assert raised.value.code == 0 and [call["standalone"] for call in calls] == [True, True]
+    assert raised.value.code == 0 and [call["standalone"] for call in calls] == [False, False]
+    assert capsys.readouterr().err.count(
+        "--standalone is ignored: every question joins the program's shared history.") == 1
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--standalone", "AAAAAA"])  # with a classic selector too: accepted, ignored, never refused
+    assert raised.value.code == 0 and "--standalone is ignored" in capsys.readouterr().err
     calls[:] = [None]
     monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
                                                             "hint": "An agent's question", "standalone": True})

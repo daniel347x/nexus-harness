@@ -4,11 +4,16 @@ All clocks in this module are epoch seconds. Writer/run state transitions belong
 to oc_view_run, not to this store. Cache.touch records a real cache request and
 offers the throttled, global seven-day sweep; observation of new messages does
 not touch a cache. Ordinary successful operations print nothing.
+
+The boom's history (contract [ap:NO3P6I] §1.4): every answered question also has one slim record,
+``questions/‹run id›.json`` (question, answer, who asked, its answer nodes), written at publication and
+never swept or replaced; the heavy entry beside it (cut, manifest, fingerprints) still ages out.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -60,6 +65,16 @@ THREAD_GUARD_TOKENS = 80_000
 ELIDE_CHARS = 4_000
 ELIDE_HEAD = 2_500
 ELIDE_TAIL = 1_000
+# The boom's history ([ap:NO3P6I] §1.4–1.6): one slim record per answered question, never swept; the answer node's
+# title; `--asked`'s default row count; the older records offered to the gatherer beyond the newest ten.
+QUESTIONS = "questions"
+QUESTION_VERSION = 1
+BACKFILL_MARK = ".backfill"
+RECORD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+ANSWER_TITLE = "🧾 Answer ·"
+ANSWER_TITLE_WORDS = 60
+ASKED_LIMIT = 30
+OLDER_QUESTIONS = 40
 
 
 def opus_tokens(value):
@@ -150,14 +165,14 @@ def account_key(program_uuid, hint, thread=None, tools=False):
 #   id=oc-view-cache@earlier_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The follow-up combiner's candidates: the program's newest stored questions with a usable answer, one per distinct words (the newest answer, either mode), never these words or a standalone question, oldest first by (answered, key); the window is the newest ten, plus Dan's own newest three when a prompt author's questions pushed them out (legacy, unmarked history is Dan's, so it is unchanged); each row says whether only a prompt author asked those words (promptAuthor).,
+#   comment=The follow-up combiner's candidates: the program's newest stored questions with a usable answer, one per distinct words (the newest answer, either mode), never these words, oldest first by (answered, key); a question once stored standalone joins the shared history like any other; the window is the newest ten, plus Dan's own newest three when a prompt author's questions pushed them out (legacy, unmarked history is Dan's, so it is unchanged); each row says whether only a prompt author asked those words (promptAuthor).,
 # ]
 def earlier_questions(entries, hint, limit=THREAD_WINDOW, reserve=THREAD_HUMAN_RESERVE):
     """The program's newest stored questions with a usable answer, oldest first, one per distinct words: the
     newest usable answer to them, whichever mode wrote it (an ordinary answer, a tool answer, the same words in
     another thread). Never this question's own words (the same words asked again are the same question, not an
-    earlier one in its thread) and never a standalone question (an agent's `--standalone`, kept out of Dan's
-    thread); the limit counts distinct words.
+    earlier one in its thread); a stored `standalone` mark (the retired --standalone) no longer keeps a question
+    out: every question joins the program's shared history. The limit counts distinct words.
 
     Each row's "promptAuthor" is True when only the program's prompt author asked those words (every usable entry
     for them is marked `promptAuthor`); an unmarked entry, every entry from before the marker included, is Dan's.
@@ -169,7 +184,7 @@ def earlier_questions(entries, hint, limit=THREAD_WINDOW, reserve=THREAD_HUMAN_R
     newest, dans = {}, set()
     for key, entry in entries.items():
         words = effective_hint(entry.get("hint"))
-        if not _usable(entry) or entry.get("standalone") or words in (None, hint):
+        if not _usable(entry) or words in (None, hint):
             continue
         if not entry.get("promptAuthor"):
             dans.add(words)
@@ -241,11 +256,142 @@ def _fallback(entries):
     return newest_standing(entries) or _newest({key: entry for key, entry in entries.items() if _usable(entry)})
 
 
+# ----------------------------------------------------------------------------- the boom's history (§1.2–1.5)
+
+def record_id(key, entry) -> str:
+    """The slim record id of a stored question entry: the record it names (`record`, written at publication; a
+    run's later publication cycle is ‹run›-N), else the run its account or build names, else legacy-‹key, 24›."""
+    entry = entry or {}
+    for value in (entry.get("record"), (entry.get("account") or {}).get("runId"), (entry.get("build") or {}).get("runId")):
+        if isinstance(value, str) and RECORD_ID.fullmatch(value):
+            return value
+    return "legacy-" + str(key)[:24]
+
+
+def is_partial(account) -> bool:
+    """A tool answer labelled partial by its answering agent (oc_view_answer: `Partial answer —`)."""
+    account = account or {}
+    return bool((account.get("answerer") or {}).get("partialReason")) or \
+        str(account.get("text") or "").startswith("Partial answer —")
+
+
+def question_record(*, record, program, key, question, answer, asked_at, answered_at, asker, partial=False):
+    """One slim record ([ap:NO3P6I] §1.4): {v, runId, program, key, question, answer, askedAt, answeredAt, asker,
+    nodes, size, partial}; `asker` is {kind, session, runtime, program, own} (§1.5); nodes start empty."""
+    asker = asker or {}
+    return {"v": QUESTION_VERSION, "runId": record, "program": program, "key": key, "question": question,
+            "answer": answer, "askedAt": _number(asked_at), "answeredAt": _number(answered_at),
+            "asker": {"kind": asker.get("kind") or "unknown", "session": asker.get("session"),
+                      "runtime": asker.get("runtime"), "program": asker.get("program"), "own": bool(asker.get("own"))},
+            "nodes": [], "size": len(answer or ""), "partial": bool(partial)}
+
+
+def legacy_record(program, key, entry, receipt=None):
+    """The backfill's slim record for a stored question entry that has none: the asker the entry names (since the
+    history), else the legacy rule (prompt_author when marked, else manager: unmarked history is Dan's) with its
+    receipt's session if any."""
+    account, receipt = entry["account"], receipt or {}
+    asker = entry.get("asker") if isinstance(entry.get("asker"), dict) else {
+        "kind": "prompt_author" if entry.get("promptAuthor") else "manager",
+        "session": receipt.get("callerSession"), "runtime": receipt.get("callerRuntime")}
+    return question_record(record=record_id(key, entry), program=program, key=key,
+                           question=effective_hint(entry.get("hint")), answer=account["text"],
+                           asked_at=receipt.get("startedAt"), answered_at=account.get("at"), asker=asker,
+                           partial=is_partial(account))
+
+
+def _record(value):
+    """A readable slim record, or None."""
+    if (isinstance(value, dict) and isinstance(value.get("runId"), str) and RECORD_ID.fullmatch(value["runId"])
+            and isinstance(value.get("question"), str) and isinstance(value.get("answer"), str)):
+        if not isinstance(value.get("nodes"), list):
+            value["nodes"] = []
+        return value
+    return None
+
+
+def utc_minute(at) -> str:
+    """`YYYY-MM-DD HH:MM`Z, the history's one clock."""
+    try:
+        return datetime.fromtimestamp(float(at), timezone.utc).strftime("%Y-%m-%d %H:%M") + "Z"
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "unknown time"
+
+
+def answer_size(characters) -> str:
+    """An answer's size in characters, e.g. 950, 8.4K, 1.2M."""
+    count = int(characters or 0)
+    return str(count) if count < 1000 else f"{count / 1000:.1f}K" if count < 1_000_000 else f"{count / 1_000_000:.1f}M"
+
+
+def asker_text(asker, *, short=False) -> str:
+    """`‹kind›[ own][ ‹session›]`, the session cut to 12 characters when `short` (the `--asked` row)."""
+    asker = asker or {}
+    session = str(asker.get("session") or "")
+    return ((asker.get("kind") or "unknown") + (" own" if asker.get("own") else "")
+            + (" " + (session[:12] if short else session) if session else ""))
+
+
+def asked_row(record) -> str:
+    """One `--asked` row ([ap:NO3P6I] §1.2): run id · answered · asker · the question's first 160 characters · the
+    answer's size · its first node or `no node`."""
+    question = " ".join(str(record.get("question") or "").split())
+    nodes = [row["ap"] for row in record.get("nodes") or [] if isinstance(row, dict) and row.get("ap")]
+    size = record.get("size") if isinstance(record.get("size"), int) else len(record.get("answer") or "")
+    return " · ".join([str(record.get("runId")), utc_minute(record.get("answeredAt")), asker_text(record.get("asker"), short=True),
+                       '"' + question[:160] + ("…" if len(question) > 160 else "") + '"', answer_size(size),
+                       nodes[0] if nodes else "no node"])
+
+
+def answer_title(record) -> str:
+    """The answer node's title: `🧾 Answer · ‹run id› · ‹the question's first words›`, the words at most 60
+    characters, cut at a word boundary, `…` when cut."""
+    words = " ".join(str(record.get("question") or "").split())
+    if len(words) > ANSWER_TITLE_WORDS:
+        cut = words[:ANSWER_TITLE_WORDS - 1]
+        if words[ANSWER_TITLE_WORDS - 1] != " " and " " in cut:
+            cut = cut[:cut.rfind(" ")]
+        words = cut.rstrip() + "…"
+    return f"{ANSWER_TITLE} {record['runId']} · {words}"
+
+
+def answer_header(record, program) -> str:
+    """`Run ‹id› · answered ‹YYYY-MM-DD HH:MM›Z · asked by ‹asker› · program ‹handle›`: the node's first line and
+    --answer's header."""
+    return (f"Run {record['runId']} · answered {utc_minute(record.get('answeredAt'))} · asked by "
+            f"{asker_text(record.get('asker'))} · program {program}")
+
+
+ANSWER_SEPARATOR = "\n\n---\n\n"
+
+
+def answer_note(record, program) -> str:
+    """The answer node's note ([ap:NO3P6I] §1.3): the header, a blank line, `Question:` and the question verbatim, a
+    blank line, `---`, a blank line, then the answer byte for byte (the tail its verification compares)."""
+    return answer_header(record, program) + "\n\nQuestion:\n" + record["question"] + ANSWER_SEPARATOR + record["answer"]
+
+
+def since_epoch(text, now=None) -> float:
+    """`--asked --since T`: an ISO time (a bare date or a time without a zone is UTC) or a span back from now
+    (90m, 12h, 7d, 2w) → epoch seconds; anything else raises ValueError."""
+    now = time.time() if now is None else now
+    value = str(text or "").strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([mhdw])", value, re.I)
+    if match:
+        return now - float(match.group(1)) * {"m": 60, "h": HOUR, "d": DAY, "w": 7 * DAY}[match.group(2).lower()]
+    try:
+        parsed = datetime.fromisoformat(re.sub(r"[zZ]$", "+00:00", value))
+    except ValueError:
+        raise ValueError(f"--since {text!r}: use an ISO time (2026-11-24 or 2026-11-24T08:00Z) or a span such as "
+                         "7d or 12h") from None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
 # @beacon[
 #   id=oc-view-cache@Cache,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One local per-program store for exact-focus accounts self-contained gathering and common run receipts; read errors miss verified atomic write failures propagate and flock coordinates publication with global last-use cleanup.,
+#   comment=One local per-program store for exact-focus accounts self-contained gathering common run receipts and the boom's history (one slim record per answered question, questions/‹run›.json, never swept); read errors miss verified atomic write failures propagate and flock coordinates publication with global last-use cleanup.,
 # ]
 class Cache:
     """Persistent accounts and common-run files shared across checkouts.
@@ -418,6 +564,117 @@ class Cache:
                         if (value := _json(path)) is not None]
         except OSError:
             return []
+
+    def question_path(self, record):
+        """questions/‹record›.json; a record id that is not a run id (a path, say) raises ValueError."""
+        if not RECORD_ID.fullmatch(str(record or "")):
+            raise ValueError(f"not a boom run id: {record!r}")
+        return self.directory / QUESTIONS / f"{record}.json"
+
+    def load_question(self, record):
+        """One slim record by its run id, or None (unknown, unreadable, or not a run id)."""
+        try:
+            path = self.question_path(record)
+            with self._storage():
+                return _record(_json(path))
+        except (OSError, ValueError):
+            return None
+
+    def save_question(self, record):
+        """Publish one slim record (its own file: a later answer under the same key never replaces it)."""
+        with self._storage():
+            _publish_json(self.question_path(record["runId"]), {**record, "program": self.program_uuid})
+
+    # @beacon[
+    #   id=oc-view-cache@Cache.questions,
+    #   slice_labels=opc-boom,
+    #   kind=ast,
+    #   comment=The boom's history read ([ap:NO3P6I] §1.4): every slim record of the program (questions/‹run›.json, never swept), newest answered first, since an epoch time and up to a limit; the first read backfills the records of question entries stored before the history (backfill_questions). Used by --asked, the gatherer's older-question lines and oc.sh engage.,
+    # ]
+    def questions(self, since=None, limit=None):
+        """The program's slim records, newest answered first: only those answered at or after `since` (epoch
+        seconds), at most `limit` (None or 0: all). The first read backfills (backfill_questions). Free: no model,
+        no build, no Workflowy; unreadable records are skipped."""
+        if not self.directory.is_dir():
+            return []
+        self.backfill_questions()
+        try:
+            with self._storage():
+                rows = [record for path in (self.directory / QUESTIONS).glob("*.json")
+                        if (record := _record(_json(path))) is not None]
+        except OSError:
+            return []
+        if since is not None:
+            rows = [row for row in rows if (_number(row.get("answeredAt")) or 0) >= since]
+        rows.sort(key=lambda row: (_number(row.get("answeredAt")) or 0, row["runId"]), reverse=True)
+        return rows[:limit] if limit else rows
+
+    def backfill_questions(self):
+        """B1's one-time backfill, on the program's first history read (and on every sweep, cache_sweep): a slim
+        record for each stored question entry with a usable answer that has none, then the mark. Idempotent; a
+        record is never replaced. Returns how many it wrote."""
+        mark = self.directory / QUESTIONS / BACKFILL_MARK
+        if mark.is_file():
+            return 0
+        try:
+            with self._storage():
+                written, unsaved = self._keep_questions(self._entries())
+                if not unsaved:
+                    mark.parent.mkdir(parents=True, exist_ok=True)
+                    mark.write_text(f"{QUESTION_VERSION}\n", encoding="utf-8")
+                return written
+        except OSError:
+            return 0
+
+    def ensure_question(self, key):
+        """The slim record of one stored question entry, written now if it has none (the backfill for one key)."""
+        try:
+            with self._storage():
+                entry = self._entry(key)
+                if entry is not None:
+                    self._keep_questions({key: entry})
+        except OSError:
+            pass
+        return self.load_question(record_id(key, self.load_entry(key)))
+
+    def _keep_questions(self, entries):
+        """Under the storage lock: write the missing slim record of every usable question entry (legacy_record) →
+        (records written, keys whose record could not be written: the sweep keeps those entries)."""
+        written, unsaved = 0, set()
+        for key, entry in entries.items():
+            if not _usable(entry) or effective_hint(entry.get("hint")) is None:
+                continue
+            record = record_id(key, entry)
+            path = self.directory / QUESTIONS / f"{record}.json"
+            try:
+                if path.exists():
+                    continue
+                receipt = _json(self.run_path(record) / "run.json")
+                _publish_json(path, legacy_record(self.program_uuid, key, entry,
+                                                  receipt if (receipt or {}).get("runId") == record else None))
+                written += 1
+            except OSError:
+                unsaved.add(key)
+        return written, unsaved
+
+
+def find_question(record, *, root=None, program=None):
+    """(program UUID, slim record) for one run id: from `program`'s history when given, else any program's; a
+    program not yet backfilled is backfilled before it is read. (None, None) when no record has that id."""
+    root = Path(ROOT if root is None else root)
+    if not RECORD_ID.fullmatch(str(record or "")):
+        return None, None
+    folders = ([root / program] if program else
+               sorted(path for path in root.iterdir() if path.is_dir() and not path.name.startswith("."))
+               if root.is_dir() else [])
+    for folder in folders:
+        cache = Cache(folder.name, root)
+        found = cache.load_question(record)
+        if found is None and folder.is_dir() and cache.backfill_questions():
+            found = cache.load_question(record)
+        if found is not None:
+            return folder.name, found
+    return None, None
 
 
 # @beacon[
@@ -597,20 +854,23 @@ def _remove(path, counts, kind):
 #   id=oc-view-cache@cache_sweep,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days (accounts by their own last use, so the follow-up selector sees only questions used within a week); checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
+#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days (accounts by their own last use, so the follow-up selector sees only questions used within a week); never removes the history (questions/): it first writes the slim record of every stored question that lacks one, and keeps an entry whose record could not be written; checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
 # ]
 def cache_sweep(root=None, scratch=None, now=None, force=False):
-    """Collect only regenerable files in these two owned roots, never History/APs.
+    """Collect only regenerable files in these two owned roots, never History/APs or the boom's history.
 
     Program request clocks govern packets, follow-up decisions and terminal/abandoned
     runs. Other account entries use their own request clocks. A held lifetime run lock or
     an exact live owner/waiter witness protects active files and the packet.
     Stable lock inodes are retained and inspected one at a time so cleanup
     neither splits an owner's flock nor holds all historical descriptors.
+    The slim records (questions/) are never removed: before any entry can go, every stored
+    question gets its record (Cache._keep_questions, the backfill), and an entry whose
+    record could not be written stays, so an answer once given is never lost.
     """
     root, scratch = Path(ROOT if root is None else root), Path(SCRATCH if scratch is None else scratch)
     now = time.time() if now is None else now
-    counts = {"gatherings": 0, "accounts": 0, "threads": 0, "runs": 0, "scratch": 0, "errors": 0}
+    counts = {"gatherings": 0, "accounts": 0, "threads": 0, "runs": 0, "scratch": 0, "questions": 0, "errors": 0}
     try:
         with _flock(root / ".sweep.lock", blocking=False) as fd:
             with os.fdopen(os.dup(fd), "r+b") as stamp:
@@ -640,6 +900,9 @@ def cache_sweep(root=None, scratch=None, now=None, force=False):
                 try:
                     with cache.lock(blocking=False), cache._storage(blocking=False):
                         entries = cache._entries()
+                        # The history first: every stored question keeps its slim record before anything can go.
+                        written, unsaved = cache._keep_questions(entries)
+                        counts["questions"] += written
                         program = _json(directory / "program.json")
                         packet = _json(directory / "gathering.json")
                         uses = [_last_use(program, directory / "program.json")]
@@ -685,7 +948,8 @@ def cache_sweep(root=None, scratch=None, now=None, force=False):
                                 entry = entries.get(path.name)
                                 entry_path = path / "entry.json"
                                 use_path = entry_path if entry_path.exists() else path
-                                if path.name != fallback and now - _last_use(entry, use_path) >= IDLE_SECONDS:
+                                if path.name != fallback and path.name not in unsaved and \
+                                        now - _last_use(entry, use_path) >= IDLE_SECONDS:
                                     _remove(path, counts, "accounts")
                         for run_id, receipt in rows.items():
                             handled_scratch.add(run_id)
