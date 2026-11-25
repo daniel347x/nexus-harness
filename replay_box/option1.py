@@ -25,7 +25,7 @@ import sys
 import time
 
 from replay_box import box
-from replay_box.common import ARMS, KIT, RUNS, read_json, write_json, write_private
+from replay_box.common import ARMS, RUNS, read_json, write_json, write_private
 
 SOCKET = "[ap:FA6J2E]"
 BLOCKED = re.compile(r"Connection refused|admin-prohibited|Network is unreachable|No route to host|"
@@ -60,7 +60,7 @@ def box_blocked(run: box.Run) -> list[dict]:
     """Every post-cut tool call whose output looks like the box refused it: the S5 list, read by hand."""
     rows = []
     for i, m in enumerate(_messages(run)):
-        if i < 54 or m.get("type") != "assistant":
+        if i < (0 if run.option3 else 54) or m.get("type") != "assistant":
             continue
         for p in m.get("content") or []:
             if p.get("type") != "tool":
@@ -78,7 +78,7 @@ def provider_errors(run: box.Run) -> list[dict]:
     """Assistant messages that ended in an error (a 401 is the token copy refused: the run stops by design)."""
     rows = []
     for i, m in enumerate(_messages(run)):
-        if i >= 54 and m.get("type") == "assistant" and m.get("error"):
+        if i >= (0 if run.option3 else 54) and m.get("type") == "assistant" and m.get("error"):
             rows.append({"msg": i, "error": json.dumps(m.get("error"), ensure_ascii=False)[:800]})
     return rows
 
@@ -88,7 +88,10 @@ def _result_from_stub(run: box.Run) -> tuple[str | None, list[tuple[str, str]]]:
     if not path.exists():
         return None, []
     nodes = read_json(path)
-    prompt = read_json(KIT / "stub/nodes.json")[SOCKET]["note"]
+    prompt = read_json(run.kit / "stub/nodes.json")[SOCKET]["note"]
+    if run.option3:
+        from replay_box.option3_kit import job_text
+        prompt = job_text(prompt, read_json(run.out / "run-label.json")["arm"])
     sock = nodes.get(SOCKET)
     result = None
     if sock:

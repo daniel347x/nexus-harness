@@ -53,8 +53,10 @@ PASTA = ["pasta", "--config-net", "--no-map-gw", "-t", "none", "-u", "none", "-T
 
 
 class Run:
-    def __init__(self, name: str):
+    def __init__(self, name: str, *, option3: bool = False):
         self.name, self.dir = name, RUNS / name
+        self.option3 = option3
+        self.kit = KIT / "option3" if option3 else KIT
         self.home, self.repo, self.worktrees = self.dir / "home", self.dir / "repo", self.dir / "worktrees"
         self.scratch, self.origin, self.out = self.dir / "oc-scratch", self.dir / "origin.git", self.dir / "out"
         self.token = self.dir / "broker_token"
@@ -80,26 +82,28 @@ def git(*args, cwd=None) -> str:
 #   id=oc-replay-box@box.prepare,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Fills one run folder from the kit (home, primary checkout on main at the cut, the box remote, scratch copies); launch() then starts inside.py under pasta.,
+#   comment=Fills one private run folder from the selected cut's kit; Option 3 uses the launch snapshot and copies its Git objects without sharing them across runs.,
 # ]
-def prepare(name: str, *, claude: bool = False) -> Run:
-    """Fill a fresh run folder from the kit. Nothing here touches a live path except as a read-only source."""
-    run = Run(name)
+def prepare(name: str, *, claude: bool = False, option3: bool = False) -> Run:
+    """Fill a fresh run from its kit. Option 3 uses the start snapshot, including frozen service settings."""
+    run = Run(name, option3=option3)
     if run.dir.exists():
         raise SystemExit(f"run {name} already exists: {run.dir}")
     private_dir(run.dir)
-    shutil.copytree(KIT / "home", run.home, symlinks=True)
-    live_service = read_json(HOME / ".config/opencode/service.json")
+    shutil.copytree(run.kit / "home", run.home, symlinks=True)
+    service_env = (read_json(run.kit / "env/service-settings.json") if option3 else
+                   read_json(HOME / ".config/opencode/service.json").get("env") or {})
     write_json(run.home / ".config/opencode/service.json",
                {"hostname": "127.0.0.1", "port": 4096, "password": secrets.token_urlsafe(32),
-                "env": live_service.get("env") or {}})
+                "env": service_env})
     with open(run.home / ".gitconfig", "a", encoding="utf-8") as f:
         f.write(f'[url "{ORIGIN_IN_BOX}"]\n\tinsteadOf = {GITHUB}\n')
-    shutil.copytree(KIT / "files/dictation-state", run.home / ".local/state/opencode-companion/dictation")
+    shutil.copytree(run.kit / "files/dictation-state", run.home / ".local/state/opencode-companion/dictation")
     for sub in (".local/share", ".cache", ".local/state"):
         private_dir(run.home / sub)
     # the primary checkout: the mirror's refs as a non-bare repository on main, origin named as before
-    git("clone", "--mirror", "-q", str(KIT / "origin.git"), str(run.repo / ".git"))
+    git("clone", "--mirror", "-q", *(["--no-hardlinks"] if option3 else []),
+        str(run.kit / "origin.git"), str(run.repo / ".git"))
     gd = ["--git-dir", str(run.repo / ".git"), "--work-tree", str(run.repo)]
     git(*gd, "config", "core.bare", "false")
     git(*gd, "config", "remote.origin.url", GITHUB)
@@ -110,7 +114,7 @@ def prepare(name: str, *, claude: bool = False) -> Run:
     git("init", "-q", "--bare", str(run.origin))
     git(*gd, "push", "-q", str(run.origin), "refs/remotes/origin/*:refs/heads/*")
     private_dir(run.worktrees)
-    shutil.copytree(KIT / "files/oc-scratch", run.scratch)
+    shutil.copytree(run.kit / "files/oc-scratch", run.scratch)
     write_private(run.token, BOX_BEARER + "\n")
     private_dir(run.out)
     write_json(run.out / "prepared.json", {"run": name, "claude": claude, "main": git(*gd, "rev-parse", "HEAD").strip()})
@@ -134,18 +138,21 @@ def bwrap(run: Run, argv: list[str], env: dict[str, str]) -> list[str]:
     for rel in RO_HOME:
         if (HOME / rel).exists():
             b += ["--ro-bind", str(HOME / rel), str(AGENT_HOME / rel)]
+    quick = run.kit / "quick-worker" if run.option3 else QUICK_WORKER
     b += ["--bind", str(run.repo), str(LIVE_REPO), "--bind", str(run.worktrees), str(WORKTREES),
-          "--bind", str(run.scratch), str(SCRATCH_AGENT), "--ro-bind", str(QUICK_WORKER), str(QUICK_WORKER),
-          "--ro-bind", str(NEXUS_VENV), str(NEXUS_VENV), "--ro-bind", str(run.token), str(BROKER_TOKEN),
-          "--clearenv"]
+          "--bind", str(run.scratch), str(SCRATCH_AGENT), "--ro-bind", str(quick), str(QUICK_WORKER),
+          "--ro-bind", str(NEXUS_VENV), str(NEXUS_VENV), "--ro-bind", str(run.token), str(BROKER_TOKEN)]
+    if run.option3 and (run.dir / "harness").is_dir():
+        b += ["--ro-bind", str(run.dir / "harness"), "/var/lib/opencode-companion/harness"]
+    b += ["--clearenv"]
     for k, v in env.items():
         b += ["--setenv", k, v]
     return b + ["--chdir", str(AGENT_HOME), "--"] + argv
 
 
-def agent_env() -> dict[str, str]:
-    """The live service's environment (secrets dummied, Windows interop dropped), as the agent's tools see it."""
-    env = dict(read_json(KIT / "env/service-env.json"))
+def agent_env(kit: Path = KIT) -> dict[str, str]:
+    """The selected cut's service environment, with a private Workflowy bearer and no Windows interop."""
+    env = dict(read_json(kit / "env/service-env.json"))
     env.update(HOME=str(AGENT_HOME), USER="daniel347x", LOGNAME="daniel347x", XDG_RUNTIME_DIR="/run/user/1000",
                SHELL="/bin/bash", WORKFLOWY_MCP_BEARER=BOX_BEARER)
     return env
@@ -156,6 +163,8 @@ def launch(run: Run, mode: str, extra: list[str]) -> int:
     py = sys.executable
     cmd = PASTA + ["--", py, "-m", "replay_box.inside", "--run", run.name, "--mode", mode, *extra]
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(HOME),
-           "PYTHONPATH": f"{REPO}:{REPO / 'scripts'}", "LANG": "C.UTF-8"}
+           "PYTHONPATH": f"{REPO}:{REPO / 'scripts'}", "LANG": "C.UTF-8", "REPLAY_ROOT": str(RUNS.parent)}
+    if mode in ("capture", "capture3") and (tz := os.environ.get("REPLAY_CAPTURE_TZ")):
+        env["REPLAY_CAPTURE_TZ"] = tz
     with open(run.out / f"{mode}-supervisor.log", "a", encoding="utf-8") as log:
         return subprocess.call(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)

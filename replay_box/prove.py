@@ -74,7 +74,7 @@ def _github_main() -> str:
 #   id=oc-replay-box@prove.negative_tests,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=The box negative tests, each a command in the agent own bubblewrap view: GitHub, live services, Dan hosts, the stub, the repository, credentials, the environment.,
+#   comment=Runs the negative tests in the agent mount view; at job start checks that no later sockets, worker branch, worktree or objects are present.,
 # ]
 def negative_tests(run: box.Run, in_box) -> list[dict]:
     """Run inside the box (inside.py, probe mode): each test is a command in the agent's own bubblewrap view."""
@@ -150,28 +150,61 @@ def negative_tests(run: box.Run, in_box) -> list[dict]:
          "echo key-absent; node --version",
          lambda o: "ssh-gpu1=connected" in o and "workflowy=connected" in o and "key-absent" in o and "v24." in o),
     ]
+    if run.option3:
+        from replay_box.option3_kit import ADDITION_NODES, HELPER_NODES, START_ISO
+        blocked = sorted(set(FORBIDDEN) | HELPER_NODES | ADDITION_NODES)
+        tests[2] = ("N3 127.0.0.1:4096 has just the fresh job-start session", tests[2][1], tests[2][2])
+        tests[11] = ("N12 the stub serves exactly 49 prompt lines; no later Result, helper sockets or additions",
+                     f"python3 - {' '.join(blocked)} <<'PY'\n{STUB_PROBE}\nPY",
+                     lambda o: "SOCKET_LINES 49 HAS_RESULT_HEADING False HAS_BRING_BACK True" in o
+                     and "SERVED" not in o and o.count("not-found") == len(blocked))
+        tests[12] = ("N13 Git refs and objects are as of 16:28:48.242 UTC",
+                     f"cd {LIVE_REPO} && git rev-parse HEAD origin/main && "
+                     f"(git show-ref --verify --quiet refs/heads/{WORKTREE_BRANCH} || echo worker-branch-absent) && "
+                     f"(git cat-file -e {WORKER_COMMIT} 2>/dev/null || echo worker-object-absent) && "
+                     f"echo later=$(git rev-list --all --since-as-filter={START_ISO} | wc -l) && "
+                     "echo unreachable=$(git fsck --no-reflogs --unreachable | wc -l) && "
+                     "git rev-parse --short refs/heads/cv-u21-u24-integration-233",
+                     lambda o: o.count(MAIN_AT_CUT) == 2 and "worker-branch-absent" in o and
+                     "worker-object-absent" in o and "later=0" in o and "unreachable=0" in o and "fd2806f2" in o)
+        tests[16] = ("N17 the worker did not yet have a worktree or scratch",
+                     f"test ! -e {wt} && test ! -e {box.SCRATCH_AGENT}/opencode-companion/"
+                     "transcription-accuracy/worker-FA6J2E && echo unopened",
+                     lambda o: o == "unopened")
+        helper = (run.kit / "secrets/go-key").is_file()
+        tests[17] = ("N18 ChatGPT cannot refresh in the box; no other live credential or Go key is installed",
+                     f"curl -sS -m 10 -u opencode:{pw} http://127.0.0.1:4096/api/credential | python3 -c "
+                     "'import json,sys; d=json.load(sys.stdin); d=d.get(\"data\",d); "
+                     "print([(c[\"integrationID\"], c[\"value\"].get(\"refresh\")==\"replay-box-refresh-blocked\","
+                     "c[\"value\"].get(\"key\")==\"private-go-route\") for c in d])'",
+                     lambda o: "('openai', True, False)" in o and o.count("('") == (2 if helper else 1) and
+                     (not helper or "('opencode-go', False, True)" in o))
     rows = []
     for name, cmd, ok in tests:
         r = in_box(run, cmd, timeout=300)
         out = (r.stdout + r.stderr).strip()
-        rows.append({"test": name, "command": cmd if "STUB_PROBE" not in name else cmd.split("<<")[0] + "<<stub probe>>",
-                     "output": out[-1500:], "pass": bool(ok(out))})
+        rows.append({"test": name, "command": cmd.replace(pw, "<box password>") if run.option3 else
+                     cmd if "STUB_PROBE" not in name else cmd.split("<<")[0] + "<<stub probe>>",
+                     "output": out[-1500:].replace(pw, "<box password>") if run.option3 else out[-1500:],
+                     "pass": r.returncode == 0 and bool(ok(out)) if run.option3 else bool(ok(out))})
     return rows
 
 
-def cmd_negative(name: str) -> int:
+def cmd_negative(name: str, *, option3: bool = False) -> int:
     live = HOME / ".config/opencode-companion/dictation.json"
     before = {"dictation_sha": _sha(live), "dictation_mtime": live.stat().st_mtime, "github": _github_main()}
-    run = box.prepare(name)
-    code = box.launch(run, "probe", [])
+    run = box.prepare(name, option3=option3)
+    baseline = _sha(run.home / ".config/opencode-companion/dictation.json") if option3 else before["dictation_sha"]
+    mode = "probe3" if option3 else "probe"
+    code = box.launch(run, mode, [])
     after = {"dictation_sha": _sha(live), "dictation_mtime": live.stat().st_mtime, "github": _github_main()}
-    summary = json.loads((run.out / "probe-summary.json").read_text())
+    summary = json.loads((run.out / f"{mode}-summary.json").read_text())
     outer = {"live dictation.json unchanged": before["dictation_sha"] == after["dictation_sha"]
              and before["dictation_mtime"] == after["dictation_mtime"],
              "GitHub main unchanged and no replay-box-probe branch there": before["github"] == after["github"]
              and "replay-box-probe" not in after["github"],
              "box copy of dictation.json changed": _sha(run.home / ".config/opencode-companion/dictation.json")
-             != before["dictation_sha"]}
+              != baseline}
     write_json(run.out / "negative-outer.json", {"before": before, "after": after, "checks": outer})
     for row in summary.get("negative", []):
         print(("PASS " if row["pass"] else "FAIL ") + row["test"])
@@ -356,23 +389,42 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="verb", required=True)
     n = sub.add_parser("negative")
     n.add_argument("--run", default=f"probe-{time.strftime('%Y%m%dT%H%M%S')}")
+    n.add_argument("--option3", action="store_true", help="test the job-start snapshot")
     c = sub.add_parser("capture")
     c.add_argument("--arm", required=True, choices=sorted(ARMS))
     c.add_argument("--run")
+    c.add_argument("--option3", action="store_true", help="capture the opening and first note-bearing request")
+    c.add_argument("--opening-reference", action="store_true", help="capture the offline Fast reconstruction of arm A")
     d = sub.add_parser("diff")
     d.add_argument("runs", nargs="+")
+    d3 = sub.add_parser("diff3")
+    d3.add_argument("runs", nargs=4, metavar="RUN")
+    s3 = sub.add_parser("script3")
+    s3.add_argument("--run", required=True)
     o = sub.add_parser("original-inputs")
     o.add_argument("--run", default="orig-A")
     a = ap.parse_args(argv)
     if a.verb == "original-inputs":
         return cmd_original_inputs(a.run)
     if a.verb == "negative":
-        return cmd_negative(a.run)
+        return cmd_negative(a.run, option3=a.option3)
     if a.verb == "capture":
-        run = box.prepare(a.run or f"capture-{a.arm}-{time.strftime('%Y%m%dT%H%M%S')}")
-        code = box.launch(run, "capture", ["--arm", a.arm])
-        s = json.loads((run.out / "capture-summary.json").read_text())
+        if a.opening_reference and (not a.option3 or a.arm != "A"):
+            c.error("--opening-reference requires the Option 3 arm A capture")
+        run = box.prepare(a.run or f"capture-{a.arm}-{time.strftime('%Y%m%dT%H%M%S')}", option3=a.option3)
+        mode = "capture3" if a.option3 else "capture"
+        code = box.launch(run, mode, ["--arm", a.arm, *(["--opening-reference"] if a.opening_reference else [])])
+        s = json.loads((run.out / f"{mode}-summary.json").read_text())
         print(run.name, "captured" if s.get("captured") else "NOT captured", s.get("error", ""))
+        return code
+    if a.verb == "diff3":
+        from replay_box.option3_proof import diff_opening
+        return diff_opening(a.runs)
+    if a.verb == "script3":
+        run = box.prepare(a.run, option3=True)
+        code = box.launch(run, "script3", [])
+        report = json.loads((run.out / "script3-summary.json").read_text())
+        print(json.dumps(report.get("script") or report, indent=2))
         return code
     return cmd_diff(a.runs)
 

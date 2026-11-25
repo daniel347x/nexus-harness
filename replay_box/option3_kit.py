@@ -13,7 +13,8 @@ import shutil
 from pathlib import Path
 
 from replay_box.common import (CUT_UTC, KIT, LIVE_REPO, MAIN_AT_CUT, PRESERVE, REPOS, STUDY_SCRATCH,
-                               WORKER_SID, WORKTREE_BRANCH, read_json, sha256_file, write_json, write_private)
+                               WORKER_SID, WORKTREE_BRANCH, OpenCodeAPI, read_json, sha256_file, write_json,
+                               write_private)
 
 START_KIT = KIT / "option3"
 START_MS = 1795537728242
@@ -242,6 +243,23 @@ def stage_measurements(dst: Path) -> dict:
         raise RuntimeError("the frozen ElevenLabs config must hold the key and no live resume hint")
     staged["elevenlabs"] = {"source": "the late kit's unwidened ElevenLabs config", "present": True}
     return staged
+
+
+def stage_go_key() -> None:
+    """Copy only the original helper route's static key; do not activate, refresh or print it."""
+    out = START_KIT / "secrets/go-key"
+    if out.is_file():
+        print("Option 3 already holds its static OpenCode Go key")
+        return
+    raw = OpenCodeAPI.live().get("/api/credential")
+    items = raw.get("data", raw) if isinstance(raw, dict) else raw
+    matches = [row for row in items if row.get("integrationID") == "opencode-go" and row.get("active")
+               and (row.get("value") or {}).get("type") == "key"]
+    if len(matches) != 1 or not matches[0]["value"].get("key"):
+        print("No unique active static OpenCode Go key; helper starts will use the standard refusal")
+        return
+    write_private(out, matches[0]["value"]["key"] + "\n")
+    print("Option 3 staged a static OpenCode Go key")
 
 
 def build_start() -> None:

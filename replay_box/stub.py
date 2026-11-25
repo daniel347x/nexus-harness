@@ -12,6 +12,7 @@ serves only what existed at the cut, 2026-11-24 11:42:19 EST:
   5. anything else: the daemon's own not-found reply.
 Every call goes to out/stub-journal.jsonl; an unanswered one is marked `unanswered` (the run's S5 list). The stub
 never connects anywhere.
+Option 3 uses a separate job-start snapshot and the same server, with its starter view in option3_stub.py.
 
     bash replay_box/box.sh stub --kit KIT/stub --out RUN/out --map '[["/agent/prefix", "/real/prefix"], ...]'
 """
@@ -722,10 +723,15 @@ def main(argv=None) -> int:
     ap.add_argument("--ready-file")
     ap.add_argument("--state", help="an earlier run's stub-nodes.json to start from (the chained Option 2)")
     ap.add_argument("--recorded-extra", action="append", help="more recorded calls (the Conductor's own, Option 2)")
+    ap.add_argument("--option3-arm", choices=tuple("ABC"), help="serve the selected job-start arm")
     a = ap.parse_args(argv)
-    state = json.loads(Path(a.state).read_text(encoding="utf-8")) if a.state else None
-    stub = Stub(Path(a.kit), Path(a.out), json.loads(a.map), state=state,
-                recorded_extra=[Path(x) for x in a.recorded_extra or []])
+    if a.option3_arm:
+        from replay_box.option3_stub import StartStub
+        stub = StartStub(Path(a.kit), Path(a.out), json.loads(a.map), a.option3_arm)
+    else:
+        state = json.loads(Path(a.state).read_text(encoding="utf-8")) if a.state else None
+        stub = Stub(Path(a.kit), Path(a.out), json.loads(a.map), state=state,
+                    recorded_extra=[Path(x) for x in a.recorded_extra or []])
     Handler.stub = stub
     server = http.server.ThreadingHTTPServer((a.bind, a.port), Handler)
     server.daemon_threads = True

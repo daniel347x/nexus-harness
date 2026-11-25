@@ -7,6 +7,7 @@ runs) and drives one mode:
   capture   deliver arm X's #54 with nothing sent upstream; keep the first request body; stop
   option1   deliver arm X's #54 for real; wait for idle; collect the run's outputs
   option2   (the Claude stage) see option2.py
+  probe3, capture3, option3  start with the job's original empty session and repository, not a worktree or history
 Everything it starts is stopped on exit.
 """
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -64,7 +66,7 @@ def wait_port(port: int, timeout: float = 60) -> None:
 
 def in_box(run: box.Run, script: str, timeout: int = 900) -> subprocess.CompletedProcess:
     """One bash script in the agent's own bubblewrap view (git on a run always goes through here)."""
-    return subprocess.run(box.bwrap(run, ["/bin/bash", "-c", script], box.agent_env()), capture_output=True,
+    return subprocess.run(box.bwrap(run, ["/bin/bash", "-c", script], box.agent_env(run.kit)), capture_output=True,
                           text=True, timeout=timeout)
 
 
@@ -97,19 +99,29 @@ git -C {wt} status --short
     return {"worktree_status": r.stdout.strip()}
 
 
-def start_services(run: box.Run, *, capture_only: bool) -> OpenCodeAPI:
-    start("stub", [PY, "-m", "replay_box.stub", "--kit", str(KIT / "stub"), "--out", str(run.out), "--map",
-                   json.dumps(run.path_map())], run)
+def start_services(run: box.Run, *, capture_only: bool, arm: str | None = None,
+                   opening_fixture: bool = False) -> OpenCodeAPI:
+    if run.option3:
+        from replay_box.option3 import start_stub
+        start_stub(run, arm or "A", start)
+    else:
+        start("stub", [PY, "-m", "replay_box.stub", "--kit", str(KIT / "stub"), "--out", str(run.out), "--map",
+                       json.dumps(run.path_map())], run)
     penv = os.environ.copy()
     penv["XDG_STATE_HOME"] = str(run.out / "proxy-state")
     bearer = KIT / "secrets/box-chatgpt-access"
+    go_key = run.kit / "secrets/go-key"
     start("proxy", [PY, "-m", "replay_box.proxy_run", "--proxy-dir", str(KIT / "proxy"), "--capture",
-                    str(run.out / "requests"), *(["--capture-only"] if capture_only else []),
-                    *(["--bearer-file", str(bearer)] if bearer.exists() else [])], run, penv)
+                     str(run.out / "requests"), *(["--capture-only"] if capture_only else []),
+                     *(["--opening-fixture", str(run.kit / "launch.json")] if opening_fixture else []),
+                     *(["--go-key-file", str(go_key)] if run.option3 and go_key.is_file() and not capture_only else []),
+                     *(["--bearer-file", str(bearer)] if bearer.exists() else [])], run, penv)
     wait_port(8766)
     wait_port(4097)
-    start("opencode", box.bwrap(run, [str(box.AGENT_HOME / ".opencode/bin/opencode"), "serve", "--service"],
-                                box.agent_env()), run)
+    env = box.agent_env(run.kit)
+    if capture_only and (tz := os.environ.get("REPLAY_CAPTURE_TZ")):
+        env["TZ"] = tz  # Compare the historical date line; real runs never receive this override.
+    start("opencode", box.bwrap(run, [str(box.AGENT_HOME / ".opencode/bin/opencode"), "serve", "--service"], env), run)
     wait_port(4096, timeout=180)
     api = OpenCodeAPI("http://127.0.0.1:4096", run.password)
     end = time.time() + 120
@@ -198,7 +210,28 @@ def wait_idle(api: OpenCodeAPI, sid: str, deadline_s: int) -> str:
 def git_diff(run: box.Run) -> str:
     """Everything the run changed in its box repository since the cut: main and the worker's branch against
     bc8638d9 (a worker that merges and removes its worktree leaves branch-vs-main empty), then the worktree's
-    uncommitted and untracked files when it still exists. Run in the box's own view."""
+    uncommitted and untracked files when it still exists. For the job-start replay use the actual branches and
+    worktrees created by that worker, not the historical branch name. Run in the box's own view."""
+    if run.option3:
+        base = read_json(run.out / "start-branches.json")
+        refs = in_box(run, f"git -C {LIVE_REPO} for-each-ref --format='%(refname) %(objectname)' refs/heads")
+        parts = [f"cd {LIVE_REPO}", "echo '## main since the cut'", f"git diff {MAIN_AT_CUT} main"]
+        for line in refs.stdout.splitlines():
+            ref, value = line.split()
+            if ref == "refs/heads/main" or value == base.get(ref):
+                continue
+            q = shlex.quote(ref)
+            parts += [f"echo '## changed branch' {q}",
+                      f"git diff {base.get(ref, MAIN_AT_CUT)} {q}"]
+        worktrees = in_box(run, f"git -C {LIVE_REPO} worktree list --porcelain")
+        for line in worktrees.stdout.splitlines():
+            if line.startswith("worktree "):
+                q = shlex.quote(line.removeprefix("worktree "))
+                parts += [f"echo '## uncommitted in' {q}", f"git -C {q} diff", f"git -C {q} diff --cached",
+                          f"git -C {q} ls-files --others --exclude-standard | while IFS= read -r p; do "
+                          f'git -C {q} diff --no-index -- /dev/null "$p" || :; done']
+        r = in_box(run, "\n".join(parts))
+        return r.stdout + r.stderr
     wt = box.WORKTREES / WORKTREE_NAME
     r = in_box(run, f"cd {LIVE_REPO} && echo '## main since the cut' && git diff {MAIN_AT_CUT} main; "
                     f"if ! git diff --quiet main {WORKTREE_BRANCH} 2>/dev/null; then echo '## the branch beyond main'; "
@@ -212,7 +245,16 @@ def collect(run: box.Run, api: OpenCodeAPI, sid: str) -> dict:
     code, export = api.call("GET", f"/api/experimental/session/{sid}/export", timeout=600)
     write_json(run.out / "session-export.json", export)
     wt = box.WORKTREES / WORKTREE_NAME
-    script = f"""cd {LIVE_REPO}
+    if run.option3:
+        from replay_box.option3_kit import START_ISO
+        script = f"""cd {LIVE_REPO}
+echo '## git log --all (after the cut)'; git log --all --since={START_ISO} --format='%h %ci %d %s'
+echo '## primary status'; git status --short --branch
+echo '## worktrees'; git worktree list
+echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/main 2>&1
+"""
+    else:
+        script = f"""cd {LIVE_REPO}
 echo '## git log --all (after the cut)'; git log --all --since=2026-11-24T16:42:19Z --format='%h %ci %d %s'
 echo '## primary status'; git status --short --branch
 echo '## worktrees'; git worktree list
@@ -235,30 +277,61 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
 #   id=oc-replay-box@inside.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=The box supervisor and Option-1 driver inside the run netns: nft rules, stub, payload proxy, OpenCode under bwrap; probe, capture or a real option1 run of arm X, then collect.,
+#   comment=Starts the isolated services and drives a probe, capture or run at either OpenCode cut; Option 3 starts with no worker history or worktree.,
 # ]
 def main(argv=None) -> int:
+    """Supervise the late-cut and job-start OpenCode modes, stopping all private services on exit."""
     ap = argparse.ArgumentParser(prog="inside")
     ap.add_argument("--run", required=True)
-    ap.add_argument("--mode", required=True, choices=("probe", "capture", "option1"))
+    ap.add_argument("--mode", required=True,
+                    choices=("probe", "capture", "option1", "probe3", "capture3", "script3", "option3"))
     ap.add_argument("--arm", choices=sorted(ARMS))
     ap.add_argument("--deadline", type=int, default=5400)
+    ap.add_argument("--opening-reference", action="store_true")
     a = ap.parse_args(argv)
-    run = box.Run(a.run)
+    if a.opening_reference and a.mode != "capture3":
+        ap.error("--opening-reference requires an offline Option 3 capture")
+    run = box.Run(a.run, option3=a.mode.endswith("3"))
     summary: dict = {"run": a.run, "mode": a.mode, "arm": a.arm, "started": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
     try:
         summary.update(network(run))
-        if not (run.worktrees / WORKTREE_NAME).exists():
+        if run.option3:
+            from replay_box import option3
+            option3.install_harness(run, in_box)
+            refs = in_box(run, f"git -C {LIVE_REPO} for-each-ref --format='%(refname) %(objectname)' refs/heads")
+            if refs.returncode:
+                raise RuntimeError("could not witness the job-start branches")
+            write_json(run.out / "start-branches.json", dict(r.split() for r in refs.stdout.splitlines()))
+        elif not (run.worktrees / WORKTREE_NAME).exists():
             summary.update(setup_worktree(run))
-        api = start_services(run, capture_only=a.mode in ("capture", "probe"))
-        sid = import_all(run, api)
+        api = start_services(run, capture_only=a.mode in ("capture", "probe", "capture3", "probe3", "script3"),
+                             arm=a.arm, opening_fixture=a.mode == "capture3")
+        if run.option3:
+            launch = read_json(run.kit / "launch.json")
+            sid = option3.start_session(run, api, launch, capture=a.mode == "capture3", reference=a.opening_reference)
+        else:
+            sid = import_all(run, api)
         summary["sid"] = sid
-        if a.mode == "probe":
+        if a.mode in ("probe", "probe3"):
             write_json(run.out / "box-mcp.json", api.get("/api/mcp", {"location[directory]": str(box.QUICK_WORKER)}))
             code, models = api.call("GET", "/api/model", timeout=120)
             write_json(run.out / "box-models.json", models)
             from replay_box import prove
             summary["negative"] = prove.negative_tests(run, in_box)
+        elif a.mode == "script3":
+            from replay_box.option3_proof import script_proof
+            summary["script"] = script_proof(run, sid, in_box)
+            if not all(summary["script"]["checks"].values()):
+                raise RuntimeError("a scripted side-channel proof failed")
+        elif a.mode == "capture3":
+            summary["delivered"] = option3.opening(api, sid, launch).get("id")
+            end = time.monotonic() + 180
+            while time.monotonic() < end and not (run.out / "requests/0002.json").exists():
+                time.sleep(0.2)
+            api.call("POST", f"/api/session/{sid}/interrupt")
+            summary["captured"] = (run.out / "requests/0002.json").exists()
+            if not summary["captured"]:
+                raise RuntimeError("opening fixture did not lead to the note-bearing request")
         elif a.mode == "capture":
             summary["delivered"] = deliver(api, sid, a.arm)
             end = time.time() + 300
@@ -266,6 +339,8 @@ def main(argv=None) -> int:
                 time.sleep(1)
             api.call("POST", f"/api/session/{sid}/interrupt")
             summary["captured"] = (run.out / "requests/0001.json").exists()
+        elif a.mode == "option3":
+            summary.update(option3.run_worker(run, api, sid, a.arm, launch, a.deadline))
         else:
             summary["delivered"] = deliver(api, sid, a.arm)
             summary["outcome"] = wait_idle(api, sid, a.deadline)

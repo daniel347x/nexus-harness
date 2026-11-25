@@ -1,6 +1,7 @@
 """Step c: build the replay kit from the preserved copies (`preserve`) and read-only reads of live sources.
 
     bash replay_box/box.sh kit build [--only session,repo,dictation,files,home,secrets,stub,claude,reference]
+    bash replay_box/box.sh kit build --only option3,option3-go  # explicit job-start build and static Go key
     bash replay_box/box.sh kit check
 
 Every live read here is read-only: git reads of the primary checkout, GETs on the live OpenCode, tools/list and
@@ -576,10 +577,10 @@ STEPS = {"session": build_session, "repo": build_repo, "dictation": build_dictat
 #   id=oc-replay-box@kit.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=Builds and checks the late-cut replay kit by default; the explicit option3 step builds the independent job-start snapshot.,
+#   comment=Builds and checks the late-cut kit by default; explicit option3 steps build the independent job-start snapshot and stage its static Go key.,
 # ]
 def main(argv=None) -> int:
-    """Build or inspect the late-cut kit, or build the separate Option 3 kit explicitly."""
+    """Build or inspect the late-cut kit, or explicitly stage the separate Option 3 inputs."""
     ap = argparse.ArgumentParser(prog="box.sh kit")
     ap.add_argument("verb", choices=("build", "check"))
     ap.add_argument("--only", default=",".join(STEPS))
@@ -595,6 +596,10 @@ def main(argv=None) -> int:
             from replay_box.option3_kit import build_start
             build_start()
             print(f"kit {name}: done in {time.time() - t:.1f}s")
+            continue
+        if name == "option3-go":
+            from replay_box.option3_kit import stage_go_key
+            stage_go_key()
             continue
         STEPS[name](report)
         report.setdefault("built_at", {})[name] = time.strftime("%Y-%m-%d %H:%M:%S %Z")
