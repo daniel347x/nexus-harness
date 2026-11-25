@@ -2,8 +2,9 @@
 
 `oc.sh backup` (`scripts/oc_backup.py`, settings in `config/backup.json`) backs up WSL home data, selected Windows
 files and local Git work into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`), outside the home and not uploaded.
-The separate daily set goes to the Manager Library (SyncBack → `D:` at 09:00 →
-Backblaze); Backblaze's direct coverage of C: is separate from this job. Why and what: the backup plan [ap:UT4IK9].
+The separate daily set goes to the Manager Library, also on E:, where this system ends. Copying the Library
+off this machine is the user's own, with their own tools, outside this system (recommended; Dan's SyncBack →
+`D:` at 09:00 → Backblaze is one example). Why and what: the backup plan [ap:UT4IK9].
 Check it all with one command:
 
 ```bash
@@ -72,7 +73,9 @@ newest 2, and K the first copy of each of 14 days and 4 weeks, plus the newest i
 keeps every successful archive and holds each missed repository's last good snapshot outside that schedule if
 needed (`oc.sh backup prune --dry-run` shows why).
 
-**Second disk for K (off by default).** To protect against loss of E:, set `groups.K.second_root` in
+**Second disk for K (off by default).** This is the one place this script would copy outside E:, and by
+Dan's line a copy outside E: is outside this system. A separation is proposed in [ap:JZ9UYE] (Question 4);
+the option stays off until Dan decides. To protect against loss of E:, set `groups.K.second_root` in
 `config/backup.json` from `null` to `"/mnt/d/WSL-Git-Backup"` and run `oc.sh backup init` once. The next daily
 run copies K's archives there with the same checksums and independent dated retention. It is outside
 SyncBack's `D:\Backup` mirror. **Backblaze watches D:** and may upload the copies, including private code.

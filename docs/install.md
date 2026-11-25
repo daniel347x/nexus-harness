@@ -186,7 +186,9 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     `systemctl --user list-timers --all`. On a fresh install, a registered
     timer can be healthy before its first run; check the run result once due
     (`oc backup status` for the backup).
-    Configure the separate SyncBack/Backblaze copy only if used ([ap:SDSOWU]).
+    These backups end on E:. A copy off this machine (another disk, the cloud)
+    is not part of this system and not an install step: it is recommended, set
+    up with your own tools, pointed at the Manager Library ([ap:SDSOWU]).
 
 12. **WSL · per-session memory cap and its watcher.** Run `oc memory_cap --install`
     and check `oc memory_cap --status`: the watcher should be active and the
