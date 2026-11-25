@@ -56,6 +56,7 @@ const opcTokens = (() => {
     const storage = options.storage === undefined ? (() => { try { return win.localStorage; } catch (_) { return null; } })() : options.storage;
     const state = {...DEFAULTS};
     try { Object.assign(state, JSON.parse(storage?.getItem(STORE) || '{}')); } catch (_) { /* unreadable choices: the defaults */ }
+    if (options.initial && typeof options.initial === 'object') Object.assign(state, options.initial);   // a link's own view (tokens.html?view=…)
     if (typeof state.filters !== 'object' || !state.filters) state.filters = {};
     const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
     const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0};
@@ -510,7 +511,7 @@ const opcTokens = (() => {
     }
     function drawLanes(canvas, a) {
       const geo = ui.geometry.main, lines = a.lines, width = geo.width, m = geo.m, t0 = geo.t0, t1 = t0 + geo.n * geo.size, trackH = 15, labelW = m.l + 96;
-      const plan = lines.lanes.map(lane => ({lane, ...laneBars(lane, t0, t1)})), height = plan.reduce((h, p) => h + p.tracks * trackH + 9, 6) + 18, ctx = prep(canvas, width, height);
+      const every = lines.lanes.map(lane => ({lane, ...laneBars(lane, t0, t1)})), plan = every.filter(p => p.bars.length), height = plan.reduce((h, p) => h + p.tracks * trackH + 9, 6) + 18, ctx = prep(canvas, width, height);
       const plot = width - labelW - m.r, x = t => labelW + Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) * plot, hits = [];
       let y = 4;
       for (const p of plan) {
@@ -535,7 +536,7 @@ const opcTokens = (() => {
       }
       ctx.fillStyle = DIM; ctx.textAlign = 'center';
       for (const tick of C.timeTicks(t0, t1, Math.max(3, Math.floor(plot / 110)))) ctx.fillText(tick.label, Math.min(width - 20, Math.max(labelW + 14, x(tick.at))), height - 9);
-      ui.hits.lanes = hits;
+      ui.hits.lanes = hits; ui.hits.quiet = every.length - plan.length;
       canvas.setAttribute('aria-label', 'Lines of ' + lines.label + ': ' + lines.lanes.length + ' lanes');
     }
     function laneTip(hit) {
@@ -570,6 +571,7 @@ const opcTokens = (() => {
       const kinds = [...new Set(lines.lanes.flatMap(l => l.components.map(c => c.kind)))], key = el('div', 'tk-legend');
       for (const kind of kinds) { const item = el('span', 'tk-litem'), dot = el('span', 'tk-dot'); dot.style.background = C.KIND_COLORS[kind] || C.KIND_COLORS.other; item.append(dot, doc.createTextNode(kind)); key.append(item); }
       box.append(key);
+      if (ui.hits.quiet) box.append(el('div', 'tk-dim tk-quiet', C.fmtInt(ui.hits.quiet) + ' more line' + (ui.hits.quiet === 1 ? '' : 's') + ' of this program had no round trip in this range and ' + (ui.hits.quiet === 1 ? 'is' : 'are') + ' not drawn; a wider window (or All) shows them.'));
       const p = lines.placed, cover = el('div', 'tk-cover');
       cover.textContent = (p.share === null ? 'No worker tokens to place' : C.fmtShare(p.tokens, p.workers) + ' of this program’s worker tokens are in a line (' + C.fmtTokens(p.tokens) + ' of ' + C.fmtTokens(p.workers) + ')')
         + ' · program-wide (Conductor, pre-pass base): ' + C.fmtTokens(p.whole) + ' · unplaced: ' + C.fmtTokens(p.unplaced) + ' · whole life, rules ' + lines.rules + '.';

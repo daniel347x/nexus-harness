@@ -21,7 +21,10 @@
     // ?embedded=1: a host's sheet already shows the title and Close.
     if (new URLSearchParams(location.search).get('embedded') === '1') document.documentElement.dataset.embedded = 'true';
     else document.getElementById('tk-own').hidden = true;
-    globalThis.opcTokensView = opcTokens.mount(document.getElementById('tokens'));
+    // ?view={…}: a link may carry the pane's choices (window preset or from/to, programs, split, filters, measure, mode).
+    let initial = null;
+    try { initial = JSON.parse(new URLSearchParams(location.search).get('view') || 'null'); } catch (_) { /* an unreadable link opens the remembered view */ }
+    globalThis.opcTokensView = opcTokens.mount(document.getElementById('tokens'), {initial});
   </script>
 </body>
 </html>

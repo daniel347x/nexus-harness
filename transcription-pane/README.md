@@ -4088,7 +4088,8 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 
 **📊 Tokens** in the desktop header (the last button of the pane toggles, in either mode), or **📊 Tokens: where they go** in `/m`'s Context view (under Manager context), opens
 a sheet over the whole page; Close or Escape returns to everything as it was. The same pane is a page of its own at
-`/tokens` (↗ own tab). It reads the usage ledger (`usage.sqlite`, `docs/usage-db.md`) and nothing else; it never writes.
+`/tokens` (↗ own tab), and a link may carry a view: `/tokens?view={"preset":"7d","programs":[{"key":"[ap:CORE]","label":"…"}],"dim":"line"}`.
+  It reads the usage ledger (`usage.sqlite`, `docs/usage-db.md`) and nothing else; it never writes.
 - **Pick a window and programs:** presets (1 h … 30 d, Today, Yesterday, All, each Claude login's week), ‹ ›, zoom out, exact
   times, or drag across the timeline to zoom (↶ back). A preset ends at the ledger's newest build, shown as *Ledger through
   ‹time› · N min old*. **All programs · All quick · All full**, or pick programs by title or handle (each with its shape, its
