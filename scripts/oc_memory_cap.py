@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
@@ -33,6 +34,8 @@ JOURNAL_MATCH = r"^oom-kill:constraint=|A process of this unit has been killed b
 SYSTEMD_OOM = "A process of this unit has been killed by the OOM killer"
 KERNEL = re.compile(r"^oom-kill:constraint=([^,]+),.*?task_memcg=([^,]+),task=(.*),pid=(\d+),uid=\d+")
 AP = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\Z")
+DB_RETRY_S = 1
+DELIVERY_TIMEOUT_S = 240  # Same observation budget as the daily archive's Manager notice.
 
 
 def unit_escape(text: str) -> str:
@@ -98,6 +101,9 @@ def install() -> int:
 
 def event_command(config: cap.Profile, event: dict) -> tuple[str, dict] | None:
     message = event.get("MESSAGE") or ""
+    if isinstance(message, list):
+        # journalctl emits a byte array when a field contains non-printable or invalid UTF-8 bytes.
+        message = bytes(message).decode("utf-8", errors="replace")
     match = KERNEL.match(message) if event.get("_TRANSPORT") == "kernel" else None
     if match:
         path = match[2]
@@ -152,7 +158,14 @@ def event_command(config: cap.Profile, event: dict) -> tuple[str, dict] | None:
     return key, record
 
 
+# @beacon[
+#   id=oc-memory-cap@record_event,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Decode and attribute one journal OOM event through event_command, then persist it by exact command scope. Leave database failures to the watcher's retry queue and bad events to its per-line isolation.,
+# ]
 def record_event(config: cap.Profile, event: dict) -> None:
+    """Record one attributed kill idempotently; the watcher owns skip and retry policy."""
     if found := event_command(config, event):
         key, record = found
         at = int(event["__REALTIME_TIMESTAMP"]) / 1_000_000
@@ -274,17 +287,38 @@ def journal(config: cap.Profile) -> subprocess.Popen:
     )
 
 
+def journal_line_id(event: dict) -> str:
+    for field, label in (("__CURSOR", "cursor"), ("__REALTIME_TIMESTAMP", "timestamp")):
+        value = event.get(field)
+        if isinstance(value, (str, int)) and value:
+            safe = "".join(c if c.isprintable() else " " for c in str(value)[:160])
+            return f"{label} {safe}"
+    return "unidentified line"
+
+
+def watch_log(text: str) -> None:
+    print(f"Command memory cap watcher: {text}.", file=sys.stderr, flush=True)
+
+
 # @beacon[
 #   id=oc-memory-cap@watch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Outside every tools scope, associates kernel and systemd OOM evidence with one durable command incident, even when the command and its shim are gone. Delivers out of band and keeps reading while the Manager route is busy or unavailable.,
+#   comment=Outside the tools scopes, tail OOM evidence per line. Skip malformed records, keep database failures queued for retry, and drain the durable outbox with a bounded notifier subprocess that cannot hold later notices indefinitely.,
 # ]
 def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_worker=None) -> int:
-    """Follow journal evidence and drain the durable outbox without depending on a command's lifetime."""
-    cap.initialize(config)
-    reader = journal(config)
+    """Keep reading through bad lines and database contention; bound only the notice subprocess."""
+    while True:
+        try:
+            cap.initialize(config)
+            reader = journal(config)
+            break
+        except sqlite3.Error as error:
+            watch_log(f"startup database error ({type(error).__name__}); retrying the retained journal")
+            time.sleep(DB_RETRY_S)
     sending = None
+    records: deque[dict] = deque()
+    next_record = next_outbox_read = 0.0
     last_attempt: dict[str, float] = {}
     next_prune = time.monotonic() + 3600
     test_ended = None
@@ -299,28 +333,74 @@ def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_
                 lines = (tail + data).split(b"\n")
                 tail = lines.pop()
                 for line in lines:
-                    record_event(config, json.loads(line))
-            if sending and sending.poll() is not None:
-                if once:
-                    return sending.returncode
-                sending = None
-            if sending is None:
-                now = time.monotonic()
-                rows = outstanding(config)
-                last_attempt = {key: last_attempt[key] for (key,) in rows if key in last_attempt}
-                for (key,) in rows:
-                    if now - last_attempt.get(key, now - 30) < 20:
-                        continue
-                    sending = subprocess.Popen([*delivery, key], stdin=subprocess.DEVNULL)
-                    last_attempt[key] = now
-                    break
-                if test_worker is not None and test_worker.poll() is not None and not rows:
-                    test_ended = test_ended or now
-                    if now - test_ended >= 3:
-                        raise RuntimeError("The disposable allocator exited without a recorded OOM kill")
+                    try:
+                        event = json.loads(line)
+                        if not isinstance(event, dict):
+                            raise TypeError("journal entry is not an object")
+                    except (ValueError, TypeError, RecursionError) as error:
+                        watch_log(f"skipping journal line with no readable cursor or timestamp ({type(error).__name__})")
+                    else:
+                        records.append(event)
+            if time.monotonic() >= next_record:
+                while records:
+                    event = records.popleft()
+                    try:
+                        record_event(config, event)
+                    except sqlite3.Error as error:
+                        records.append(event)
+                        next_record = time.monotonic() + DB_RETRY_S
+                        watch_log(f"database error on journal {journal_line_id(event)} "
+                                  f"({type(error).__name__}); queued for retry")
+                        break
+                    except Exception as error:  # An isolated bad record must not replay on every unit restart.
+                        watch_log(f"skipping journal {journal_line_id(event)} ({type(error).__name__})")
+            if sending is not None:
+                key, child = sending
+                if (code := child.poll()) is not None:
+                    if code in (124, 137, -9):
+                        watch_log(f"delivery subprocess stopped for incident {key} (exit {code}); outbox state kept")
+                    if once:
+                        return code
+                    # Cool down from completion too, so a long failed oldest attempt cannot starve newer ones.
+                    last_attempt[key] = time.monotonic()
+                    sending = None
+            now = time.monotonic()
+            if sending is None and now >= next_outbox_read:
+                try:
+                    rows = outstanding(config)
+                except sqlite3.Error as error:
+                    next_outbox_read = time.monotonic() + DB_RETRY_S
+                    watch_log(f"outbox database error ({type(error).__name__}); will retry")
+                else:
+                    last_attempt = {key: last_attempt[key] for (key,) in rows if key in last_attempt}
+                    # Oldest first among unattempted notices, then give retries their turns.
+                    for (key,) in sorted(rows, key=lambda row: last_attempt.get(row[0], float("-inf"))):
+                        if now - last_attempt.get(key, now - 30) < 20:
+                            continue
+                        last_attempt[key] = now
+                        # The timer owns only this new notifier group, not any agent command or host.
+                        try:
+                            child = subprocess.Popen(
+                                ["/usr/bin/timeout", "--kill-after=5s", f"{DELIVERY_TIMEOUT_S:g}s", *delivery, key],
+                                stdin=subprocess.DEVNULL, start_new_session=True,
+                            )
+                        except OSError as error:
+                            watch_log(f"could not start delivery for incident {key} ({type(error).__name__}); will retry")
+                        else:
+                            sending = key, child
+                        break
+                    if test_worker is not None and test_worker.poll() is not None and not rows and not records:
+                        test_ended = test_ended or now
+                        if now - test_ended >= 3:
+                            raise RuntimeError("The disposable allocator exited without a recorded OOM kill")
             if time.monotonic() > next_prune:
-                prune(config)
-                next_prune = time.monotonic() + 3600
+                try:
+                    prune(config)
+                except sqlite3.Error as error:
+                    next_prune = time.monotonic() + DB_RETRY_S
+                    watch_log(f"prune database error ({type(error).__name__}); will retry")
+                else:
+                    next_prune = time.monotonic() + 3600
     finally:
         # Only the observer's journal subprocess; never a tool command or host.
         if reader.poll() is None:

@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +68,83 @@ def test_kernel_evidence_still_names_a_claude_session_without_a_wrapper_record(r
     _, _, path = cap.scope_for(config, "claude", CCID, "f" * 32)
     _, record = watcher.event_command(config, kernel_event(path, str(Path(path).parent)))
     assert (record["backend"], record["session"], record["trigger"]) == ("claude", CCID, "session limit")
+
+
+@pytest.fixture
+def feed_watch_journal(monkeypatch):
+    """Feed complete journal lines through the watch loop without a live recipient or journal process."""
+    reading, writing = os.pipe()
+    with os.fdopen(reading, "rb", buffering=0) as stream, os.fdopen(writing, "wb", buffering=0) as sink:
+        reader = SimpleNamespace(stdout=stream, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+        monkeypatch.setattr(watcher, "journal", lambda _: reader)
+
+        def feed(*events):
+            for event in events:
+                line = event if isinstance(event, bytes) else json.dumps(event).encode()
+                sink.write(line + b"\n")
+
+        yield feed
+
+
+def test_watch_decodes_byte_array_and_skips_bad_lines_without_replaying_them(receipt, feed_watch_journal, capsys):
+    config, _, path, _ = receipt
+    good = kernel_event(path, config.parent)
+    byte_array = list(good["MESSAGE"].replace("task=cc1", "task=cc\xff").encode("latin-1"))
+    feed_watch_journal(
+        {**good, "__CURSOR": "byte-array-cursor", "MESSAGE": byte_array},
+        {**good, "__CURSOR": "bad-field-cursor", "MESSAGE": ["do not log this payload"]},
+        b"not a JSON record",
+        good,
+    )
+    assert watcher.watch(config, ["/usr/bin/true"], once=True) == 0
+    assert watcher.outstanding(config) == [(CALL,)]
+    record = json.loads(watcher.outstanding(config, CALL)[1])
+    assert record["victim"] == "cc\ufffd (PID 4321)"
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 2 and any("cursor bad-field-cursor" in line for line in lines)
+    assert all("do not log this payload" not in line and "not a JSON record" not in line for line in lines)
+
+
+def test_watch_retries_a_busy_record_and_outbox_without_dropping_the_kill(receipt, feed_watch_journal, monkeypatch, capsys):
+    config, _, path, _ = receipt
+    feed_watch_journal({**kernel_event(path, config.parent), "__CURSOR": "locked-cursor"})
+    attempts = {}
+
+    def fail_first(function):
+        def call(*args, **kwargs):
+            name = function.__name__
+            attempts[name] = attempts.get(name, 0) + 1
+            if attempts[name] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return function(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(cap, "initialize", fail_first(cap.initialize))
+    monkeypatch.setattr(watcher, "record_event", fail_first(watcher.record_event))
+    monkeypatch.setattr(watcher, "outstanding", fail_first(watcher.outstanding))
+    monkeypatch.setattr(watcher, "DB_RETRY_S", 0.01)
+    assert watcher.watch(config, ["/usr/bin/true"], once=True) == 0
+    assert attempts == {"initialize": 2, "record_event": 2, "outstanding": 2}
+    assert watcher.outstanding(config) == [(CALL,)]
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 3
+    assert any("startup database error" in line for line in lines)
+    assert any("cursor locked-cursor" in line and "queued for retry" in line for line in lines)
+    assert any("outbox database error" in line for line in lines)
+
+
+def test_watch_bounds_only_its_delivery_subprocess_and_keeps_the_native_receipt(receipt, feed_watch_journal,
+                                                                         monkeypatch, capsys):
+    config, _, path, _ = receipt
+    watcher.record_event(config, kernel_event(path, config.parent))
+    receipt = {"conversation": "ses_fixture", "message_id": "msg_pinned"}
+    watcher.transition(config, CALL, "sending", receipt)
+    monkeypatch.setattr(watcher, "DELIVERY_TIMEOUT_S", 0.15)
+    assert watcher.watch(config, ["/bin/bash", "-c", "exec /usr/bin/sleep 30"], once=True) == 124
+    _, _, phase, saved = watcher.outstanding(config, CALL)
+    assert phase == "sending" and json.loads(saved) == receipt
+    assert f"delivery subprocess stopped for incident {CALL} (exit 124)" in capsys.readouterr().err
 
 
 def test_missing_attach_runs_once_with_original_environment_cwd_and_status(receipt, monkeypatch, tmp_path, capfd):
@@ -165,7 +244,7 @@ def print_membership(proc, config, owner):
     pid = int(proc.stdout.readline().strip())
     where = cap.cgroup(pid)
     assert where.startswith(f"{config.parent}/{config.slice}-{owner}.slice/oc-mem-")
-    assert cap.cgroup(proc.pid) == "/init.scope"
+    assert cap.cgroup(proc.pid) == cap.cgroup()  # The observer stays outside the lab, even in a capped runner.
     session_path = str(Path(where).parent)
     assert cap.limits_at(session_path) == config.session
     assert cap.limits_at(config.parent) == config.shared
