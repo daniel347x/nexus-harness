@@ -752,6 +752,11 @@ def test_every_final_is_in_the_one_measured_total_and_a_direct_writer_reads_them
         assert result["plan"]["estimatedTokens"] > C.BUDGET_TOKENS and len(packets[0]["consolidations"]) == 12
 
 
+def picks(*related, base=None):
+    """A fake selector's reply, as combine_questions returns it ([ap:NO3P6I] §1.7): {base, related}."""
+    return {"base": base, "related": list(related)}
+
+
 def observe_question(cache, hint, *, combiner, now=10000):
     """A question as the command asks it now: no `tools` given, and still a tool question ([ap:UZA2ED] §4)."""
     return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
@@ -773,7 +778,7 @@ def test_zero_related_gives_the_question_its_own_tool_key_and_the_decision_rides
     seed(cache)
     seed(cache, hint="What happened in leg 2?", at=9100)
     calls = []
-    observed = observe_question(cache, hint, combiner=lambda *a, **k: calls.append(a) or [])
+    observed = observe_question(cache, hint, combiner=lambda *a, **k: calls.append(a) or picks())
     run = observed["update"]
     assert len(calls) == 1 and run["key"] == C.account_key(PROGRAM, hint, tools=True) != C.account_key(PROGRAM, hint)
     assert (run["mode"], run["configuration"], run["tools"]) == ("tools", TOOL_CONFIG, C.tool_numbers(None))
@@ -793,7 +798,7 @@ def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_or
     seen = []
     def combiner(hint, candidates, model, **kw):
         seen.append([row["key"] for row in candidates])
-        return [two, one]  # any order: attached oldest first
+        return picks(two, one)  # any order: attached oldest first
     hint = "Following up on that: who fixed the lock?"
     observed = observe_question(cache, hint, combiner=combiner)
     key = observed["update"]["key"]
@@ -822,9 +827,9 @@ def test_the_same_follow_up_words_in_two_threads_get_two_keys(cache):
     seed(cache)
     first, _ = seed(cache, hint="What happened in leg 2?", at=9000)
     words = "Tell me more about that."
-    thread_a = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]])
+    thread_a = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: picks(rows[-1]["key"]))
     second, _ = seed(cache, hint="What is the proxy's backoff?", at=9500)
-    thread_b = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]], now=10100)
+    thread_b = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: picks(rows[-1]["key"]), now=10100)
     a, b = thread_a["update"]["key"], thread_b["update"]["key"]
     assert a == C.account_key(PROGRAM, words, thread=[first], tools=True)
     assert b == C.account_key(PROGRAM, words, thread=[second], tools=True)
@@ -868,7 +873,7 @@ def test_a_legacy_standalone_receipt_makes_no_selector_call_and_its_answer_joins
     offered = []
     def combiner(new, candidates, model, **kw):
         offered.append([row["key"] for row in candidates])
-        return [row["key"] for row in candidates]  # attach everything it is offered
+        return picks(*[row["key"] for row in candidates])  # attach everything it is offered
     later = observe_question(cache, "Following up on that: why?", combiner=combiner, now=11002)
     assert offered == [[dans, key]] and later["update"]["thread"]["related"] == [dans, key]
 
@@ -932,7 +937,7 @@ def test_a_prompt_author_question_is_an_ordinary_one_marked_on_its_receipt_its_b
     dans, _ = seed(cache, hint="What happened in leg 2?", at=9000)
     told = []
     hint = "For Leg 5's prompt: which rulings since [ap:LEG004] still bind?"
-    observed = tool_observe(cache, hint, combiner=lambda h, rows, model, **kw: told.append(kw) or [], prompt_author=True)
+    observed = tool_observe(cache, hint, combiner=lambda h, rows, model, **kw: told.append(kw) or picks(), prompt_author=True)
     run = observed["update"]
     assert told == [{"title": "Meaningful program", "effort": "xhigh", "author": True}]
     assert run["promptAuthor"] is True and (run["callerRuntime"], run["callerSession"]) == (runtime, session)
@@ -948,7 +953,7 @@ def test_a_prompt_author_question_is_an_ordinary_one_marked_on_its_receipt_its_b
     as_caller(monkeypatch, "claude", "cc-manager")
     later = []
     tool_observe(cache, "Following up on that: why?", now=11001,
-                 combiner=lambda h, rows, model, **kw: later.append(([(r["key"], r["promptAuthor"]) for r in rows], kw)) or [])
+                 combiner=lambda h, rows, model, **kw: later.append(([(r["key"], r["promptAuthor"]) for r in rows], kw)) or picks())
     assert later == [([(dans, False), (run["key"], True)], {"title": "Meaningful program", "effort": "xhigh"})]
     # The author's own second look keeps it the author's; Dan asking the very same words makes it his.
     as_caller(monkeypatch, runtime, session)
@@ -1005,7 +1010,7 @@ def test_more_than_ten_author_questions_never_crowd_out_dans_antecedent_and_the_
 
     def combiner(hint, candidates, model, **kw):
         offered.append([(row["key"], row["promptAuthor"]) for row in candidates])
-        return [dans]
+        return picks(dans)
     words = "Following up on that: who fixed the lock?"
     thread = tool_follow_up(cache, words, combiner=combiner)
     assert offered == [[(dans, False)] + [(key, True) for key in authors[2:]]]
@@ -1052,7 +1057,7 @@ def test_the_published_answer_is_copied_byte_for_byte_from_the_entry_its_run_wro
     def look(now, **kw):
         observed = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="For Leg 5: what binds?",
                              cache=cache, now=now, json_mode=True, live_reader=lambda *a, **k: live,
-                             start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=lambda *a, **k: [],
+                             start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=lambda *a, **k: picks(),
                              tools=TOOLS, prompt_author=True)
         path = tmp_path / f"ask-{now}.json"
         path.write_text(json.dumps({"entries": [{"detail": {"summary": S.summary_wire(observed)}}]}), encoding="utf-8")
@@ -1101,7 +1106,7 @@ def test_follow_up_keeps_only_its_tool_branch(cache):
     one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
     calls = []
     decision = R.follow_up(cache, "And then?", title="T", now=10000,
-                           combiner=lambda *a, **k: calls.append((a[2], k)) or [one])
+                           combiner=lambda *a, **k: calls.append((a[2], k)) or picks(one))
     assert calls == [("claude-opus-5-5", {"title": "T", "effort": "xhigh"})]  # its own model and level, whole answers
     assert decision["tools"] is True and (decision["selected"], decision["selectedBy"]) == ([one], "combiner")
     words = C.account_key(PROGRAM, "And then?")
@@ -1118,7 +1123,7 @@ def test_a_tool_follow_up_sends_whole_answers_to_its_combiner_and_records_the_of
 
     def combiner(hint, candidates, model, **kw):
         calls.append({"hint": hint, "keys": [row["key"] for row in candidates], "model": model, **kw})
-        return [two]
+        return picks(two)
     thread = tool_follow_up(cache, "Who fixed that lock?", combiner=combiner)
     assert calls == [{"hint": "Who fixed that lock?", "keys": [one, two], "model": "claude-opus-5-5",
                       "title": "Meaningful program", "effort": "xhigh"}]
@@ -1152,7 +1157,7 @@ def test_the_tool_guard_is_80k_tokens_over_the_ten_questions_and_whole_answers(c
     keys = [seed(cache, hint=hint, at=9000 + n, account=account(9000 + n, text="a" * size))[0]
             for n, (hint, size) in enumerate(zip(hints, sizes))]
     calls = []
-    thread = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: calls.append(a) or [keys[-1]])
+    thread = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: calls.append(a) or picks(keys[-1]))
     assert thread["guardTokens"] == C.THREAD_GUARD_TOKENS + extra
     assert thread["bypass"] is bypass and len(calls) == (0 if bypass else 1)
     assert [row["key"] for row in thread["offered"]] == keys and [row["n"] for row in thread["offered"]] == list(range(1, 11))
@@ -1176,7 +1181,7 @@ def test_a_tool_decision_is_kept_per_words(cache):
 
     def combiner(new, candidates, model, **kw):
         calls.append(kw["effort"])
-        return [one]
+        return picks(one)
     words = C.account_key(PROGRAM, hint)
     tools = tool_follow_up(cache, hint, combiner=combiner)
     assert calls == ["xhigh"] and cache.load_thread(words + "|tools") == {**tools, "at": 10000}
@@ -1197,11 +1202,77 @@ def test_a_failed_tool_combiner_stands_alone_and_is_never_kept(cache):
     def broken(*a, **k):
         raise RuntimeError("Max quota exhausted")
     thread = tool_follow_up(cache, "And why?", combiner=broken)
-    assert thread == {"candidates": [one], "related": [], "error": "Max quota exhausted", "tools": True}
+    assert thread == {"candidates": [one], "related": [], "base": None, "error": "Max quota exhausted", "tools": True}
     assert cache.load_thread(C.account_key(PROGRAM, "And why?") + "|tools") is None
     assert R.follow_up_key(PROGRAM, "And why?", thread, tools=True) == C.account_key(PROGRAM, "And why?", tools=True)
     bad = tool_follow_up(cache, "And why?", combiner=lambda *a, **k: pytest.fail("no call"), combiner_model="gpt-6.1:high")
     assert "invalid combiner model" in bad["error"] and bad["related"] == [] and bad["tools"] is True
+
+
+def test_a_base_only_reply_attaches_its_question_and_records_it_as_the_base(cache, monkeypatch):
+    """[ap:NO3P6I] §1.7, E3 [ap:KLWN5E] build note 1: under the new bar the selector often names the earlier question
+    only as `base` ({"base": 1, "related": []}); reading `related` alone would attach nothing. Through the real
+    combine_questions: base and related are both attached, oldest first, the base's key kept as "base", and the key
+    covers every attached question."""
+    seed(cache)
+    one, _ = seed(cache, hint="Is the archive still failing to parse ConductorState?", at=9000)
+    two, _ = seed(cache, hint="Who owns U24 now?", at=9100)
+    three, _ = seed(cache, hint="What did the proxy cost?", at=9200)
+    replies = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, prompt, model, effort, limit:
+                                                              {"text": replies.pop(0)}))
+
+    def decide(hint, reply):
+        replies.append(reply)
+        return R.follow_up(cache, hint, now=10000)
+    words = "Is ConductorState still failing to parse in the daily archive?"
+    alone = decide(words, '{"base": 1, "related": []}')
+    assert (alone["base"], alone["related"], alone["selected"]) == (one, [one], [one])
+    assert alone["questions"] == ["Is the archive still failing to parse ConductorState?"]
+    assert R.follow_up_key(PROGRAM, words, alone, tools=True) == C.account_key(PROGRAM, words, thread=[one], tools=True)
+    both = decide("And U24's owner, and the archive?", 'Chosen.\n{"base": 3, "related": [2, 1]}')
+    assert (both["base"], both["selected"]) == (three, [one, two, three])  # oldest first, the base among them
+    twice = decide("The archive again?", '{"base": 1, "related": [1, 2]}')
+    assert (twice["base"], twice["selected"]) == (one, [one, two])  # a base also listed counts once
+    old = decide("Following up on that?", '{"related": [2]}')
+    assert (old["base"], old["selected"]) == (None, [two])  # the older reply: no base
+    outside = decide("What else?", '{"base": 7, "related": [9, true, "1", 3]}')
+    assert (outside["base"], outside["selected"]) == (None, [three])  # numbers outside the candidates are ignored
+    garbage = decide("Anything?", "Probably the second one.")
+    assert garbage["error"] == "the selector's reply named neither a base nor a related list"
+    assert (garbage["base"], garbage["related"]) == (None, []) and "selected" not in garbage
+    assert cache.load_thread(C.account_key(PROGRAM, "Anything?") + "|tools") is None  # a failure is never kept
+    # Kept: the base rides on the decision kept per words, and a re-ask reuses it without a call.
+    kept = R.follow_up(cache, words, now=10001)
+    assert kept == {**alone, "at": 10000} and kept["base"] == one and replies == []
+
+
+def test_a_kept_decision_from_before_the_base_is_reused_as_it_is_and_keeps_its_key(cache):
+    """No migration: a decision kept in threads.json before B2 (no "base") is reused for the same words and candidates,
+    without a call; it reads as base None and its key is the one it always had."""
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    hint = "Following up on that: who fixed it?"
+    words = C.account_key(PROGRAM, hint) + "|tools"
+    legacy = {"candidates": [one], "related": [one], "questions": ["What happened in leg 2?"], "tools": True,
+              "guardTokens": 10, "offered": [{"n": 1, "key": one, "question": "What happened in leg 2?", "at": 9000,
+                                              "characters": 5, "path": None}],
+              "block": None, "selected": [one], "selectedBy": "combiner", "bypass": False,
+              "combinerModel": "claude-opus-5-5:xhigh"}
+    cache.save_thread(words, legacy, now=9500)
+    kept = tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("decision kept"))
+    assert kept == {**legacy, "at": 9500, "base": None}
+    assert cache.load_thread(words) == {**legacy, "at": 9500}  # the stored decision is left as it is
+    assert R.follow_up_key(PROGRAM, hint, kept, tools=True) == R.follow_up_key(PROGRAM, hint, legacy, tools=True) == \
+        C.account_key(PROGRAM, hint, thread=[one], tools=True)
+
+
+def test_the_bypass_records_no_base(cache):
+    seed(cache)
+    for n in range(10):
+        seed(cache, hint=f"Question {n}?", at=9000 + n, account=account(9000 + n, text="a" * 20_000))
+    thread = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: pytest.fail("past the guard: no call"))
+    assert thread["bypass"] is True and thread["base"] is None and thread["selected"] == []
 
 
 def test_follow_up_key_gives_each_tool_shape_its_own_key():
@@ -1271,7 +1342,7 @@ def test_offer_thread_gives_the_combiner_s_choice_a_safety_net_of_the_others(cac
     keys = [seed(cache, hint=f"Question {n}?", at=9000 + n, account=account(9000 + n, text=f"Answer {n}."))[0]
             for n in range(4)]
     hint = "Following up on question 2?"
-    thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: [keys[2]])
+    thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: picks(keys[2]))
     run, folder = offered_run(cache, hint, thread)
     shutil.rmtree(cache.account_path(keys[0]).parent)  # swept before the owner offered it
     offer = R.offer_thread(cache, run)
@@ -1939,7 +2010,7 @@ def tools_env(cache, monkeypatch):
 def tool_observe(cache, hint=QUESTION, *, now=10000, start=None, refresh=False, probe=None, combiner=None, **kw):
     return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
                      json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []}, refresh=refresh,
-                     probe=probe, combiner=combiner or (lambda *a, **k: []),
+                     probe=probe, combiner=combiner or (lambda *a, **k: picks()),
                      start=start or (lambda *a: (os.getpid(), R.process_start(os.getpid()))),
                      tools=kw.pop("tools", TOOLS), **kw)
 
@@ -2123,7 +2194,7 @@ def test_the_tool_ceiling_s_last_resort_drops_the_oldest_earlier_answer_and_keep
     seed(cache)
     keys = [seed(cache, hint=f"Earlier question {n}?", at=9000 + n,
                  account=account(9000 + n, text=f"EARLIER ANSWER {n} " + "e" * 40_000))[0] for n in range(3)]
-    observed = tool_observe(cache, "Following up on all three: and then?", combiner=lambda *a, **k: list(keys))
+    observed = tool_observe(cache, "Following up on all three: and then?", combiner=lambda *a, **k: picks(*keys))
     run = observed["update"]
     assert run["thread"]["selected"] == keys and run["thread"]["selectedBy"] == "combiner"
     build = ToolBuild(tool_packet(500), handoff_render(()))
@@ -2246,7 +2317,7 @@ def test_a_tool_request_carries_its_choices_outside_the_configuration_so_none_sp
 def test_a_text_caller_of_a_tool_run_gets_a_wait_marker_like_an_ordinary_one(cache):
     marked = []
     shown = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=QUESTION, cache=cache, now=10000,
-                      live_reader=lambda *a, **k: {"text": "", "messages": []}, combiner=lambda *a, **k: [],
+                      live_reader=lambda *a, **k: {"text": "", "messages": []}, combiner=lambda *a, **k: picks(),
                       start=lambda *a: (os.getpid(), R.process_start(os.getpid())), tools=TOOLS,
                       marker=lambda cache, run: marked.append(run["mode"]) or {**run, "markers": ["[ap:WAITAP]"]})
     assert marked == ["tools"] and shown["update"]["markers"] == ["[ap:WAITAP]"]

@@ -202,37 +202,82 @@ def test_combine_questions_sends_whole_answers_in_order_and_selects_by_number():
         seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
         return {"text": 'Selected.\n{"related": [2, 1, 9, true, "1"]}'}
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
-                               write=write) == ["k2", "k1"]
+                               write=write) == {"base": None, "related": ["k1", "k2"]}  # the older reply, oldest first
     prompt = seen["prompt"]
     # Its default level is xhigh (TOOL_COMBINER_MODEL's), its limit scaled with the prompt (call_limit).
     assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", S.call_limit(prompt, "xhigh"))
-    assert "never answer, rewrite or summarize" in seen["system"] and "Mere\noverlap of topic does not count" in prompt
+    assert "never answer, rewrite or summarize" in seen["system"] and S.COMBINER_RULES in prompt
     assert "\nAnswer:\n" + "A" * 2000 + "\n\n" in prompt and "Answer begins" not in prompt and "B" * 100 in prompt
     assert prompt.index('"What happened in leg 2?"') < prompt.index('"Why did it fail?"') < prompt.index("### New question")
-    assert "Earlier question 2 · answered 2027-01-15" in prompt and "it followed up on 1" in prompt
+    assert "Earlier question 2 · answered 2027-01-15" in prompt and " · it was answered with 1 attached\n" in prompt
     assert prompt.rstrip().endswith(json.dumps("Following up on that, who fixed it?"))
-    assert S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": '{"related": []}'}) == []
+    assert S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": '{"related": []}'}) == \
+        {"base": None, "related": []}
     with pytest.raises(ValueError):
         S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": "Probably the second one."})
 
 
-def test_the_bar_counts_no_shared_fact_and_reaches_the_combiner_and_the_gatherer_alike():
-    """[ap:5AUN6B] (D4): a question naming a fact it explains itself (MCI's 11-04 delete lag) was attached to the one
-    earlier answer that also mentioned it, 9 calls in 10; with this sentence, 0 in 5, and five true follow-ups kept."""
-    bar = " ".join(S.COMBINER_BAR.split())
-    assert "Mere overlap of topic does not count" in bar
-    assert ("Nor does a shared fact: everything an earlier answer says comes from the program's own records, which the "
-            "answering agent reads too, so a new question that names an event, decision, record or number an earlier "
-            "answer also mentions, and says in its own words what it means, follows up on nothing.") in bar
-    assert bar.index("An explicit reference always counts") < bar.index("Nor does a shared fact")
+@pytest.mark.parametrize("reply, chosen", [
+    ('{"base": 1, "related": []}', {"base": "k1", "related": []}),  # E3: half the attaching calls named only a base
+    ('{"base": 2}', {"base": "k2", "related": []}),
+    ('{"base": null, "related": [2]}', {"base": None, "related": ["k2"]}),
+    ('{"base": 2, "related": [3, 1]}', {"base": "k2", "related": ["k1", "k3"]}),  # both, related oldest first
+    ('{"base": 2, "related": [2, 1, 2]}', {"base": "k2", "related": ["k1"]}),  # a base also listed counts once
+    ('{"related": [3, 1]}', {"base": None, "related": ["k1", "k3"]}),  # the older reply: no base
+    ('{"base": 9, "related": [0, 4, true, "1", 1.0, [2], 3]}', {"base": None, "related": ["k3"]}),  # outside: ignored
+    ('{"base": true, "related": []}', {"base": None, "related": []}),
+    ('{"base": null, "related": []}', {"base": None, "related": []}),
+])
+def test_the_selector_reads_both_base_and_related(reply, chosen):
+    """[ap:NO3P6I] §1.7: the reply is {"base": N | null, "related": [N, …]}; numbers outside the candidates are
+    ignored, a base also listed in related counts once, and the older {"related": […]} shape still parses."""
+    rows = [{"key": f"k{n}", "hint": f"Question {n}?", "at": 1.8e9 + n, "entry": stored("x", 0, f"Answer {n}.")}
+            for n in (1, 2, 3)]
+    assert S.combine_questions("New?", rows, "m", write=lambda *a, **k: {"text": reply}) == chosen
+
+
+@pytest.mark.parametrize("reply", ["Probably the second one.", '{"base": null}', '{"base": 9}', '{"base": "1"}',
+                                   '{"related": 2}', '{"base": null, "related": "1"}', "[1]", '{"base": 1', ""])
+def test_a_reply_with_neither_a_usable_base_nor_a_related_list_raises(reply):
+    rows = [{"key": "k1", "hint": "Question?", "at": 1.8e9, "entry": stored("x", 0, "Answer.")}]
+    with pytest.raises(ValueError, match="neither a base nor a related list"):
+        S.combine_questions("New?", rows, "m", write=lambda *a, **k: {"text": reply})
+
+
+def test_the_selector_s_rules_are_part_c_with_fix_b_and_the_reply_e3_tested():
+    """[ap:NO3P6I] §1.7: [ap:ED8NGJ] Part C's base paragraph, then E3's Fix B related paragraph ([ap:KLWN5E]: 18 of 18
+    cases right, where Part C's own last sentence attached on a restated finding in 3 of 6), then the reply line E3
+    used, word for word."""
+    assert S.COMBINER_RULES == (
+        "Choose two things among the earlier questions.\n\n"
+        "`base`: at most one earlier question that the new question repeats or nearly repeats: the same thing asked "
+        "again, perhaps in other words, at a later time or with a narrower aim, so that its answer brought up to date "
+        "would answer the new question. Choose none when the new question asks for something that answer does not set "
+        "out to cover.\n\n"
+        "`related`: every other earlier question whose answer looked into what the new question asks, or part of it, "
+        "and so holds something the new question needs: a finding, a reading of the code or of a session's history, an "
+        "agent's own answer, a public reference, a conclusion on the same matter. An explicit reference always counts "
+        '("that", "it", "the previous question", "following up", "as above", "the second one"); a bare reference '
+        "usually means the most recent question it fits. An earlier answer that looked into something else is not "
+        "related, even when it mentions a name, a record, a file, a number or a fact that the new question also names "
+        "or quotes, and even when the new question seems to have learned that from it: the answering agent can find "
+        "such a thing again on its own.\n\n"
+        'Reply with one JSON object and nothing else: {"base": N or null, "related": [the numbers, oldest first]}, for '
+        'example {"base": null, "related": [7]}, {"base": 3, "related": []} or {"base": null, "related": []}.')
+    assert "Dan" not in S.COMBINER_SYSTEM and "whose answers it needs" in S.COMBINER_SYSTEM
+    assert "select those too" not in S.COMBINER_RULES  # the chain sentence stays out, as E3 tested it
+
+
+def test_the_selector_gets_its_two_choices_and_the_gatherer_its_bar():
     rows = [{"key": "k1", "hint": "How was it archived?", "at": 1.8e9, "entry": stored("x", 0, "A five-minute lag.")}]
     seen = {}
 
     def write(system, prompt, model, effort, limit):
         seen["prompt"] = prompt
-        return {"text": '{"related": []}'}
-    assert S.combine_questions("How does the five-minute lag bear on CF-241?", rows, "claude-opus-5-5", write=write) == []
-    assert S.COMBINER_BAR in seen["prompt"]
+        return {"text": '{"base": null, "related": []}'}
+    assert S.combine_questions("How does the five-minute lag bear on CF-241?", rows, "claude-opus-5-5", write=write) == \
+        {"base": None, "related": []}
+    assert S.COMBINER_RULES in seen["prompt"] and S.COMBINER_BAR not in seen["prompt"]
     row = offered_row(1, "How was it archived?", "A five-minute lag.", "/x/earlier/01.md")
     assert S.COMBINER_BAR in S.elided_block([row]) and S.COMBINER_BAR in S.safety_net_lines([row])
 
@@ -253,12 +298,13 @@ def test_who_asked_reaches_the_combiner_only_when_a_prompt_author_is_involved():
     legacy = {name: value for name, value in dans.items() if name != "promptAuthor"}  # a row from before the marker
     S.combine_questions("Following up on that, why?", [legacy], "m", write=write)
     S.combine_questions("Following up on that, why?", [dans], "m", write=write)
-    assert prompts[0] == prompts[1] and prompts[0].startswith("Dan asks questions about one program.")
-    assert "asked by" not in prompts[0] and S.COMBINER_ASKERS not in prompts[0]
-    assert S.combine_questions("Following up on that, why?", [dans, authors], "m", write=write) == ["k1"]
+    assert prompts[0] == prompts[1] and prompts[0].startswith("These are questions about one program. Below are the 1 ")
+    assert "asked by" not in prompts[0] and S.COMBINER_ASKERS not in prompts[0] and "Dan" not in prompts[0]
+    assert S.combine_questions("Following up on that, why?", [dans, authors], "m", write=write) == \
+        {"base": None, "related": ["k1"]}
     mixed = prompts[-1]
-    assert mixed.startswith("Dan, and the program's prompt author, ask questions about one program.")
-    assert mixed.index(S.COMBINER_BAR) < mixed.index(S.COMBINER_ASKERS) < mixed.index("### Earlier question 1")
+    assert mixed.startswith("These are questions about one program, asked by Dan or by agents. Below are the 2 ")
+    assert mixed.index(S.COMBINER_RULES) < mixed.index(S.COMBINER_ASKERS) < mixed.index("### Earlier question 1")
     assert "· asked by Dan\nQuestion: " + json.dumps("What happened in leg 2?") in mixed
     assert "· asked by the program's prompt author\nQuestion: " + json.dumps(authors["hint"]) in mixed
     assert "### New question · asked by Dan\n" + json.dumps("Following up on that, why?") in mixed
@@ -301,8 +347,9 @@ def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_
     """[ap:UZA2ED] §4: combine_questions keeps only its whole-answer form and thread_block loses its cap; the sealed
     combiner's knobs (1.5K previews, low effort, 120 s, the 60K cap) are gone. Digests taken on main 5755145 with
     tool mode's form (preview=None, effort xhigh; thread_block tools=True): the prompt and block are unchanged. The
-    prompt's digest moved once since, by the bar's shared-fact sentence alone ([ap:5AUN6B]; the old bar put back
-    gives the old digest 63a4c326…)."""
+    prompt's digest moved by the bar's shared-fact sentence ([ap:5AUN6B]; the old bar put back gives the old digest
+    63a4c326…), then by B2's selector ([ap:NO3P6I] §1.7: the base and related rules, the reply line, the asker-neutral
+    system line and intro, and the `answered with N attached` mark; B1's text put back gives 95af4155…)."""
     import inspect
     import oc_view_cache as C
     assert {"preview"} & set(inspect.signature(S.combine_questions).parameters) == set()
@@ -318,9 +365,9 @@ def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_
         seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
         return {"text": '{"related": [1]}'}
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
-                               effort="xhigh", write=write) == ["k1"]
+                               effort="xhigh", write=write) == {"base": None, "related": ["k1"]}
     assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
-        "95af4155cb6298a3b5d3137c5e526939d57709706c4e627d688cd4f468181058"
+        "1e9082fc8e3fb771bdddbef6b323af681802e30f4c8626d07d1ba056db9f23e7"
     assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", 540)
     _big, entries = three_big_answers()
     block = S.thread_block(entries, ["k1", "k2", "k3"])
@@ -337,11 +384,12 @@ def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its
     def write(system, prompt, model, effort, limit):
         seen.append({"system": system, "prompt": prompt, "model": model, "effort": effort, "limit": limit})
         return {"text": '{"related": [1]}'}
-    assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", write=write) == ["k1"]
+    assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", write=write) == \
+        {"base": None, "related": ["k1"]}
     prompt = seen[0]["prompt"]
     assert 'Question: "What happened in leg 2?"\nAnswer:\n' + long + "\n\n### Earlier question 2" in prompt
     assert "Answer begins" not in prompt and "B" * 100 in prompt
-    assert "each with the time it was answered and its stored answer, whole; then his new question." in prompt
+    assert "each with the time it was answered and its stored answer, whole; then the new question." in prompt
     assert S.COMBINER_RULES in prompt and seen[0]["system"] == S.COMBINER_SYSTEM  # the same bar and JSON reply
     assert (seen[0]["model"], seen[0]["effort"]) == ("claude-opus-5-5", "xhigh")
     assert seen[0]["limit"] == S.call_limit(prompt, "xhigh") == 3 * S.CALL_SECONDS

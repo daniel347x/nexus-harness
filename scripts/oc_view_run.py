@@ -388,11 +388,11 @@ def _packet_metadata(cache):
 #   id=oc-view-run@follow_up,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's entry point, run in the foreground before the key (every question is a tool question): the program's last ten stored questions (one per distinct words, never these same words; plus Dan's own newest three when a prompt author's questions pushed them out, and who asked each when an author's is among them or asks now) go to one sealed selector call (combine_questions) only when they changed since these words were last matched; it sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words (threads.json, words|tools) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
+#   comment=The question combiner's entry point, run in the foreground before the key (every question is a tool question): the program's last ten stored questions (one per distinct words, never these same words; plus Dan's own newest three when a prompt author's questions pushed them out, and who asked each when an author's is among them or asks now) go to one sealed selector call (combine_questions) only when they changed since these words were last matched; it sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the selector's base and related are attached together, oldest first (related, selected), and the base's key is kept as base (null on the bypass and on a failed call; B3 gives it its delta meaning); the decision is kept per words (threads.json, words|tools) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
 # ]
 def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_model=None, prompt_author=False):
-    """Which earlier questions this question follows up on: the tool decision, or None (no question, or no
-    earlier question with a usable answer).
+    """Which earlier questions this question needs: the tool decision, or None (no question, or no earlier question
+    with a usable answer).
 
     The candidates are earlier_questions' rows (the newest ten, plus Dan's own newest three when a prompt author's
     questions pushed them out); an offered row only a prompt author asked carries "promptAuthor", and
@@ -404,11 +404,13 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
     answered. It is the record the run carries as run["thread"] (contract [ap:547BDB] §6): "candidates",
     "offered" (each candidate's n, key, question, at and answer characters; "path" None until offer_thread
     writes it in the run's scratch), "selected" (the keys attached, also as "related", with their "questions"),
-    "selectedBy" and "bypass", and "block" (None until offer_thread). Within THREAD_GUARD_TOKENS (the candidates'
-    questions and whole answers) the combiner reads whole answers on `combiner_model` (MODEL[:EFFORT], default
-    TOOL_COMBINER_MODEL): "selectedBy" "combiner". Past it no call is made: "bypass" True, "selectedBy"
-    "gatherer". A selector failure is {"related": [], "error": ..., "tools": True}, never kept: the question
-    stands alone.
+    "base" (the selector's base among them, or None), "selectedBy" and "bypass", and "block" (None until
+    offer_thread). Within THREAD_GUARD_TOKENS (the candidates' questions and whole answers) the combiner reads whole
+    answers on `combiner_model` (MODEL[:EFFORT], default TOOL_COMBINER_MODEL) and replies {"base", "related"}
+    (combine_questions, contract [ap:NO3P6I] §1.7): both are attached, the base whole like a related answer, oldest
+    first, so the key covers every attached question; "selectedBy" "combiner". Past it no call is made: "bypass"
+    True, "selectedBy" "gatherer", "base" None. A selector failure is {"related": [], "base": None, "error": ...,
+    "tools": True}, never kept: the question stands alone. A kept decision from before the base reads as base None.
     """
     from oc_view_cache import THREAD_GUARD_TOKENS, account_key, earlier_questions, effective_hint, opus_tokens
     hint = effective_hint(hint)
@@ -420,7 +422,7 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
     words, seen = account_key(cache.directory.name, hint) + "|tools", [row["key"] for row in candidates]
     saved = cache.load_thread(words)
     if saved and saved.get("candidates") == seen and isinstance(saved.get("related"), list):
-        return saved
+        return saved if "base" in saved else {**saved, "base": None}
     if combiner is None:
         from oc_view_summary import combine_questions as combiner
     answers = [row["entry"]["account"]["text"] for row in candidates]
@@ -432,20 +434,23 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
                          for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
     if offer["guardTokens"] > THREAD_GUARD_TOKENS:
         # Too long for one combiner call: the gatherer chooses from all of them, under the same bar.
-        decision = {"candidates": seen, "related": [], "questions": [], **offer, "selected": [],
+        decision = {"candidates": seen, "related": [], "questions": [], **offer, "selected": [], "base": None,
                     "selectedBy": "gatherer", "bypass": True}
     else:
         try:
             from oc_view_summary import combiner_choice
             name, effort = combiner_choice(combiner_model)
             with writer_slot(cache.directory.parent):
-                chosen = set(combiner(hint, candidates, name, title=title, effort=effort,
-                                      **({"author": True} if prompt_author else {})) or [])
+                choice = combiner(hint, candidates, name, title=title, effort=effort,
+                                  **({"author": True} if prompt_author else {}))
+            base, chosen = choice.get("base"), {choice.get("base"), *(choice.get("related") or [])}
         except Exception as error:
-            return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300], "tools": True}
-        related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
+            return {"candidates": seen, "related": [], "base": None,
+                    "error": (str(error) or type(error).__name__)[:300], "tools": True}
+        related = [row for row in candidates if row["key"] in chosen]  # base ∪ related, oldest first, candidates only
         decision = {"candidates": seen, "related": [row["key"] for row in related],
-                    "questions": [row["hint"] for row in related]}
+                    "questions": [row["hint"] for row in related],
+                    "base": base if base in {row["key"] for row in related} else None}
         decision.update(offer, selected=decision["related"], selectedBy="combiner", bypass=False,
                         combinerModel=f"{name}:{effort}")
     try:

@@ -177,7 +177,7 @@ def quota_check(*, route=None) -> tuple[str | None, str]:
 TOOL_COMBINER_MODEL = "claude-opus-5-5:xhigh"
 EASTERN = ZoneInfo("America/New_York")
 
-COMBINER_SYSTEM = """You link Dan's new question about one AI-agent program to the earlier questions it follows up on.
+COMBINER_SYSTEM = """You link a new question about one AI-agent program to the earlier questions whose answers it needs.
 You select; you never answer, rewrite or summarize anything."""
 
 # The bar, shared by the combiner and, in tool mode, the gatherer choosing with `earlier N` lines. The shared-fact
@@ -192,10 +192,29 @@ does a shared fact: everything an earlier answer says comes from the program's o
 reads too, so a new question that names an event, decision, record or number an earlier answer also mentions, and
 says in its own words what it means, follows up on nothing."""
 
-COMBINER_RULES = COMBINER_BAR + """
+# The selector's test (contract [ap:NO3P6I] §1.7: round 2's Part C [ap:ED8NGJ] with E3's Fix B [ap:KLWN5E]): an
+# earlier answer counts when it looked into what the new question asks, never for a mere mention. Part C's own last
+# sentence ("only shares a name, a record or a number") attached on a restated finding in 3 of 6 such cases, every
+# call; Fix B got all 18 cases right (36 calls), as the shared-fact sentence before it had on [ap:5AUN6B]'s 9-in-10
+# miss. The fragments are shared with the gatherer's one-choice form (COMBINER_BAR), so the two cannot drift.
+_REPEATS = ("the new question repeats or nearly repeats: the same thing asked again, perhaps in other words, at a later "
+            "time or with a narrower aim")
+_LOOKED_INTO = ("whose answer looked into what the new question asks, or part of it, and so holds something the new "
+                "question needs: a finding, a reading of the code or of a session's history, an agent's own answer, a "
+                "public reference, a conclusion on the same matter")
+_REFERENCES = ('An explicit reference always counts ("that", "it", "the previous question", "following up", "as above", '
+               '"the second one"); a bare reference usually means the most recent question it fits.')
+_MENTIONS = ("An earlier answer that looked into something else is not related, even when it mentions a name, a record, "
+             "a file, a number or a fact that the new question also names or quotes, and even when the new question "
+             "seems to have learned that from it: the answering agent can find such a thing again on its own.")
 
-Reply with one JSON object and nothing else: {"related": [the numbers, oldest first]}, for example {"related": [7]}
-or {"related": []}."""
+COMBINER_RULES = (
+    "Choose two things among the earlier questions.\n\n"
+    f"`base`: at most one earlier question that {_REPEATS}, so that its answer brought up to date would answer the new "
+    "question. Choose none when the new question asks for something that answer does not set out to cover.\n\n"
+    f"`related`: every other earlier question {_LOOKED_INTO}. {_REFERENCES} {_MENTIONS}\n\n"
+    'Reply with one JSON object and nothing else: {"base": N or null, "related": [the numbers, oldest first]}, for '
+    'example {"base": null, "related": [7]}, {"base": 3, "related": []} or {"base": null, "related": []}.')
 
 # Who asked (--prompt-author): shown to the combiner, and to the gatherer choosing with `earlier N`, only when a
 # prompt author's question is among the candidates or is the new one, so a history of Dan's alone reads as before.
@@ -256,34 +275,39 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level, selects related questions by number rather than rewriting them, and returns their keys oldest first. When a prompt author's question is a candidate or the new one, every question is marked with who asked it and a bare reference in Dan's own question prefers his own antecedent (COMBINER_ASKERS); a history of Dan's alone gets the prompt it always had.,
+#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level and chooses by number, never rewriting: a base (the earlier question the new one repeats or nearly repeats) and the related ones (whose answers looked into what it asks; a mere mention never counts), COMBINER_RULES ([ap:NO3P6I] §1.7, E3's Fix B [ap:KLWN5E]); it returns {base, related} as keys, the base never in related, related oldest first, and also reads the older {related} reply. When a prompt author's question is a candidate or the new one, every question is marked with who asked it and a bare reference in Dan's own question prefers his own antecedent (COMBINER_ASKERS).,
 # ]
-def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False) -> list:
-    """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on.
+def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False) -> dict:
+    """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question needs, as
+    {"base": key or None, "related": [keys, oldest first]} (contract [ap:NO3P6I] §1.7).
+
+    The reply is {"base": N | null, "related": [N, …]}: numbers outside the candidates are ignored, a base also listed
+    in related counts once (as the base), and the older {"related": […]} reply reads with no base. A reply with
+    neither a usable base (a candidate's number) nor a related list raises ValueError.
 
     Every answer is shown whole, within a limit that grows with the prompt and the level as the writer's does
     (call_limit); `model` and `effort` are the combiner's own (combiner_choice). The real writer
     captures its route only here, with no early standing quota check. `author` (--prompt-author) says the new
     question is the program's prompt author's. When it is, or a candidate's row says only an author asked it
-    (`promptAuthor`), every question is marked with who asked it and COMBINER_ASKERS joins the rules; otherwise the
-    prompt is exactly as it was before prompt authors."""
+    (`promptAuthor`), every question is marked with who asked it and COMBINER_ASKERS joins the rules. An earlier
+    question answered with others attached says so (`it was answered with N attached`)."""
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
     askers = bool(author) or any(row.get("promptAuthor") for row in candidates)
+    program = f"one program{f' ({title})' if title else ''}"
     if askers:
-        parts = [f"Dan, and the program's prompt author, ask questions about one program{f' ({title})' if title else ''}. "
-                 f"Below are the {len(candidates)} most recent earlier questions about it, oldest first, each marked "
-                 "with who asked it, the time it was answered and its stored answer, whole; then the new question.",
-                 COMBINER_RULES, COMBINER_ASKERS]
+        parts = [f"These are questions about {program}, asked by Dan or by agents. Below are the {len(candidates)} most "
+                 "recent earlier questions about it, oldest first, each marked with who asked it, the time it was "
+                 "answered and its stored answer, whole; then the new question.", COMBINER_RULES, COMBINER_ASKERS]
     else:
-        parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
-                 "recent earlier questions about it, oldest first, each with the time it was answered and "
-                 "its stored answer, whole; then his new question.", COMBINER_RULES]
+        parts = [f"These are questions about {program}. Below are the {len(candidates)} most recent earlier questions "
+                 "about it, oldest first, each with the time it was answered and its stored answer, whole; then the "
+                 "new question.", COMBINER_RULES]
     for number, row in enumerate(candidates, 1):
         followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
         answer = str(row["entry"]["account"].get("text") or "")
         parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
                      + ((f" · asked by {AUTHOR_ASKER}" if row.get("promptAuthor") else " · asked by Dan") if askers else "")
-                     + (f" · it followed up on {', '.join(followed)}" if followed else "")
+                     + (f" · it was answered with {', '.join(followed)} attached" if followed else "")
                      + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
     parts.append("### New question" + ((f" · asked by {AUTHOR_ASKER}" if author else " · asked by Dan") if askers else "")
                  + "\n" + json.dumps(hint, ensure_ascii=False))
@@ -301,13 +325,18 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
             raise RuntimeError("The question combiner could not complete its sealed call") from None
     match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
     try:
-        chosen = json.loads(match.group(0))["related"] if match else None
-    except (ValueError, KeyError, TypeError):
+        chosen = json.loads(match.group(0)) if match else None
+    except ValueError:
         chosen = None
-    if not isinstance(chosen, list):
-        raise ValueError("the selector's reply named no related list")
     keys = {number: row["key"] for number, row in enumerate(candidates, 1)}
-    return [keys[n] for n in chosen if isinstance(n, int) and not isinstance(n, bool) and n in keys]
+    usable = lambda n: isinstance(n, int) and not isinstance(n, bool) and n in keys  # noqa: E731
+    chosen = chosen if isinstance(chosen, dict) else {}
+    base, related = chosen.get("base"), chosen.get("related")
+    base = base if usable(base) else None
+    if base is None and not isinstance(related, list):
+        raise ValueError("the selector's reply named neither a base nor a related list")
+    picked = {n for n in related if usable(n)} - {base} if isinstance(related, list) else set()
+    return {"base": keys[base] if base is not None else None, "related": [keys[n] for n in sorted(picked)]}
 
 
 def _earlier_section(number, question, at, text, *, label="verbatim", author=False) -> str:
