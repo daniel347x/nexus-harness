@@ -58,7 +58,7 @@ def parser():
     part.add_argument('--purpose', help='what the program is for and why Dan wants it')
     part.add_argument('--result', help='what came out and what it means for Dan')
     p.add_argument('--progress', help="how far along the program is, its Conductor's rough estimate: start with a "
-                   "percentage when one number fits (~40%, ~40% · Leg 3 of 5), else one short sentence")
+                   "percentage when one number fits (~40%%, ~40%% · Leg 3 of 5), else one short sentence")
     p.add_argument('--owed', action='append', help='repeatable Dan: … / Manager: … item, or none')
     state = p.add_mutually_exclusive_group()
     state.add_argument('--done', dest='state', action='store_const', const='done')
