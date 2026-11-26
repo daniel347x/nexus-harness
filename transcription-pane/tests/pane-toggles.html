@@ -16,7 +16,8 @@
   // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/pane-toggles.html?shot=view).
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, historyHTML, model, viewer, historyCSS, marksJs, itemStars]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);

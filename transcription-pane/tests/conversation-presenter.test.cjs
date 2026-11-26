@@ -601,3 +601,334 @@ test('U25 P5.70 no registration scheduler, cap, safe mode or probe API buys a pa
   const present = bodyOf(viewerSource, 'presentRun');
   assert.doesNotMatch(present, /\b(?:setTimeout|setInterval|requestAnimationFrame|queueMicrotask)\s*\(/);
 });
+
+// Pass 2b: the presenter is the real module, not the desktop factory. A missing
+// module stops only this boundary. Its dependent body is never a behavior pass.
+function presenterBoundary(id) {
+  assert.ok(fs.existsSync(path.join(root, 'conversation-presenter.js')),
+    id + ' interface absent: conversation-presenter.js; dependent body unexecuted');
+}
+
+async function inertPresenterFixture({direct = false} = {}) {
+  const dom = journalDOM(), hostCalls = [], bindings = [], actionReads = [];
+  const data = H.makeScaleFixture({source: 'host-stored', rows: 1, seed: 'u25-inert-host'});
+  data.descriptor.realRole = 'manager';
+  const original = data.events[0], text = 'Exact **row source** 🌱\n\n```text\nkept spaces  \n```\n';
+  const call = {id: 'u25-call', block: 0, callRef: 'call-ref-initial', name: 'Bash',
+    status: 'complete', time: original.time, resultTime: original.time + 1,
+    inputBytes: 4, outputBytes: 5, previewData: {kind: 'text', text: 'echo fixture'},
+    messageId: 'u25-message', partIndex: 0, childSessionId: null, childKey: null,
+    star: {key: original.star.key + ':call', ref: 'call-item-ref-initial'}};
+  data.events[0] = {...original, kind: 'assistant', semanticKind: 'assistant',
+    originKind: 'assistant', prose: {availability: 'stored', hasProse: true},
+    text, textBytes: H.bytes(text), calls: [call],
+    thinking: [{blockIndex: 0, availability: 'stored', streaming: false, text: 'Kept thinking words.'}]};
+  const reader = H.makeReader({fixtures: [data], origin: dom.win.location.origin});
+  const transport = reader.actor('presenter', 'inert-host');
+  // Extend only this journal instance with the native DOM surface used by the
+  // real item facade. Existing T25 journal behavior and cases are untouched.
+  const prototype = Object.getPrototypeOf(dom.doc.body);
+  Object.defineProperty(prototype, 'parentElement', {get() { return this.parentNode; }});
+  prototype.hasAttribute = function (name) { return this.attrs.has(name); };
+  Object.defineProperty(prototype, 'tabIndex', {get() {
+    return this.hasAttribute('tabindex') ? Number(this.getAttribute('tabindex')) : this.tagName === 'BUTTON' ? 0 : -1;
+  }});
+  const nativeMatches = prototype.matches;
+  prototype.matches = function (selector) {
+    if (selector === ':popover-open') return !!this._popoverOpen;
+    return nativeMatches.call(this, selector);
+  };
+  prototype.showPopover = function () { this._popoverOpen = true; };
+  prototype.hidePopover = function () { this._popoverOpen = false; };
+  const create = dom.doc.createElement;
+  dom.doc.createElement = tag => {
+    const node = create(tag);
+    for (const key of ['hidden', 'open', 'disabled', 'title', 'onclick', 'onkeydown']) {
+      let value = node[key];
+      Object.defineProperty(node, key, {configurable: true, get: () => value, set(next) {
+        dom.record('write', node, 'property ' + key, next); value = next;
+      }});
+    }
+    return node;
+  };
+  dom.doc.querySelectorAll = selector => dom.doc.body.querySelectorAll(selector);
+  dom.doc.querySelector = selector => dom.doc.body.querySelector(selector);
+  dom.win.removeEventListener = () => {};
+  const ctx = {document: dom.doc, location: dom.win.location, navigator: {}, console,
+    TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, Response, Headers,
+    Date, performance, queueMicrotask, fetch: transport.fetch,
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    requestAnimationFrame: fn => (queueMicrotask(() => fn(0)), 0), cancelAnimationFrame() {},
+    getComputedStyle: dom.win.getComputedStyle, localStorage: H.makeStorage()};
+  ctx.window = ctx; ctx.parent = ctx;
+  vm.createContext(ctx);
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js'])
+    vm.runInContext(source(name), ctx, {filename: name});
+  for (const name of ['tool-record-text.js', 'tool-preview-core.js'])
+    vm.runInContext(fs.readFileSync(path.join(__dirname,
+      '../../chrome-extension/codenomad-session-watcher', name), 'utf8'), ctx, {filename: name});
+  await ctx.opcItemStars.ready;
+  const facade = ctx.opcItemStars, itemActions = {...facade};
+  for (const name of ['button', 'noteButton', 'noteLine', 'itemMenu']) itemActions[name] = (...args) => {
+    const getter = args[0], binding = {name, read: getter, node: null};
+    args[0] = () => {
+      const witness = getter();
+      actionReads.push({binding, witness: witness && plain(witness)});
+      return witness;
+    };
+    binding.node = facade[name](...args); bindings.push(binding); return binding.node;
+  };
+  const readState = new Map();
+  let copied;
+  const record = (member, ...args) => { hostCalls.push({member, args}); };
+  // This is exactly PUU051 §2. No test-only member or callback is smuggled into host.
+  const host = {
+    context() { record('context'); return {descriptor: data.descriptor, backend: 'claude',
+      archived: false, subagent: false, sessionRef: data.descriptor.sessionRef,
+      scopeRef: data.descriptor.scopeRef, sessionId: null}; },
+    tools: {bind(view, witness) { record('tools.bind', view, plain(witness)); },
+      time(view) { record('tools.time', view); }},
+    geometry: {touch: false},
+    focus: null,
+    clipboard: {copy(button, value) { record('clipboard.copy', button, value); copied?.(); return Promise.resolve(true); }, direct},
+    disclosure: {thinkingOpen(block) { record('disclosure.thinkingOpen', block); return true; }},
+    reader: {
+      speak(row, part, value) { record('reader.speak', row, part, value); },
+      speakWarn(button) { record('reader.speakWarn', button); },
+      rowSource(row) { record('reader.rowSource', row); return Promise.resolve(row.event.text); },
+    },
+  };
+  assert.deepEqual(Object.keys(host), ['context', 'tools', 'geometry', 'focus', 'clipboard', 'disclosure', 'reader']);
+  const clock = H.makeClock();
+  const model = ctx.opcConversation.createConversation({
+    reader: ctx.opcConversationReader.createConversationReader({fetch: transport.fetch}),
+    clock, schedule: async () => {},
+  });
+  const {backend, sessionRef, scopeRef} = data.descriptor;
+  await model.open({at: 0, binding: {backend, sessionRef, scopeRef}, viewId: data.viewId});
+  vm.runInContext(source('conversation-presenter.js'), ctx, {filename: 'conversation-presenter.js'});
+  const lib = ctx.opcConversationPresenter;
+  const presenter = lib.createConversationPresenter({host, itemActions,
+    replyOpener(row) { record('replyOpener', row); },
+    rounds: {readOf(row) { return readState.get(row.starData?.key) || null; },
+      toggle(row) { record('rounds.toggle', row.starData && plain(row.starData)); }}});
+  const current = () => model.lookupRow(original.recordRef);
+  return {...dom, ctx, lib, host, hostCalls, bindings, actionReads, reader, model, presenter, data, current,
+    project: event => ctx.opcConversationRow.projectEvent(event, data.descriptor),
+    nextCopy: () => new Promise(resolve => { copied = resolve; }),
+    update(extra) {
+      const event = {...current().event, ...extra};
+      if (typeof event.text === 'string') event.textBytes = H.bytes(event.text);
+      model.reconcile([event], 'delta', current().renderedEpoch);
+      return current();
+    }};
+}
+
+test("U25 P5.2i an inert host's keyed mount and upsert keep one row and current facts", async () => {
+  presenterBoundary('P5.2i');
+  const f = await inertPresenterFixture(), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch);
+  assert.equal(row.node.parentNode, null, 'mount builds but does not attach or register');
+  f.doc.body.append(row.node);
+  assert.equal(f.presenter.mountRow(record, record.renderedEpoch), row, 'one view per logical key');
+  assert.equal(f.doc.body.children.filter(node => node === row.node).length, 1);
+  f.clear();
+  assert.equal(f.presenter.upsertRow(row, record), false);
+  assert.equal(f.log.filter(entry => entry.kind === 'write').length, 0);
+  const changed = f.update({text: 'Current source, not the old paint.', effort: 'high'});
+  f.clear(); const painted = row.prose.textContent;
+  assert.equal(f.presenter.upsertRow(row, changed), true);
+  assert.deepEqual(plain(row.facts), plain(f.project(changed.event)));
+  assert.equal(row.event, changed.event);
+  assert.equal(row.factsSignature, changed.signature);
+  assert.equal(row.prose.textContent, painted);
+  assert.equal(f.log.filter(entry => entry.kind === 'write').length, 0, 'upsert writes no DOM');
+  assert.equal(f.presenter.upsertRow(row, changed), false, 'the same signature is not a second change');
+});
+
+test('U25 P5.3i paintRow reuses mounted content nodes', async () => {
+  presenterBoundary('P5.3i');
+  const f = await inertPresenterFixture(), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch); f.doc.body.append(row.node);
+  const before = {prose: row.prose, thinking: row.thinking[0], body: row.thinking[0].body,
+    call: row.calls[0], bar: row.calls[0].node, line: row.calls[0].line};
+  const changed = f.update({time: record.time + 1, effort: 'high'});
+  f.presenter.upsertRow(row, changed); f.presenter.paintRow(row, changed.rendered, changed.renderedEpoch);
+  assert.equal(row.prose, before.prose);
+  assert.equal(row.thinking[0], before.thinking); assert.equal(row.thinking[0].body, before.body);
+  assert.equal(row.calls[0], before.call); assert.equal(row.calls[0].node, before.bar);
+  assert.equal(row.calls[0].line, before.line);
+  assert.ok([before.prose, before.body, before.bar].every(node => node.isConnected));
+});
+
+test('U25 P5.4i disposeView makes later paint and upsert inert', async () => {
+  presenterBoundary('P5.4i');
+  const f = await inertPresenterFixture(), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch); f.doc.body.append(row.node);
+  f.presenter.disposeView(row);
+  assert.equal(row.node.parentNode, null); assert.equal(row.node.isConnected, false);
+  const changed = f.update({text: 'Late disposed delivery.'});
+  const words = row.node.textContent, facts = row.facts;
+  f.clear(); f.hostCalls.length = 0;
+  f.presenter.paintRow(row, changed.rendered, changed.renderedEpoch);
+  f.presenter.upsertRow(row, changed);
+  assert.equal(row.node.textContent, words); assert.equal(row.facts, facts);
+  assert.equal(row.node.parentNode, null);
+  assert.equal(f.log.filter(entry => entry.kind === 'write').length, 0);
+  assert.equal(f.hostCalls.length, 0, 'no host member is called after disposal');
+});
+
+test('U25 P5.7i rail controls bind once and read live row and call witnesses', async () => {
+  presenterBoundary('P5.7i');
+  const f = await inertPresenterFixture(), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch); f.doc.body.append(row.node);
+  const bindings = f.bindings.slice(), controls = slots.map(name => row.rail[name]).filter(Boolean);
+  const listeners = controls.map(node => ({node, onclick: node.onclick, onkeydown: node.onkeydown,
+    events: [...node.events].map(([key, functions]) => [key, functions.slice()])}));
+  const event = record.event, nextStar = {...event.star, ref: 'row-item-ref-refreshed'};
+  const nextCall = {...event.calls[0], callRef: 'call-ref-refreshed',
+    star: {...event.calls[0].star, ref: 'call-item-ref-refreshed'}};
+  const changed = f.update({star: nextStar, calls: [nextCall]});
+  f.presenter.upsertRow(row, changed);
+  for (let i = 0; i < 2; i++) f.presenter.paintRow(row, changed.rendered, changed.renderedEpoch);
+  assert.deepEqual(f.bindings, bindings, 'repaint does not bind the facade again');
+  for (const old of listeners) {
+    assert.equal(old.node.onclick, old.onclick); assert.equal(old.node.onkeydown, old.onkeydown);
+    assert.deepEqual([...old.node.events], old.events, 'each mounted rail handler is bound once');
+  }
+  assert.ok(bindings.some(binding => binding.read()?.key === nextStar.key));
+  assert.ok(bindings.some(binding => binding.read()?.key === nextCall.star.key));
+  for (const binding of bindings) {
+    const witness = binding.read();
+    assert.deepEqual(plain(witness), witness.key === nextStar.key ? nextStar : nextCall.star,
+      binding.name + ' must resolve its own current key and ref');
+  }
+  for (const star of [nextStar, nextCall.star]) {
+    const binding = bindings.find(item => item.name === 'button' && item.read()?.key === star.key);
+    assert.ok(binding, 'a real facade button exists for ' + star.key);
+    f.actionReads.length = 0; binding.node.click();
+    assert.ok(f.actionReads.some(entry => entry.binding === binding &&
+      entry.witness.key === star.key && entry.witness.ref === star.ref),
+    'the actual facade action reads the refreshed witness at the tap');
+  }
+});
+
+test('U25 P5.12i call rails have six slots and never a round dot', async () => {
+  presenterBoundary('P5.12i');
+  const f = await inertPresenterFixture(), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch);
+  assert.deepEqual(plain(f.lib.RAIL_SLOTS), slots);
+  for (const call of row.calls) {
+    const rail = call.line.querySelector('.opc-rail');
+    assert.ok(rail); assert.equal(rail.children.length, 6);
+    assert.ok(rail.children.every(node => node.classList.contains('opc-rail-slot')));
+    for (const [index, field, className] of [[0, 'reply', 'tool-reply'], [4, 'starNode', 'tool-star'], [5, 'more', 'tool-more']]) {
+      assert.equal(rail.children[index], call[field], slots[index] + ' holds its own applicable call control');
+      assert.ok(rail.children[index].classList.contains(className));
+    }
+    assert.ok(rail.children[3].classList.contains('tool-note-add') ||
+      rail.children[3].classList.contains('opc-rail-empty'), 'the note keeps its declared slot even when inapplicable');
+    for (const index of [1, 2]) {
+      const node = rail.children[index];
+      assert.equal(node.tagName, 'SPAN'); assert.ok(node.classList.contains('opc-rail-empty'));
+      assert.equal(node.getAttribute('aria-hidden'), 'true');
+      assert.equal(node.hasAttribute('tabindex'), false); assert.ok(node.onclick == null);
+    }
+    assert.equal(call.line.querySelectorAll('.event-read').length, 0);
+    assert.equal(rail.children[2].textContent, '', 'a call never gains a round dot');
+  }
+});
+
+test('U25 P5.64 host disclosure and tool preferences are honoured, not reset', async () => {
+  presenterBoundary('P5.64');
+  const f = await inertPresenterFixture(), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch); f.doc.body.append(row.node);
+  assert.equal(f.hostCalls.filter(call => call.member === 'disclosure.thinkingOpen').length, 1);
+  assert.equal(row.thinking[0].node.open, true, 'new blocks use the host preference');
+  row.thinking[0].node.open = false;
+  for (let i = 0; i < 2; i++) {
+    f.hostCalls.length = 0;
+    f.presenter.paintRow(row, record.rendered, record.renderedEpoch);
+    assert.equal(row.thinking[0].node.open, false, 'a hand-closed mounted block is not reset');
+    assert.equal(f.hostCalls.filter(call => call.member === 'disclosure.thinkingOpen').length, 0);
+    const bound = f.hostCalls.filter(call => call.member === 'tools.bind');
+    assert.equal(bound.length, record.event.calls.length, 'one activation per call per paint');
+    const c = record.event.calls[0], witness = bound[0].args[1];
+    assert.equal(bound[0].args[0], row.calls[0]);
+    assert.deepEqual(Object.keys(witness).sort(), ['key', 'callRef', 'block', 'id', 'epoch', 'recordRef',
+      'name', 'status', 'messageId', 'partIndex', 'childSessionId', 'childKey'].sort());
+    for (const key of ['callRef', 'block', 'id', 'name', 'status', 'messageId', 'partIndex', 'childSessionId', 'childKey'])
+      assert.equal(witness[key], c[key], 'current call witness field ' + key);
+    assert.equal(witness.recordRef, record.event.recordRef); assert.equal(witness.epoch, record.renderedEpoch);
+    assert.equal(witness.key, JSON.stringify([f.data.descriptor.sessionRef, f.data.descriptor.scopeRef,
+      record.renderedEpoch, record.event.recordRef, c.block, c.id, c.callRef]));
+  }
+  const changed = f.update({thinking: [...record.event.thinking,
+    {blockIndex: 1, availability: 'stored', streaming: false, text: 'A new disclosure.'}]});
+  f.hostCalls.length = 0; f.presenter.upsertRow(row, changed);
+  f.presenter.paintRow(row, changed.rendered, changed.renderedEpoch);
+  assert.equal(f.hostCalls.filter(call => call.member === 'disclosure.thinkingOpen').length, 1);
+  assert.equal(row.thinking[0].node.open, false); assert.equal(row.thinking[1].node.open, true);
+});
+
+test('U25 P5.32 a transitional direct Copy uses the common trailing slot', async () => {
+  presenterBoundary('P5.32');
+  const f = await inertPresenterFixture({direct: true}), record = f.current();
+  const row = f.presenter.mountRow(record, record.renderedEpoch); f.doc.body.append(row.node);
+  const rail = row.label.querySelector('.opc-rail'), direct = rail?.children[5];
+  assert.ok(direct); assert.equal(rail.children.length, 6);
+  assert.equal(direct.textContent, '⧉'); assert.ok(direct.classList.contains('opc-rail-slot'));
+  assert.equal(row.label.children.length, 4, 'metadata and one rail, no additional copy slot');
+  assert.ok(row.label.querySelectorAll('.event-copy').every(node => node === direct || direct.contains(node)));
+  const changed = f.update({text: '  Current **source** 🌱\n\n```text\nnot rendered text\n```\n'});
+  f.presenter.upsertRow(row, changed); f.presenter.paintRow(row, changed.rendered, changed.renderedEpoch);
+  f.hostCalls.length = 0; const copied = f.nextCopy(); direct.click(); await copied;
+  const copies = f.hostCalls.filter(call => call.member === 'clipboard.copy');
+  assert.equal(copies.length, 1); assert.equal(copies[0].args[0], direct);
+  assert.equal(copies[0].args[1], changed.event.text);
+  assert.equal(rail.children[5], direct); assert.equal(rail.children.length, 6);
+});
+
+test('U25 P5.10L rebuilt fixture helpers append available presenter dependencies and are neutral when absent', async () => {
+  const files = ['desktop-view.html', 'pane-toggles.html', 'rounds-map.html', 'rounds-pane.html',
+    'rounds-pill.html', 'programs-bulk-select-fixture.js', 'message-markdown.html',
+    'conversation-notes.html', 'desktop-item-stars.html', 'conversation-width.html'];
+  const extract = text => {
+    const match = /\bread\s*=\s*(async\s+\w+\s*=>)/.exec(text);
+    assert.ok(match, 'the fixture retains its own read helper');
+    const start = match.index + match[0].indexOf('async');
+    const body = start + match[1].length;
+    const end = text[body] === '{' ? text.indexOf('\n    };', body) + '\n    }'.length :
+      text.indexOf(';\n', body);
+    assert.ok(end > body, 'the exact helper source has a complete boundary');
+    return text.slice(start, end);
+  };
+  const run = async (text, name, available) => {
+    const requests = [], base = new URL('http://fixture/static/');
+    const fetch = async url => {
+      const file = new URL(url).pathname.split('/').at(-1); requests.push(file);
+      const extra = /^conversation-presenter\.(?:js|css)$/.test(file);
+      const absent = file === 'conversation-rounds.js' || extra && !available;
+      return {ok: !absent, status: absent ? 404 : 200, text: async () => 'Exact fixture bytes: ' + file};
+    };
+    const read = vm.runInNewContext('(' + extract(text) + ')', {URL, base, fetch, window: {}, roundsModule: null});
+    return {bytes: await read(name), requests};
+  };
+  for (const file of files) {
+    const text = fs.readFileSync(path.join(__dirname, file), 'utf8');
+    const baseline = require('node:child_process').execFileSync('git',
+      ['show', '4695cbf83a73d05917f28122aca7c9ab3e628abb:transcription-pane/tests/' + file],
+      {cwd: path.join(__dirname, '../..'), encoding: 'utf8'});
+    for (const name of ['conversation.js', 'sessions.css', 'sessions.js']) {
+      const old = await run(baseline, name, false), absent = await run(text, name, false);
+      assert.equal(absent.bytes, old.bytes, file + ': absent dependencies add no byte');
+      const present = await run(text, name, true);
+      const dependency = name === 'conversation.js' ? 'conversation-presenter.js' :
+        name === 'sessions.css' ? 'conversation-presenter.css' : null;
+      assert.equal(present.bytes, old.bytes + (dependency ? '\nExact fixture bytes: ' + dependency : ''),
+        file + ': its own helper appends only the declared dependency');
+      assert.equal(present.requests.filter(request => request === dependency).length, dependency ? 1 : 0);
+    }
+  }
+});

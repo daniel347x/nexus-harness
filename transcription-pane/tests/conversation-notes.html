@@ -91,7 +91,8 @@
   // A note line's text as it reads: rendered as Markdown (its line breaks kept as <br>), so innerText, not the source.
   const noteText=line=>line?.querySelector('.opc-item-note-text')?.innerText.replace(/\n+$/,'') ?? null;
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css'].map(read));
     // ================================================================ the phone (/m): Manager A (noted rows), Manager B

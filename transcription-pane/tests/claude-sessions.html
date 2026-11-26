@@ -428,7 +428,7 @@
     await api.browse(w.fixture.session);await sleep(80);
     const speak25=api.state.rows.get('r25').node.querySelector('.event-speak');
     check('Read Aloud: the actual turn row carries its 🔊 beside the copy button, not a fixture-only control',!!speak25&&!speak25.hidden&&
-      speak25.getAttribute('aria-label')==='Read message aloud'&&speak25.nextElementSibling===api.state.rows.get('r25').node.querySelector('.event-copy'));
+      speak25.getAttribute('aria-label')==='Read message aloud'&&speak25.parentElement===api.state.rows.get('r25').node.querySelector('.event-label > .opc-rail')&&speak25.parentElement.children[1]===speak25);
     speak25.click();await until(()=>d.querySelector('.ra-overlay'));
     const overlay=d.querySelector('.ra-overlay'),blocks=()=>[...overlay.querySelectorAll('.ra-chunk')],stateText=()=>overlay.querySelector('.ra-state').textContent;
     await until(()=>blocks().length===4&&/^Playing part 1 of 4/.test(stateText()));

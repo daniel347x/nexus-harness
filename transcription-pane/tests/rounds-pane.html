@@ -13,7 +13,8 @@
     const base=new URL('../static/',location.href),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const read=async n=>{
       const row=n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
-      const bytes=await (await fetch(new URL(n,base))).text();
+      const bytes=await (await fetch(new URL(n,base))).text()+
+        (n==='conversation.js'||n==='sessions.css'?await fetch(new URL(n==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
       if(n!=='conversation.js')return row+bytes;
       const r=await fetch(new URL('conversation-rounds.js',base));
       if(r.status===404){window.u26RoundsModule='absent';return row+bytes;}

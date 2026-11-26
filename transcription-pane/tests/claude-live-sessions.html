@@ -306,7 +306,7 @@
       row.facts.star?.key===initial.star.key&&row.facts.callItems[0]?.callRef==='c24'&&row.facts.display.copy===false);
     prose.selection.removeAllRanges();api.flushRepaints();
     check('release labels the limit and never copies the placeholder as source',/unavailable.*response-limit/i.test(row.prose.textContent)&&
-      row.copy.hidden&&row.copySource===null&&row.calls[0].node===tool&&row.thinking[0]===block);
+      !row.node.querySelector('.event-label .event-copy')&&row.copySource===null&&row.calls[0].node===tool&&row.thinking[0]===block);
     check('no projection-triggered body fetch or write',!f24.requests.slice(requests).some(([url,options])=>
       /tool-record|\/inspect|\/send/.test(String(url))||options?.method==='POST'));
   });

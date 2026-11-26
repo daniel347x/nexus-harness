@@ -34,6 +34,7 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'phone-rounds-timing', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device', 'conversation-double-tap', 'phone-plus-during-wait') + tuple(BASELINE_SUITES)
 MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window-scale.html?rows={rows}'
                       for rows in (5700, 8700)}
+SUITES += ('read-dot-boundaries',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -44,6 +45,8 @@ MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
+CDP_SUITES += ('read-dot-boundaries',)
+CDP_SUITES += ('phone-glare',)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
