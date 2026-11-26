@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
@@ -61,11 +62,12 @@ class CardsRoutes(unittest.TestCase):
         connection.close()
         return reply
 
-    def seed(self, core, result='done', owed=(), starred=True):
+    def seed(self, core, result='done', owed=(), starred=True, progress=None):
         at = time.time() - 1200
         value = {'schemaVersion': 1, 'core': core, 'root': f'[ap:{core}]', 'card': '11111111-2222-4333-8444-555555555555',
                  'title': 'Program ' + core, 'kind': 'quick',
-                 'purpose': {'text': 'A useful purpose 雪', 'at': at, 'by': 'fixture', 'rev': 1},
+                  'purpose': {'text': 'A useful purpose 雪', 'at': at, 'by': 'fixture', 'rev': 1},
+                  'progress': {'text': progress, 'at': at, 'by': 'Conductor -001'} if progress is not None else None,
                  'result': {'text': 'A useful result', 'at': at, 'by': 'fixture', 'state': result} if result else None,
                  'owed': {'items': list(owed), 'at': at, 'by': 'fixture'} if owed is not None else None,
                  'state_seen': None, 'resumed_at': None, 'workflowy_modified': at,
@@ -122,6 +124,40 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual((program['live'], program['group']), (None, 'running'))
         self.evidence.publish_idle('claude', {'CARD01': 1}, time.time() * 1000)
         self.assertEqual(self.single()['program']['live'], None, 'slow activity alone is not liveness')
+
+    def test_progress_reads_only_listed_cores_without_stars_or_a_store_scan(self):
+        first = self.seed('CARD01', progress='~40% · the App')
+        self.seed('CARD02', progress='two lines underway', starred=False)
+        self.seed('CARD03')
+        with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
+             patch.object(self.cards, 'load', wraps=self.cards.load) as read:
+            code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD03,CARD04,%5Bap:CARD01%5D')
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(answer['schemaVersion'], 1)
+        self.assertIsInstance(answer['as_of'], float)
+        self.assertEqual(answer['progress'], {'CARD01': first['progress']})
+        self.assertEqual([call.args[0] for call in read.call_args_list], ['CARD01', 'CARD03', 'CARD04'])
+        code, answer = self.request('/api/program-cards/progress?cores=CARD02')
+        self.assertEqual((code, answer['progress']['CARD02']['text']), (200, 'two lines underway'))
+        code, answer = self.request('/api/program-cards/progress?cores=')
+        self.assertEqual((code, answer['progress']), (200, {}))
+        self.assertEqual(self.calls, [])
+
+    def test_progress_schema_and_method(self):
+        too_many = ','.join(f'P{i:05d}' for i in range(65))
+        for query in ('', 'cores=bad', 'cores=CARD01,', 'cores=CARD01&other=1',
+                      'cores=CARD01&cores=CARD02', 'other=', 'cores=' + too_many):
+            code, answer = self.request('/api/program-cards/progress?' + query)
+            self.assertEqual((code, answer['status']), (400, 'schema'), query)
+        self.assertEqual(self.request('/api/program-cards/progress?cores=CARD01', 'POST')[0], 405)
+
+    def test_favorites_and_single_entries_carry_progress(self):
+        card = self.seed('CARD01', progress='~40%')
+        code, answer = self.request()
+        self.assertEqual(code, 200)
+        entry = next(p for group in answer['groups'] for p in group['programs'])
+        self.assertEqual(entry['progress'], card['progress'])
+        self.assertEqual(self.single()['program']['progress'], card['progress'])
 
     def test_known_quiet_grace_and_live_join_both_backends(self):
         self.seed('CARD01', None)
@@ -370,7 +406,8 @@ class CardsRoutes(unittest.TestCase):
 
     def test_same_origin_and_loopback_without_origin(self):
         self.assertEqual(self.request()[0], 200)
-        for route in ('/api/program-cards', '/api/program-cards?core=CARD01', '/api/program-cards/clear', '/api/program-cards/restore'):
+        for route in ('/api/program-cards', '/api/program-cards?core=CARD01',
+                      '/api/program-cards/progress?cores=CARD01', '/api/program-cards/clear', '/api/program-cards/restore'):
             self.assertEqual(self.request(route, headers={'Origin': 'https://foreign.invalid'})[0], 403)
             self.assertEqual(self.request(route, 'OPTIONS')[0], 403)
         self.assertEqual(self.request('/api/program-cards/clear', 'POST', {'schemaVersion': 1, 'cores': []}, {'Content-Type': 'text/plain'})[0], 403)

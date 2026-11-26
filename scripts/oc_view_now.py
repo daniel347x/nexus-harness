@@ -696,7 +696,7 @@ def _card_lines(card: dict | None) -> list[str]:
     if not card:
         return ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose … writes one)"]
     out = []
-    for key in ("purpose", "result", "owed"):
+    for key in ("purpose", "progress", "result", "owed"):
         part = card.get(key)
         if not part:
             continue
@@ -1097,8 +1097,8 @@ def card_wire(card: dict | None) -> dict | None:
     """Project the existing card without inventing another status or result freshness store."""
     if not card:
         return None
-    out = {"purpose": None, "result": None, "owed": None, "resumedAt": wire_time(card.get("resumed_at"), seconds=True)}
-    for key in ("purpose", "result", "owed"):
+    out = {"purpose": None, "progress": None, "result": None, "owed": None, "resumedAt": wire_time(card.get("resumed_at"), seconds=True)}
+    for key in ("purpose", "progress", "result", "owed"):
         part = card.get(key)
         if part:
             item = {"by": part.get("by"), "at": wire_time(part.get("at"), seconds=True)}

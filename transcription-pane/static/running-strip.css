@@ -27,6 +27,16 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
 .rs-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-state { flex: none; color: var(--dim); }
+/* A program's progress line (its 📇 Card, written by its Conductor) at the right end of its line: a small bar and the
+   number when the line starts with a percentage, then any words, ellipsized, then how old it is; the hover has it whole. */
+.rs-progress { flex: 0 1 auto; max-width: 40%; min-width: 0; display: inline-flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; }
+.rs-progress[hidden] { display: none; }
+.rs-progress-bar { flex: none; align-self: center; display: inline-block; width: 28px; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.rs-progress-fill { display: block; height: 100%; background: var(--green); }
+.rs-progress-pct { flex: none; font-variant-numeric: tabular-nums; }
+.rs-progress-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rs-progress-age { flex: none; color: var(--dim); }
+.rs-card-progress { margin-top: 2px; }
 /* The token gauges (running-gauges.js): at the left of every line a small canvas, a bar per time bucket stacked by seat role,
    every gauge on one scale; over the list their key, one line whatever the section's width (a swatch per role drawn, as
    many as fit and +N, then the range), so it never takes the list's room nor moves what is below. */

@@ -20,12 +20,16 @@ Rewrites increment `rev N · ‹why›`. No owner/role gate is imposed in the mo
 high confidence is a judgement the role makes. Result and Owed belong to the
 Conductor at every stop, or the Manager on Dan's word.
 
-The note's exact order and grammar (Result/Owed absent until first written):
+The note's exact order and grammar (Progress, Result and Owed absent until first written):
 
 ```markdown
 **Purpose** · YYYY-MM-DD HH:MM · writer[ · rev N · why]
 
 One paragraph, two at most.
+
+**Progress** · YYYY-MM-DD HH:MM · writer
+
+~40% · Leg 3 of 5: the App rows
 
 **Result** · YYYY-MM-DD HH:MM · writer · done|halted|running
 
@@ -37,6 +41,10 @@ none
 
 Kept by oc.sh card · a hand edit shows the next time the card is opened.
 ```
+
+Progress is the Conductor's rough estimate, written at worker returns: one line
+(whitespace, newlines included, collapses to single spaces) under the same 700/1,400
+limits. It is never cleared, and an unchanged line is not rewritten.
 
 Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer warns
 above **700** characters and refuses above **1,400**, per supplied part. Reading
@@ -65,6 +73,8 @@ card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
                          result='…', state='halted', owed=['Dan: choose …'])  # full program
 card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
                          result='…', state='running')  # full program, still going
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
+                         progress='~40% · Leg 3 of 5')  # at a worker return
 
 cached = cards.load('ABC123')  # local only, deep copy or None
 selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
@@ -82,8 +92,9 @@ or `[ap:CORE]`. Public pure helpers: `parse_note`, `render_note`, `replace_parts
 `purpose.why` so changing another part preserves the revision reason; it is
 prose-only and is deliberately not added to the locked local schema.
 
-**Omission choices:** `None` means leave a part alone. `owed='none'` or `[]`
-explicitly clears it. A bare Result infers quick_state's `done|halted`; a
+**Omission choices:** `None` means leave a part alone (so `progress=None` leaves
+Progress). `owed='none'` or `[]` explicitly clears it. A bare Result infers
+quick_state's `done|halted`; a
 still-running quick program is not inferred into a Result. Full programs
 provide `state`: `done`, `halted`, or `running`. `running` is current progress,
 not a stop, and does not prefill a halt question. A halt with a quick_state
@@ -103,6 +114,7 @@ full without moving/replacing the card.
 ```text
 {schemaVersion: 1, core, root, card, title, kind: quick|full,
  purpose: {text, at, by, rev},
+ progress: {text, at, by} | null,
  result: {text, at, by, state: done|halted|running} | null,
  owed: {items, at, by} | null,
  state_seen: {value, question, at} | null,
@@ -165,7 +177,8 @@ program missing its Result can still owe Dan something. Otherwise, in order:
 
 Liveness cannot overrule a current done/halted Result. `sealed` means a
 **completed** seal read from the existing local seal ledger. A seal does not
-short-circuit the no-current-Result/resume rule, Owed, halt or Keep.
+short-circuit the no-current-Result/resume rule, Owed, halt or Keep. Progress
+never changes the group.
 
 ## Star store
 
@@ -207,8 +220,12 @@ confirmation dialog or stale-cache refusal.
 
 - `GET /api/program-cards`:
   `{schemaVersion, as_of, groups: [{key, programs: [{core, title, kind, group,
-  reason, live, sealed, mark, purpose, result, owed, card, root,
+  reason, live, sealed, mark, purpose, progress, result, owed, card, root,
   from_workflowy_at}]}]}`. All favorites, including tucked-away ones; local-only.
+- `GET /api/program-cards/progress?cores=A,B,…`: the listed programs' progress
+  lines from local cards, `{schemaVersion: 1, as_of, progress: {CORE: {text, at,
+  by}}}`; a core with no card or no progress is absent. At most 64 cores; a bad
+  core or any other query key is refused with 400. Local-only, never Workflowy.
 - `GET /api/program-cards?core=CORE[&fresh=1]`: one program, starred or not;
   single fresh daemon re-read/heal. Never refresh every favorite from Workflowy
   on the sidebar cycle. `from_workflowy_at` projects `workflowy_modified`.
@@ -227,7 +244,7 @@ seals. The popup reads on the existing sidebar's ten-second cycle.
 ## Locked CLI (implemented by piece B)
 
 ```text
-oc.sh card "[ap:ROOT]" [--purpose T | --result T [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
+oc.sh card "[ap:ROOT]" [--progress T] [--purpose T | --result T [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
 oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [--json]
 ```
 
@@ -238,7 +255,9 @@ session environment, or `oc.sh card`); `--why T` names a Purpose revision's reas
 (default `revised`). Without a supplied part, the command opens/heals the card;
 `--show` prints it after a write and `--json` prints the shared projection.
 Quick Result state is inferred (`done|halted` only). Full Result uses
-`--done`, `--halted` or `--running`. `--running` publishes current progress.
+`--done`, `--halted` or `--running`; `--running` publishes a Result that is not
+yet a stop. `--progress` writes the Conductor's one-line rough estimate, alone
+or beside another part, and reports an unchanged line without rewriting it.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
 running inventory as liveness input. `--clear` with no cores selects only

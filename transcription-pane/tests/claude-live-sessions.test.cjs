@@ -17,8 +17,8 @@ const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'
 // The one best-effort waiting tooltip (31fd96d): a known-idle OpenCode ancestor is flagged from busy or waiting
 // work in its launch descendants, never presented as an explicit join.
 const OC_WAITING_TIP='Waiting (best effort): Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -50,6 +50,9 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     // Cards are another local-only lane. These legacy viewer tests emulate an older pane; the actual-markup
     // program-cards fixtures exercise the supported API, text and action requests independently.
     if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
+    // The Running strip's progress sub-route: an older pane server answers 404, which the page reads as "not yet".
+    if(url.startsWith('/api/program-cards/progress')){progressRequests.push([url,opts]);const d=await progress?.(url,opts);if(d instanceof Response)return d;
+      return d===undefined?new Response(JSON.stringify({error:'older fixture server'}),{status:404}):new Response(JSON.stringify(d));}
     // The list cadence's unwindowed Manager summary read (loadManagerFamily) is its own lane: never a
     // conversation page nor a windowed inventory read, so count-based tests keep counting what they mean.
     // Its Claude half is answered here (a test's `family` rows, else an empty complete Manager inventory);
@@ -72,7 +75,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   // without also erasing the already-browsing fold bookkeeping these legacy cases start from.
   if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;if(!ocCold)api.state.oc.status='complete';
     el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
-  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('U21 Show does not reopen or land on a different host row at the same sequence',async()=>{
   const rows=Array.from({length:100},(_,i)=>({...event(i),rowId:'uuid'+i,seq:i}));
@@ -3533,7 +3536,7 @@ const stripRows=()=>{
   const manager={...host,sessionRef:'mgr305',uuid:U(957),executionId:cc(957),title:'Manager-Session-305',sessionLabel:'Manager-Session-305',...busyLive};
   return {full,qc,qw,idle,lead,fork,forklift,manager,claude:[full,qc,qw,idle,lead,fork,forklift,manager]};
 };
-const stripFixture=(r,{oc=[],active=[]}={})=>fixture(sessionsOf(...r.claude),{opencode:url=>url==='/api/opencode/programs'?ocEnv(oc):
+const stripFixture=(r,{oc=[],active=[],progress}={})=>fixture(sessionsOf(...r.claude),{progress,opencode:url=>url==='/api/opencode/programs'?ocEnv(oc):
   url==='/api/opencode/activity'?{schemaVersion:1,backend:'opencode',status:'complete',observedAt:Date.now()/1000,active,sessions:[]}:undefined});
 test('Running strip: runningItems lists running full then quick programs, then quick workers, fork workers and forklifts (by what each fork launched, not its title); Managers, an OpenCode Manager and quiet programs never',async()=>{
   const r=stripRows(),ocManager=ocRow('ocmgr01',{program:undefined,kind:'manager',title:'Manager-Session-306',busy:true,createdAt:9000});
@@ -3574,4 +3577,39 @@ test('Running strip: a strip read keeps OpenCode activity polling while Programs
   await f.api.poll();await f.flush();assert.equal(reads(),0,'Programs hidden and no strip read: paused as before');
   f.api.runningItems();await f.api.poll();await f.flush();assert.equal(reads(),1,'the strip read within five seconds wants the lane');
   f.api.state.stripReadAt=Date.now()-6000;f.api.state.ocActivityNextPoll=0;await f.api.poll();await f.flush();assert.equal(reads(),1,'a stale strip read no longer does');
+});
+// ---------------------------------------------------------------- the strip's progress lines (loadProgramProgress, GET /api/program-cards/progress)
+const progressEnv=progress=>({schemaVersion:1,as_of:1,progress});
+test('Running strip: runningItems carries each active program\'s progress line after a strip read and a poll; a freestanding item has none',async()=>{
+  const r=stripRows(),f=stripFixture(r,{progress:()=>progressEnv({FULL01:{text:'~35% · Leg 3 of 5',at:1700000000,by:'Conductor -001'},
+    QUIK01:{text:'two lines: the parser ~60%',at:1700000100,by:'Conductor -002'}})});
+  await f.api.list();
+  f.api.state.programsVisible=false;   // the strip alone wants the lines, as on the hidden pane
+  f.api.runningItems();                // the strip's read marks stripReadAt
+  await f.api.poll();await f.flush();await f.flush();
+  const items=JSON.parse(JSON.stringify(f.api.runningItems().items));
+  assert.deepEqual(items.find(i=>i.key==='p:FULL01').progress,{text:'~35% · Leg 3 of 5',at:1700000000,by:'Conductor -001'});
+  assert.deepEqual(items.find(i=>i.key==='p:QUIK01').progress,{text:'two lines: the parser ~60%',at:1700000100,by:'Conductor -002'});
+  assert.equal(items.find(i=>i.key==='s:'+r.lead.executionId).progress,undefined,'a freestanding item is unchanged');
+});
+test('Running strip: without a strip read the pane asks for no progress; only the active programs\' cores are asked for',async()=>{
+  const r=stripRows(),f=stripFixture(r,{progress:()=>progressEnv({})});
+  await f.api.list();f.api.state.programsVisible=false;f.api.state.stripReadAt=0;
+  f.setNow(1000); // No strip read is still no read, even at the start of a deterministic clock.
+  await f.api.poll();await f.flush();assert.equal(f.progressRequests.length,0,'no strip read: nothing is asked');
+  f.api.runningItems();await f.api.poll();await f.flush();await f.flush();
+  assert.equal(f.progressRequests.length,1);
+  const url=f.progressRequests[0][0];
+  assert.match(url,/^\/api\/program-cards\/progress\?cores=/);
+  const cores=new URLSearchParams(url.split('?')[1]).get('cores').split(',');
+  assert.deepEqual([...cores].sort(),['FULL01','QUIK01'],'the busy and waiting programs only: no quiet one, no Manager, no freestanding item');
+});
+test('Running strip: an older pane server\'s 404 is asked again in five minutes, never at every tick',async()=>{
+  const r=stripRows(),f=stripFixture(r);   // the route's default: 404, as an older pane server answers
+  await f.api.list();f.api.runningItems();await f.api.poll();await f.flush();await f.flush();
+  assert.equal(f.progressRequests.length,1);
+  await f.api.poll();await f.flush();await f.flush();
+  assert.equal(f.progressRequests.length,1,'not at every tick');
+  f.setNow(Date.now()+300001);f.api.runningItems();await f.api.poll();await f.flush();await f.flush();
+  assert.equal(f.progressRequests.length,2,'asked again after five minutes');
 });

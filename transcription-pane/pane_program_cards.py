@@ -31,7 +31,7 @@ def snapshot(cards, pins, evidence, core=None):
                 'sealed': outcome is not None, 'seal_outcome': outcome,
                 'sealed_at': (seal or {}).get('sealed_at') if outcome else None,
                 'mark': mark, 'starred': entry is not None,
-                **{part: card.get(part) for part in ('purpose', 'result', 'owed', 'card')},
+                **{part: card.get(part) for part in ('purpose', 'progress', 'result', 'owed', 'card')},
                 'root': card.get('root') or f'[ap:{identity}]',
                 'from_workflowy_at': card.get('workflowy_modified')}
 
@@ -45,6 +45,16 @@ def snapshot(cards, pins, evidence, core=None):
             program = project(key[len('program:'):])
             grouped[program['group']].append(program)
     return {**answer, 'groups': [{'key': key, 'programs': grouped[key]} for key in GROUPS]}
+
+
+def progress(cards, cores):
+    """Read only the listed programs' progress from the stat-keyed local store."""
+    lines = {}
+    for core in cores:
+        card = cards.load(core)
+        if card and card.get('progress'):
+            lines[core] = card['progress']
+    return {'schemaVersion': 1, 'as_of': time.time(), 'progress': lines}
 
 
 class FreshWorkflowy:

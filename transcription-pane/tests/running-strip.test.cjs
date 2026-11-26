@@ -60,7 +60,8 @@ const program = (key, kind, name, extra = {}) => ({key, kind, name, handle: '[ap
 const live = items => ({schemaVersion: 1, source: 'live', items});
 const SNAP = live([program('p:FULL01', 'full', 'Full one'), program('p:QUIK01', 'quick', 'Quick one', {busy: 1, waiting: 1}),
   {key: 's:cc-9', kind: 'quick-worker', name: 'Strip job', handle: '[ap:SOCKST]', busy: 0, waiting: 1, title: 'Strip job', lines: ['Quick worker · Claude Code · [ap:SOCKST]'], sessions: [], opens: 'it'}]);
-const names = f => f.list.children.map(r => [r.dataset.kind, r.firstChild.textContent, r.lastChild.textContent]);
+const names = f => f.list.children.map(r => [r.dataset.kind, r.children.find(c => c.className === 'rs-name').textContent, r.children.find(c => c.className === 'rs-state').textContent]);
+const cell = row => row.children.find(c => c.className === 'rs-progress');
 
 test('index.html carries the strip at the top of the dictation pane, right under its title, with its stylesheet and script', () => {
   const at = html.indexOf('<div class="pane-title">Dictation</div>'), strip = html.indexOf('<section id="running-strip"'), target = html.indexOf('<section id="target-row"');
@@ -135,4 +136,70 @@ test('its header says plainly when there is nothing to list or nothing to read',
   assert.equal(fixture({snapshot: {schemaVersion: 2, items: []}}).box.hidden, true, 'an unknown shape is not read');
   const back = fixture({snapshot: 'none'}); back.state.snapshot = SNAP; back.strip.tick();
   assert.equal(back.box.hidden, false); assert.equal(back.list.children.length, 3, 'it appears once the list answers');
+});
+
+test('progressParts tells a percentage from a sentence by how the line starts; ageText reads its age at every bound', () => {
+  const {progressParts, ageText} = fixture({snapshot: SNAP}).api;
+  const cases = [
+    ['35%', 35, '35%', ''],
+    ['~35%', 35, '~35%', ''],
+    ['~ 35 %', 35, '~35%', ''],
+    ['~40% · follow-up 3 (Leg 8): the App rows', 40, '~40%', 'follow-up 3 (Leg 8): the App rows'],
+    ['40%: building the rows', 40, '40%', 'building the rows'],
+    ['100% - done, waiting for Dan', 100, '100%', 'done, waiting for Dan'],
+    ['0%', 0, '0%', ''],
+    ['two lines: the parser ~60%, the App rows just started', null, null, 'two lines: the parser ~60%, the App rows just started'],
+    ['120%', null, null, '120%'],
+    ['35%ish', null, null, '35%ish'],
+    ['', null, null, ''],
+  ];
+  for (const [line, percent, label, words] of cases) assert.deepEqual({...progressParts(line)}, {percent, label, words}, JSON.stringify(line));
+  assert.equal(progressParts(undefined).words, '', 'no line, no words: no cell');
+  const at = 1700000000, now = n => at * 1000 + n;
+  for (const [value, expected] of [[undefined, null], [null, null], ['1700000000', null], [NaN, null]]) assert.equal(ageText(value, now(0)), expected, String(value));
+  assert.equal(ageText(at, now(0)), 'now');
+  assert.equal(ageText(at, now(59999)), 'now');
+  assert.equal(ageText(at, now(60000)), '1m');
+  assert.equal(ageText(at, now(3599999)), '59m');
+  assert.equal(ageText(at, now(3600000)), '1h');
+  assert.equal(ageText(at, now(47 * 3600000)), '47h');
+  assert.equal(ageText(at, now(48 * 3600000)), '2d');
+  assert.equal(ageText(at, now(50 * 3600000)), '2d');
+});
+
+test('a program\'s progress sits at the right end of its line: a bar and the number for a percentage, the words for a sentence, no cell without progress', () => {
+  const at = Math.floor(Date.now() / 1000) - 2405;
+  const f = fixture({snapshot: live([program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · follow-up 3 (Leg 8): the App rows', at, by: 'Conductor -001'}}),
+    program('p:QUIK01', 'quick', 'Quick one', {progress: {text: 'two lines: the parser ~60%', at, by: 'Conductor -002'}}), SNAP.items[2]])});
+  const pct = cell(f.list.children[0]);
+  assert.equal(pct.hidden, false);
+  const bar = pct.children.find(c => c.className === 'rs-progress-bar'), fill = bar.children[0];
+  assert.equal(fill.className, 'rs-progress-fill'); assert.equal(fill.style.width, '40%');
+  assert.deepEqual(pct.children.map(c => c.className), ['rs-progress-bar', 'rs-progress-pct', 'rs-progress-text', 'rs-progress-age'], 'the bar, the number, the words, then how old it is');
+  assert.equal(pct.children.find(c => c.className === 'rs-progress-pct').textContent, '~40%');
+  assert.equal(pct.children.find(c => c.className === 'rs-progress-text').textContent, 'follow-up 3 (Leg 8): the App rows');
+  assert.equal(pct.children.find(c => c.className === 'rs-progress-age').textContent, '· 40m');
+  assert.match(f.list.children[0].getAttribute('aria-label'), /, progress ~40% · follow-up 3 \(Leg 8\): the App rows$/);
+  const words = cell(f.list.children[1]);
+  assert.equal(words.children.some(c => c.className === 'rs-progress-bar'), false, 'a sentence gets no bar');
+  assert.equal(words.children.find(c => c.className === 'rs-progress-text').textContent, 'two lines: the parser ~60%');
+  const none = cell(f.list.children[2]);
+  assert.equal(none.hidden, true); assert.deepEqual(none.children, []);
+  assert.doesNotMatch(f.list.children[2].getAttribute('aria-label'), /progress/);
+});
+
+test('the hover carries the progress line whole, with its writer and age; a new estimate repaints the same row', () => {
+  const at = Math.floor(Date.now() / 1000) - 7205, base = program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · the App rows', at, by: 'Conductor -001'}});
+  const f = fixture({snapshot: live([base])}), row = f.list.children[0];
+  row.onpointerenter(); f.fire();
+  const line = f.card.children.find(c => c.className === 'rs-card-progress');
+  assert.equal(f.card.children[1].className, 'rs-card-kind'); assert.equal(f.card.children[2], line, 'right after the kind line');
+  assert.equal(line.textContent, 'Progress · ~40% · the App rows · Conductor -001, 2h ago');
+  f.state.snapshot = live([{...base, progress: {text: '~55% · the App rows', at, by: 'Conductor -001'}}]); f.strip.tick();
+  assert.equal(f.list.children[0], row, 'the same row node');
+  assert.equal(cell(row).children.find(c => c.className === 'rs-progress-pct').textContent, '~55%');
+  assert.equal(f.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · ~55% · the App rows · Conductor -001, 2h ago', 'an open hover follows it');
+  const fresh = fixture({snapshot: live([{...base, progress: {text: '35%', at: Math.floor(Date.now() / 1000), by: 'Conductor -001'}}])});
+  fresh.list.children[0].onpointerenter(); fresh.fire();
+  assert.equal(fresh.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · 35% · Conductor -001, just now');
 });

@@ -31,14 +31,15 @@ CARD_TAG = 'prog-card'
 FOOTER = 'Kept by oc.sh card · a hand edit shows the next time the card is opened.'
 GROUPS = ('needs_you', 'running', 'forgettable', 'unjudged')
 GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet judged')
+PARTS = ('purpose', 'progress', 'result', 'owed')
 WARN_CHARS, MAX_CHARS = 700, 1400
 QUIET_GRACE = 600
 EASTERN = ZoneInfo('America/New_York')
 _CORE = re.compile(r'(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))\Z')
 _AP = re.compile(r'\[ap:([A-Z0-9]{6})\]')
 _TAGS = re.compile(r'(?:\s+#[\w-]+)+\s*\Z')
-_HEADER = re.compile(r'^\*\*(Purpose|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
-_SECTION = re.compile(r'^\*\*(Purpose|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
+_HEADER = re.compile(r'^\*\*(Purpose|Progress|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
+_SECTION = re.compile(r'^\*\*(Purpose|Progress|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
 
 
 def core_of(handle: str) -> str:
@@ -80,6 +81,13 @@ def _warn(message):
     warnings.warn(message, UserWarning, stacklevel=3)
 
 
+def _progress_text(value, warn):
+    """Keep Progress to one line under the shared part limits."""
+    if not isinstance(value, str):
+        raise ValueError('Progress needs non-empty text')
+    return _text(' '.join(value.split()), 'Progress', warn)
+
+
 def _owed(value):
     """Accept CLI repeatable strings or note-style lines; []/none means none."""
     lines = value.splitlines() if isinstance(value, str) else list(value)
@@ -95,17 +103,17 @@ def _owed(value):
 #   id=program-cards@parse_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Parse stamped Purpose/Result/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax.,
+#   comment=Parse stamped Purpose/Progress/Result/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax.,
 # ]
 def parse_note(note: str, *, replacing=()) -> dict:
-    """Return purpose/result/owed (None when absent), including purpose.why.
+    """Return purpose/progress/result/owed (None when absent), including purpose.why.
 
     Empty notes are useful before birth. Read-side parsing does not enforce the
     writer's length advice/refusal: a long hand edit is still Dan's readable text.
     The door can skip parts it is explicitly replacing, so a damaged stamp in
     that part never prevents its repair; other parts remain read verbatim.
     """
-    parts = {'purpose': None, 'result': None, 'owed': None}
+    parts = dict.fromkeys(PARTS)
     body = '\n'.join(line for line in note.strip().splitlines() if line.strip() != FOOTER)
     matches = list(_SECTION.finditer(body))
     for index, match in enumerate(matches):
@@ -140,12 +148,12 @@ def parse_note(note: str, *, replacing=()) -> dict:
 #   id=program-cards@render_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Render the locked short card note in Purpose/Result/Owed order with Eastern minute stamps and its one closing line; absent Result/Owed remain absent.,
+#   comment=Render the locked short card note in Purpose/Progress/Result/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent.,
 # ]
 def render_note(parts: dict) -> str:
-    """Render only the three parts, not local projection/state fields."""
+    """Render only the four parts, not local projection/state fields."""
     blocks = []
-    for key in ('purpose', 'result', 'owed'):
+    for key in PARTS:
         part = parts.get(key)
         if part is None:
             continue
@@ -163,17 +171,17 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Replace only supplied card parts; revise Purpose for Manager or Conductor, infer quick Result done/halted, accept explicit running as progress without a halt-question prefill, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
+#   comment=Replace only supplied card parts; revise Purpose for Manager or Conductor, collapse Progress whitespace to one line under the same limits, infer quick Result done/halted, accept an explicit running Result (not a stop) without a halt-question prefill, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
 # ]
-def replace_parts(parts: dict, *, by: str, at: float, purpose=None, result=None,
+def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn) -> dict:
     """Pure edit. None means omitted; owed='none' or [] explicitly clears Owed.
 
     Ownership/high-confidence judgement belongs to the calling role, not a gate
     here. Full-program Result writes supply state (done, halted, or running).
     A bare Result infers quick_state, which must already be done or halted;
-    explicit running is the progress door and does not turn a still-running
-    quick program into a Result. Running does not prefill a halt question.
+    an explicit running Result is not a stop and does not prefill a halt question.
+    Progress collapses whitespace to one line under the same part limits.
     """
     updated = deepcopy(parts)
     if not isinstance(by, str) or not by.strip() or '\n' in by:
@@ -184,6 +192,8 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, result=None,
         updated['purpose'] = {'text': _text(purpose, 'Purpose', warn), 'at': at, 'by': by, 'rev': rev}
         if rev > 1:
             updated['purpose']['why'] = ' '.join((why or 'revised').splitlines()).strip() or 'revised'
+    if progress is not None:
+        updated['progress'] = {'text': _progress_text(progress, warn), 'at': at, 'by': by}
     if result is not None:
         inferred = (state_seen or {}).get('value')
         if state is None:
@@ -355,10 +365,12 @@ def _public_parts(parts):
 def _retain_precision(parts, previous, modified=None):
     # Normal sync must not round a script-written Result down to its display
     # minute and spuriously supersede it with a same-minute resume stamp.
-    for key in ('purpose', 'result', 'owed'):
+    for key in PARTS:
         old, new = (previous or {}).get(key), parts.get(key)
         if old and new and _stamp(old['at']) == _stamp(new['at']):
-            comparable = ('by', 'rev', 'text') if key == 'purpose' else ('by', 'state', 'text') if key == 'result' else ('by', 'items')
+            comparable = (('by', 'rev', 'text') if key == 'purpose' else
+                          ('by', 'state', 'text') if key == 'result' else
+                          ('by', 'items') if key == 'owed' else ('by', 'text'))
             if all(old.get(k) == new.get(k) for k in comparable):
                 new['at'] = old['at']
                 continue
@@ -479,22 +491,25 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock strictly read the previous Library card, find-or-create the plain tagged Workflowy card and retain precise untouched clocks, repair supplied stamps/title and move to top; publish acknowledged text with atomic read-back, never retry writes.,
+    #   comment=Under the WSL program flock strictly read the previous Library card, find-or-create the plain tagged Workflowy card and retain precise untouched clocks, repair supplied stamps/title and move to top; publish acknowledged text with atomic read-back, never retry writes. A progress-only write whose line is unchanged on the live card writes nothing to Workflowy and publishes the Library copy only when it differs.,
     # ]
-    async def write(self, wf, root, *, by, purpose=None, result=None, owed=None, state=None, why='revised', kind=None):
+    async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
 
         A strict previous-card read precedes all Workflowy mutation. A failure
         after a Workflowy acknowledgement is healed by sync, never by
         blindly repeating create. Untouched parts retain their precise local
         clocks. Supplied parts can repair their own damaged stamp syntax. Owed
-        can be updated alone by the Manager.
+        can be updated alone by the Manager. Unchanged progress-only text skips
+        Workflowy writes and heals only a differing local projection.
         Birth may pass kind='quick' before oc_quick has written the root policy.
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
             if value is not None:
                 _text(value, label, self.warn)
+        if progress is not None:
+            _progress_text(progress, self.warn)
         if owed is not None:
             _text('\n'.join(_owed(owed)) or 'none', 'Owed', self.warn)
         core = await _root_core(wf, root)
@@ -502,10 +517,21 @@ class ProgramCards:
             identity, children = await _terrain(wf, f'[ap:{core}]')
             previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
-            parts = {'purpose': None, 'result': None, 'owed': None}
+            parts = dict.fromkeys(PARTS)
             if found:
                 _, note = await wf.read_note(found['id'])
-                replacing = {key for key, value in (('purpose', purpose), ('result', result), ('owed', owed))
+                if progress is not None and purpose is None and result is None and owed is None:
+                    try:
+                        live = parse_note(note)
+                    except ValueError:
+                        live = None  # The ordinary path repairs Progress or names the damaged part.
+                    if live and (live.get('progress') or {}).get('text') == _progress_text(progress, lambda _: None):
+                        live = _retain_precision(live, previous, found.get('modifiedAt', found.get('modified')))
+                        if previous and all(previous.get(k) == v for k, v in _public_parts(live).items()):
+                            return previous
+                        return self._save(self._project(identity, found, live, previous, 'sync', kind))
+                replacing = {key for key, value in (('purpose', purpose), ('progress', progress),
+                                                   ('result', result), ('owed', owed))
                              if value is not None}
                 parts = _retain_precision(parse_note(note, replacing=replacing), previous,
                                           found.get('modifiedAt', found.get('modified')))
@@ -514,11 +540,11 @@ class ProgramCards:
                 # revision, without inventing a second Purpose or a new gate.
                 if purpose is not None:
                     try:
-                        parts['purpose'] = parse_note(note, replacing={'result', 'owed'})['purpose']
+                        parts['purpose'] = parse_note(note, replacing={'progress', 'result', 'owed'})['purpose']
                     except ValueError:
                         parts['purpose'] = (previous or {}).get('purpose')
             _, seen = _state(identity)
-            updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, result=result,
+            updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress, result=result,
                                     owed=owed, state=state, state_seen=seen, why=why,
                                     warn=lambda _: None)  # advice was already emitted once above
             note = render_note(updated)

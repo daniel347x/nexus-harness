@@ -103,7 +103,8 @@
       stars:{}, starsAvailable:null, starRevision:0, starWrites:0, starChain:Promise.resolve(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, observationError:null,
       showcase:{},
       bookmarks:{}, sessionNotes:{}, sessionNotesAvailable:null,
-      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
+      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false,
+        progress:new Map(),progressNextPoll:0,progressBusy:false},
       seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
       // Selecting several programs (selectMode): ticked program cores, never DOM nodes, so a repaint keeps them.
@@ -1139,6 +1140,25 @@
       } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
       finally {cards.busy=false;if(cards.again){cards.again=false;void loadProgramCards();}}
     }
+    // @beacon[
+    //   id=opc-pane@loadProgramProgress,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The Running strip's progress lines: on the poll clock every ten seconds, only while the strip has read this list within fifteen seconds, it asks GET /api/program-cards/progress for the active programs' cores (local card files, never Workflowy) and keeps the answer for runningItems; a pane server without the route (404) is asked again in five minutes; any other failure keeps the last lines.,
+    // ]
+    async function loadProgramProgress() {
+      const cards=state.cards,tree=state.tree;
+      if(cards.progressBusy || sidebarOnly || state.archive || !tree || !state.stripReadAt || Date.now()-state.stripReadAt>=15000)return;
+      const cores=tree.programs.filter(p=>activityOf(p.key).any).map(p=>p.core).slice(0,64);
+      if(!cores.length){cards.progress=new Map();return;}
+      cards.progressBusy=true;cards.progressNextPoll=Date.now()+10000;
+      try {
+        const data=await json('/api/program-cards/progress?cores='+cores.join(','),{},Infinity);
+        if(data?.schemaVersion!==1 || !data.progress || typeof data.progress!=='object' || Array.isArray(data.progress))throw Error('invalid progress schema');
+        cards.progress=new Map(Object.entries(data.progress));
+      } catch(e) {if(e.code===404)cards.progressNextPoll=Date.now()+300000;/* a pane server without the route is asked again in five minutes; any other failure keeps the last lines */}
+      finally {cards.progressBusy=false;}
+    }
     function cardButton(label,cls,action) {
       const button=element('button',label,cls);button.type='button';pressable(button,action);return button;
     }
@@ -1154,7 +1174,7 @@
     //   id=opc-pane@openProgramCards,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared Purpose/Result/Owed reader: one program or live favorites outside the sidebar without switching conversation/View. History opens only a single current local card read-only with no fresh heal or star actions; live opens retain fail-soft healing. Desktop pop-over phone sheet and refresh anchors stay shared.,
+    //   comment=Shared Purpose/Progress/Result/Owed reader: one program or live favorites outside the sidebar without switching conversation/View. History opens only a single current local card read-only with no fresh heal or star actions; live opens retain fail-soft healing. Desktop pop-over phone sheet and refresh anchors stay shared.,
     // ]
     function openProgramCards(core=null) {
       if(state.archive && !core)return;
@@ -1250,6 +1270,7 @@
             if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(element('div',value,'program-card-text'));content.append(block);};
           const stamp=p=>p?[clock(p.at),p.by,p.rev?'rev '+p.rev:null].filter(Boolean).join(' · '):'';
           part('Purpose',program.purpose?.text || 'No card yet',stamp(program.purpose));
+          if(program.progress)part('Progress',program.progress.text,stamp(program.progress));
           if(popup.core || group.key!=='running') {
             part('Result',program.result?.text || 'No result yet',stamp(program.result));
             part('Owed',program.owed ? program.owed.items.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
@@ -1966,7 +1987,7 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a fork that launched a program: forestSection's rule, never its title; 🍴 a fork that did not; a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. Each also carries what the usage ledger files it under, for the strip's token gauges (running-gauges.js matchEntry): ledger {program: its handle} for a program, {sessions: the ids of its whole tree, the lead first} for a freestanding one (a Claude execution id or an OpenCode session id, the ledger's own session ids), and started, its earliest creation time. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
+    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a fork that launched a program: forestSection's rule, never its title; 🍴 a fork that did not; a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. Each also carries what the usage ledger files it under, for the strip's token gauges (running-gauges.js matchEntry): ledger {program: its handle} for a program, {sessions: the ids of its whole tree, the lead first} for a freestanding one (a Claude execution id or an OpenCode session id, the ledger's own session ids), and started, its earliest creation time. A program also carries progress: its card's Conductor-written line ({text, at, by}, or null), from loadProgramProgress. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
@@ -1978,6 +1999,7 @@
       const programs=tree.programs.filter(p=>activityOf(p.key).any).sort((a,b)=>Number(a.kind==='quick')-Number(b.kind==='quick') || b.newest-a.newest).map(p=>{
         const facts=p.facts,active=p.members.filter(ownActive).sort((a,b)=>a.created-b.created),starts=p.members.map(m=>m.created).filter(v=>v>0);
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',...counts(activityOf(p.key)),
+          progress:state.cards.progress.get(p.core) || null,
           ledger:{program:'[ap:'+p.core+']'},started:starts.length?Math.min(...starts):null,
           title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.lastAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
@@ -6933,13 +6955,14 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer; the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). OpenCode activity is scheduled only while Programs is visible or the editor's Running strip has read this list within five seconds (runningItems). History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer, and the Running strip's progress lines (loadProgramProgress); the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). OpenCode activity is scheduled only while Programs is visible or the editor's Running strip has read this list within five seconds (runningItems). History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
       if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
+      if(Date.now()>=state.cards.progressNextPoll)void loadProgramProgress();
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).

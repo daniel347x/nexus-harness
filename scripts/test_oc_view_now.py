@@ -38,6 +38,14 @@ class Cards:
         return self.cards.get(core)
 
 
+def test_verbose_card_progress_is_printed_after_purpose():
+    current = card("running")
+    current["progress"] = {"text": "~40% · Leg 3 of 5", "at": 3.125, "by": "Conductor -001"}
+    lines = N._card_lines(current)
+    text = "\n".join(lines)
+    assert text.index("📇 Purpose") < text.index("📇 Progress") < text.index("📇 Result")
+    assert "📇 Progress · " in text and "Conductor -001" in text and "   ~40% · Leg 3 of 5" in text
+
 @pytest.fixture
 def stores(monkeypatch):
     import oc_pins

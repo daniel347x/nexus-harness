@@ -20,6 +20,7 @@
         kind:'quick',group,originalGroup:group,reason:group==='needs_you'?'owed':group==='running'?'no result yet':group==='forgettable'?'done; nothing owed':'no card',
         live:i===4,sealed:false,mark:null,starred:true,root:'[ap:'+core+']',card:i===25?null:U(i),from_workflowy_at:now-400,
         purpose:i===25?null:{text:'Keep the work easy to scan on Dan’s desktop and phone. This is the purpose of program '+i+'.',at:now-900,by:'Manager',rev:1},
+        progress:i===25?null:{text:'~40% · Leg 3 of 5: the App rows',at:now-600,by:'Conductor -001'},
         result:i===4 || i===25?null:{text:'The change is landed and checked. Dan can read this result without leaving his conversation.',at:now-400,by:'Conductor -001',state:'done'},
         owed:i===25?null:{items:i<=3?['Dan: try the result and choose the next step.']:[],at:now-400,by:'Conductor -001'}});
       fx.rows.push({uuid:U(i),executionId:'cc-'+U(i),sessionRef:'ref'+i,generation:1,source:'host',role:'conductor',displayRole:'conductor',roleSource:'host',
@@ -109,6 +110,9 @@
     const selected=api.state.session,stored=JSON.stringify([...fx.store]),before=fx.calls.length;
     press(head('CARD01').querySelector('.program-card-open'));
     check('the single card paints cached text synchronously, outside the rebuilding list',!!overlay()&&body().textContent.includes('purpose of program 1')&&!d.getElementById('sessions-list').contains(overlay()));
+    check('the popup prints Progress immediately after Purpose with its text and writer',
+      [...card('CARD01').querySelectorAll('.program-card-part h3')].map(n=>n.textContent).join(',')==='Purpose,Progress,Result,Owed'&&
+      card('CARD01').textContent.includes('~40% · Leg 3 of 5: the App rows')&&card('CARD01').textContent.includes('Conductor -001'));
     check('Keep and Clear stay usable during the fresh read',!action('CARD01','keep').disabled&&!action('CARD01','clear').disabled);
     await until(()=>fx.releaseFresh,'fresh read starts');fx.holdFresh=false;fx.releaseFresh();await until(()=>body().textContent.includes('Hand-edited purpose'),'fresh heal');
     check('fresh text updates in place with its Workflowy stamp',body().textContent.includes('from Workflowy,')&&fx.calls.slice(before).filter(([u])=>u.includes('fresh=1')).length===1);
@@ -120,7 +124,7 @@
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));check('Esc closes, without changing the conversation',!overlay()&&api.state.session===selected);
     press(d.querySelector('.program-cards-open'));check('Cards lists all 25 favorites without a cap',d.querySelectorAll('.program-card').length===25);
     check('groups stay in server order',[...d.querySelectorAll('.program-cards-group')].map(n=>n.dataset.group).join(',')==='needs_you,running,forgettable,unjudged');
-    check('Needs you is whole, Running purpose-only, forgettable and unjudged collapsed',!card('CARD01').classList.contains('collapsed')&&!card('CARD04').textContent.includes('Not yet recorded')&&card('CARD05').classList.contains('collapsed')&&card('CARD25').classList.contains('collapsed'));
+    check('Needs you is whole, Running has Purpose and Progress, forgettable and unjudged collapsed',!card('CARD01').classList.contains('collapsed')&&!card('CARD04').textContent.includes('Not yet recorded')&&card('CARD04').textContent.includes('~40% · Leg 3 of 5: the App rows')&&card('CARD05').classList.contains('collapsed')&&card('CARD25').classList.contains('collapsed'));
     if(stop('cards'))return;
     press(card('CARD05').querySelector('.program-card-name'));check('a tap expands the one-line card',!card('CARD05').classList.contains('collapsed')&&card('CARD05').textContent.includes('The change is landed'));
     const freshCalls=fx.calls.filter(([u])=>u.includes('fresh=1')).length;

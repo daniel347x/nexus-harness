@@ -227,6 +227,7 @@ class PhoneRemoteTests(unittest.TestCase):
         self.httpd.session_universe = UniverseEvidence(settings=settings, pins=pins, ledger=lambda: {})
         self.httpd.glimpse_client_factory = lambda: (_ for _ in ()).throw(server.GlimpseError('fixture offline'))
         routes = [('/api/program-cards', 'GET', None), ('/api/program-cards?core=CARD01', 'GET', None),
+                  ('/api/program-cards/progress?cores=CARD01', 'GET', None),
                   ('/api/program-cards?core=CARD01&fresh=1', 'GET', None),
                   ('/api/program-cards/clear', 'POST', {'schemaVersion': 1, 'cores': []}),
                   ('/api/program-cards/restore', 'POST', {'schemaVersion': 1, 'cleared': []}),
