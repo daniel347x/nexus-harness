@@ -386,7 +386,10 @@ Synthetic `login_evidence` example (only the added field's value):
   `pre_pass`, or forked by other (non-quick) seats with no role of its own, is
   `pre-pass / base`, whatever role its dispatch named; a fork whose socket names
   no role is `pre-pass fork` (`fork_parent` names its base). A Manager's quick
-  forks are `fork / forklift`, whatever their task words. A title's role word
+  forks are `fork / forklift`, whatever their task words. The standing agents
+  are `allocator` and `inbox agent`, by their launch row (`MGR_TOOL.allocator`,
+  `MGR_TOOL.inbox`), else their `Allocator-NNN` / `Inbox-NNN` name, not
+  `quick worker`. A title's role word
   counts in the launcher's own role slot (`… ▸ kind · [ap:S] · ROLE · detail`)
   before the rest of the title; `QUICK` or `WORKER` in that slot means the
   socket named no role, and a quick job's free-text title never names one, so a

@@ -46,6 +46,20 @@ class RoleLadder(unittest.TestCase):
         s = {"title": "[ap:L6AOKV]-001 ▸ seat · 8c2fa560 · WORKER · Fork check · base", "metadata": {"kind": "seat"}}
         self.assertEqual(role(s, forked_by=2)[0], "pre-pass / base")
 
+    def test_the_standing_agents_have_seats_of_their_own(self):
+        quick = {"quick": True}
+        self.assertEqual(role({"title": "▸ ⚡ quick worker · Allocator-011", "metadata": quick},
+                              row="MGR_TOOL.allocator"), ("allocator", "Launch row"))
+        self.assertEqual(role({"title": "▸ ⚡ quick worker · Inbox-018", "metadata": quick},
+                              row="MGR_TOOL.inbox"), ("inbox agent", "Launch row"))
+        # Unstamped or stamped otherwise (an early Allocator-001 on MGR_TOOL.watch): its own name decides.
+        self.assertEqual(role({"title": "Inbox-017", "metadata": quick})[0], "inbox agent")
+        self.assertEqual(role({"title": "▸ ⚡ quick worker · Allocator-001", "metadata": quick},
+                              row="MGR_TOOL.watch")[0], "allocator")
+        # A job whose task text names the allocator stays a quick worker.
+        self.assertEqual(role({"title": "[ap:H2PH8R]-002 ▸ ⚡ quick worker · [ap:X21UMR] · QUICK · Allocator-011 check",
+                               "metadata": quick})[0], "quick worker")
+
     def test_a_managers_quick_fork_stays_a_fork(self):
         s = {"title": "Manager-Session-272 ▸ ⚡ quick fork worker · x",
              "metadata": {"quick": True, "forked_from": "cc-manager"}}

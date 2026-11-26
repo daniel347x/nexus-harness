@@ -78,7 +78,7 @@ SEAT_KINDS = {
     "consolidator": "consolidation", "consolidation auditor": "consolidation", "prompt author": "authoring",
     "pre-pass / base": "authoring", "pre-pass fork": "authoring", "test analyst": "sidecar", "navigator": "sidecar",
     "planner": "sidecar", "RECON": "sidecar", "prose worker": "prose", "helper": "helper", "Manager": "manager",
-    "fork / forklift": "manager",
+    "fork / forklift": "manager", "allocator": "manager", "inbox agent": "manager",
 }
 
 

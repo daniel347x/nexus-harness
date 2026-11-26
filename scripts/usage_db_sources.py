@@ -56,6 +56,9 @@ def model_parts(model):
 
 
 NO_ROLE_SLOTS = {"QUICK", "WORKER"}  # oc_seat's own words when a socket declares no role
+# The standing agents run as quick workers; their launch row, else their own name, gives each a seat of its own.
+STANDING_ROWS = {"MGR_TOOL.allocator": "allocator", "MGR_TOOL.inbox": "inbox agent"}
+STANDING_TITLE = re.compile(r"^\s*(?:▸\s*⚡?\s*quick worker\s*·\s*)?(Allocator|Inbox)-\d+\b")
 
 
 def own_role_slot(title):
@@ -64,14 +67,17 @@ def own_role_slot(title):
     return m[1] if m else None
 
 
-def role(session, conductor=False, forked=False, forked_by=0):
+def role(session, conductor=False, forked=False, forked_by=0, row=None):
     """One session's ledger role and the evidence for it, first match wins.
 
     ``forked`` says the session is itself a fork (it has a fork parent);
     ``forked_by`` counts the non-quick sessions forked from it. A pre-pass is
     a seat other seats fork, so its own reading is ``pre-pass / base`` whatever
     role its dispatch named; a fork whose socket names no role is a
-    ``pre-pass fork`` (a seat-base fork too), not an unknown.
+    ``pre-pass fork`` (a seat-base fork too), not an unknown. ``row`` is the
+    launch stamp's codebook row: the allocator and the inbox agent
+    (``MGR_TOOL.allocator`` / ``MGR_TOOL.inbox``) are ``allocator`` and
+    ``inbox agent``, not ``quick worker``.
     """
     md = session.get("metadata") or {}
     title = session.get("title") or ""
@@ -85,6 +91,10 @@ def role(session, conductor=False, forked=False, forked_by=0):
     # text ("… recon of beacon errors"), never a role word.
     if md.get("forked_from") and md.get("quick"):
         return "fork / forklift", "Stored quick fork metadata"
+    if row in STANDING_ROWS:
+        return STANDING_ROWS[row], "Launch row"
+    if (standing := STANDING_TITLE.match(title)):
+        return {"Allocator": "allocator", "Inbox": "inbox agent"}[standing[1]], "Standing agent's name"
     raw = str(md.get("seat_role") or "")
     # A worker's task can mention a Conductor without becoming a Conductor.
     # Prefer its explicit role, then the launcher's own role slot (the segment
@@ -128,7 +138,7 @@ def role(session, conductor=False, forked=False, forked_by=0):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass and seat_base labels, counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
+#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; the allocator and inbox agent get seats of their own from their launch row (else their Allocator-NNN / Inbox-NNN name); copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass and seat_base labels, counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
 # ]
 def classify_sessions(db, source, records):
     from usage_db_turns import launch_stamp
@@ -192,7 +202,7 @@ def classify_sessions(db, source, records):
         provider, model, level = model_parts(s.get("model"))
         fork_parent, fork_point = forks.get(sid, (None, None))
         seat_role, role_evidence = role(s, sid in conductors, forked=bool(fork_parent),
-                                        forked_by=forked_by.get(sid, 0))
+                                        forked_by=forked_by.get(sid, 0), row=(stamps.get(sid) or {}).get("row"))
         upsert_session(db, {"id": sid, "backend": s.get("backend") or "opencode", "program_root": root,
             "conductor_number": conductors.get(sid) or md.get("conductor_n"), "seat_role": seat_role,
             "agent": s.get("agent") or md.get("agent"), "provider": provider, "model": model,
