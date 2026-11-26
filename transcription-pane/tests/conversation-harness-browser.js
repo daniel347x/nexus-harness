@@ -2070,6 +2070,321 @@
       }
     });
 
+    // T26b adds independent P3 boundaries. All T26 bodies, waits and predicates above stay unchanged.
+    async function p3Dock(a){
+      const toggle=a.editor.d.querySelector('[data-pane-toggle="rounds"]');
+      if(!toggle)throw Error('The actual editor has no Rounds toggle');
+      if(toggle.getAttribute('aria-pressed')!=='true')toggle.click();
+      await until(()=>a.api.state.roundsDocked&&entries(a).length,'actual docked list');
+      list(a).dispatchEvent(new a.w.WheelEvent('wheel',{bubbles:true}));
+      await frames(a);
+    }
+    const p3Posts=r=>r.requests.filter(q=>q.method==='POST');
+    const p3Rows=a=>new Map([...a.api.state.rows.values()].map(row=>[nodeId(row.node),row]));
+    const p3Window=a=>a.api.conversationSnapshot().order.join('\n');
+    function p3Data(count=134){
+      const data=H.makeScaleFixture({source:'host-stored',rows:count,seed:'u26-p3-acceptance'});
+      data.descriptor.realRole='manager';
+      return data;
+    }
+
+    await arm('P3.18 a conversation scroll repaints no list entry and writes no row',async()=>{
+      const data=p3Data(),r=H.makeReader({fixtures:[data],origin:location.origin}),a=await mount('desktop','p3-scroll',r);
+      try{
+        await a.dispatch({type:'open',source:data.source});a.api.setFollow(false,{byScroll:true});await p3Dock(a);
+        const v=a.d.getElementById('history-viewport'),kept=entries(a),top=list(a).scrollTop,
+          focus=a.d.activeElement,posts=p3Posts(r).length,window=p3Window(a);
+        const trace=domJournal(a);
+        try{v.scrollTop=Math.floor((v.scrollHeight-v.clientHeight)*0.45);await frames(a);}finally{trace.finish();}
+        const forbidden=trace.ops.filter(op=>op.kind==='list'||op.kind==='row'&&(op.action==='write'||op.action==='mutation'));
+        report('P3.18 a conversation scroll repaints no list entry and writes no row',
+          v.scrollTop>0&&p3Window(a)===window&&kept.every((li,i)=>entries(a)[i]===li)&&
+          list(a).scrollTop===top&&a.d.activeElement===focus&&p3Posts(r).length===posts&&forbidden.length===0,
+          {forbidden:forbidden.length,example:forbidden.slice(0,12),
+            allowedRowVisits:trace.ops.filter(op=>op.kind==='row'&&(op.action==='visit'||op.action==='geometry')).length});
+      }finally{a.dispose();}
+    });
+
+    await arm('P3.22 one mark change repaints only the conversation rows that carry its read key',async()=>{
+      const data=p3Data(44),r=H.makeReader({fixtures:[data],origin:location.origin}),a=await mount('desktop','p3-one-mark',r);
+      try{
+        await a.dispatch({type:'open',source:data.source});await frames(a);
+        const map=p3Rows(a),target=[...map.values()].find(row=>row.starData?.key&&a.api.state.readKeys?.has(row.starData.key));
+        if(!target)throw Error('A real conversation read-key carrier is required');
+        const key=target.starData.key,allowed=new Set([...map].filter(([,row])=>row.starData?.key===key).map(([id])=>id)),
+          client=a.w.opcMarks.kind('round-reads'),value=!a.api.state.readKeys.get(key).read,posts=p3Posts(r).length;
+        const trace=domJournal(a);
+        try{await client.set(key,value);await frames(a);}finally{trace.finish();}
+        const peers=trace.ops.filter(op=>op.kind==='row'&&!allowed.has(op.id));
+        const writes=p3Posts(r).slice(posts);
+        report('P3.22 one mark change repaints only the conversation rows that carry its read key',
+          allowed.size>0&&[...map.values()].filter(row=>row.starData?.key===key).every(row=>
+            row.read?.dataset.read===String(value)&&(!row.readEnd||row.readEnd.dataset.read===String(value)))&&
+          writes.length===1&&writes[0].path===marksRoute&&JSON.stringify(writes[0].body.set)===JSON.stringify({[key]:value})&&peers.length===0,
+          {key,allowed:[...allowed],peerOperations:peers.length,example:peers.slice(0,12),writes:writes.map(q=>({path:q.path,body:q.body}))});
+      }finally{a.dispose();}
+    });
+
+    await arm('P3.23 a read-state notice reads no noted row and leaves the notes badge as it was',async()=>{
+      const data=p3Data(44),library=await H.makeLibraryFixture({count:10,fixture:data,longNoteEvery:100}),
+        r=H.makeReader({fixtures:[data],origin:location.origin,library}),a=await mount('desktop','p3-notes-key',r);
+      try{
+        await a.dispatch({type:'open',source:data.source});await frames(a);
+        const map=p3Rows(a),noted=new Set([...map].filter(([,row])=>row.starData?.key&&a.w.opcItemStars.noteOf(row.starData.key)).map(([id])=>id)),
+          badge=a.d.getElementById('history-notes-badge'),before={text:badge.textContent,hidden:badge.hidden},
+          entry=ledger(a).rounds.find(entry=>entry.info.readKey),posts=p3Posts(r).length;
+        if(noted.size<2||before.hidden)throw Error('The real fixture must have multiple mounted noted rows');
+        const trace=domJournal(a);
+        try{await a.w.opcMarks.kind('round-reads').set(entry.info.readKey,!entry.read);await frames(a);}finally{trace.finish();}
+        const geometry=trace.ops.filter(op=>op.kind==='row'&&op.action==='geometry'&&noted.has(op.id)),
+          writes=p3Posts(r).slice(posts);
+        report('P3.23 a read-state notice reads no noted row and leaves the notes badge as it was',
+          badge.textContent===before.text&&badge.hidden===before.hidden&&geometry.length===0&&writes.length===1&&writes[0].path===marksRoute,
+          {before,after:{text:badge.textContent,hidden:badge.hidden},noted:[...noted],geometry:geometry.length,example:geometry.slice(0,12)});
+      }finally{a.dispose();}
+    });
+
+    // Keep the authorized facade cost visible, rather than dropping every operation on a star-shaped node.
+    // The original domJournal supplies the count. This second observer only attributes its mutation records.
+    function p3FacadeJournal(a,registered){
+      const trace=domJournal(a),w=a.w,restore=[],mutations=[],facade=[];
+      const who=node=>{
+        if(node?.nodeType!==1)return null;
+        const row=node.closest('#history-events > article'),li=node.closest('#history-rounds-list > li');
+        return row?{kind:'row',id:nodeId(row)}:li?{kind:'list',id:nodeId(li)}:null;
+      };
+      const take=(records,own=false)=>{
+        for(const record of records){const at=who(record.target);if(at)mutations.push({...at,prop:record.attributeName||record.type,facade:own});}
+      };
+      const observer=new w.MutationObserver(records=>take(records));
+      for(const root of [a.d.getElementById('history-events'),list(a)])observer.observe(root,{subtree:true,attributes:true,childList:true});
+      const inPaint=()=>{const stack=String(new Error().stack);return /\bat paint \(/.test(stack)&&/\bat paintAll \(/.test(stack)&&/\bat emit \(/.test(stack);};
+      function call(node,member,fn,args){
+        take(observer.takeRecords());
+        const own=inPaint(),start=trace.ops.length;
+        const result=Reflect.apply(fn,node,args);
+        if(own){
+          facade.push({...who(node),target:nodeId(node),member});
+          for(let i=start;i<trace.ops.length;i++)if(trace.ops[i].action!=='mutation')trace.ops[i].facade=true;
+        }
+        take(observer.takeRecords(),own);
+        return result;
+      }
+      for(const node of registered){
+        const original=node.setAttribute;
+        node.setAttribute=function(name,...args){
+          if(name==='aria-pressed'||name==='aria-label')return call(this,name,original,[name,...args]);
+          return original.call(this,name,...args);
+        };
+        restore.push(()=>{delete node.setAttribute;});
+        for(const member of ['hidden','textContent','title']){
+          let proto=node,descriptor;
+          while(proto&&!(descriptor=Object.getOwnPropertyDescriptor(proto,member)))proto=Object.getPrototypeOf(proto);
+          if(!descriptor?.set||!descriptor?.get)continue;
+          const own=Object.getOwnPropertyDescriptor(node,member);
+          Object.defineProperty(node,member,{configurable:true,get(){return descriptor.get.call(this);},
+            set(value){return call(this,member,descriptor.set,[value]);}});
+          restore.push(()=>own?Object.defineProperty(node,member,own):delete node[member]);
+        }
+        const tokens=node.classList,own=Object.getOwnPropertyDescriptor(tokens,'toggle'),toggle=tokens.toggle;
+        tokens.toggle=function(token,...args){
+          if(token!=='opc-starred')return toggle.call(this,token,...args);
+          return call(node,'opc-starred',function(...values){return toggle.apply(tokens,values);},[token,...args]);
+        };
+        restore.push(()=>own?Object.defineProperty(tokens,'toggle',own):delete tokens.toggle);
+      }
+      return {ops:trace.ops,facade,finish(){
+        trace.finish();take(observer.takeRecords());observer.disconnect();
+        for(const undo of restore.reverse())undo();
+        const raw=trace.ops.filter(op=>op.action==='mutation'&&(op.kind==='row'||op.kind==='list'));
+        if(raw.length!==mutations.length||raw.some((op,i)=>op.kind!==mutations[i].kind||op.id!==mutations[i].id||op.prop!==mutations[i].prop))
+          throw Error('Facade mutation attribution differs from the original domJournal');
+        raw.forEach((op,i)=>{if(mutations[i].facade)op.facade=true;});
+      }};
+    }
+
+    await arm('P3.21 one star change touches only that item row and its list entries',async()=>{
+      const data=p3Data(44),registered=new Set(),r=H.makeReader({fixtures:[data],origin:location.origin});
+      const capture=(w,src)=>{
+        onAsset(w,src);
+        if(!/(?:^|\/)item-stars\.js$/.test(src))return;
+        const store=w.opcItemStars;
+        w.opcItemStars={...store,button(...args){const node=store.button.apply(this,args);registered.add(node);return node;},
+          itemMenu(...args){const node=store.itemMenu.apply(this,args);registered.add(node);return node;}};
+        Object.defineProperty(w.opcItemStars,'available',{get:()=>store.available});
+      };
+      const a=await mount('desktop','p3-one-star',r,{onAsset:capture});
+      try{
+        await a.dispatch({type:'open',source:data.source});await p3Dock(a);
+        const map=p3Rows(a),target=[...map.values()].find(row=>row.starData?.key&&row.speakEvent?.kind==='assistant');
+        if(!target)throw Error('A represented conversation item is required');
+        const item=target.starData,key=item.key,rowIds=new Set([...map].filter(([,row])=>row.starData?.key===key).map(([id])=>id)),
+          listIds=new Set(entries(a).filter(li=>li.noteItem?.key===key).map(nodeId)),kept=entries(a),posts=p3Posts(r).length,
+          top=list(a).scrollTop,focus=a.d.activeElement,value=!a.w.opcItemStars.isStarred(key);
+        const trace=p3FacadeJournal(a,registered);
+        try{await a.w.opcItemStars.set(item,value);await frames(a);}finally{trace.finish();}
+        const counted=trace.ops.filter(op=>(op.kind==='row'||op.kind==='list')&&!op.facade),
+          peers=counted.filter(op=>op.kind==='row'?!rowIds.has(op.id):!listIds.has(op.id)),writes=p3Posts(r).slice(posts);
+        report('P3.21 one star change touches only that item row and its list entries',
+          a.w.opcItemStars.isStarred(key)===value&&listIds.size>0&&peers.length===0&&
+          kept.every((li,i)=>entries(a)[i]===li)&&list(a).scrollTop===top&&a.d.activeElement===focus&&
+          writes.length===1&&writes[0].path==='/api/marks/item-favorites'&&Object.keys(writes[0].body.set).join()===key,
+          {key,affectedRows:[...rowIds],affectedEntries:[...listIds],peerOperations:peers.length,example:peers.slice(0,12),
+            facadePaint:{count:trace.facade.length,journalOperations:trace.ops.filter(op=>op.facade).length,example:trace.facade.slice(0,12)}});
+      }finally{a.dispose();}
+    });
+
+    await arm('P3.24 a changed list pass reads list geometry in one batch after its writes',async()=>{
+      const data=p3Data(),r=H.makeReader({fixtures:[data],origin:location.origin}),a=await mount('desktop','p3-list-phases',r);
+      try{
+        await a.dispatch({type:'open',source:data.source});a.api.setFollow(false,{byScroll:true});await p3Dock(a);
+        list(a).scrollTop=Math.floor(list(a).scrollHeight/2);await frames(a);
+        const view=r.datasets.get(data.source),old=entries(a),next=a.api.state.delta,
+          added=H.makeScaleFixture({source:data.source,rows:data.events.length+10}).events.slice(data.events.length);
+        const overflow=added.find(event=>event.kind==='assistant'&&event.star);
+        overflow.text=Array.from({length:9},(_,i)=>'Changed preview line '+i+'.').join('\n');overflow.textBytes=H.bytes(overflow.text);
+        view.events.push(...added);
+        const lib=a.w.opcSeenLatest,calls=[],posts=p3Posts(r).length;
+        a.w.opcSeenLatest={...lib,paintRounds(...args){
+          if(args[0]!==list(a))return lib.paintRounds.apply(this,args);
+          const trace=domJournal(a);
+          try{return lib.paintRounds.apply(this,args);}finally{trace.finish();calls.push(trace.ops);}
+        }};
+        try{await a.api.page(next,'delta');await frames(a);}finally{a.w.opcSeenLatest=lib;}
+        const details=calls.map(ops=>{
+          const work=ops.filter(op=>op.kind==='list'||op.kind==='host'),first=work.findIndex(op=>op.action==='write'||op.action==='mutation');
+          const after=first<0?[]:work.slice(first),geometry=after.filter(op=>op.action==='geometry');
+          let batches=0,reading=false;
+          for(const op of after){
+            if(op.action==='geometry'){if(!reading)batches++;reading=true;}
+            else if(op.action==='write'||op.action==='mutation')reading=false;
+          }
+          return {firstWrite:first,postWriteGeometry:geometry.length,batches,
+            order:after.filter(op=>['write','mutation','geometry'].includes(op.action)).slice(-24)};
+        });
+        report('P3.24 a changed list pass reads list geometry in one batch after its writes',
+          entries(a).length>old.length&&old.every(li=>entries(a).includes(li))&&
+          details.some(pass=>pass.firstWrite>=0&&pass.postWriteGeometry>0)&&details.every(pass=>pass.batches<=1)&&p3Posts(r).length===posts,
+          {invocations:details,arrived:overflow.uuid,oldEntries:old.length,newEntries:entries(a).length});
+      }finally{a.dispose();}
+    });
+
+    await arm('P3.19 an amber cue still clears through the observer when nothing else changes',async()=>{
+      const observations=[];
+      for(const mode of ['ordinary scroll','observer without scroll']){
+        const data=p3Data(3);
+        for(const event of data.events){event.text='Short fixture prose '+event.seq+'.';event.textBytes=H.bytes(event.text);}
+        data.events[2].thinking[0].text=('An existing thinking block above the live arrival.\n\n').repeat(90);
+        const r=H.makeReader({fixtures:[data],origin:location.origin}),notice={count:0,results:[]};
+        // Existing explicit reads leave the live cue, rather than unread red, visible on the actual pill.
+        r.marks.set('round-reads:'+data.sessionKey,{revision:1,entries:Object.fromEntries(
+          data.events.filter(event=>event.kind==='assistant'&&event.star).map(event=>[event.star.key,{read:true,at:1}]))});
+        const capture=(w,src)=>{
+          onAsset(w,src);
+          if(!/(?:^|\/)seen-latest\.js$/.test(src))return;
+          const lib=w.opcSeenLatest;
+          w.opcSeenLatest={...lib,create(viewport,options={}){return lib.create.call(this,viewport,{...options,
+            onChange(...args){
+              notice.count++;const result=options.onChange?.(...args);
+              if(notice.snapshot)notice.results.push(notice.snapshot());
+              return result;
+            }});}};
+        };
+        const a=await mount('desktop','p3-cue-'+observations.length,r,{onAsset:capture});
+        notice.snapshot=()=>({working:ledger(a)?.working,fresh:ledger(a)?.fresh,
+          unseen:a.d.getElementById('history-latest-badge').dataset.unseen||'',sameItems:a.api.state.roundItems===notice.items});
+        try{
+          await a.dispatch({type:'open',source:data.source});a.api.setFollow(false,{byScroll:true});
+          const thinking=a.api.state.rows.get(data.events[2].recordRef)?.thinking?.[0]?.node,
+            v=a.d.getElementById('history-viewport');
+          if(!thinking)throw Error('An actual thinking disclosure is required');
+          thinking.open=true;v.scrollTop=0;await frames(a);
+          const view=r.datasets.get(data.source),next=a.api.state.delta,base=H.makeScaleFixture({source:data.source,rows:data.events.length+1}).events[data.events.length],
+            arriving={...base,kind:'assistant',originKind:'assistant',isMeta:false,partial:true,star:null,
+              text:'A live unfinished arrival below the expanded thinking.',textBytes:55,thinking:[],calls:[]};
+          arriving.textBytes=H.bytes(arriving.text);view.events.push(arriving);
+          r.plan({id:'p3-arrival-'+mode,tab:a.id,lane:'read',match:q=>q.query.cursor===next,
+            reply:page(view,[arriving],{deltaCursor:next})});
+          await a.api.page(next,'delta');await frames(a);
+          const live=a.api.state.rows.get(arriving.recordRef),end=live.node.querySelector('.seen-end'),badge=a.d.getElementById('history-latest-badge'),
+            before={amber:ledger(a).working&&badge.dataset.unseen==='true',fresh:ledger(a).fresh,
+              unseen:badge.dataset.unseen||'',notices:notice.count,resultCount:notice.results.length},posts=p3Posts(r).length;
+          notice.items=a.api.state.roundItems;
+          let scrolls=0;const scrolled=()=>scrolls++;v.addEventListener('scroll',scrolled);
+          if(mode==='ordinary scroll')v.scrollTop=v.scrollHeight;else thinking.open=false;
+          await frames(a);
+          const bounds=end.getBoundingClientRect(),viewport=v.getBoundingClientRect(),entered=bounds.top<=viewport.bottom+4&&bounds.bottom>=viewport.top;
+          if(entered)await until(()=>!ledger(a).working||mode==='observer without scroll'&&scrolls>0,'actual cue clears after the layout change');
+          v.removeEventListener('scroll',scrolled);
+          const reachable=mode==='ordinary scroll'||entered&&scrolls===0;
+          const callbacks=notice.results.slice(before.resultCount),cleared=!ledger(a).working&&!ledger(a).fresh&&!badge.dataset.unseen;
+          observations.push({mode,before,entered,scrolls,notices:notice.count-before.notices,reachable,
+            cleared,unseen:badge.dataset.unseen||'',callbacks,posts:p3Posts(r).length-posts,
+            passed:reachable&&before.amber&&before.fresh&&cleared&&a.api.state.roundItems===notice.items&&p3Posts(r).length===posts&&
+              (mode==='ordinary scroll'||notice.count>before.notices&&callbacks.some(call=>!call.working&&!call.fresh&&!call.unseen&&call.sameItems))});
+        }finally{a.dispose();}
+      }
+      const observer=observations[1];
+      if(!observer.reachable)report('P3.19 observer-only arm · end enters without a viewport scroll event',false,observer,'unreachable');
+      report('P3.19 an amber cue still clears through the observer when nothing else changes',
+        observations[0].passed&&(!observer.reachable||observer.passed),
+        {arms:observations.map(observation=>({...observation,status:observation.reachable?(observation.passed?'passed':'failed'):'unreachable'}))});
+    });
+
+    await arm('P3.20 an outline that settles without new rows still updates Mark all read and the Programs total',async()=>{
+      const data=p3Data(),r=H.makeReader({fixtures:[data],origin:location.origin}),id='p3-settled-empty';
+      const ordinary='p3-retained-ordinary',end=data.events.length;
+      // The Programs/provisional walk and the selected current-epoch walk are independent.
+      // Hold both starts so the former cannot consume the latter's terminal fault.
+      r.plan({id:'p3-provisional-outline-held',tab:id,lane:'read',lean:true,
+        match:q=>q.query.fromSeq==='0'&&!q.query.fileEpoch,hold:true});
+      r.plan({id:'p3-current-outline-held',tab:id,lane:'read',lean:true,
+        match:q=>q.query.fromSeq==='0'&&!!q.query.fileEpoch,hold:true});
+      r.plan({id:'p3-initial-window',tab:id,lane:'read',match:q=>!q.query.lean&&!q.query.cursor,hold:true,
+        reply:page(data,data.events.slice(0,80),{change:'snapshot',hasMore:true,rowsAhead:true,nextCursor:ordinary,deltaCursor:'p3-retained-delta'})});
+      r.plan({id:'p3-outline-prefix',tab:id,lane:'read',lean:true,match:q=>q.query.fromSeq==='100',
+        reply:page(data,data.events.slice(100),{lean:true,hasMore:true,rowsAhead:true,nextCursor:'p3-end-probe'})});
+      r.plan({id:'p3-end-failed',tab:id,lane:'read',lean:true,match:q=>q.query.fromSeq===String(end),status:503,error:'Fixture final outline probe interrupted'});
+      const a=await mount('desktop',id,r);
+      try{
+        const opening=a.dispatch({type:'open',source:data.source});
+        await until(()=>pending(r,'p3-initial-window'),'initial ordinary page held before Following can walk it');
+        a.api.setFollow(false,{byScroll:true});r.release('p3-initial-window');await opening;openPanel(a);
+        await until(()=>pending(r,'p3-current-outline-held'),'selected current outline start held');
+        const started=[...a.api.state.outlines.values()].find(o=>o.epoch===a.api.state.epoch);
+        if(!started?.reading||started.end!==0||started.view)throw Error('The held selected outline must be the current owner at position zero');
+        r.release('p3-current-outline-held');
+        await until(()=>response(r,'p3-end-failed'),'retained full prefix before the empty retry');
+        await frames(a);
+        const outline=[...a.api.state.outlines.values()].find(o=>o.epoch===a.api.state.epoch&&o.end===end);
+        if(!outline?.view||outline.reading||outline.ready||!outline.failed)
+          throw Error('The current outline must retain the failed terminal probe and its full prefix: '+JSON.stringify({
+            found:!!outline,view:!!outline?.view,reading:outline?.reading,ready:outline?.ready,failed:outline?.failed,
+            next:a.api.state.next,coverage:a.api.conversationSnapshot().coverage}));
+        a.d.getElementById('history-rounds-close').click();
+        r.plan({id:'p3-empty-end-held',tab:id,lane:'read',lean:true,match:q=>q.query.fromSeq===String(end),hold:true,
+          reply:page(data,[],{lean:true,hasMore:false,rowsAhead:false,nextCursor:null})});
+        openPanel(a);await until(()=>pending(r,'p3-empty-end-held'),'current terminal outline retry held');
+        const current=[...a.api.state.outlines.values()].find(o=>o===outline);
+        if(!current?.reading||current.ready)throw Error('The held retry must be the current unsettled outline');
+        a.api.controls();await frames(a);
+        const button=a.d.getElementById('history-rounds-seen'),before={disabled:button.disabled,rows:p3Window(a),view:current.view,
+          items:a.api.state.roundItems,pill:a.api.state.pillUnread,marks:marksWrites(r).length,posts:p3Posts(r).length};
+        r.release('p3-empty-end-held');await until(()=>!current.reading,'terminal no-row retry settles');
+        a.api.controls();showCounts(a);await frames(a);
+        const pill=a.api.state.pillUnread,actual=ledger(a).total;
+        report('P3.20 an outline that settles without new rows still updates Mark all read and the Programs total',
+          before.disabled&&!before.pill&&!button.disabled&&current.complete&&current.view===before.view&&a.api.state.roundItems===before.items&&
+          p3Window(a)===before.rows&&!!pill&&pill.key===a.api.conversationKey()&&pill.total===actual&&badgeText(a)===String(actual)&&actual>0&&
+          marksWrites(r).length===before.marks&&p3Posts(r).length===before.posts,
+          {beforeDisabled:before.disabled,beforePill:before.pill,afterDisabled:button.disabled,complete:current.complete,terminalResponse:response(r,'p3-empty-end-held')?.reply?.events?.length,
+            rowsUnchanged:p3Window(a)===before.rows,outlineViewUnchanged:current.view===before.view,pill,total:actual,programs:badgeText(a)});
+      }finally{
+        for(const {request} of r.pending.values())r.release(request.id);
+        a.dispose();
+      }
+    });
+
     const evidence=window.conversationFixtureEvidence || {};
     window.conversationFixtureEvidence={...evidence,u26Rounds:results};
   }

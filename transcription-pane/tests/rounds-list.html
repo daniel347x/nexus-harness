@@ -462,6 +462,39 @@
     el('managers').querySelector('[data-execution-id]').click();
     await until(()=>settled()&&rowOf('P40 answer')&&w.opcItemStars.available,'Manager A');await sleep(40);
 
+    // T26b P3.25: exercise the actual phone's unchanged read, not a replacement painter.
+    try {
+      pill.click();await until(()=>!sheet.hidden&&replies().length===40,'P3.25 actual phone sheet');await sleep(40);
+      const kept=[...list.children],top=list.scrollTop,posts=PS.posts.length,ops=[],restore=[],postCalls=[];
+      const identity=new Map();
+      for(const entry of kept)for(const node of [entry,...entry.querySelectorAll('*')])identity.set(node,entry.dataset.key);
+      const observer=new w.MutationObserver(records=>{
+        for(const mutation of records){const key=identity.get(mutation.target);if(key)ops.push({key,action:'mutation',prop:mutation.attributeName||mutation.type});}
+      });
+      observer.observe(list,{subtree:true,attributes:true,childList:true});
+      for(const [node,key]of identity)for(const method of ['setAttribute','removeAttribute','toggleAttribute','append','prepend','replaceChildren','insertBefore','remove','removeChild']){
+        const own=Object.getOwnPropertyDescriptor(node,method),native=node[method];if(typeof native!=='function')continue;
+        node[method]=function(...args){ops.push({key,action:'write',prop:method});return native.apply(this,args);};
+        restore.push(()=>own?Object.defineProperty(node,method,own):delete node[method]);
+      }
+      const fetch=w.fetch;
+      w.fetch=function(input,init){if(init?.method==='POST')postCalls.push(String(input));return fetch.apply(this,arguments);};
+      try{
+        await api.readChat();
+        await new Promise(resolve=>w.requestAnimationFrame(()=>w.requestAnimationFrame(resolve)));
+      }finally{
+        for(const mutation of observer.takeRecords()){const key=identity.get(mutation.target);if(key)ops.push({key,action:'mutation',prop:mutation.attributeName||mutation.type});}
+        observer.disconnect();for(const undo of restore.reverse())undo();w.fetch=fetch;
+      }
+      record('P3.25 an unchanged /m pass: no write or mutation on any rounds-sheet entry',
+        kept.length>0&&kept.every((node,i)=>list.children[i]===node)&&list.scrollTop===top&&PS.posts.length===posts&&postCalls.length===0&&ops.length===0,
+        {entries:kept.length,operations:ops.length,example:ops.slice(0,12),postCalls});
+      el('rounds-close').click();await sleep(30);
+    }catch(error){
+      record('P3.25 an unchanged /m pass: no write or mutation on any rounds-sheet entry',false,{failureKind:'fixture failure',reason:String(error.stack||error)});
+      if(!sheet.hidden)el('rounds-close').click();
+    }
+
     // ---- A · no handle taps in the rounds list
     record('phone A: the list is marked whole-target (data-opc-no-handles)',list.hasAttribute('data-opc-no-handles'));
     check('phone A control: the handle in the conversation row is tinted '+tinted(w,el('messages')),tinted(w,rowOf('Dan asks about [ap:HV018A]'))>=1);

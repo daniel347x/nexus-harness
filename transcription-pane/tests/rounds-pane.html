@@ -315,6 +315,130 @@
       record(cv05,beforeLanding&&shown(panel)&&near(list.scrollTop,at)&&original.every((n,i)=>list.children[i]===n)&&inert.posts.length===prior+1);
     }catch(e){record(cv05,false,{fixture:e.message});}
     finally{releaseJump?.();inert.u26Jump=null;}
+     // T26b adds work-scope and source-wiring arms before the unchanged timing cut.
+     function p3EntryJournal(){
+       const ops=[],restore=[],owners=new Map();
+       for(const entry of list.children)for(const node of [entry,...entry.querySelectorAll('*')])owners.set(node,entry.dataset.key);
+       const take=records=>{for(const mutation of records){const key=owners.get(mutation.target);if(key)ops.push({key,action:'mutation',prop:mutation.attributeName||mutation.type});}};
+       const observer=new hw.MutationObserver(take);observer.observe(list,{subtree:true,attributes:true,childList:true});
+       for(const [node,key]of owners){
+         for(const method of ['getBoundingClientRect','getClientRects','querySelector','querySelectorAll','getAttribute','setAttribute','removeAttribute','toggleAttribute','append','prepend','replaceChildren','insertBefore','remove','removeChild']){
+           const own=Object.getOwnPropertyDescriptor(node,method),native=node[method];if(typeof native!=='function')continue;
+           node[method]=function(...args){ops.push({key,action:/^get(?:Bounding|Client)/.test(method)?'geometry':/^(?:query|getAttribute)/.test(method)?'visit':'write',prop:method});return native.apply(this,args);};
+           restore.push(()=>own?Object.defineProperty(node,method,own):delete node[method]);
+         }
+         for(const prop of ['children','clientHeight','clientWidth','scrollHeight','scrollWidth','offsetHeight','offsetWidth','offsetTop','offsetLeft']){
+           let proto=node,descriptor;
+           while(proto&&!(descriptor=Object.getOwnPropertyDescriptor(proto,prop)))proto=Object.getPrototypeOf(proto);
+           if(!descriptor?.get)continue;
+           const own=Object.getOwnPropertyDescriptor(node,prop);
+           Object.defineProperty(node,prop,{configurable:true,get(){ops.push({key,action:prop==='children'?'visit':'geometry',prop});return descriptor.get.call(this);}});
+           restore.push(()=>own?Object.defineProperty(node,prop,own):delete node[prop]);
+         }
+       }
+       return {ops,finish(){take(observer.takeRecords());observer.disconnect();for(const undo of restore.reverse())undo();}};
+     }
+     function p3RectangleHead(){
+       const rounds=api.state.rounds,view=list.getBoundingClientRect(),spans=new Map();
+       for(const entry of list.children){
+         if(!(entry.dataset.state==='first'||entry.dataset.state==='unread'||entry.dataset.unread))continue;
+         const rect=entry.getBoundingClientRect(),old=spans.get(entry.dataset.round);
+         spans.set(entry.dataset.round,old?{top:Math.min(old.top,rect.top),bottom:Math.max(old.bottom,rect.bottom)}:{top:rect.top,bottom:rect.bottom});
+       }
+       let above=0,here=0,below=0;
+       for(const rect of spans.values())if(rect.bottom<=view.top+1)above++;else if(rect.top>=view.bottom-1)below++;else here++;
+       const parts=[above&&'↑'+above,here&&'●'+here,below&&'↓'+below].filter(Boolean),say=n=>n+(n===1?' unread round':' unread rounds');
+       const text=(parts.length?parts.join(' '):rounds.total?rounds.total+' unread':'Nothing unread')+(rounds.streaming?' ⋯':'');
+       const where=parts.length?[above&&say(above)+' above in this list',here&&say(here)+' in view',below&&say(below)+' below in this list'].filter(Boolean):
+         [rounds.total?say(rounds.total):'Nothing unread'];
+       return {text,label:[...where,rounds.streaming&&'a round under way'].filter(Boolean).join(', ')};
+     }
+     const p3HeadMatches=expected=>he('history-rounds-summary').textContent===expected.text&&he('history-rounds-summary').getAttribute('aria-label')===expected.label;
+     async function p3ScrollHead(){
+       const before=he('history-rounds-summary').textContent,conversationTop=viewport.scrollTop,pillText=pill.textContent,
+         kept=[...list.children],posts=inert.posts.length,stars=inert.starPosts.length,focus=d.activeElement;
+       const trace=p3EntryJournal();
+       try{
+         const maximum=list.scrollHeight-list.clientHeight;list.scrollTop=list.scrollTop<maximum/2?maximum*0.8:maximum*0.2;
+         list.dispatchEvent(new hw.Event('scroll'));await frames();
+       }finally{trace.finish();}
+       const expected=p3RectangleHead();
+       return {passed:kept.length>0&&kept.every((node,i)=>list.children[i]===node)&&
+         he('history-rounds-summary').textContent!==before&&p3HeadMatches(expected)&&trace.ops.length===0&&
+         viewport.scrollTop===conversationTop&&pill.textContent===pillText&&d.activeElement===focus&&
+         inert.posts.length===posts&&inert.starPosts.length===stars,
+         expected,actual:{text:he('history-rounds-summary').textContent,label:he('history-rounds-summary').getAttribute('aria-label')},
+         operations:trace.ops.length,example:trace.ops.slice(0,12)};
+     }
+     try{
+       await open();
+       const readKeys=[C.R[2].reply.star.key,C.R[30].reply.star.key,C.R[55].reply.star.key];
+       await hw.opcMarks.kind('round-reads').setMany(Object.fromEntries(readKeys.map(key=>[key,false])));await frames();
+       panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));list.scrollTop=0;await frames();
+       const result=await p3ScrollHead();
+       record('P3.26 scrolling the docked list recounts its head without touching an entry',result.passed,result);
+     }catch(error){record('P3.26 scrolling the docked list recounts its head without touching an entry',false,{failureKind:'fixture failure',reason:String(error.stack||error)});}
+
+     try{
+       await hw.opcItemStars.note(C.R[55].reply.star.key,('A kept note that changes the entry height.\n\n').repeat(45));await frames();
+       const fold=li(55).querySelector('.round-note-fold'),collapse=panel.querySelector('[data-note-fold="collapse"]'),expand=panel.querySelector('[data-note-fold="expand"]'),
+         arms=[],posts=inert.posts.length,stars=inert.starPosts.length;
+       if(!fold)throw Error('The actual list has no note disclosure');
+       for(const [name,action]of [['all notes close',()=>collapse.click()],['all notes open',()=>expand.click()],
+         ['one note closes',()=>fold.querySelector('summary').click()],['one note opens',()=>fold.querySelector('summary').click()]]){
+         action();await frames();
+         const expected=p3RectangleHead(),headCorrect=p3HeadMatches(expected),scroll=await p3ScrollHead();
+         arms.push({name,headCorrect,expected,scroll});
+       }
+       record('P3.27 after a note fold opens or closes the list head still counts by the rectangle rule and the next list scroll touches no entry',
+         arms.every(arm=>arm.headCorrect&&arm.scroll.passed)&&inert.posts.length===posts&&inert.starPosts.length===stars,{arms});
+     }catch(error){record('P3.27 after a note fold opens or closes the list head still counts by the rectangle rule and the next list scroll touches no entry',false,
+       {failureKind:'fixture failure',reason:String(error.stack||error)});}
+
+     try{
+       const store=hw.opcItemStars,captured=[];
+       hw.opcItemStars={...store,itemMenu(star,hint,options){const node=store.itemMenu.call(this,star,hint,options);captured.push({star,options,node});return node;}};
+       Object.defineProperty(hw.opcItemStars,'available',{get:()=>store.available});
+       try{
+         C.R[55].reply.text+='\n\n**Exact resident source** 🌱.\n\n```text\nkept spaces  \n```\n';
+         C.R[5].reply.text+=' A source beyond both preview edges. '.repeat(90)+'\n\nExact nonresident closing source 🌱.';
+         await open();
+         if(button('rounds').getAttribute('aria-pressed')==='true'){button('rounds').click();await frames();}
+         if(!panel.hidden)he('history-rounds-close').click();
+         pill.click();await frames();
+         const resident=captured.find(entry=>entry.star()?.key===C.R[55].reply.star.key),
+           outside=captured.find(entry=>entry.star()?.key===C.R[5].reply.star.key),
+           optionsPresent=typeof resident?.options?.copyText==='function'&&typeof outside?.options?.copyText==='function',
+           posts=inert.posts.length,stars=inert.starPosts.length,details={captured:captured.length,optionsPresent,
+             residentOption:typeof resident?.options?.copyText,nonresidentOption:typeof outside?.options?.copyText};
+         let good=false;
+         if(optionsPresent){
+           const actual=[...api.state.rows.values()].find(row=>row.speakEvent?.uuid===C.R[55].reply.uuid),
+             absent=[...api.state.rows.values()].every(row=>row.speakEvent?.uuid!==C.R[5].reply.uuid),
+             before=inert.requests.length,residentSource=await resident.options.copyText(),afterResident=inert.requests.length,
+             source=await outside.options.copyText(),ordinary=inert.requests.slice(afterResident).filter(url=>url.startsWith('/api/claude/events')&&!url.includes('lean=1'));
+           Object.assign(details,{residentExact:residentSource===actual?.speakEvent?.text,nonresidentExact:source===C.R[5].reply.text,
+             nonresidentAbsent:absent,residentReads:afterResident-before,ordinary});
+           good=!!actual&&absent&&residentSource===actual.speakEvent.text&&afterResident===before&&source===C.R[5].reply.text&&
+             ordinary.length===1&&new URL(ordinary[0],location.href).searchParams.get('fromSeq')===String(C.R[5].reply.seq);
+           const transport=inert.transport;let wrongUuid=false;
+           inert.transport=async(url,init)=>{
+             const response=await transport(url,init),query=new URL(String(url),location.href);
+             if(query.pathname==='/api/claude/events'&&!query.searchParams.has('lean')&&query.searchParams.get('fromSeq')===String(C.R[5].reply.seq)){
+               const data=await response.json();data.events=data.events.map(event=>event.uuid===C.R[5].reply.uuid?{...event,uuid:'different-native-uuid'}:event);
+               return new Response(JSON.stringify(data));
+             }
+             return response;
+           };
+           try{await outside.options.copyText();}catch(_){wrongUuid=true;}finally{inert.transport=transport;}
+           details.wrongUuidRejected=wrongUuid;good=good&&wrongUuid;
+         }else details.getterBody='Unexecuted because the row menu option is absent at S.';
+         record('P3.28 a Rounds-list row menu receives a Copy text source that answers that row whole message',
+           optionsPresent&&good&&inert.posts.length===posts&&inert.starPosts.length===stars,details);
+       }finally{hw.opcItemStars=store;}
+     }catch(error){record('P3.28 a Rounds-list row menu receives a Copy text source that answers that row whole message',false,
+       {failureKind:'fixture failure',reason:String(error.stack||error)});}
+
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
     check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}
