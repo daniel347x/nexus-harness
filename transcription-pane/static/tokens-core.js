@@ -213,8 +213,9 @@ const opcTokensCore = (() => {
     return -1;
   }
   // The pivot's split bucket by bucket (pane_tokens._split: for each series of the timeline, sparse entries [bucket,
-  // column, round trips, tokens, cache read, usd(, points)]) → series key → bucket → its entries; null when the answer
-  // has no split (one dimension, a route that does not send it, or one too large to send).
+  // column, round trips, tokens, cache read, usd(, points)]; a column is an index into the pivot's columns, then into
+  // split.more, the columns the pivot table folds away) → series key → bucket → its entries; null when the answer has no
+  // split (one dimension, a route that does not send it, or one too large to send).
   function splitIndex(answer) {
     const split = answer?.pivot?.split;
     if (!split || typeof split.series !== 'object') return null;
@@ -226,21 +227,21 @@ const opcTokensCore = (() => {
     }
     return index;
   }
-  // One colour of one bar by the pivot's columns, largest first, in the timeline's own measure: {total, rows: [{key, label,
-  // detail, tag, value}]}. Columns beyond the pivot's kept ones are one row, "other (N more)"; what is missing keeps its
-  // own name. null when there is no split, or nothing of that series in that bucket.
+  // One colour of one bar by the second dimension, largest first, in the timeline's own measure: {total, rows: [{key,
+  // label, detail, tag, value}]}: every column that colour has in that bar, whether or not the pivot table below keeps it
+  // (a bar names its own largest parts); what is missing keeps its own name. null when there is no split, or nothing of
+  // that series in that bucket.
   function segmentRows(answer, index, seriesKey, bucket, measure, noCache) {
-    const entries = index?.get(seriesKey)?.get(bucket), columns = answer?.pivot?.columns;
+    const entries = index?.get(seriesKey)?.get(bucket), columns = answer?.pivot?.columns, more = answer?.pivot?.split?.more || [];
     if (!entries || !columns) return null;
     const of = e => (measure === 'trips' ? e[2] : measure === 'usd' ? e[5] : measure === 'points' ? (e[6] || 0) : noCache ? e[3] - e[4] : e[3]);
     const rows = [];
     let total = 0;
     for (const e of entries) {
-      const value = of(e), column = columns[e[1]];
+      const value = of(e), column = columns[e[1]] || more[e[1] - columns.length];
       if (!(value > 0)) continue;
       total += value;
-      rows.push(column ? {key: column.key, label: column.label, detail: column.detail, tag: column.tag, value}
-        : {key: '~other', label: 'other (' + fmtInt(answer.pivot.folded) + ' more)', detail: null, tag: 'other', value});
+      rows.push(column ? {key: column.key, label: column.label, detail: column.detail, tag: column.tag, value} : {key: '~other', label: 'other', detail: null, tag: 'other', value});
     }
     rows.sort((p, q) => q.value - p.value || (p.label < q.label ? -1 : p.label > q.label ? 1 : 0));
     return rows.length ? {total, rows} : null;

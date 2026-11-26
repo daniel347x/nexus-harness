@@ -4150,7 +4150,9 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
   (the Programs rows) is another route. Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
   the median gap between its newest builds (`_pace`). With two dimensions the pivot carries its split bucket by bucket
-  (`pivot.split`, `_split`: each timeline series in each bucket by the pivot's columns, sparse; about 60 KB for 24 hours),
+  (`pivot.split`, `_split`: each timeline series in each bucket by every column it has there, sparse, with the columns the
+  pivot table folds away named beside it, so a bar names its own largest parts; about 65 KB for 24 hours by model then
+  program, and left out with a note past about 2 MB),
   which the pop-up reads through `tokens-core.js` `hitStack` and `segmentRows`; `tokens.js` `pointAt` is the one hit-test
   and `hover` the one place that knows the pointer's bucket and colour (`ui.hover`). The route has no poller: the page's follower is `tokens.js` `arm`,
   `beat` and `check` (one timer, none while hidden) on `tokens-core.js` `nextCheck` and `PROBE`; `tokens.html` turns it on

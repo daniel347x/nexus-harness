@@ -323,6 +323,8 @@ def split_checks(answer):
     points = split['fields'][-1] == 'points'
     assert pivot['splitNote'] is None and split['fields'] == ['bucket', 'column', 'trips', 'tokens', 'cacheRead', 'usd'] + (['points'] if points else [])
     keys, cells = [c['key'] for c in pivot['columns']], {(c['row'], c['column']): c for c in pivot['cells']}
+    assert len(split['more']) == pivot['folded'] and all(set(c) == {'key', 'label', 'detail', 'tag'} for c in split['more'])
+    assert not {c['key'] for c in split['more']} & set(keys)          # the columns the pivot table folds away, each named once
     series = {s['key']: s for s in answer['series']}
     assert set(split['series']) <= set(series)
     covered, columns = set(), set()
@@ -330,7 +332,7 @@ def split_checks(answer):
         assert entries == sorted(entries) and len({(e[0], e[1]) for e in entries}) == len(entries)
         whole, bars = {}, {}
         for bucket, column, trips, tokens, cache_read, usd, *rest in entries:
-            assert 0 <= bucket < answer['bucket']['count'] and 0 <= column <= len(keys) and trips > 0
+            assert 0 <= bucket < answer['bucket']['count'] and 0 <= column < len(keys) + len(split['more']) and trips > 0
             columns.add(column)
             sums = whole.setdefault(column, [0, 0, 0, 0.0])
             bar = bars.setdefault(bucket, [0, 0, 0.0, 0.0])
@@ -367,9 +369,11 @@ def test_the_pivot_carries_its_split_bucket_by_bucket_for_the_timelines_pop_up(l
     folded = ask(ledger, ALL, groupBy=['model', 'program'], top=1, bucket=3600)       # the timeline keeps one series: the rest are "~other"
     assert folded['seriesFolded'] > 0 and '~other' in folded['pivot']['split']['series']
     split_checks(folded)
-    monkeypatch.setattr(pane_tokens, 'PIVOT_COLUMNS', 2)              # columns beyond the kept ones are one more column
+    monkeypatch.setattr(pane_tokens, 'PIVOT_COLUMNS', 2)              # the pivot table keeps two columns; a bar still names its own
     narrow = ask(ledger, ALL, groupBy=['kind', 'program'], bucket=3600)
-    assert narrow['pivot']['folded'] > 0 and len(narrow['pivot']['columns']) == 2 and 2 in split_checks(narrow)
+    whole = {c['label'] for c in ask(ledger, ALL, groupBy=['program', 'kind'])['rows']}
+    assert narrow['pivot']['folded'] > 0 and len(narrow['pivot']['columns']) == 2 and max(split_checks(narrow)) >= 2
+    assert {c['label'] for c in narrow['pivot']['columns']} | {c['label'] for c in narrow['pivot']['split']['more']} == whole
     monkeypatch.setattr(pane_tokens, 'SPLIT_LIMIT', 3)                # too many values to send: left out, and said so
     huge = ask(ledger, ALL, groupBy=['kind', 'family'])
     assert huge['pivot']['split'] is None and 'too many to send' in huge['pivot']['splitNote'] and huge['pivot']['cells']

@@ -85,8 +85,10 @@ test('one colour of one bar by the second dimension, largest first; summed over 
   const index=C.splitIndex(A.pivotHour),st=C.stack(A.pivotHour.series,'tokens',false),i=st.totals.indexOf(st.max),big=st.layers.reduce((a,b)=>a.values[i]>b.values[i]?a:b);
   const rows=C.segmentRows(A.pivotHour,index,big.series.key,i,'tokens',false).rows,names=new Map(A.pivotHour.pivot.columns.map(c=>[c.key,c]));
   assert.ok(rows.every(r=>names.get(r.key).label===r.label&&names.get(r.key).tag===r.tag));
-  const beyond={pivot:{folded:3,columns:[{key:'a',label:'Alpha',detail:null,tag:'value'}],split:{series:{s:[[0,0,1,100,40,0.5,2],[0,1,2,900,100,1.5,6],[1,0,1,7,0,0,0]]}}}},bi=C.splitIndex(beyond);
-  assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'tokens',false),{total:1000,rows:[{key:'~other',label:'other (3 more)',detail:null,tag:'other',value:900},{key:'a',label:'Alpha',detail:null,tag:'value',value:100}]});
+  // a column the pivot table folds away is named by the split itself: a bar's largest part may be none of the window's largest
+  const beyond={pivot:{folded:3,columns:[{key:'a',label:'Alpha',detail:null,tag:'value'}],split:{more:[{key:'z',label:'Zulu',detail:'[ap:ZULU00]',tag:'value'}],series:{s:[[0,0,1,100,40,0.5,2],[0,1,2,900,100,1.5,6],[1,0,1,7,0,0,0]]}}}},bi=C.splitIndex(beyond);
+  assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'tokens',false),{total:1000,rows:[{key:'z',label:'Zulu',detail:'[ap:ZULU00]',tag:'value',value:900},{key:'a',label:'Alpha',detail:null,tag:'value',value:100}]});
+  assert.deepEqual(C.segmentRows({pivot:{columns:beyond.pivot.columns,split:{series:beyond.pivot.split.series}}},bi,'s',0,'tokens',false).rows[0],{key:'~other',label:'other',detail:null,tag:'other',value:900});   // a column no one names is still counted
   assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'tokens',true).rows.map(r=>r.value),[800,60]);assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'trips',false).rows.map(r=>r.value),[2,1]);
   assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'usd',false).rows.map(r=>r.value),[1.5,0.5]);assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'points',false).rows.map(r=>r.value),[6,2]);
   assert.equal(C.segmentRows(beyond,bi,'s',1,'usd',false),null);assert.equal(C.segmentRows(beyond,bi,'s',2,'tokens',false),null);assert.equal(C.segmentRows(beyond,bi,'none',0,'tokens',false),null);
