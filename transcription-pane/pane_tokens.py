@@ -49,6 +49,8 @@ MIN_SPAN, MAX_SPAN = 60.0, 3 * 366 * 86400.0
 KEPT_ANSWERS = 64
 NAMES_SECONDS = 3600.0       # a program title read from the boom's index is kept this long
 PACE_BUILDS = 9              # the newest completed builds whose gaps give the ledger's measured pace
+PIVOT_COLUMNS = 24           # columns a pivot keeps; the rest fold into "other (N more)"
+SPLIT_LIMIT = 150_000        # entries the pivot's per-bucket split may hold; beyond it the split is left out, and said so
 ZONE = 'America/New_York'    # the hour-of-day dimension and the six-hour and day buckets' grid
 SEP = '\x1f'
 MISSING, OTHER = 'missing', 'other'
@@ -548,7 +550,7 @@ class Fold:
                 cell = self.cells.get((key, pkey))
                 if cell is None:
                     cell = self.cells[key, pkey] = Acc(self.spend)
-                cell.add(row, base, family, sid)
+                cell.add(row, base, family, sid, bucket if charts else None, points)     # its buckets: the pivot's split
                 column = self.columns.get(pkey)
                 if column is None:
                     column = self.columns[pkey] = Acc(self.spend)
@@ -733,6 +735,36 @@ def _names(conn, lib, cache, handles, clock, refresh):
     return cache.names
 
 
+def _split(cells, keep_series, kept, with_points):
+    """The pivot bucket by bucket, for the timeline's pop-up: each series of the timeline (the kept ones, and "~other"
+    for the rest, as the timeline folds them) in each bucket, split by the pivot's columns (index into its kept
+    columns; len(kept) is every column beyond them). Sparse: one entry [bucket, column, round trips, tokens, cache
+    read, usd(, points)] where there is anything, ordered. Summed over the buckets a kept series' entries are its
+    pivot cells. Left out, with a note, past SPLIT_LIMIT entries (a huge request must still fit the wire)."""
+    index = {key: n for n, key in enumerate(kept)}
+    per = {}
+    for (row_key, column_key), cell in cells.items():
+        mine = per.setdefault(row_key if row_key in keep_series else '~other', {})
+        column = index.get(column_key, len(kept))
+        for bucket, slot in cell.buckets.items():
+            entry = mine.get((bucket, column))
+            if entry is None:
+                entry = mine[bucket, column] = [0, 0, 0, 0.0, 0.0]
+            entry[0] += slot[0]
+            entry[1] += slot[1] + slot[2] + slot[3] + slot[4] + slot[5]
+            entry[2] += slot[2]
+            entry[3] += slot[6]
+            entry[4] += slot[7]
+    entries = sum(len(mine) for mine in per.values())
+    if entries > SPLIT_LIMIT:
+        return {'split': None, 'splitNote': f'{entries:,} bucket by column values are too many to send: a wider bucket or a '
+                                            'shorter window brings the split back'}
+    fields = ['bucket', 'column', 'trips', 'tokens', 'cacheRead', 'usd'] + (['points'] if with_points else [])
+    return {'split': {'fields': fields, 'series': {
+        key: [[bucket, column, v[0], v[1], v[2], round(v[3], 6)] + ([round(v[4], 6)] if with_points else [])
+              for (bucket, column), v in sorted(mine.items())] for key, mine in per.items()}}, 'splitNote': None}
+
+
 def _dense(acc, count, with_points):
     out = {name: [0] * count for name in SERIES if with_points or name != 'points'}
     for bucket, slot in acc.buckets.items():
@@ -773,7 +805,7 @@ def _merge(target, acc):
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Reads only.,
+#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). With two dimensions the pivot also carries its split bucket by bucket (_split: each timeline series in each bucket by the pivot's columns, sparse), which the timeline's pop-up reads. Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Reads only.,
 # ]
 def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     """The answer for one normalized request (plan) on one read-only connection; `cache` carries what a build keeps."""
@@ -872,13 +904,14 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     pivot = None
     if len(group) == 2:
         column_order = sorted(fold.columns, key=lambda k: -_measure_of(fold.columns[k], plan_, project(fold.columns[k].spend)))
-        kept = column_order[:24]
+        kept = column_order[:PIVOT_COLUMNS]
         pivot = {'dimension': group[1], 'folded': len(column_order) - len(kept),
                  'columns': [{**labels.of(group[1], k, ptags[k]), **_totals(fold.columns[k], project(fold.columns[k].spend))}
                              for k in kept],
                  'cells': [{'row': rk, 'column': ck, 'trips': int(cell.t[TRIPS]), 'tokens': cell.tokens(),
                             'tokensNoCache': cell.tokens(False), 'usd': cell.usd}
-                           for (rk, ck), cell in fold.cells.items() if rk in keep_rows and ck in kept]}
+                           for (rk, ck), cell in fold.cells.items() if rk in keep_rows and ck in kept],
+                 **_split(fold.cells, keep_series, kept, with_points)}
 
     in_flight = [0] * (count + 1)
     for first, last in fold.span.values():

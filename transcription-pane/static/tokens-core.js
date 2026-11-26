@@ -200,6 +200,51 @@ const opcTokensCore = (() => {
     }
     return {layers, totals, max: totals.reduce((a, b) => Math.max(a, b), 0)};
   }
+  // ---- the timeline under the pointer
+  // Which colour of a stacked bar holds a height: the index of the layer whose segment of bucket i spans `value` (from its
+  // base up to its base plus its own value), or -1: above the stack, below zero, no such bucket, or a segment smaller
+  // than `least` (the caller turns "too thin to point at" from pixels into the measure's units).
+  function hitStack(st, i, value, least = 0) {
+    if (!st || !Number.isInteger(i) || i < 0 || i >= st.totals.length || !(value >= 0) || !(value < st.totals[i])) return -1;
+    for (let k = 0; k < st.layers.length; k++) {
+      const layer = st.layers[k], own = layer.values[i];
+      if (own > 0 && value >= layer.base[i] && value < layer.base[i] + own) return own >= least ? k : -1;
+    }
+    return -1;
+  }
+  // The pivot's split bucket by bucket (pane_tokens._split: for each series of the timeline, sparse entries [bucket,
+  // column, round trips, tokens, cache read, usd(, points)]) → series key → bucket → its entries; null when the answer
+  // has no split (one dimension, a route that does not send it, or one too large to send).
+  function splitIndex(answer) {
+    const split = answer?.pivot?.split;
+    if (!split || typeof split.series !== 'object') return null;
+    const index = new Map();
+    for (const [key, entries] of Object.entries(split.series)) {
+      const buckets = new Map();
+      for (const entry of entries) { const list = buckets.get(entry[0]); if (list) list.push(entry); else buckets.set(entry[0], [entry]); }
+      index.set(key, buckets);
+    }
+    return index;
+  }
+  // One colour of one bar by the pivot's columns, largest first, in the timeline's own measure: {total, rows: [{key, label,
+  // detail, tag, value}]}. Columns beyond the pivot's kept ones are one row, "other (N more)"; what is missing keeps its
+  // own name. null when there is no split, or nothing of that series in that bucket.
+  function segmentRows(answer, index, seriesKey, bucket, measure, noCache) {
+    const entries = index?.get(seriesKey)?.get(bucket), columns = answer?.pivot?.columns;
+    if (!entries || !columns) return null;
+    const of = e => (measure === 'trips' ? e[2] : measure === 'usd' ? e[5] : measure === 'points' ? (e[6] || 0) : noCache ? e[3] - e[4] : e[3]);
+    const rows = [];
+    let total = 0;
+    for (const e of entries) {
+      const value = of(e), column = columns[e[1]];
+      if (!(value > 0)) continue;
+      total += value;
+      rows.push(column ? {key: column.key, label: column.label, detail: column.detail, tag: column.tag, value}
+        : {key: '~other', label: 'other (' + fmtInt(answer.pivot.folded) + ' more)', detail: null, tag: 'other', value});
+    }
+    rows.sort((p, q) => q.value - p.value || (p.label < q.label ? -1 : p.label > q.label ? 1 : 0));
+    return rows.length ? {total, rows} : null;
+  }
   const colorOf = (item, index) => TAG_COLORS[item.tag] || PALETTE[index % PALETTE.length];
   function colorMap(seriesList) {
     const map = new Map(); let plain = 0;
@@ -341,7 +386,8 @@ const opcTokensCore = (() => {
   return {SCHEMA, BUCKETS, DIMENSIONS, LINE_DIMENSIONS, NEXT, PRESETS, PALETTE, TAG_COLORS, CLASS_COLORS, CLASSES, KIND_COLORS,
     familyName, fmtTokens, fmtInt, fmtUsd, fmtPoints, fmtShare, fmtDuration, fmtBucket, fmtClock, fmtZulu, ageText, resolvePreset,
     buildRequest, compareWindow, REFRESH, PROBE, ON_SHOW, RETRY, AUTO, refreshChoice, pace, dueAt, fmtPace, nextCheck, ledgerWords,
-    lookWords, refreshTitle, rowValue, fmtMeasure, measureName, seriesValues, stack, colorOf, colorMap, CODE_LIMIT, columnCodes,
+    lookWords, refreshTitle, rowValue, fmtMeasure, measureName, seriesValues, stack, hitStack, splitIndex, segmentRows, colorOf,
+    colorMap, CODE_LIMIT, columnCodes,
     niceTicks, timeTicks,
     selectionText, modeText, caption, honesty, csvTimeline, csvBreakdown, fileStem};
 })();

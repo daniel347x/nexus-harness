@@ -106,6 +106,14 @@ th.tk-special abbr.tk-code { color: #e9c9c4; }
 .tk-tipsub { margin-top: 4px; color: var(--dim); }
 .tk-tiprow { display: flex; gap: 6px; align-items: baseline; }
 .tk-tiprow .tk-num { margin-left: auto; padding-left: 10px; }
+/* The pop-up's bottom half (tokens.js bucketTip): the colour under the pointer, split by the second dimension. One line a
+   row: a long name is cut, never wrapped, and the share stands in its own narrow column. */
+.tk-tipseg { display: flex; gap: 6px; align-items: baseline; color: var(--ink); font-weight: 600; border-top: 1px solid var(--line); padding-top: 4px; }
+.tk-tipseg .tk-num { margin-left: auto; padding-left: 10px; }
+.tk-tipname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tk-tiprow .tk-share { margin-left: 0; min-width: 5ch; color: var(--dim); }
+.tk-tiprow.tk-special .tk-tipname { font-style: italic; color: #e9c9c4; }
+.tk-tiphint { margin-top: 3px; }
 @media (max-width: 640px) {
   .tk { padding: 6px 6px 20px; }
   .tk-files { margin-left: 0; }

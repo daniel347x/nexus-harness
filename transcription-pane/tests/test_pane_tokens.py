@@ -317,6 +317,64 @@ def test_call_dimensions_pivot_and_missing_labels(ledger):
 
 # ------------------------------------------------------------------------------------------------ whole pieces
 
+def split_checks(answer):
+    """The pivot's per-bucket split against the answer's own pivot cells and timeline series; the columns it saw."""
+    pivot, split = answer['pivot'], answer['pivot']['split']
+    points = split['fields'][-1] == 'points'
+    assert pivot['splitNote'] is None and split['fields'] == ['bucket', 'column', 'trips', 'tokens', 'cacheRead', 'usd'] + (['points'] if points else [])
+    keys, cells = [c['key'] for c in pivot['columns']], {(c['row'], c['column']): c for c in pivot['cells']}
+    series = {s['key']: s for s in answer['series']}
+    assert set(split['series']) <= set(series)
+    covered, columns = set(), set()
+    for key, entries in split['series'].items():
+        assert entries == sorted(entries) and len({(e[0], e[1]) for e in entries}) == len(entries)
+        whole, bars = {}, {}
+        for bucket, column, trips, tokens, cache_read, usd, *rest in entries:
+            assert 0 <= bucket < answer['bucket']['count'] and 0 <= column <= len(keys) and trips > 0
+            columns.add(column)
+            sums = whole.setdefault(column, [0, 0, 0, 0.0])
+            bar = bars.setdefault(bucket, [0, 0, 0.0, 0.0])
+            for target, values in ((sums, (trips, tokens, cache_read, usd)), (bar, (trips, tokens, usd, rest[0] if rest else 0.0))):
+                for i, value in enumerate(values):
+                    target[i] += value
+        if key != '~other':                                           # summed over the buckets: the pivot's own cells
+            for column, (trips, tokens, cache_read, usd) in whole.items():
+                if column < len(keys):
+                    cell = cells[key, keys[column]]
+                    assert (cell['trips'], cell['tokens'], cell['tokensNoCache']) == (trips, tokens, tokens - cache_read)
+                    assert close_to(cell['usd'] or 0.0, usd)
+                    covered.add((key, keys[column]))
+        values = series[key]['values']                                # in each bucket: that series' own piece of the bar
+        for i in range(answer['bucket']['count']):
+            trips, tokens, usd, pts = bars.get(i, (0, 0, 0.0, 0.0))
+            assert trips == values['trips'][i] and close_to(usd, values['usd'][i])
+            assert tokens == sum(values[name][i] for name in ('fresh', 'cacheRead', 'cacheWrite', 'output', 'reasoning'))
+            if points:
+                assert close_to(pts, values['points'][i])
+    assert covered == {k for k in cells if k[0] in series and k[0] != '~other'}
+    return columns
+
+
+def test_the_pivot_carries_its_split_bucket_by_bucket_for_the_timelines_pop_up(ledger, monkeypatch):
+    """pivot.split: every timeline series in every bucket by the pivot's columns. Summed over the buckets it is the
+    pivot's cells; in one bucket it is that series' piece of the bar."""
+    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+    assert ask(ledger, ALL)['pivot'] is None                          # one dimension: no pivot, so no split
+    for window, body in ((ALL, {'groupBy': ['kind', 'family']}), (ALL, {'groupBy': ['kind', 'program'], 'bucket': 3600}),
+                         (ALL, {'groupBy': ['family', 'kind'], 'measure': 'points:claude'}), (C, {'groupBy': ['kind', 'session'], 'mode': 'pieces'}),
+                         (ALL, {'groupBy': ['program', 'model'], 'programs': [FULL], 'filters': {'kind': ['implementation']}})):
+        split_checks(ask(ledger, window, **body))
+    folded = ask(ledger, ALL, groupBy=['model', 'program'], top=1, bucket=3600)       # the timeline keeps one series: the rest are "~other"
+    assert folded['seriesFolded'] > 0 and '~other' in folded['pivot']['split']['series']
+    split_checks(folded)
+    monkeypatch.setattr(pane_tokens, 'PIVOT_COLUMNS', 2)              # columns beyond the kept ones are one more column
+    narrow = ask(ledger, ALL, groupBy=['kind', 'program'], bucket=3600)
+    assert narrow['pivot']['folded'] > 0 and len(narrow['pivot']['columns']) == 2 and 2 in split_checks(narrow)
+    monkeypatch.setattr(pane_tokens, 'SPLIT_LIMIT', 3)                # too many values to send: left out, and said so
+    huge = ask(ledger, ALL, groupBy=['kind', 'family'])
+    assert huge['pivot']['split'] is None and 'too many to send' in huge['pivot']['splitNote'] and huge['pivot']['cells']
+
+
 def test_whole_pieces_go_back_to_a_lines_first_round_trip_and_never_further(ledger):
     window, pieces = ask(ledger, C, programs=[FULL]), ask(ledger, C, programs=[FULL], mode='pieces', groupBy=['session'])
     # C holds the Conductor (program-wide: its own session), U21's implementer (the whole line U21) and the RECON (unplaced:
@@ -648,6 +706,7 @@ def test_the_browser_fixture_is_this_modules_own_answers(ledger, monkeypatch):
         'all': ask(ledger, ALL), 'full': ask(ledger, ALL, programs=[FULL], groupBy=['line'], lines=True),
         'pieces': ask(ledger, C, mode='pieces'), 'pivot': ask(ledger, ALL, groupBy=['kind', 'family']),
         'pivotNames': ask(ledger, ALL, groupBy=['kind', 'program']),    # columns with long names: the pane's short codes
+        'pivotHour': ask(ledger, ALL, groupBy=['kind', 'family'], bucket=3600),   # three bars of many colours: the pop-up by colour
         'earlier': ask(ledger, (T0 - 3 * H, T0)), 'hist': ask(ledger, ALL, hist='kind')}))
     if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
         FIXTURE.parent.mkdir(parents=True, exist_ok=True)

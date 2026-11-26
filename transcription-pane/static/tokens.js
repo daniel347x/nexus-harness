@@ -12,7 +12,7 @@
 // output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
 const opcTokens = (() => {
   const C = globalThis.opcTokensCore;
-  const STORE = 'opc_tokens_v1', OVERVIEW = {last: 90 * 86400, bucket: 21600};
+  const STORE = 'opc_tokens_v1', OVERVIEW = {last: 90 * 86400, bucket: 21600}, THIN = 2;   // THIN: a colour under this many pixels is too thin to point at
   const INK = '#c9d4e3', DIM = '#8794a8', GRID = '#273041', BG = '#11151c';
   const FONT = '12px system-ui, -apple-system, "Segoe UI", sans-serif';
   const DEFAULTS = {preset: '24h', custom: null, mode: 'window', bucket: 'auto', programs: 'all', dim: 'program', dim2: '', filters: {},
@@ -50,7 +50,7 @@ const opcTokens = (() => {
   //   id=opc-pane@tokensMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline with its bucket's top contributors, the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, element}.,
+  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline whose pop-up gives the bar under the pointer (every colour, largest first) and under it the colour the pointer is on, split by the second dimension (pointAt is the one hit-test and hover the one place that knows the pointer's bucket and colour, ui.hover; tokens-core.js hitStack, segmentRows; with one dimension, or off the colours, the bucket's top sessions), the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. A repaint draws an open pop-up again from the new answer. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, pointAt, element}.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -66,7 +66,7 @@ const opcTokens = (() => {
     state.refresh = C.refreshChoice(state.refresh);
     const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0},
       over: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
-    const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0};
+    const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0, hover: null};
     // Following the ledger. checked: when the view was last known to be current (read, or checked and found on the same
     // build); tried: the last attempt, which may have failed; note: what the last look found; next: the next check's moment.
     const follow = {timer: null, busy: false, checked: 0, tried: 0, next: null, note: null, error: null, checks: 0};
@@ -419,38 +419,85 @@ const opcTokens = (() => {
       ctx.fillStyle = DIM; ctx.textAlign = 'center';
       for (const tick of C.timeTicks(t0, t1, Math.max(3, Math.floor(width / 110)))) ctx.fillText(tick.label, Math.min(width - m.r - 16, Math.max(m.l + 14, m.l + (tick.at - t0) / size * bw)), height - m.b / 2);
       canvas.setAttribute('aria-label', 'Timeline of ' + C.measureName(state.measure, state.noCache, state.family) + ': ' + n + ' buckets of ' + C.fmtBucket(size) + ', peak ' + C.fmtMeasure(st.max, state.measure));
-      return {m, bw, n, width, height, ph, t0, size, stack: st, peak};
+      return {m, bw, gap, n, width, height, ph, t0, size, stack: st, peak};
     }
-    function bucketTip(answer, geo, colors, i) {
+    // The pop-up of one bar. Its top half is the bar itself: every colour, largest first. Its bottom half follows the colour
+    // under the pointer (layer: that colour's place in the stack, or -1): that colour of that bar by the second dimension,
+    // largest first, in the timeline's own measure (tokens-core.js segmentRows, from the answer's pivot.split). With no
+    // second dimension, or no colour under the pointer (between two bars, above the stack, a sliver too thin to point at),
+    // it is the bucket's sessions with the most tokens, as before.
+    const splits = new WeakMap(), splitOf = answer => { if (!splits.has(answer)) splits.set(answer, C.splitIndex(answer)); return splits.get(answer); };
+    function bucketTip(answer, geo, colors, i, layer = -1) {
       const at = geo.t0 + i * geo.size, box = el('div');
       box.append(el('div', 'tk-tiphead', C.fmtClock(at) + ' – ' + C.fmtClock(at + geo.size, {date: false}) + ' · ' + C.fmtMeasure(geo.stack.totals[i], state.measure)));
       const layers = geo.stack.layers.map(l => [l.series, l.values[i]]).filter(([, v]) => v > 0).sort((p, q) => q[1] - p[1]);
       for (const [series, value] of layers.slice(0, 8)) { const row = el('div', 'tk-tiprow'), dot = el('span', 'tk-dot'); dot.style.background = colors.get(series.key); row.append(dot, el('span', null, series.label + (series.tag !== 'value' && series.detail ? ' · ' + series.detail : '')), el('span', 'tk-num', C.fmtMeasure(value, state.measure))); box.append(row); }
       if (layers.length > 8) box.append(el('div', 'tk-dim', (layers.length - 8) + ' more'));
-      const peaks = answer.peaks?.[i] || [];
-      if (peaks.length) box.append(el('div', 'tk-tipsub', 'Most tokens in this bucket'));
-      for (const [index, tokens] of peaks) { const s = answer.peakSessions[index]; box.append(el('div', 'tk-tiprow tk-dim', C.fmtTokens(tokens) + ' · ' + s.title + ' (' + [s.kind, s.component, s.model].filter(Boolean).join(' · ') + ')')); }
+      const index = splitOf(answer), segment = layer >= 0 ? geo.stack.layers[layer] : null, by = answer.pivot ? dimName(answer.pivot.dimension) : '';
+      const split = segment && C.segmentRows(answer, index, segment.series.key, i, state.measure, state.noCache);
+      if (split) {
+        const series = segment.series, head = el('div', 'tk-tipsub tk-tipseg'), dot = el('span', 'tk-dot'); dot.style.background = colors.get(series.key);
+        head.dataset.series = series.key;
+        head.append(dot, el('span', 'tk-tipname', series.label + (series.tag !== 'value' && series.detail ? ' · ' + series.detail : '') + ' · by ' + by), el('span', 'tk-num', C.fmtMeasure(split.total, state.measure)));
+        box.append(head);
+        for (const r of split.rows.slice(0, 8)) {
+          const row = el('div', 'tk-tiprow tk-tippart' + (r.tag !== 'value' ? ' tk-special' : '')); row.dataset.key = r.key;
+          row.append(el('span', 'tk-tipname', r.label + (r.tag !== 'value' && r.detail ? ' · ' + r.detail : '')), el('span', 'tk-num', C.fmtMeasure(r.value, state.measure)), el('span', 'tk-num tk-share', C.fmtShare(r.value, split.total)));
+          box.append(row);
+        }
+        if (split.rows.length > 8) box.append(el('div', 'tk-tiprow tk-dim', (split.rows.length - 8) + ' more · ' + C.fmtMeasure(split.rows.slice(8).reduce((sum, r) => sum + r.value, 0), state.measure)));
+      } else {
+        const peaks = answer.peaks?.[i] || [];
+        if (peaks.length) box.append(el('div', 'tk-tipsub', 'Most tokens in this bucket'));
+        for (const [index_, tokens] of peaks) { const s = answer.peakSessions[index_]; box.append(el('div', 'tk-tiprow tk-dim', C.fmtTokens(tokens) + ' · ' + s.title + ' (' + [s.kind, s.component, s.model].filter(Boolean).join(' · ') + ')')); }
+        if (index) box.append(el('div', 'tk-dim tk-tiphint', 'Point at a colour of the bar for its split by ' + by + '.'));
+        else if (answer.pivot?.splitNote) box.append(el('div', 'tk-dim tk-tiphint', 'No split by ' + by + ' here: ' + answer.pivot.splitNote + '.'));
+      }
       const flagged = (answer.flags || []).find(f => f[0] === i);
       if (flagged) box.append(el('div', 'tk-warn', '⚑ ' + flagged[1] + ' round trip' + (flagged[1] === 1 ? '' : 's') + ' over 15 minutes started here'));
       return box;
     }
-    function showTip(content, event) {
-      tip.textContent = ''; tip.append(content); tip.hidden = false;
-      const bounds = host.getBoundingClientRect(), x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+    function placeTip(at) {
+      const bounds = host.getBoundingClientRect(), x = at.clientX - bounds.left, y = at.clientY - bounds.top;
       tip.style.left = Math.max(4, Math.min(x + 14, bounds.width - tip.offsetWidth - 6)) + 'px';
       tip.style.top = Math.max(4, y + 16 + host.scrollTop) + 'px';
     }
+    function showTip(content, at) { tip.textContent = ''; tip.append(content); tip.hidden = false; placeTip(at); }
     const hideTip = () => { tip.hidden = true; };
+    // ---- the pointer on a timeline
+    // The one hit-test: the bucket under the pointer and, when it is on a colour of that bar, the colour's layer in the
+    // stack. i is -1 beside the chart; layer is -1 for the bar as a whole (between two bars, above the stack, or on a
+    // sliver under THIN pixels). null when that timeline is not drawn.
+    function pointAt(slotName, clientX, clientY) {
+      const geo = ui.geometry[slotName], canvas = host.querySelector('canvas[data-chart="timeline-' + slotName + '"]');
+      if (!geo || !canvas || !slots[slotName].answer) return null;
+      const r = canvas.getBoundingClientRect(), x = clientX - r.left, y = clientY - r.top, i = Math.floor((x - geo.m.l) / geo.bw);
+      if (i < 0 || i >= geo.n) return {slot: slotName, geo, x, y, i: -1, layer: -1, clientX, clientY};
+      const onBar = x - geo.m.l - i * geo.bw <= Math.max(geo.bw - geo.gap, 0.6), height = (geo.m.t + geo.ph - y) / geo.ph * geo.peak;
+      return {slot: slotName, geo, x, y, i, layer: onBar ? C.hitStack(geo.stack, i, height, THIN / geo.ph * geo.peak) : -1, clientX, clientY};
+    }
+    // The one place that knows where the pointer is on a timeline: ui.hover = {slot, i, layer, key (the series under it,
+    // or null), clientX, clientY, answer}, or null off the bars. The pop-up is drawn from it, and whatever else follows
+    // the pointer reads it here. The same bar and colour only moves the pop-up; anything else draws it again.
+    function hover(point) {
+      const before = ui.hover, answer = point && point.i >= 0 ? slots[point.slot].answer : null;
+      if (!answer) { ui.hover = null; hideTip(); return; }
+      const key = point.layer >= 0 ? point.geo.stack.layers[point.layer].series.key : null;
+      ui.hover = {slot: point.slot, i: point.i, layer: point.layer, key, clientX: point.clientX, clientY: point.clientY, answer};
+      if (before && !tip.hidden && before.answer === answer && before.slot === point.slot && before.i === point.i && before.layer === point.layer) placeTip(point);
+      else showTip(bucketTip(answer, point.geo, ui.colors[point.slot], point.i, point.layer), point);
+    }
+    // After a repaint: the pop-up of the bar still under the pointer is drawn again from the new answer; any other is put away.
+    function rehover() { if (ui.hover) hover(pointAt(ui.hover.slot, ui.hover.clientX, ui.hover.clientY)); else hideTip(); }
     function wireTimeline(canvas, brush, slotName) {
       let down = null;
-      const at = event => { const geo = ui.geometry[slotName], r = canvas.getBoundingClientRect(); return geo ? {geo, x: event.clientX - r.left, i: Math.floor((event.clientX - r.left - geo.m.l) / geo.bw)} : null; };
+      const at = event => pointAt(slotName, event.clientX, event.clientY);
       canvas.addEventListener('pointermove', event => {
-        const p = at(event), answer = slots[slotName].answer; if (!p || !answer) return;
+        const p = at(event); if (!p) return;
         if (down !== null) { const a = Math.min(down, p.x), b = Math.max(down, p.x); brush.hidden = false; brush.style.left = a + 'px'; brush.style.width = (b - a) + 'px'; return; }
-        if (p.i < 0 || p.i >= p.geo.n) return hideTip();
-        showTip(bucketTip(answer, p.geo, ui.colors[slotName], p.i), event);
+        hover(p);
       });
-      canvas.addEventListener('pointerleave', () => { hideTip(); });
+      canvas.addEventListener('pointerleave', () => { hover(null); });
       canvas.addEventListener('pointerdown', event => { const p = at(event); if (p && slotName === 'main') { down = p.x; try { canvas.setPointerCapture?.(event.pointerId); } catch (_) { /* a pointer that cannot be captured still drags inside the canvas */ } } });
       canvas.addEventListener('pointerup', event => {
         const p = at(event), start = down; down = null; brush.hidden = true;
@@ -825,7 +872,7 @@ const opcTokens = (() => {
       const back = holdPlace();
       paintBar(); paintOver(); paintSel(); paintCtl(); paintStatus(); paintTotals(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); paintAbout();
       host.dataset.ready = slots.main.answer ? 'true' : 'false';
-      back();
+      back(); rehover();
     }
     let resizeTimer = 0;
     const onResize = () => { win.clearTimeout(resizeTimer); resizeTimer = win.setTimeout(() => { if (slots.main.answer) { paintOver(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); } }, 120); };
@@ -881,7 +928,7 @@ const opcTokens = (() => {
     }
     doc.addEventListener('visibilitychange', onShow);
     paint();
-    const api = {state, slots, ui, follow, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, check, element: host};
+    const api = {state, slots, ui, follow, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, check, pointAt, element: host};
     if (options.autoload !== false) load();
     return api;
   }

@@ -50,6 +50,48 @@ test('series stack in order, with and without cache reads, and the buckets add u
   assert.equal(C.rowValue(row,'points',false,'claude'),row.cost.families.claude.points);
 });
 
+test('the colour of a stacked bar under a height: its layer, or none above the stack, off the chart or on a sliver',()=>{
+  const st=C.stack(A.pivotHour.series,'tokens',false),i=st.totals.findIndex(v=>v>0),layers=st.layers.map((l,k)=>({k,base:l.base[i],own:l.values[i]})).filter(x=>x.own>0);
+  assert.ok(layers.length>=2);                                              // an hour's bar of several colours
+  for(const {k,base,own} of layers){assert.equal(C.hitStack(st,i,base),k);assert.equal(C.hitStack(st,i,base+own/2),k);assert.equal(C.hitStack(st,i,base+own-1e-6),k);}
+  const top=st.totals[i];
+  assert.equal(C.hitStack(st,i,top),-1);assert.equal(C.hitStack(st,i,top*2),-1);assert.equal(C.hitStack(st,i,-1),-1);assert.equal(C.hitStack(st,i,NaN),-1);
+  assert.equal(C.hitStack(st,-1,0),-1);assert.equal(C.hitStack(st,st.totals.length,0),-1);assert.equal(C.hitStack(st,0.5,0),-1);assert.equal(C.hitStack(null,0,0),-1);
+  // too thin to point at: a colour smaller than `least` gives the bar, a larger one itself
+  const thin=layers.reduce((a,b)=>a.own<b.own?a:b),thick=layers.reduce((a,b)=>a.own>b.own?a:b);
+  assert.equal(C.hitStack(st,i,thin.base+thin.own/2,thin.own+1),-1);assert.equal(C.hitStack(st,i,thick.base+thick.own/2,thin.own+1),thick.k);
+  const empty=st.totals.findIndex(v=>v===0);if(empty>=0)assert.equal(C.hitStack(st,empty,0),-1);
+});
+
+test('one colour of one bar by the second dimension, largest first; summed over the bars it is the pivot\'s own cells',()=>{
+  assert.equal(C.splitIndex(A.all),null);assert.equal(C.splitIndex({pivot:{split:null,splitNote:'too many'}}),null);assert.equal(C.segmentRows(A.all,null,'x',0,'tokens',false),null);
+  for(const answer of [A.pivotHour,A.pivot,A.pivotNames]){
+    const index=C.splitIndex(answer),P=answer.pivot,cells=new Map(P.cells.map(c=>[c.row+'|'+c.column,c]));
+    for(const [measure,noCache,cellValue] of [['tokens',false,c=>c.tokens],['tokens',true,c=>c.tokensNoCache],['trips',false,c=>c.trips]]){
+      const st=C.stack(answer.series,measure,noCache),sums=new Map();
+      st.layers.forEach(layer=>{for(let i=0;i<answer.bucket.count;i++){
+        const part=C.segmentRows(answer,index,layer.series.key,i,measure,noCache);
+        if(!(layer.values[i]>0)){assert.equal(part,null);continue;}
+        assert.equal(part.total,layer.values[i]);                          // the pop-up's bottom half adds up to the colour it splits
+        assert.deepEqual(part.rows.map(r=>r.value),part.rows.map(r=>r.value).sort((a,b)=>b-a));assert.ok(part.rows.every(r=>r.value>0&&r.label));
+        for(const r of part.rows)sums.set(layer.series.key+'|'+r.key,(sums.get(layer.series.key+'|'+r.key)||0)+r.value);
+      }});
+      // honest: over the whole window each series' split is the pivot table's own cell
+      for(const [key,total] of sums)assert.equal(total,cellValue(cells.get(key)),key+' '+measure);
+      assert.equal([...sums.keys()].length,P.cells.filter(c=>cellValue(c)>0).length);
+    }
+  }
+  // what the rows say: the pivot's own column names, what is missing under its own name, and the columns beyond the kept ones as one row
+  const index=C.splitIndex(A.pivotHour),st=C.stack(A.pivotHour.series,'tokens',false),i=st.totals.indexOf(st.max),big=st.layers.reduce((a,b)=>a.values[i]>b.values[i]?a:b);
+  const rows=C.segmentRows(A.pivotHour,index,big.series.key,i,'tokens',false).rows,names=new Map(A.pivotHour.pivot.columns.map(c=>[c.key,c]));
+  assert.ok(rows.every(r=>names.get(r.key).label===r.label&&names.get(r.key).tag===r.tag));
+  const beyond={pivot:{folded:3,columns:[{key:'a',label:'Alpha',detail:null,tag:'value'}],split:{series:{s:[[0,0,1,100,40,0.5,2],[0,1,2,900,100,1.5,6],[1,0,1,7,0,0,0]]}}}},bi=C.splitIndex(beyond);
+  assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'tokens',false),{total:1000,rows:[{key:'~other',label:'other (3 more)',detail:null,tag:'other',value:900},{key:'a',label:'Alpha',detail:null,tag:'value',value:100}]});
+  assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'tokens',true).rows.map(r=>r.value),[800,60]);assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'trips',false).rows.map(r=>r.value),[2,1]);
+  assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'usd',false).rows.map(r=>r.value),[1.5,0.5]);assert.deepEqual(C.segmentRows(beyond,bi,'s',0,'points',false).rows.map(r=>r.value),[6,2]);
+  assert.equal(C.segmentRows(beyond,bi,'s',1,'usd',false),null);assert.equal(C.segmentRows(beyond,bi,'s',2,'tokens',false),null);assert.equal(C.segmentRows(beyond,bi,'none',0,'tokens',false),null);
+});
+
 test('special rows keep their own colours: what is missing never borrows a series colour',()=>{
   const colors=C.colorMap(A.full.series),byTag=tag=>A.full.series.filter(s=>s.tag===tag).map(s=>colors.get(s.key));
   assert.deepEqual([...new Set(byTag('missing'))],[C.TAG_COLORS.missing]);assert.deepEqual(byTag('whole'),[C.TAG_COLORS.whole]);

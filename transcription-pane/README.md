@@ -4119,8 +4119,10 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   the tab away it keeps no timer and asks nothing; one read is in flight at a time; a check or read that fails keeps the
   last good answer with its own as-of and says so, and is tried again a minute later.
 - **What it shows:** totals (round trips, tokens by class, sessions, model time, points per subscription); a stacked timeline
-  in 30 s, 1 min, 5 min, 15 min, 1 h, 6 h or day buckets, whose hover names a bucket's series and the sessions with the most
-  tokens (⚑ a round trip over 15 minutes); the breakdown by any of 17 dimensions (program, quick or full, line, kind of work,
+  in 30 s, 1 min, 5 min, 15 min, 1 h, 6 h or day buckets, whose pop-up gives the bar under the pointer (every colour, largest
+  first) and, under it, the colour the pointer is on, split by the second dimension (*then by*), largest first with its
+  share, in the timeline's own measure; with one dimension, or off the colours (between two bars, above the stack, a sliver
+  under 2 px), the bucket's sessions with the most tokens (⚑ a round trip over 15 minutes); the breakdown by any of 17 dimensions (program, quick or full, line, kind of work,
   component, session type, seat role, session, model, thinking level, subscription, provider, account, phase, leg, backend,
   hour of day) as bars and a sortable table, with a second dimension as a pivot: a heat map (the brighter the cell, the more
   tokens), whose column names over 16 characters are shown as short codes (the initials of the name before its first colon:
@@ -4147,13 +4149,16 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
   helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
   (the Programs rows) is another route. Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
-  the median gap between its newest builds (`_pace`). The route has no poller: the page's follower is `tokens.js` `arm`,
+  the median gap between its newest builds (`_pace`). With two dimensions the pivot carries its split bucket by bucket
+  (`pivot.split`, `_split`: each timeline series in each bucket by the pivot's columns, sparse; about 60 KB for 24 hours),
+  which the pop-up reads through `tokens-core.js` `hitStack` and `segmentRows`; `tokens.js` `pointAt` is the one hit-test
+  and `hover` the one place that knows the pointer's bucket and colour (`ui.hover`). The route has no poller: the page's follower is `tokens.js` `arm`,
   `beat` and `check` (one timer, none while hidden) on `tokens-core.js` `nextCheck` and `PROBE`; `tokens.html` turns it on
   in a tab of its own and with `?live=1` (the band). A failed read keeps the last good answer with its own as-of.
 - **Activation and checks:** one guarded pane restart for the route, then a page reload; before it the pane says it needs
   the restart. `python3 transcription-pane/tests/run_isolated_pytest.py transcription-pane/tests/test_pane_tokens.py` (a
   synthetic ledger, never the live one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite
-  tokens-view` (desktop width, a 390 px frame, the pivot's codes and key, following the ledger on a clock moved by hand,
+  tokens-view` (desktop width, a 390 px frame, the pivot's codes and key, the pop-up by colour, following the ledger on a clock moved by hand,
   the band docked on the actual desktop page, the phone's sheet), whose answers are `pane_tokens`' own for that ledger.
   The band, the pivot's codes and the follower are browser assets: a page reload activates them. `buildSeconds` is the
   route's: until the pane server has restarted once, the page takes the nominal 15 minutes as the pace.

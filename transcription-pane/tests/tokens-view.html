@@ -21,7 +21,7 @@
     if(lift){const box=document.createElement('div');box.className='tk';box.style.width='1340px';box.append(node);document.body.prepend(box);}scrollTo(0,0);};   // a screenshot is of the page's top
   const A=await (await fetch('fixtures/tokens/answers.json')).json();
   const FULL='[ap:FULLAA]',T0=1800000000,H=3600,NOW=T0+3*H+240;
-  const pick=b=>b.mode==='pieces'?'pieces':b.hist?'hist':Array.isArray(b.programs)?'full':b.groupBy.length===2?(b.groupBy[1]==='program'?'pivotNames':'pivot'):(b.to!==undefined&&b.to<=T0+1)?'earlier':'all';
+  const pick=b=>b.mode==='pieces'?'pieces':b.hist?'hist':Array.isArray(b.programs)?'full':b.groupBy.length===2?(b.bucket===3600?'pivotHour':b.groupBy[1]==='program'?'pivotNames':'pivot'):(b.to!==undefined&&b.to<=T0+1)?'earlier':'all';
   const good=name=>({status:200,data:{...A[name],servedAt:NOW*1000,cacheHit:false,readSeconds:0.03}});
   function harness(host,component=opcTokens){
     const h={asked:[],held:[],hold:false,files:[],host},store=new Map();
@@ -124,6 +124,62 @@
     await d.api.set({compare:'',dim:'kind',dim2:'family'});await sleep(10);
     check('two dimensions make a pivot whose columns are subscriptions',same(d.last().groupBy,['kind','family'])&&!!d.q('.tk-pivot')&&d.all('.tk-pivot th').some(th=>th.textContent==='Claude')&&d.all('.tk-pivot tr').length===A.pivot.rows.length+1&&d.q('.tk-chart[data-slot="other"]').hidden);
     check('a pivot whose column names are all short shows them whole, with no key',!d.q('.tk-key')&&!d.q('.tk-pivot abbr')&&d.all('.tk-pivot th').slice(1).map(th=>th.textContent).join('|')===A.pivot.pivot.columns.map(c=>c.label).join('|'));
+    // ---- the timeline's pop-up follows the colour under the pointer: that colour of that bar by the second dimension
+    await d.api.set({bucket:3600});await sleep(10);
+    {const X=opcTokensCore,H2=A.pivotHour,cv=d.q('canvas[data-chart="timeline-main"]'),tipBox=d.q('.tk-tip'),index=X.splitIndex(H2),name=s=>s.label+(s.tag!=='value'&&s.detail?' · '+s.detail:'');
+      const G=()=>d.api.ui.geometry.main,px=v=>v/G().peak*G().ph,yOf=v=>G().m.t+G().ph-px(v),xOf=i=>G().m.l+(i+0.5)*G().bw;
+      const parts=i=>G().stack.layers.map((l,k)=>({k,series:l.series,key:l.series.key,base:l.base[i],own:l.values[i]})).filter(x=>x.own>0);
+      const bar=[0,1,2].find(i=>parts(i).filter(x=>px(x.own)>=6).length>=2),tall=()=>parts(bar).filter(x=>px(x.own)>=6).sort((a,b)=>b.own-a.own);
+      const over=x=>point(cv,'pointermove',xOf(bar),yOf(x.base+x.own/2));
+      const topRows=()=>[...tipBox.querySelectorAll('.tk-tiprow:not(.tk-tippart)')].filter(r=>r.querySelector('.tk-dot')).map(r=>r.textContent);
+      const bottom=()=>({head:tipBox.querySelector('.tk-tipseg'),rows:[...tipBox.querySelectorAll('.tk-tippart')].map(r=>[r.dataset.key,...[...r.children].map(c=>c.textContent)])});
+      const wanted=(x,measure='tokens',noCache=false)=>{const e=X.segmentRows(H2,index,x.key,bar,measure,noCache);return {total:e.total,rows:e.rows.map(r=>[r.key,name(r),X.fmtMeasure(r.value,measure),X.fmtShare(r.value,e.total)])};};
+      const [one,two]=tall();over(one);const b1=bottom(),t1=topRows(),w1=wanted(one);
+      check('an hour\'s bucket makes three bars of several colours ['+parts(bar).length+' colours in the bar pointed at]',d.last().bucket===3600&&G().n===3&&parts(bar).length>=3&&tall().length>=2);
+      check('pointing at a colour: the top half is still the bar, every colour, largest first ['+t1.join(' | ')+']',!tipBox.hidden&&same(t1,parts(bar).sort((a,b)=>b.own-a.own).map(x=>name(x.series)+X.fmtTokens(x.own)))&&/^Jan 15 \d\d:\d\d – \d\d:\d\d · /.test(tipBox.querySelector('.tk-tiphead').textContent));
+      check('the bottom half is that colour of that bar by the second dimension, largest first, with its tokens and its share; its heading names the colour and the dimension ['+(b1.head&&b1.head.textContent)+' → '+b1.rows.map(r=>r.slice(1).join(' ')).join(' | ')+']',
+        !!b1.head&&b1.head.dataset.series===one.key&&b1.head.textContent===name(one.series)+' · by subscription'+X.fmtTokens(one.own)&&w1.total===one.own&&same(b1.rows,w1.rows)&&b1.rows.length>=1&&
+        b1.head.querySelector('.tk-dot').style.background!==''&&!/Most tokens in this bucket/.test(tipBox.textContent)&&[...tipBox.querySelectorAll('.tk-tippart .tk-tipname')].every(n=>getComputedStyle(n).whiteSpace==='nowrap'));
+      over(two);const b2=bottom();
+      check('moving up or down the same bar changes the bottom half to the colour now under the pointer; the top half stays ['+(b2.head&&b2.head.textContent)+']',b2.head.dataset.series===two.key&&two.key!==one.key&&same(b2.rows,wanted(two).rows)&&
+        b2.head.textContent===name(two.series)+' · by subscription'+X.fmtTokens(two.own)&&same(topRows(),t1)&&d.api.ui.hover.key===two.key&&d.api.ui.hover.i===bar);
+      // every colour of every bar answers to its own middle; off the colours it is the bar
+      const r=cv.getBoundingClientRect(),hit=(i,v)=>d.api.pointAt('main',r.left+xOf(i),r.top+yOf(v)).layer;
+      check('every colour of every bar is the one found at its own middle',[0,1,2].every(i=>parts(i).every(x=>hit(i,x.base+x.own/2)===(px(x.own)>=2?x.k:-1)))&&[0,1,2].flatMap(parts).filter(x=>px(x.own)>=2).length>=6);
+      const low=[0,1,2].find(i=>G().stack.totals[i]>0&&px(G().stack.totals[i])<G().ph-12);
+      point(cv,'pointermove',xOf(low),G().m.t+3);const above=bottom(),aboveText=tipBox.textContent;
+      point(cv,'pointermove',G().m.l+(bar+1)*G().bw-0.4,yOf(one.base+one.own/2));const between=bottom();
+      check('above the stack, or between two bars, the pop-up is the bar as before: its sessions with the most tokens, and a line saying what pointing at a colour gives',!above.head&&!above.rows.length&&/Most tokens in this bucket/.test(aboveText)&&
+        /Point at a colour of the bar for its split by subscription\.$/.test(aboveText)&&!between.head&&/Most tokens in this bucket/.test(tipBox.textContent)&&d.api.ui.hover.key===null&&d.api.ui.hover.i===bar&&!tipBox.hidden);
+      // honest: summed over the three bars, the pop-up's numbers are the pivot table on screen
+      const P=H2.pivot,sum=new Map();
+      for(const s of H2.series)for(let i=0;i<3;i++)for(const row of X.segmentRows(H2,index,s.key,i,'tokens',false)?.rows||[])sum.set(s.key+'|'+row.key,(sum.get(s.key+'|'+row.key)||0)+row.value);
+      const onScreen=d.all('.tk-pivot tr').slice(1).map(tr=>[...tr.children].slice(1).map(td=>td.textContent)),order=H2.rows.slice().sort((a,b)=>b.tokens-a.tokens);
+      check('summed over the window, what the pop-up says of each colour is the pivot table\'s own cell ['+sum.size+' cells]',sum.size===P.cells.filter(c=>c.tokens>0).length&&
+        same(onScreen,order.map(row=>P.columns.map(c=>sum.has(row.key+'|'+c.key)?X.fmtTokens(sum.get(row.key+'|'+c.key)):'')))&&P.cells.every(c=>(sum.get(c.row+'|'+c.column)||0)===c.tokens));
+      // the timeline's own measure: without cache reads, then round trips
+      await d.api.set({noCache:true});await sleep(10);const [bare]=tall();over(bare);const b3=bottom(),w3=wanted(bare,'tokens',true);
+      await d.api.set({noCache:false,measure:'trips'});await sleep(10);const big=parts(bar).sort((a,b)=>b.own-a.own)[0];over(big);const b4=bottom(),w4=wanted(big,'trips',false);
+      check('the bottom half is in the timeline\'s own measure: without cache reads, then round trips ['+b3.head.textContent+' · '+b4.head.textContent+']',d.asked.some(q=>q.measure==='tokens_nocache'&&q.bucket===3600)&&same(b3.rows,w3.rows)&&w3.total===bare.own&&
+        b3.head.textContent===name(bare.series)+' · by subscription'+X.fmtTokens(bare.own)&&w3.total<w1.total&&same(b4.rows,w4.rows)&&w4.total===big.own&&b4.head.textContent===name(big.series)+' · by subscription'+X.fmtInt(big.own)&&Number.isInteger(big.own));
+      point(cv,'pointerleave',0,0);
+      check('the pointer gone, the pop-up goes and nothing is remembered of it',tipBox.hidden&&d.api.ui.hover===null);
+      await d.api.set({measure:'tokens',bucket:'auto'});await sleep(10);
+      // a sliver too thin to point at gives the bar; with one dimension the bottom half is the bucket's top sessions, as before
+      const thin=JSON.parse(JSON.stringify(H2)),ts=thin.series.find(s=>s.key===two.key);for(const cls of ['fresh','cacheRead','cacheWrite','output','reasoning'])ts.values[cls][bar]=cls==='fresh'?1:0;
+      const slim=document.createElement('div');slim.style.width='900px';document.body.append(slim);
+      const sv=opcTokens.mount(slim,{transport:()=>Promise.resolve({status:200,data:{...thin,servedAt:NOW*1000,cacheHit:false}}),clock:()=>NOW,storage:null,initial:{dim:'kind',dim2:'family',bucket:3600}});await sleep(10);
+      const sg=sv.ui.geometry.main,sl=sg.stack.layers.findIndex(l=>l.series.key===two.key),sc=slim.querySelector('canvas[data-chart="timeline-main"]'),sr=sc.getBoundingClientRect();
+      const sy=sg.m.t+sg.ph-(sg.stack.layers[sl].base[bar]+0.5)/sg.peak*sg.ph,sp=sv.pointAt('main',sr.left+sg.m.l+(bar+0.5)*sg.bw,sr.top+sy);
+      point(sc,'pointermove',sg.m.l+(bar+0.5)*sg.bw,sy);
+      check('a colour too thin to point at (one token in a bar of millions) gives the bar\'s pop-up, never a split of something beside it',sg.stack.layers[sl].values[bar]===1&&sp.i===bar&&sp.layer===-1&&
+        !slim.querySelector('.tk-tipseg')&&/Most tokens in this bucket/.test(slim.querySelector('.tk-tip').textContent)&&!slim.querySelector('.tk-tip').hidden);
+      slim.remove();}
+    await d.api.set({dim2:''});await sleep(10);
+    {const g1=d.api.ui.geometry.main,i1=g1.stack.totals.findIndex(v=>v>0),c1=d.q('canvas[data-chart="timeline-main"]');point(c1,'pointermove',g1.m.l+(i1+0.5)*g1.bw,g1.m.t+g1.ph-g1.stack.totals[i1]/2/g1.peak*g1.ph);
+      check('with no second dimension the bottom half is the bucket\'s sessions with the most tokens, with no hint of a split',!d.q('.tk-tipseg')&&/Most tokens in this bucket/.test(d.text('.tk-tip'))&&!/Point at a colour/.test(d.text('.tk-tip'))&&d.api.ui.hover.layer>=0);
+      point(c1,'pointerleave',0,0);}
+    await d.api.set({dim:'kind',dim2:'family'});await sleep(10);
     // ---- the pivot's column headers: a name over 16 characters is a short code, with a key right above the table
     await d.api.set({dim:'kind',dim2:'program'});await sleep(10);
     const NP=A.pivotNames.pivot,heads=()=>d.all('.tk-pivot tr:first-child th').slice(1),codeOf=label=>heads()[NP.columns.findIndex(c=>c.label===label)];
@@ -182,6 +238,13 @@
     check('at 390 px nothing runs off the side: the page, every group and every canvas stay within it ['+pd.documentElement.scrollWidth+']',pd.documentElement.scrollWidth<=390&&p.all('.tk-bar, .tk-sel, .tk-ctl, .tk-totals, canvas.tk-canvas, .tk-scroll').every(within));
     check('at 390 px the table scrolls inside its own box and its cells are never broken a letter at a time',p.q('.tk-scroll').scrollWidth>p.q('.tk-scroll').clientWidth&&p.all('.tk-table td').every(td=>pw.getComputedStyle(td).whiteSpace==='nowrap'&&td.getBoundingClientRect().width>=30));
     check('at 390 px the timeline is painted and the totals read',painted(p.q('canvas[data-chart="timeline-main"]'))&&p.text('[data-card="trips"] .tk-cvalue')==='23'&&p.api.ui.geometry.main.width<=390);
+    await p.api.set({dim:'kind',dim2:'family',bucket:3600});await sleep(10);
+    {const pg=p.api.ui.geometry.main,pc=p.q('canvas[data-chart="timeline-main"]'),pb=pg.stack.totals.indexOf(pg.stack.max),pl=pg.stack.layers.reduce((a,b)=>a.values[pb]>b.values[pb]?a:b),pr=pc.getBoundingClientRect();
+      pc.dispatchEvent(new pw.PointerEvent('pointermove',{clientX:pr.left+pg.m.l+(pb+0.5)*pg.bw,clientY:pr.top+pg.m.t+pg.ph-(pl.base[pb]+pl.values[pb]/2)/pg.peak*pg.ph,pointerId:1,bubbles:true}));
+      check('at 390 px the same pop-up by colour comes with the same code, and stays within the page ['+p.text('.tk-tipseg')+']',!!p.q('.tk-tipseg')&&p.q('.tk-tipseg').dataset.series===pl.series.key&&p.all('.tk-tippart').length>=1&&
+        p.q('.tk-tip').getBoundingClientRect().right<=391&&p.q('.tk-tip').getBoundingClientRect().left>=0);
+      pc.dispatchEvent(new pw.PointerEvent('pointerleave',{pointerId:1}));}
+    await p.api.set({dim:'program',dim2:'',bucket:'auto'});await sleep(10);
     // ================================================================ following the ledger while the pane shows
     // A live host (the desktop's band, the page in a tab of its own). The clock and the timers are the test's own and move
     // only when it says (no real timer, so Chrome's virtual clock has nothing to leap to), and the ledger's newest build is
@@ -274,6 +337,19 @@
       check('on a new build a fixed window is read again as it is; Today is read again up to the new now, from the same midnight ['+Math.round(later.to-day.to)+' s later]',fixedReads===2&&fixed.from===T0+H&&fixed.to===T0+2*H&&fixed.last===undefined&&
         f.api.state.preset==='today'&&day.to===dayAt&&later.to>day.to+30&&later.to<=f.now&&later.from===day.from&&f.reads()-r0===4&&f.api.slots.main.answer.asOf===BUILD(5).asOf);
       f.q('[data-preset="24h"]').click();await settle();f.timers.clear();box.remove();
+      // ---- a re-read under an open pop-up: it is drawn again from the new answer, never left stale
+      {const hoverHost=document.createElement('div');hoverHost.style.width='1000px';document.body.append(hoverHost);
+        const h=follower(hoverHost,opcTokens,{initial:{dim:'kind',dim2:'family',bucket:3600}});await settle();
+        const hg=h.api.ui.geometry.main,hc=h.q('canvas[data-chart="timeline-main"]'),hb=hg.stack.totals.indexOf(hg.stack.max),top=hg.stack.layers.reduce((a,b)=>a.values[hb]>b.values[hb]?a:b);
+        point(hc,'pointermove',hg.m.l+(hb+0.5)*hg.bw,hg.m.t+hg.ph-(top.base[hb]+top.values[hb]/2)/hg.peak*hg.ph);
+        const tipH=h.q('.tk-tip'),seg0=h.q('.tk-tipseg'),ans0=h.api.slots.main.answer;
+        await h.go(120);const untouched=h.q('.tk-tipseg')===seg0&&!tipH.hidden&&h.checks()===2;
+        h.build=BUILD(1);await h.go(700);
+        check('a pop-up left open under the pointer: a check on the same build leaves it alone; a re-read on a new build draws it again from the new answer, the same bar and colour',!!seg0&&untouched&&h.reads()===2&&!tipH.hidden&&
+          h.q('.tk-tipseg')!==seg0&&h.q('.tk-tipseg').dataset.series===top.series.key&&h.api.ui.hover.answer===h.api.slots.main.answer&&h.api.slots.main.answer!==ans0&&h.api.ui.hover.i===hb);
+        point(hc,'pointerleave',0,0);h.build=BUILD(2);await h.go(700);
+        check('once the pointer has left, a re-read brings no pop-up back',tipH.hidden&&h.api.ui.hover===null&&h.reads()===3);
+        h.timers.clear();hoverHost.remove();}
       // ---- the band off: a frame that is not displayed asks nothing; the view Dan left survives a re-read, scroll and all
       const band=document.createElement('iframe');band.title='A band-sized page';band.style.cssText='display:block;border:0;width:900px;height:320px';document.body.append(band);
       await new Promise(r=>{band.onload=r;band.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
