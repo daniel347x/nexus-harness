@@ -511,11 +511,11 @@
 
     // 📝 (noteButton) on the desktop: just before a starred message's ★ (the ★ still last in its label), and between a
     // starred call's bar and its ★ (the ★ column unmoved); one click to the Edit Note window, Save swaps it for the line.
-    const dadd=row=>row?.querySelector(':scope > .event-label > .opc-item-note-add'),dshown=node=>!!node&&!node.hidden&&node.getBoundingClientRect().width>0;
+    const dadd=row=>row?.querySelector(':scope > .event-label > .opc-rail > .opc-item-note-add'),dshown=node=>!!node&&!node.hidden&&node.getBoundingClientRect().width>0;
     const drow16=[...de('history-events').querySelectorAll('article.history-event')].find(n=>n.querySelector('.event-prose')?.textContent.includes('D message 16'));
     check('desktop: a starred message with no note shows 📝 just before its ★, the ★ followed only by the entry\'s ⋯, last in the label; an unstarred message shows none',
-      dshown(dadd(dnoted))&&dadd(dnoted).nextElementSibling===dnoted.querySelector('.event-label > .event-star')&&
-      dnoted.querySelector('.event-label > .event-star').nextElementSibling===dnoted.querySelector('.event-label').lastElementChild&&dnoted.querySelector('.event-label').lastElementChild.classList.contains('event-more')&&
+      dshown(dadd(dnoted))&&dadd(dnoted).nextElementSibling===dnoted.querySelector('.event-label > .opc-rail > .event-star')&&
+      dnoted.querySelector('.event-label > .opc-rail > .event-star').nextElementSibling===dnoted.querySelector('.event-label > .opc-rail').lastElementChild&&dnoted.querySelector('.event-label > .opc-rail').lastElementChild.classList.contains('event-more')&&
       !!dadd(drow16)&&!dshown(dadd(drow16))&&!dshown(rc.addNote)&&!dshown(dcall(DK.never)?.addNote));
     vp.scrollTop+=Math.round(top(dreading)-top(vp)-30);await sleep(30);
     y=top(dreading);
@@ -524,7 +524,7 @@
     const nc=dcall(DK.never),nright=nc.starNode.getBoundingClientRect().right,nreq=deskFixture.requests.length;
     nc.starNode.click();await until(()=>DS.stars[DK.never],'desktop call starred');await sleep(40);
     check('desktop: one click on a call\'s ☆ only stars it: 📝 between the bar and its ★, the ★ in its column, no window, no Inspect, the reading line put '+JSON.stringify({star:nc.starNode.getBoundingClientRect().right-nright,moved:top(dreading)-y,scrollWrites:starScroll}),
-      nc.starNode.textContent==='★'&&dshown(nc.addNote)&&nc.addNote.previousElementSibling===nc.node&&nc.addNote.nextElementSibling===nc.starNode&&Math.abs(nc.starNode.getBoundingClientRect().right-nright)<=1&&
+      nc.starNode.textContent==='★'&&dshown(nc.addNote)&&nc.addNote.parentNode.previousElementSibling===nc.node&&nc.addNote.nextElementSibling===nc.starNode&&Math.abs(nc.starNode.getBoundingClientRect().right-nright)<=1&&
       !deditor()&&!deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&!nc.node.classList.contains('accepted')&&Math.abs(top(dreading)-y)<=1);
     delete vp.scrollTop;nc.addNote.click();await sleep(30);
     check('desktop: one click on 📝 opens the Edit Note window for the call, empty, titled as the ★ list\'s Note titles it '+JSON.stringify({title:deditor()?.querySelector('.opc-note-title')?.textContent}),
@@ -580,7 +580,7 @@
       try{
         const k3=C2.E[3].star.key,k1=C2.E[1].star.key,r3=()=>drow('E message 3'),r1=()=>drow('E message 1');
         const add3=()=>dadd(r3()),line3=()=>r3()?.querySelector(':scope > .opc-item-note'),line1=()=>r1()?.querySelector(':scope > .opc-item-note');
-        r3().querySelector('.event-label > .event-star').click();await until(()=>DS.stars[k3]&&dshown(add3()),'E 3 starred');
+        r3().querySelector('.event-label > .opc-rail > .event-star').click();await until(()=>DS.stars[k3]&&dshown(add3()),'E 3 starred');
         dw.opcItemStars.openList({host:savedList,scope:'all'});
         const saved=k=>savedList.querySelector('[data-key="'+k+'"]'),listRow=saved(k3);
         add3().click();await until(()=>deditor(),'E 3 window');ras('um a first note on E three');await until(()=>held.length===1,'E 3 refine');
@@ -644,7 +644,7 @@
     // The ↩ on a tool bar: on its line after the bar, before its 📝 and ☆, shown while the call has a stamped star; a click opens the reply view on that call.
     const callD=dcall(DK.never);
     check('desktop: a tool call\'s ↩ is on its bar\'s line, after the bar and before its ☆, shown while the call has a stamped star '+JSON.stringify({line:!!callD?.line,reply:!!callD?.reply,shown:!!callD?.reply&&!callD.reply.hidden}),
-      !!callD?.reply&&!callD.reply.hidden&&callD.line.firstElementChild===callD.node&&callD.reply.previousElementSibling===callD.node&&callD.starNode.nextElementSibling===callD.more&&callD.line.lastElementChild===callD.more&&
+      !!callD?.reply&&!callD.reply.hidden&&callD.line.firstElementChild===callD.node&&callD.reply.parentNode.previousElementSibling===callD.node&&callD.starNode.nextElementSibling===callD.more&&callD.line.lastElementChild===callD.more.parentNode&&callD.more.parentNode.lastElementChild===callD.more&&
       callD.reply.dataset.waiting==='false'&&!callD.node.contains(callD.reply));
     callD.reply.click();await sleep(80);
     check('desktop: a click on it opens the reply view in the page around the frame, on that call, named by its tool; nothing stored '+JSON.stringify({title:dlayer()?.querySelector('.opc-note-title')?.textContent}),
@@ -662,7 +662,7 @@
       const dcopied=[],dasked=[],realConfirm=dw.confirm;let answer=false;
       Object.defineProperty(dw.navigator,'clipboard',{configurable:true,value:{writeText:async text=>{dcopied.push(text);}}});
       dw.confirm=text=>{dasked.push(text);return answer;};
-      const labelMore=node=>node?.querySelector(':scope > .event-label > .event-more');
+      const labelMore=node=>node?.querySelector(':scope > .event-label > .opc-rail > .event-more');
       const panelOf=b=>b&&dd.getElementById(b.getAttribute('popovertarget')),isOpen=b=>!!panelOf(b)?.matches(':popover-open');
       const labels=b=>[...(panelOf(b)?.children || [])].map(x=>x.textContent).join('|');
       const menuOpen=async b=>{if(!isOpen(b)){b.scrollIntoView({block:'center'});b.click();}await sleep(20);return isOpen(b);};
@@ -673,12 +673,12 @@
       const byText=text=>[...de('history-events').querySelectorAll('article.history-event')].find(n=>n.querySelector('.event-prose')?.textContent.includes(text));
       const nrow=()=>drow('noted row'),mrow=()=>byText('D message 12'),plain=()=>byText('D message 16');
       await piece('placement',async()=>{
-        const m=labelMore(nrow()),label=nrow().querySelector(':scope > .event-label'),star=label.querySelector(':scope > .event-star'),c=dcall(DK.never);
+        const m=labelMore(nrow()),label=nrow().querySelector(':scope > .event-label'),star=label.querySelector(':scope > .opc-rail > .event-star'),c=dcall(DK.never);
         const tall=()=>[label.getBoundingClientRect().height,nrow().getBoundingClientRect().height,c.line.getBoundingClientRect().height].map(v=>Math.round(v*10)/10);
         const withIt=tall();m.hidden=true;c.more.hidden=true;const without=tall();m.hidden=false;c.more.hidden=false;
         check('desktop ⋯: after the ☆, last in the label and in a tool line, 24 px, transparent until hover; the label, its row and the tool line exactly as tall with it as without '+JSON.stringify({withIt,without}),
-          !!m&&!m.hidden&&star.nextElementSibling===m&&label.lastElementChild===m&&dw.getComputedStyle(m).opacity==='0'&&m.getBoundingClientRect().width>=24&&
-          c.starNode.nextElementSibling===c.more&&c.line.lastElementChild===c.more&&dw.getComputedStyle(c.more).opacity==='0'&&withIt.every((v,i)=>Math.abs(v-without[i])<0.5));
+          !!m&&!m.hidden&&star.nextElementSibling===m&&label.lastElementChild===m.parentNode&&m.parentNode.lastElementChild===m&&dw.getComputedStyle(m).opacity==='0'&&m.getBoundingClientRect().width>=24&&
+          c.starNode.nextElementSibling===c.more&&c.line.lastElementChild===c.more.parentNode&&c.more.parentNode.lastElementChild===c.more&&dw.getComputedStyle(c.more).opacity==='0'&&withIt.every((v,i)=>Math.abs(v-without[i])<0.5));
         await menuOpen(m);
         check('desktop ⋯: shown while its menu is open, the ★ list\'s popover beside it, kept in its row',isOpen(m)&&dw.getComputedStyle(m).opacity==='1'&&m.getAttribute('aria-expanded')==='true'&&
           panelOf(m).classList.contains('opc-stars-menu')&&panelOf(m).classList.contains('opc-item-menu')&&nrow().contains(panelOf(m))&&dw.getComputedStyle(panelOf(m).firstElementChild).fontSize==='14px');
@@ -699,7 +699,7 @@
           c.node.getAttribute('aria-pressed')===pressed&&!c.node.classList.contains('accepted'));
       });
       await piece('Remove star and ☆ Star',async()=>{
-        const k=DK.mid,posts=DS.posts.length,star=mrow().querySelector(':scope > .event-label > .event-star');
+        const k=DK.mid,posts=DS.posts.length,star=mrow().querySelector(':scope > .event-label > .opc-rail > .event-star');
         await pick(labelMore(mrow()),'Remove star');await until(()=>!DS.stars[k],'desktop unstarred from the menu');await sleep(20);
         check('desktop ⋯ Remove star: no question (one conversation\'s view); the ☆\'s own unstar',dasked.length===0&&DS.posts.length===posts+1&&DS.posts.at(-1).key===k&&DS.posts.at(-1).starred===false&&star.textContent==='☆');
         await pick(labelMore(mrow()),'☆ Star');await until(()=>DS.stars[k],'desktop starred again from the menu');await sleep(20);

@@ -150,9 +150,9 @@
       // Message widgets use that same finished round, not the tool display class. The actual reply handlers receive
       // an inert host, so opening a reply here never starts Refine, Send or a provider call.
       const control=selector=>mounted().querySelector(selector),phone=device==='phone';
-      const headerRead=()=>control(phone?'.m-head > .m-read':'.event-label > .event-read');
+      const headerRead=()=>control(phone?'.m-head > .m-read':'.event-label > .opc-rail > .event-read');
       const footerRead=()=>control(phone?'.m-prose .m-read-end':'.event-prose .event-read-end');
-      const headerReply=()=>control(phone?'.m-head > .m-reply':'.event-label > .event-reply');
+      const headerReply=()=>control(phone?'.m-head > .m-reply':'.event-label > .opc-rail > .event-reply');
       const footerReply=()=>control(phone?'.m-prose .m-reply-end':'.event-prose .event-reply-end');
       const visible=node=>!!node?.isConnected&&!node.hidden&&node.getClientRects().length>0;
       fx.widgets={headerRead:visible(headerRead()),footerRead:visible(footerRead()),footerReply:visible(footerReply()),
