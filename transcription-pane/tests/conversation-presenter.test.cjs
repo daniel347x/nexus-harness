@@ -194,7 +194,11 @@ function journalDOM() {
       return this.id === 'history-viewport' ? el('history-events').children.length * 100 : this._height;
     }
     get scrollTop() { record('read', this, 'scrollTop'); return this._scroll; }
-    set scrollTop(value) { this._scroll = Math.max(0, value); record('scroll', this, 'scrollTop', value); }
+    set scrollTop(value) {
+      // Use the fake dimensions directly: clamping must not add a journalled geometry read.
+      const maximum = this.id === 'history-viewport' ? el('history-events').children.length * 100 - 200 : 0;
+      this._scroll = Math.max(0, Math.min(value, maximum)); record('scroll', this, 'scrollTop', value);
+    }
   }
   const el = name => {
     if (!ids.has(name)) {
