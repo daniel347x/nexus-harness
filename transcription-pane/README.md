@@ -4105,6 +4105,19 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   ‹time› · N min old*. **All programs · All quick · All full**, or pick programs by title or handle (each with its shape, its
   tokens in the window and its lifetime total, which is never added to a window). A click on a table row looks inside it: a
   program becomes the selection split by line, any other row becomes a filter and the split moves one level down.
+- **It follows the ledger while it shows** (the band, and the page in a tab of its own; the phone's sheet reads on demand).
+  The status line carries **refresh: auto · 1 min · 5 min · 15 min · off**, remembered with the pane's other choices
+  (`opc_tokens_v1`), and a lamp that is lit while it follows. *auto* checks the ledger every minute, and every 20 s from the
+  moment a build is due; an interval checks that often; *off* never. A check is one small request that the route keeps
+  until the next build (about 10 KB, a few milliseconds), and the view is read again only when a check finds another build.
+  It is then the same view: window, programs, split and scroll stay (a preset ends at the new build, *Today* at the new
+  now, a fixed window stays fixed). The ledger is built about every 15 minutes (`usage-db-build.timer`; the route measures
+  the pace of its newest builds), so nothing newer exists in between, and the line says so: *Ledger through ‹time› · N min
+  old · next build due ≈ ‹time›*, then what the last look found (*checked ‹time›: no newer build*, or *read ‹time›: a new
+  build*, the edge flashing once), and past the due moment *a newer build was due at ‹time›*. Shown again (the band turned
+  on, the tab back, the sheet opened), it reads at once when its last check is over five minutes old. With the band off or
+  the tab away it keeps no timer and asks nothing; one read is in flight at a time; a check or read that fails keeps the
+  last good answer with its own as-of and says so, and is tried again a minute later.
 - **What it shows:** totals (round trips, tokens by class, sessions, model time, points per subscription); a stacked timeline
   in 30 s, 1 min, 5 min, 15 min, 1 h, 6 h or day buckets, whose hover names a bucket's series and the sessions with the most
   tokens (⚑ a round trip over 15 minutes); the breakdown by any of 17 dimensions (program, quick or full, line, kind of work,
@@ -4133,12 +4146,17 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   groupBy, filters, measure, top, lines, hist}` behind the App's origin guard, reads one `mode=ro` snapshot on a worker
   thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
   helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
-  (the Programs rows) is another route. A failed read keeps the last good answer with its own as-of; no poller.
+  (the Programs rows) is another route. Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
+  the median gap between its newest builds (`_pace`). The route has no poller: the page's follower is `tokens.js` `arm`,
+  `beat` and `check` (one timer, none while hidden) on `tokens-core.js` `nextCheck` and `PROBE`; `tokens.html` turns it on
+  in a tab of its own and with `?live=1` (the band). A failed read keeps the last good answer with its own as-of.
 - **Activation and checks:** one guarded pane restart for the route, then a page reload; before it the pane says it needs
-  the restart. `bash scripts/run_tests.sh transcription-pane/tests/test_pane_tokens.py` (a synthetic ledger, never the live
-  one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite tokens-view` (desktop width, a 390 px
-  frame, the pivot's codes and key, the band docked on the actual desktop page, the phone's sheet), whose answers are
-  `pane_tokens`' own for that ledger. The band and the pivot's codes are browser assets: a page reload activates them.
+  the restart. `python3 transcription-pane/tests/run_isolated_pytest.py transcription-pane/tests/test_pane_tokens.py` (a
+  synthetic ledger, never the live one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite
+  tokens-view` (desktop width, a 390 px frame, the pivot's codes and key, following the ledger on a clock moved by hand,
+  the band docked on the actual desktop page, the phone's sheet), whose answers are `pane_tokens`' own for that ledger.
+  The band, the pivot's codes and the follower are browser assets: a page reload activates them. `buildSeconds` is the
+  route's: until the pane server has restarted once, the page takes the nominal 15 minutes as the pace.
 
 ### View: images, the lightbox and side by side
 

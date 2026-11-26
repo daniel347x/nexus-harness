@@ -1,5 +1,6 @@
 // 📊 Tokens' DOM-free half (static/tokens-core.js): the request a set of choices makes, the windows the presets name, how
-// series stack, and what the snapshot files and the About panel say. tokens-view.html runs it in real Chrome with tokens.js.
+// series stack, when a pane that follows the ledger checks it next and what its status line says, and what the snapshot
+// files and the About panel say. tokens-view.html runs it in real Chrome with tokens.js.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
@@ -86,6 +87,57 @@ test('a pivot column whose name is over 16 characters gets a short code read off
   const named=C.columnCodes(A.pivotNames.pivot.columns);
   assert.deepEqual(named.filter(k=>k.code).map(k=>[k.code,k.full]).sort(),[['MC','Manager conversations'],['TQF','The quick fixture']]);
   assert.ok(named.some(k=>k.code===null&&k.full==='The full fixture'&&k.title==='The full fixture · [ap:FULLAA]'));
+});
+
+test('the refresh choices, the smallest question a check asks and the pace of the builds',()=>{
+  assert.deepEqual(C.REFRESH.map(r=>r[0]),['auto','60','300','900','off']);
+  assert.deepEqual(['auto',60,'300','15 min',undefined,null,'off'].map(C.refreshChoice),['auto','60','300','auto','auto','auto','off']);
+  assert.deepEqual(C.PROBE,{schemaVersion:1,last:60,bucket:'auto',mode:'window',programs:'all',groupBy:['family'],measure:'tokens',top:1});
+  assert.equal(C.ON_SHOW,300);
+  // the pace: measured when the route gives it, else the timer's nominal period, else unknown
+  assert.equal(C.pace({buildSeconds:930.4,buildMinutes:15}),930.4);assert.equal(C.pace({buildSeconds:null,buildMinutes:15}),900);
+  assert.equal(C.pace({buildMinutes:15}),900);assert.equal(C.pace({}),null);assert.equal(C.pace(null),null);
+  assert.equal(C.dueAt({builtAt:T0+30,buildSeconds:930}),T0+960);assert.equal(C.dueAt({builtAt:null,buildMinutes:15}),null);assert.equal(C.dueAt({builtAt:T0}),null);
+  assert.deepEqual([900,930,927.6,60].map(C.fmtPace),['15 min','15.5 min','15.5 min','1 min']);
+});
+
+test('when the next check comes: auto around the moment a build is due, an interval as chosen, off never, a failure a minute later',()=>{
+  const due=T0+930,auto=(checked,tried)=>C.nextCheck('auto',{checked,tried,due})-T0;      // the next build is due 930 s after T0
+  assert.equal(auto(T0),60);assert.equal(auto(T0+600),660);                                // every minute between builds
+  assert.equal(auto(T0+900),940);assert.equal(auto(T0+939),940);                           // then the moment the build should be there: due + 10 s
+  assert.equal(auto(T0+940),960);assert.equal(auto(T0+1220),1240);                         // due and not here: every 20 s …
+  assert.equal(auto(T0+1240),1300);                                                        // … for five minutes, then every minute again
+  assert.equal(C.nextCheck('auto',{checked:T0,due:null}),T0+60);                           // no build recorded: every minute
+  for(const [choice,seconds] of [['60',60],['300',300],['900',900]])assert.equal(C.nextCheck(choice,{checked:T0,due}),T0+seconds);
+  assert.equal(C.nextCheck('300',{checked:T0+900,due}),T0+1200);                           // an interval does not hurry at the due moment
+  assert.equal(C.nextCheck('off',{checked:T0,due}),null);
+  assert.equal(C.nextCheck('auto',{checked:undefined,due}),null);                          // nothing read yet
+  // a check or read that failed is tried again a minute later, whatever the choice; one that answered is not held back
+  assert.equal(auto(T0+940,T0+960),1020);assert.equal(C.nextCheck('900',{checked:T0,tried:T0+900,due}),T0+960);
+  assert.equal(C.nextCheck('300',{checked:T0,tried:T0+10,due}),T0+300);assert.equal(auto(T0+100,T0+100),160);
+  assert.equal(C.nextCheck('weekly',{checked:T0,due:null}),T0+60);                         // an unknown choice is auto
+});
+
+test('the status line says the ledger\'s edge, its age and when the next build is due; past that moment, that one was due',()=>{
+  const a={asOf:T0,builtAt:T0+30,buildSeconds:930},due=T0+960,clock=t=>C.fmtClock(t,{date:false});
+  assert.deepEqual(C.ledgerWords(a,T0+240,true),[['tk-asof','Ledger through '+C.fmtClock(T0)+' · 4 min old'],['tk-dim tk-due',' · next build due ≈ '+clock(due)]]);
+  assert.deepEqual(C.ledgerWords(a,due+59,true)[1],['tk-dim tk-due',' · next build due ≈ '+clock(due)]);
+  assert.deepEqual(C.ledgerWords(a,due+60,true)[1],['tk-warn tk-due',' · a newer build was due at '+clock(due)]);
+  assert.deepEqual(C.ledgerWords(a,due+60,false)[1],['tk-warn tk-due',' · a newer build was due at '+clock(due)+': ↻']);   // nothing follows the ledger here: ↻ reads it
+  assert.equal(C.ledgerWords({asOf:T0,builtAt:null,buildMinutes:15},T0+3000,false).length,1);                              // no build recorded: no due moment is claimed
+  assert.deepEqual(C.ledgerWords({asOf:T0,builtAt:T0+30,buildMinutes:15},T0+240,true)[1],['tk-dim tk-due',' · next build due ≈ '+clock(T0+930)]);   // a route that does not measure: the nominal period
+});
+
+test('what the last look found is said as it was: the view read or the ledger only checked, a new build or none',()=>{
+  const at=C.fmtClock(T0+7,{date:false,seconds:true});
+  assert.deepEqual(C.lookWords({at:T0+7,read:true,news:null}),['tk-dim tk-look',' · read '+at]);
+  assert.deepEqual(C.lookWords({at:T0+7,read:true,news:true}),['tk-new tk-look',' · read '+at+': a new build']);
+  assert.deepEqual(C.lookWords({at:T0+7,read:true,news:false}),['tk-dim tk-look',' · read '+at+': no newer build']);
+  assert.deepEqual(C.lookWords({at:T0+7,read:false,news:false}),['tk-dim tk-look',' · checked '+at+': no newer build']);
+  assert.equal(C.refreshTitle('auto',{buildSeconds:930}),'Refresh: auto. While this pane shows, it checks the ledger every minute, and every 20 s once a build is due, and reads the view again when a new build has landed. A build lands about every 15.5 min; nothing newer exists in between.');
+  assert.equal(C.refreshTitle('300',{buildMinutes:15}),'Refresh: every 5 min. While this pane shows, it checks the ledger that often, and reads the view again when a new build has landed. A build lands about every 15 min; nothing newer exists in between.');
+  assert.equal(C.refreshTitle('60',null),'Refresh: every 1 min. While this pane shows, it checks the ledger that often, and reads the view again when a new build has landed.');
+  assert.equal(C.refreshTitle('off',null),'Refresh: off. The view is read when you press ↻, and when it is shown again after more than 5 min.');
 });
 
 test('the caption and About say the window, mode, bucket, as-of and what the ledger cannot say',()=>{

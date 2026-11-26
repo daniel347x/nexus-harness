@@ -414,6 +414,38 @@ def test_last_ends_at_the_newest_completed_build_and_says_as_of(ledger):
     assert bare['asOfSource'].startswith('newest round trip') and bare['asOf'] == max(c[2] for c in CALLS)
 
 
+def test_every_answer_carries_the_measured_pace_of_the_newest_builds(ledger):
+    """buildSeconds: the median gap between the ends of the newest completed builds, for a page that follows the ledger."""
+    assert ask(ledger, ALL)['buildSeconds'] is None                   # one build: nothing to measure
+    end, rows = T0 + 3 * H + 30, []
+    for number, gap in enumerate((930, 905, 2700, 955), start=2):     # seconds from one end to the next; one build was missed
+        end += gap
+        rows.append((number, end - 27, end, end - 27 - 2 * H, end - 27))
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executemany('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (?,?,?,?,?)', rows[:1])
+        db.commit()
+    assert pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)['buildSeconds'] is None      # two builds: one gap is not a pace
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executemany('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (?,?,?,?,?)', rows[1:])
+        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (9, ?, NULL, ?, ?)', (end + 900, end, end + 900))
+        db.commit()
+    answer = pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)
+    assert answer['buildSeconds'] == 942.5 and answer['buildMinutes'] == 15      # the median: the missed build does not stretch it
+    assert answer['builtAt'] == end and answer['asOf'] == end - 27               # the unfinished build is no frontier and no gap
+    with closing(sqlite3.connect(ledger)) as db:                      # only the newest PACE_BUILDS ends count
+        db.execute('DELETE FROM builds')
+        db.executemany('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (?,?,?,?,?)',
+                       [(n, T0 + n * 100 - 5, T0 + n * 100, T0, T0 + n * 100 - 5) for n in range(1, 5)]
+                       + [(n, T0 + 1000 + n * 600 - 5, T0 + 1000 + n * 600, T0, T0 + 1000 + n * 600 - 5) for n in range(5, 5 + pane_tokens.PACE_BUILDS)])
+        db.commit()
+    assert pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)['buildSeconds'] == 600.0
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute('DROP TABLE builds')
+        db.commit()
+    bare = pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)
+    assert bare['buildSeconds'] is None and bare['builtAt'] is None
+
+
 def test_the_ledger_is_opened_read_only_and_never_changes(ledger):
     before = hashlib.sha256(ledger.read_bytes()).hexdigest()
     for body in ({}, {'mode': 'pieces'}, {'programs': [FULL], 'lines': True, 'hist': 'kind', 'groupBy': ['line', 'kind']}):

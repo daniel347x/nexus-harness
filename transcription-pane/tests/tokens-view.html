@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, and the desktop page's docked band, inert transport</title>
+<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, following the ledger on a clock moved by hand, and the desktop page's docked band, inert transport</title>
 <link rel="stylesheet" href="../static/tokens.css">
 <style>body{margin:0;background:#11151c}pre{white-space:pre-wrap;color:#ccc}#desk{width:1300px}iframe#phone{border:0;display:block;width:390px;height:760px}</style>
 <div id="desk"></div><iframe id="phone" title="A phone-wide page"></iframe>
@@ -182,6 +182,124 @@
     check('at 390 px nothing runs off the side: the page, every group and every canvas stay within it ['+pd.documentElement.scrollWidth+']',pd.documentElement.scrollWidth<=390&&p.all('.tk-bar, .tk-sel, .tk-ctl, .tk-totals, canvas.tk-canvas, .tk-scroll').every(within));
     check('at 390 px the table scrolls inside its own box and its cells are never broken a letter at a time',p.q('.tk-scroll').scrollWidth>p.q('.tk-scroll').clientWidth&&p.all('.tk-table td').every(td=>pw.getComputedStyle(td).whiteSpace==='nowrap'&&td.getBoundingClientRect().width>=30));
     check('at 390 px the timeline is painted and the totals read',painted(p.q('canvas[data-chart="timeline-main"]'))&&p.text('[data-card="trips"] .tk-cvalue')==='23'&&p.api.ui.geometry.main.width<=390);
+    // ================================================================ following the ledger while the pane shows
+    // A live host (the desktop's band, the page in a tab of its own). The clock and the timers are the test's own and move
+    // only when it says (no real timer, so Chrome's virtual clock has nothing to leap to), and the ledger's newest build is
+    // whatever f.build says: every answer carries it, as the route's answers do.
+    {
+      const settle=async()=>{for(let i=0;i<60;i++)await Promise.resolve();},isCheck=b=>b.last===60&&b.top===1,isOver=b=>b.last===7776000;
+      const BUILD=n=>({asOf:T0+3*H+930*n,builtAt:T0+3*H+30+930*n,buildSeconds:930});
+      const follower=(host,component=opcTokens,{live=true,store=new Map(),initial}={})=>{
+        const f={now:NOW,asked:[],held:[],hold:false,fail:null,timers:new Map(),armed:0,build:BUILD(0),host,store};let ids=0;
+        const answer=body=>f.fail?{status:502,data:{schemaVersion:1,status:'error',error:f.fail}}:{status:200,data:{...A[pick(body)],...f.build,servedAt:f.now*1000,cacheHit:false,readSeconds:0.03}};
+        f.transport=body=>{f.asked.push(body);return f.hold?new Promise(resolve=>f.held.push({body,resolve:()=>resolve(answer(body))})):Promise.resolve(answer(body));};
+        f.api=component.mount(host,{live,initial,transport:f.transport,clock:()=>f.now,storage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)},download(){},
+          timers:{set:(work,ms)=>{f.armed++;const id=++ids;f.timers.set(id,{work,at:f.now+ms/1000});return id;},clear:id=>f.timers.delete(id)}});
+        // The clock moved forward by hand: each timer runs at its own moment, and what it started settles before the next.
+        f.go=async seconds=>{const end=f.now+seconds;for(;;){const next=[...f.timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!next)break;
+          f.timers.delete(next[0]);f.now=Math.max(f.now,next[1].at);next[1].work();await settle();}f.now=end;};
+        f.checks=()=>f.asked.filter(isCheck).length;f.reads=()=>f.asked.filter(b=>!isCheck(b)&&!isOver(b)).length;f.overviews=()=>f.asked.filter(isOver).length;
+        f.q=sel=>host.querySelector(sel);f.text=sel=>f.q(sel)?.textContent||'';f.status=()=>f.text('.tk-words');f.lastRead=()=>f.asked.filter(b=>!isCheck(b)&&!isOver(b)).pop();
+        f.choose=value=>{const pick=f.q('.tk-follow');pick.value=value;pick.dispatchEvent(new Event('change',{bubbles:true}));};
+        return f;
+      };
+      let tab='visible';Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>tab});
+      const turn=async to=>{tab=to;document.dispatchEvent(new Event('visibilitychange'));await settle();};
+      const box=document.createElement('div');box.style.width='1300px';document.body.append(box);
+      const f=follower(box);await settle();
+      const options=[...f.q('.tk-follow').options].map(o=>o.value+'='+o.textContent);
+      check('a host that keeps the pane in view has the refresh choice in its status line, auto by default, with a lit lamp ['+options.join(' · ')+']',same(options,['auto=refresh: auto','60=refresh: 1 min','300=refresh: 5 min','900=refresh: 15 min','off=refresh: off'])&&
+        f.q('.tk-follow').value==='auto'&&f.q('.tk-live').dataset.on==='true'&&/checks the ledger every minute, and every 20 s once a build is due/.test(f.q('.tk-follow').title)&&/A build lands about every 15\.5 min/.test(f.q('.tk-follow').title)&&
+        f.q('.tk-status').lastElementChild===f.q('.tk-refresh')&&f.reads()===1&&f.overviews()===1&&f.checks()===0);
+      check('the status line says the ledger\'s edge, its age, when the next build is due and when the view was read ['+f.status()+']',
+        new RegExp('^Ledger through .* · 4 min old · next build due ≈ '+opcTokensCore.fmtClock(T0+3*H+960,{date:false})+' · .* · in the window · 30 s buckets · read in 0\\.03 s · read '+opcTokensCore.fmtClock(NOW,{date:false,seconds:true})+'$').test(f.status()));
+      check('a host that does not ask for it has no refresh choice, no lamp and no timer: the desktop-wide and phone-wide panes above were never armed',!d.q('.tk-follow')&&!d.q('.tk-live')&&d.api.follow.timer===null&&d.api.follow.checks===0&&!p.q('.tk-follow')&&p.api.follow.timer===null);
+      // ---- auto: a light check every minute between builds, and the view is not read again while the build is the same
+      const table=f.q('.tk-table'),canvas=f.q('canvas[data-chart="timeline-main"]'),picker=f.q('.tk-picker'),pickBox=f.q('.tk-follow');
+      await f.go(700);
+      check('auto, between builds: one small check a minute and nothing else ['+f.checks()+' checks in 700 s]',f.checks()===11&&f.reads()===1&&f.overviews()===1&&same(f.asked[f.asked.length-1],opcTokensCore.PROBE));
+      check('a check that finds the same build repaints nothing but the status line, which says so and does not call it new ['+f.status().slice(-70)+']',f.q('.tk-table')===table&&f.q('.tk-picker')===picker&&f.q('.tk-follow')===pickBox&&
+        new RegExp(' · '+opcTokensCore.ageText(T0+3*H,NOW+690)+' · next build due ≈ .* · checked '+opcTokensCore.fmtClock(NOW+660,{date:false,seconds:true})+': no newer build$').test(f.status())&&!/new build/.test(f.status())&&
+        !f.q('.tk-status').classList.contains('tk-fresh')&&f.q('.tk-status').dataset.state==='ok'&&f.api.slots.main.answer.asOf===T0+3*H);
+      await f.go(31);
+      check('the next check after that is the moment the build is due (its end plus the measured pace, and ten seconds)',f.checks()===13&&f.api.follow.checked===NOW+730&&f.api.follow.next===NOW+750);
+      // ---- a new build lands: the next check finds it and the view is read again, as it was
+      const stateBefore=JSON.stringify(f.api.state);
+      await f.go(14);f.build=BUILD(1);await f.go(6);
+      check('once a build is due the checks come every 20 s, and the one that finds a new build reads the view and the overview strip again: the same request ['+f.status().slice(-60)+']',
+        f.checks()===14&&f.reads()===2&&f.overviews()===2&&same(f.lastRead(),d.asked[0])&&f.api.slots.main.answer.asOf===T0+3*H+930&&JSON.stringify(f.api.state)===stateBefore);
+      check('the new build is said, the ledger\'s edge flashes once, and the next build is due a pace later',new RegExp(' · read '+opcTokensCore.fmtClock(NOW+750,{date:false,seconds:true})+': a new build$').test(f.status())&&
+        f.q('.tk-status').classList.contains('tk-fresh')&&!!f.q('.tk-look.tk-new')&&f.q('.tk-table')!==table&&f.q('canvas[data-chart="timeline-main"]')===canvas&&f.q('.tk-follow')===pickBox&&
+        new RegExp('next build due ≈ '+opcTokensCore.fmtClock(T0+3*H+30+1860,{date:false})).test(f.status())&&getComputedStyle(f.q('.tk-asof')).animationName==='tk-fresh');
+      await f.go(60);
+      check('a minute on it is an ordinary reading again: checked, no newer build, no flash',/: no newer build$/.test(f.status())&&!f.q('.tk-status').classList.contains('tk-fresh')&&f.checks()===15&&f.reads()===2);
+      // ---- one read in flight at a time; a failed check keeps the answer and says so
+      f.hold=true;await f.go(60);const heldAt=f.asked.length;await f.go(900);
+      check('while a check is unanswered nothing else is asked, however long it takes',f.held.length===1&&f.asked.length===heldAt&&f.checks()===16);
+      f.q('.tk-refresh').click();await settle();f.build=BUILD(2);f.held[0].resolve();await settle();
+      check('a check that finds a new build while a read is in flight starts no second read',f.held.length===2&&f.asked.length===heldAt+1&&f.reads()===3);
+      f.hold=false;f.held[1].resolve();await settle();
+      check('that read brings the new build itself',f.api.slots.main.answer.asOf===T0+3*H+1860&&/: a new build$/.test(f.status())&&f.reads()===3&&f.overviews()===3);
+      f.fail='cannot read the usage ledger: database is locked';await f.go(60);
+      check('a check that fails keeps the last good answer with its own as-of and says so ['+f.status().slice(-150)+']',/⚠ The ledger could not be checked at \d\d:\d\d:\d\d: cannot read the usage ledger: database is locked\. Still showing the reading from /.test(f.status())&&
+        f.q('.tk-status').dataset.state==='error'&&f.text('[data-card="trips"] .tk-cvalue')==='23'&&f.api.slots.main.answer.asOf===T0+3*H+1860&&f.reads()===3);
+      const failedAt=f.checks();await f.go(59);const waited=f.checks()===failedAt;f.fail=null;await f.go(2);
+      check('it is tried again a minute later, not sooner, and a check that answers clears the warning',waited&&f.checks()===failedAt+1&&f.q('.tk-status').dataset.state==='ok'&&!/⚠/.test(f.status()));
+      // ---- the interval is Dan's choice, remembered with the pane's other choices
+      f.choose('300');const at300=f.checks();await f.go(900);
+      check('every 5 min: a check each five minutes, the choice kept in the pane\'s own store ['+(f.checks()-at300)+' checks in 15 min]',f.checks()-at300===3&&JSON.parse(f.store.get('opc_tokens_v1')).refresh==='300'&&f.api.state.refresh==='300'&&
+        /^Refresh: every 5 min\./.test(f.q('.tk-follow').title)&&f.q('.tk-live').dataset.on==='true');
+      {const again=document.createElement('div');document.body.append(again);const g=follower(again,opcTokens,{store:f.store});await settle();
+        check('the choice survives a reload: a pane mounted on the same store follows every 5 min',g.q('.tk-follow').value==='300'&&g.api.state.refresh==='300');g.timers.clear();again.remove();}
+      f.choose('off');const atOff=f.asked.length;await f.go(1800);
+      check('off: nothing is asked, the lamp is out, and the status line still keeps the ledger\'s age and says a newer build was due ['+f.status().slice(0,90)+']',f.asked.length===atOff&&f.q('.tk-live').dataset.on==='false'&&
+        /^Refresh: off\./.test(f.q('.tk-follow').title)&&/ · \d+ min old · a newer build was due at \d\d:\d\d: ↻/.test(f.status())&&!!f.q('.tk-due.tk-warn'));
+      // ---- on show: read again at once when the last check is over five minutes old, not when it is fresher
+      const node=f.q('.tk-table'),beforeAgain=f.reads();f.q('.tk-refresh').click();await settle();const shownAt=f.reads();
+      check('↻ on the same build reads once and says no newer build; the view is not repainted',shownAt===beforeAgain+1&&/ · read \d\d:\d\d:\d\d: no newer build$/.test(f.status())&&f.q('.tk-table')===node);
+      await f.go(240);f.api.shown();await settle();const fresh=f.reads()===shownAt;
+      await f.go(61);f.api.shown();await settle();
+      check('shown with a reading 4 min old: nothing is read; shown with one over 5 min old: read at once, once',fresh&&f.reads()===shownAt+1&&/: no newer build$/.test(f.status())&&f.q('.tk-table')===node);
+      await f.go(120);await turn('hidden');const hiddenAt=f.asked.length;await f.go(3600);
+      check('the tab away: no timer is left and nothing is asked for an hour',f.timers.size===0&&f.asked.length===hiddenAt);
+      await turn('visible');
+      check('the tab back with a reading over 5 min old: read at once, once',f.asked.length===hiddenAt+1&&f.reads()===shownAt+2&&f.timers.size===1);
+      await f.go(200);await turn('hidden');await turn('visible');
+      check('the tab away and back within five minutes: nothing is read',f.reads()===shownAt+2&&f.asked.length===hiddenAt+1);
+      f.choose('auto');await f.go(1);await turn('hidden');const awayAt=f.asked.length;f.build=BUILD(3);await f.go(3600);const quiet=f.asked.length===awayAt;await turn('visible');
+      check('auto with the tab away: no check for an hour; back, the view is read at once and the new build shown',quiet&&f.reads()===shownAt+3&&f.api.slots.main.answer.asOf===T0+3*H+2790&&/: a new build$/.test(f.status())&&f.q('.tk-live').dataset.on==='true');
+      // ---- the windows: a preset moves with the ledger, today with the clock, a fixed window stays
+      const r0=f.reads();f.api.setWindow(T0+H,T0+2*H);await settle();f.build=BUILD(4);await f.go(1000);const fixed=f.lastRead(),fixedReads=f.reads()-r0;
+      f.q('[data-preset="today"]').click();await settle();const day=f.lastRead(),dayAt=f.now;f.build=BUILD(5);await f.go(1000);const later=f.lastRead();
+      check('on a new build a fixed window is read again as it is; Today is read again up to the new now, from the same midnight ['+Math.round(later.to-day.to)+' s later]',fixedReads===2&&fixed.from===T0+H&&fixed.to===T0+2*H&&fixed.last===undefined&&
+        f.api.state.preset==='today'&&day.to===dayAt&&later.to>day.to+30&&later.to<=f.now&&later.from===day.from&&f.reads()-r0===4&&f.api.slots.main.answer.asOf===BUILD(5).asOf);
+      f.q('[data-preset="24h"]').click();await settle();f.timers.clear();box.remove();
+      // ---- the band off: a frame that is not displayed asks nothing; the view Dan left survives a re-read, scroll and all
+      const band=document.createElement('iframe');band.title='A band-sized page';band.style.cssText='display:block;border:0;width:900px;height:320px';document.body.append(band);
+      await new Promise(r=>{band.onload=r;band.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
+      const bw=band.contentWindow,bd=bw.document,b=follower(bd.getElementById('tokens'),bw.opcTokens,{initial:{dim:'kind',dim2:'program',programs:'all'}});await settle();
+      const page=bd.scrollingElement;page.scrollTop=420;const scroller=b.q('.tk-scroll');scroller.style.maxWidth='300px';scroller.scrollLeft=90;
+      b.q('.tk-picker > summary').click();await sleep(10);const search=b.q('.tk-search');search.focus({preventScroll:true});search.value='fix';search.dispatchEvent(new bw.Event('input',{bubbles:true}));search.setSelectionRange(1,2);page.scrollTop=420;
+      const left=b.q('.tk-scroll').scrollLeft,viewBefore=JSON.stringify(b.api.state);
+      b.build=BUILD(1);await b.go(760);
+      check('a re-read on a new build keeps the view as it was left: the scroll ['+page.scrollTop+' px], the table\'s sideways scroll ['+b.q('.tk-scroll').scrollLeft+' px], the search box with its caret, the split and the pivot',
+        b.reads()===2&&b.api.slots.main.answer.asOf===BUILD(1).asOf&&page.scrollTop===420&&left>0&&b.q('.tk-scroll').scrollLeft===left&&bd.activeElement===b.q('.tk-search')&&b.q('.tk-search').value==='fix'&&
+        b.q('.tk-search').selectionStart===1&&b.q('.tk-search').selectionEnd===2&&b.q('.tk-picker').open&&JSON.stringify(b.api.state)===viewBefore&&same(b.lastRead().groupBy,['kind','program'])&&!!b.q('.tk-pivot')&&!!b.q('.tk-key'));
+      band.style.display='none';await settle();const offAt=b.asked.length;b.build=BUILD(2);await b.go(3600);
+      check('the band turned off: its page lays nothing out, so it asks nothing and keeps no timer ['+b.host.getClientRects().length+' boxes]',b.host.getClientRects().length===0&&b.asked.length===offAt&&b.timers.size===0);
+      await turn('hidden');await turn('visible');
+      check('the tab back while the band is off: still nothing is asked',b.asked.length===offAt&&b.timers.size===0);
+      band.style.display='block';b.api.shown();await settle();
+      check('the band turned on again after more than five minutes: read at once, the new build shown, and following again',b.reads()===3&&b.api.slots.main.answer.asOf===BUILD(2).asOf&&b.timers.size===1&&b.q('.tk-live').dataset.on==='true');
+      b.timers.clear();band.remove();
+      // ---- a host that does not follow (the phone's sheet): the same on-show rule, and never a timer or a check
+      const sheetHost=document.createElement('div');sheetHost.style.width='390px';document.body.append(sheetHost);const s=follower(sheetHost,opcTokens,{live:false});await settle();
+      await s.go(3600);const idle=s.asked.length===2&&s.armed===0;s.api.shown();await settle();
+      check('a pane that does not follow asks nothing by itself in an hour and arms no timer; shown again after five minutes it reads once',idle&&s.reads()===2&&s.armed===0&&s.checks()===0&&!s.q('.tk-follow')&&/: no newer build$/.test(s.status()));
+      await s.go(3600);
+      check('past the due moment it says a newer build was due and that ↻ reads it',/a newer build was due at \d\d:\d\d: ↻/.test((s.api.paint(),s.status())));
+      sheetHost.remove();delete document.visibilityState;
+    }
     // ================================================================ the desktop page: Tokens docked at the bottom
     // The actual index.html, style.css and app.js in a 1400 × 1000 frame, as claude-mode.html loads them: transport and
     // storage inert (the store outlives a reload of the frame), the Tokens frame given its src but never navigated.
@@ -219,7 +337,7 @@
       check('📊 Tokens docks a band across the whole bottom, under every pane, at 40% of the window; the header and its toggles stay on top ['+Math.round(b0.height)+' px band · '+Math.round(p0.height)+' px panes]',
         visible(band())&&near(b0.height,inner*.4)&&near(b0.bottom,990)&&near(b0.left,12)&&near(b0.width,1376)&&near(p0.width,1376)&&p0.bottom<=R(bar()).top+1&&R(bar()).bottom<=b0.top+1&&
         head.top>=0&&head.bottom<=p0.top&&visible(el('pane-toggles'))&&btn().getAttribute('aria-pressed')==='true'&&dock.store.get('pane_tokens_pane_v1')==='shown'&&dd.body.classList.contains('tokens-docked'));
-      check('the band holds the Tokens page in its frame, loaded on this first showing and asked to read; it is a region, never a dialog',same(dock.srcs,['/tokens.html?embedded=1'])&&dock.shown===1&&
+      check('the band holds the Tokens page in its frame, loaded on this first showing as a page that follows the ledger (live=1) and told it is shown; it is a region, never a dialog',same(dock.srcs,['/tokens.html?embedded=1&live=1'])&&dock.shown===1&&
         band().getAttribute('role')==='region'&&!band().hasAttribute('aria-modal')&&!band().querySelector('button')&&near(R(el('tokens-frame')).bottom,b0.bottom)&&H(el('tokens-frame'))>b0.height-40&&
         bar().getAttribute('role')==='separator'&&bar().getAttribute('aria-orientation')==='horizontal'&&w.getComputedStyle(bar()).cursor==='row-resize'&&band().querySelector('.pane-title').textContent==='Tokens'&&visible(band().querySelector('.pane-title')));
       check('nothing above is cut or doubled: the page does not scroll, the panes\' area does not scroll, the sessions frame and both columns end where that area ends',noPageScroll()&&
@@ -261,7 +379,7 @@
       // a reload keeps it on, at its height
       await load();
       check('after a reload the band is on again at the same height, its page loaded again, the button pressed ['+Math.round(H(band()))+' px]',visible(band())&&near(H(band()),kept)&&btn().getAttribute('aria-pressed')==='true'&&
-        dock.store.get('pane_tokens_split_v1')===keptSaved&&same(dock.srcs,['/tokens.html?embedded=1','/tokens.html?embedded=1'])&&near(R(band()).bottom,990)&&noPageScroll());
+        dock.store.get('pane_tokens_split_v1')===keptSaved&&same(dock.srcs,['/tokens.html?embedded=1&live=1','/tokens.html?embedded=1&live=1'])&&near(R(band()).bottom,990)&&noPageScroll());
       // OpenCode mode: the same band
       w.fixture.api.setBackend('opencode');await sleep(40);
       check('in OpenCode mode the band is docked at the bottom too, the header above, the page not scrolling ['+Math.round(H(band()))+' px]',visible(band())&&near(R(band()).bottom,990)&&H(band())>=120&&near(R(band()).width,1376)&&
@@ -277,7 +395,7 @@
       check('turned off, the band and its bar go and the panes have the full height back; its page stays loaded',!visible(band())&&!visible(bar())&&band().hidden&&btn().getAttribute('aria-pressed')==='false'&&near(R(panes()).bottom,990)&&
         near(H(panes()),full.height,1)&&dock.store.get('pane_tokens_pane_v1')==='hidden'&&!dd.body.classList.contains('tokens-docked')&&w.getComputedStyle(el('claude-sessions-frame')).minHeight==='600px'&&dock.srcs.length===2&&noPageScroll());
       btn().click();await sleep(30);const again=visible(band())&&near(H(band()),kept)&&dock.srcs.length===2&&dock.shown===3;btn().click();await sleep(30);
-      check('on again it is the same page at the same height, asked to read again, never loaded twice in one page',again&&!visible(band()));
+      check('on again it is the same page at the same height, told it is shown again (it reads if its last check is over five minutes old), never loaded twice in one page',again&&!visible(band()));
       await load();
       check('off survives a reload: no band, and the Tokens page is not loaded until it is asked for',band().hidden&&btn().getAttribute('aria-pressed')==='false'&&dock.srcs.length===2&&near(R(panes()).bottom,990));
       check('the desktop page ran without an error and asked for nothing live',w.fixture.errors.length===0&&dock.requests.every(u=>u.startsWith('/')));
@@ -302,6 +420,12 @@
     const sheetCss=await text('../static/tokens-open.css');
     check('the sheet\'s stylesheet still lays it over the whole page',/#tokens-sheet \{ position: fixed; inset: 0;/.test(sheetCss)&&!/^\s*#tokens-dock/m.test(sheetCss));
     check('the page itself loads the core, the component and mounts it',/src="\/tokens-core\.js"/.test(page)&&/src="\/tokens\.js"/.test(page)&&/opcTokens\.mount/.test(page)&&/get\('view'\)/.test(page)&&/href="\/tokens\.css"/.test(page));
+    // The page's own script, run as it is written against three addresses: who follows the ledger.
+    const inline=page.match(/<script>\s*('use strict';[\s\S]*?)<\/script>/)[1],visit=search=>{let got=null;const root={dataset:{}};
+      new Function('location','document','opcTokens','globalThis',inline)({search},{documentElement:root,getElementById:()=>({hidden:false})},{mount:(host,options)=>(got=options,{})},{});return {live:got.live,embedded:root.dataset.embedded==='true',initial:got.initial};};
+    const own=visit(''),inBand=visit('?embedded=1&live=1'),inSheet=visit('?embedded=1'),viaLink=visit('?view='+encodeURIComponent('{"preset":"7d"}'));
+    check('the page follows the ledger in a tab of its own and in the desktop\'s band (live=1); /m\'s sheet does not, and the desktop asks for it',own.live===true&&!own.embedded&&inBand.live===true&&inBand.embedded&&inSheet.live===false&&inSheet.embedded&&
+      viaLink.live===true&&viaLink.initial.preset==='7d'&&/'\/tokens\.html\?embedded=1&live=1'/.test(await text('../static/app.js'))&&/'\/tokens\.html\?embedded=1'\)/.test(await text('../static/tokens-open.js')));
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);

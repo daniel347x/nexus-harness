@@ -109,6 +109,65 @@ const opcTokensCore = (() => {
     return {from: window_.from - back, to: window_.to - back};
   }
 
+  // ---- following the ledger
+  // A host that keeps the pane in view (the desktop's band, the page in a tab of its own) checks the ledger by itself while
+  // it shows, as often as the refresh choice says. A check is the smallest question the route answers (PROBE: the newest
+  // minute, by subscription): every answer carries the ledger's frontier (asOf, builtAt) and the pace of its builds, and the
+  // route keeps an answer until the next build, so a check costs it a few milliseconds and the page about 10 KB. The view is
+  // read again only when a check finds another build than the one on screen: between builds nothing newer exists to show.
+  const REFRESH = [['auto', 'auto'], ['60', '1 min'], ['300', '5 min'], ['900', '15 min'], ['off', 'off']];
+  const PROBE = {schemaVersion: SCHEMA, last: 60, bucket: 'auto', mode: 'window', programs: 'all', groupBy: ['family'], measure: 'tokens', top: 1};
+  const ON_SHOW = 300;     // shown again: the view is read at once when its last check is older than this (seconds)
+  const RETRY = 60;        // after a check or read that failed, the next one waits this long
+  // auto: every minute, and around the moment a build is due (a little after it, then every 20 s for five minutes).
+  const AUTO = {every: 60, due: 20, grace: 10, window: 300};
+  const refreshChoice = value => (REFRESH.some(r => r[0] === String(value)) ? String(value) : 'auto');
+  // Seconds from one build's end to the next: the route's measure of its newest builds (buildSeconds), else the timer's
+  // nominal period (buildMinutes); null when the answer names neither.
+  const pace = answer => (finite(answer?.buildSeconds) && answer.buildSeconds > 0 ? answer.buildSeconds
+    : finite(answer?.buildMinutes) && answer.buildMinutes > 0 ? answer.buildMinutes * 60 : null);
+  // The moment the next build should be complete: the last one's end plus the pace; null when no build is recorded.
+  const dueAt = answer => (finite(answer?.builtAt) && pace(answer) ? answer.builtAt + pace(answer) : null);
+  const fmtPace = seconds => (finite(seconds) ? Math.round(seconds / 6) / 10 + ' min' : '—');
+  // The moment of the next check for a refresh choice, or null (off, or nothing read yet). `checked`: when the view was last
+  // known to be current (read, or checked and found on the same build); `tried`: the last attempt, which may have failed;
+  // `due`: dueAt of the answer on screen. All in epoch seconds.
+  function nextCheck(choice, {checked, tried, due}) {
+    choice = refreshChoice(choice);
+    if (choice === 'off' || !finite(checked)) return null;
+    let at = checked + (choice === 'auto' ? AUTO.every : Number(choice));
+    if (choice === 'auto' && finite(due)) {
+      const ready = due + AUTO.grace;
+      if (checked < ready) at = Math.min(at, ready);                         // the moment the next build should be there
+      else if (checked - ready < AUTO.window) at = checked + AUTO.due;       // due and not here yet
+    }
+    return finite(tried) && tried > checked ? Math.max(at, tried + RETRY) : at;
+  }
+  // What the status line says of the ledger itself: its edge and age, then when the next build is due. Past that moment it
+  // says a newer build was due, and, where nothing follows the ledger, that ↻ reads it. [[class, text], …]
+  function ledgerWords(answer, now, following) {
+    const out = [['tk-asof', 'Ledger through ' + fmtClock(answer.asOf) + ' · ' + ageText(answer.asOf, now)]], due = dueAt(answer);
+    if (due !== null && finite(now)) out.push(now - due < 60 ? ['tk-dim tk-due', ' · next build due ≈ ' + fmtClock(due, {date: false})]
+      : ['tk-warn tk-due', ' · a newer build was due at ' + fmtClock(due, {date: false}) + (following ? '' : ': ↻')]);
+    return out;
+  }
+  // What the last look at the ledger found. note = {at, read (the view was read; else the ledger was only checked), news
+  // (true: another build than the one shown; false: the same build, so nothing new; null: a first reading, or another view)}.
+  function lookWords(note) {
+    const at = fmtClock(note.at, {date: false, seconds: true});
+    return note.news ? ['tk-new tk-look', ' · read ' + at + ': a new build']
+      : ['tk-dim tk-look', ' · ' + (note.read ? 'read ' : 'checked ') + at + (note.news === false ? ': no newer build' : '')];
+  }
+  // The refresh control's own explanation (its hover text), with the ledger's pace where the answer gives it.
+  function refreshTitle(choice, answer) {
+    choice = refreshChoice(choice);
+    const p = pace(answer), builds = p ? ' A build lands about every ' + fmtPace(p) + '; nothing newer exists in between.' : '';
+    if (choice === 'off') return 'Refresh: off. The view is read when you press ↻, and when it is shown again after more than ' + fmtDuration(ON_SHOW) + '.' + builds;
+    return 'Refresh: ' + (choice === 'auto' ? 'auto. While this pane shows, it checks the ledger every minute, and every ' + AUTO.due + ' s once a build is due,'
+      : 'every ' + REFRESH.find(r => r[0] === choice)[1] + '. While this pane shows, it checks the ledger that often,')
+      + ' and reads the view again when a new build has landed.' + builds;
+  }
+
   // ---- measures
   const tokensOf = (row, noCache) => (noCache ? row.tokensNoCache : row.tokens);
   function rowValue(row, measure, noCache, family) {
@@ -281,7 +340,8 @@ const opcTokensCore = (() => {
 
   return {SCHEMA, BUCKETS, DIMENSIONS, LINE_DIMENSIONS, NEXT, PRESETS, PALETTE, TAG_COLORS, CLASS_COLORS, CLASSES, KIND_COLORS,
     familyName, fmtTokens, fmtInt, fmtUsd, fmtPoints, fmtShare, fmtDuration, fmtBucket, fmtClock, fmtZulu, ageText, resolvePreset,
-    buildRequest, compareWindow, rowValue, fmtMeasure, measureName, seriesValues, stack, colorOf, colorMap, CODE_LIMIT, columnCodes,
+    buildRequest, compareWindow, REFRESH, PROBE, ON_SHOW, RETRY, AUTO, refreshChoice, pace, dueAt, fmtPace, nextCheck, ledgerWords,
+    lookWords, refreshTitle, rowValue, fmtMeasure, measureName, seriesValues, stack, colorOf, colorMap, CODE_LIMIT, columnCodes,
     niceTicks, timeTicks,
     selectionText, modeText, caption, honesty, csvTimeline, csvBreakdown, fileStem};
 })();

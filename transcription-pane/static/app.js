@@ -915,14 +915,14 @@ function usageToggle(flip = false) {
 //   id=opc-pane@tokensDock,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The header's 📊 Tokens button: shows or hides the Tokens band docked across the bottom under every pane (index.html #tokens-dock with its bar #tokens-divider; style.css body.tokens-docked), in either mode. Hidden unless its own key says shown and remembered in this browser, as View's toggle is; its height is the bar's (columnDivider, axis y). The /tokens page loads in its frame on the first showing and is kept; a showing asks it to read again if its answer is older than a ledger build. Not one of paneToggles' panes: it remounts nothing, tells the sessions frame nothing and takes no focus or key.,
+//   comment=The header's 📊 Tokens button: shows or hides the Tokens band docked across the bottom under every pane (index.html #tokens-dock with its bar #tokens-divider; style.css body.tokens-docked), in either mode. Hidden unless its own key says shown and remembered in this browser, as View's toggle is; its height is the bar's (columnDivider, axis y). The /tokens page loads in its frame on the first showing (live: it follows the ledger by itself while the band shows, as its own refresh choice says, and asks nothing while the band is off or the tab is away) and is kept; a showing tells it so, and it reads again at once if its last check is over five minutes old. Not one of paneToggles' panes: it remounts nothing, tells the sessions frame nothing and takes no focus or key.,
 // ]
 function tokensDock(flip = false) {
   const button = $('tokens-open'), dock = $('tokens-dock'), divider = $('tokens-divider'), frame = $('tokens-frame');
   if (!button || !dock || !frame) return;
   let on = ls.get(K.tokensPane, 'hidden') === 'shown';
   if (flip) { on = !on; try { ls.set(K.tokensPane, on ? 'shown' : 'hidden'); } catch (_) { /* display preference only */ } }
-  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/tokens.html?embedded=1');
+  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/tokens.html?embedded=1&live=1');
   dock.hidden = !on; if (divider) divider.hidden = !on;
   document.body?.classList?.toggle('tokens-docked', on);
   button.setAttribute?.('aria-pressed', String(on));

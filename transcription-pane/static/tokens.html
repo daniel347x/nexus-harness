@@ -9,7 +9,7 @@
 <body>
   <!-- 📊 Tokens (tokens.js mounts it; tokens-core.js holds its words and arithmetic): the usage ledger read-only through
        POST /api/tokens. A page of its own (/tokens); the desktop docks it as a band under its panes (📊 Tokens), /m shows it
-       in a sheet from its Context view. -->
+       in a sheet from its Context view. In a tab of its own and in the band it follows the ledger while it shows. -->
   <header id="tk-top">
     <h1>📊 Tokens <span class="tk-dim">where they go</span></h1>
     <a id="tk-own" href="/tokens" target="_blank" rel="noopener" title="Open this pane in a tab of its own">↗ own tab</a>
@@ -20,12 +20,16 @@
   <script>
     'use strict';
     // ?embedded=1: the host (the desktop's band, /m's sheet) already shows the title.
-    if (new URLSearchParams(location.search).get('embedded') === '1') document.documentElement.dataset.embedded = 'true';
+    const embedded = new URLSearchParams(location.search).get('embedded') === '1';
+    if (embedded) document.documentElement.dataset.embedded = 'true';
     else document.getElementById('tk-own').hidden = true;
+    // Following the ledger while the page shows (the refresh choice in its status line): in a tab of its own, and where the
+    // host keeps it in view and says so (?live=1: the desktop's band). /m's sheet is opened for a look and reads on demand.
+    const live = !embedded || new URLSearchParams(location.search).get('live') === '1';
     // ?view={…}: a link may carry the pane's choices (window preset or from/to, programs, split, filters, measure, mode).
     let initial = null;
     try { initial = JSON.parse(new URLSearchParams(location.search).get('view') || 'null'); } catch (_) { /* an unreadable link opens the remembered view */ }
-    globalThis.opcTokensView = opcTokens.mount(document.getElementById('tokens'), {initial});
+    globalThis.opcTokensView = opcTokens.mount(document.getElementById('tokens'), {initial, live});
   </script>
 </body>
 </html>

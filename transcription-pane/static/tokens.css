@@ -35,8 +35,19 @@ html[data-embedded="true"] #tk-top h1 { display: none; }
 .tk-badge.tk-full { color: #ffb454; border-color: #5a4423; }
 .tk-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tk-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; min-height: 24px; font-size: 12px; }
+.tk-words { display: contents; }
 .tk-asof { color: var(--ink); }
 .tk-refresh { margin-left: 6px; }
+/* Following the ledger (tokens.js arm, check): the lamp is lit while the pane checks by itself, the list beside it is the
+   refresh choice, and the ledger's edge flashes once when a new build has just been read. */
+.tk-new { color: #9fd0ff; font-weight: 600; }
+.tk-live { flex: none; width: 8px; height: 8px; margin-left: 8px; border-radius: 50%; border: 1px solid var(--dim); box-sizing: border-box; }
+.tk-live[data-on="true"] { border-color: #7bd88f; background: #7bd88f; animation: tk-live 2.4s ease-in-out infinite; }
+.tk-follow { padding: 1px 4px; font-size: 12px; }
+.tk-status.tk-fresh .tk-asof { animation: tk-fresh 2.6s ease-out 1; border-radius: 4px; }
+@keyframes tk-live { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@keyframes tk-fresh { from { background: rgba(90, 169, 255, .6); color: #fff; } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .tk-live[data-on="true"], .tk-status.tk-fresh .tk-asof { animation: none; } }
 .tk-totals { display: flex; flex-wrap: wrap; gap: 6px; }
 .tk-card { flex: 0 1 auto; min-width: 11ch; padding: 5px 9px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; border-top: 2px solid var(--tk-mark, var(--line)); }
 .tk-clabel { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }

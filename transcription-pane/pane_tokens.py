@@ -18,7 +18,10 @@ Lines, kinds and components are the ledger's stored labels (usage_db_lines, rule
 other rules, still answers by program and by kind (kind_of, computed) and says the lines are unavailable.
 
 One worker thread does every read, one at a time, off the request thread. An answer is kept by (the newest completed
-build's `until`, the normalized request); identical requests in flight share one read. No poller, no store, no write.
+build's `until`, the normalized request); identical requests in flight share one read. No poller here, no store, no
+write: a page that follows the ledger (static/tokens.js, while it shows) asks its smallest question again, which is a
+kept answer until the next build, and every answer carries the frontier (`asOf`, `builtAt`) and the builds' measured
+pace (`buildSeconds`), so the page knows when the next one is due.
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+import statistics
 import threading
 import time
 
@@ -44,6 +48,7 @@ LONG_TRIP = 900              # a round trip over 15 minutes is flagged, never sm
 MIN_SPAN, MAX_SPAN = 60.0, 3 * 366 * 86400.0
 KEPT_ANSWERS = 64
 NAMES_SECONDS = 3600.0       # a program title read from the boom's index is kept this long
+PACE_BUILDS = 9              # the newest completed builds whose gaps give the ledger's measured pace
 ZONE = 'America/New_York'    # the hour-of-day dimension and the six-hour and day buckets' grid
 SEP = '\x1f'
 MISSING, OTHER = 'missing', 'other'
@@ -683,6 +688,19 @@ def _frontier(conn):
     return newest, 'newest round trip (no completed build recorded)', None, newest
 
 
+def _pace(conn):
+    """Seconds from one build's end to the next, measured: the median gap between the newest PACE_BUILDS completions.
+    None with fewer than three (nothing to measure). What the ledger did, not what its timer is set to: a page that
+    follows the ledger expects the next build this long after the last one."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone():
+        return None
+    ends = sorted(row[0] for row in conn.execute(
+        'SELECT completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL ORDER BY until DESC LIMIT ?',
+        (PACE_BUILDS,)))
+    gaps = [later - earlier for earlier, later in zip(ends, ends[1:]) if later > earlier]
+    return round(statistics.median(gaps), 1) if len(gaps) >= 2 else None
+
+
 def _base(conn, lib, directory, f, t):
     """The whole window whatever is selected: its totals by family (the CLI's window_total) and its programs."""
     spend, programs = collections.defaultdict(lib.usage.Spend), {}
@@ -755,7 +773,7 @@ def _merge(target, acc):
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). Reads only.,
+#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Reads only.,
 # ]
 def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     """The answer for one normalized request (plan) on one read-only connection; `cache` carries what a build keeps."""
@@ -893,6 +911,7 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     answer = {
         'schemaVersion': SCHEMA, 'status': 'ok',
         'asOf': asof, 'asOfSource': source, 'builtAt': built, 'newestRoundTrip': newest, 'buildMinutes': 15,
+        'buildSeconds': _pace(conn),
         'rules': directory.rules, 'linesAvailable': directory.lines_ok, 'linesNote': directory.lines_note,
         'unavailable': unavailable, 'zone': ZONE,
         'window': {'from': f, 'to': t, 'fromIso': _iso(f), 'toIso': _iso(t), 'mode': plan_['mode'],
@@ -1067,7 +1086,7 @@ class _Job:
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/tokens's owner: one worker thread reads the usage ledger read-only (mode=ro, one BEGIN per answer; the path from usage_db_quota.default_db, OC_USAGE_DB honoured), never in a request thread. Answers are kept by (newest completed build's until, normalized request) and reused until a new build lands or refresh asks; identical requests in flight share one read; a gone page stops waiting. 200 the answer plus servedAt and cacheHit; 502 a plain error (the page keeps its last good answer); 400 a bad body. No poller, no store, no write, no provider read.,
+#   comment=POST /api/tokens's owner: one worker thread reads the usage ledger read-only (mode=ro, one BEGIN per answer; the path from usage_db_quota.default_db, OC_USAGE_DB honoured), never in a request thread. Answers are kept by (newest completed build's until, normalized request) and reused until a new build lands or refresh asks; identical requests in flight share one read; a gone page stops waiting. 200 the answer plus servedAt and cacheHit; 502 a plain error (the page keeps its last good answer); 400 a bad body. No poller here (a shown page checks by asking its small kept question again), no store, no write, no provider read.,
 # ]
 class PaneTokens:
     def __init__(self, *, path=None, clock=time.time, start=None, lib=None):

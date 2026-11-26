@@ -4,17 +4,19 @@
 // One host-neutral component, as Boom is: a host hands it an element and, when it wants, a transport, a clock and a download
 // callback; it owns its own choices (kept in localStorage), its last good answers and its canvases, nothing else. The page
 // static/tokens.html mounts it; the desktop docks that page as a band under its panes (📊 Tokens; app.js tokensDock) and /m
-// opens it in a sheet from its Context view.
+// opens it in a sheet from its Context view. In a host that keeps it in view (options.live: the band, the page in a tab of
+// its own) it follows the ledger while it shows: a light check as often as the refresh choice says, and the view read again
+// when a new build has landed. Hidden (the band off, the tab away), it asks nothing.
 // Every chart is drawn on a canvas from the answer's own numbers, and a snapshot's PNG is made from those very canvases, so
 // the picture is the numbers. What the data cannot say (unplaced, unknown, no row, program-wide, several, unpriced, "in
 // output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
 const opcTokens = (() => {
   const C = globalThis.opcTokensCore;
-  const STORE = 'opc_tokens_v1', STALE_SECONDS = 16 * 60, OVERVIEW = {last: 90 * 86400, bucket: 21600};
+  const STORE = 'opc_tokens_v1', OVERVIEW = {last: 90 * 86400, bucket: 21600};
   const INK = '#c9d4e3', DIM = '#8794a8', GRID = '#273041', BG = '#11151c';
   const FONT = '12px system-ui, -apple-system, "Segoe UI", sans-serif';
   const DEFAULTS = {preset: '24h', custom: null, mode: 'window', bucket: 'auto', programs: 'all', dim: 'program', dim2: '', filters: {},
-    measure: 'tokens', family: 'claude', noCache: false, hist: false, histBy: 'kind', compare: '', inFlight: false, about: false};
+    measure: 'tokens', family: 'claude', noCache: false, hist: false, histBy: 'kind', compare: '', inFlight: false, about: false, refresh: 'auto'};
 
   function errorText(reply) {
     if (!reply || !reply.status) return 'the pane server did not answer' + (reply?.error ? ' (' + reply.error + ')' : '');
@@ -48,20 +50,26 @@ const opcTokens = (() => {
   //   id=opc-pane@tokensMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download and storage. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline with its bucket's top contributors, the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). A late answer never replaces a newer one and a failed read keeps the last good answer with its own as-of. Returns {state, slots, load, set, drill, snapshot, picture, files, element}.,
+  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline with its bucket's top contributors, the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, element}.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
     const clock = typeof options.clock === 'function' ? options.clock : () => Date.now() / 1000;
     const transport = options.transport || fetchTransport(win);
+    const live = !!options.live;      // this host keeps the pane in view: it follows the ledger while it shows
+    const timers = options.timers || {set: (work, ms) => win.setTimeout(work, ms), clear: id => win.clearTimeout(id)};
     const storage = options.storage === undefined ? (() => { try { return win.localStorage; } catch (_) { return null; } })() : options.storage;
     const state = {...DEFAULTS};
     try { Object.assign(state, JSON.parse(storage?.getItem(STORE) || '{}')); } catch (_) { /* unreadable choices: the defaults */ }
     if (options.initial && typeof options.initial === 'object') Object.assign(state, options.initial);   // a link's own view (tokens.html?view=…)
     if (typeof state.filters !== 'object' || !state.filters) state.filters = {};
+    state.refresh = C.refreshChoice(state.refresh);
     const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0},
       over: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
     const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0};
+    // Following the ledger. checked: when the view was last known to be current (read, or checked and found on the same
+    // build); tried: the last attempt, which may have failed; note: what the last look found; next: the next check's moment.
+    const follow = {timer: null, busy: false, checked: 0, tried: 0, next: null, note: null, error: null, checks: 0};
     let seq = 0;
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
     const button = (cls, text, act, title) => { const b = el('button', cls, text); b.type = 'button'; if (title) b.title = title; b.addEventListener('click', act); return b; };
@@ -80,30 +88,40 @@ const opcTokens = (() => {
       if (state.preset === 'custom' && state.custom) return {from: state.custom.from, to: state.custom.to};
       return C.resolvePreset(state.preset, now(), marks());
     }
-    async function ask(name, body) {
-      const slot = slots[name], mine = ++seq;
-      slot.latest = mine; slot.pending++; paintStatus();
+    // `again`: the view is being read again as it is (↻, a showing, the follower), not changed. The same question as the
+    // one on screen answered from the same build is the same answer, so nothing is repainted but the status line, which
+    // says that no newer build was found.
+    async function ask(name, body, again = false) {
+      const slot = slots[name], mine = ++seq, main = name === 'main', asked = JSON.stringify(body);
+      slot.latest = mine; slot.pending++; if (main) follow.tried = now(); paintStatus();
       let reply;
       try { reply = await transport(body); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
       slot.pending--;
       const data = reply?.data, good = reply?.status === 200 && data?.schemaVersion === C.SCHEMA && data.status === 'ok' && Array.isArray(data.series);
+      let same = false;
       if (mine === slot.latest) {              // a late answer never replaces a newer request's
         if (good) {
-          slot.answer = data; slot.error = null; slot.applied = mine; slot.at = clock();
+          const before = slot.answer;
+          same = again && !!before && asked === slot.asked && data.asOf === before.asOf;
+          slot.answer = data; slot.asked = asked; slot.error = null; slot.applied = mine; slot.at = clock();
           if (typeof data.servedAt === 'number') ui.offset = data.servedAt / 1000 - clock();
+          if (main) { follow.checked = follow.tried = now(); follow.error = null; follow.note = {at: follow.checked, read: true, news: before ? (data.asOf !== before.asOf ? true : again ? false : null) : null}; }
         } else slot.error = errorText(reply);  // the last good answer stays, with its own as-of
       }
-      paint();
+      if (same) paintStatus(); else if (name === 'over') { paintOver(); paintStatus(); } else paint();
+      if (main) arm();
       return good;
     }
-    async function load() {
-      const good = await ask('main', C.buildRequest(state, windowOf()));
-      // The overview strip: the last 90 days in six-hour bars, read once per ledger build.
-      if (good && slots.over.answer?.asOf !== slots.main.answer.asOf && !slots.over.pending) ask('over', {schemaVersion: C.SCHEMA, last: OVERVIEW.last, bucket: OVERVIEW.bucket, mode: 'window', programs: 'all', groupBy: ['family'], measure: 'tokens', top: 12});
+    // why: 'view' (the choices changed, or the first reading), or the same view read again: 'manual' (↻), 'show' (shown
+    // again after five minutes), 'auto' (the follower found another build).
+    async function load(why = 'view') {
+      const again = why !== 'view', good = await ask('main', C.buildRequest(state, windowOf()), again);
       if (good && state.compare && slots.main.answer) {
         const w = C.compareWindow(slots.main.answer.window, state.compare);
-        await ask('other', C.buildRequest({...state, lines: false, hist: false}, w, {bucket: slots.main.answer.bucket.seconds}));
-      } else if (!state.compare) { slots.other.answer = null; slots.other.error = null; paint(); }
+        await ask('other', C.buildRequest({...state, lines: false, hist: false}, w, {bucket: slots.main.answer.bucket.seconds}), again);
+      } else if (!state.compare && (slots.other.answer || slots.other.error)) { slots.other.answer = null; slots.other.error = null; paint(); }
+      // The overview strip: the last 90 days in six-hour bars, read once per ledger build, after the rest (one read in flight).
+      if (good && slots.over.answer?.asOf !== slots.main.answer.asOf && !slots.over.pending) ask('over', {schemaVersion: C.SCHEMA, last: OVERVIEW.last, bucket: OVERVIEW.bucket, mode: 'window', programs: 'all', groupBy: ['family'], measure: 'tokens', top: 12});
       return good;
     }
     function set(changes, reload = true) {
@@ -288,20 +306,46 @@ const opcTokens = (() => {
         button('tk-chip', '⤓ JSON', () => files_('json'), 'The request and the whole answer'));
       box.append(files);
     }
+    // The status line: the ledger's edge and age and when its next build is due, the window, what the last look found, any
+    // failure (the last good answer stays), then the refresh choice (a live host) and ↻. Its controls are made once, so a
+    // repaint never closes an open list; its words are replaced only when they change.
     function paintStatus() {
-      const s = slots.main, a = s.answer, box = root.status; box.textContent = '';
-      box.dataset.state = s.pending ? 'loading' : s.error ? 'error' : a ? 'ok' : 'empty';
+      const s = slots.main, a = s.answer, box = root.status, t = now();
+      if (!ui.status) {
+        const words = el('span', 'tk-words'), parts = {words, said: ''};
+        box.append(words);
+        if (live) {
+          parts.lamp = el('span', 'tk-live'); parts.lamp.setAttribute('aria-hidden', 'true');
+          parts.pick = el('select', 'tk-select tk-follow'); parts.pick.setAttribute('aria-label', 'Refresh: how often this pane checks the ledger for a new build');
+          for (const [id, label] of C.REFRESH) { const o = el('option', null, 'refresh: ' + label); o.value = id; parts.pick.append(o); }
+          parts.pick.addEventListener('change', () => { state.refresh = C.refreshChoice(parts.pick.value); save(); paintStatus(); arm(); });
+          box.append(parts.lamp, parts.pick);
+        }
+        parts.again = button('tk-chip tk-refresh', '↻', () => load('manual'));
+        box.append(parts.again); ui.status = parts;
+      }
+      const parts = ui.status, on = following() && state.refresh !== 'off', said = [];
+      box.dataset.state = s.pending ? 'loading' : s.error || follow.error ? 'error' : a ? 'ok' : 'empty';
       if (a) {
-        const age = now() - a.asOf, w = a.window;
-        box.append(el('span', 'tk-asof', 'Ledger through ' + C.fmtClock(a.asOf) + ' · ' + C.ageText(a.asOf, now())),
-          el('span', 'tk-dim', ' · ' + C.fmtClock(w.from) + ' → ' + C.fmtClock(w.to) + ' · ' + C.modeText(w.mode) + ' · ' + C.fmtBucket(a.bucket.seconds) + ' buckets'
-            + (a.cacheHit ? ' · kept answer' : a.readSeconds !== undefined ? ' · read in ' + a.readSeconds + ' s' : '')));
-        if (age > STALE_SECONDS) box.append(el('span', 'tk-warn', ' · a newer build is due: ↻'));
-      } else if (!s.error) box.append(el('span', 'tk-dim', 'Reading the usage ledger…'));
-      if (s.pending) box.append(el('span', 'tk-busy', ' reading…'));
-      if (s.error) box.append(el('span', 'tk-error', a ? ' ⚠ No new reading: ' + s.error + '. Still showing the one from ' + C.fmtClock(a.asOf) + '.' : ' ⚠ ' + s.error));
-      if (slots.other.error && state.compare) box.append(el('span', 'tk-error', ' ⚠ The compared window could not be read: ' + slots.other.error));
-      box.append(button('tk-chip tk-refresh', '↻', () => load(), 'Read again: a new build of the ledger lands every 15 minutes'));
+        const w = a.window;
+        said.push(...C.ledgerWords(a, t, on), ['tk-dim', ' · ' + C.fmtClock(w.from) + ' → ' + C.fmtClock(w.to) + ' · ' + C.modeText(w.mode) + ' · ' + C.fmtBucket(a.bucket.seconds) + ' buckets'
+          + (a.cacheHit ? ' · kept answer' : a.readSeconds !== undefined ? ' · read in ' + a.readSeconds + ' s' : '')]);
+        if (follow.note) said.push(C.lookWords(follow.note));
+      } else if (!s.error) said.push(['tk-dim', 'Reading the usage ledger…']);
+      if (s.pending) said.push(['tk-busy', ' reading…']);
+      if (s.error) said.push(['tk-error', a ? ' ⚠ No new reading: ' + s.error + '. Still showing the one from ' + C.fmtClock(a.asOf) + '.' : ' ⚠ ' + s.error]);
+      else if (follow.error) said.push(['tk-error', ' ⚠ The ledger could not be checked at ' + C.fmtClock(follow.error.at, {date: false, seconds: true}) + ': ' + follow.error.text
+        + (a ? '. Still showing the reading from ' + C.fmtClock(a.asOf) + '.' : '')]);
+      if (slots.other.error && state.compare) said.push(['tk-error', ' ⚠ The compared window could not be read: ' + slots.other.error]);
+      const text = JSON.stringify(said);
+      if (text !== parts.said) { parts.said = text; parts.words.textContent = ''; for (const [cls, words] of said) parts.words.append(el('span', cls, words)); }
+      box.classList.toggle('tk-fresh', !!follow.note?.news && t - follow.note.at < 8);      // a new build just read: the edge flashes once
+      parts.again.title = 'Read again now' + (C.pace(a) ? ': a new build of the ledger lands about every ' + C.fmtPace(C.pace(a)) : '');
+      if (parts.pick) {
+        if (parts.pick.value !== state.refresh) parts.pick.value = state.refresh;
+        parts.lamp.dataset.on = String(on);
+        parts.lamp.title = parts.pick.title = C.refreshTitle(state.refresh, a) + (on && follow.next !== null ? ' Next check ≈ ' + C.fmtClock(follow.next, {date: false, seconds: true}) + '.' : '');
+      }
     }
 
     // ---- totals
@@ -761,18 +805,83 @@ const opcTokens = (() => {
       return new Promise(resolve => made.sheet.toBlob(blob => { if (blob) download(made.name, blob); resolve(blob ? {...made, blob} : null); }, 'image/png'));
     }
 
+    // A repaint rebuilds most of the pane, and a layout forced half-way would clamp the scroll to a page that is for a
+    // moment shorter. So what the reader had is put back: the page's scroll, each table's sideways scroll, the program list's,
+    // the search box's focus and caret, and the folds that were open.
+    function holdPlace() {
+      const page = doc.scrollingElement || doc.documentElement, at = [page.scrollLeft, page.scrollTop];
+      const inner = sel => [...host.querySelectorAll(sel)].map(n => [n.scrollLeft, n.scrollTop]), boxes = '.tk-scroll, .tk-plist', scrolls = inner(boxes);
+      const search = doc.activeElement?.classList?.contains('tk-search') ? [doc.activeElement.selectionStart, doc.activeElement.selectionEnd] : null;
+      ui.basisOpen = host.querySelector('.tk-basis')?.open ?? ui.basisOpen;
+      return () => {
+        [...host.querySelectorAll(boxes)].forEach((n, i) => { if (scrolls[i]) { n.scrollLeft = scrolls[i][0]; n.scrollTop = scrolls[i][1]; } });
+        const basis = host.querySelector('.tk-basis'); if (basis && ui.basisOpen) basis.open = true;
+        const box = search && host.querySelector('.tk-search');
+        if (box) { box.focus({preventScroll: true}); try { box.setSelectionRange(search[0], search[1]); } catch (_) { /* a caret is a convenience */ } }
+        if (page.scrollLeft !== at[0] || page.scrollTop !== at[1]) page.scrollTo(at[0], at[1]);
+      };
+    }
     function paint() {
+      const back = holdPlace();
       paintBar(); paintOver(); paintSel(); paintCtl(); paintStatus(); paintTotals(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); paintAbout();
       host.dataset.ready = slots.main.answer ? 'true' : 'false';
+      back();
     }
     let resizeTimer = 0;
     const onResize = () => { win.clearTimeout(resizeTimer); resizeTimer = win.setTimeout(() => { if (slots.main.answer) { paintOver(); paintTimeline(); paintBreakdown(); paintLines(); paintHist(); } }, 120); };
     win.addEventListener('resize', onResize);
-    // Read again when the page is looked at again and its answer is older than a build: on demand, never a poller.
-    const onShow = () => { if (doc.visibilityState !== 'hidden' && slots.main.answer && !slots.main.pending && now() - slots.main.answer.asOf > STALE_SECONDS && clock() - slots.main.at > 60) load(); };
+
+    // ---- following the ledger while the pane shows (a live host), and reading again when it is shown again (any host)
+    const displayed = () => host.getClientRects().length > 0;      // a band or sheet turned off lays nothing of this page out
+    const onScreen = () => doc.visibilityState !== 'hidden' && displayed();
+    function following() { return live && onScreen(); }
+    const busy = () => follow.busy || Object.values(slots).some(slot => slot.pending > 0);
+    // One timer, armed again after every beat, read and check; none while hidden. It wakes at the next check's moment, and at
+    // least every 30 s so the ages on the status line stay true.
+    function arm() {
+      if (follow.timer !== null) { timers.clear(follow.timer); follow.timer = null; }
+      if (!following()) return;
+      const a = slots.main.answer;
+      follow.next = a ? C.nextCheck(state.refresh, {checked: follow.checked, tried: follow.tried, due: C.dueAt(a)}) : state.refresh === 'off' ? null : follow.tried + C.RETRY;
+      const wait = follow.next === null ? 30 : Math.min(30, follow.next - now());
+      follow.timer = timers.set(beat, 1000 * Math.max(busy() ? 5 : 1, wait));
+    }
+    function beat() {
+      follow.timer = null;
+      if (!following()) return;
+      if (follow.next !== null && now() >= follow.next && !busy()) return slots.main.answer ? check() : load('auto');      // each arms the timer again
+      paintStatus(); arm();
+    }
+    // The light check: is the ledger's newest build still the one on screen? Another build: the view is read again. The
+    // same: nothing is repainted but the status line.
+    async function check() {
+      follow.busy = true; follow.tried = now(); follow.checks++;
+      let reply;
+      try { reply = await transport(C.PROBE); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
+      follow.busy = false;
+      const data = reply?.data, a = slots.main.answer, good = reply?.status === 200 && data?.schemaVersion === C.SCHEMA && data.status === 'ok' && typeof data.asOf === 'number';
+      if (!good) follow.error = {at: now(), text: errorText(reply)};          // the answer on screen stays, with its own as-of
+      else {
+        if (typeof data.servedAt === 'number') ui.offset = data.servedAt / 1000 - clock();
+        follow.error = null;
+        if (a && data.asOf === a.asOf) { follow.checked = follow.tried = now(); follow.note = {at: follow.checked, read: false, news: false}; }
+        else {
+          follow.tried = follow.checked;                                       // not a failure: the view is simply behind
+          if (a && !busy() && following()) return load('auto');                // hidden or reading meanwhile: the next beat or showing does it
+        }
+      }
+      paintStatus(); arm();
+    }
+    // Shown again (the tab is back, or the host turned the band or sheet on): the view is read at once when its last check is
+    // over five minutes old, or when it has no reading at all; a fresher one stands, and a live host goes on following from
+    // where it was. Hidden: the timer goes, so nothing is asked.
+    function onShow() {
+      if (onScreen() && !busy() && (!slots.main.answer || now() - follow.checked > C.ON_SHOW)) return load('show');
+      arm(); if (onScreen()) paintStatus();
+    }
     doc.addEventListener('visibilitychange', onShow);
     paint();
-    const api = {state, slots, ui, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, element: host};
+    const api = {state, slots, ui, follow, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, check, element: host};
     if (options.autoload !== false) load();
     return api;
   }
