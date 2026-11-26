@@ -5638,6 +5638,13 @@
       for(const row of rows)if(rowView(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
       return arrived;
     }
+    // Registration write phase (U25 P2): after every DOM write of a patch, put each current changed row's end
+    // sentinel last, so the page's one geometry step sees final layout and trackRows only reads. A tracker without
+    // attach (the desktop fallback in seen()) keeps trackRows' single call.
+    function attachRows(rows) {
+      const tracker=seen();if(typeof tracker.attach!=='function')return;
+      for(const row of rows)if(rowView(row.key)===row)tracker.attach(row.node);
+    }
     // @beacon[
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
@@ -6616,6 +6623,7 @@
       for(const key of tail){const row=mount(key);host.append(row.node);touched.push(row);}
       classify();if(phase==='rows')renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=tail.length;
+      attachRows(above);attachRows(touched);  // write phase done: sentinels last before the one geometry step; trackRows then only reads
       if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor,navIntent);
       trackRows(above,false);
       const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
