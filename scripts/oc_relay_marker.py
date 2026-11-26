@@ -60,14 +60,15 @@ def reply_kind(stream: dict) -> str:
 #   id=oc-relay@relay_marker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shows one passive marker for the newest ended reply with no later stream; a positively open step with settled tools uses two minutes from reply/tool settlement even after provider return, with legacy thresholds otherwise unchanged.,
+#   comment=Shows one passive marker for the newest ended reply with no later stream; settled open steps use a two-minute settlement threshold while the displayed reply age stays tied to the relay ending.,
 # ]
 def relay_marker(payload, session: str, *, at_ms: float | None = None) -> str | None:
     """One short marker, or None when the facts say nothing.
 
     Nothing while a model call is streaming or in backoff, nothing once the native step ends, and
     nothing before the reply-kind threshold. Positive completed-reply/open-step evidence with settled
-    tools uses two minutes from the later reply/provider return/tool settlement, even after Streamed."""
+    tools uses two minutes from the later reply/provider return/tool settlement, even after Streamed.
+    The displayed reply age still measures time since the relay ending."""
     rows = _streams(payload, session)
     if any(s.get("relay_end_at_ms") is None and (s.get("retry") or {}).get("phase") != "retried" for s in rows):
         return None
@@ -83,7 +84,7 @@ def relay_marker(payload, session: str, *, at_ms: float | None = None) -> str | 
         if age < TEXT_REPLY_S * 1000:
             return None
         what = "tool-call reply" if reply_kind(newest) == "tool call" else "final reply"
-        return f"⚠ {what} reached proxy {ago(age)} ago, turn still open"
+        return f"⚠ {what} reached proxy {ago(age + since - newest['relay_end_at_ms'])} ago, turn still open"
     age = (now_ms(payload) if at_ms is None else at_ms) - newest["relay_end_at_ms"]
     phase = newest.get("relay_phase")
     if phase not in (None, "normal_end"):

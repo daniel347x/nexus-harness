@@ -230,4 +230,5 @@ def test_marker_uses_settlement_clock_not_old_tool_reply_age(tmp_path):
          "created": clock[0], "observed_at_ms": clock[0], "provider_call_id": "call_stall"}], append=True)
     consume(store)
     assert relay_marker(store.snapshot(), "ses_test", at_ms=clock[0] + 2_999) is None
-    assert relay_marker(store.snapshot(), "ses_test", at_ms=clock[0] + 120_000) is not None
+    assert relay_marker(store.snapshot(), "ses_test", at_ms=clock[0] + 120_000) == \
+        "⚠ tool-call reply reached proxy 22m ago, turn still open"
