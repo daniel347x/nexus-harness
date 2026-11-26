@@ -448,22 +448,22 @@
     check('shapes: the DeepSeek shape binds by itself whenever any implementer leg runs on DeepSeek, however chosen, from its template; its guardrails in order (zero-decision contract, GPT acceptance tests first, an author fork for every leg\'s prompt, a reading before every DeepSeek leg, the landing checks, a check after a doubted piece, the Sol step-up, a split blind-first audit always), and what it leaves out',
       has(ssec('ps-deepseek').lead.join(' '),/\[ap:64LSA4\]/,/It binds by itself, whenever any implementer leg runs on \[\[DeepSeek\]\]/,/however it came to be chosen/,/Nobody has to name it/)&&
       entriesOf(ssec('ps-deepseek')).map(e=>e.id).join(' ')==='ps-d-prepass ps-d-contract ps-d-tests ps-d-author ps-d-reading ps-d-leg ps-d-landing ps-d-check ps-d-stepup ps-d-audit ps-d-remed'&&
-      has(sent('ps-d-contract'),/implementer: deepseek/,/PROMPT AUTHOR \[ap:IULRU4\] §0/)&&has(sent('ps-d-tests'),/GPT-6\.2 Sol · max/,/`test_authors`/,/IMPL\.acceptance_tests/)&&
+      has(sent('ps-d-contract'),/implementer: deepseek/,/PROMPT AUTHOR \[ap:IULRU4\] §0/)&&has(sent('ps-d-tests'),/GPT-6\.1 Sol · max/,/`test_authors`/,/IMPL\.acceptance_tests/)&&
       has(sent('ps-d-reading'),/Never skipped as too narrow/,/never a third/,/The one exception: a session resumed to fix one named check/)&&
-      has(sent('ps-d-stepup'),/`quick-sol62-high`/,/CAST \[ap:DDXU5A\] \*Fallbacks\*/,/never goes back to DeepSeek/)&&
+      has(sent('ps-d-stepup'),/`quick-sol61-high`/,/CAST \[ap:DDXU5A\] \*Fallbacks\*/,/never goes back to DeepSeek/)&&
       has(sent('ps-d-audit'),/even when the Brief names no audit/,/Only by your explicit word in the Brief/,/FINDINGS AUDITOR \[ap:0D68PV\]/,/ADJUDICATOR \[ap:7NE7MN\]/)&&
       has(JSON.stringify(ssec('ps-deepseek').cards),/On no implementer ladder: the allocator never picks it/,/both put its legs outside a relay under this template's guardrails/)&&
       has(sent('ps-d-leg'),/Bound by/,/CAST \*Fallbacks\* and the seat ladders' `implementers` note both say so/)&&
       (ssec('ps-deepseek').items.find(i=>i.list)||{list:[]}).list.map(x=>x[0]).join('|')==='The relay script|The pre-screen|One standing prompt|A series\' rhythm');
-    check('shapes: the relay series as its own pages say: the series author a fork of the pre-pass on series_authors, the GPT test author, one reading a series on the first step-down agent, the interim step-down list from quick-ds41go-flash and the GPT-only step-up list from quick-sol62-xhigh, never a fallback to the step-down list; the relay a script holding no seat; the pre-screen; the split series audit',
+    check('shapes: the relay series as its own pages say: the series author a fork of the pre-pass on series_authors, the GPT test author, one reading a series on the first step-down agent, the interim step-down list from quick-ds41go-flash and the GPT-only step-up list from quick-sol61-xhigh, never a fallback to the step-down list; the relay a script holding no seat; the pre-screen; the split series audit',
       has(sent('ps-r-author'),/`series_authors`/,/Forks from/,/two families/)&&has(sent('ps-r-reader'),/first step-down agent/,/`quick-grok47sub-high`/)&&
       has(sent('ps-r-down'),/`quick-ds41go-flash`/,/`quick-glm53sub-flash-max`/,/no `step_down` row yet/,/LEG IN A SERIES \[ap:J2F2IV\]/)&&
-      has(sent('ps-r-up'),/`quick-sol62-xhigh`/,/`quick-sol61-max`/,/Never a fallback to the step-down list/,/no `step_up` row yet/,/`quick-sol62-high`/)&&
+      has(sent('ps-r-up'),/`quick-sol61-xhigh`/,/`quick-sol61-max`/,/Never a fallback to the step-down list/,/no `step_up` row yet/,/`quick-sol61-high`/)&&
       has(sent('ps-r-relay'),/No model/,/`scripts\/oc_relay\.py`/)&&has(sent('ps-r-prescreen'),/Evidence, never a verdict/,/`build_prescreen`/)&&
-      has(sent('ps-r-finder'),/blind worktree/,/GPT-6\.2 Sol · max/)&&has(sent('ps-r-adj'),/Claude Opus 5\.5 · max/,/no series is left out of every audit/));
+      has(sent('ps-r-finder'),/blind worktree/,/GPT-6\.1 Sol · max/)&&has(sent('ps-r-adj'),/Claude Opus 5\.5 · max/,/no series is left out of every audit/));
     check('shapes: the full program as installed (a pre-pass and its forks, the spec author by judgment, frontier implementers, an audit only when allowed, its prompts from a clean pre-pass); the rows an option in both shapes; without pre-passes, the older shape and what is left of it; where each seat is set, by page and code, the two step-ups each from its own page',
       has(ssec('ps-full').lead.join(' '),/\[ap:CDRDBM\]/,/An audit runs only when you allowed one/)&&has(sent('ps-f-author'),/Forks from/,/Never for a DeepSeek leg/)&&
-      has(sent('ps-f-audit'),/\[\[clean pre-pass\]\]/,/None unless you allowed one/)&&has(sent('ps-f-impl'),/GPT-6\.2 Sol · max/,/On no implementer ladder/)&&
+      has(sent('ps-f-audit'),/\[\[clean pre-pass\]\]/,/None unless you allowed one/)&&has(sent('ps-f-impl'),/GPT-6\.1 Sol · max/,/On no implementer ladder/)&&
       /\[\[RTM\]\]/.test(sent('ps-f-spec'))&&/\[\[RTM\]\]/.test(sent('ps-r-author'))&&/\[\[RTM\]\]/.test(JSON.stringify(ssec('ps-deepseek')))&&
       has(ssec('ps-heavy').lead.join(' '),/full lead seat started from scratch/,/heavy path/,/Never for a DeepSeek leg/)&&(ssec('ps-heavy').items.find(i=>i.table)||{table:{rows:[]}}).table.rows.length===3&&
       has(JSON.stringify(ssec('ps-where')),/SEAT LADDERS \[ap:UM3CSW\]/,/CAST \[ap:DDXU5A\]/,/`scripts\/oc_relay\.py`/,/`scripts\/oc_seat\.py`/,/Two shapes, two step-ups/));
@@ -1012,7 +1012,7 @@
         !!(run.compareDocumentPosition(q('.opc-help-cols',pageOf('ps-relay')))&4);})());
     const sup=entry('ps-r-up');q('summary',sup).click();await sleep(10);
     check('desktop: a shapes entry opens with its fine print folded, a link in it to the other shape\'s step-up; a colour to each of its categories',
-      sup.open&&/quick-sol62-xhigh/.test(q('summary',sup).textContent)&&!q('.opc-help-fine',sup).open&&!!q('.opc-help-fine .opc-help-go[data-go="ps-deepseek"][data-entry="ps-d-stepup"]',sup)&&
+      sup.open&&/quick-sol61-xhigh/.test(q('summary',sup).textContent)&&!q('.opc-help-fine',sup).open&&!!q('.opc-help-fine .opc-help-go[data-go="ps-deepseek"][data-entry="ps-d-stepup"]',sup)&&
       new Set(['ps-r-prepass','ps-r-down','ps-r-finder','ps-r-conductor','ps-r-relay'].map(colour)).size===5&&colour('ps-r-prepass')===colour('ps-f-prepass'));
     q('.opc-help-fine',sup).open=true;q('.opc-help-fine .opc-help-go',sup).click();await sleep(10);
     check('desktop: that link opens the DeepSeek section at its step-up entry, open and brought up, its row of the table marked; nothing in the shapes tab is left as a raw asterisk or a raw link; the page never widens',
