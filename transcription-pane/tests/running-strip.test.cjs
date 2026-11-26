@@ -26,7 +26,7 @@ class Node {
   getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
 }
 
-function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false} = {}) {
+function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, now = 0} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -41,7 +41,7 @@ function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'co
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, reveals: [], opens: [], timers: new Map(), id: 0, now: 0};
+  const state = {snapshot, reveals: [], opens: [], timers: new Map(), id: 0, now};
   const sidebar = {running: () => { if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
     openRunning: key => { state.opens.push(key); return opened(key); }};
   const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
@@ -263,7 +263,7 @@ test('progressParts tells a percentage from a sentence by how the line starts; a
 
 test('a program\'s progress sits at the right end of its line: a bar and the number for a percentage, the words for a sentence, no cell without progress', () => {
   const at = Math.floor(Date.now() / 1000) - 2405;
-  const f = fixture({snapshot: live([program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · follow-up 3 (Leg 8): the App rows', at, by: 'Conductor -001'}}),
+  const f = fixture({now: Date.now(), snapshot: live([program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · follow-up 3 (Leg 8): the App rows', at, by: 'Conductor -001'}}),
     program('p:QUIK01', 'quick', 'Quick one', {progress: {text: 'two lines: the parser ~60%', at, by: 'Conductor -002'}}), SNAP.items[2]])});
   const pct = cell(f.list.children[0]);
   assert.equal(pct.hidden, false);
@@ -280,11 +280,14 @@ test('a program\'s progress sits at the right end of its line: a bar and the num
   const none = cell(f.list.children[2]);
   assert.equal(none.hidden, true); assert.deepEqual(none.children, []);
   assert.doesNotMatch(f.list.children[2].getAttribute('aria-label'), /progress/);
+  const row = f.list.children[0]; f.advance(60000);
+  assert.equal(f.list.children[0], row, 'the minute age update keeps the row');
+  assert.equal(cell(row).children.find(c => c.className === 'rs-progress-age').textContent, '· 41m');
 });
 
 test('the hover carries the progress line whole, with its writer and age; a new estimate repaints the same row', () => {
   const at = Math.floor(Date.now() / 1000) - 7205, base = program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · the App rows', at, by: 'Conductor -001'}});
-  const f = fixture({snapshot: live([base])}), row = f.list.children[0];
+  const f = fixture({now: Date.now(), snapshot: live([base])}), row = f.list.children[0];
   row.onpointerenter(); f.fire();
   const line = f.card.children.find(c => c.className === 'rs-card-progress');
   assert.equal(f.card.children[1].className, 'rs-card-kind'); assert.equal(f.card.children[2], line, 'right after the kind line');
@@ -293,7 +296,7 @@ test('the hover carries the progress line whole, with its writer and age; a new 
   assert.equal(f.list.children[0], row, 'the same row node');
   assert.equal(cell(row).children.find(c => c.className === 'rs-progress-pct').textContent, '~55%');
   assert.equal(f.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · ~55% · the App rows · Conductor -001, 2h ago', 'an open hover follows it');
-  const fresh = fixture({snapshot: live([{...base, progress: {text: '35%', at: Math.floor(Date.now() / 1000), by: 'Conductor -001'}}])});
+  const fresh = fixture({now: Date.now(), snapshot: live([{...base, progress: {text: '35%', at: Math.floor(Date.now() / 1000), by: 'Conductor -001'}}])});
   fresh.list.children[0].onpointerenter(); fresh.fire();
   assert.equal(fresh.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · 35% · Conductor -001, just now');
 });
