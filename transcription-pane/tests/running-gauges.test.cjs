@@ -342,5 +342,8 @@ test('the pointer on a gauge shows its numbers in the row\'s own hover card; off
   stranger.onpointerleave();
   row.onclick(); assert.deepEqual(h.opens, ['p:FULLAA'], 'the gauge is part of the line: a click opens the entry');
   h.snapshot = {schemaVersion: 1, source: 'live', items: [ITEMS[1]]}; await h.tick();
+  assert.equal(h.list.children[0], row); assert.equal(row.firstChild, gauge);
+  assert.equal(h.gauges.model('p:FULLAA').item.name, 'Full one', 'a held line keeps its gauge model and last data');
+  await h.tick(30);
   assert.equal(h.gauges.model('p:FULLAA'), null, 'a line gone takes its gauge with it'); assert.equal(h.list.children.length, 1);
 });
