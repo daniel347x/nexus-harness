@@ -130,12 +130,14 @@ row empties it at once; both compare-and-clear the call on the pane server (its 
 revision), so the pane empties in every tab and a newer click is never cleared. A call held from
 elsewhere (CodeNomad, another tab) clears on a switch when it is OpenCode and its session is not
 the one showing, and a Claude one only against an OpenCode or History conversation. A pane-server
-restart keeps the last snapshot, labelled, until the next click. Above the edit area only the backend, the session
-badge (on the backend row: role and name only, two points smaller, its status text only while
-not plain "Ready", UUID/source on hover), model/thinking pill, Manager model/thinking/Apply and
-the context line stay visible, in smaller type; the OpenCode session dropdown is hidden; receipts,
-status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behind one
-**▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
+restart keeps the last snapshot, labelled, until the next click. Above the edit area (2026-11-26) one
+**details** expander, closed by default and remembered, shows two lines: the selected Manager's model and thinking
+and whether they are applied (its status line's words; a green edge when applied, amber while pending or unverified),
+then **Send →** the conversation Send goes to. Open, it holds the backend, the session badge (role and name only,
+its status text only while not plain "Ready", UUID/source on hover), the model/thinking pill, Manager
+model/thinking/Apply with Re-check settings, and the context line, in smaller type; the OpenCode session dropdown is
+hidden. The draft chips stay above the box, outside it; Refine without conversation context is in ⚙ Refine settings.
+There are no receipts or status lines over the box (the Status history keeps the messages). **＋ New Manager** sits at the top of the
 conversation view's session list in its normal header (round 6), and as a small ＋ at the right of
 the conversation's top row. The only Interrupt is the
 one in ⋯ under the box. The context **view** dialog opens scrolled to the newest context; Escape
@@ -1932,7 +1934,7 @@ subsequent turns of this Manager only, with caller-allocated durable control IDs
 `get_settings.applied` readback. Requested/replied is not applied. Pending or positively mismatched
 settings block host Send. **Settings the host cannot verify** (`settings_unverified`: a readback that names
 no usable model/effort, nothing naming a different one) leave Send open: the badge reads **⚠ settings
-unverified** (orange, the host's disclosure on hover), the observation line and the conversation banner say
+unverified** (orange, the host's disclosure on hover), the conversation banner says
 so, and a Send's status line adds the warning; Re-check settings verifies. Effective values and the
 correlated control receipt are shown.
 The model/thinking badge says **applied** only when `controls_effective` and
@@ -2275,8 +2277,9 @@ the counts by kind; remembered in this browser). Under it, one small text line p
 programs** (orange), then **quick programs** (yellow), then freestanding **quick workers** and **fork workers** (blue) and
 **forklifts** (violet). Managers are never listed, nor Other rows. **Running** is Programs' own *Running now*: at least one
 session busy or waiting (a background wait on a worker or a shell, an OpenCode Conductor's own shell included), in it or
-under it; an item that goes idle drops off. The right of each line says *busy*, *waiting* or the counts. More than about
-fifteen lines scroll inside the section.
+under it; an item that goes idle drops off. The right of each line says *busy*, *waiting* or the counts. The section has a
+height of its own (2026-11-26, Manager-Session-331): a draggable bar under it sets it (remembered), the lines scroll inside
+it, and the strip emptying, refilling or hiding never moves the box below; folded, it is its header line and the bar goes.
 
 - **Hover** a line for its Programs entry: the name, its handle, kind, Manager Session and session count, first and last
   turn, then each active session with its role and what it waits on.
@@ -2288,8 +2291,9 @@ fifteen lines scroll inside the section.
   only; it hides itself on the legacy OpenCode surface, before the list answers, and says *paused* while Programs shows 📦
   History. No phone or iPad version.
 
-Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`). Activation: a
-page reload. Checks: `tests/running-strip.test.cjs`, and the `Running strip:` cases in `tests/claude-live-sessions.test.cjs`.
+Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`), the bar `columnDivider`
+(`app.js`). Activation: a page reload. Checks: `tests/running-strip.test.cjs`, the `Running strip:` cases in
+`tests/claude-live-sessions.test.cjs`, and the Running section's checks in the `claude-manager` suite.
 
 ### Claude accounts: new-work default and separate full restart
 
@@ -2481,7 +2485,7 @@ persists (today when unset). **Speakers** (in the popover, open by itself while 
 a checkbox (active in this thread) and a dropdown of known names with **＋ Add new…**; × deletes a known name.
 Settings are browser-local under the widget's key names (`teams_message_speakers`, `teams_message_active_speakers`,
 `teams_message_date`, `teams_message_last_speaker_index`, `teams_message_known_speakers`), per origin (the phone
-over Tailscale keeps its own), and are not part of ⚙ Import settings. Refine's default system prompt keeps these
+over Tailscale keeps its own). Refine's default system prompt keeps these
 blocks verbatim; a saved system-prompt override needs **Restore default** (or the same rule) to get it.
 
 `static/teams-break.js` / `teams-break.css` are self-contained: they attach to any `data-teams-break` box and
@@ -2705,8 +2709,8 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
 directly; it began as a verbatim copy of the widget's prompts), Anthropic / OpenRouter / DeepInfra, thinking
-levels, retry, cancel and +30 s. Settings use the **same localStorage key names** as the widget, so they import
-1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind). The shared
+levels, retry, cancel and +30 s. Settings keep the widget's localStorage key names; there is no settings import
+(removed 2026-11-26, Manager-Session-331). The shared
 provider/request engine is `static/refine-core.js` (`opcRefineCore`); `index.html` loads it after the defaults
 and before the PC page adapter, `app.js`, and other pages can load defaults + core without the PC page.
 
@@ -2743,8 +2747,7 @@ genuinely requires: strongly erring toward pure formatting, never a change of su
 agent format something is not one; every other request stays text to clean, and the directive stays in the cleaned text.
 The final fence, the transcription and chat-history preambles, NOTE MODE and REPLY MODE name the same two exceptions.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
-**Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
-then counts as an override of the pane's default.
+**Restore default** picks up the new text.
 
 **Spoken filler (section 2):** the short **Dan's removable spoken tics** list permits incidental clause-leading
 "I mean", filler "like", only clearly empty intensifier "just", incidental, parenthetical "I know" that
@@ -5705,24 +5708,8 @@ Browser/profile/origin-local storage is not a server backup; quota
 failure prevents an unjournaled Send but keeps its full visible text. Refine can still run if
 its original backup fails, with the original retained on the page and a visible note.
 
-**Bring your existing PC Refine key, model and prompts with one paste:**
-
-1. On the **PC pane tab where your working Refine settings live**, open **⚙ → Import settings**
-   and copy its one-line export snippet. Open that same tab's DevTools Console (F12 → Console),
-   paste/run the snippet, and copy the resulting JSON (the snippet copies it to the clipboard).
-   Alternatively run this equivalent in that PC pane Console:
-
-    ```js
-    copy(JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>opcRefineResolver.isImportable(k)).map(k=>[k,localStorage.getItem(k)]))))
-    ```
-
-2. Transfer that JSON privately to your phone: **it contains your API key**. In `/m`, unfold
-    **Refine setup → Import settings JSON**, paste once and leave the field. It imports/persists
-    provider, API keys, model/model lists, thinking, the cost counter and prompt overrides; the
-    deprecated protected-terms list is no longer used and is quietly ignored; `pane_*` entries are
-    ignored. It never rewrites an override you did not import. No confirmation is needed.
-3. Or enter the provider, key and model directly in the same disclosure; fields
-    save when changed. With no saved choice the default is Anthropic `claude-opus-5-5`, medium
+**Refine's key and model on the phone:** enter the provider, key and model in **Refine setup**; fields
+    save when changed (there is no settings import, since 2026-11-26). With no saved choice the default is Anthropic `claude-opus-5-5`, medium
     thinking, model-default output allowance — the same shared default as the desktop. A rejected key can be replaced there without
     clearing other settings. Reading and Send already work before any of this.
 

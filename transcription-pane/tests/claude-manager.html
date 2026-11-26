@@ -149,14 +149,20 @@
     }
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
      // The details over the box: closed by default, two live lines (the applied model and thinking; what Send goes to); open, the controls.
-     const shown=id=>el(id).getBoundingClientRect().width>0,dd=el('dictation-details'),line=id=>el(id).getBoundingClientRect();
-     check('the details over the box start closed: two lines name the applied model and thinking (green edge) and what Send goes to; the controls fold inside, Send and ⋯ stay',
+     // A closed <details> hides its content without emptying its boxes (content-visibility), so ask the browser what it shows.
+     const shown=id=>el(id).getBoundingClientRect().width>0&&el(id).checkVisibility(),dd=el('dictation-details'),line=id=>el(id).getBoundingClientRect();
+     const label=()=>JSON.stringify({open:dd.open,model:el('dictation-details-model').textContent,target:el('dictation-details-target').textContent,pill:el('target-pill').textContent,
+       state:dd.dataset.state,edge:getComputedStyle(dd.querySelector('summary')).borderLeftColor,rows:[line('dictation-details-model').top,line('dictation-details-model').bottom,line('dictation-details-target').top]});
+     check('the details over the box start closed, line 1 the applied model and thinking with a green edge: '+label(),
        !dd.open&&el('dictation-details-model').textContent==='claude-haiku-5-5 · thinking medium · applied'&&dd.dataset.state==='applied'&&
-       getComputedStyle(dd.querySelector('summary')).borderLeftColor==='rgb(76, 217, 100)'&&
+       getComputedStyle(dd.querySelector('summary')).borderLeftColor==='rgb(76, 217, 100)');
+     check('line 2, under it, is what Send goes to: '+label(),
        el('dictation-details-target').textContent==='Send → '+el('target-pill').textContent&&/Inert registered Manager/.test(el('dictation-details-target').textContent)&&
-       shown('dictation-details-model')&&shown('dictation-details-target')&&line('dictation-details-target').top>=line('dictation-details-model').bottom-1&&
+       shown('dictation-details-model')&&shown('dictation-details-target')&&line('dictation-details-target').top>=line('dictation-details-model').bottom-1);
+     check('closed, the controls fold inside it; Send and ⋯ (with Interrupt) stay: '+['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','claude-settings-recheck','ctx-info','ctx-refresh','ctx-view'].filter(shown).join(),
        !['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','claude-settings-recheck','ctx-info','ctx-refresh','ctx-view'].some(shown)&&
-       ['send-btn','more-btn'].every(shown)&&!el('claude-interrupt-now').hidden&&el('more-menu').contains(el('claude-interrupt-now'))&&!shown('claude-interrupt-now')&&
+       ['send-btn','more-btn'].every(shown)&&!el('claude-interrupt-now').hidden&&el('more-menu').contains(el('claude-interrupt-now'))&&!shown('claude-interrupt-now'));
+     check('the old details fold, its receipts, status lines, Refresh and Wait buttons and the cache line are gone',
        ['claude-fold','claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','backend-status','claude-manager-observation','cache-info'].every(id=>!el(id))&&!el('claude-interrupt'));
      dd.querySelector('summary').click();await sleep(20);
      check('open, the details show the surface, target, Manager model and thinking with Apply and Re-check settings, and the context line, remembered; New Manager is not there (it sits at the top of the conversation view)',
@@ -200,7 +206,7 @@
     check('matching UUID/text acknowledgement clears only unchanged draft and opens Send again',box.value===''&&inert.store.get(api.K.draft)===''&&!el('send-btn').disabled);
     check('ACK retains exact full original and last-sent submission',api.readOriginals().some(e=>e.text===original)&&inert.store.get(api.K.lastSent)===original.trim());
     Object.assign(lastReceipt(),{started:true,status:'started'});await api.pollClaudeManager();
-    check('started is kept distinctly from accepted and acknowledged',api.state.claudeSend.receipt?.started===true&&!api.state.claudeSend.acknowledged);
+    check('started is kept distinctly from accepted and acknowledged',api.state.claudeSend.receipt?.started===true&&api.state.claudeSend.receipt?.completed!==true);
     Object.assign(lastReceipt(),{completed:true,status:'completed'});await api.pollClaudeManager();
     check('completed receipt is kept without fabricating task success',api.state.claudeSend.receipt?.completed===true);
     draft('exact ACK mismatch must preserve this');await api.sendClaude();const mismatchCount=posts().length;
