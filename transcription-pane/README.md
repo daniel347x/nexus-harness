@@ -2288,9 +2288,11 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
 - **Token gauges (2026-11-26, Manager-Session-332):** at the left of every line, a tiny bar chart of that entry's tokens over
   one range: a bar per time bucket, stacked by seat role, **every gauge on one vertical scale** (the largest bar of any entry
   listed is the full height, so a bar a tenth as tall is a tenth of the tokens; tokens with cache reads, as the Tokens pane
-  counts them). Over the list, their **key**: a swatch per seat role drawn (the Tokens palette, pinned per role so it never
-  reshuffles; the pane's own red-brown for *role unknown*), the scale (*full bar = 657 K / 1 h*) and the **range**: 1 h, 6 h,
-  24 h (default), 7 d or 30 d, remembered (`pane_running_gauge_range_v1`). The bucket is automatic: the widest that still
+  counts them). Over the list, their **key**, one line that never takes the list's room: a swatch per seat role that has a
+  pixel in some gauge, the most drawn first, as many as fit and *+N* for the rest (the Tokens palette, pinned per role so a
+  role keeps its colour; the pane's own red-brown for *role unknown*), then the **range**: 1 h, 6 h, 24 h (default), 7 d or
+  30 d, remembered (`pane_running_gauge_range_v1`). **Hover the key** for every role drawn with its colour and tokens, and
+  the scale (*full bar = 657 K / 1 h*). The bucket is automatic: the widest that still
   gives twelve bars (5 min, 15 min, 1 h, 6 h, a day). **Hover a gauge** for its numbers (the entry, the range, the largest
   bar, the total by seat role); the rest of the line keeps its Programs hover. A program is matched by its handle and is the
   Tokens pane's own program row; a freestanding entry (a quick worker or fork with everything under it) by its sessions; a
@@ -2310,7 +2312,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
 
 Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`; each item's
 `ledger` and `started` are the gauges' keys), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
-(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `mount`) on `tokens-core.js`. Activation: a page reload
+(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: a page reload
 (the gauges' route: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar

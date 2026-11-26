@@ -27,7 +27,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. With running-gauges.js loaded (options.gauges, else opcRunningGauges.mount) every line starts with its token gauge: the strip gives each row its slot, calls sync(items, visible) on every tick (never while the page is hidden, so the gauges ask nothing then) and, with the pointer on a gauge, shows the gauge's own numbers in the same hover card. ▸/▾ folds it to its header line, remembered and marked on the toggle at mount, so its section (#running-pane, sized by the bar under it) takes its folded or open height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. With running-gauges.js loaded (options.gauges, else opcRunningGauges.mount) every line starts with its token gauge: the strip gives each row its slot, calls sync(items, visible) on every tick (never while the page is hidden, so the gauges ask nothing then) and, with the pointer on a gauge, shows the gauge's own numbers in the same hover card, or on the key's swatches the whole key. ▸/▾ folds it to its header line, remembered and marked on the toggle at mount, so its section (#running-pane, sized by the bar under it) takes its folded or open height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges} = {}) {
@@ -39,6 +39,7 @@
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
     let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null, overGauge = false;
+    const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
     const rows = new Map(), parts = new Map();   // parts: a row's own name and state spans
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
@@ -87,7 +88,7 @@
       const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
       if (ordered.some((row, i) => list.children[i] !== row) || list.children.length !== ordered.length) list.replaceChildren(...ordered);
       list.hidden = !open || !ordered.length;
-      if (hover) { const row = rows.get(hover.key); if (!row || list.hidden) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key)); place(row); } }
+      if (hover && hover.key !== KEY) { const row = rows.get(hover.key); if (!row || list.hidden) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key)); place(row); } }
     }
     function tick(force = false) {
       const native = !!doc.body?.classList?.contains?.('claude-mode');
@@ -99,7 +100,10 @@
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       paint(snap, force);
       // The gauges follow the list: drawn and kept current only while its lines show (never in a hidden page: no tick).
-      if (gauges?.sync(snap.items, !list.hidden && !doc.hidden) && hover && overGauge) { fillCard(items.get(hover.key)); place(hover.anchor); }
+      if (gauges?.sync(snap.items, !list.hidden && !doc.hidden) && hover) {
+        if (hover.key === KEY) { card.replaceChildren(...gauges.keyCard()); place(hover.anchor); }
+        else if (overGauge) { fillCard(items.get(hover.key)); place(hover.anchor); }
+      } else if (hover?.key === KEY && gauges?.key.hidden) hideCard();
     }
     // The hover: the same facts its Programs entry shows (name, handle, kind, sessions, turn times), then each active session.
     function fillCard(item) {
@@ -136,6 +140,11 @@
       let opened = null; try { opened = sidebar()?.openRunning?.(key) || null; } catch (_) { opened = null; }
       if (!opened) { note = {text: 'that entry is not listed any more', until: Date.now() + NOTE_MS}; tick(true); timers.setTimeout(() => tick(true), NOTE_MS + 50); }
       return opened;
+    }
+    // The key's hover: every role drawn, with its colour and tokens, and the one scale (the swatches only, never the range).
+    if (gauges?.roles) {
+      gauges.roles.onpointerenter = () => { timers.clearTimeout(hoverTimer); hover = {key: KEY, anchor: gauges.roles}; card.replaceChildren(...gauges.keyCard()); card.hidden = false; place(gauges.roles); };
+      gauges.roles.onpointerleave = hideCard;
     }
     toggle.onclick = () => {
       open = !open; try { storage?.setItem(OPEN_KEY, String(open)); } catch (_) { /* display preference only */ }
