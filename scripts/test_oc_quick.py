@@ -218,6 +218,7 @@ class LaunchOrder(unittest.TestCase):
                  patch.object(oc_quick, "load_config", return_value={"manager_session": "213"}), \
                  patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
                  patch.object(oc_quick, "oc_messages", return_value=self.MSGS), \
+                 patch.object(oc_seat, "session_of", return_value={"model": {"providerID": "openai", "id": "gpt-6.1-sol"}}), \
                  patch.object(oc_seat, "refuse_claude_fork"), \
                  patch.object(oc_seat, "start_quick", side_effect=worker), \
                  patch.object(oc_seat, "start_quick_fork", side_effect=worker), \
@@ -533,11 +534,11 @@ class ProjectMaps(unittest.TestCase):
 class ModelSelection(unittest.TestCase):
     def test_defaults_and_independent_dimensions(self):
         self.assertEqual(oc_quick.SOL_MODELS,
-                         {"standard": "openai/gpt-6.2-sol", "fast": "openai/gpt-6.2-sol-fast"})
+                         {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"})
         self.assertEqual(oc_quick.select_models(),
-                         ("quick-sol62-fast-xhigh", "anthropic/claude-opus-5-5", "xhigh"))
+                         ("quick-sol61-fast-xhigh", "anthropic/claude-opus-5-5", "xhigh"))
         self.assertEqual(oc_quick.select_models(conductor_speed="fast"),
-                         ("quick-sol62-fast-xhigh", "openai/gpt-6.2-sol-fast", "xhigh"))
+                         ("quick-sol61-fast-xhigh", "openai/gpt-6.1-sol-fast", "xhigh"))
         self.assertEqual(oc_quick.select_models(model="openai/gpt-6.1-sol")[1:], ("openai/gpt-6.1-sol", "xhigh"))
         for speed, model in oc_quick.SOL_MODELS.items():
             for level in oc_seat.VARIANTS:
@@ -564,15 +565,15 @@ class ModelSelection(unittest.TestCase):
 
     def test_worker_selection_persists_for_scouted_and_continuation(self):
         worker, _, _ = oc_quick.select_models(worker_speed="standard", worker_thinking="max")
-        self.assertEqual(worker, "quick-sol62-max")
+        self.assertEqual(worker, "quick-sol61-max")
         for route in oc_quick.ROUTES:
             pol, _ = oc_common.quick_policy(note(route=route, worker=worker))
-            self.assertEqual(pol["worker"], "quick-sol62-max")
+            self.assertEqual(pol["worker"], "quick-sol61-max")
 
     def test_manager_direct_generator_pins_fast_xhigh_and_keeps_override_syntax(self):
-        self.assertIn("model: openai/gpt-6.2-sol-fast#xhigh\n", manager_quick.HEADER)
-        self.assertIn("model openai/gpt-6.2-sol#medium", manager_quick.HEADER)
-        for spec in ("openai/gpt-6.2-sol#medium", "openai/gpt-6.2-sol-fast#max"):
+        self.assertIn("model: openai/gpt-6.1-sol-fast#xhigh\n", manager_quick.HEADER)
+        self.assertIn("model openai/gpt-6.1-sol#medium", manager_quick.HEADER)
+        for spec in ("openai/gpt-6.1-sol#medium", "openai/gpt-6.1-sol-fast#max"):
             ref = parse_model_ref(spec)
             self.assertEqual(ref["providerID"], "openai")
             self.assertIn(ref["variant"], oc_seat.VARIANTS)
@@ -582,7 +583,7 @@ class ModelSelection(unittest.TestCase):
 
     def test_fast_ceiling_and_profile_do_not_fall_back(self):
         cfg = json.loads((oc_seat.REPO / "config/opencode.json").read_text())
-        for model in ("gpt-6.1-sol-fast", "gpt-6.2-sol-fast"):      # the migrated default and the retained old alias
+        for model in ("gpt-6.1-sol-fast", "gpt-6.2-sol-fast"):      # the restored default and the retained replay alias
             self.assertEqual(cfg["providers"]["openai"]["models"][model]["limit"],
                              {"context": 872000, "input": 872000, "output": 128000})
         self.assertEqual(cfg["model"], "anthropic/claude-haiku-5-5#high")

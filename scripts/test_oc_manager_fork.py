@@ -454,6 +454,17 @@ def start(native, **kw):
     return forks.start(title=TITLE, **kw)
 
 
+def test_model_ruling_checks_the_actual_inherited_manager_model_before_allocation(native, monkeypatch):
+    import gpt62_launch_guard as guard
+    monkeypatch.setattr(guard, "WARNING_ONLY", False)
+    native["session"]["model"] = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "max"}
+    with pytest.raises(SystemExit, match="openai/gpt-6.1-sol#max"):
+        start(native)
+    assert native["forks"] == native["sends"] == native["receipts"] == []
+    fork = start(native, allow_gpt62=True)
+    assert fork.eid == NEW and len(native["forks"]) == 1
+
+
 def claims_file(state, tmp_path):
     path = tmp_path / "manager-forks" / (ME + ".json")
     return json.loads(path.read_text()) if path.exists() else None
@@ -542,7 +553,7 @@ def test_kimi_manager_fork_gates_once_before_claim_or_allocation_without_excludi
     assert not native["events"] and not native["receipts"]
     assert not (claims_file(native, tmp_path) or {}).get(CALL)
     text = capsys.readouterr().out
-    assert ME in text and "limit 4" in text and "sol62-max" in text
+    assert ME in text and "limit 4" in text and "sol61-max" in text
 
 
 def test_unknown_kimi_manager_fork_count_warns_once_and_starts(native, tmp_path, monkeypatch, capsys):

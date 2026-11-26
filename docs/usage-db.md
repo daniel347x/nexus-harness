@@ -382,7 +382,7 @@ second, the median and 90th-percentile wait to first output, and calls per seat
 hour. `--by-hour` also splits by three-hour blocks in America/New_York local
 time, weekday against weekend, so a fast variant can be compared with its
 ordinary twin by time of day. Sol and Sol Fast are told apart by model id
-(`gpt-6.2-sol`, `gpt-6.2-sol-fast`); `service_tier` does not distinguish them.
+(`gpt-6.1-sol`, `gpt-6.1-sol-fast`); `service_tier` does not distinguish them.
 `--running` lists every session with a call in the window's last hour — program,
 seat role, agent, context band, that hour's tokens a second and wait, minutes
 since its last call, and its speed against the median **per-call** tokens a

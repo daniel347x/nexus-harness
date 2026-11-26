@@ -15,8 +15,8 @@ import oc_cache_check
 import oc_feature_smoke as smoke
 
 PROGRAM = "[ap:PROG1]"
-AGENT = "sol62-xhigh"
-MODEL = "openai/gpt-6.2-sol-fast#xhigh"
+AGENT = "sol61-xhigh"
+MODEL = "openai/gpt-6.1-sol-fast#xhigh"
 SOCKETS = {"prepass": "[ap:PP01]", "f1": "[ap:F101]", "f2": "[ap:F201]",
            "extension": "[ap:EX01]", "f3": "[ap:F301]"}
 MARKERS = {"prepass": "PPS-PREPASS-OK", "f1": "PPS-F1-OK", "f2": "PPS-F2-OK",
@@ -153,9 +153,9 @@ class World:
     def base_session(self):
         self.sessions[self.base_id] = {
             "id": self.base_id, "agent": AGENT,
-            "model": {"providerID": "openai", "id": "gpt-6.2-sol-fast", "variant": "xhigh"},
+            "model": {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "xhigh"},
             "metadata": {"kind": "seat", "fresh": True, "seat_role": "lead", "pre_pass": True, "program": PROGRAM,
-                         "socket": SOCKETS["prepass"], "agent": AGENT, "model": "openai/gpt-6.2-sol-fast",
+                         "socket": SOCKETS["prepass"], "agent": AGENT, "model": "openai/gpt-6.1-sol-fast",
                          "variant": "xhigh", "manager_session": "1"},
             "location": {"directory": "/home/daniel347x"}, "time": {"created": self.now(), "updated": self.now()},
             "cost": 0.0, "tokens": {}, "title": "prepass",
@@ -227,7 +227,7 @@ class World:
             "location": dict(src["location"]),
             "metadata": {"kind": "seat", "seat_role": "lead", "role": "lead", "fresh": False, "pre_pass": False,
                          "quick": False, "seat_base": base, "warm_sid": base, "program": PROGRAM, "socket": socket,
-                         "agent": src["agent"], "model": "openai/gpt-6.2-sol-fast", "variant": variant,
+                         "agent": src["agent"], "model": "openai/gpt-6.1-sol-fast", "variant": variant,
                          "parent_seat": None, "context_target": None, "manager_session": "1"},
             "fork": {"sessionID": base,
                      "boundary": {"type": "through", "messageID": self.messages[base][-1]["id"]}},
@@ -275,7 +275,7 @@ class World:
         self.proxy_rows.append({"schema": 2, "exchange_id": f"exchange_{sid}" + ("_unrelated" if offset_s else ""),
                                 "proxy_attempt": 1, "call_id": f"call_{sid}",
                                 "ts": local_stamp(start), "session": sid, "path": "/openai/v1/responses",
-                                "route": "openai", "model": "gpt-6.2-sol", "status": 200,
+                                "route": "openai", "model": "gpt-6.1-sol", "status": 200,
                                 "ms": max(0, completed - start), "effort_updates_folded": folded,
                                 "effort_before": before, "effort_after": after})
         self.write_state_logs()
@@ -289,7 +289,7 @@ class World:
         if verb == "dispatch":
             sid = self.base_session()
             code = self.knobs.get("dispatch_exit", 0)
-            return code, (f"🚀 LEAD SEAT {sid} · {AGENT} (openai/gpt-6.2-sol-fast · xhigh) · fresh, no seat base · "
+            return code, (f"🚀 LEAD SEAT {sid} · {AGENT} (openai/gpt-6.1-sol-fast · xhigh) · fresh, no seat base · "
                           f"socket {SOCKETS['prepass']} · PRE-PASS\n"), ""
         if verb == "fork":
             base = args[args.index("--base") + 1]
@@ -298,7 +298,7 @@ class World:
             variant = args[args.index("--variant") + 1] if "--variant" in args else "xhigh"
             sid = self.make_fork(job, base, socket, variant)
             code = 1 if self.knobs.get("fork_exit") == job else 0
-            return code, (f"🚀 SEAT {sid} · forked from {base} ({AGENT}|openai/gpt-6.2-sol-fast · {variant}) · "
+            return code, (f"🚀 SEAT {sid} · forked from {base} ({AGENT}|openai/gpt-6.1-sol-fast · {variant}) · "
                           f"socket {socket}\n   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0\n"), ""
         if verb == "resume":
             base = args[1]
@@ -317,7 +317,7 @@ class World:
                           text="Extension read. GAMMA-EXT"),
                 idle(self.mid(), created + 3)])
             self.refresh(base)
-            return 0, (f"🧮 {base} · seat · {AGENT}|openai/gpt-6.2-sol-fast · context 1,000 / 872,000 tokens = 0%\n"
+            return 0, (f"🧮 {base} · seat · {AGENT}|openai/gpt-6.1-sol-fast · context 1,000 / 872,000 tokens = 0%\n"
                        f"📨 FOLLOW-UP sent to {base} · socket {socket} · xhigh · clause [ap:BQP053]\n"), ""
         if verb == "wait":
             sid = args[1]
@@ -372,7 +372,7 @@ class World:
         md = session["metadata"]
         lines = [f"ℹ️  {sid} · idle · {session.get('title')}",
                  f"   kind={md.get('kind')} · socket={md.get('socket')} · parent=None · "
-                 f"model=openai/gpt-6.2-sol-fast#{session['model']['variant']} · messages={len(self.messages[sid])}"]
+                 f"model=openai/gpt-6.1-sol-fast#{session['model']['variant']} · messages={len(self.messages[sid])}"]
         if session.get("fork"):
             line = self.account_line(sid)
             if callable(self.knobs.get("info_account")):

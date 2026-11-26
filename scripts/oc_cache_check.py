@@ -2,11 +2,11 @@
 """oc_cache_check.py — live checks that the ChatGPT plan's prompt cache works through OpenCode.
 
     oc.sh cache_check                    (the launcher, scripts/oc.sh; from any folder)
-    oc.sh cache_check --model openai/gpt-6.2-astra#medium --turns 5 --forks 3
+    oc.sh cache_check --model openai/gpt-6-astra#medium --turns 5 --forks 3
     oc.sh cache_check --feature-smoke --manifest /abs/path/feature-smoke.json
 
 SIMPLE MODE (default): one session of N short turns, then F forks of it with one turn each, on the given model (default
-openai/gpt-6.2-sol#medium, on Dan's ChatGPT plan). Prints how much of each turn OpenCode recorded as read from the
+openai/gpt-6.1-sol#medium, on Dan's ChatGPT plan). Prints how much of each turn OpenCode recorded as read from the
 prompt cache. Every turn after the first, and every fork's first turn, should hit: a session's turns share one cache
 route, and a fork shares its source's. On the "Sign in with ChatGPT" route that route is the `session-id` header, which
 OpenCode (2.2+) sets to the session's cache affinity (OpenAI ignores the body's prompt_cache_key there). A brand-new session's first
@@ -47,11 +47,11 @@ def cached(t):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Live cache checks default to GPT-6.2 Sol while explicit model pins remain unchanged; the simple cache proof or opt-in owned-manifest seat journey checks copied identity recall obedience and post-proxy effort with exact-id cleanup.,
+#   comment=Live cache checks: the simple N-turns-then-F-forks proof (an ACK-sized prefix, not reading coverage) on the GPT-6.1 Sol default, and the opt-in finished-feature journey through the real oc_seat dispatch/fork/resume/wait/info owners from one owned-input manifest (pre-pass → same-level F1 → changed-level F2 → completed --extend → F3) with both accounts, copy/identity/recall/obedience evidence, post-proxy effort and exact-id cleanup; explicit model pins remain unchanged.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live check: does the ChatGPT plan's prompt cache work through OpenCode?")
-    ap.add_argument("--model", default="openai/gpt-6.2-sol#medium", help="provider/model#variant (default: %(default)s)")
+    ap.add_argument("--model", default="openai/gpt-6.1-sol#medium", help="provider/model#variant (default: %(default)s)")
     ap.add_argument("--turns", type=int, default=3, help="turns in the session (default: %(default)s)")
     ap.add_argument("--forks", type=int, default=2, help="forks of it, one turn each (default: %(default)s)")
     ap.add_argument("--keep", action="store_true", help="keep the test sessions (default: delete them)")

@@ -18,8 +18,8 @@ import uuid
 import chatgpt_accounts as accounts
 import oc_client
 
-MODEL = {"providerID": "openai", "id": "gpt-6.2-sol-fast", "variant": "low"}
-MODEL_NAME = "openai/gpt-6.2-sol-fast"
+MODEL = {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "low"}
+MODEL_NAME = "openai/gpt-6.1-sol-fast"
 PROBE_DIRECTORY = "/tmp"
 CATALOG_TIMEOUT = 30.0
 PROBE_TIMEOUT = 180.0

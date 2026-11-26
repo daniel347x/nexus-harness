@@ -109,6 +109,7 @@ from oc_common import (
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate from Claude quota
+import gpt62_launch_guard  # noqa: E402 — Dan's resolved-model ruling for new Conductors
 from oc_pins import star_new_program
 from oc_card import validate_birth, write_birth, resume_card
 from program_cards import render_note
@@ -577,14 +578,15 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with existing registry numbering reservation recovery and verified binding; gate Kimi Code before writes through create/send/bind, excluding the same program's replaced predecessor on resume or self-resume. Archive closed rows as before and retain birth cards seal checks and wake lines; while the inbox agent covers, the program is registered with its bell (inbox_watch) and that line replaces the wake line.,
+#   comment=Seat either Conductor backend with existing registry numbering recovery and verified binding; apply Dan's GPT-6.2 ruling after explicit or predecessor model resolution and before writes, with an explicit replay override. Keep Kimi admission through create/send/bind predecessor exclusion archived rows birth cards seal checks and inbox wake lines unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
     Full history preserves numbering and liveness. Old stopped rows leave before
     the successor starts reading; the predecessor leaves only after a verified
     bind. Kimi admission excludes the replaced predecessor, stays held through
-    binding and never treats unknown count evidence as a refusal."""
+    binding and never treats unknown count evidence as a refusal. Dan's model ruling checks the resolved successor
+    before any registry write, never modifying its running predecessor."""
     program = args.program
     handoff_incomplete = False
     core = ap_core(program)
@@ -748,6 +750,9 @@ async def run(args: argparse.Namespace) -> int:
             args.variant = choice["effort"]
         else:
             provider, model_id = parse_model(args.model)
+        gpt62_launch_guard.check_launch(
+            {"providerID": provider, "id": model_id, **({"variant": args.variant} if args.variant else {})},
+            allow_gpt62=getattr(args, "allow_gpt62", False))
         if oc_down and backend != "claude":
             raise SystemExit(f"OpenCode unavailable: {oc_down}")
         if oc_down:
@@ -1219,6 +1224,7 @@ def main() -> None:
     ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")
     ap.add_argument("--dry-run", action="store_true", help="print row, edit, title, ignition and model; write nothing")
+    ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))
 

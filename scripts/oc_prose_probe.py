@@ -23,7 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugins/readable-prose.ts"
 HOST = "127.0.0.1"
-MODEL = "gpt-6.2-sol"
+MODEL = "gpt-6.1-sol"
 PROMPT = "Reply with the single word ok."
 
 

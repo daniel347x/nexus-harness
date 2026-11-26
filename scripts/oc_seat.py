@@ -148,7 +148,7 @@ stamps it on the base: --variant V, else the agent file's level (the `#variant` 
 it and `resume` keeps it; `fork --variant` / `resume --variant` switch it on that one session (a fork whose level changes
 after the warm-up may miss the cache). Give --variant whenever the program's cast, `seats` or Brief names a level. A
 dispatched worker runs at its agent file's level unless `dispatch --variant`: the cast names a level-suffixed agent for
-it (sol62-max, opus55-xhigh, …).
+it (sol61-max, opus55-xhigh, …).
 
 A base parked on an EARLIER DAY misses the cache on its first fork (OpenCode's system prompt carries the date): `fork`
 warns and `list` marks it stale.
@@ -161,7 +161,7 @@ context_status lands at the worker target), fresh=true, seat_role worker | lead.
 `cancel`/`resolve` work on what it starts; the socket guard counts it.
 
 READ-ONCE PRE-PASSES. `dispatch --lead --pre-pass` on either backend starts a fresh reading conversation, not an sb
-snapshot. Pin the desired model explicitly (e.g. --model openai/gpt-6.2-sol-fast#xhigh); one pre-pass serves one model.
+snapshot. Pin the desired model explicitly (e.g. --model openai/gpt-6.1-sol-fast#xhigh); one pre-pass serves one model.
 Its socket assigns reading then a stop. Copy its returned id, wait for completion, then fork that SAME completed
 base directly for every independent job, each on its own socket (not the previous author's fork). The new message
 marks inherited conversation as already-read background, not authority to continue the old task/write its socket.
@@ -278,6 +278,7 @@ from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session
 from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
 import oc_kimi_seats  # noqa: E402 — the Kimi Code count and shared launch admission
+import gpt62_launch_guard  # noqa: E402 — Dan's model ruling, applied only to new sessions
 from claude_headless.client import list_all
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
@@ -1302,15 +1303,16 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 #   role=create_base,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render and reuse a byte-identical base without a new launch; otherwise gate Kimi Code before parking through oc_pack.warm, then record the flat map and existing role model program and launch metadata.,
+#   comment=Render and reuse a byte-identical base without a new launch; otherwise apply Dan's GPT-6.2 ruling and gate Kimi Code before parking through oc_pack.warm, then record the flat map and existing role model program and launch metadata.,
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
-                conductor: tuple[str, int] | None, variant: str | None = None) -> tuple[str, str, bool]:
+                conductor: tuple[str, int] | None, variant: str | None = None,
+                allow_gpt62: bool = False) -> tuple[str, str, bool]:
     """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
     map line. → (handle, parked session id, newly parked?). The thinking level (`variant`, else the agent file's) is part
     of the parked session's model, stamped in its metadata and part of its handle, so every fork and resume of it runs
-    at that same level. Reuse starts nothing; a new Kimi base goes through the shared admission."""
+    at that same level. Reuse starts nothing; new bases apply Dan's model ruling and Kimi admission."""
     level = variant or agent_variant(agent)
     text = render_snapshot(lines, role=role, maps=maps, skyview=skyview, skyview_note=skyview_note, label=label)
     bid = base_id(text, agent, model, level)
@@ -1319,6 +1321,10 @@ def create_base(*, program: str, agent: str, model: str, role: str, maps: list[s
     if session_of(sid):
         print(f"   byte-identical to seat base {bid}, whose parked session is alive: reusing it, no second warm-up")
         return bid, sid, False
+    model_ref = parse_model_ref(model)
+    if level:
+        model_ref["variant"] = level
+    gpt62_launch_guard.check_launch(model_ref, agent=agent, allow_gpt62=allow_gpt62)
     meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "variant": level or "", "program": program,
             "maps": " ".join(maps), "skyview": skyview or "", "seat_base": bid, "manager_session": manager_session()}
     meta = stamped_metadata(meta, launch_stamp_for(launcher="oc_seat.warm", program=program, default="NO_NODE.warm"))
@@ -1350,7 +1356,7 @@ def read_manifest(handle: str) -> dict:
 #   role=cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat create`: manifest snapshot (map · skyview · material) + --role → sb handle; unchanged flat-map/hash transport, with no provider retention/TTL promise.,
+#   comment=`oc_seat create`: manifest snapshot (map · skyview · material) + --role → sb handle; forward the explicit GPT-6.2 replay override to the shared base starter and retain flat-map/hash transport with no provider retention/TTL promise.,
 # ]
 def cmd_create(a) -> int:
     refuse_claude_base(a.agent, a.model, f"a {a.role} seat base")
@@ -1366,7 +1372,8 @@ def cmd_create(a) -> int:
               "whenever the program's cast or Brief names one.")
     bid, sid, new = create_base(program=a.program, agent=a.agent, model=model, role=a.role, maps=maps, skyview=sky,
                                 skyview_note=sky_note, lines=lines, label=a.label, conductor=cond,
-                                variant=getattr(a, "variant", None))
+                                variant=getattr(a, "variant", None),
+                                **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}))
     print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · {lvl} · parked session {sid}" + ("" if new else " (reused)"))
     print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Nothing is kept warm; provider "
           "retention is not promised. Wait/info report measured cache reuse, and a MISS never blocks a fork.")
@@ -1427,12 +1434,12 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes retain their model and reading. Gate Kimi Code once before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
+#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes retain their model and reading. Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
     A native unspecified level stays unspecified in metadata and announcements, never re-resolved from a cast file.
-    The inherited actual model determines Kimi admission before the fork.
+    The inherited actual model determines Dan's model ruling and Kimi admission before the fork.
     """
     a.row = checked_row(getattr(a, "row", None))
     if oc_backend.is_claude_handle(a.base):
@@ -1520,6 +1527,10 @@ def cmd_fork(a) -> int:
         if not 0 < target <= 1:
             raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
         meta["context_target"] = target
+    model_ref = parse_model_ref(model)
+    if variant:
+        model_ref["variant"] = variant
+    gpt62_launch_guard.check_launch(model_ref, agent=agent, allow_gpt62=getattr(a, "allow_gpt62", False))
     with oc_kimi_seats.launch_gate(model, agent=agent, variant=variant):
         sid = fork_session(s["id"], title, metadata=meta)
         level = level_label(variant, agent) if variant or not conversation else "native default (no variant)"
@@ -1816,14 +1827,15 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; on OpenCode gate the resolved Kimi Code model once across create and first send after MCP readiness. Claude routing and row/helper provenance stay unchanged.,
+#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and first send after MCP readiness. Claude routing and row/helper provenance stay unchanged.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
                 parent_seat: str | None = None, helper: bool = False, force: bool = False,
                 lookup_conductor: bool = True, conductor_n: int | None = None,
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
-                default_row: str | None = None, attachment: str | None = None) -> str:
+                default_row: str | None = None, attachment: str | None = None,
+                allow_gpt62: bool = False) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Raises SystemExit, or
     oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
@@ -1835,7 +1847,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     HELPER.<the parent's t3 row name> (helper_row), else HELPER.<parent kind>, else the worker's declared role.
     `attachment` (text of any length: the boom's brief and material) rides in the first message after the usual line,
     on either backend (quick_prompt); None or blank leaves every byte of the start as it was.
-    Kimi Code admission covers creation and the accepted first input."""
+    Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
@@ -1861,6 +1873,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     variant = variant or embedded or agent_variant(agent)
     if variant:
         model_ref["variant"] = variant
+    gpt62_launch_guard.check_launch(model_ref, agent=agent, allow_gpt62=allow_gpt62)
     model_str = f"{model_ref['providerID']}/{model_ref['id']}"
     validate_quick_runtime(model_ref, agent=agent)
     if not program and parent_seat:
@@ -2166,18 +2179,19 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 #   role=start_quick_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork a quick worker before its recorded native boundary with existing title numbering and map cross-checks; gate the final inherited or overridden Kimi Code model before fork/switch/send, then restamp the new socket without Manager duties.,
+#   comment=Fork a quick worker before its recorded native boundary with existing title numbering and map cross-checks; apply Dan's GPT-6.2 ruling and Kimi admission to the final inherited or overridden model before fork/switch/send, then restamp the new socket without Manager duties.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
                      force: bool = False, lookup_conductor: bool = True, conductor_n: int | None = None,
-                     launcher: str = "oc_seat.fork_self", row: str | None = None) -> str:
+                      launcher: str = "oc_seat.fork_self", row: str | None = None,
+                      allow_gpt62: bool = False) -> str:
     """Fork the Manager's session before `before` (a msg_ id recorded at launch, so every fork of the job copies the same
     conversation) → the fork worker's session id. It keeps the source's agent and model unless `model` is given.
     Existing program and Manager-direct titles gain only an optional stored per-socket run number; the restamp
     cross-checks every supplied Project Map. Every launch-stamp key is written (the copied Manager metadata has none
     of its own to keep): `launcher` (oc_quick's fork route passes its own), row from --row or the declared role.
-    Kimi admission uses the final model, not the source's agent name."""
+    Dan's model ruling and Kimi admission use the final model, not the source's agent name."""
     refuse_claude_fork(source)
     source = resolve_sid(source)
     src = session_of(source)
@@ -2205,6 +2219,7 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     elif numbered:
         meta["conductor_n"] = numbered[1]
     final_model = parse_model_ref(model) if model else (src.get("model") or {})
+    gpt62_launch_guard.check_launch(final_model, agent=src.get("agent"), allow_gpt62=allow_gpt62)
     with oc_kimi_seats.launch_gate(final_model, agent=src.get("agent"), variant=final_model.get("variant")):
         sid = fork_session(source, full_title, metadata=meta, before=before)
         print(f"⚡ QUICK FORK WORKER {sid} · fork of {source} before {before} · {src.get('agent')} ({src_model}) · "
@@ -3031,12 +3046,13 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one Manager fork entry: preserve the runtime-bound role/call/context proofs and in-lock cap/claim. Claude passes --login parent/default/LABEL into its quota-account admission; OpenCode refuses that flag without touching Claude. Keep model/level inheritance and cold-model warning, the pre-created result AP with refusal cleanup, shared opening doctrine and doorbells. Once the caller is proved a Manager it begins the gather of the fork's routing and launch groups (oc_fork_packet), sends the first message (the text, the always group, the held-back menu) without waiting for it, and saves the groups with the fork's Launch doctrine when the gather lands (save_when_ready).,
+#   comment=The one Manager fork entry: preserve runtime-bound role/call/context proofs and in-lock cap/claim; forward the GPT-6.2 replay override to the OpenCode starter. Claude passes --login into quota-account admission and OpenCode refuses that flag without touching Claude. Keep model/level inheritance cold-model warnings result AP cleanup opening doctrine and doorbells; gather held-back groups after Manager proof and save them without delaying the first message.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
                        allow_high_context: bool = False, model: str | None = None,
-                       row: str | None = None, login: str | None = None) -> "ManagerFork":
+                       row: str | None = None, login: str | None = None,
+                       allow_gpt62: bool = False) -> "ManagerFork":
     """Fork the calling Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
@@ -3053,6 +3069,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     fork, level the Manager's unless #level or variant, with one cold-cache line (the cache is per model); anything
     but anthropic/*, or any model on an OpenCode Manager, is refused before the host is touched.
     login (parent/default/enrolled label) is local to a Claude self-fork; parent is the default.
+    allow_gpt62 explicitly overrides Dan's model ruling for an OpenCode experiment fork only.
     Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
     other pre-announcement refusals keep that line. No retry or existence lookup. The launch stamp (both runtimes):
@@ -3069,7 +3086,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
         from oc_manager_fork import start
         return start(title=title, forklift=forklift, doorbell=doorbell, variant=variant, environ=env,
                      seat=sys.modules[__name__], allow_high_context=allow_high_context,
-                     **({"row": row} if row else {}))
+                     **({"row": row} if row else {}), **({"allow_gpt62": True} if allow_gpt62 else {}))
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
         raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn or an OpenCode Manager's "
@@ -3404,7 +3421,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; self-forks read no stdin. Shared doorbells retain exact re-arms and explicit started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; forward explicit GPT-6.2 replay overrides and read no stdin for self-forks. Shared doorbells retain exact re-arms and started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -3450,7 +3467,7 @@ def cmd_quick(a) -> int:
                                           ("--force", force)) if value]
         if given:
             raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, --login, "
-                             "--row and --allow-high-context: "
+                              "--row, --allow-gpt62 and --allow-high-context: "
                              "the fork is the Manager's own conversation and model (unless --model anthropic/…; level "
                              "inherited unless --variant), and the "
                              f"call is its doorbell ({', '.join(given)} given). Nothing started.")
@@ -3462,6 +3479,7 @@ def cmd_quick(a) -> int:
             "FORKLIFT.seed_launch)"))
         fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant,
                                   allow_high_context=allow_high_context, model=model, row=row,
+                                  **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}),
                                   **({"login": login} if login is not None else {}))
         max_s = FORK_WAIT_MAX if maximum is None else maximum
         rearm = f"--fork {fork.eid}{fork_flag(doorbell)} --max {max_s}"
@@ -3517,7 +3535,8 @@ def cmd_quick(a) -> int:
                 map_handles = []
         seal_warning(program)
         sid = start_quick_fork(source=source, before=before, socket=socket, program=program, title=title,
-                                model=model, map_handles=map_handles, force=force, row=row)
+                                model=model, map_handles=map_handles, force=force, row=row,
+                                **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}))
     else:
         if not agent:
             raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
@@ -3538,7 +3557,8 @@ def cmd_quick(a) -> int:
         seal_warning(program)
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
-                          map_handles=map_handles, row=row)
+                          map_handles=map_handles, row=row,
+                          **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}))
     if no_wait:
         return no_doorbell(sid)
     return rang(sid, wait_any(sid, timeout))
@@ -3609,12 +3629,12 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Dispatch a fresh worker or lead through its existing backend owner with PLAN THEN READ for a pre-pass. OpenCode gates the pinned Kimi Code model once across create and send.,
+#   comment=Dispatch a fresh worker or lead through its existing backend owner with PLAN THEN READ for a pre-pass. Apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and send.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
                    force: bool = False, lookup_conductor: bool = True, pre_pass: bool = False,
-                   row: str | None = None) -> str:
+                   row: str | None = None, allow_gpt62: bool = False) -> str:
     """Start one fresh seat → its session id (`ses_…` or `cc-…`), printed before the first message is sent so a failed
     send still leaves it on screen. No seat base, no fork, no subagent: Dan's rule is that every program agent is a
     top-level session started by a script. Raises SystemExit, or oc_backend.SeatError (exit codes 4–8) on Claude.
@@ -3622,7 +3642,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     and a best-effort stored per-socket run number; numbering never waits or refuses. A lead pre-pass reads the
      socket's background assignment once and gets PLAN, THEN READ; independent jobs later fork its conversation. Launch stamp:
     oc_seat.dispatch; row --row, else PREPASS.base for a pre-pass, else the socket's role through ROLE_ROWS.
-    Kimi Code admission precedes creation and stays held through the first send."""
+    Dan's model ruling precedes admission; Kimi Code admission stays held through creation and the first send."""
     cast_agent(agent)
     if not ap_core(program or ""):
         raise SystemExit("❌ --program \"[ap:PROG]\" is required: a dispatched worker belongs to a program")
@@ -3644,6 +3664,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     variant = explicit or agent_variant(agent)
     if variant:
         model_ref["variant"] = variant
+    gpt62_launch_guard.check_launch(model_ref, agent=agent, allow_gpt62=allow_gpt62)
     model_str = f"{model_ref['providerID']}/{model_ref['id']}"
     validate_cast_runtime(model_ref, agent)
     cond = conductor_of(program) if lookup_conductor else None
@@ -3730,14 +3751,15 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch, after an unknown --row is refused (checked_row) and one seal_warning line if the program is sealed now (never a refusal); then wait, or return with --no-wait and the one wake line (a top-level seat sends no completion notice: the caller's own background wait is its doorbell); independent author jobs fork the completed pre-pass.,
+#   comment=`oc_seat dispatch`: start fresh program workers and lead pre-passes through start_dispatch with an explicit GPT-6.2 replay override when supplied; preserve checked rows the warning-only seal notice and the caller's wait or no-wait doorbell. Independent author jobs fork the completed pre-pass.,
 # ]
 def cmd_dispatch(a) -> int:
     a.row = checked_row(getattr(a, "row", None))
     seal_warning(a.program)
     sid = start_dispatch(agent=a.agent, socket=a.socket, program=a.program, lead=a.lead, title=a.title, model=a.model,
                          variant=a.variant, target=a.target, force=a.force,
-                         pre_pass=getattr(a, "pre_pass", False), row=getattr(a, "row", None))
+                         pre_pass=getattr(a, "pre_pass", False), row=getattr(a, "row", None),
+                         **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}))
     if a.no_wait:
         return no_doorbell(sid)
     return rang(sid, wait_any(sid, a.timeout))
@@ -5034,6 +5056,7 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create")
     c.add_argument("--program", required=True); c.add_argument("--agent", required=True); c.add_argument("--model")
+    c.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     c.add_argument("--role", required=True, choices=("lead", "helper"), help="whose base this is (its opening wording)")
     c.add_argument("--manifest-ap", required=True, help="the conductor's seat-base node (its ## Manifest block: map · "
                                                         "skyview · material)")
@@ -5057,12 +5080,13 @@ def main() -> int:
     f.add_argument("--model", help="a Claude base (cc-…) only: run the fork on anthropic/M[#level] instead of the "
                    "base's model (warns: the cache is per model, so its first call writes the base again)")
     f.add_argument("--row", help=ROW_HELP)
+    f.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
                        "worker (a quick program's socket route [ap:XUWU84]); with "
                        "--fork-self: either runtime's Manager forking itself")
-    q.add_argument("--agent", help="a quick-* agent (quick-sol62[-fast]-‹level› · quick-astra62-‹level› (low|medium|high|xhigh|max); old 6.1/6 names still work · "
+    q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · "
                    "quick-ds41go-flash · quick-ds41ollama-flash · quick-ds41cmdcode-flash · quick-ds41opendesign-flash · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› · quick-fable52-‹level› (medium|high|xhigh|max) · "
                    "quick-haiku55-‹level› "
@@ -5124,7 +5148,8 @@ def main() -> int:
     q.add_argument("--timeout", type=int, help="how long to wait for the session (default 540)")
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
-                   "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
+                    "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
+    q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     q.set_defaults(fn=cmd_quick)
     r = sub.add_parser("report", help="save a Manager fork's human child and append its report, then print its final message")
     r.add_argument("--receipt", required=True, help="the AP-ID of the fork's existing receipt or Result")
@@ -5165,6 +5190,7 @@ def main() -> int:
     d.add_argument("--timeout", type=int, default=540)
     d.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     d.add_argument("--row", help=ROW_HELP)
+    d.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     d.set_defaults(fn=cmd_dispatch)
     so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
     so.add_argument("socket"); so.set_defaults(fn=cmd_socket)

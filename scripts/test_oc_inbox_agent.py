@@ -164,7 +164,8 @@ def test_a_due_batch_with_no_tick_reads_overdue_ten_minutes_after_its_time(tmp_p
 
 @pytest.mark.parametrize("model, agent, warned", [
     (None, "quick-grok47sub-high", False), ("grok", "quick-grok47sub-high", False), ("kimi", "quick-kimi31-max", False),
-    ("kimi31-max", "quick-kimi31-max", False), ("gpt", "quick-sol62-xhigh", False), ("sol62-xhigh", "quick-sol62-xhigh", False),
+    ("kimi31-max", "quick-kimi31-max", False), ("gpt", "quick-sol61-xhigh", False), ("sol61-xhigh", "quick-sol61-xhigh", False),
+    ("sol62-xhigh", "quick-grok47sub-high", True),
     ("fable", "quick-grok47sub-high", True)])
 def test_the_model_choice_warns_on_an_unknown_name_and_never_refuses(model, agent, warned):
     chosen, warning = inbox.agent_for(model, None)
@@ -479,7 +480,7 @@ def test_the_command_prints_status_and_exits_with_its_code(tmp_path, capsys):
 
 @pytest.mark.parametrize("flags,selected", [
     ([], "quick-glm53sub-max"),
-    (["--model", "gpt"], "quick-sol62-xhigh"),
+    (["--model", "gpt"], "quick-sol61-xhigh"),
     (["--model", "gpt", "--agent", "quick-kimi31-max"], "quick-kimi31-max"),
     (["--model", "mystery"], "quick-grok47sub-high"),
 ])

@@ -47,7 +47,7 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
   cast     every `cast` row (and every helpers block in `seats`) names a registered agent FILE and its THINKING LEVEL (`variant`,
              Manager-Session-089-a): a level not named is a note (the agent file's applies); a level that differs from
              the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain subagent worker runs
-             at the agent file's level, so it needs the suffixed agent, e.g. sol62-max).
+             at the agent file's level, so it needs the suffixed agent, e.g. sol61-max).
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
              `dock` and `slice_group` added Manager-Session-052; the full shared grammar [ap:NQEQ1Y] — attachments
              and estates are essentially aliases, so EVERY estate form is legal here too, and a PARCEL attachment
@@ -546,8 +546,8 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool)
     elif fv and variant != fv:
         r.note(f"{label} thinking level {variant} ≠ agent file's {fv}",
                "fine for a SEAT (oc_seat create --variant); a plain subagent worker runs at the agent file's level, "
-               "so name the suffixed agent (e.g. sol62-max) for it" if seat else
-               "a plain subagent worker runs at the AGENT FILE's level: name the suffixed agent (e.g. sol62-max) instead")
+               "so name the suffixed agent (e.g. sol61-max) for it" if seat else
+               "a plain subagent worker runs at the AGENT FILE's level: name the suffixed agent (e.g. sol61-max) instead")
     else:
         r.ok(f"{label} thinking level {variant}", "matches the agent file" if fv else "explicit (agent file names none)")
 

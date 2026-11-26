@@ -1,5 +1,5 @@
 ---
-description: '[THINKING LEVEL LOW] Same identity as astra62 (thinking level high) but every turn runs at variant low; for the lightest jobs. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18).'
+description: '[NOT FOR USE: Dan, Manager-Session-330: "We''re not going to be using GPT-6.2 under any circumstances, for any role, period."] [THINKING LEVEL LOW] Same identity as astra62 (thinking level high) but every turn runs at variant low; for the lightest jobs. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-low instead.'
 mode: subagent
 model: openai/gpt-6.2-astra#low
 permissions:

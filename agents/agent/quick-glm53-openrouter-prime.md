@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3 Prime via OpenRouter (Alibaba). The plan has no Prime id: glm-5.3-prime is HTTP 400 code 1211 at high and at max. Fallback quick-sol62. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3 Prime via OpenRouter (Alibaba). The plan has no Prime id: glm-5.3-prime is HTTP 400 code 1211 at high and at max. Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
 model: openrouter/z-ai/glm-5.3-prime
 permissions:

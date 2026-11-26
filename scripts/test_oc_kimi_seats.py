@@ -112,9 +112,9 @@ def test_limit_is_the_subscription_capability_with_four_as_fallback(monkeypatch)
 
 
 @pytest.mark.parametrize("agent,variant,fallback", [
-    ("kimi31-max", "max", "sol62-max"), ("kimi31-high", "high", "sol62-high"),
-    ("quick-kimi31-max", None, "quick-sol62-max"), ("quick-kimi31-high", None, "quick-sol62-high"),
-    (None, "max", "sol62-max")])
+    ("kimi31-max", "max", "sol61-max"), ("kimi31-high", "high", "sol61-high"),
+    ("quick-kimi31-max", None, "quick-sol61-max"), ("quick-kimi31-high", None, "quick-sol61-high"),
+    (None, "max", "sol61-max")])
 def test_full_gate_names_every_counted_identity_limit_and_fallback(agent, variant, fallback, monkeypatch, capsys):
     monkeypatch.setattr(K, "read_count", report)
     with pytest.raises(K.SeatLimit) as error:

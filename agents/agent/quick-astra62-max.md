@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[NOT FOR USE: Dan, Manager-Session-330: "We''re not going to be using GPT-6.2 under any circumstances, for any role, period."] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-max instead.'
 mode: subagent
 model: openai/gpt-6.2-astra#max
 permissions:

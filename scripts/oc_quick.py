@@ -69,6 +69,7 @@ import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus
 import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
 import oc_doorbell  # noqa: E402  — the one wake line on the Conductor it launched
 import oc_kimi_seats  # noqa: E402 — Kimi Code admission; actual starts share the seat/launch gates
+import gpt62_launch_guard  # noqa: E402 — the same model ruling before a program writes anything
 from oc_client import parse_model_ref  # noqa: E402
 from oc_pins import star_new_program  # noqa: E402
 from oc_card import validate_birth, write_birth  # noqa: E402
@@ -78,9 +79,9 @@ from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_se
 
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
-SOL_MODELS = {"standard": "openai/gpt-6.2-sol", "fast": "openai/gpt-6.2-sol-fast"}
+SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
 # The Conductor defaults to Claude (it reliably stays awake in a background wait); a Sol Conductor is opt-in.
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol62-fast-xhigh"
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol61-fast-xhigh"
 SOL_CONDUCTOR_VARIANT = "xhigh"
 RULE = "=" * 96
 
@@ -92,7 +93,7 @@ RULE = "=" * 96
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors use Claude Opus 5.5 xhigh and GPT-6.2 Sol Fast xhigh while explicit old agents and fork inheritance stay unchanged.,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors use Claude Opus 5.5 xhigh and GPT-6.1 Sol Fast xhigh while explicit agents and fork inheritance stay unchanged.,
 # ]
 def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
                   conductor_speed=None, variant=None) -> tuple[str, str, str]:
@@ -111,7 +112,7 @@ def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model
     for level in (worker_thinking, variant):
         if level is not None and level not in oc_seat.VARIANTS:
             raise ValueError(f"unsupported thinking level: {level}")
-    worker = worker or f"quick-sol62{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'xhigh'}"
+    worker = worker or f"quick-sol61{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'xhigh'}"
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", worker):
         raise ValueError("--worker must name a quick-* agent, never a dispatched cast agent")
     model = model or (SOL_MODELS[conductor_speed] if conductor_speed else DEFAULT_MODEL)
@@ -264,15 +265,18 @@ def skyview_declarations(job_text: str) -> list[dict]:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write: the worker and the Conductor, each on its own backend — OpenCode's live catalog (+ installed agent), or the Claude host: a quick-opus55 worker (model, prompt, Max quota guard, seat cap) and an anthropic/* Conductor (level, composed Conductor prompt, Max quota guard).,
+#   comment=Before any write apply Dan's GPT-6.2 ruling to resolved worker and Conductor choices, then validate each on its own backend: OpenCode's catalog and installed agent or the Claude host's composed prompt quota and seat admission.,
 # ]
-def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False) -> str:
+def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False,
+                   allow_gpt62: bool = False) -> str:
     """Admission of the worker and the Conductor before anything is written → the worker's backend. A Claude worker
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
     OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
     (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
     validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
-    SystemExit, with the Claude exit code on that side."""
+    SystemExit, with the Claude exit code on that side. Dan's model ruling precedes catalog or host admission."""
+    gpt62_launch_guard.check_launch(oc_seat.agent_model(worker), agent=worker, allow_gpt62=allow_gpt62)
+    gpt62_launch_guard.check_launch(f"{model}#{variant}", allow_gpt62=allow_gpt62)
     try:
         backend = oc_seat.seat_backend(worker, None)
         if backend == "claude":
@@ -333,10 +337,12 @@ def created_sid(out: str) -> str | None:
     return m.group(1) if m else None
 
 
-def relaunch_command(root: str, model: str, variant: str, authority: str, title: str) -> str:
+def relaunch_command(root: str, model: str, variant: str, authority: str, title: str,
+                     *, allow_gpt62: bool = False) -> str:
     """The one command that finishes a quick program whose Conductor is not confirmed: oc_launch's own arguments."""
     return shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", root, "--seeded", "--quick",
-                       "--model", model, "--variant", variant, "--authority", authority, "--name", f"⚡ {title}"])
+                       "--model", model, "--variant", variant, "--authority", authority, "--name", f"⚡ {title}"] +
+                      (["--allow-gpt62"] if allow_gpt62 else []))
 
 
 # ----------------------------------------------------------------------------- Workflowy
@@ -453,13 +459,14 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose/runtime checks and Opus-first Conductor default; the job's SkyView, resolved with the other handles before any write, reaches the root note's seed. Preflight immediate Kimi starts before writes, then use the shared seat/Conductor start gates and preserve their exit 10. Scouted workers wait for their actual start gate; posture remains warning-only and suggests non-Kimi Conductor alternatives. Retain root/card/job ordering fork inheritance and the single final wake line, which is the inbox agent's watch line while it covers (oc_launch registered the program with its bell). Quick programs have no worker-start cap: an old --continuations is accepted and ignored with one line.,
+#   comment=Launch a quick program with existing row Purpose/runtime checks and 6.1 Sol worker plus Opus-first Conductor fallbacks; check Dan's GPT-6.2 ruling including an inherited fork model before writes and forward explicit replay overrides. Preserve SkyView resolution root/card/job ordering Kimi exit 10 scouted starts posture and the single final wake line; old --continuations remains ignored.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
 
     Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
     Explicit Kimi choices remain allowed when their shared open-seat admission has room.
+    Dan's model ruling is checked before writes; an explicit replay override reaches both actual starters.
     """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
@@ -501,6 +508,7 @@ def main() -> int:
     ap.add_argument("--session", help="the Manager session number for the workers' labels "
                                       "(default scripts/.oc_config.json)")
     ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
+    ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     a = ap.parse_args()
 
     # ---- local checks
@@ -554,6 +562,9 @@ def main() -> int:
             if not before:
                 raise SystemExit(f"❌ nothing follows the latest user message of {fork_from}, so the fork has no stable "
                                  "boundary: run this from inside the Manager's turn, or pass --before msg_…")
+        source = oc_seat.session_of(fork_from)
+        gpt62_launch_guard.check_launch((source or {}).get("model"), agent=(source or {}).get("agent"),
+                                       allow_gpt62=a.allow_gpt62)
 
     # ---- Workflowy checks
     found = asyncio.run(check(a, job_text))
@@ -561,7 +572,8 @@ def main() -> int:
     map_handles = found["maps"]
     skyview = found.get("skyview")
 
-    check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run)
+    check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run,
+                   **({"allow_gpt62": True} if a.allow_gpt62 else {}))
 
     # Read the existing seats once for the whole plan, not once per requested
     # model. These are not reservations: each actual starter rechecks under the
@@ -615,11 +627,13 @@ def main() -> int:
             if a.route == "fork":
                 worker_sid = oc_seat.start_quick_fork(source=fork_from, before=before, socket=job, program=root,
                                                       title=a.title, map_handles=map_handles, lookup_conductor=False,
-                                                      conductor_n=1, launcher="oc_quick", row=a.row)
+                                                      conductor_n=1, launcher="oc_quick", row=a.row,
+                                                      **({"allow_gpt62": True} if a.allow_gpt62 else {}))
             else:
                 worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
                                                  lookup_conductor=False, conductor_n=1, map_handles=map_handles,
-                                                 launcher="oc_quick", row=a.row)
+                                                  launcher="oc_quick", row=a.row,
+                                                  **({"allow_gpt62": True} if a.allow_gpt62 else {}))
             state = "running"
         except oc_kimi_seats.SeatLimit:
             worker_limit = True
@@ -641,6 +655,8 @@ def main() -> int:
     # ---- 5. the Conductor
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded", "--quick",
            "--model", a.model, "--variant", a.variant, "--authority", a.authority, "--name", f"⚡ {a.title}"]
+    if a.allow_gpt62:
+        cmd.append("--allow-gpt62")
     print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded --quick --model {a.model} --variant {a.variant}", flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
@@ -661,7 +677,7 @@ def main() -> int:
               "same launch again: it starts the Conductor if none was created, binds the Claude Conductor an earlier "
               "attempt created and ignited (checked on the host), and otherwise refuses and writes nothing; it never "
               "starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
-        print(f"     {relaunch_command(root, a.model, a.variant, a.authority, a.title)}")
+        print(f"     {relaunch_command(root, a.model, a.variant, a.authority, a.title, allow_gpt62=a.allow_gpt62)}")
     if conductor or created:
         print(watched or oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)

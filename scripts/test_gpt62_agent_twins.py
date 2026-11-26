@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Offline checks for the GPT-6.2 Sol/Astra agent twins and the Manager generator defaults.
+"""Offline checks for the retained GPT-6.2 Sol/Astra agent twins and the Manager generator defaults.
 
     bash scripts/run_tests.sh scripts/test_gpt62_agent_twins.py
 
 The twins are copies of the 6.1 agent files with a new model id and a description carrying the published 6.2 prices
-and the harness operating window. The Manager generators must default to 6.2 while keeping their old speed and effort.
+and the harness operating window. Dan ruled GPT-6.2 out for every role, so each twin's description now leads with the
+NOT FOR USE notice and names its exact 6.1 twin, while the Manager generators default back to 6.1 at their old speed
+and effort. The files stay installed for replays and explicit experiments.
 """
 from __future__ import annotations
 
@@ -24,6 +26,8 @@ except ImportError:  # pragma: no cover
 AGENTS = Path(__file__).resolve().parents[1] / "agents" / "agent"
 LEVELS = ("low", "medium", "high", "xhigh", "max")
 WORKER_DENIED_TOOLS = {"subagent", "execute", "question", "skill"}
+NOTICE = ('[NOT FOR USE: Dan, Manager-Session-330: "We\'re not going to be using GPT-6.2 under any '
+          'circumstances, for any role, period."] ')
 
 SOL = {
     "sol62": ("sol61", "openai/gpt-6.2-sol#high"),
@@ -109,13 +113,19 @@ class Gpt62AgentTwins(unittest.TestCase):
                     self.assertEqual(body, split(sibling.read_text(encoding="utf-8"))[1],
                                      f"{name}.md must keep {source}.md's body of instructions")
 
+    def test_descriptions_lead_with_the_not_for_use_notice_and_name_the_twin(self):
+        for name, (source, _) in sorted(TWINS.items()):
+            description = yaml.safe_load(split((AGENTS / f"{name}.md").read_text(encoding="utf-8"))[0])["description"]
+            with self.subTest(agent=name):
+                self.assertTrue(description.startswith(NOTICE), "lead the description with Dan's NOT FOR USE notice")
+                self.assertIn(f"Use {source} instead.", description, f"name the exact 6.1 twin {source}")
+
     def test_descriptions_state_the_harness_window_and_published_prices(self):
         for name in sorted(TWINS):
             description = yaml.safe_load(split((AGENTS / f"{name}.md").read_text(encoding="utf-8"))[0])["description"]
             with self.subTest(agent=name):
                 self.assertIn("872,000", description, "state the harness operating window")
                 self.assertIn("harness cap", description, "the 872,000 window is a harness cap, not the model window")
-                self.assertNotIn("6.1", description)
                 self.assertNotIn("2.5", description, "the old 2.5 subscription proxy is not a measured 6.2 multiplier")
                 for price in (SOL_PRICES if "sol" in name else ASTRA_PRICES):
                     self.assertIn(price, description)
@@ -125,15 +135,15 @@ class Gpt62AgentTwins(unittest.TestCase):
         actual = {p.name for p in AGENTS.glob("*62*or.md")}
         self.assertEqual(actual, expected)
 
-    def test_manager_generators_default_to_6_2_at_their_old_speed_and_effort(self):
-        self.assertIn("model: openai/gpt-6.2-sol-fast#xhigh\n", quick_builder.HEADER)
-        self.assertIn("model openai/gpt-6.2-sol#medium", quick_builder.HEADER)
-        self.assertIn("openai/gpt-6.2-sol-fast#max", quick_builder.HEADER)
-        self.assertNotIn("gpt-6.1", quick_builder.HEADER)
+    def test_manager_generators_default_to_6_1_at_their_old_speed_and_effort(self):
+        self.assertIn("model: openai/gpt-6.1-sol-fast#xhigh\n", quick_builder.HEADER)
+        self.assertIn("model openai/gpt-6.1-sol#medium", quick_builder.HEADER)
+        self.assertIn("openai/gpt-6.1-sol-fast#max", quick_builder.HEADER)
+        self.assertNotIn("gpt-6.2", quick_builder.HEADER)
         self.assertNotIn("2.5 times", quick_builder.HEADER)
         self.assertIn("872,000", quick_builder.HEADER)
-        self.assertEqual(gpt_builder.MODEL, "openai/gpt-6.2-sol-fast#medium")
-        self.assertNotIn("gpt-6.1", gpt_builder.DESCRIPTION)
+        self.assertEqual(gpt_builder.MODEL, "openai/gpt-6.1-sol-fast#medium")
+        self.assertNotIn("gpt-6.2", gpt_builder.DESCRIPTION)
         self.assertIn("872,000", gpt_builder.DESCRIPTION)
 
     def test_both_generated_manager_agents_are_current(self):

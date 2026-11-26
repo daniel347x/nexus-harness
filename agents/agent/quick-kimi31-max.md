@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · THINKING LEVEL MAX] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan''s Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol62-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK WORKER · THINKING LEVEL MAX] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan''s Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
 model: kimi-code-plan-global/k3.1-pro#max
 permissions:

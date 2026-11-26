@@ -18,7 +18,7 @@ Only invocation-specific allocation announcements (or the fork owner's known-id 
 ownership; source/correction/wait/busy-holder references never do. A late failure keeps a positively known allocation.
 
 THE JOURNEY (TEST-03)
-  1. dispatch a LEAD PRE-PASS on the pinned model/level (default pin: openai/gpt-6.2-sol-fast#xhigh),
+  1. dispatch a LEAD PRE-PASS on the pinned model/level (default pin: openai/gpt-6.1-sol-fast#xhigh),
   2. wait for it to finish, record its id and reading evidence,
   3. F1 = direct same-level fork, wait, inspect wait AND info, compare its copied history to the base,
   4. F2 = direct CHANGED-level fork (its own direct fork of the base), wait; a MISS is allowed, its effective effort
@@ -61,8 +61,8 @@ MANIFEST (JSON; every handle is an AP the Conductor already owns and wrote; noth
     "schema": "pre-seeded-feature-smoke/1",
     "label": "pps-feature-smoke",
     "program": "[ap:PROG]",
-    "agent": "sol62-xhigh",
-    "model": "openai/gpt-6.2-sol-fast#xhigh",
+    "agent": "sol61-xhigh",
+    "model": "openai/gpt-6.1-sol-fast#xhigh",
     "changed_level": "high",
     "sockets": {"prepass": "[ap:PP01]", "f1": "[ap:F101]", "f2": "[ap:F201]",
                 "extension": "[ap:EX01]", "f3": "[ap:F301]"},
@@ -334,7 +334,7 @@ def load_manifest(path) -> dict:
     parsed = MODEL_RE.match(model)
     if not parsed or not parsed.group("level"):
         raise SmokeError(f"model: {model!r} must be provider/model#level (pin the Fast base explicitly, e.g. "
-                         "openai/gpt-6.2-sol-fast#xhigh)")
+                         "openai/gpt-6.1-sol-fast#xhigh)")
     if parsed.group("level") not in VARIANTS:
         raise SmokeError(f"model level {parsed.group('level')!r} is not one of {VARIANTS}")
     m["model_ref"] = {"providerID": parsed.group("provider"), "id": parsed.group("model"),
@@ -1544,7 +1544,7 @@ class Smoke:
 #   id=auto-beacon@oc_feature_smoke-main-9f2c,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opt-in finished-feature smoke with a GPT-6.2 Sol Fast manifest example; explicit manifests pin the real seat journey and copied-history identity recall obedience and post-proxy effort checks with exact-id cleanup. Exit zero passes one fails a required observation and two is incomplete.,
+#   comment=Opt-in finished-feature smoke entry (from oc_cache_check --feature-smoke) with a GPT-6.1 Sol Fast manifest example: one owned-input manifest drives the real oc_seat dispatch/fork/resume/wait/info journey, recomputes B/N from each fork's copied history, compares both accounts, checks copies/identity/framing/recall/obedience/post-proxy effort and deletes every exact id; exit 0 pass · 1 required observation failed · 2 incomplete.,
 # ]
 def main(*, manifest, receipt_dir=None, state_dir=None, wait_max: float = 1800) -> int:
     """Run the finished-feature smoke from one manifest → its exit code (0 pass · 1 required observation failed · 2

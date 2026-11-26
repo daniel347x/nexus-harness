@@ -200,6 +200,17 @@ def refused(**kw) -> tuple[object, str]:
     return e.value.code, out.getvalue()
 
 
+@pytest.mark.parametrize("inherit", [False, True])
+def test_model_ruling_precedes_registry_writes_for_explicit_and_inherited_conductors(env, monkeypatch, inherit):
+    import gpt62_launch_guard as guard
+    monkeypatch.setattr(guard, "WARNING_ONLY", False)
+    monkeypatch.delenv("OC_ALLOW_GPT62", raising=False)
+    env.wf.note = root_note(OLD_ROW.replace("gpt-6.1-sol", "gpt-6.2-sol"))
+    code, _ = refused(model=None if inherit else "openai/gpt-6.2-sol", self_resume=inherit, target=0.7)
+    assert "openai/gpt-6.1-sol#xhigh" in code
+    assert not env.wf.writes and not env.created
+
+
 def kimi_count(n=4, predecessor=None):
     return {"known": True, "seats": [
         {"id": predecessor if predecessor and i == 0 else f"ses_kimi_{i}",
@@ -230,7 +241,7 @@ def test_kimi_conductor_refuses_before_registry_writes_even_with_force(env, tmp_
     code, out = refused(model="kimi-code-plan-global/k3.1-pro", variant="max", force=True,
                         seeded=mode == "seeded", resume=mode == "resume")
     assert code == 10 and calls == [1]
-    assert "4 open seats, limit 4" in out and "sol62-max (--model openai/gpt-6.2-sol --variant max)" in out
+    assert "4 open seats, limit 4" in out and "sol61-max (--model openai/gpt-6.1-sol --variant max)" in out
     assert not env.wf.writes and not env.created
 
 

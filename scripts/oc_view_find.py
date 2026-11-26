@@ -25,7 +25,7 @@ The search (start_find) writes the index and the fixed prompt (find_prompt), cap
 (`🔎 Boom find · …`, untagged) in the caller's Manager-Session Dock and starts one programless quick seat, the
 finder: default quick-ds41go-flash (DeepSeek on OpenCode Go), --find-agent AGENT or OC_VIEW_FIND_AGENT; a start
 refusal falls back once to quick-ds41-flash (the same model on OpenRouter); under the no-Chinese rule the finder is
-quick-haiku55-high, falling back to quick-sol62-medium. The finder answers from the index when it can and digs
+quick-haiku55-high, falling back to quick-sol61-medium. The finder answers from the index when it can and digs
 (sift, search, cards; archives included) only when it cannot, writing `match [ap:CORE] · why` lines to its answer
 file. run_find waits for it (--wait, default 540 s, a Manager's own foreground wait 30 s; past it, one
 --wait-on line and exit 0 for a proven Manager, 2 for other callers; a Manager re-arms in the background), renders each match
@@ -54,7 +54,7 @@ DEFAULT_FIND_AGENT = "quick-ds41go-flash"
 FIND_AGENT_ENV = "OC_VIEW_FIND_AGENT"
 NO_CHINESE_FIND_AGENT = "quick-haiku55-high"
 # One start fallback when the start itself is refused (CAST [ap:DDXU5A]'s outage order), never a second.
-START_FALLBACK = {"quick-ds41go-flash": "quick-ds41-flash", "quick-haiku55-high": "quick-sol62-medium"}
+START_FALLBACK = {"quick-ds41go-flash": "quick-ds41-flash", "quick-haiku55-high": "quick-sol61-medium"}
 MANAGER_SESSIONS = "adee3c89"     # every program root lives under this Dock (the program-sifting lens's root)
 CARD_LENS = '{"tags": ["prog-card"], "root": "adee3c89"}'
 ROOT_LENS = '{"tags": ["prog-root"], "root": "adee3c89"}'

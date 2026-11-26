@@ -428,7 +428,7 @@ def test_launch_finder_falls_back_once_on_a_start_refusal(monkeypatch):
         "ses_fallback", ["quick-ds41go-flash", "quick-ds41-flash"], True, "quick-ds41go-flash")
 
 
-def test_launch_finder_falls_back_once_from_the_no_chinese_agent_to_the_sol62_twin(monkeypatch):
+def test_launch_finder_falls_back_once_from_the_no_chinese_agent_to_the_sol61_twin(monkeypatch):
     import oc_view_research as research
     monkeypatch.setattr(research, "_registered_quick", lambda agent: True)
     monkeypatch.setattr(research, "research_launch", lambda agent: {"agent": agent, "model": f"m/{agent}", "variant": None})
@@ -442,7 +442,7 @@ def test_launch_finder_falls_back_once_from_the_no_chinese_agent_to_the_sol62_tw
     monkeypatch.setattr(research, "_start_one", start_one)
     sid, launch = find.launch_finder("quick-haiku55-high", socket="[ap:SOCKET]", title="t", log_path="/dev/null")
     assert (sid, started, launch["fallback"], launch["requested"]) == (
-        "ses_fallback", ["quick-haiku55-high", "quick-sol62-medium"], True, "quick-haiku55-high")
+        "ses_fallback", ["quick-haiku55-high", "quick-sol61-medium"], True, "quick-haiku55-high")
 
 
 def run_main(monkeypatch, argv, stdin=""):

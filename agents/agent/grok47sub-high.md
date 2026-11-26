@@ -1,5 +1,5 @@
 ---
-description: '[THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan''s Grok Ultra subscription (OpenCode''s built-in xAI subscription OAuth, the active credential of provider xai: the Ultra weekly pool pays, not the metered API) — 500,000-token window; reasoning_effort low|medium|high|xhigh (xAI default high). Implementer seats, especially detailed-spec execution ([ap:KCTALZ]). OpenCode''s cost column shows the API-equivalent value at xAI''s API rates, not a bill. Fallback: sol62-high.'
+description: '[THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan''s Grok Ultra subscription (OpenCode''s built-in xAI subscription OAuth, the active credential of provider xai: the Ultra weekly pool pays, not the metered API) — 500,000-token window; reasoning_effort low|medium|high|xhigh (xAI default high). Implementer seats, especially detailed-spec execution ([ap:KCTALZ]). OpenCode''s cost column shows the API-equivalent value at xAI''s API rates, not a bill. Fallback: sol61-high.'
 mode: subagent
 model: xai/grok-4.7#high
 permissions:

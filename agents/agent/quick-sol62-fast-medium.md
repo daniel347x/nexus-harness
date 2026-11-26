@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[NOT FOR USE: Dan, Manager-Session-330: "We''re not going to be using GPT-6.2 under any circumstances, for any role, period."] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-medium instead.'
 mode: subagent
 model: openai/gpt-6.2-sol-fast#medium
 permissions:

@@ -187,13 +187,14 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork after existing authority calling-shell and context proofs; inside the start lock retain cap and per-call claims, then gate the inherited Kimi Code model across fork and first send with no predecessor exclusion. Preserve native model/location launch stamps result AP and uncertain-input receipts; no Claude-host dependency. The gather of the held-back groups begins after the Manager check; the first message (the one fork text, the foreground sentence, the always group and the menu) is sent without waiting for it, and the groups are saved with the fork's Launch doctrine when it lands.,
+#   comment=OpenCode Manager self-fork after authority calling-shell and context proofs; apply Dan's GPT-6.2 ruling to the inherited model before allocation and retain in-lock cap/claims plus Kimi admission across fork and send. Preserve native model/location stamps result AP uncertain-input receipts and nonblocking held-back reads; no Claude-host dependency.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
-          row=None):
+          row=None, allow_gpt62=False):
     """Start the Manager's native fork: the shared text, the `always` group and the held-back menu go out at once;
     the routing and launch groups are saved, with the fork's Launch doctrine, when their gather lands
-    (ManagerFork.saver). `forklift` is the call's hint: today's labels and title, both groups in the first batch."""
+    (ManagerFork.saver). `forklift` is the call's hint: today's labels and title, both groups in the first batch.
+    Dan's model ruling checks the actual inherited model, with an explicit replay override when supplied."""
     import oc_running
     if seat is None:
         import oc_seat as seat
@@ -215,6 +216,8 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     model = dict(session.get("model") or {})
     if variant:
         model["variant"] = variant
+    import gpt62_launch_guard
+    gpt62_launch_guard.check_launch(model, agent=session.get("agent"), allow_gpt62=allow_gpt62, environ=env)
     from oc_common import context_profile, profile_target
     number = oc_seat.manager_session()
     kind = "🚜 forklift" if forklift else "⚡ quick fork worker"

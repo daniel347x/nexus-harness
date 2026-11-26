@@ -502,12 +502,12 @@ healthy programs running, keep your own quota timer only while no selected watch
 and observe every account still in use.
 A GPT switch is `bash scripts/oc.sh chatgpt_accounts use LABEL`: it resolves the label through
 `~/.config/opencode-companion/chatgpt-accounts.json`, activates that saved login once, waits for the
-public available catalog to report `openai/gpt-6.2-sol-fast` in the service default Location, the
+public available catalog to report `openai/gpt-6.1-sol-fast` in the service default Location, the
 probe folder (`/tmp`, or `--directory PATH`) and every running session's Location, then requires one
 low-effort exact-model `OK` turn through the live service and proxy. The named probe session is
 deleted and no title turn runs; a cleanup failure names only that probe for removal and does not
 undo a working login. Idle or newly opened Locations are not certified. Success reports
-`LABEL ready: openai/gpt-6.2-sol-fast answered OK;
+`LABEL ready: openai/gpt-6.1-sol-fast answered OK;
 catalogs ready in N observed Locations (not an atomic fleet switch)`; any quota line it adds is a
 cached historical reading (`oc.sh usage --provider chatgpt` reads fresh). If an activation fails
 verification it activates the previous saved login again and verifies catalogs and that same model
@@ -590,7 +590,7 @@ outside is not part of it. Dan may change the default or name a different helper
 program; never supply the native identity as `--parent-seat`. Work that must outlive the
 conversation goes through the scripts (`oc.sh quick`, or `oc.sh seat quick --agent quick-opus55-‹level›`
 as a top-level seat). **GPT speed has no default:** at each launch and steer, choose Fast (the
-priority tier — 2 times Standard API pricing for GPT-6.2 Sol, with subscription points unmeasured) or ordinary non-Fast Sol at the
+priority tier — 2 times Standard API pricing for GPT-6.1 Sol, with subscription points unmeasured) or ordinary non-Fast Sol at the
 same thinking level, by the week's program load and the risk of running out of allotment before the
 next reset. Pass `--worker-speed fast|standard` and, for a Sol Conductor, `--conductor-speed fast|standard`
 explicitly; the quick launcher's Fast/xhigh fallback is mechanical, not the policy default. Change a

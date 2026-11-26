@@ -1,5 +1,5 @@
 ---
-description: '[THINKING LEVEL MAX] GLM-5.4 via Z.AI DIRECT on Dan''s GLM Coding Plan subscription (provider zai-coding-plan, the plan''s own endpoint /api/coding/paas/v4: flat rate, $0 per token; its 5-hour and weekly credit windows pay) — 1,000,000-token window, 131,072 output, thinking low · high · max. For spec-driven implementer seats and legwork. Fallback: sol62-max. Never in a company-facing program (no Chinese model).'
+description: '[THINKING LEVEL MAX] GLM-5.4 via Z.AI DIRECT on Dan''s GLM Coding Plan subscription (provider zai-coding-plan, the plan''s own endpoint /api/coding/paas/v4: flat rate, $0 per token; its 5-hour and weekly credit windows pay) — 1,000,000-token window, 131,072 output, thinking low · high · max. For spec-driven implementer seats and legwork. Fallback: sol61-max. Never in a company-facing program (no Chinese model).'
 mode: subagent
 model: zai-coding-plan/glm-5.4#max
 permissions:

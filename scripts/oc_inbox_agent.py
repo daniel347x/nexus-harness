@@ -74,7 +74,7 @@ EVERY, HOT_EVERY = 15 * 60, 60 * 60   # the batch window: 15 minutes, an hour wh
 TICK_MAX = 3000             # seconds after the due time a tick waits for the primary's turn and its reply
 KEEP_DAYS = 7               # settled items and finished batches leave state.json after this (the log keeps them)
 EXIT = {"covering": 0, "starting": 3, "overdue": 4, "stopped": 5}
-MODELS = {"grok": "quick-grok47sub-high", "kimi": "quick-kimi31-max", "gpt": "quick-sol62-xhigh"}
+MODELS = {"grok": "quick-grok47sub-high", "kimi": "quick-kimi31-max", "gpt": "quick-sol61-xhigh"}
 AGENT = MODELS["grok"]
 ROW = "MGR_TOOL.inbox"
 TARGET = "0.3"
@@ -431,8 +431,8 @@ def agent_for(model: str | None, agent: str | None) -> tuple[str, str | None]:
     if not model:
         return AGENT, None
     key = model.strip().lower()
-    key = {"grok47": "grok", "kimi31": "kimi", "kimi31-max": "kimi", "sol": "gpt", "sol62": "gpt",
-           "sol62-xhigh": "gpt"}.get(key, key)
+    key = {"grok47": "grok", "kimi31": "kimi", "kimi31-max": "kimi", "sol": "gpt", "sol61": "gpt",
+           "sol61-xhigh": "gpt"}.get(key, key)
     if key in MODELS:
         return MODELS[key], None
     return AGENT, f"--model {model!r} is not grok, kimi or gpt: starting {AGENT} (pass --agent for any other seat)"

@@ -243,8 +243,8 @@ to the workers it starts), `quick --fork-self` with or without `--forklift`, and
 Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):
 
 ```bash
-bash scripts/oc_seat.sh dispatch --agent sol62-xhigh --lead --pre-pass \
-  --model openai/gpt-6.2-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
+bash scripts/oc_seat.sh dispatch --agent sol61-xhigh --lead --pre-pass \
+  --model openai/gpt-6.1-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
 bash scripts/oc_seat.sh wait RETURNED_BASE_ID --max 540
 bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB1]' --no-wait
 bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB2]' --variant high --no-wait
@@ -1578,9 +1578,9 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 ## Quick-run model selection
 
-`oc.sh quick` launches a **GPT-6.2 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
+`oc.sh quick` launches a **GPT-6.1 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
 subscription; it stays awake in a background wait, which Sol Conductors have failed to do). **GPT speed has no
-default:** at each launch and steer, choose Fast (the priority tier — the older Sol subscription proxy is about 2.5×, not a measured 6.2 multiplier, for the
+default:** at each launch and steer, choose Fast (the priority tier — about 2.5 times ordinary Sol's subscription usage for the
 same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is going — program load
 and the risk of running out of allotment before the next reset. State it explicitly:
 `--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
@@ -1591,11 +1591,17 @@ Existing selectors remain; do not combine `--worker` with worker dimension flags
 Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
 Change a running program's speed by steer; its Conductor changes its own speed at its next self-resume.
 Manager-direct `subagent` uses `agent: manager-quick` and its native `model` override, e.g.
-`openai/gpt-6.2-sol#medium` or `openai/gpt-6.2-sol-fast#xhigh`; choose and pass speed and level explicitly on each
+`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; choose and pass speed and level explicitly on each
 fresh call. Omitted `model` uses the generated Fast/xhigh wrapper fallback, not a speed policy.
-The fallback is `quick-sol62-fast-xhigh`; `quick-astra62-LEVEL` offers GPT-6.2 Astra.
-Old `sol61` / `astra` agents remain explicit choices. The retained 872K harness operating cap is not an upstream
+The fallback is `quick-sol61-fast-xhigh`; `quick-astra-LEVEL` offers GPT-6 Astra. The GPT-6.2 agents (`sol62*`,
+`astra62*`, `quick-sol62*`, `quick-astra62*`) stay installed for explicit replays and experiments only: Dan ruled
+GPT-6.2 out for every role, and each of their descriptions says so. The retained 872K harness operating cap is not an upstream
 ceiling proof. Install agents/config through `restart_oc_server.sh --activate`; a warm restart keeps workers running.
+The shared GPT-6.2 launch guard names Dan's ruling and the exact older model/agent twin on `seat create|fork|quick|dispatch`,
+Manager self-forks, `quick` and `launch`, after resolving the actual model. It currently **warns, rather than refuses**,
+because the running model A/B program [ap:58NKE4] still names 6.2 workers in its cast; Conversation view has moved to 6.1.
+Explicit experiment replays may pass `--allow-gpt62` to those launch commands or set `OC_ALLOW_GPT62=1`.
+Running sessions and ordinary `seat resume` are never changed by this launch-only guard.
 Real quick launches refuse
 missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
 Before it starts anything, `oc.sh quick` (its Conductor and a fresh or scouted worker) and `oc.sh seat quick` (a fresh

@@ -5,9 +5,12 @@
 the Manager's folder (manager-sessions) has no AGENTS.md, so the child's system prompt is just this agent's body. The body
 is therefore the quick worker's whole doctrine (quick-worker/AGENTS.md, the ONE source), behind a short preamble for the
 differences. Never edit manager-quick.md by hand: edit quick-worker/AGENTS.md; the restart script regenerates this file.
+`--source PATH` regenerates from another copy of that doctrine (a sibling repository's worktree), for a branch whose
+doctrine edit has not reached the primary checkout yet.
 """
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -15,9 +18,9 @@ SOURCE = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md")
 TARGET = REPO / "agents" / "agent" / "manager-quick.md"
 
 HEADER = """---
-description: '[QUICK WORKER FOR THE MANAGER · wrapper fallback GPT-6.2 Sol Fast/XHIGH] GPT speed has no default: choose Fast (priority service tier: 2 times the Standard rate in API pricing; subscription points unmeasured) or ordinary non-Fast Sol at the same level by program load and allotment risk before the next reset. At each launch and steer, pass speed/thinking explicitly through the subagent model string, e.g. model openai/gpt-6.2-sol#medium or openai/gpt-6.2-sol-fast#max. Sol is $2 input / $0.10 cached input / $10 output per M Standard ($4 / $0.20 / $15 above 272K input); 872,000-token harness operating window. Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand.'
+description: '[QUICK WORKER FOR THE MANAGER · wrapper fallback GPT-6.1 Sol Fast/XHIGH] GPT speed has no default: choose Fast (priority service tier: 2 times the Standard rate in API pricing; subscription points unmeasured) or ordinary non-Fast Sol at the same level by program load and allotment risk before the next reset. At each launch and steer, pass speed/thinking explicitly through the subagent model string, e.g. model openai/gpt-6.1-sol#medium or openai/gpt-6.1-sol-fast#max. Sol is $2 input / $0.10 cached input / $10 output per M Standard ($4 / $0.20 / $15 above 272K input); 872,000-token harness operating window. Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand.'
 mode: subagent
-model: openai/gpt-6.2-sol-fast#xhigh
+model: openai/gpt-6.1-sol-fast#xhigh
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}
@@ -39,9 +42,10 @@ You are a **QUICK WORKER** started directly by Dan's Manager with the `subagent`
 """
 
 
-def build() -> bool:
+def build(source: Path | None = None) -> bool:
     """Write the agent file; True when it changed."""
-    body = SOURCE.read_text(encoding="utf-8")
+    source_path = SOURCE if source is None else source
+    body = source_path.read_text(encoding="utf-8")
     text = HEADER + PREAMBLE + body
     if TARGET.exists() and TARGET.read_text(encoding="utf-8") == text:
         return False
@@ -50,4 +54,8 @@ def build() -> bool:
 
 
 if __name__ == "__main__":
-    print(f"{TARGET.name}: {'regenerated' if build() else 'already current'} from {SOURCE}")
+    parser = argparse.ArgumentParser(description="Regenerate agents/agent/manager-quick.md from the quick-worker doctrine.")
+    parser.add_argument("--source", type=Path, default=SOURCE,
+                        help="the doctrine copy to generate from (default: the primary quick-worker checkout)")
+    args = parser.parse_args()
+    print(f"{TARGET.name}: {'regenerated' if build(args.source) else 'already current'} from {args.source}")

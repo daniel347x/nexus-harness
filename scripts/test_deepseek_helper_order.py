@@ -11,7 +11,7 @@ QUICK_ORDER = (
     "quick-ds41go-flash", "quick-ds41ollama-flash", "quick-ds41cmdcode-flash",
     "quick-ds41opendesign-flash", "quick-ds41-flash",
 )
-TAIL = ("quick-glm53sub-flash-high", "quick-haiku55-high", "quick-luna6-high", "quick-sol62-low")
+TAIL = ("quick-glm53sub-flash-high", "quick-haiku55-high", "quick-luna6-high", "quick-sol61-low")
 
 
 def assert_order(text, names=QUICK_ORDER):
@@ -26,7 +26,7 @@ def test_shared_doctrine_and_generated_manager_keep_the_full_outage_order():
     assert_order(section[section.index("After Go:"):], QUICK_ORDER[1:] + TAIL)
     assert "The fallbacks are for outages only" in section
     assert "later ends in a provider error" in section and "same socket" in section
-    assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol62-medium`, then yourself." in section
+    assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol61-medium`, then yourself." in section
     assert generator.TARGET.read_text(encoding="utf-8") == generator.HEADER + generator.PREAMBLE + source
 
 
