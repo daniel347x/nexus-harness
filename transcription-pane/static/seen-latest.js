@@ -9,7 +9,7 @@
 (() => {
   const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, PEEK = 28, UNDO_MS = 10000, pulses = new WeakMap(), ledgers = new Map();
   const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], live: null});
-  const inert = Object.freeze({enabled: false, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
+  const inert = Object.freeze({enabled: false, attach() {}, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none, noted: () => null});
   const said = text => typeof text === 'string' && !!text.trim();
   const assistantText = row => row.kind === 'assistant' && said(row.text) && row.isMeta !== true;
@@ -153,7 +153,7 @@
   //   id=opc-pane@createSeenTracker,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared rounds and read state for both devices' pills: each assistant message with text is a round, even with calls. Explicit marks alone decide each completed message's read state by its existing item key; scrolling, jumping, Following and reloads never mark it. The row-level observer tracks only new arrivals in the unfinished tail for the amber cue and pulse; quiet clears that cue. Node-less outlines feed the same ledger. Without IntersectionObserver it is inert.,
+  //   comment=The shared rounds and read state for both devices' pills: each assistant message with text is a round, even with calls. Explicit marks alone decide each completed message's read state by its existing item key; scrolling, jumping, Following and reloads never mark it. The row-level observer tracks only new arrivals in the unfinished tail for the amber cue and pulse; quiet clears that cue. Node-less outlines feed the same ledger. Without IntersectionObserver it is inert. Rows register in two synchronous phases: attach(node) only writes (it creates or re-appends the row's end sentinel and observes it once, reading no geometry and changing no seen state); track(node) attaches if needed and then samples exactly as the single call always did. A row attached but not yet tracked is untracked for isSeen and round positions.,
   // ]
   function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
@@ -171,9 +171,10 @@
       const r = end.getBoundingClientRect(), v = viewport.getBoundingClientRect();
       return r.top <= v.bottom + SLACK && r.bottom >= v.top;
     }
-    // Where a tracked row's end is now: above, below or in the viewport; null when it is not rendered.
+    // Where a tracked row's end is now: above, below or in the viewport; null when it is not rendered, or when the row
+    // is attached but not yet sampled (an attached-only row is untracked here, and its sentinel is not read).
     function where(node) {
-      const end = node.isConnected && records.get(node)?.end;
+      const record = node.isConnected && records.get(node), end = record?.sampled && record.end;
       if (!end || !end.getClientRects().length) return null;
       const r = end.getBoundingClientRect(), v = viewport.getBoundingClientRect();
       return r.top > v.bottom + SLACK ? 'below' : r.bottom < v.top ? 'above' : 'in';
@@ -193,21 +194,34 @@
       }
       if (changed) onChange?.();
     }, {root: viewport, rootMargin: `0px 0px ${SLACK}px 0px`});
-    // Register a row node after it is rendered (and again after every repaint of it): keeps its sentinel last and
-    // answers whether the row has just become unseen (new material arrived). live: it arrived from the live tail; it is
-    // new unless its end is on a displayed screen now (viewed). Anything else a read brings is born seen (not viewed).
-    function track(node, {live = false, version = ''} = {}) {
-      let record = records.get(node);
+    // Attach a row node after it is written (and again after any write that may displace its sentinel): DOM writes
+    // only. The first call creates the row's zero-height end sentinel, records it and observes it once; a later call
+    // only re-appends that same sentinel when it is no longer last. It reads no geometry and changes no seen state, so
+    // an attached row stays untracked until its first track.
+    function attach(node) {
+      const record = records.get(node);
       if (!record) {
         const end = node.ownerDocument.createElement('i');
         end.className = 'seen-end'; end.setAttribute('aria-hidden', 'true');
-        record = {end, version, height: 0, viewed: false}; records.set(node, record); owners.set(end, node);
+        records.set(node, {end, version: null, height: 0, viewed: false, sampled: false}); owners.set(end, node);
         node.append(end); observer.observe(end);
+        return;
+      }
+      if (node.lastChild !== record.end) node.append(record.end);
+    }
+    // Sample a row node after it is rendered (and again after every repaint of it): attaches it if needed, then
+    // answers whether the row has just become unseen (new material arrived). live: it arrived from the live tail; it is
+    // new unless its end is on a displayed screen now (viewed). Anything else a read brings is born seen (not viewed).
+    // A row's first track is its first sample whatever its version (sampled, not version, decides); later ones compare.
+    function track(node, {live = false, version = ''} = {}) {
+      attach(node);
+      const record = records.get(node);
+      if (!record.sampled) {
+        record.sampled = true; record.version = version;
         if (live && !(shown() && endInView(record))) { unseen.add(node); return true; }
         record.height = node.offsetHeight; record.viewed = live;
         return false;
       }
-      if (node.lastChild !== record.end) node.append(record.end);
       if (version === record.version) return false;
       record.version = version;
       if (unseen.has(node)) return false;
@@ -221,7 +235,7 @@
       for (const node of unseen) if (node.isConnected) markSeen(node);
       unseen.clear();
     }
-    const isSeen = node => records.has(node) && !unseen.has(node);
+    const isSeen = node => !!records.get(node)?.sampled && !unseen.has(node);  // an attached-only row is not seen yet
     // Unseen rows whose end is still under the viewport (count), and how many of those are final replies (the page's
     // own classification, read now); a hidden row is not counted, and a row no longer in the page is dropped. An unseen
     // row whose end is on a displayed screen right now is marked seen here too, so a frame the observer has not
@@ -362,7 +376,7 @@
       }
       return counts;
     }
-    return Object.freeze({enabled: true, track, quiet, isSeen, below, tally, rounds, noted});
+    return Object.freeze({enabled: true, attach, track, quiet, isSeen, below, tally, rounds, noted});
   }
   // A row's item keys (its own message's and its tool calls'), and the session part of a key ("item:<session>@").
   const keysOf = item => Array.isArray(item?.keys) ? item.keys : typeof item?.star?.key === 'string' ? [item.star.key] : [];
