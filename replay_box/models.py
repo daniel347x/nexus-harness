@@ -99,6 +99,11 @@ MODEL_ARMS = {
     # DECISION [ap:CGEI56] Addendum 1 (Dan, ~10:55 UTC): two more, the round is 15 arms; MiniMax M3 stays beside M3.1
     "beam-max": {"providerID": "openrouter", "id": "reflection/beam-1.0-501b-a23b", "variant": "max"},
     "minimaxm31flash-max": {"providerID": "openrouter", "id": "minimax/minimax-m3.1-flash", "variant": "max"},
+    # DECISION [ap:5QTHWD] (Dan, ~11:15 UTC): Claude Opus 5.5 at max, high and medium on round 1's Anthropic API route,
+    # beside round 1's opus-xhigh: only the level (output_config.effort) differs
+    "opus-max": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "max"},
+    "opus-high": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "high"},
+    "opus-medium": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "medium"},
 }
 _TOP = "the highest level OpenCode's catalog offers it on OpenRouter"
 ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model",       # carried on every run label
