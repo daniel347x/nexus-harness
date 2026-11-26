@@ -192,6 +192,95 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
     assert {s["why"] for s in F.live_sessions("[ap:PROGRM]")["sessions"] if s["backend"] == "opencode"} == {"unclear"}
 
 
+# Ledger CF-20: KBPGUM's Claude host records as the host's list(summary=True) answered them on 2026-11-26, in the
+# fields that bear on §8.3. Its four workers exited, owner gone, idle with nothing pending, with a durability failure
+# never cleared and its infrastructure_error escalation (one incident key on each) still pending.
+ESCALATION = "6b5dfabbac69cfeb43fc4637d8db709a19a9973190c62365a2ebfff43c58b1ab"
+LOST = {"role": "worker", "program": "[ap:KBPGUM]", "generation": 1, "state": "exited", "owner": "gone",
+        "exit_code": None, "native_session_state": "idle", "primary_turn_open": False, "pending_message_uuids": [],
+        "background_tasks": {}, "background_unsettled": False, "native_wake_pending": False, "pending_recovery": None,
+        "native_queued_turns": 0, "pending_native_requests": {}, "native_retry_active": False,
+        "infrastructure_error": "FileNotFoundError", "incident_unpersisted": None,
+        "state_before_infrastructure_error": "ready", "protocol_attention": True, "pending_escalations": [ESCALATION],
+        "parent": None, "summary": True}
+CONDUCTOR_001 = "cc-1d9c1c2e-20cd-442f-a5b1-97d80084641f"
+KBPGUM_LOST = [dict(LOST, execution_id=eid, socket=socket, owning_conductor=owner, infrastructure_error_at=at)
+               for eid, socket, owner, at in (
+                   ("cc-0a98a697-a320-4dc1-811d-9523f4a44b6e", "[ap:626D0F]", None, 1795443745.438803),
+                   ("cc-4a291201-4c58-4173-baa4-269ac53f5038", "[ap:RALZ6U]", CONDUCTOR_001, 1795447639.3638487),
+                   ("cc-4535d837-b095-40ae-818f-702a4b5c66ad", "[ap:K8LV20]", CONDUCTOR_001, 1795444115.5491076),
+                   ("cc-e8448977-e6de-462b-bd6e-07af2dee670f", "[ap:Y5V2V9]", CONDUCTOR_001, 1795442270.7508986))]
+# Its Conductor -001 (CF-15: its turn still reads open) and the fifth worker, whose launch failed (a launch_failure
+# escalation, never an infrastructure_error one).
+KBPGUM_CONDUCTOR = dict(LOST, execution_id=CONDUCTOR_001, role="conductor", socket=None, owning_conductor=None,
+                        native_session_state="running", primary_turn_open=True, pending_recovery="background-lost-1",
+                        infrastructure_error_at=1795436923.448148)
+LAUNCH_ESCALATION = "6ccef0a18299ff1c80d7e7c7af970f32edc8786f7221faf8e2ca07288bc0d665"
+KBPGUM_LAUNCH_FAILED = {"execution_id": "cc-f2bed9f9-8f0d-4d78-91c1-478731bea3b9", "role": "worker", "generation": 0,
+                        "state": "launch_failed", "owner": "gone", "initialized": False, "program": "[ap:KBPGUM]",
+                        "socket": "[ap:9OV06W]", "parent": None, "owning_conductor": CONDUCTOR_001,
+                        "pending_escalations": [LAUNCH_ESCALATION], "summary": True}
+# The host's incident records for those two escalations (its `incident` answers, in their deciding fields).
+INCIDENTS = {ESCALATION: {"incident_id": ESCALATION, "generation": 1, "category": "infrastructure_error",
+                          "handler": "escalate", "detail": {"failure": "FileNotFoundError",
+                                                            "durable_acceptance": "withheld"}},
+             LAUNCH_ESCALATION: {"incident_id": LAUNCH_ESCALATION, "generation": 0, "category": "launch_failure",
+                                 "handler": "alert_no_retry", "detail": {"failure": "FileNotFoundError",
+                                                                         "automatic_respawn": False}}}
+
+
+def test_a_session_the_host_lost_reads_unclear_whatever_its_state_and_owner_say(monkeypatch):
+    """CF-20 (MasterSpec §8.3, A-3): the four KBPGUM workers read `landed, nothing pending` before the fix. Their
+    durability failure makes each live and unclear, on its own socket, with no incident read; the Conductor's open
+    turn still wins; the failed launch's other escalation is read once and changes nothing."""
+    import oc_claude
+    import oc_view_now
+    from claude_headless import client
+    reads = []
+
+    def call(method, **params):
+        reads.append((method, params))
+        return INCIDENTS.get(params.get("incident_id"))
+
+    records = KBPGUM_LOST + [KBPGUM_CONDUCTOR, KBPGUM_LAUNCH_FAILED]
+    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=call))
+    monkeypatch.setattr(client, "list_all", lambda call_, **k: [dict(r) for r in records])
+    monkeypatch.setattr(oc_view_now, "window_inventory", lambda cut, programs=(): oc_view_now.Window(
+        sessions=[], status={}, status_ok=True, source_status={"opencode": "ok", "claude": "ok"}))
+    got = F.live_sessions("[ap:KBPGUM]")
+    assert got["readable"] is True
+    assert {(s["id"][:11], s["socket"], s["live"], s["why"]) for s in got["sessions"]} == {
+        ("cc-0a98a697", "[ap:626D0F]", True, "unclear"), ("cc-4a291201", "[ap:RALZ6U]", True, "unclear"),
+        ("cc-4535d837", "[ap:K8LV20]", True, "unclear"), ("cc-e8448977", "[ap:Y5V2V9]", True, "unclear"),
+        ("cc-1d9c1c2e", None, True, "turn running"), ("cc-f2bed9f9", "[ap:9OV06W]", False, "landed, nothing pending")}
+    assert reads == [("incident", {"execution_id": "cc-f2bed9f9-8f0d-4d78-91c1-478731bea3b9",
+                                   "incident_id": LAUNCH_ESCALATION, "wait": False})]
+
+
+def _host_does_not_answer(incident_id):
+    raise ConnectionError("the Claude host does not answer")
+
+
+# cc-0a98a697 after an operator's `--clear-infrastructure` (Host.clear_infrastructure_error drops the fields and
+# records a retention gap) with its escalation left undecided.
+CLEARED = dict(KBPGUM_LOST[0], infrastructure_error=None, infrastructure_error_at=None,
+               state_before_infrastructure_error=None, retention_gap={"disposition": "storage works again"})
+
+
+@pytest.mark.parametrize("record, incident, why", [
+    (CLEARED, INCIDENTS.get, "unclear"),                                   # the escalation outlives the clear
+    (CLEARED, _host_does_not_answer, "unclear"),                           # an incident the host cannot answer for
+    (CLEARED, {}.get, None),                                               # the host has no incident by that id
+    (dict(CLEARED, pending_escalations=[LAUNCH_ESCALATION]), INCIDENTS.get, None),   # another category
+    (CLEARED, None, None),                                                 # no reader: no escalation is read
+    (dict(CLEARED, incident_unpersisted=True, pending_escalations=[]), None, "unclear"),  # the store kept no incident
+    (dict(KBPGUM_LOST[0], pending_message_uuids=["m1"]), INCIDENTS.get, "input unanswered"),   # live reasons win
+    (dict(KBPGUM_LOST[0], background_tasks={"t1": {}}), INCIDENTS.get, "background work pending"),
+])
+def test_an_infrastructure_error_escalation_or_an_unreadable_one_reads_unclear(record, incident, why):
+    assert F.claude_in_flight(record, incident=incident) == why
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The close-evidence readers, moved here from the cut (MasterSpec §7.3, A-2): the sweep is the one place that reads
 # headings and gate records. Every case asserts the same recognition through S.close_evidence (the closure and its

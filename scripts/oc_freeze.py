@@ -535,12 +535,26 @@ async def program_facts(wf, program, rows, root_id, *, journal="frozen"):
 BACKGROUND_FIELDS = ("background_tasks", "background_unsettled", "native_wake_pending", "pending_recovery",
                      "native_queued_turns", "pending_native_requests", "native_retry_active")
 UNCLEAR_STATES = ("ownership_unknown", "unknown", "infrastructure_error")
+# A host durability failure standing on the record (claude_headless NativeSession.failed_storage sets them with its
+# infrastructure_error escalation; only clear_infrastructure_error drops them; oc_claude.seat_phase reads the same
+# two): the host cannot vouch for the session, and its state may still say exited and its owner gone (CF-20).
+DURABILITY_FAILURE_FIELDS = ("infrastructure_error", "incident_unpersisted")
+# That escalation's category in the host's incident record. It can outlive the fields (a clear that leaves the
+# incident undecided; a resume, whose new generation carries pending_escalations but not the fields).
+DURABILITY_ESCALATION = "infrastructure_error"
 
 
-def claude_in_flight(record):
+def claude_in_flight(record, incident=None):
     """§8.3 from the Claude host record's own fields → 'turn running' | 'input unanswered' | 'background work
     pending' | 'unclear', or None when its last turn landed with nothing pending (asleep or not). Never oc_engage's
-    word: an exited process keeps its unanswered input, and a due wake-up turn is background work."""
+    word: an exited process keeps its unanswered input, and a due wake-up turn is background work. Unclear (A-3):
+    an unknown state or owner, a durability failure on the record, or a pending infrastructure_error escalation,
+    whatever its state and owner say; any reason before it still wins.
+
+    `incident(incident_id)` reads one of the record's `pending_escalations` from the host: its incident record, None
+    when the host has none by that id, raising when it cannot answer. It is called only for a record that would
+    otherwise read landed: a host that cannot answer reads unclear, an incident the host has none of changes
+    nothing. Without `incident`, no escalation is read."""
     native = record.get("native_session_state")
     if record.get("state") in ("launching", "initializing") or (
             native in ("running", "requires_action") and record.get("primary_turn_open") is not False):
@@ -549,8 +563,17 @@ def claude_in_flight(record):
         return "input unanswered"
     if any(record.get(key) for key in BACKGROUND_FIELDS):
         return "background work pending"
-    if record.get("state") in UNCLEAR_STATES or record.get("owner") == "unknown":
+    if (record.get("state") in UNCLEAR_STATES or record.get("owner") == "unknown"
+            or any(record.get(key) for key in DURABILITY_FAILURE_FIELDS)):
         return "unclear"
+    if incident is not None:
+        for incident_id in record.get("pending_escalations") or ():
+            try:
+                body = incident(incident_id)
+            except Exception:  # noqa: BLE001 - an escalation the host cannot answer for is unclear, never landed
+                return "unclear"
+            if body is not None and (not isinstance(body, dict) or body.get("category") == DURABILITY_ESCALATION):
+                return "unclear"
     return None
 
 
@@ -568,7 +591,7 @@ def _metadata(session):
 #   id=oc-freeze@live_sessions,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program (its program or program_core label, or a parent chain from its registry sessions) read field by field (claude_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3).,
+#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program (its program or program_core label, or a parent chain from its registry sessions) read field by field (claude_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3); so is a host durability failure or a pending infrastructure_error escalation (its incident read from the host only for a record that would otherwise read landed).,
 # ]
 def live_sessions(program, registry=()):
     """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes'} for one program."""
@@ -577,6 +600,7 @@ def live_sessions(program, registry=()):
     from oc_common import ap_core
     core, notes, out, readable = ap_core(program) or program, [], [], True
     bound = [row_binding(row) for row in registry or ()]
+    host = None
     try:
         import oc_claude
         from claude_headless.client import list_all
@@ -600,7 +624,8 @@ def live_sessions(program, registry=()):
                 known.add(eid)
                 grew = True
     for eid, record in mine.items():
-        why = claude_in_flight(record)
+        why = claude_in_flight(record, incident=lambda incident_id, eid=eid: host.call(
+            "incident", execution_id=eid, incident_id=incident_id, wait=False))
         out.append({"id": eid, "backend": "claude", "role": record.get("role"), "socket": record.get("socket"),
                     "live": why is not None, "why": why or "landed, nothing pending"})
     try:
