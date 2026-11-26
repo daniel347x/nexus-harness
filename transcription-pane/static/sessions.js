@@ -547,22 +547,6 @@
       return {models:names.length>3?'multiple models':names.join(', '),levels:levels.length<=3?levels:[],
         title:'Recorded by its own turns: '+facts.models.join(', ')+(levels.length?' · thinking '+levels.join(', '):' · thinking level not recorded for every turn')};
     }
-    // A block's own label: the model and thinking level recorded on that message, or nothing. An
-    // OpenCode block shows its own recorded model and variant (OpenCode's thinking level), never the
-    // session's current settings; a missing one says it was not recorded.
-    function turnModel(event) {
-      if(isOpenCode(state.session)) {
-        if(event?.kind!=='assistant')return null;
-        const model=typeof event.model==='string' && event.model?event.model:null,variant=typeof event.effort==='string' && event.effort?event.effort:null;
-        if(!model && !variant)return null;
-        return {text:'('+(model?shortModel(model):'model not recorded')+(variant?' · '+variant:'')+')',
-          title:'Recorded on this OpenCode block: '+(model || 'model not recorded')+(variant?' · variant '+variant:' · no variant recorded')+(typeof event.agent==='string' && event.agent?' · agent '+event.agent:'')};
-      }
-      const name=event?.kind==='assistant'?modelName(event.model):null;if(!name)return null;
-      const level=typeof event.effort==='string' && event.effort?event.effort:null;
-      return {text:'('+name+(level?' · '+level:'')+')',
-        title:'Recorded on this message: '+event.model+(level?' · thinking '+level:' · no thinking level recorded for it')};
-    }
     // Eastern time for the sidebar hover, DST-correct: "Thu Oct 15, 7:02 PM ET" (a past year is named).
     function easternTime(seconds) {
       if(typeof seconds!=='number' || !Number.isFinite(seconds) || seconds<=0)return null;
@@ -5765,66 +5749,21 @@
       }
       const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
     }
-    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown when its item key is
-    // in the shared readReplies index (state.readKeys, from the last recount; a Manager conversation only):
-    // ● while unread (always shown), ○ while read (on hover, as the ☆); a click on either toggles the round, and both
-    // repaint here together. The top one never changes the row's height; repainted at every recount and store notice.
     // @beacon[
     //   id=opc-pane@desktopPaintRead,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Projects the existing message read and star marks onto cosmetic row attributes and paints both read circles from readReplies, never the tool/final display class. Notes do not affect the tint; both circles keep their existing toggle and last-line reply/read geometry.,
+    //   comment=This name delegates to the common presenter's read-slot paint through the row's own presenter handle; it repaints only that row's read slot, never held prose.,
     // ]
-    function paintRead(row) {
-      if(!row)return;
-      const entry=typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
-      // Presentation only, from the same marks the controls already use. Never invent a read state for a non-Manager.
-      if(typeof entry?.read==='boolean') {
-        const value=String(entry.read);if(row.node.dataset.messageRead!==value)row.node.dataset.messageRead=value;
-      } else delete row.node.dataset.messageRead;
-      row.node.toggleAttribute('data-message-starred',row.speakEvent?.kind==='assistant' && row.speakEvent.isMeta!==true &&
-        !!row.copySource && !!row.starData && globalThis.opcItemStars?.isStarred?.(row.starData.key)===true);
-      const dot=row.read;if(!dot)return;
-      const on=!!entry,before=row.readOn;
-      const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
-      for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {
-        if(each.hidden===on)each.hidden=!on;if(!on)continue;
-        text(each,entry.read?'○':'●');each.dataset.read=String(entry.read);each.setAttribute('aria-pressed',String(entry.read));
-        if(each.title!==title){each.title=title;each.setAttribute('aria-label',title);}
-      }
-      row.readOn=on;
-      // The room moves only when this circle's own state changed (or a re-render replaced it), never on every recount.
-      if(before!==on || !row.readRoom?.isConnected)placeReadEnd(row);
-    }
+    function paintRead(row){return row && row.presenter.paintReadSlot();}
     // @beacon[
     //   id=opc-pane@desktopPlaceReadEnd,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The reply's end: one room (an empty inline box as wide as its bottom controls, sessions.css .event-read-room) holding the ↩ (just left) and then the ●, goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so they take that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. Both controls sit out of the flow at the right edge of the room's line, the ↩ offset left by the ●'s width only while that circle is shown, so no line above it rewraps. The room is out of the reply while neither is shown, and put back after a re-render replaced the prose; paintRead and paintReply call this with their own state.,
+    //   comment=The reply's end room now comes from the common presenter: this name delegates to its placeReadEnd, and the presenter's own read-slot and reply paint place the room.,
     // ]
-    function placeReadEnd(row) {
-      const room=row.readRoom;if(!room)return;
-      const readOn=!!row.readEnd && !row.readEnd.hidden,replyOn=!!row.replyEnd&&!row.replyEnd.hidden;
-      if(!readOn && !replyOn){if(room.parentNode)room.remove();return;}
-      if(room.dataset.read!==String(readOn))room.dataset.read=String(readOn);
-      if(room.dataset.reply!==String(replyOn))room.dataset.reply=String(replyOn);
-      const host=readEndHost(row.prose),at=host || row.prose,block=!host;
-      if(room.classList.contains('event-read-block')!==block)room.classList.toggle('event-read-block',block);
-      if(at.lastChild!==room)at.append(room);
-    }
-    // Where the reply's last line of text ends: down the last children (blank text and the room itself skipped), the block
-    // whose last content is inline (the prose itself for plain text); null when a code block, table, board or rule ends it.
-    function readEndHost(prose) {
-      for(let host=prose;;) {
-        let last=host.lastChild;
-        while(last && (last.nodeType===3?!last.data.trim():last.nodeType!==1 || last.classList.contains('event-read-room')))last=last.previousSibling;
-        if(!last)return host===prose?null:host;
-        if(last.nodeType===3 || /^(A|B|BR|CODE|DEL|EM|I|S|SPAN|STRONG)$/.test(last.tagName))return host;
-        if(/^(P|H[1-6])$/.test(last.tagName))return last;
-        if(!/^(UL|OL|LI|BLOCKQUOTE)$/.test(last.tagName))return null;
-        host=last;
-      }
-    }
+    function placeReadEnd(row){return opcConversationPresenter.placeReadEnd(row);}
+    function readEndHost(prose){return opcConversationPresenter.readEndHost(prose);}
     function paintReads() { for(const row of state.rows.values())paintRead(row); }
     function toggleRead(row) {
       const reads=roundReads(),key=row.starData?.key,entry=key && state.readKeys?.get(key);
@@ -5959,30 +5898,6 @@
         node.setAttribute('aria-pressed',String(state.accepted?.key===key));
       }
     }
-    function warnThinking(event) {
-      const blocks=listField(event.thinking,'thinking');
-      for(const b of blocks)if(!['stored','omitted','redacted','body-limit'].includes(b.availability) || typeof b.streaming!=='boolean' ||
-        (b.availability==='stored'&&typeof b.text!=='string'))warn('thinking display metadata');
-    }
-    // The ONE end-of-turn receipt renderer. An OpenCode receipt adds its recorded reasoning tokens (the
-    // turn's last step) and shows an unknown cost or token count as —; a recorded zero stays 0.
-    function resultMarker(event) {
-      const receipt=event.receipt || {},oc=isOpenCode(state.session),parts=[receipt.origin?.kind==='task-notification'?'Background result':'End of turn'];
-      const outcome=typeof receipt.subtype==='string'&&receipt.subtype?receipt.subtype:receipt.is_error===true?'error':receipt.is_error===false?'completed':'outcome unknown';
-      parts.push(outcome);
-      if(receipt.is_error===true && outcome!=='error')parts.push('error receipt');
-      if(typeof receipt.total_cost_usd==='number'&&Number.isFinite(receipt.total_cost_usd)&&receipt.total_cost_usd>=0)
-        parts.push('list-price estimate $'+receipt.total_cost_usd.toFixed(4)+' (not billed spend)');
-      else if(oc)parts.push('cost —');
-      const usage=[];
-      for(const [key,label]of [['input_tokens','input'],['output_tokens','output'],['reasoning_tokens','reasoning'],['cache_read_input_tokens','cache read'],['cache_creation_input_tokens','cache write']]) {
-        const n=receipt.usage?.[key];if(Number.isSafeInteger(n)&&n>=0)usage.push(label+' '+n.toLocaleString('en-US'));else if(oc)usage.push(label+' —');
-      }
-      if(usage.length)parts.push((oc?'tokens (last step): ':'tokens: ')+usage.join(', '));
-      if(Array.isArray(receipt.permission_denials))parts.push('permission denials '+receipt.permission_denials.length);
-      else if(Number.isSafeInteger(receipt.permission_denials_count)&&receipt.permission_denials_count>=0)parts.push('permission denials '+receipt.permission_denials_count);
-      return parts.join(' · ');
-    }
     // Refresh only an OpenCode button's witness, never its mounted body or disclosure.
     function bindOpenCodeCall(call,epoch) {
       const {sessionRef,scopeRef,recordRef,...identity}=call.openCodeIdentity;
@@ -5990,175 +5905,7 @@
       call.key=key;
       call.node.onclick=()=>inspect({key,backend:'opencode',...identity,fileEpoch:epoch});
     }
-    function updateRow(row,event,epoch) {
-      warnThinking(event);
-      const f=projectEvent(event,descriptorOf(state.session));
-      const node=row.node,oc=isOpenCode(state.session),hist=archived(state.session),sessionId=oc?state.session.id:null;
-      // A readable time where the UUID used to be; the UUID stays on hover only.
-      const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
-      text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
-      row.meta.title=(when?'Recorded '+new Date(event.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(event.uuid || event.recordRef);
-      row.turnModel=turnModel(event);if(row.model)row.model.title=row.turnModel?.title || ''; // shown by classify on Claude blocks
-      const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
-      if(result) {
-        // Native result.result repeats the final answer. Keep its raw receipt in
-        // the backend, but never mount it as a second reply in the conversation.
-        text(row.prose,'');row.prose.remove();
-        if(!row.result){row.result=element('div',undefined,'result-marker');node.append(row.result);}
-        text(row.result,resultMarker(event));
-      } else {
-        if(row.result){row.result.remove();row.result=null;}
-        if(row.prose.parentNode!==node)node.append(row.prose);
-        const source=typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`;
-        // Display-only Markdown on final genuine prose. Thinking and tool bodies
-        // retain their separate safe-text/inspector paths; partial replies stay text.
-        // OpenCode's labelled meta rows (an unknown part, a malformed tool) keep their recorded text as plain text.
-        const markdown=f.display.markdown;
-        if(globalThis.opcMessageMarkdown)opcMessageMarkdown.render(row.prose,source,markdown);
-        else text(row.prose,source); // complete safe text if a local asset fails to load
-        codeCopies(row.prose);
-      }
-      // The block's copy button copies the message alone, as its own Markdown source:
-      // never thinking, tool input or output (those live in their own blocks/inspector).
-      row.copySource=f.display.copy?event.text:null;
-      row.copy.hidden=row.copySource===null;
-      // Read aloud the same message the copy button copies, once it is final.
-      row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
-      // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
-      // here because a row gains its star, and fresh refs, in place.
-      row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
-      if(row.more)globalThis.opcItemStars?.paint?.(row.more,row.starData);
-      if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
-      if(row.addNote)globalThis.opcItemStars?.paintNote?.(row.addNote);
-      paintReply(row);
-      const thinking=[];
-      for(const b of result?[]:listField(event.thinking,'thinking')) {
-        let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
-        if(!block) {
-          const details=element('details',undefined,'event-thinking'),summary=element('summary'),body=element('pre',undefined,'thinking-text');
-          // OpenCode stores the reasoning itself, not a generated summary.
-          const note=element('span',undefined,'thinking-note');summary.append(element('span',oc?'Thinking':'Thinking summary','thinking-name'),note);
-          // 🔊 reads this thinking aloud; its press never opens or closes the disclosure.
-          const speak=element('span','🔊','thinking-speak');speak.title='Read this thinking aloud (rewritten for listening)';
-          speak.setAttribute('role','button');speak.setAttribute('tabindex','0');speak.setAttribute('aria-label','Read thinking aloud');summary.append(speak);
-          globalThis.opcReadAloud?.warnRewrite(speak, readAloudThinking);
-          // An empty disclosure has nothing to open: keep it a quiet one-line marker.
-          summary.onclick=e=>{if(details.classList.contains('thinking-empty'))e?.preventDefault?.();};
-          details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,note,body,speak,blockIndex:b.blockIndex};
-          const say=e=>{e?.preventDefault?.();e?.stopPropagation?.();readAloud(block.event,'thinking:'+block.blockIndex,block.text);};
-          speak.onclick=say;speak.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')say(e);};
-        }
-        // Absent or not-yet-arrived thinking is a small dim parenthetical, never an alarm.
-        const stored=b.availability==='stored'&&typeof b.text==='string',hasText=stored&&b.text.length>0;
-        const notes={omitted:'(omitted)',redacted:'(redacted)','body-limit':'(too large to show · body-limit)'};
-        text(block.note,stored?(b.streaming?(hasText?'(streaming)':'(loading)'):(hasText?'':'(empty)')):(notes[b.availability] || '(availability unknown)'));
-        text(block.body,hasText?b.text:stored || notes[b.availability]?'':'Summary availability unknown.');
-        block.event=event;block.text=hasText?b.text:'';block.speak.hidden=!hasText || b.streaming===true || !speakable(event);
-        block.node.classList.toggle('thinking-empty',!hasText && (stored || !!notes[b.availability]));
-        thinking.push(block);
-      }
-      for(const block of row.thinking)if(!thinking.includes(block))block.node.remove();
-      // Insert only new blocks. Mounted disclosures, including their open state and
-      // selected text, survive streamed and final replacements under the same key.
-      for(let i=0;i<thinking.length;i++)if(thinking[i].node.parentNode!==node) {
-        const next=thinking.slice(i+1).find(b=>b.node.parentNode===node)?.node || row.prose;
-        if(node.insertBefore)node.insertBefore(thinking[i].node,next);else node.append(thinking[i].node);
-      }
-      row.thinking=thinking;
-      const calls=[];
-      for(const c of event.calls || []) {
-        if(!ref(c.callRef) || !Number.isSafeInteger(c.block))throw new Error('invalid call witness');
-        const key=JSON.stringify([state.session.sessionRef,state.scope.scopeRef,epoch,event.recordRef,c.block,c.id,c.callRef]);
-        let call=row.calls.find(x=>x.id===c.id && x.block===c.block);
-        if(!call){
-          const button=element('button',undefined,'tool-bar');button.type='button';
-          // How long it took (or its elapsed time while it runs), then its stored input and output sizes.
-          const sizes=element('span',undefined,'tool-sizes');
-          const time=element('span',undefined,'tool-time');
-          sizes.append(time,element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
-          button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
-          const made={node:button,time,star:null};call=made;
-          // ☆ beside the bar, never inside it: the whole bar is the Inspect target, so bar and ☆ share one line
-          // (call.line); without item-stars.js the bar stands alone, as it always did.
-          // 📝 between the bar and its ☆ while the call is starred with no note yet (item-stars.js noteButton); before them ↩, a reply to this
-          // call (reply.js, in the editor page around this frame), on hover as the ☆ is, gold while it has a reply waiting, no star needed (paintCallReply).
-          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star');
-          const noteHint=()=>({kind:'call',tool:made.name,status:made.status,time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,excerpt:button.children[1]?.textContent || ''});
-          if(starNode){made.starNode=starNode;made.addNote=globalThis.opcItemStars?.noteButton?.(()=>made.star,noteHint,'opc-item-note-add tool-note-add') || null;
-            made.reply=replyView()?element('span','↩','tool-reply'):null;
-            // ↩ to this call: the bar line's ↩ and its ⋯'s ↩ Reply, one handler.
-            const replyToCall=()=>{if(made.star)replyView()?.open({star:made.star,archived:archived(state.session),who:'call',tool:made.name || '',speaker:row.role.textContent,
-              time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,title:state.session?.title || '',text:'',excerpt:button.children[1]?.textContent || ''});};
-            if(made.reply){made.reply.title='Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call';made.reply.setAttribute('aria-label','Reply to this tool call');
-              made.reply.hidden=true;pressable(made.reply,replyToCall);}
-            // ⋯ this call's actions (item-stars.js itemMenu: the ★ list's own menu), after its ☆ at the line's right end, on hover as the ☆.
-            made.more=globalThis.opcItemStars?.itemMenu?.(()=>made.star,noteHint,{className:'tool-more',reply:made.reply?replyToCall:null}) || null;
-            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.reply?[made.reply]:[]),...(made.addNote?[made.addNote]:[]),starNode,...(made.more?[made.more]:[]));}
-          // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
-          made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,noteHint,'tool-note') || null;
-        }
-        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
-          startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null,star:c.star || null});
-        if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
-        if(call.more)globalThis.opcItemStars?.paint?.(call.more,call.star);
-        if(call.note)globalThis.opcItemStars?.paintNote?.(call.note);
-        if(call.addNote)globalThis.opcItemStars?.paintNote?.(call.addNote);
-        paintCallReply(call);
-        const status=callStatus(c.status);
-        button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
-        text(button.children[0],`${c.name} · ${status}`);
-        const previewSignature=JSON.stringify([c.name,c.previewData]);
-        if(call.previewSignature!==previewSignature){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
-        // Its stored total time now; markRunning replaces it with a ticking elapsed time while it runs.
-        paintCallTime(call);
-        for(const [i,name,value] of [[1,'In',c.inputBytes],[2,'Out',c.outputBytes]]) {
-          const caption=button.children[2].children[i],known=count(value,name+' bytes');caption.hidden=hist; // the archive keeps a preview, no input or output
-          text(caption,name+' stored: '+opcToolText.size(known));
-          caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,known);
-          // The shared gradient stays; the top of the scale (100 KiB+, 200 KiB+) is lifted further here.
-          const tier=known!=null&&known>=200*1024?'huge':known!=null&&known>=100*1024?'large':'';if((caption.dataset.tier||'')!==tier)caption.dataset.tier=tier;
-        }
-        button.classList.toggle('archived-call',hist);
-        if(hist) {
-          // 📦 An archived call is its one-line preview: nothing to inspect, the bar stays as it reads.
-          button.onclick=null;button.setAttribute('aria-disabled','true');button.setAttribute('aria-label',c.name+' · '+status+' · archived preview (no Inspect)');
-          button.title='Archived: a one-line preview of this call (no Inspect)';
-        } else if(!oc)button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});
-        else if(typeof c.messageId==='string' && c.messageId && Number.isSafeInteger(c.partIndex) && c.partIndex>=0) {
-          // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
-          call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:event.recordRef,
-            sessionId,messageId:c.messageId,partIndex:c.partIndex,partId:c.id,callRef:c.callRef};
-          button.disabled=false;bindOpenCodeCall(call,epoch);
-        } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',c.name+' · '+status+' · not inspectable: no complete part identity');}
-        // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar; an
-        // archived call's childKey opens the archived child the same way, read-only.
-        const child=oc && typeof c.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(c.childSessionId)?c.childSessionId:null;
-        const childKey=hist && typeof c.childKey==='string' && HISTORY_KEY.test(c.childKey)?c.childKey:null,childName=child || childKey?.slice(childKey.indexOf(':')+1);
-        if(childName) {
-          if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
-          text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
-          call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
-          call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
-        } else if(call.child){call.child.remove();call.child=null;}
-        calls.push(call);
-      }
-      // Keep existing tools in place. New/removed tools are the only structural edits;
-      // host partial/final reconciliation retains block order and call identity.
-      for(const call of row.calls)if(!calls.includes(call)){(call.line || call.node).remove();call.note?.remove();call.child?.remove();}
-      const callNodes=calls.flatMap(call=>[call.line || call.node,...(call.note?[call.note]:[]),...(call.child?[call.child]:[])]);
-      for(let i=0;i<callNodes.length;i++)if(callNodes[i].parentNode!==node) {
-        const next=callNodes.slice(i+1).find(n=>n.parentNode===node) || row.orphan || null;
-        if(node.insertBefore)node.insertBefore(callNodes[i],next);else node.append(callNodes[i]);
-      }
-      // An OpenCode shell MESSAGE is tool-styled (and kept by Tools only) but has no call to inspect.
-      row.calls=calls;node.classList.toggle('has-tools',!!calls.length || (oc && event.kind==='shell'));node.classList.toggle('oc-shell',oc && event.kind==='shell');
-      const orphans=listField(event.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
-      if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
-      else if(row.orphan){row.orphan.remove();row.orphan=null;}
-      // Facts for the turn classifier and the rounds, from the one projection (conversation-row.js); a record with nothing to read becomes a flag.
-      row.facts=f;row.factsSignature=row.signature;
-      if(row.facts.empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
-    }
+    function updateRow(row,event,epoch){return desktopPresenter().paintRow(row,event,epoch);}
     // One row as the rounds read it (seen-latest.js rounds), from its projected facts' round (conversation-row.js): a displayed message (yours, the Manager's prose, tools or
     // thinking) carries its node; a lean outline row has none and says shown instead. A text cut at its start carries its
     // end; a lean row cut without one (a server without textEnd) has an unknown end (null). isMeta and an existing
@@ -6243,105 +5990,72 @@
           return '';
         }};
     }
-    // @beacon[
-    //   id=opc-pane@messageCopyButtons,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Hover copy buttons: one beside each chat block's date copying that message's own Markdown source only, and one on each rendered code block copying its text; the 🔊 Read aloud button sits just before the message's copy button.,
-    // ]
-    function codeCopies(prose) {
-      for(const pre of prose.querySelectorAll?.('pre') || []) {
-        if(pre.parentNode?.classList?.contains('code-wrap'))continue;
-        const wrap=element('div',undefined,'code-wrap'),button=element('span','⧉','code-copy');
-        button.title='Copy this code block';button.setAttribute('aria-label','Copy code block');
-        pressable(button,()=>copyText(button,pre.textContent));
-        pre.replaceWith(wrap);wrap.append(pre,button);
-      }
-    }
+    // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
+    function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
+    // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
+    function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,archived:archived(state.session),who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
     // @beacon[
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊 with its rewrite thinking warning, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; after it the entry's ⋯, item-stars.js itemMenu (the ★ list's own menu for the item, shown with the ☆ and on hover as it, its ↩ Reply this label's openRowReply), as each tool bar's line ends in its own ⋯ after its ☆ (↩ Reply the line's replyToCall); just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=Builds one conversation row through the common presenter: this name only delegates to its mountRow, which builds the row shell, note line and prose and paints it.,
     // ]
-    // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
-    function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
-    function paintReply(row){if(!row.reply)return;const on=!!row.starData,waiting=String(on && !!replyView()?.waiting(row.starData.key));
-      const end=on && row.speakEvent?.kind==='assistant',was=row.replyEnd?!row.replyEnd.hidden:false;
-      row.reply.hidden=!on;row.reply.dataset.waiting=waiting;
-      if(row.replyEnd){row.replyEnd.hidden=!end;if(row.replyEnd.dataset.waiting!==waiting)row.replyEnd.dataset.waiting=waiting;}
-      // The room moves only when this control's own visibility changed (or a re-render replaced it), never on every poll.
-      if(row.replyEnd && (was!==end || !row.readRoom?.isConnected))placeReadEnd(row);}
-    // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
-    function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,archived:archived(state.session),who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
-    // A tool bar's ↩ (its line, beside the ☆): shown while the call has a stamped star (its input is final), gold while that call has a reply waiting.
-    function paintCallReply(call){if(!call.reply)return;const on=!!call.star?.key;call.reply.hidden=!on;call.reply.dataset.waiting=String(on && !!replyView()?.waiting(call.star.key));}
-    let replyWatch=null;
-    function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values()){paintReply(row);for(const call of row.calls || [])paintCallReply(call);}});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
-    function makeRow(event,epoch,record) {
-      watchReplies();
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],starData:null,
-        get speakEvent(){return record.rendered;}};
-      for(const key of ['key','seq','time','signature','deferred','size','identity'])
-        Object.defineProperty(row,key,{get:()=>record[key]});
-      row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
-      row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
-      pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
-      row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
-      row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
-      globalThis.opcReadAloud?.warnRewrite(row.speak, readAloudThinking);
-      // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
-      row.reply=replyView()?element('span','↩','event-reply'):null;
-      if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');
-        row.reply.hidden=true;pressable(row.reply,()=>openRowReply(row));}
-      row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
-      // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
-      // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
-      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant',text:row.copySource || '',time:row.speakEvent?.time ?? null});
-      row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;
-      row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.starData,noteHint,'opc-item-note-add event-note-add') || null;
-      // ● read/unread on a Manager's finished reply (paintRead), just before 📝/☆ so the ★ column never moves; its twin at
-      // the reply's bottom right (row.readEnd in its room row.readRoom, placed by placeReadEnd): the same round, state and click.
-      const readDot=className=>{const dot=element('button','',className);dot.type='button';dot.hidden=true;
-        dot.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();toggleRead(row);});return dot;};
-      row.read=globalThis.opcMarks?readDot('opc-read event-read'):null;
-      row.readEnd=row.read && row.star?readDot('opc-read event-read event-read-end'):null;
-      // Its ↩ twin at the end of the reply, just left of the ●: an assistant message is answered where Dan finished reading
-      // it, through the head's own open (openRowReply) and gold waiting state (paintReply), with the ● or alone where that
-      // round has no circle.
-      row.replyEnd=row.reply?element('span','↩','event-reply event-reply-end'):null;
-      if(row.replyEnd){row.replyEnd.title=row.reply.title;row.replyEnd.setAttribute('aria-label','Reply to this message');
-        row.replyEnd.hidden=true;pressable(row.replyEnd,()=>openRowReply(row));}
-      // One room ends the reply's last line of text, holding both bottom controls: ↩ left, ● right.
-      row.readRoom=(row.readEnd || row.replyEnd)?element('span',undefined,'event-read-room'):null;
-      if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
-      // ⋯ this message's actions (item-stars.js itemMenu: the ★ list's own menu), after the ☆ at the label's upper right, on
-      // hover as the ☆; its ↩ Reply is the label's own (openRowReply).
-      row.more=row.star && globalThis.opcItemStars?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>openRowReply(row):null,copyText:()=>row.copySource ?? null}) || null;
-      if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star,...(row.more?[row.more]:[]));
-      // The message's note, under its label (thinking blocks go in before the prose, so after it).
-      row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;
-      row.node.append(row.label,...(row.note?[row.note]:[]),row.prose);updateRow(row,event,epoch);return row;
+    function makeRow(event,epoch,record){return desktopPresenter().mountRow(record,epoch);}
+    // The one common presenter for this viewer, built lazily once every page script has loaded: the item facade is
+    // read then, the host is this page's own state and device seam, and the rounds adapters are today's read index
+    // and toggle. A page without the facade keeps today's no-op actions.
+    let commonPresenter=null;
+    function desktopPresenter(){
+      return commonPresenter || (commonPresenter=globalThis.opcConversationPresenter.createConversationPresenter({host:desktopHost(),
+        itemActions:globalThis.opcItemStars,
+        replyOpener:openRowReply,
+        rounds:{readOf:row=>typeof row.starData?.key==='string'?(state.readKeys?.get(row.starData.key) ?? null):null,toggle:toggleRead}}));
     }
-    // A record with no conversation content: a one-line flag whose disclosure holds its metadata.
-    // An OpenCode task flag (compaction, a switch, an assistant error/retry state) names its original type.
-    function flag(row,event) {
-      if(!row.flag){const summary=element('summary');summary.append(element('span','⚑','flag-mark'),element('span'));row.flag=element('details',undefined,'event-flag');row.flag.append(summary,element('dl'));row.node.append(row.flag);}
-      const oc=isOpenCode(state.session),taskLine=key=>String(event.text || '').split('\n').find(l=>l.startsWith(key+': '))?.slice(key.length+2);
-      const kind=oc && event.kind==='task'?(taskLine('description') || 'OpenCode · '+(event.originKind || 'task')):
-        oc && event.kind==='user'?'user message · no text recorded':
-        event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
-        event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
-        event.toolResults>0?'tool result record':'user record without prose'):String(event.kind)+(event.status&&!['metadata','stored'].includes(event.status)?' · '+event.status:'');
-      text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(fullTime(event.time)?' · '+fullTime(event.time):''));
-      const list=doc.createDocumentFragment();
-      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',fullTime(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',oc?null:event.toolResults],
-        ['detail',event.kind==='task'?event.text:null],['model',oc?event.model:null],['agent',oc?event.agent:null],
-        ['meta',event.isMeta],['origin',event.originKind],['text bytes',event.textBytes],['replays',event.replays],['provenance',event.provenance]]) {
-        if(value===undefined || value===null || value==='' || value===false || (name==='replays'&&value===0))continue;
-        list.append(element('dt',name),element('dd',String(value)));
-      }
-      row.flag.children[1].replaceChildren(list);
+    // This page's host members: a state read for the projection and the call keys, and the device handoffs the
+    // common presenter may not make itself.
+    function desktopHost() {
+      return {
+        context() {
+          const session=state.session;
+          return {descriptor:descriptorOf(session),backend:isOpenCode(session)?'opencode':'claude',archived:archived(session),
+            subagent:role(session || {})==='subagent',sessionRef:session?.sessionRef,scopeRef:state.scope?.scopeRef,
+            sessionId:isOpenCode(session)?session.id:null,title:session?.title || ''};
+        },
+        tools:{bind:bindCall,time:call=>paintCallTime(call)},
+        geometry:{touch:false},
+        focus:null,
+        clipboard:{copy:(button,text)=>copyText(button,text),direct:false},
+        disclosure:{thinkingOpen:block=>block.streaming===true},
+        reader:{speak:(row,part,text)=>readAloud(row.speakEvent,part,text),
+          speakWarn:button=>globalThis.opcReadAloud?.warnRewrite(button,readAloudThinking)},
+      };
+    }
+    // Device activation of one call bar, after the common builder set its identity: today's archived preview,
+    // Claude Inspect, OpenCode part binding, not-inspectable state and child link.
+    function bindCall(call,witness) {
+      const button=call.node,hist=archived(state.session),oc=isOpenCode(state.session),sessionId=oc?state.session.id:null,status=callStatus(witness.status);
+      button.classList.toggle('archived-call',hist);
+      if(hist) {
+        // 📦 An archived call is its one-line preview: nothing to inspect, the bar stays as it reads.
+        button.onclick=null;button.setAttribute('aria-disabled','true');button.setAttribute('aria-label',witness.name+' · '+status+' · archived preview (no Inspect)');
+        button.title='Archived: a one-line preview of this call (no Inspect)';
+      } else if(!oc)button.onclick=()=>inspect({key:witness.key,callRef:witness.callRef,fileEpoch:witness.epoch});
+      else if(typeof witness.messageId==='string' && witness.messageId && Number.isSafeInteger(witness.partIndex) && witness.partIndex>=0) {
+        // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
+        call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:witness.recordRef,
+          sessionId,messageId:witness.messageId,partIndex:witness.partIndex,partId:witness.id,callRef:witness.callRef};
+        button.disabled=false;bindOpenCodeCall(call,witness.epoch);
+      } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',witness.name+' · '+status+' · not inspectable: no complete part identity');}
+      // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar; an
+      // archived call's childKey opens the archived child the same way, read-only.
+      const child=oc && typeof witness.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(witness.childSessionId)?witness.childSessionId:null;
+      const childKey=hist && typeof witness.childKey==='string' && HISTORY_KEY.test(witness.childKey)?witness.childKey:null,childName=child || childKey?.slice(childKey.indexOf(':')+1);
+      if(childName) {
+        if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
+        text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
+        call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
+        call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
+      } else if(call.child){call.child.remove();call.child=null;}
     }
     const TURNS=['turn-user','turn-final','turn-mid','turn-tools','turn-thinking'];
     // ------------------------------------------------------------- subagent activity
@@ -6621,8 +6335,7 @@
       for(const key of patch.rebound || []) {
         if(painted.has(key))continue;
         const row=views.get(key),record=model.lookupRow(key);
-        if(!row || !record || row.factsSignature===record.signature)continue;
-        row.facts=projectEvent(record.event,descriptorOf(state.session));row.factsSignature=record.signature;
+        if(row && record)desktopPresenter().upsertRow(row,record);
       }
     }
     function presentRun({mode,epoch,head=[],tail=[],paint,rebound=[],remove,anchorAction,navIntent,phase}) {
