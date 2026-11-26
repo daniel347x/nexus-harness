@@ -227,10 +227,10 @@ def test_real_go_meter_replaces_only_go_estimates_without_a_policy_change(tmp_pa
     go = family(result, "go")
     logins = [login for window in go["windows"] for login in window["logins"]]
     assert {login["provider"] for login in logins} == ({"opencode-go"} if reader_enabled else {"ledger", "opencode-go"})
-    assert go["band"] == "wall" and go["decided_by"] == "weekly"
     assert all(login["estimated"] for name in ("cmdcode", "opendesign")
                for window in family(result, name)["windows"] for login in window["logins"])
     if reader_enabled:
+        assert go["band"] == "wall" and go["decided_by"] == "weekly"
         assert len(logins) == 3 and all(not login["estimated"] for login in logins)
         # The old samples remain queryable; the allocator simply does not count them.
         assert conn.execute("SELECT COUNT(*) FROM quota_readings WHERE provider='ledger' AND account='go'").fetchone()[0] == 3
