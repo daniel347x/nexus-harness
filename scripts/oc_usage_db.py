@@ -280,9 +280,10 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build backfill taxonomy import sample report pace speed rates phases lines query backup and timers surface; lines relabels every session (or --dry-run computes only) and prints what each rule placed, one program's lines with --program; pace defaults to the same data-owned landing aim as the allocator and rates retain their solver list and detailed seat-hour forms without model calls or runtime changes.,
+#   comment=The usage database CLI retains its build sample report and maintenance commands; after each committed call build it runs the nonfatal deduplicated meter coverage alert through the existing Manager route. Pace rates and labels retain their existing data-owned semantics.,
 # ]
 def main(argv=None):
+    """Dispatch ledger commands and check meter coverage after committed call builds."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("OC_USAGE_DB", DEFAULT_DB)))
     sub = parser.add_subparsers(dest="command", required=True)
@@ -440,6 +441,8 @@ def main(argv=None):
                 if since >= until:
                     parser.error("--since must precede --until")
                 result = build(db, args, since, until)
+                from oc_meter_check import after_build
+                result["meter_check"] = after_build(args.db)
                 if args.json:
                     print(json.dumps(result, indent=2))
                 return 0 if result.get("quota", {}).get("ok") else 2

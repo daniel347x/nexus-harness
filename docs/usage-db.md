@@ -3,7 +3,8 @@
 `oc.sh usage_db` keeps a permanent, incremental SQLite ledger of model responses
 from OpenCode and native Claude Code. It does not replace `oc.sh usage`, which
 reads subscription meters. It never changes source databases, transcripts,
-accounts, running sessions or runtime configuration, and makes no model calls.
+accounts or runtime configuration, and makes no model calls. After a call build,
+its coverage check can send a diagnostic notice to the Manager on duty.
 
 The default database is `~/.local/state/opencode-companion/usage.sqlite`, outside
 git. Override it with `OC_USAGE_DB` or `--db PATH`. Run through the launcher:
@@ -118,6 +119,40 @@ A restored copy lacks only what came after its date. The timer's build looks
 back only 2 hours, so run one build whose `--since` reaches back to the copy's
 time (a 04:30 copy restored at 16:15 needs about `13h`); it reloads the calls
 whose sessions still exist. Calls whose sessions are gone stay missing.
+
+### Missing meter coverage
+
+After each committed build, `oc.sh meter_check --notify` compares the last 14 days of
+calls with the existing subscription registry. `oc.sh meter_check --json` reads
+the same report without sending anything; exit 1 means a gap or uncertainty,
+exit 2 a failed check. The check opens the ledger read-only and changes no prices,
+allowances, accounts or allocator decisions.
+
+A real reader covers its account without requiring per-call dollar prices. A ledger
+covers only its configured providers, models with a limit (or `"*"`) and priced calls.
+Findings distinguish missing allowances, recorded usage without a price, unknown
+usage (often a failed call), absent routes, unmatched billing identities, disabled
+meters and ambiguous account attribution. Credential references reuse the billing
+hook's mapping; the active login is never used to guess an old call's account.
+Provider-wide ledgers ignore billing identity, exactly as their existing meter does.
+A singleton reader with an unlabelled call proves route coverage only. This is a
+check of declared coverage, not of live reader health, correct prices or outside use.
+
+New findings are batched through the existing Manager-on-duty steer route: the
+covering inbox agent, otherwise the current primary. No new timer or service is
+needed. Growth means new calls since the last notice reach `max(100, previous
+notice's call count)`, or new priced dollars reach `max($5, previous notice's
+priced dollars)`; rolling counts shrinking do not reset that growth clock.
+Resolved findings rearm if they return. Counts of different gap kinds can overlap.
+
+The small outbox is `~/.local/state/opencode-companion/meter-check.json` (a
+database-specific filename for a nondefault ledger; `--state PATH` overrides it).
+It retains the last notice and exact native delivery receipt. Unsent notices
+retry at the next build. A lost send reply is reconciled by its native message
+ID, never blindly resent. `sending` or `confirmation outstanding` means that
+confirmation is still outstanding; an uncertain old batch does not block new
+findings. The ordinary CLI reports it. A broken registry or incomplete native
+discovery is an explicit finding, never an apparently clean empty account list.
 
 ## Query it later
 

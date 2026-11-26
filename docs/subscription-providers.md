@@ -174,6 +174,8 @@ table; shortened here):
 - `limits`: list-price dollars of each model (`calls.model`) one billing period allows; `"*"` for every other model.
   A one-pool dollar plan can use `{"*": 300}`; Ollama Max instead uses its real balance reader. A pool with per-model allowances lists each
   (OpenCode Go, Command Code). Calls on a model with no limit are named in a note, not counted.
+  The call loader checks this coverage automatically every 15 minutes and alerts the Manager on duty once
+  for a new or materially grown gap (`oc.sh meter_check --json`; see `usage-db.md`, *Missing meter coverage*).
 - `windows`: `seconds` for a rolling window, or `anchor` (the purchase time) for the billing month, which restarts on
   that day each month at that time and UTC offset; `share` is the fraction of a period's limits the window allows
   (Go: 5 h 0.2, week 0.5). Optional `reset: "first_use"` opens a fixed-duration window on the first allowance-bearing
@@ -228,6 +230,8 @@ applies them. The table keeps one price per model: off-peak discounts (Ollama, C
 so an estimate errs high. OpenCode Go's DeepSeek is the exception: its row is the off-peak price, and `price_calls`
 doubles each call made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on weekdays, `is_go_peak`), as GLM's peak
 is applied. `provider_check` warns for every agent model without a price.
+The automatic coverage check also catches observed ledger calls without a price. Unknown usage on a failed
+call is reported separately, not mistaken for proof that the model needs a price row.
 Ollama and Command Code rows use their full published rates until per-provider peak pricing is added; off-peak
 calls therefore read high. Open Design's row is its 0.5-times Coding Plan drain rate, not the sticker price in the
 OpenCode config, so the ledger compares directly with its $600 credit allowance. No allocator peak policy changes
