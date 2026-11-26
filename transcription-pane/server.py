@@ -76,6 +76,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
                                   failing soft to the local copy; same origin policy as /m on every card route
+  GET  /api/program-cards/progress?cores=A,B  the listed programs' progress lines from local cards (the Running strip); local-only
   POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
   POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
   GET  /api/program-seal           the seal queue (paused, every queued, running and recent entry) and the last
@@ -3756,10 +3757,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals. Clear and restore take an optional operationId (echoed, else server-named): a lost reply is reconciled by repeating it, with reconciled carrying the whole retained entries of requested cores an earlier clear or unstar had already made inactive, so Undo stays exact.,
+    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals. Clear and restore take an optional operationId (echoed, else server-named): a lost reply is reconciled by repeating it, with reconciled carrying the whole retained entries of requested cores an earlier clear or unstar had already made inactive, so Undo stays exact. GET /api/program-cards/progress?cores=… answers the listed programs' progress lines from local cards for the Running strip, never Workflowy.,
     # ]
     def _program_cards_route(self, path, query):
-        """Active favorite cards, one bounded fresh read, and lossless program Clear/Undo."""
+        """Active favorite cards, local progress, one bounded fresh read, and lossless program Clear/Undo."""
         try:
             self._claude_origin()
             evidence = getattr(self.server, 'session_universe', _session_universe)
@@ -3786,6 +3787,19 @@ class Handler(BaseHTTPRequestHandler):
                     answer['fresh_status'] = checked
                 answer['seals'] = self._seal_block()
                 return self._json(200, answer)
+            if path == '/api/program-cards/progress':
+                if self.command != 'GET':
+                    raise ReaderError(405, 'method', 'program progress is GET only')
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
+                    if set(q) != {'cores'} or len(q['cores']) != 1:
+                        raise ValueError('one cores value is required')
+                    cores = list(dict.fromkeys(program_card_core(core) for core in q['cores'][0].split(','))) if q['cores'][0] else []
+                    if len(cores) > 64:
+                        raise ValueError('at most 64 cores')
+                except ValueError as error:
+                    raise ReaderError(400, 'schema', str(error)) from error
+                return self._json(200, pane_program_cards.progress(cards, cores))
             if path not in ('/api/program-cards/clear', '/api/program-cards/restore'):
                 raise ReaderError(404, 'missing', 'unknown card route')
             if self.command != 'POST':

@@ -296,7 +296,7 @@ echo '## origin (the box remote) main'; git ls-remote {box.GITHUB} refs/heads/ma
           if r.get("kind") == "unanswered"]
     write_json(run.out / "s5-stub-unanswered.json", s5)
     return {"export_status": code, "stub_calls": len(stub_rows), "stub_unanswered": len(s5),
-            "requests_recorded": len(list((run.out / "requests").glob("*.json")))}
+            "requests_recorded": len(list((run.out / "requests").glob("????.json")))}   # not NNNN.response.json
 
 
 # @beacon[

@@ -639,11 +639,11 @@ the `session-notes` kind (`saveSessionNote`, an empty note clears it), shown on 
 way cannot bring the old note back.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
-with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Result · Owed**
+with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Progress · Result · Owed**
 without switching the conversation or opening View or its history. Desktop uses a pop-over (Esc or
 click outside to close); phone Programs uses a full-screen sheet, restoring the normal layout on
 close only if the sheet maximized it. **📇 Cards** in the global **⋯** opens every favorite, tucked
-away ones included: Needs you as whole cards, Running with purpose only, the other two groups as
+away ones included: Needs you as whole cards, Running with purpose and progress, the other two groups as
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
 **Sealing from the Manager App.** Every card also has **Seal & clear** (sealed `completed` when its card says done
@@ -719,7 +719,7 @@ starred session; a bookmark does not change its own program's session-star fold.
 History keeps program **☆/★**, **📌**, Rename, Keep/Clear, Undo and card editing unpressable; their write paths
 stay inert there too. Read ›, glances, Copy, folds, filters and Show more remain available.
 Live 📌 pins never place archived copies in Pinned; Pinned-only is hidden in History (a prior selection returns to every session).
-Each program with a local 📇 card can open its current Purpose, Result and Owed read-only (not an archived snapshot),
+Each program with a local 📇 card can open its current Purpose, Progress, Result and Owed read-only (not an archived snapshot),
 using the same pop-over/phone sheet, with no Keep, Clear, Undo, editing or fresh Workflowy heal. Local card metadata
 refreshes on the existing ten-second sidebar cadence and the shared ★/🔖/📝 marks on the marks layer's, so a mark set in
 the other view appears without reloading. No mark is pruned because its conversation or program is no longer live. A quiet **also live** marks an archived unit seen in this browser's last
@@ -1458,12 +1458,16 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   Distinct current/submitted/displaced/base strings count once each. The note line and Edit Note window show a quiet actual count after that on-demand read, with Use this version and Keep both joined as ordinary saves that omit base, so the prior current stays as displaced evidence, and a distinct unsent buffer stays for the next Save. Desktop Recent-root notes and a View page with no shared editor expose that same list in the inline note box. A failed versions read says so and does not block Save. Reopening an uncertain edit keeps its operation id and actual base; a View save whose reply never arrived is not a decided failure. A join over 16,000 characters stays whole on screen and is not stored as the current note.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
-  Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
+  Progress, Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
   `card_cores` names every available local card (starred or not), so only those headings show 📇.
   `GET /api/program-cards?core=CORE` returns one `program`, including `starred`, even when not a
   favorite. `&fresh=1` requests the bounded single-card heal and adds `fresh_status` (`checked`
   or `unavailable`); failure keeps the last local card. Same `/m` origin policy, including
   loopback callers without Origin; no CORS preflight.
+- `GET /api/program-cards/progress?cores=A,B,…` — the Running strip's progress lines, from local cards
+  only: `{schemaVersion:1, as_of, progress:{CORE:{text,at,by}}}`; a core with no card or no progress is
+  absent, an empty `cores` is an empty map. At most 64 cores, an optional `[ap:]` prefix; a bad core or any
+  other query key is 400, a non-GET 405, under the same `/m` policy.
 - `POST /api/program-cards/clear` — `{schemaVersion:1,group:"forgettable"}` or
   `{schemaVersion:1,cores:[…]}` unstars through `SessionPins.remove_many`, never seals. Returns
   `cleared:[{core,pinned_at,…original pin fields}]` and active `pins`, retaining whole program
@@ -2312,11 +2316,20 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   read can remove an entry after the hold. While it reads, OpenCode's two-second activity lane keeps running even with Programs
   hidden. Claude mode only; it hides itself on the legacy OpenCode surface, before the first live read, and says *paused*
   while Programs shows 📦 History. No phone or iPad version.
+- **At the right end of a program's line:** its Conductor's rough progress from the program's 📇 Card, written at each
+  worker return: a small bar and the number when the line starts with a percentage, else the line's words, ellipsized, then
+  how old it is (`· 40m`); hover for the whole line, its writer and its age. It comes from the card's `progress` through
+  `GET /api/program-cards/progress?cores=…` (`sessions.js` `loadProgramProgress`), asked on the sidebar's ten-second clock
+  only while the strip has read this list within fifteen seconds and only for the active programs; a pane server without
+  the route answers 404 and is asked again in five minutes. Nothing computes or interpolates it.
 
-Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`; each item's
-`ledger` and `started` are the gauges' keys), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
+Code: `static/running-strip.js` (`mount`, `progressParts`, `ageText`), `running-strip.css`,
+`runningItems`/`openRunning`/`loadProgramProgress` (`sessions.js`; each item's
+`ledger` and `started` are the gauges' keys, and its `progress` is the card's line), the progress route
+`GET /api/program-cards/progress` (`pane_program_cards.progress`), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
 (`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: a page reload
-(the gauges' route: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
+(the gauges' and progress routes: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
+progress route's cases in `tests/test_program_cards_routes.py`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
 pixel for pixel, the key, the range, the hover, and that nothing below the section moves).

@@ -5,7 +5,9 @@ fixture, so the first-request diff needs no model call. Option 3 proof runs also
 --bearer-file, every api.openai.com request carries the box grant's current token (replay_box/login.py).
 Option 3 may substitute its static Go key or play the original opening tool call in offline capture mode.
 The model A/B (models.py) records instead every request body on every route, as OpenCode sent it (--record-all:
-NNNN.json plus index.jsonl with route, path and size), and sends each provider host its staged static key
+NNNN.json plus index.jsonl with route, path and size) and, beside it, the response exactly as the proxy relayed it
+(NNNN.response: the bytes of the attempt that reached OpenCode; NNNN.response.json: each attempt's status and
+headers, Set-Cookie dropped, and how the relay ended), and sends each provider host its staged static key
 (--provider-keys: a JSON table host → {header, file}), so the box's OpenCode only ever holds placeholders.
 """
 from __future__ import annotations
@@ -17,6 +19,45 @@ import json
 import sys
 import threading
 from pathlib import Path
+
+
+class RecordedResponse:
+    """One exchange's relay witness, unchanged, that also keeps the upstream response as relayed: `NNNN.response`
+    holds the bytes of the attempt that reached OpenCode (an earlier, retried attempt is overwritten), and
+    `NNNN.response.json` each attempt's status and headers and how the relay ended. Written after the proxy's own
+    downstream write, as the witness itself is called."""
+
+    def __init__(self, inner, raw: Path):
+        self._inner, self._raw, self._file, self._meta = inner, raw, None, {"attempts": []}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _save(self) -> None:
+        self._raw.with_name(self._raw.name + ".json").write_text(json.dumps(self._meta), encoding="utf-8")
+
+    def response(self, status, headers):
+        self._meta["attempts"].append({"status": status, "headers": [[k, v] for k, v in headers
+                                                                      if k.lower() != "set-cookie"]})
+        if self._file:
+            self._file.close()
+        self._file = open(self._raw, "wb")
+        self._save()
+        return self._inner.response(status, headers)
+
+    def chunk(self, data, written):
+        if self._file:
+            self._file.write(data)
+        return self._inner.chunk(data, written)
+
+    def end(self, phase, **fields):
+        if self._file:
+            self._file.close()
+            self._file = None
+        self._meta["end"] = {"phase": phase, **{k: v for k, v in fields.items()
+                                                if v is None or isinstance(v, (str, int, float, bool))}}
+        self._save()
+        return self._inner.end(phase, **fields)
 
 
 def main(argv=None) -> int:
@@ -67,8 +108,9 @@ def main(argv=None) -> int:
         original_open = mod.ObservationStore.open_exchange
 
         def recording_open(self, *args, **kw):
-            """Every request body as OpenCode sent it, before any transform, on every route."""
+            """Every request body as OpenCode sent it, before any transform, on every route; its response beside it."""
             body = kw.get("original_body") or b""
+            n = None
             if body:
                 with lock:
                     n = next(counter)
@@ -77,7 +119,8 @@ def main(argv=None) -> int:
                         f.write(json.dumps({"n": n, "route": kw.get("route"), "path": kw.get("path"),
                                             "model": kw.get("model"), "bytes": len(body),
                                             "at_ms": kw.get("started_at_ms")}) + "\n")
-            return original_open(self, *args, **kw)
+            witness = original_open(self, *args, **kw)
+            return RecordedResponse(witness, out / f"{n:04d}.response") if n is not None else witness
 
         mod.ObservationStore.open_exchange = recording_open
     else:

@@ -57,6 +57,38 @@ def test_full_program_publishes_a_running_result(env, capsys):
     assert cards.load(ROOT)['result']['state'] == 'running'
 
 
+def test_progress_write_and_unchanged_output(env, capsys):
+    wf, cards = env
+    cards.clock = cli.time.time
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    capsys.readouterr()
+    assert cli.main([ROOT, '--progress', '~40%', '--by', 'Conductor -001']) == 0
+    assert '📇 Card updated' in capsys.readouterr().out
+    wf.calls.clear()
+    assert cli.main([ROOT, '--progress', '  ~40% \n', '--by', 'Conductor -002']) == 0
+    assert '📇 Progress unchanged' in capsys.readouterr().out
+    assert cards.load(ROOT)['progress']['by'] == 'Conductor -001'
+    assert not any(v in ('edit', 'move', 'export', 'point.capture') for _, v, _ in wf.calls)
+    assert cli.main([ROOT, '--show']) == 0
+    assert '**Progress**' in capsys.readouterr().out
+
+
+def test_progress_can_accompany_result(env, capsys):
+    wf, cards = env
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    assert cli.main([ROOT, '--result', 'Still going.', '--running', '--progress', '~40%', '--json']) == 0
+    assert cards.load(ROOT)['progress']['text'] == '~40%'
+    assert cards.load(ROOT)['result']['text'] == 'Still going.'
+
+
+def test_progress_without_a_card_fails_without_workflowy_write(env, capsys):
+    wf, cards = env
+    assert cli.main([ROOT, '--progress', '~40%']) == 1
+    assert 'card: a new card needs Purpose' in capsys.readouterr().err
+    assert cards.load(ROOT) is None and not wf.children
+    assert not any(v in ('edit', 'move', 'export', 'point.capture') for _, v, _ in wf.calls)
+
+
 def test_full_state_and_owed_only(env):
     wf, cards = env
     wf.root['note'] = ''

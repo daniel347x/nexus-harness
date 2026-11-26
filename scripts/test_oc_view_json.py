@@ -414,6 +414,15 @@ def test_card_clocks_and_stale_result_wording_survive_resume(world):
     assert "this Result is older than the resume" in "\n".join(N.render_now(snapshot))
 
 
+def test_card_progress_wire_is_additive_and_uses_wire_time(world):
+    populated(world)
+    assert N.snapshot_wire(build(program=["AAAAAA"], verbose=True, summary=False))["entries"][0]["card"]["progress"] is None
+    world.cards["AAAAAA"]["progress"] = {"text": "~40% · Leg 3 of 5", "at": 4.125, "by": "Conductor -001"}
+    wire = N.snapshot_wire(build(program=["AAAAAA"], verbose=True, summary=False))
+    assert wire["entries"][0]["card"]["progress"] == {
+        "text": "~40% · Leg 3 of 5", "at": 4125, "by": "Conductor -001"}
+
+
 def test_existing_crop_tool_wakes_and_busy_selection_are_shared(world):
     populated(world)
     created = world.sessions[1]["time"]["created"]

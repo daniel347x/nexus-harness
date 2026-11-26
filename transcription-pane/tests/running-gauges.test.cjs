@@ -199,7 +199,7 @@ test('every line starts with its gauge, and one request serves them all', async 
   const h = fixture(); await flush();
   assert.equal(h.list.children.length, 5);
   for (const row of h.list.children) {
-    assert.deepEqual(row.children.map(c => c.className), ['rs-gauge', 'rs-name', 'rs-state'], 'the gauge at the left, then the line as it was');
+    assert.deepEqual(row.children.map(c => c.className), ['rs-gauge', 'rs-name', 'rs-state', 'rs-progress'], 'the gauge at the left, then the name, state and progress cell');
     assert.equal(row.firstChild.tag, 'canvas'); assert.equal(row.firstChild.getAttribute('role'), 'img');
   }
   assert.deepEqual(h.list.children.map(r => [r.dataset.kind, r.children[1].textContent, r.children[2].textContent]),

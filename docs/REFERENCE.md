@@ -354,7 +354,7 @@ live in NOW, `--running` and their JSON/detail views, not as idle or stuck after
 One bounded shell-registry read covers only loaded directories, never booting evicted folders; unreadable
 coverage is a note and UNKNOWN, not evidence of idle or live. Card verdicts and the quiet-grace rule are unchanged. `--records`
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
-`oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
+`oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Progress | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
 the previous Conductor's whole closing turn (at least its last three messages) ending with its handoff-turn final,
 the busy sessions, and its **standing account** (`scripts/oc_view_summary.py`), written by the sealed writer from
@@ -389,8 +389,8 @@ the last hour with its Conductors' newest words, deterministic and back in secon
 reads; no quota): the sessions' own histories and states, the local card, seal and star stores, History's program
 list and one cache-only read of each shown root note; no model call, no agent, nothing written or cached (`--json`
 gives the same detail with `summary.status: disabled`); one named program works the same way. **What carries it is
-the 📇 card, printed whole and short by design:** three fields kept with `oc.sh card` (Purpose and Result a
-paragraph each, Owed a few one-line items; each part warns past 700 characters and is refused past 1,400,
+the 📇 card, printed whole and short by design:** four fields kept with `oc.sh card` (Purpose and Result a
+paragraph each, Progress one line, Owed a few one-line items; each part warns past 700 characters and is refused past 1,400,
 `program_cards.WARN_CHARS`/`MAX_CHARS`), not the program's root note, which can run to hundreds of KB (Signal
 Swarm's about 197 KB); each paragraph prints as one line, up to about 1,000 characters. Each message is cut to its
 first and last 350 characters around `… [middle cropped] …` (`TEXT_CROP`; a short one prints whole), the previous

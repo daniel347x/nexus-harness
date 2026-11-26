@@ -3,6 +3,7 @@ import asyncio
 from copy import deepcopy
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -23,7 +24,7 @@ AT = pc._at('2026-10-28 19:30')
 
 
 def parts(*, result=None, state='done', owed=None):
-    out = pc.replace_parts({}, by='forklift of Manager-Session-232', at=AT, purpose='A clear purpose.')
+    out = pc.replace_parts(dict.fromkeys(pc.PARTS), by='forklift of Manager-Session-232', at=AT, purpose='A clear purpose.')
     if result is not None:
         out = pc.replace_parts(out, by='Conductor -001', at=AT + 60, result=result, state=state, owed=owed)
     return out
@@ -108,7 +109,97 @@ def test_grammar_exact_and_round_trip():
     assert note.index('**Purpose**') < note.index('**Result**') < note.index('**Owed**')
     assert 'Conductor -001 · done' in note and '- Dan: try it.\n- Manager: bring it back.' in note
     assert pc.parse_note(note) == complete
-    assert pc.parse_note('') == {'purpose': None, 'result': None, 'owed': None}
+    assert pc.parse_note('') == dict.fromkeys(pc.PARTS)
+
+
+def test_progress_round_trip_order_and_old_reader_safety(monkeypatch):
+    original = parts(result='What landed.', owed='Dan: try it.')
+    complete = pc.replace_parts(original, by='Conductor -001', at=AT + 180, progress='~40% · Leg 3 of 5')
+    note = pc.render_note(complete)
+    assert [note.index(f'**{key.title()}**') for key in pc.PARTS] == sorted(
+        note.index(f'**{key.title()}**') for key in pc.PARTS)
+    assert pc.parse_note(note) == complete
+    with monkeypatch.context() as old:
+        old.setattr(pc, 'PARTS', ('purpose', 'result', 'owed'))
+        old.setattr(pc, '_HEADER', re.compile(
+            r'^\*\*(Purpose|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M))
+        old.setattr(pc, '_SECTION', re.compile(
+            r'^\*\*(Purpose|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M))
+        folded = pc.parse_note(note)
+    assert '**Progress**' in folded['purpose']['text'] and '~40%' in folded['purpose']['text']
+    assert folded['result'] == original['result'] and folded['owed'] == original['owed']
+    facts = dict(live=True, quiet_since=None, sealed=False, mark=None)
+    assert pc.group(folded, **facts) == pc.group(original, **facts) == pc.group(complete, **facts)
+    running = parts()
+    progressed = pc.replace_parts(running, by='C', at=AT, progress='two lines, both underway')
+    assert pc.group(progressed, **facts) == pc.group(running, **facts)
+
+
+def test_progress_collapses_whitespace_and_preserves_other_parts():
+    original = parts(result='Landed', owed='Dan: inspect')
+    updated = pc.replace_parts(original, by='C', at=AT + 120.25, progress='  ~40%\n \t·  Leg 3   of 5  ')
+    assert updated['progress'] == {'text': '~40% · Leg 3 of 5', 'at': AT + 120.25, 'by': 'C'}
+    for key in ('purpose', 'result', 'owed'):
+        assert updated[key] == original[key]
+
+
+@pytest.mark.parametrize('text', ['', ' \n\t ', 40, ['~40%']])
+def test_progress_invalid_text_refuses_before_any_mutation(tmp_path, text):
+    wf, cards = Workflowy(), store(tmp_path)
+    with pytest.raises(ValueError, match='Progress needs non-empty text'):
+        run(cards.write(wf, ROOT, by='C', progress=text))
+    assert not wf.calls and not cards.lock_dir.exists()
+
+
+def test_progress_write_keeps_precision_and_unchanged_line_writes_nothing(tmp_path):
+    wf = Workflowy()
+    clock = [AT + 121.25]
+    cards = store(tmp_path, clock=lambda: clock[0])
+    first = run(cards.write(wf, ROOT, by='M', purpose='First', owed='Dan: inspect'))
+    wf.root['note'] = quick_note('done')
+    done = run(cards.write(wf, ROOT, by='C', result='Done'))
+    clock[0] = wf.now = AT + 140.75
+    wf.calls.clear()
+    progressed = run(cards.write(wf, ROOT, by='C', progress='~40%'))
+    assert sum(call[:2] == ('node', 'edit') for call in wf.calls) == 1
+    assert progressed['purpose'] == first['purpose'] and progressed['owed'] == first['owed']
+    assert progressed['result'] == done['result'] and progressed['progress']['at'] == AT + 140.75
+    path = cards._path(CORE)
+    before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+    wf.children.insert(0, {'id': 'job', 'name': 'Job', 'note': ''})  # Even a top move must be skipped.
+    wf.calls.clear()
+    clock[0] += 60
+    assert run(cards.write(wf, ROOT, by='Another Conductor', progress=' ~40% \n')) == progressed
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == stamp
+    assert not any(call[:2] in (('node', 'edit'), ('node', 'move'), ('node', 'export')) for call in wf.calls)
+
+
+def test_unchanged_progress_heals_an_old_projection_without_workflowy_writes(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='First'))
+    current = run(cards.write(wf, ROOT, by='C', progress='~40%'))
+    old = deepcopy(current)
+    old.pop('progress')
+    old['purpose']['text'] += '\n\n**Progress** · 2026-10-28 19:32 · C\n\n~40%'
+    cards._save(old)
+    wf.calls.clear()
+    healed = run(cards.write(wf, ROOT, by='C', progress='~40%'))
+    assert healed['source'] == 'sync' and healed['progress']['text'] == '~40%'
+    assert healed['purpose']['text'] == 'First' and cards.load(ROOT) == healed
+    assert not any(call[:2] in (('node', 'edit'), ('node', 'move'), ('node', 'export')) for call in wf.calls)
+
+
+def test_progress_door_repairs_its_stamp_but_another_door_names_the_repair(tmp_path):
+    original = pc.replace_parts(parts(result='Landed'), by='C', at=AT, progress='~40%')
+    note = pc.render_note(original).replace('**Progress** · 2026-10-28 19:30 · C', '**Progress** · broken stamp')
+    wf, cards = Workflowy(existing=[record(note=note)]), store(tmp_path)
+    with pytest.raises(ValueError, match='replace it with oc.sh card --progress'):
+        run(cards.write(wf, ROOT, by='C', result='Still going', state='running'))
+    assert not any(call[:2] == ('node', 'edit') for call in wf.calls)
+    repaired = run(cards.write(wf, ROOT, by='C', progress='~40%'))
+    assert repaired['progress']['text'] == '~40%'
+    assert repaired['purpose']['text'] == original['purpose']['text']
+    assert repaired['result']['text'] == 'Landed'
 
 
 @pytest.mark.parametrize('prefix', ['PROGRAM · ', '🔱 PROGRAM · ', '🐝 PROGRAM: ', '⚡ QUICK PROGRAM · '])
@@ -188,7 +279,7 @@ def test_explicit_running_is_progress_and_inferred_running_still_refuses():
         pc.replace_parts(parts(), result='Not yet stopped', by='C', at=AT, state_seen={'value': 'running'})
 
 
-@pytest.mark.parametrize('key', ['purpose', 'result', 'owed'])
+@pytest.mark.parametrize('key', ['purpose', 'progress', 'result', 'owed'])
 def test_limits_per_part(key):
     def change(n):
         value = 'Dan: ' + 'x' * (n - 5) if key == 'owed' else 'x' * n
@@ -310,10 +401,10 @@ def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
     assert wf.children[0]['id'] == CARD and wf.children[1]['note'] == 'unchanged'
     assert wf.children[0]['name'] == '📇 Card · Title: long — not cropped #prog-card'
     assert result == cards.load(ROOT)
-    assert result['root'] == ROOT and result['kind'] == 'quick' and result['result'] is result['owed'] is None
+    assert result['root'] == ROOT and result['kind'] == 'quick' and result['progress'] is result['result'] is result['owed'] is None
     assert result['state_seen'] == {'value': 'running', 'question': None, 'at': AT + 60}
     assert result['workflowy_modified'] == wf.now and result['source'] == 'write'
-    assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'result',
+    assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'progress', 'result',
                            'owed', 'state_seen', 'resumed_at', 'workflowy_modified', 'written_at', 'source'}
     assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
     assert stat.S_IMODE(cards.lock_dir.stat().st_mode) == 0o700

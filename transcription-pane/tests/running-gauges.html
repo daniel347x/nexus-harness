@@ -19,10 +19,12 @@
     frame.srcdoc=html.replace(/<script\b[^>]*><\/script>/g,'').replace('<head>','<head><base href="'+base.href+'">').replace('<body>','<body class="claude-mode">');
     await new Promise(r=>{frame.onload=r;});
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    // The strip's existing removal hold uses a monotonic clock. Advance this fixture clock, not thirty real seconds.
+    let stripClock=0;Object.defineProperty(w.performance,'now',{value:()=>stripClock});
     w.addEventListener('error',e=>errors.push(e.message));w.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
     const FULL='[ap:FULLAA]',QUICK='[ap:QUICKA]';
     const item=(key,kind,name,ledger,extra={})=>({key,kind,name,title:name,handle:null,busy:1,waiting:0,lines:['its Programs facts'],sessions:[],opens:'it',ledger,started:T0-6*H,...extra});
-    const ITEMS=[item('p:FULLAA','full','Full one',{program:FULL}),item('p:QUICKA','quick','Quick one',{program:QUICK}),
+    const ITEMS=[item('p:FULLAA','full','Full one',{program:FULL},{progress:{text:'~40% · Leg 3 of 5: the App rows',at:T0-2400,by:'Conductor -001'}}),item('p:QUICKA','quick','Quick one',{program:QUICK},{progress:{text:'two lines: the parser ~60%, the App rows just started',at:T0-3600,by:'Conductor -001'}}),
       item('s:ses_inbox19','quick-worker','Inbox-019',{sessions:['ses_inbox19','ses_helpjob']}),item('s:job','quick-worker','A small job',{sessions:['job']}),
       item('s:cc-fork1','forklift','🚜 the quick fixture',{sessions:['cc-fork1']}),item('s:cc-quiet','quick-worker','A job gone quiet',{sessions:['cc-quiet']}),
       item('s:cc-none','quick-worker','A stranger to the ledger',{sessions:['cc-none']}),item('s:cc-new','fork','🍴 just started',{sessions:['cc-new']},{started:EDGE+60})];
@@ -52,7 +54,10 @@
       return bad;};
     // ================================================================ a gauge at the left of every entry
     const lines=rows();
-    check('eight entries, each a line that starts with its gauge: a canvas, then the name and the state as before',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state'])&&r.firstElementChild.tagName==='CANVAS'));
+    check('eight entries, each a line that starts with its gauge: a canvas, then the name, state and progress cell',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress'])&&r.firstElementChild.tagName==='CANVAS'));
+    check('progress sits at the right: a percentage bar and label, or the words, without changing the token gauge',
+      lines[0].querySelector('.rs-progress-fill').style.width==='40%'&&lines[0].querySelector('.rs-progress-pct').textContent==='~40%'&&
+      lines[1].querySelector('.rs-progress-text').textContent===ITEMS[1].progress.text&&!lines[1].querySelector('.rs-progress-bar')&&lines[2].querySelector('.rs-progress').hidden);
     check('the gauge sits at the left of its line, on the line: left of the name, inside the row, 48 by 14 pixels',lines.every(r=>{const g=rect(r.firstElementChild),n=rect(r.children[1]),line=rect(r);
       return g.width===48&&g.height===14&&g.left>=line.left&&g.right<=n.left&&g.top>=line.top-0.5&&g.bottom<=line.bottom+0.5;}));
     const heights=lines.map(r=>rect(r).height);
@@ -84,10 +89,10 @@
     // ================================================================ the Running section keeps its layout
     const top=()=>rect(box).top,at=top(),section=rect(pane).height,share=section/rect(el('editor-main')).height;
     check('the section is still its share of the dictation column, with the bar under it ['+share.toFixed(3)+']',section>60&&shown(el('running-divider'))&&rect(el('running-divider')).top>=rect(pane).bottom-0.5);
-    state.snapshot={schemaVersion:1,source:'live',items:[]};strip.tick(true);await sleep(20);const none=top(),keyGone=!shown(key);
+    state.snapshot={schemaVersion:1,source:'live',items:[]};strip.tick(true);stripClock+=30000;strip.tick(true);await sleep(20);const none=top(),keyGone=!shown(key);
     state.snapshot={schemaVersion:1,source:'live',items:Array.from({length:40},(_,i)=>item('s:many'+i,'quick-worker','Running item '+i,{sessions:['job']}))};strip.tick(true);await sleep(20);
     const many=top(),scrolls=list.scrollHeight>list.clientHeight+10&&shown(key);
-    state.snapshot={schemaVersion:1,source:'live',items:ITEMS};strip.tick(true);await sleep(20);
+    state.snapshot={schemaVersion:1,source:'live',items:ITEMS};strip.tick(true);stripClock+=30000;strip.tick(true);await sleep(20);
     pane.style.maxWidth='230px';strip.tick(true);await sleep(20);
     const narrow=top(),fits=items_=>[...swatches.querySelectorAll('.rs-key-item')].filter(shown),seen=fits(),inside=rect(key).bottom<=rect(pane).bottom+0.5&&rect(list).bottom<=rect(pane).bottom+0.5;
     const fitted=shown(chip)&&chip.textContent==='+'+(8-seen.length)&&seen.length>=1&&seen.length<8&&Math.abs(rect(key).height-keyLine)<0.5&&swatches.scrollWidth<=swatches.clientWidth&&shown(select)&&rect(select).right<=rect(pane).right+0.5;

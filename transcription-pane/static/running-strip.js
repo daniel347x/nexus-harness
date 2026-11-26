@@ -7,7 +7,8 @@
    a section of its own (index.html #running-pane, its height set by the bar under it), so emptying, refilling or hiding the
    strip never moves the dictation box below; running-strip.css says how. At the left of every line sits its token gauge and
    over the list their key (running-gauges.js, which reads the usage ledger through POST /api/tokens; this module only gives
-   it the rows and its tick). */
+   it the rows and its tick). At the right end of a program's line sit its 📇 Card's Conductor-written progress and its age;
+   the hover carries the whole line. */
 (() => {
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
@@ -22,6 +23,27 @@
     if (!busy && !waiting) return 'active';
     return [busy ? (busy === 1 && !waiting ? 'busy' : busy + ' busy') : null, waiting ? (waiting === 1 && !busy ? 'waiting' : waiting + ' waiting') : null].filter(Boolean).join(' · ');
   }
+  const PERCENT = /^(~?\s*(\d{1,3})\s*%)(?=$|[\s·:;,—–-])/u;
+  // @beacon[
+  //   id=opc-pane@progressParts,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one rule that tells a percentage from a sentence in a program's progress line: a gauge only when the line starts with an optional ~ and a whole number 0–100 followed by %; after one separator, the rest is the words; any other line is all words. Nothing is estimated and no number is taken from inside a sentence.,
+  // ]
+  function progressParts(text) {
+    const all = String(text ?? '').replace(/\s+/g, ' ').trim(), m = PERCENT.exec(all), n = m ? Number(m[2]) : NaN;
+    if (!m || n > 100) return {percent: null, label: null, words: all};
+    return {percent: n, label: m[1].replace(/\s+/g, ''), words: all.slice(m[0].length).replace(/^\s*[·:;,—–-]?\s*/u, '')};
+  }
+  // How old a progress line is, in the strip's own words: now, 40m, 3h, 2d (floors).
+  function ageText(at, now = Date.now()) {
+    if (typeof at !== 'number' || !Number.isFinite(at)) return null;
+    const seconds = now / 1000 - at;
+    if (seconds < 60) return 'now';
+    if (seconds < 3600) return Math.floor(seconds / 60) + 'm';
+    if (seconds < 172800) return Math.floor(seconds / 3600) + 'h';
+    return Math.floor(seconds / 86400) + 'd';
+  }
   function counted(items) {
     const n = new Map(); for (const item of items) n.set(item.kind, (n.get(item.kind) || 0) + 1);
     return [...n].map(([kind, count]) => count + ' ' + (count === 1 ? KIND[kind] || kind : PLURAL[kind] || kind)).join(', ');
@@ -30,7 +52,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. At the right end of a program's line, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; the hover adds the whole line, its writer and its age. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
@@ -45,7 +67,7 @@
     let liveItems = null;                         // insertion order is the displayed order, not a partially refilled read's order
     const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
-    const rows = new Map(), parts = new Map();   // parts: a row's own name and state spans
+    const rows = new Map(), parts = new Map();   // parts: a row's own name, state and progress spans
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
       const api = sidebar();
@@ -63,11 +85,25 @@
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
       const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane');
+      // Its progress, at the right end: a bar and the number when the card's line starts with a percentage, else its words.
+      const p = progressParts(item.progress?.text), cell = own.progress, age = ageText(item.progress?.at);
+      cell.replaceChildren();
+      if (p.percent === null && !p.words) { cell.hidden = true; }
+      else {
+        cell.hidden = false;
+        if (p.percent !== null) {
+          const bar = element(doc, 'span', undefined, 'rs-progress-bar'), barFill = element(doc, 'span', undefined, 'rs-progress-fill');
+          barFill.style.width = p.percent + '%'; bar.append(barFill); cell.append(bar, element(doc, 'span', p.label, 'rs-progress-pct'));
+        }
+        if (p.words) cell.append(element(doc, 'span', p.words, 'rs-progress-text'));
+        if (age) cell.append(element(doc, 'span', '· ' + age, 'rs-progress-age'));
+      }
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+        (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     function line(item) {
       const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state')}; parts.set(row, own);
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress')}; parts.set(row, own);
       // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
       const gauge = gauges ? gauges.slot(item.key) : null;
       if (gauge) {
@@ -75,14 +111,14 @@
         gauge.onpointerenter = () => { overGauge = true; showCard(row.dataset.key, row); };
         gauge.onpointerleave = () => { overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key)); place(row); } };
       }
-      row.append(own.name, own.state);
+      row.append(own.name, own.state, own.progress);
       row.onpointerenter = () => { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); };
       row.onpointerleave = () => { overGauge = false; hideCard(); }; row.onfocus = () => showCard(row.dataset.key, row); row.onblur = hideCard;
       row.onclick = () => activate(row.dataset.key);
       return row;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null]);
+      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000)]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -128,6 +164,12 @@
       const numbers = overGauge && gauges ? gauges.card(item.key) : null;
       if (numbers) { card.replaceChildren(...numbers, element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')); return; }
       const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + stateText(item), 'rs-card-kind')];
+      // Its progress line whole, with its writer and its age ('now' reads just now), right after the kind line.
+      const progress = progressParts(item.progress?.text);
+      if (progress.percent !== null || progress.words) {
+        const age = ageText(item.progress?.at), tail = [item.progress.by, age === 'now' ? 'just now' : age ? age + ' ago' : null].filter(Boolean).join(', ');
+        parts.push(element(doc, 'div', 'Progress · ' + item.progress.text + (tail ? ' · ' + tail : ''), 'rs-card-progress'));
+      }
       for (const text of item.lines || []) parts.push(element(doc, 'div', text, 'rs-card-line'));
       if (item.sessions?.length) {
         parts.push(element(doc, 'div', 'Active now', 'rs-card-head'));
@@ -170,7 +212,8 @@
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
       'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
-      'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers.';
+      'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers. ' +
+      'At the right end of a program\'s line, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line.';
     doc.addEventListener?.('visibilitychange', () => tick());
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', hideCard);
@@ -179,5 +222,5 @@
     return {tick, paint, read, activate, gauges, open: () => open, stop: () => timers.clearInterval(timer)};
   }
   const current = typeof document !== 'undefined' && document.getElementById('running-strip') ? mount() : null;
-  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText});
+  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText, progressParts, ageText});
 })();
