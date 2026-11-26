@@ -3551,6 +3551,9 @@ test('Running strip: runningItems lists running full then quick programs, then q
   assert.match(quick.sessions[0].waits[0],/^🔔 waits on build it · Quick worker · \[ap:QUIK01\] · socket \[ap:SOCKQW\]/);
   assert.deepEqual([items[0].busy,items[0].waiting,items[0].opens],[1,0,'its one active session']);
   const lead=items[2];assert.equal(lead.handle,'[ap:SOCKST]');assert.ok(lead.lines.some(l=>/for Manager-Session-305/.test(l)),lead.lines.join(' | '));
+  // What the usage ledger files each entry under, for its token gauge (running-gauges.js): a program its handle, a freestanding tree its sessions.
+  assert.deepEqual(items.map(i=>i.ledger),[{program:'[ap:FULL01]'},{program:'[ap:QUIK01]'},{sessions:[cc(954)]},{sessions:[cc(956)]},{sessions:[cc(955)]}]);
+  assert.deepEqual(items.map(i=>i.started),[2000,3000,5000,7000,6000],'and when it started: the earliest of its sessions');
   assert.ok(f.api.state.stripReadAt>0,'a read marks the strip as a reader of this list');
 });
 test('Running strip: openRunning opens the one active session, else the newest Conductor; a gone entry opens nothing; 📦 History pauses the read',async()=>{

@@ -1,0 +1,143 @@
+<!doctype html><meta charset="utf-8"><title>The Running list's token gauges: the desktop page's own markup and styles, running-strip.js with running-gauges.js and tokens-core.js as served, inert transport</title>
+<style>body{margin:0;background:#11151c}#pane{width:1400px;height:900px;border:0;display:block}pre{white-space:pre-wrap;color:#ccc}</style>
+<iframe id="pane" title="The desktop page, Claude mode, with only the Running strip's scripts"></iframe><pre id="results">running…</pre>
+<script>
+// The frame is static/index.html as served (its markup and every stylesheet), in Claude mode, with none of its scripts but
+// the three under test: tokens-core.js, running-gauges.js and running-strip.js, which mounts itself as on the real page.
+// The Programs list is a stand-in opcSidebar on the page's own sessions frame; POST /api/tokens is inert and answered from
+// fixtures/tokens/gauges.json, pane_tokens' own answers for its synthetic ledger (test_pane_tokens.py proves it).
+// ?shot=1 stops with the gauges on screen for a screenshot (chrome --headless=new --screenshot=… …/running-gauges.html?shot=1).
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});document.getElementById('results').textContent='running… '+checks.length+' checks, the last: '+name.slice(0,100);return !!ok;};
+  const errors=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b),sum=list=>list.reduce((a,b)=>a+b,0);
+  const SHOT=new URLSearchParams(location.search).get('shot');
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,core,gaugesJS,stripJS]=await Promise.all(['index.html','tokens-core.js','running-gauges.js','running-strip.js'].map(read));
+    const A=await (await fetch('fixtures/tokens/gauges.json')).json(),DAY=A['24h'],EDGE=DAY.asOf,T0=1800000000,H=3600;
+    const frame=document.getElementById('pane');
+    frame.srcdoc=html.replace(/<script\b[^>]*><\/script>/g,'').replace('<head>','<head><base href="'+base.href+'">').replace('<body>','<body class="claude-mode">');
+    await new Promise(r=>{frame.onload=r;});
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    w.addEventListener('error',e=>errors.push(e.message));w.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
+    const FULL='[ap:FULLAA]',QUICK='[ap:QUICKA]';
+    const item=(key,kind,name,ledger,extra={})=>({key,kind,name,title:name,handle:null,busy:1,waiting:0,lines:['its Programs facts'],sessions:[],opens:'it',ledger,started:T0-6*H,...extra});
+    const ITEMS=[item('p:FULLAA','full','Full one',{program:FULL}),item('p:QUICKA','quick','Quick one',{program:QUICK}),
+      item('s:ses_inbox19','quick-worker','Inbox-019',{sessions:['ses_inbox19','ses_helpjob']}),item('s:job','quick-worker','A small job',{sessions:['job']}),
+      item('s:cc-fork1','forklift','🚜 the quick fixture',{sessions:['cc-fork1']}),item('s:cc-quiet','quick-worker','A job gone quiet',{sessions:['cc-quiet']}),
+      item('s:cc-none','quick-worker','A stranger to the ledger',{sessions:['cc-none']}),item('s:cc-new','fork','🍴 just started',{sessions:['cc-new']},{started:EDGE+60})];
+    const state={snapshot:{schemaVersion:1,source:'live',items:ITEMS},asked:[],opens:[],next:false,fail:false};
+    const RANGE={3600:'1h',21600:'6h',86400:'24h',604800:'7d',2592000:'30d'};
+    w.fetch=async(url,options={})=>{
+      if(String(url)!=='/api/tokens'||options.method!=='POST')throw new Error('only POST /api/tokens is expected, not '+url);
+      const body=JSON.parse(options.body);state.asked.push(body);
+      if(state.fail)return new w.Response(JSON.stringify({schemaVersion:1,status:'error',error:'cannot read the usage ledger: database is locked'}),{status:502});
+      const day=state.next?A['24h-next']:DAY,data=body.gauges?(body.last===86400?day:A[RANGE[body.last]]):{schemaVersion:1,status:'ok',asOf:day.asOf,builtAt:day.builtAt,series:[]};
+      return new w.Response(JSON.stringify({...data,servedAt:(EDGE+240)*1000,cacheHit:false}),{status:200});
+    };
+    el('claude-sessions-frame').contentWindow.opcSidebar={running:()=>state.snapshot,openRunning:key=>{state.opens.push(key);return {key};}};
+    for(const source of [core,gaugesJS,stripJS]){const script=d.createElement('script');script.textContent=source;d.body.append(script);}
+    await sleep(60);
+    const strip=w.opcRunningStrip.current,gauges=strip.gauges,G=w.opcRunningGauges,C=w.opcTokensCore;
+    const list=el('running-strip-list'),pane=el('running-pane'),box=el('transcript'),key=d.querySelector('#running-strip .rs-key'),card=d.querySelector('#running-strip .rs-card');
+    const rows=()=>[...list.children],shown=node=>node.getClientRects().length>0,rect=node=>node.getBoundingClientRect();
+    const rgb=hex=>'rgb('+[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)).join(', ')+')',LINE='rgb(58, 70, 96)';
+    // One column of a canvas, bottom first: each device pixel's colour, or null where nothing is painted.
+    const column=(canvas,x)=>{const h=canvas.height,data=canvas.getContext('2d').getImageData(x,0,1,h).data,out=[];for(let y=h-1;y>=0;y--)out.push(data[4*y+3]?'rgb('+data[4*y]+', '+data[4*y+1]+', '+data[4*y+2]+')':null);return out;};   // bottom first
+    const drawnAsModel=(row,count)=>{const canvas=row.firstElementChild,model=gauges.model(row.dataset.key),pitch=canvas.width/count,roles=gauges.state.answer.gauges.roles,bad=[];
+      for(let i=0;i<count;i++){const pixels=column(canvas,Math.round(i*pitch)),want=model.bars?G.barPixels(model.bars.stacks[i],gauges.state.scale,canvas.height):[];
+        const colours=want.flatMap(([role,n])=>Array(n).fill(rgb(G.roleColor(roles[role])))),rest=pixels.slice(colours.length);
+        const got=pixels.slice(0,colours.length);
+        if(!same(got,colours)||rest.some((p,k)=>p!==null&&!(k===0&&!colours.length&&p===LINE)))bad.push(i);}
+      return bad;};
+    // ================================================================ a gauge at the left of every entry
+    const lines=rows();
+    check('eight entries, each a line that starts with its gauge: a canvas, then the name and the state as before',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state'])&&r.firstElementChild.tagName==='CANVAS'));
+    check('the gauge sits at the left of its line, on the line: left of the name, inside the row, 48 by 14 pixels',lines.every(r=>{const g=rect(r.firstElementChild),n=rect(r.children[1]),line=rect(r);
+      return g.width===48&&g.height===14&&g.left>=line.left&&g.right<=n.left&&g.top>=line.top-0.5&&g.bottom<=line.bottom+0.5;}));
+    const heights=lines.map(r=>rect(r).height);
+    check('a line is no taller for its gauge, and every line is the same height ['+heights[0]+' px]',heights.every(h=>Math.abs(h-heights[0])<0.01)&&heights[0]<=16.5&&heights[0]>=14);
+    check('one request serves every gauge: the default range, a window, a bucket and gauges',same(state.asked,[{schemaVersion:1,last:86400,bucket:3600,gauges:true}]));
+    check('each gauge says what it found ['+lines.map(r=>r.firstElementChild.dataset.state).join(' ')+']',same(lines.map(r=>r.firstElementChild.dataset.state),['data','data','data','data','data','empty','unmatched','unmatched']));
+    const fullMax=gauges.model('p:FULLAA').bars.max,quickBars=gauges.model('p:QUICKA').bars;
+    check('one scale: the largest bar of any entry is the full height',gauges.state.scale===fullMax&&Math.max(...lines.slice(0,5).map(r=>gauges.model(r.dataset.key).bars.max))===fullMax);
+    const bad=lines.slice(0,5).map(r=>drawnAsModel(r,24));
+    check('every bar of every gauge is drawn pixel for pixel as its stack says, bottom first in the roles\' own colours, and nothing where there are no tokens ['+JSON.stringify(bad)+']',bad.every(list=>!list.length));
+    const peakPixels=canvas=>{let best=0;for(let i=0;i<24;i++){const n=column(canvas,i*2).filter(p=>p&&p!==LINE).length;best=Math.max(best,n);}return best;};
+    check('the full program\'s largest bar fills the gauge; the quick program\'s largest is its share of that, to the pixel ['+peakPixels(lines[1].firstElementChild)+' of 14]',
+      peakPixels(lines[0].firstElementChild)===14&&peakPixels(lines[1].firstElementChild)===Math.max(1,Math.round(quickBars.max/fullMax*14)));
+    const quiet=lines[5].firstElementChild,stranger=lines[6].firstElementChild,baseline=canvas=>{const data=canvas.getContext('2d').getImageData(0,canvas.height-1,canvas.width,1).data;let n=0;for(let x=0;x<canvas.width;x++)if(data[4*x+3])n++;return n;};
+    const above=canvas=>{const data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height-1).data;for(let i=3;i<data.length;i+=4)if(data[i])return true;return false;};
+    check('no tokens in the range: an empty gauge, its baseline alone, never a bar',!above(quiet)&&baseline(quiet)===quiet.width&&quiet.getAttribute('aria-label')==='Tokens, last 24 h, a bar per 1 h: none in this range');
+    check('an entry the ledger does not hold: a dashed baseline and nothing else',!above(stranger)&&baseline(stranger)>0&&baseline(stranger)<stranger.width&&/not matched in the ledger$/.test(stranger.getAttribute('aria-label'))&&/not in the ledger yet$/.test(lines[7].firstElementChild.getAttribute('aria-label')));
+    // ================================================================ the key
+    const [swatches,note,select]=key.children,items=[...swatches.children];
+    check('the key shows over the list, under the header: one swatch per seat role drawn, in the stack\'s order ['+items.map(n=>n.dataset.role).join(', ')+']',shown(key)&&rect(key).top>=rect(d.querySelector('.rs-head')).bottom-0.5&&rect(key).bottom<=rect(list).top+0.5&&
+      same(items.map(n=>n.dataset.role),['Conductor','quick worker','implementer','helper','fork / forklift','RECON','inbox agent','test analyst']));
+    check('each swatch is its role\'s own colour, the Tokens palette pinned per role',items.every(n=>w.getComputedStyle(n.firstElementChild).backgroundColor===rgb(G.ROLE_COLORS[n.dataset.role])&&rect(n.firstElementChild).width===8&&n.textContent===n.dataset.role)&&
+      rgb(G.ROLE_COLORS.Conductor)===rgb(C.PALETTE[0])&&rgb(G.ROLE_COLORS.helper)===rgb(C.PALETTE[3]));
+    check('on the key\'s row: the scale every gauge shares, then the range ['+note.textContent+']',note.textContent==='full bar = '+C.fmtTokens(fullMax)+' / 1 h'&&shown(select)&&select.tagName==='SELECT'&&select.value==='24h'&&
+      same([...select.options].map(o=>o.textContent),['1 h','6 h','24 h','7 d','30 d'])&&rect(select).left>=rect(note).right-0.5&&rect(select).right<=rect(key).right+0.5&&rect(select).height<=20);
+    if(SHOT){document.getElementById('results').remove();return;}
+    // ================================================================ the Running section keeps its layout
+    const top=()=>rect(box).top,at=top(),section=rect(pane).height,share=section/rect(el('editor-main')).height;
+    check('the section is still its share of the dictation column, with the bar under it ['+share.toFixed(3)+']',section>60&&shown(el('running-divider'))&&rect(el('running-divider')).top>=rect(pane).bottom-0.5);
+    state.snapshot={schemaVersion:1,source:'live',items:[]};strip.tick(true);await sleep(20);const none=top(),keyGone=!shown(key);
+    state.snapshot={schemaVersion:1,source:'live',items:Array.from({length:40},(_,i)=>item('s:many'+i,'quick-worker','Running item '+i,{sessions:['job']}))};strip.tick(true);await sleep(20);
+    const many=top(),scrolls=list.scrollHeight>list.clientHeight+10&&shown(key);
+    pane.style.maxWidth='230px';await sleep(20);const narrow=top(),wrapped=rect(key).height>rect(key.children[2]).height+6,inside=rect(key).bottom<=rect(pane).bottom+0.5&&rect(list).bottom<=rect(pane).bottom+0.5;
+    pane.style.maxWidth='';state.snapshot={schemaVersion:1,source:'live',items:ITEMS};strip.tick(true);await sleep(20);
+    check('nothing below ever moves: no entry (no key), forty entries (scrolling inside the section), the key wrapped in a narrow section, eight again',
+      keyGone&&scrolls&&wrapped&&inside&&[none,many,narrow,top()].every(y=>Math.abs(y-at)<0.5)&&Math.abs(rect(pane).height-section)<0.5);
+    check('no entry and forty of one session asked nothing more: the answer in hand serves whatever is listed',state.asked.length===1&&rows().length===8);
+    // ================================================================ hover and click
+    const row=rows()[0],gauge=row.firstElementChild,enter=node=>node.dispatchEvent(new w.PointerEvent('pointerenter')),leave=node=>node.dispatchEvent(new w.PointerEvent('pointerleave'));
+    enter(row);enter(gauge);await sleep(10);
+    const said=[...card.children].map(n=>[n.className,n.textContent]);
+    check('the pointer on a gauge: its numbers at once, the entry, the range, the total, the largest bar ['+said.slice(0,4).map(l=>l[1]).join(' | ')+']',!card.hidden&&shown(card)&&said[0][1]==='Full one'&&
+      /^Tokens · last 24 h, a bar per 1 h · ledger through /.test(said[1][1])&&/^Total 1\.8 M tokens \(1,761,920, cache reads included\) · \[ap:FULLAA\]$/.test(said[2][1])&&/^Largest bar: 657 K in the 1 h from /.test(said[3][1]));
+    const roleRows=[...card.querySelectorAll('.rs-card-role')];
+    check('and the total by seat role, each with its swatch ['+roleRows.map(n=>n.textContent).join(' | ')+']',roleRows.length===5&&/^Conductor 522 K · 30%$/.test(roleRows[0].textContent)&&
+      roleRows.every(n=>rect(n.firstElementChild).width===8)&&w.getComputedStyle(roleRows[1].firstElementChild).backgroundColor===rgb(G.ROLE_COLORS.implementer)&&
+      /^One scale for every gauge: a full-height bar is 657 K in 1 h\.$/.test(said.at(-2)[1])&&rect(card).right<=w.innerWidth&&rect(card).bottom<=w.innerHeight);
+    leave(gauge);await sleep(10);
+    check('off the gauge, on the line: the entry\'s Programs facts as before',!card.hidden&&card.children[1].textContent==='full program · busy'&&/its Programs facts/.test(card.textContent));
+    leave(row);await sleep(10);
+    const strangerRow=rows()[6];enter(strangerRow);enter(strangerRow.firstElementChild);await sleep(10);
+    check('an entry the ledger does not hold says so on hover ['+card.children[2]?.textContent+']',/^Not matched: the ledger holds no round trip of its session in the last 3 days\. Nothing is drawn\.$/.test(card.children[2].textContent));
+    leave(strangerRow);
+    const fresh=rows()[7];enter(fresh);enter(fresh.firstElementChild);await sleep(10);
+    check('and one that started after the ledger\'s edge says that',/^Not in the ledger yet: it started .* after the ledger’s edge/.test(card.children[2].textContent));
+    leave(fresh);await sleep(10);
+    gauge.click();
+    check('a click on the gauge is a click on its line: the entry opens, the card is gone',same(state.opens,['p:FULLAA'])&&card.hidden);
+    // ================================================================ the range, remembered
+    select.value='1h';select.dispatchEvent(new w.Event('change'));await sleep(40);
+    const hour=rows();
+    check('another range is one more request and the gauges take its bars: twelve of five minutes, four pixels each',same(state.asked.at(-1),{schemaVersion:1,last:3600,bucket:300,gauges:true})&&state.asked.length===2&&
+      w.localStorage.getItem('pane_running_gauge_range_v1')==='1h'&&hour.every(r=>rect(r.firstElementChild).width===48)&&note.textContent==='full bar = '+C.fmtTokens(gauges.state.scale)+' / 5 min');
+    const hourBad=hour.slice(0,4).map(r=>drawnAsModel(r,12));
+    check('drawn pixel for pixel in the hour too, with a gap between bars; the forklift had nothing in the last hour ['+JSON.stringify(hourBad)+']',hourBad.every(l=>!l.length)&&column(hour[0].firstElementChild,3).every(p=>p===null||p===LINE)&&
+      hour[4].firstElementChild.dataset.state==='empty'&&!above(hour[4].firstElementChild));
+    select.value='24h';select.dispatchEvent(new w.Event('change'));await sleep(40);
+    // ================================================================ following the ledger, and quiet when folded
+    const asked=state.asked.length,before=Number(rows()[0].firstElementChild.dataset.tokens);
+    await gauges.check();await sleep(20);
+    check('a check on the same build reads no gauges again',state.asked.length===asked+1&&same(state.asked.at(-1),C.PROBE)&&Number(rows()[0].firstElementChild.dataset.tokens)===before);
+    state.next=true;await gauges.check();await sleep(20);
+    check('another build: one re-read, and the gauges are the new numbers, drawn as their stacks say',state.asked.length===asked+3&&state.asked.at(-1).gauges===true&&
+      Number(rows()[0].firstElementChild.dataset.tokens)===before+905200&&rows().slice(0,5).every(r=>!drawnAsModel(r,25).length)&&rect(rows()[0].firstElementChild).width===50);
+    state.fail=true;await gauges.check();await sleep(20);
+    check('a failed check keeps the last good gauges and says so in the key ['+note.textContent+']',/^⚠ cannot read the usage ledger/.test(note.textContent)&&rows()[0].firstElementChild.dataset.state==='data'&&!drawnAsModel(rows()[0],25).length);
+    state.fail=false;
+    const toggle=d.querySelector('.rs-toggle'),count=state.asked.length;
+    toggle.click();await sleep(4000);
+    check('folded: the section is its header line, no key, and nothing is asked while it stays so',toggle.getAttribute('aria-expanded')==='false'&&!shown(key)&&!shown(list)&&!shown(el('running-divider'))&&state.asked.length===count);
+    toggle.click();await sleep(40);
+    check('unfolded: the gauges and their key are back as they were',shown(key)&&rows().length===8&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
+  }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
+  check('no page error ['+errors.join('; ')+']',!errors.length);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

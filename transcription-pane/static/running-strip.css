@@ -27,6 +27,20 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
 .rs-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-state { flex: none; color: var(--dim); }
+/* The token gauges (running-gauges.js): at the left of every line a small canvas, a bar per time bucket stacked by seat role,
+   every gauge on one scale; over the list their key (a swatch per role drawn, the scale, the range), which takes its lines
+   from the section's own height, never from what is below. */
+.rs-gauge { flex: none; align-self: center; display: block; }
+.rs-line:has(.rs-gauge) { padding-left: 2px; }
+.rs-key { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-width: 0; max-height: 5.4em; overflow-y: auto; scrollbar-width: thin; padding: 0 2px 1px 2px; color: var(--dim); }
+.rs-key[hidden] { display: none; }
+.rs-key-roles { display: contents; }
+.rs-key-item { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.rs-swatch { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
+.rs-key-note { margin-left: auto; white-space: nowrap; }
+.rs-key-note[data-state="error"] { color: #ffb454; white-space: normal; }
+.rs-range { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
+.rs-card-role { display: flex; align-items: center; gap: 5px; padding-left: 8px; }
 /* One colour per kind: orange full programs, yellow quick programs, blue quick and fork workers, violet forklifts. */
 .rs-line[data-kind="full"] .rs-name { color: #ff9f43; }
 .rs-line[data-kind="quick"] .rs-name { color: #ffd84d; }

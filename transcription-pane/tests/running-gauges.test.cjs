@@ -1,0 +1,329 @@
+// The Running list's token gauges (static/running-gauges.js): its DOM-free half directly, then the production strip
+// (static/running-strip.js) with the gauges mounted, in a small DOM double. The answers are pane_tokens' own for its
+// synthetic ledger (fixtures/tokens/gauges.json, proven by test_pane_tokens.py). No server, no ledger, no network.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const C = require('../static/tokens-core.js'), G = require('../static/running-gauges.js');
+const A = require('./fixtures/tokens/gauges.json');
+const strip = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
+const DAY = A['24h'], T0 = 1800000000, H = 3600, EDGE = DAY.asOf;
+const FULL = '[ap:FULLAA]', QUICK = '[ap:QUICKA]';
+const item = (key, kind, name, ledger, extra = {}) => ({key, kind, name, title: name, handle: null, busy: 1, waiting: 0, lines: [], sessions: [], opens: 'it', ledger, started: T0 - 6 * H, ...extra});
+const ITEMS = [item('p:FULLAA', 'full', 'Full one', {program: FULL}), item('p:QUICKA', 'quick', 'Quick one', {program: QUICK}),
+  item('s:ses_inbox19', 'quick-worker', 'Inbox-019', {sessions: ['ses_inbox19', 'ses_helpjob']}), item('s:job', 'quick-worker', 'A small job', {sessions: ['job']}),
+  item('s:cc-fork1', 'forklift', '🚜 the quick fixture', {sessions: ['cc-fork1']})];
+const names = answer => answer.gauges.roles.map(role => role.key);
+const sum = list => list.reduce((a, b) => a + b, 0);
+
+test('the bucket is automatic: the widest of the route\'s buckets that still gives at least twelve bars, and the request is a window, a bucket and gauges', () => {
+  assert.deepEqual(G.RANGES.map(r => [r[0], r[1], G.gaugeBucket(r[2]), r[2] / G.gaugeBucket(r[2])]),
+    [['1h', '1 h', 300, 12], ['6h', '6 h', 900, 24], ['24h', '24 h', 3600, 24], ['7d', '7 d', 21600, 28], ['30d', '30 d', 86400, 30]]);
+  assert.ok(G.RANGES.every(r => C.BUCKETS.includes(G.gaugeBucket(r[2]))), 'only buckets the route takes');
+  assert.deepEqual(G.gaugeRequest('24h'), {schemaVersion: 1, last: 86400, bucket: 3600, gauges: true});
+  assert.deepEqual(G.gaugeRequest('nonsense'), G.gaugeRequest('24h'), 'an unknown range is the day');
+  assert.deepEqual(Object.keys(A).sort(), ['1h', '24h', '24h-next', '30d', '6h', '7d']);
+  for (const [id, , seconds] of G.RANGES) assert.deepEqual([A[id].window.last, A[id].bucket.seconds], [seconds, G.gaugeBucket(seconds)], id);
+});
+
+test('a row is matched to its ledger key: a program by its handle, a freestanding tree by its sessions, a standing agent by its lane', () => {
+  const full = G.matchEntry(ITEMS[0], DAY);
+  assert.deepEqual([full.state, full.how, full.key, full.tokens, full.usageUnknown], ['data', 'program', FULL, DAY.gauges.programs[FULL].tokens, 1]);
+  assert.equal(full.cells, DAY.gauges.programs[FULL].cells);
+  const job = G.matchEntry(ITEMS[3], DAY);
+  assert.deepEqual([job.state, job.how, job.tokens, job.label], ['data', 'sessions', DAY.gauges.sessions.job.tokens, 'its session']);
+  assert.deepEqual(job.cells, DAY.gauges.sessions.job.cells.map(cell => [cell[0], DAY.gauges.sessions.job.role, cell[1]]));
+  const fork = G.matchEntry(ITEMS[4], DAY);     // a forklift's own sessions, though the ledger counts them in the program it launched
+  assert.deepEqual([fork.state, fork.how, fork.tokens], ['data', 'sessions', DAY.gauges.sessions['cc-fork1'].tokens]);
+  assert.equal(names(DAY)[fork.cells[0][1]], 'fork / forklift');
+  const inbox = G.matchEntry(ITEMS[2], DAY), lane = DAY.gauges.programs['lane:inbox'], helper = DAY.gauges.sessions.ses_helpjob;
+  assert.deepEqual([inbox.state, inbox.how, inbox.key, inbox.label], ['data', 'standing', 'lane:inbox', 'Inbox agent']);
+  assert.equal(inbox.tokens, lane.tokens + helper.tokens, 'the whole lane (every Inbox session in the range) and what else its own tree holds');
+  assert.equal(inbox.own, DAY.gauges.sessions.ses_inbox19.tokens + helper.tokens);
+  assert.ok(lane.tokens > DAY.gauges.sessions.ses_inbox19.tokens, 'an earlier Inbox session is in the lane too');
+  const two = G.matchEntry(item('s:job', 'quick-worker', 'A job and its helper', {sessions: ['job', 'ses_helpjob', 'never-seen']}), DAY);
+  assert.deepEqual([two.how, two.label, two.tokens], ['sessions', 'its 3 sessions', DAY.gauges.sessions.job.tokens + helper.tokens]);
+  assert.equal(sum(two.cells.map(cell => cell[2])), two.tokens);
+  const newInbox = G.matchEntry(item('s:ses_new', 'quick-worker', 'Inbox-020', {sessions: ['ses_new']}, {started: EDGE + 60}), DAY);
+  assert.deepEqual([newInbox.how, newInbox.key, newInbox.tokens, newInbox.own], ['standing', 'lane:inbox', lane.tokens, 0], 'a standing agent not in the ledger yet is known by its name, as the ledger knows it');
+  const alloc = G.matchEntry(item('s:cc-alloc13', 'quick-worker', 'Allocator-013', {sessions: ['cc-alloc13']}), A['1h']);
+  assert.deepEqual([alloc.state, alloc.how, alloc.key, alloc.last], ['empty', 'standing', 'lane:allocator', A['1h'].gauges.known.programs['lane:allocator']]);
+});
+
+test('no tokens in the range is an empty gauge; what the ledger does not hold is unmatched, and says why', () => {
+  const old = G.matchEntry(item('p:OLDPRG', 'full', 'Old one', {program: '[ap:OLDPRG]'}), DAY);
+  assert.deepEqual([old.state, old.why, old.tokens, old.last, old.cells], ['empty', null, 0, DAY.gauges.known.programs['[ap:OLDPRG]'], []]);
+  const quiet = G.matchEntry(item('s:cc-quiet', 'quick-worker', 'Quiet', {sessions: ['cc-quiet']}), DAY);
+  assert.deepEqual([quiet.state, quiet.last], ['empty', DAY.gauges.known.sessions['cc-quiet'][0]]);
+  const fresh = G.matchEntry(item('s:cc-new', 'quick-worker', 'Just started', {sessions: ['cc-new']}, {started: EDGE + 60}), DAY);
+  assert.deepEqual([fresh.state, fresh.why], ['unmatched', 'not-yet']);
+  const program = G.matchEntry(item('p:NEWPRG', 'quick', 'New program', {program: '[ap:NEWPRG]'}, {started: EDGE + 1}), DAY);
+  assert.deepEqual([program.state, program.why, program.how], ['unmatched', 'not-yet', 'program']);
+  const stranger = G.matchEntry(item('s:cc-none', 'quick-worker', 'Stranger', {sessions: ['cc-none']}), DAY);
+  assert.deepEqual([stranger.state, stranger.why, stranger.tokens], ['unmatched', 'not-held', 0]);
+  for (const ledger of [undefined, {}, {sessions: []}, {sessions: [null, '']}, {program: ''}])
+    assert.deepEqual([G.matchEntry({key: 'r:x', name: 'x', ledger}, DAY).state, G.matchEntry({key: 'r:x', name: 'x', ledger}, DAY).why], ['unmatched', 'no-key']);
+  const now = EDGE + 300, words = (it, match) => G.gaugeWords(it, match, null, DAY, 0, now).lines.map(line => line[1]).join(' | ');
+  assert.match(words(ITEMS[0], old), /No tokens in this range: an empty gauge\. Its newest round trip in the ledger: Jan 1[23] /);
+  assert.match(words({name: 'Just started', started: EDGE + 60}, fresh), /Not in the ledger yet: it started .* after the ledger’s edge .*The next build is due ≈ /);
+  assert.match(words({name: 'Stranger'}, stranger), /Not matched: the ledger holds no round trip of its session in the last 3 days\. Nothing is drawn\./);
+  assert.match(words({name: 'P'}, {...program, why: 'not-held'}), /no round trip under \[ap:NEWPRG\] in the last 7 days/);
+  assert.match(words({name: 'x'}, G.matchEntry({key: 'r:x', name: 'x'}, DAY)), /carries no program handle or session id/);
+  assert.deepEqual([old, quiet, fresh, stranger].map(match => G.summaryWords(match, DAY)), ['Tokens, last 24 h, a bar per 1 h: none in this range',
+    'Tokens, last 24 h, a bar per 1 h: none in this range', 'Tokens, last 24 h, a bar per 1 h: not in the ledger yet', 'Tokens, last 24 h, a bar per 1 h: not matched in the ledger']);
+});
+
+test('one scale for every gauge: a full-height bar is the largest bucket of any entry, a tenth of the tokens is a tenth of the height, and nothing is drawn where there are no tokens', () => {
+  const matches = ITEMS.map(it => G.matchEntry(it, DAY)), bars = matches.map(match => G.gaugeBars(match, DAY)), scale = G.sharedScale(bars);
+  assert.equal(scale, Math.max(...bars.map(b => b.max))); assert.equal(scale, bars[0].max, 'the full program holds the largest bar');
+  for (const [n, b] of bars.entries()) {
+    assert.equal(b.count, 24); assert.equal(sum(b.totals), matches[n].tokens); assert.equal(b.total, matches[n].tokens);
+    assert.equal(sum(b.roles.map(role => role.tokens)), b.total);
+    for (let i = 0; i < b.count; i++) {
+      const pixels = G.barPixels(b.stacks[i], scale, 140), height = sum(pixels.map(part => part[1]));
+      if (!b.totals[i]) assert.deepEqual(pixels, [], 'no tokens, no bar');
+      else { assert.equal(height, Math.max(1, Math.round(b.totals[i] / scale * 140))); assert.ok(pixels.every(part => part[1] > 0)); }
+    }
+  }
+  assert.equal(sum(G.barPixels(bars[0].stacks[bars[0].peak], scale, 14).map(part => part[1])), 14, 'the largest bar is the full height');
+  assert.deepEqual(G.barPixels([[0, 10]], 100, 140), [[0, 14]], 'a tenth of the tokens, a tenth of the height');
+  assert.deepEqual(G.barPixels([[0, 6], [1, 3], [2, 1]], 10, 10), [[0, 6], [1, 3], [2, 1]], 'a stack keeps its shares');
+  assert.deepEqual(G.barPixels([[0, 1]], 1e6, 14), [[0, 1]], 'tokens are never drawn as nothing');
+  assert.deepEqual(G.barPixels([[0, 50], [1, 50]], 1e6, 14), [[0, 1]], 'one pixel goes to one role');
+  assert.deepEqual([G.barPixels([], 100, 14), G.barPixels([[0, 0]], 100, 14), G.barPixels([[0, 5]], 0, 14)], [[], [], []]);
+  assert.equal(G.sharedScale([null, undefined]), 0);
+  const stack = bars[0].stacks[bars[0].peak].map(part => names(DAY)[part[0]]);
+  assert.deepEqual(stack, stack.slice().sort((a, b) => Object.keys(G.ROLE_COLORS).indexOf(a) - Object.keys(G.ROLE_COLORS).indexOf(b)), 'a stack is in the key\'s order, bottom first');
+  assert.deepEqual([G.barPitch(12), G.barPitch(13), G.barPitch(24), G.barPitch(25), G.barPitch(31)], [4, 4, 2, 2, 2]);
+});
+
+test('one colour for every seat role: the Tokens palette pinned per role, the pane\'s own colour for what is unknown, and a colour of its own for a role named later', () => {
+  const colors = Object.values(G.ROLE_COLORS);
+  assert.equal(new Set(colors).size, colors.length, 'no two roles share a colour');
+  assert.deepEqual(colors.slice(0, 12), C.PALETTE, 'the twelve leading roles carry the Tokens pane\'s palette, in its order');
+  assert.deepEqual(Object.keys(G.ROLE_COLORS).slice(0, 4), ['Conductor', 'quick worker', 'implementer', 'helper']);
+  for (const role of ['Conductor', 'implementer', 'helper', 'quick worker', 'fork / forklift', 'allocator', 'inbox agent', 'RECON', 'test analyst', 'prompt author', 'findings auditor'])
+    assert.equal(G.roleColor({key: role, tag: 'value'}), G.ROLE_COLORS[role]);
+  assert.equal(G.roleColor({key: 'unknown', tag: 'missing'}), C.TAG_COLORS.missing); assert.equal(G.roleName({key: 'unknown', tag: 'missing'}), 'role unknown');
+  const later = G.roleColor({key: 'a role named next year', tag: 'value'});
+  assert.match(later, /^#[0-9a-f]{6}$/); assert.equal(later, G.roleColor({key: 'a role named next year', tag: 'value'})); assert.ok(!colors.includes(later));
+  for (const answer of Object.values(A)) for (const role of answer.gauges.roles) assert.ok(role.tag === 'missing' || G.ROLE_COLORS[role.key], role.key + ' has a colour of its own');
+});
+
+test('a gauge\'s hover gives the entry, the range, the largest bucket and the total by seat role', () => {
+  const match = G.matchEntry(ITEMS[0], DAY), bars = G.gaugeBars(match, DAY), words = G.gaugeWords(ITEMS[0], match, bars, DAY, bars.max, EDGE + 300);
+  const text = words.lines.map(line => line[1]);
+  assert.equal(text[0], 'Full one');
+  assert.equal(text[1], 'Tokens · last 24 h, a bar per 1 h · ledger through ' + C.fmtClock(EDGE) + ' (5 min old)');
+  assert.equal(text[2], 'Total 1.8 M tokens (1,761,920, cache reads included) · ' + FULL);
+  assert.equal(text[3], 'Largest bar: ' + C.fmtTokens(bars.max) + ' in the 1 h from ' + C.fmtClock(DAY.bucket.t0 + bars.peak * 3600));
+  assert.match(text[4], /^1 round trip of unknown usage/);
+  assert.equal(text.at(-1), 'One scale for every gauge: a full-height bar is ' + C.fmtTokens(bars.max) + ' in 1 h.');
+  assert.deepEqual(words.roles.map(role => role.label), ['Conductor', 'implementer', 'helper', 'RECON', 'test analyst']);
+  assert.equal(sum(words.roles.map(role => role.tokens)), match.tokens);
+  assert.ok(words.roles.every(role => /^#[0-9a-f]{6}$/.test(role.color) && /%$/.test(role.share)));
+  const inbox = G.matchEntry(ITEMS[2], DAY), said = G.gaugeWords(ITEMS[2], inbox, G.gaugeBars(inbox, DAY), DAY, bars.max, EDGE).lines[2][1];
+  assert.match(said, /· Inbox agent: every session of it in the range \(this one’s own: /);
+  assert.equal(G.scaleWords(bars.max, DAY), 'full bar = ' + C.fmtTokens(bars.max) + ' / 1 h'); assert.equal(G.scaleWords(0, DAY), 'no tokens in range');
+});
+
+// ---------------------------------------------------------------- the strip with its gauges, in a DOM double
+class Node {
+  constructor(tag = 'div', doc = null) { this.tag = tag; this.doc = doc; this.children = []; this.parentNode = null; this.dataset = {}; this.attributes = {}; this.style = {}; this.hidden = false; this.content = ''; this.className = ''; this.value = ''; }
+  get ownerDocument() { return this.doc; }
+  get textContent() { return this.content + this.children.map(c => c.textContent).join(''); }
+  set textContent(v) { this.content = String(v); for (const c of this.children) c.parentNode = null; this.children = []; }
+  get firstChild() { return this.children[0] || null; }
+  get lastChild() { return this.children.at(-1) || null; }
+  get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === this.doc?.root; }
+  get offsetWidth() { return 300; }
+  get offsetHeight() { return 80; }
+  append(...nodes) { for (const n of nodes) { n.remove(); n.parentNode = this; this.children.push(n); } }
+  insertBefore(node, before) { node.remove(); node.parentNode = this; this.children.splice(this.children.indexOf(before), 0, node); }
+  replaceChildren(...nodes) { for (const c of this.children) c.parentNode = null; this.children = []; this.append(...nodes); }
+  remove() { if (this.parentNode) { const p = this.parentNode; p.children.splice(p.children.indexOf(this), 1); this.parentNode = null; } }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  addEventListener() {}
+  querySelector(sel) { const cls = sel.slice(1); const walk = n => { if (String(n.className).split(' ').includes(cls)) return n; for (const c of n.children) { const hit = walk(c); if (hit) return hit; } return null; }; return walk(this); }
+  getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
+}
+const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve)); };
+const RANGE_OF = {3600: '1h', 21600: '6h', 86400: '24h', 604800: '7d', 2592000: '30d'};
+function fixture({items = ITEMS, stored = {}, now = EDGE + 240, withKey = true, held = false} = {}) {
+  const doc = {hidden: false, body: {classList: {contains: c => c === 'claude-mode'}}, defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener() {}};
+  doc.createElement = tag => new Node(tag, doc);
+  const root = new Node('body', doc); doc.root = root;
+  const box = new Node('section', doc); box.id = 'running-strip'; box.hidden = true; root.append(box);
+  const head = new Node('div', doc); head.className = 'rs-head';
+  const toggle = new Node('button', doc); toggle.className = 'rs-toggle'; const summary = new Node('span', doc); summary.className = 'rs-summary dim'; head.append(toggle, summary);
+  const key = new Node('div', doc); key.className = 'rs-key'; key.hidden = true;
+  const list = new Node('div', doc); list.className = 'rs-list';
+  const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
+  box.append(head, ...(withKey ? [key] : []), list, card);
+  doc.getElementById = id => (id === 'running-strip' ? box : null);
+  const h = {doc, box, list, card, toggle, now, asked: [], next: false, fail: false, old: false, held: held ? [] : null, snapshot: {schemaVersion: 1, source: 'live', items}, opens: [], timers: new Map(), id: 0};
+  h.transport = async body => {
+    h.asked.push(body);
+    if (h.held) await new Promise(resolve => h.held.push(resolve));
+    if (h.fail) return {status: 502, data: {schemaVersion: 1, status: 'error', error: 'cannot read the usage ledger: database is locked'}};
+    if (h.old && body.gauges) return {status: 400, data: {schemaVersion: 1, status: 'error', error: 'Tokens does not take gauges'}};
+    const day = h.next ? A['24h-next'] : DAY;
+    const data = body.gauges ? (body.last === 86400 ? day : A[RANGE_OF[body.last]]) : {schemaVersion: 1, status: 'ok', asOf: day.asOf, builtAt: day.builtAt, series: []};
+    return {status: 200, data: {...data, servedAt: h.now * 1000, cacheHit: false}};
+  };
+  const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
+  h.storage = storage;
+  h.gauges = G.mount(box, {list, storage, transport: h.transport, clock: () => h.now});
+  const timers = {setTimeout: (f, ms) => { h.timers.set(++h.id, f); return h.id; }, clearTimeout: id => h.timers.delete(id), setInterval: () => 0, clearInterval() {}};
+  const ctx = {JSON, Date, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  vm.runInNewContext(strip, ctx);
+  h.strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: {running: () => h.snapshot, openRunning: k => { h.opens.push(k); return {key: k}; }}}}), storage, timers, revealPane() {}, gauges: h.gauges});
+  h.key = box.querySelector('.rs-key');
+  h.gaugeRequests = () => h.asked.filter(body => body.gauges); h.checks = () => h.asked.filter(body => !body.gauges);
+  h.tick = async (seconds = 1) => { h.now += seconds; h.strip.tick(); await flush(); };
+  h.fire = () => { for (const [id, f] of [...h.timers]) { h.timers.delete(id); f(); } };
+  return h;
+}
+
+test('index.html loads the gauges before the strip and carries their key over the list', () => {
+  const core = html.indexOf('<script src="tokens-core.js"></script>'), gauges = html.indexOf('<script src="running-gauges.js"></script>'), last = html.indexOf('<script src="running-strip.js"></script>');
+  assert.ok(core > 0 && core < gauges && gauges < last, 'tokens-core.js, running-gauges.js, then running-strip.js');
+  const section = html.slice(html.indexOf('<section id="running-strip"'), html.indexOf('<section id="target-row"'));
+  assert.ok(section.indexOf('class="rs-head"') < section.indexOf('class="rs-key"') && section.indexOf('class="rs-key"') < section.indexOf('class="rs-list"'), 'the key sits under the header, over the list');
+  assert.match(section, /<div class="rs-key"[^>]* hidden><\/div>/);
+});
+
+test('every line starts with its gauge, and one request serves them all', async () => {
+  const h = fixture(); await flush();
+  assert.equal(h.list.children.length, 5);
+  for (const row of h.list.children) {
+    assert.deepEqual(row.children.map(c => c.className), ['rs-gauge', 'rs-name', 'rs-state'], 'the gauge at the left, then the line as it was');
+    assert.equal(row.firstChild.tag, 'canvas'); assert.equal(row.firstChild.getAttribute('role'), 'img');
+  }
+  assert.deepEqual(h.list.children.map(r => [r.dataset.kind, r.children[1].textContent, r.children[2].textContent]),
+    [['full', 'Full one', 'busy'], ['quick', 'Quick one', 'busy'], ['quick-worker', 'Inbox-019', 'busy'], ['quick-worker', 'A small job', 'busy'], ['forklift', '🚜 the quick fixture', 'busy']]);
+  assert.deepEqual(h.asked, [{schemaVersion: 1, last: 86400, bucket: 3600, gauges: true}], 'one request, for the default range');
+  const states = h.list.children.map(r => [r.firstChild.dataset.state, Number(r.firstChild.dataset.tokens)]);
+  assert.deepEqual(states, [['data', DAY.gauges.programs[FULL].tokens], ['data', DAY.gauges.programs[QUICK].tokens], ['data', DAY.gauges.programs['lane:inbox'].tokens + DAY.gauges.sessions.ses_helpjob.tokens],
+    ['data', DAY.gauges.sessions.job.tokens], ['data', DAY.gauges.sessions['cc-fork1'].tokens]]);
+  assert.equal(h.list.children[0].firstChild.getAttribute('aria-label'), 'Tokens, last 24 h, a bar per 1 h: 1.8 M');
+  assert.deepEqual([h.list.children[0].firstChild.style.width, h.list.children[0].firstChild.style.height, h.list.children[0].firstChild.width, h.list.children[0].firstChild.height], ['48px', '14px', 48, 14]);
+  assert.equal(h.gauges.state.scale, G.gaugeBars(G.matchEntry(ITEMS[0], DAY), DAY).max);
+  for (let n = 0; n < 5; n++) await h.tick();
+  assert.equal(h.asked.length, 1, 'the same list and the same build ask nothing more');
+});
+
+test('the key over the list: one swatch per seat role drawn, in the stack\'s order, then the scale and the range', async () => {
+  const h = fixture(); await flush();
+  assert.equal(h.key.hidden, false); assert.equal(h.key.parentNode, h.box); assert.ok(h.box.children.indexOf(h.key) < h.box.children.indexOf(h.list));
+  const [swatches, note, select] = h.key.children;
+  const shown = swatches.children.map(n => [n.dataset.role, n.firstChild.style.background, n.lastChild.textContent]);
+  assert.deepEqual(shown.map(s => s[0]), ['Conductor', 'quick worker', 'implementer', 'helper', 'fork / forklift', 'RECON', 'inbox agent', 'test analyst']);
+  assert.ok(shown.every(([role, color, label]) => color === G.ROLE_COLORS[role] && label === role));
+  assert.equal(note.textContent, 'full bar = ' + C.fmtTokens(h.gauges.state.scale) + ' / 1 h'); assert.match(note.title, /Every gauge shares one scale/);
+  assert.deepEqual([select.tag, select.value, select.children.map(o => [o.value, o.textContent])], ['select', '24h', [['1h', '1 h'], ['6h', '6 h'], ['24h', '24 h'], ['7d', '7 d'], ['30d', '30 d']]]);
+  h.snapshot = {schemaVersion: 1, source: 'live', items: [ITEMS[1]]}; await h.tick();
+  assert.deepEqual(swatches.children.map(n => n.dataset.role), ['Conductor', 'quick worker', 'fork / forklift'], 'the key names only what the gauges draw');
+  assert.equal(h.gauges.state.scale, G.gaugeBars(G.matchEntry(ITEMS[1], DAY), DAY).max, 'and the scale is the listed entries\' own');
+  const bare = fixture({withKey: false}); await flush();
+  assert.ok(bare.box.children.indexOf(bare.key) === bare.box.children.indexOf(bare.list) - 1, 'a page without the key\'s markup gets it in the same place');
+});
+
+test('the range is one choice for every gauge, remembered: another range is one more request, and the gauges take its bars', async () => {
+  const h = fixture(); await flush();
+  const select = h.key.children[2]; select.value = '1h'; select.onchange(); await flush();
+  assert.deepEqual(h.asked.at(-1), {schemaVersion: 1, last: 3600, bucket: 300, gauges: true}); assert.equal(h.asked.length, 2);
+  assert.equal(h.storage.data.get('pane_running_gauge_range_v1'), '1h');
+  assert.equal(h.list.children[0].firstChild.style.width, '48px', 'twelve bars of four pixels');
+  assert.equal(h.list.children[0].firstChild.getAttribute('aria-label'), 'Tokens, last 1 h, a bar per 5 min: ' + C.fmtTokens(A['1h'].gauges.programs[FULL].tokens));
+  assert.deepEqual([h.list.children[4].firstChild.dataset.state, h.list.children[4].firstChild.getAttribute('aria-label')], ['empty', 'Tokens, last 1 h, a bar per 5 min: none in this range'], 'the forklift had no round trip in the last hour');
+  assert.equal(h.key.children[1].textContent, 'full bar = ' + C.fmtTokens(h.gauges.state.scale) + ' / 5 min');
+  const again = fixture({stored: {pane_running_gauge_range_v1: '7d'}}); await flush();
+  assert.deepEqual(again.asked, [{schemaVersion: 1, last: 604800, bucket: 21600, gauges: true}], 'a reload keeps the range');
+  assert.equal(again.key.children[2].value, '7d'); assert.equal(again.list.children[0].firstChild.style.width, '56px');
+});
+
+test('it follows the ledger: a light check when one is due, the gauges read again only when the build changed', async () => {
+  const h = fixture(); await flush();
+  for (let n = 0; n < 50; n++) await h.tick();
+  assert.equal(h.asked.length, 1, 'under a minute since the reading: nothing asked');
+  for (let n = 0; n < 15; n++) await h.tick();
+  assert.deepEqual(h.checks(), [C.PROBE], 'a minute on: the Tokens band\'s own small question');
+  assert.equal(h.gaugeRequests().length, 1, 'the same build: the gauges are not read again');
+  const before = Number(h.list.children[0].firstChild.dataset.tokens);
+  h.next = true; for (let n = 0; n < 70; n++) await h.tick();
+  assert.equal(h.checks().length, 2); assert.equal(h.gaugeRequests().length, 2, 'another build: one re-read');
+  assert.equal(Number(h.list.children[0].firstChild.dataset.tokens), before + 905200);
+  assert.equal(h.gauges.state.answer.asOf, A['24h-next'].asOf);
+  for (let n = 0; n < 5; n++) await h.tick();
+  assert.equal(h.asked.length, 4);
+});
+
+test('quiet when hidden: folded, empty, another mode or the tab away, it asks nothing and shows no key', async () => {
+  const folded = fixture({stored: {pane_running_strip_open: 'false'}}); await flush();
+  for (let n = 0; n < 200; n++) await folded.tick();
+  assert.deepEqual([folded.asked.length, folded.key.hidden], [0, true], 'folded: no gauge shows, so nothing is read');
+  folded.toggle.onclick(); await flush();
+  assert.equal(folded.asked.length, 1, 'unfolded: read at once'); assert.equal(folded.key.hidden, false);
+  const empty = fixture({items: []}); for (let n = 0; n < 200; n++) await empty.tick();
+  assert.deepEqual([empty.asked.length, empty.key.hidden], [0, true], 'nothing running: nothing to gauge');
+  const h = fixture(); await flush();
+  h.doc.hidden = true; for (let n = 0; n < 1200; n++) await h.tick();
+  assert.equal(h.asked.length, 1, 'the tab away for twenty minutes: no check, no read');
+  h.doc.hidden = false; h.next = true; await h.tick(); await h.tick();
+  assert.deepEqual([h.checks().length, h.gaugeRequests().length], [1, 2], 'back: one check, and the new build read');
+  h.toggle.onclick(); await flush(); for (let n = 0; n < 300; n++) await h.tick();
+  assert.equal(h.asked.length, 3, 'folded again: quiet'); assert.equal(h.key.hidden, true);
+});
+
+test('one request in flight, a failed read keeps the last good gauges and says so, and a server from before the gauges says it needs its restart', async () => {
+  const h = fixture({held: true}); await flush();
+  for (let n = 0; n < 5; n++) await h.tick();
+  assert.equal(h.asked.length, 1, 'the first read still out: no second one');
+  assert.equal(h.list.children[0].firstChild.dataset.state, 'wait'); assert.equal(h.key.children[1].textContent, 'reading the ledger…');
+  const release = h.held; h.held = null; release.forEach(resolve => resolve()); await flush();
+  assert.equal(h.list.children[0].firstChild.dataset.state, 'data');
+  h.fail = true; for (let n = 0; n < 70; n++) await h.tick();
+  assert.equal(h.checks().length, 1); assert.match(h.key.children[1].textContent, /^⚠ cannot read the usage ledger/);
+  assert.deepEqual([h.list.children[0].firstChild.dataset.state, Number(h.list.children[0].firstChild.dataset.tokens)], ['data', DAY.gauges.programs[FULL].tokens], 'the last good gauges stay');
+  for (let n = 0; n < 30; n++) await h.tick();
+  assert.equal(h.checks().length, 1, 'a failed check waits a minute');
+  for (let n = 0; n < 40; n++) await h.tick();
+  assert.equal(h.checks().length, 2);
+  h.fail = false; for (let n = 0; n < 70; n++) await h.tick();
+  assert.equal(h.key.children[1].dataset.state, 'ok');
+  const old = fixture({held: true}); old.old = true; old.held.splice(0).forEach(resolve => resolve()); old.held = null; await flush();
+  assert.equal(old.key.children[1].textContent, '⚠ the gauges need the pane server restarted once (it does not answer them yet)');
+  assert.equal(old.list.children[0].firstChild.dataset.state, 'error'); assert.deepEqual(old.list.children.map(r => r.children[1].textContent).slice(0, 2), ['Full one', 'Quick one'], 'the list itself is as it was');
+  for (let n = 0; n < 59; n++) await old.tick(); assert.equal(old.asked.length, 1);
+  for (let n = 0; n < 5; n++) await old.tick(); assert.equal(old.asked.length, 2, 'asked again a minute later, never in a loop');
+});
+
+test('the pointer on a gauge shows its numbers in the row\'s own hover card; off it, the Programs facts as before; a click still opens the entry', async () => {
+  const h = fixture(); await flush();
+  const row = h.list.children[0], gauge = row.firstChild;
+  row.onpointerenter(); gauge.onpointerenter();
+  assert.equal(h.card.hidden, false);
+  const lines = h.card.children.map(c => [c.className, c.textContent]);
+  assert.deepEqual(lines[0], ['rs-card-title', 'Full one']);
+  assert.match(lines[1][1], /^Tokens · last 24 h, a bar per 1 h · ledger through /);
+  assert.match(lines[2][1], /^Total 1\.8 M tokens \(1,761,920, cache reads included\) · \[ap:FULLAA\]$/);
+  assert.match(lines[3][1], /^Largest bar: /);
+  assert.deepEqual(lines.filter(l => l[0] === 'rs-card-role').map(l => l[1].split(' ')[0]), ['Conductor', 'implementer', 'helper', 'RECON', 'test']);
+  assert.match(lines.at(-2)[1], /^One scale for every gauge/); assert.deepEqual(lines.at(-1), ['rs-card-foot', 'Click: open it in the Conversation pane']);
+  gauge.onpointerleave();
+  assert.deepEqual(h.card.children.map(c => c.className).slice(0, 2), ['rs-card-title', 'rs-card-kind']); assert.equal(h.card.children[1].textContent, 'full program · busy', 'the Programs facts again');
+  row.onpointerleave(); assert.equal(h.card.hidden, true);
+  row.onpointerenter(); h.fire(); assert.equal(h.card.children[1].textContent, 'full program · busy', 'the row alone: its Programs facts');
+  row.onpointerleave();
+  const lost = h.list.children.length; h.snapshot = {schemaVersion: 1, source: 'live', items: [...ITEMS, item('s:cc-none', 'quick-worker', 'Stranger', {sessions: ['cc-none']})]}; await h.tick();
+  const stranger = h.list.children[lost]; stranger.onpointerenter(); stranger.firstChild.onpointerenter();
+  assert.equal(stranger.firstChild.dataset.state, 'unmatched');
+  assert.match(h.card.children[2].textContent, /^Not matched: the ledger holds no round trip of its session in the last 3 days/);
+  stranger.onpointerleave();
+  row.onclick(); assert.deepEqual(h.opens, ['p:FULLAA'], 'the gauge is part of the line: a click opens the entry');
+  h.snapshot = {schemaVersion: 1, source: 'live', items: [ITEMS[1]]}; await h.tick();
+  assert.equal(h.gauges.model('p:FULLAA'), null, 'a line gone takes its gauge with it'); assert.equal(h.list.children.length, 1);
+});

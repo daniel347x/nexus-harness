@@ -2285,15 +2285,36 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   turn, then each active session with its role and what it waits on.
 - **Click** a line to open its one active session in the Conversation pane (shown if it was hidden), or the Conductor when
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
+- **Token gauges (2026-11-26, Manager-Session-332):** at the left of every line, a tiny bar chart of that entry's tokens over
+  one range: a bar per time bucket, stacked by seat role, **every gauge on one vertical scale** (the largest bar of any entry
+  listed is the full height, so a bar a tenth as tall is a tenth of the tokens; tokens with cache reads, as the Tokens pane
+  counts them). Over the list, their **key**: a swatch per seat role drawn (the Tokens palette, pinned per role so it never
+  reshuffles; the pane's own red-brown for *role unknown*), the scale (*full bar = 657 K / 1 h*) and the **range**: 1 h, 6 h,
+  24 h (default), 7 d or 30 d, remembered (`pane_running_gauge_range_v1`). The bucket is automatic: the widest that still
+  gives twelve bars (5 min, 15 min, 1 h, 6 h, a day). **Hover a gauge** for its numbers (the entry, the range, the largest
+  bar, the total by seat role); the rest of the line keeps its Programs hover. A program is matched by its handle and is the
+  Tokens pane's own program row; a freestanding entry (a quick worker or fork with everything under it) by its sessions; a
+  standing agent (the inbox agent, the allocator) is its whole lane, every session of it in the range. No tokens in the
+  range is an empty gauge (its baseline alone), never a bar; an entry the ledger does not hold has a dashed baseline and says
+  why on hover (*not in the ledger yet*: it started after the ledger's edge; or *not matched*). It is not a histogram: it is
+  a bar chart over time. One request serves every gauge (`POST /api/tokens` asked with `gauges`, `pane_tokens._gauges`: the
+  view's own fold by program and seat role, given whole, about 20 to 60 KB, kept until the next ledger build) and it follows
+  the ledger as the Tokens band does (`tokens-core.js` `nextCheck` on `PROBE`: a small check when one is due, the gauges read
+  again only when the build changed). It has no timer of its own (the strip's tick drives it), so folded, empty, hidden or
+  with the tab away it asks nothing. A pane server from before the flag: the key says it needs its restart.
 - **Where it reads:** nothing of its own. Once a second it reads the sessions frame's Programs list
   (`opcSidebar.running`, `sessions.js` `runningItems`: the same rows, reads and activity map as Running now) and repaints
   only on a change; while it reads, OpenCode's two-second activity lane keeps running even with Programs hidden. Claude mode
   only; it hides itself on the legacy OpenCode surface, before the list answers, and says *paused* while Programs shows 📦
   History. No phone or iPad version.
 
-Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`), the bar `columnDivider`
-(`app.js`). Activation: a page reload. Checks: `tests/running-strip.test.cjs`, the `Running strip:` cases in
-`tests/claude-live-sessions.test.cjs`, and the Running section's checks in the `claude-manager` suite.
+Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`; each item's
+`ledger` and `started` are the gauges' keys), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
+(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `mount`) on `tokens-core.js`. Activation: a page reload
+(the gauges' route: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
+`Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
+section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
+pixel for pixel, the key, the range, the hover, and that nothing below the section moves).
 
 ### Claude accounts: new-work default and separate full restart
 
@@ -4184,7 +4205,9 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   groupBy, filters, measure, top, lines, hist, burn}` behind the App's origin guard, reads one `mode=ro` snapshot on a worker
   thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
   helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
-  (the Programs rows) is another route. Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
+  (the Programs rows) is another route. Asked with `gauges` (a window and a bucket, nothing else) the route answers
+  `_gauges` instead: the same fold by program and seat role given whole, for the Running list's token gauges (*▾ Running*).
+  Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
   the median gap between its newest builds (`_pace`). With two dimensions the pivot carries its split bucket by bucket
   (`pivot.split`, `_split`: each timeline series in each bucket by every column it has there, sparse, with the columns the
   pivot table folds away named beside it, so a bar names its own largest parts; about 65 KB for 24 hours by model then

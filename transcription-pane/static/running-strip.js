@@ -3,7 +3,9 @@
    pane's own: the sessions frame's opcSidebar.running, the same rows, reads and activity map that fill Running now. This
    module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. It sits in
    a section of its own (index.html #running-pane, its height set by the bar under it), so emptying, refilling or hiding the
-   strip never moves the dictation box below; running-strip.css says how. */
+   strip never moves the dictation box below; running-strip.css says how. At the left of every line sits its token gauge and
+   over the list their key (running-gauges.js, which reads the usage ledger through POST /api/tokens; this module only gives
+   it the rows and its tick). */
 (() => {
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
@@ -25,17 +27,19 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. ▸/▾ folds it to its header line, remembered and marked on the toggle at mount, so its section (#running-pane, sized by the bar under it) takes its folded or open height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. With running-gauges.js loaded (options.gauges, else opcRunningGauges.mount) every line starts with its token gauge: the strip gives each row its slot, calls sync(items, visible) on every tick (never while the page is hidden, so the gauges ask nothing then) and, with the pointer on a gauge, shows the gauge's own numbers in the same hover card. ▸/▾ folds it to its header line, remembered and marked on the toggle at mount, so its section (#running-pane, sized by the bar under it) takes its folded or open height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
-    revealPane = pane => globalThis.opcRevealPane?.(pane)} = {}) {
+    revealPane = pane => globalThis.opcRevealPane?.(pane), gauges} = {}) {
     const box = doc.getElementById('running-strip'); if (!box) return null;
     const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
+    // The token gauges (running-gauges.js): absent, the strip is exactly as it was without them.
+    if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
-    let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null;
-    const rows = new Map();
+    let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null, overGauge = false;
+    const rows = new Map(), parts = new Map();   // parts: a row's own name and state spans
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
       const api = sidebar();
@@ -52,14 +56,22 @@
     function fill(row, item) {
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
-      row.firstChild.textContent = name; row.lastChild.textContent = state;
+      const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
       row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane');
     }
     function line(item) {
       const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
-      row.append(element(doc, 'span', '', 'rs-name'), element(doc, 'span', '', 'rs-state'));
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state')}; parts.set(row, own);
+      // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
+      const gauge = gauges ? gauges.slot(item.key) : null;
+      if (gauge) {
+        row.append(gauge);
+        gauge.onpointerenter = () => { overGauge = true; showCard(row.dataset.key, row); };
+        gauge.onpointerleave = () => { overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key)); place(row); } };
+      }
+      row.append(own.name, own.state);
       row.onpointerenter = () => { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); };
-      row.onpointerleave = hideCard; row.onfocus = () => showCard(row.dataset.key, row); row.onblur = hideCard;
+      row.onpointerleave = () => { overGauge = false; hideCard(); }; row.onfocus = () => showCard(row.dataset.key, row); row.onblur = hideCard;
       row.onclick = () => activate(row.dataset.key);
       return row;
     }
@@ -71,7 +83,7 @@
       toggle.setAttribute('aria-expanded', String(open));
       summary.textContent = summaryText(snap);
       // Lines are kept by key and moved only when the order changes, so the one under the pointer keeps its hover.
-      for (const [key, row] of rows) if (!items.has(key)) { row.remove(); rows.delete(key); }
+      for (const [key, row] of rows) if (!items.has(key)) { row.remove(); rows.delete(key); parts.delete(row); gauges?.drop(key); }
       const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
       if (ordered.some((row, i) => list.children[i] !== row) || list.children.length !== ordered.length) list.replaceChildren(...ordered);
       list.hidden = !open || !ordered.length;
@@ -79,17 +91,21 @@
     }
     function tick(force = false) {
       const native = !!doc.body?.classList?.contains?.('claude-mode');
-      if (!native) { box.hidden = true; hideCard(); return; }
+      if (!native) { box.hidden = true; hideCard(); gauges?.sync([], false); return; }
       if (doc.hidden && !force) return;
       const snap = read();
       // Nothing to read (the sessions frame still loading, or a page without this list): no strip at all.
       box.hidden = snap.source === 'unavailable';
-      if (box.hidden) { hideCard(); return; }
+      if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       paint(snap, force);
+      // The gauges follow the list: drawn and kept current only while its lines show (never in a hidden page: no tick).
+      if (gauges?.sync(snap.items, !list.hidden && !doc.hidden) && hover && overGauge) { fillCard(items.get(hover.key)); place(hover.anchor); }
     }
     // The hover: the same facts its Programs entry shows (name, handle, kind, sessions, turn times), then each active session.
     function fillCard(item) {
       if (!item) return;
+      const numbers = overGauge && gauges ? gauges.card(item.key) : null;
+      if (numbers) { card.replaceChildren(...numbers, element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')); return; }
       const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + stateText(item), 'rs-card-kind')];
       for (const text of item.lines || []) parts.push(element(doc, 'div', text, 'rs-card-line'));
       if (item.sessions?.length) {
@@ -113,7 +129,7 @@
       const item = items.get(key); if (!item || !anchor?.isConnected) return;
       hover = {key, anchor}; fillCard(item); card.hidden = false; place(anchor);
     }
-    function hideCard() { timers.clearTimeout(hoverTimer); hover = null; card.hidden = true; }
+    function hideCard() { timers.clearTimeout(hoverTimer); hover = null; overGauge = false; card.hidden = true; }
     function activate(key) {
       hideCard();
       try { revealPane('conversation'); } catch (_) { /* the pane toggles are the editor's own; a missing one changes nothing */ }
@@ -127,13 +143,14 @@
     };
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
-      'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane.';
+      'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
+      'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers.';
     doc.addEventListener?.('visibilitychange', () => tick());
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', hideCard);
     const timer = timers.setInterval(() => tick(), TICK_MS);
     tick(true);
-    return {tick, paint, read, activate, open: () => open, stop: () => timers.clearInterval(timer)};
+    return {tick, paint, read, activate, gauges, open: () => open, stop: () => timers.clearInterval(timer)};
   }
   const current = typeof document !== 'undefined' && document.getElementById('running-strip') ? mount() : null;
   globalThis.opcRunningStrip = Object.freeze({mount, current, stateText});
