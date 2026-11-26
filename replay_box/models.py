@@ -11,7 +11,7 @@ writes the next step.
 Run it in a scratch root of its own (`REPLAY_ROOT=…/oc-scratch/opencode-companion/model-ab-1142`): its kit is a copy
 of the late-cut kit plus the rebuilt history and the provider keys, and its runs never touch the A/B replay's.
 Round 2 ([ap:HF67P7]) adds an arm per model Dan named, each at the highest level its route accepts; a fallback route is
-an arm of its own (`arm@route`), used only when the first route refuses. Round 3 ([ap:MU0691]) adds 13 arms through
+an arm of its own (`arm@route`), used only when the first route refuses. Round 3 ([ap:MU0691]) adds 15 arms through
 OpenRouter (Dan's choice), each at the highest level OpenCode's catalog offers there. The proxy now also records every
 response as relayed beside its request (requests/NNNN.response), so a run keeps each call's raw stream, OpenRouter's
 own billed cost (`billed`) and, in out/reasoning.md, every readable reasoning part after #54 (`reasoning_kept`).
@@ -81,7 +81,7 @@ MODEL_ARMS = {
     "musesparkopen-max": {"providerID": "ollama-cloud", "id": "muse-spark-open", "variant": "max"},
     # Thinking Machines Inkling 2 Small, the Manager's ruling (Manager-Session-329): run after Muse Spark Open
     "inkling2small": {"providerID": "ollama-cloud", "id": "inkling-2-small", "variant": "max"},
-    # round 3 ([ap:MU0691], DECISION [ap:CGEI56]): 13 arms through OpenRouter, Dan's choice, each at the highest level
+    # round 3 ([ap:MU0691], DECISION [ap:CGEI56]): 15 arms through OpenRouter, Dan's choice, each at the highest level
     # OpenCode's catalog offers for it there (read 2026-11-26). Grok keeps round 2's arm name with its route after @.
     "haiku55-max": {"providerID": "openrouter", "id": "anthropic/claude-haiku-5.5", "variant": "max"},
     "minimaxm3-max": {"providerID": "openrouter", "id": "minimax/minimax-m3", "variant": "thinking"},
@@ -96,6 +96,9 @@ MODEL_ARMS = {
     "gemini4neon-max": {"providerID": "openrouter", "id": "google/gemini-4-neon", "variant": "xhigh"},
     "sonnet55-max": {"providerID": "openrouter", "id": "anthropic/claude-sonnet-5.5", "variant": "max"},
     "musewonder-max": {"providerID": "openrouter", "id": "meta/muse-wonder", "variant": "max"},
+    # DECISION [ap:CGEI56] Addendum 1 (Dan, ~10:55 UTC): two more, the round is 15 arms; MiniMax M3 stays beside M3.1
+    "beam-max": {"providerID": "openrouter", "id": "reflection/beam-1.0-501b-a23b", "variant": "max"},
+    "minimaxm31flash-max": {"providerID": "openrouter", "id": "minimax/minimax-m3.1-flash", "variant": "max"},
 }
 _TOP = "the highest level OpenCode's catalog offers it on OpenRouter"
 ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model",       # carried on every run label

@@ -184,7 +184,7 @@ def test_mounts_parse_mode_fs_and_source_root():
 # --- round 3 ------------------------------------------------------------------------------------------------------
 def test_round_three_arms_go_through_openrouter_at_a_named_level():
     r3 = {arm: m for arm, m in models.MODEL_ARMS.items() if m["providerID"] == "openrouter"}
-    assert len(r3) == 13 and "grok47-max@openrouter" in r3
+    assert len(r3) == 15 and "grok47-max@openrouter" in r3
     assert models.MODEL_ARMS["grok47-max"]["providerID"] == "opencode-go"       # round 2's record still means Go
     assert all(m["variant"] in ("max", "xhigh", "high", "thinking") for m in r3.values())
     assert models.KEYED["openrouter"] == ("openrouter.ai", "authorization")
