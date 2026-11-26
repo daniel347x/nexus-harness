@@ -179,7 +179,7 @@ function fixture({items = ITEMS, stored = {}, now = EDGE + 240, withKey = true, 
   const timers = {setTimeout: (f, ms) => { h.timers.set(++h.id, f); return h.id; }, clearTimeout: id => h.timers.delete(id), setInterval: () => 0, clearInterval() {}};
   const ctx = {JSON, Date, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
   vm.runInNewContext(strip, ctx);
-  h.strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: {running: () => h.snapshot, openRunning: k => { h.opens.push(k); return {key: k}; }}}}), storage, timers, revealPane() {}, gauges: h.gauges});
+  h.strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: {running: () => h.snapshot, openRunning: k => { h.opens.push(k); return {key: k}; }}}}), storage, timers, revealPane() {}, gauges: h.gauges, clock: () => h.now * 1000});
   h.key = box.querySelector('.rs-key');
   h.gaugeRequests = () => h.asked.filter(body => body.gauges); h.checks = () => h.asked.filter(body => !body.gauges);
   h.tick = async (seconds = 1) => { h.now += seconds; h.strip.tick(); await flush(); };
@@ -230,6 +230,9 @@ test('the key over the list: one line, a swatch per seat role that has a pixel i
   assert.ok(select.title.includes('Every gauge shares one scale: full bar = ' + C.fmtTokens(h.gauges.state.scale) + ' / 1 h. Ledger through '));
   assert.deepEqual([select.tag, select.value, select.children.map(o => [o.value, o.textContent])], ['select', '24h', [['1h', '1 h'], ['6h', '6 h'], ['24h', '24 h'], ['7d', '7 d'], ['30d', '30 d']]]);
   h.snapshot = {schemaVersion: 1, source: 'live', items: [ITEMS[1]]}; await h.tick();
+  assert.deepEqual(swatches.children.filter(n => n.className === 'rs-key-item').map(n => n.dataset.role), shown.map(s => s[0]), 'held rows keep their roles in the key');
+  assert.equal(h.gauges.state.scale, G.gaugeBars(G.matchEntry(ITEMS[0], DAY), DAY).max, 'the displayed list keeps its shared scale during the hold');
+  await h.tick(30);
   assert.deepEqual(swatches.children.filter(n => n.className === 'rs-key-item').map(n => n.dataset.role).sort(), ['Conductor', 'fork / forklift', 'quick worker'], 'the key names only what the gauges draw');
   assert.equal(h.gauges.state.scale, G.gaugeBars(G.matchEntry(ITEMS[1], DAY), DAY).max, 'and the scale is the listed entries\' own');
   const bare = fixture({withKey: false}); await flush();

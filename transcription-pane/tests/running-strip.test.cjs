@@ -26,7 +26,7 @@ class Node {
   getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
 }
 
-function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}} = {}) {
+function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -41,17 +41,34 @@ function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'co
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, reveals: [], opens: [], timers: new Map(), id: 0};
-  const sidebar = {running: () => state.snapshot, openRunning: key => { state.opens.push(key); return opened(key); }};
-  const timers = {setTimeout: (f, ms) => { state.timers.set(++state.id, f); return state.id; }, clearTimeout: id => state.timers.delete(id),
-    setInterval: () => 0, clearInterval() {}};
+  const state = {snapshot, reveals: [], opens: [], timers: new Map(), id: 0, now: 0};
+  const sidebar = {running: () => { if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
+    openRunning: key => { state.opens.push(key); return opened(key); }};
+  const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
+  const timers = {setTimeout: (f, ms) => schedule(f, ms), clearTimeout: id => state.timers.delete(id),
+    setInterval: (f, ms) => schedule(f, ms, ms), clearInterval: id => state.timers.delete(id)};
+  const advance = ms => {
+    const end = state.now + ms;
+    for (;;) {
+      const next = [...state.timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      const [id, timer] = next; state.now = timer.at;
+      if (timer.every) timer.at += timer.every; else state.timers.delete(id);
+      timer.f();
+    }
+    state.now = end;
+  };
+  const gauges = withGauges ? {syncs: [], drops: [], slots: new Map(),
+    slot(key) { const node = new Node('canvas', doc); this.slots.set(key, node); return node; },
+    sync(items, visible) { this.syncs.push({items: Array.from(items), visible}); return false; },
+    drop(key) { this.drops.push(key); this.slots.delete(key); }} : null;
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
-  const ctx = {JSON, Date, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  const ctx = {JSON, Date: class extends Date { static now() { return state.now; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
   vm.runInNewContext(source, ctx);
   const strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: state.snapshot === 'none' ? undefined : sidebar}}), storage, timers,
-    revealPane: pane => state.reveals.push(pane)});
-  const fire = () => { for (const [id, f] of [...state.timers]) { state.timers.delete(id); f(); } };
-  return {doc, box, toggle, summary, list, card, strip, state, storage, fire, api: ctx.opcRunningStrip};
+    revealPane: pane => state.reveals.push(pane), gauges, clock: () => state.now});
+  const fire = () => advance(120);
+  return {doc, box, toggle, summary, list, card, strip, state, storage, fire, advance, gauges, api: ctx.opcRunningStrip};
 }
 const program = (key, kind, name, extra = {}) => ({key, kind, name, handle: '[ap:' + key.slice(2) + ']', busy: 1, waiting: 0, title: name,
   lines: ['[ap:' + key.slice(2) + '] · ' + kind + ' program · from Manager-Session-305 · 3 sessions', 'First: Wed Nov 18, 4:20 PM ET', 'Last: Wed Nov 18, 4:31 PM ET'],
@@ -81,13 +98,88 @@ test('Claude mode shows one small line per running item, in the order Programs g
   fixture.mode = false; f.strip.tick(true); assert.equal(f.box.hidden, true, 'the legacy OpenCode surface has no Programs list to read');
 });
 
-test('a repaint keeps each line by key: the same snapshot changes nothing, a gone entry drops off, the rest keep their nodes', () => {
+test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {
   const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
   f.strip.tick(); assert.deepEqual(f.list.children, rows);
   f.state.snapshot = live([SNAP.items[0], {...SNAP.items[2], busy: 1, waiting: 0}]); f.strip.tick();
-  assert.equal(f.list.children[0], rows[0]); assert.equal(f.list.children[1], rows[2], 'the quick worker line is the same node');
+  assert.deepEqual(f.list.children, rows, 'every row keeps its node and position during the hold');
+  assert.deepEqual(names(f), [['full', 'Full one', 'busy'], ['quick', 'Quick one', '1 busy · 1 waiting'], ['quick-worker', 'Strip job', 'busy']]);
+  f.advance(29_999); assert.deepEqual(f.list.children, rows, 'not even a millisecond early');
+  f.advance(1);
+  assert.equal(f.list.children[0], rows[0]); assert.equal(f.list.children[1], rows[2], 'the quick worker line is still the same node');
   assert.deepEqual(names(f), [['full', 'Full one', 'busy'], ['quick-worker', 'Strip job', 'busy']]);
   assert.equal(f.summary.textContent, '· 2');
+});
+
+test('unavailable and loading reads never hide or empty a live strip, change its summary, or start removals', () => {
+  const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
+  rows[1].onfocus();
+  for (const snapshot of ['none', 'throws', {schemaVersion: 2, items: []}, {schemaVersion: 1, source: 'unavailable', items: []},
+    {schemaVersion: 1, source: 'loading', items: [program('p:NOISE1', 'quick', 'Not live yet')]}]) {
+    f.state.snapshot = snapshot; f.advance(45_000);
+    assert.equal(f.box.hidden, false); assert.equal(f.list.hidden, false);
+    assert.deepEqual(f.list.children, rows); assert.equal(f.summary.textContent, '· 3');
+    assert.equal(f.card.hidden, false); assert.equal(f.card.children[0].textContent, 'Quick one');
+  }
+  f.state.snapshot = live([SNAP.items[0]]); f.strip.tick();
+  assert.deepEqual(f.list.children, rows, 'the hold starts with the first live absence, not the failed reads');
+  f.advance(29_000); assert.deepEqual(f.list.children, rows);
+  f.advance(1_000); assert.deepEqual(f.list.children, [rows[0]]);
+});
+
+test('returning keys cancel removal and keep their row and place even when live order changes; new keys append at once', () => {
+  const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
+  f.state.snapshot = live([SNAP.items[2], SNAP.items[0]]); f.strip.tick(); f.advance(29_000);
+  const returned = {...SNAP.items[1], name: 'Quick one, updated', busy: 0};
+  f.state.snapshot = live([returned, SNAP.items[2], SNAP.items[0]]); f.strip.tick();
+  assert.deepEqual(f.list.children, rows); assert.equal(rows[1].firstChild.textContent, 'Quick one, updated');
+  const added = program('p:ADDED1', 'full', 'New full program');
+  f.state.snapshot = live([added, SNAP.items[2], SNAP.items[0], returned]); f.strip.tick();
+  assert.deepEqual(f.list.children.slice(0, 3), rows, 'an addition does not move the existing lines');
+  assert.equal(f.list.children[3].dataset.key, added.key); assert.equal(f.summary.textContent, '· 4');
+  f.state.snapshot = live([added, SNAP.items[2], SNAP.items[0]]); f.strip.tick(); f.advance(29_999);
+  assert.equal(f.list.children[1], rows[1], 'a later absence gets its own full hold');
+  f.advance(1); assert.equal(rows[1].isConnected, false);
+});
+
+test('a missing producer cannot expire an existing hold; a return still cancels it after a long gap', () => {
+  const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
+  f.state.snapshot = live([SNAP.items[0]]); f.strip.tick();
+  f.state.snapshot = 'none'; f.advance(60_000); assert.deepEqual(f.list.children, rows);
+  f.state.snapshot = SNAP; f.strip.tick(); assert.deepEqual(f.list.children, rows);
+  f.advance(30_000); assert.deepEqual(f.list.children, rows);
+});
+
+test('gauges sync the displayed items, keep held slots and drop only when live absence really removes a row', () => {
+  const f = fixture({snapshot: SNAP, withGauges: true}), rows = [...f.list.children], slot = f.gauges.slots.get(SNAP.items[1].key);
+  f.state.snapshot = live([SNAP.items[0], SNAP.items[2]]); f.strip.tick(); f.advance(29_000);
+  assert.deepEqual(f.gauges.syncs.at(-1).items, SNAP.items); assert.equal(f.gauges.syncs.at(-1).visible, true);
+  assert.equal(f.gauges.slots.get(SNAP.items[1].key), slot); assert.deepEqual(f.gauges.drops, []);
+  f.advance(1_000); assert.deepEqual(f.gauges.drops, [SNAP.items[1].key]);
+  assert.deepEqual(f.gauges.syncs.at(-1).items, [SNAP.items[0], SNAP.items[2]]);
+  assert.deepEqual(f.list.children, [rows[0], rows[2]]);
+  f.state.snapshot = live([]); f.strip.tick(); f.advance(29_000);
+  assert.equal(f.list.children.length, 2); assert.equal(f.summary.textContent, '· 2');
+  f.advance(1_000); assert.equal(f.list.children.length, 0); assert.equal(f.summary.textContent, '· nothing running');
+  assert.equal(f.list.hidden, true); assert.equal(f.box.hidden, false);
+  assert.deepEqual(f.gauges.drops, [SNAP.items[1].key, SNAP.items[0].key, SNAP.items[2].key]);
+  assert.deepEqual(f.gauges.syncs.at(-1), {items: [], visible: false});
+  f.advance(60_000); assert.equal(f.gauges.drops.length, 3, 'each gauge is dropped exactly once');
+});
+
+test('History still pauses the list without dropping held gauges; hidden pages do not read and non-Claude mode still hides it', () => {
+  const f = fixture({snapshot: SNAP, withGauges: true}), rows = [...f.list.children];
+  f.state.snapshot = {schemaVersion: 1, source: 'history', items: []}; f.strip.tick();
+  assert.equal(f.summary.textContent, '· paused while Programs shows 📦 History'); assert.equal(f.list.hidden, true);
+  assert.deepEqual(f.list.children, rows); assert.deepEqual(f.gauges.drops, []);
+  assert.equal(f.gauges.syncs.at(-1).visible, false);
+  f.state.snapshot = SNAP; f.strip.tick(); assert.equal(f.list.hidden, false);
+  f.doc.hidden = true; f.state.snapshot = live([]); const calls = f.gauges.syncs.length;
+  f.advance(60_000); assert.deepEqual(f.list.children, rows); assert.equal(f.gauges.syncs.length, calls);
+  f.doc.hidden = false; f.doc.listeners.get('visibilitychange')();
+  assert.deepEqual(f.list.children, rows, 'hidden time did not start an absence');
+  fixture.mode = false; f.strip.tick();
+  assert.equal(f.box.hidden, true); assert.equal(f.gauges.syncs.at(-1).visible, false); assert.deepEqual(f.gauges.drops, []);
 });
 
 test('▾/▸ folds it to the header line with counts by kind, remembered in this browser', () => {
@@ -114,7 +206,9 @@ test('hover shows that entry\'s Programs facts and its active sessions; leaving 
   f.state.snapshot = live([SNAP.items[0], {...SNAP.items[1], title: 'Quick one, renamed'}]); f.strip.tick();
   assert.equal(f.card.children[0].textContent, 'Quick one, renamed', 'an open hover follows its entry');
   row.onpointerleave(); assert.equal(f.card.hidden, true);
-  row.onpointerenter(); f.fire(); f.state.snapshot = live([SNAP.items[0]]); f.strip.tick(); assert.equal(f.card.hidden, true, 'an entry gone idle takes its hover with it');
+  row.onpointerenter(); f.fire(); f.state.snapshot = live([SNAP.items[0]]); f.strip.tick();
+  assert.equal(f.card.hidden, false, 'a held row keeps its hover');
+  f.advance(31_000); assert.equal(f.card.hidden, true, 'real removal takes its hover with it');
 });
 
 test('a click shows the Conversation pane and asks Programs to open the entry; an entry gone meanwhile says so', () => {
@@ -126,11 +220,11 @@ test('a click shows the Conversation pane and asks Programs to open the entry; a
   assert.deepEqual(g.state.opens, ['s:cc-9']); assert.equal(g.summary.textContent, '· that entry is not listed any more');
 });
 
-test('its header says plainly when there is nothing to list or nothing to read', () => {
+test('the first load stays hidden until live; an empty live list and History still say plainly what they show', () => {
   assert.equal(fixture({snapshot: live([])}).summary.textContent, '· nothing running');
   const empty = fixture({snapshot: live([])}); assert.equal(empty.list.hidden, true);
   assert.equal(fixture({snapshot: {schemaVersion: 1, source: 'history', items: []}}).summary.textContent, '· paused while Programs shows 📦 History');
-  assert.equal(fixture({snapshot: {schemaVersion: 1, source: 'loading', items: []}}).summary.textContent, '· reading the Programs list…');
+  assert.equal(fixture({snapshot: {schemaVersion: 1, source: 'loading', items: []}}).box.hidden, true, 'loading is not yet a live list');
   assert.equal(fixture({snapshot: 'none'}).box.hidden, true, 'no Programs list to read (frame loading, older page): no strip');
   assert.equal(fixture({snapshot: {schemaVersion: 2, items: []}}).box.hidden, true, 'an unknown shape is not read');
   const back = fixture({snapshot: 'none'}); back.state.snapshot = SNAP; back.strip.tick();

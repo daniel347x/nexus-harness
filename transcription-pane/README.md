@@ -2277,7 +2277,9 @@ the counts by kind; remembered in this browser). Under it, one small text line p
 programs** (orange), then **quick programs** (yellow), then freestanding **quick workers** and **fork workers** (blue) and
 **forklifts** (violet). Managers are never listed, nor Other rows. **Running** is Programs' own *Running now*: at least one
 session busy or waiting (a background wait on a worker or a shell, an OpenCode Conductor's own shell included), in it or
-under it; an item that goes idle drops off. The right of each line says *busy*, *waiting* or the counts. The section has a
+under it. New entries append at once; an entry absent from live reads for 30 seconds drops off. Existing entries keep their
+place, including one that returns during the hold, and take their latest data while listed. The right of each line says
+*busy*, *waiting* or the counts. The section has a
 height of its own (2026-11-26, Manager-Session-331): a draggable bar under it sets it (remembered), the lines scroll inside
 it, and the strip emptying, refilling or hiding never moves the box below; folded, it is its header line and the bar goes.
 
@@ -2306,9 +2308,10 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   with the tab away it asks nothing. A pane server from before the flag: the key says it needs its restart.
 - **Where it reads:** nothing of its own. Once a second it reads the sessions frame's Programs list
   (`opcSidebar.running`, `sessions.js` `runningItems`: the same rows, reads and activity map as Running now) and repaints
-  only on a change; while it reads, OpenCode's two-second activity lane keeps running even with Programs hidden. Claude mode
-  only; it hides itself on the legacy OpenCode surface, before the list answers, and says *paused* while Programs shows 📦
-  History. No phone or iPad version.
+  only on a change. After the first live read, missing or loading reads keep the displayed list and its gauges; only a live
+  read can remove an entry after the hold. While it reads, OpenCode's two-second activity lane keeps running even with Programs
+  hidden. Claude mode only; it hides itself on the legacy OpenCode surface, before the first live read, and says *paused*
+  while Programs shows 📦 History. No phone or iPad version.
 
 Code: `static/running-strip.js` (`mount`), `running-strip.css`, `runningItems`/`openRunning` (`sessions.js`; each item's
 `ledger` and `started` are the gauges' keys), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`

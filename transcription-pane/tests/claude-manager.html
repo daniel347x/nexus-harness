@@ -10,7 +10,7 @@
   const contentText=content=>typeof content==='string'?content:content.map(part=>part.text).join('');
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, accountsJS, gptAccountsJS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'account-switch.js', 'chatgpt-accounts.js'].map(read));
+    const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, accountsJS, gptAccountsJS, runningStrip]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'account-switch.js', 'chatgpt-accounts.js', 'running-strip.js'].map(read));
     const reading=await read('tool-reading.js');
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -184,9 +184,33 @@
        check('folded (an explicit choice) the section is its header line and the bar goes; hiding the strip then moves nothing either',
          folded<at-20&&Math.abs(foldedGone-folded)<0.5&&!shown('running-divider'));
        toggle.setAttribute('aria-expanded','true');list.replaceChildren();await sleep(20);
-       check('unfolded again, the section and the box are back where they were',Math.abs(top()-at)<0.5);
-     }
-     check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
+        check('unfolded again, the section and the box are back where they were',Math.abs(top()-at)<0.5);
+      }
+      // The production strip on the real layout, with only its producer, clock and interval under fixture control.
+      {
+        const script=d.createElement('script');script.textContent=runningStrip;d.body.append(script);w.opcRunningStrip.current?.stop();
+        const strip=el('running-strip'),list=el('running-strip-list'),top=()=>box.getBoundingClientRect().top;
+        const item=i=>({key:'p:hold-'+i,kind:'full',name:'Running program '+i,busy:1,waiting:0,sessions:[],lines:[]});
+        const original=[item(1),item(2),item(3)],live=items=>({schemaVersion:1,source:'live',items});
+        let snap=live(original),now=0;
+        const running=w.opcRunningStrip.mount(d,{frame:()=>({contentWindow:{opcSidebar:{running:()=>snap}}}),gauges:null,clock:()=>now,
+          timers:{setInterval:()=>0,clearInterval(){},setTimeout:w.setTimeout.bind(w),clearTimeout:w.clearTimeout.bind(w)}});
+        const rows=[...list.children],at=top();
+        const steady=()=>!strip.hidden&&!list.hidden&&rows.every((row,i)=>list.children[i]===row)&&Math.abs(top()-at)<0.5;
+        snap=null;running.tick();const unavailable=steady();
+        snap={schemaVersion:1,source:'loading',items:[]};now=60_000;running.tick();
+        check('the production Running strip holds the same real rows through unavailable and loading reads; the box never moves',unavailable&&steady());
+        snap=live([original[2],original[0],item(4)]);running.tick();now+=29_000;running.tick();
+        check('a partial live read holds absent rows in place and adds a new row immediately without moving the box',steady()&&list.children.length===4&&list.lastChild.dataset.key==='p:hold-4');
+        snap=live([original[1],original[0],original[2],item(4)]);running.tick();
+        check('a returning Running row keeps its original node and position despite the producer order',steady());
+        snap=live([]);running.tick();now+=29_999;running.tick();const held=steady()&&list.children.length===4;
+        now++;running.tick();
+        check('an empty live list removes the displayed rows only after 30 seconds, still without moving the box',
+          held&&!strip.hidden&&list.hidden&&!list.children.length&&strip.querySelector('.rs-summary').textContent==='· nothing running'&&Math.abs(top()-at)<0.5);
+        running.stop();
+      }
+      check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      el('claude-model').value='claude-opus-5-5';el('claude-effort').value='high';api.renderClaudeManager();check('changing dropdowns cannot claim requested settings applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      inert.controlApplied=false;await api.pollClaudeManager();check('pending native control readback is plainly pending not applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · pending');inert.controlApplied=true;await api.pollClaudeManager();
     draft('  dictated Manager words 😀\nsecond paragraph  ');box.focus();

@@ -1,7 +1,9 @@
 /* The Running strip: a small section at the very top of the desktop dictation pane (Claude mode), one text line per running
    full program, quick program, quick worker, fork worker and forklift (a fork that launched); Managers are never listed. Its data is the Programs
    pane's own: the sessions frame's opcSidebar.running, the same rows, reads and activity map that fill Running now. This
-   module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. It sits in
+   module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. Once live,
+   it holds the displayed rows through missing reads; additions append at once, removals wait for 30 seconds of absence
+   from live reads, and returning rows keep their place. It sits in
    a section of its own (index.html #running-pane, its height set by the bar under it), so emptying, refilling or hiding the
    strip never moves the dictation box below; running-strip.css says how. At the left of every line sits its token gauge and
    over the list their key (running-gauges.js, which reads the usage ledger through POST /api/tokens; this module only gives
@@ -9,6 +11,7 @@
 (() => {
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
+  const REMOVAL_HOLD_MS = 30_000;
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
@@ -27,10 +30,10 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. With running-gauges.js loaded (options.gauges, else opcRunningGauges.mount) every line starts with its token gauge: the strip gives each row its slot, calls sync(items, visible) on every tick (never while the page is hidden, so the gauges ask nothing then) and, with the pointer on a gauge, shows the gauge's own numbers in the same hover card, or on the key's swatches the whole key. ▸/▾ folds it to its header line, remembered and marked on the toggle at mount, so its section (#running-pane, sized by the bar under it) takes its folded or open height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
-    revealPane = pane => globalThis.opcRevealPane?.(pane), gauges} = {}) {
+    revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
     const box = doc.getElementById('running-strip'); if (!box) return null;
     const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
     // The token gauges (running-gauges.js): absent, the strip is exactly as it was without them.
@@ -39,6 +42,8 @@
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
     let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null, overGauge = false;
+    let liveItems = null;                         // insertion order is the displayed order, not a partially refilled read's order
+    const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
     const rows = new Map(), parts = new Map();   // parts: a row's own name and state spans
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
@@ -87,19 +92,31 @@
       for (const [key, row] of rows) if (!items.has(key)) { row.remove(); rows.delete(key); parts.delete(row); gauges?.drop(key); }
       const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
       if (ordered.some((row, i) => list.children[i] !== row) || list.children.length !== ordered.length) list.replaceChildren(...ordered);
-      list.hidden = !open || !ordered.length;
+      list.hidden = !open || snap.source === 'history' || !ordered.length;
       if (hover && hover.key !== KEY) { const row = rows.get(hover.key); if (!row || list.hidden) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key)); place(row); } }
     }
     function tick(force = false) {
       const native = !!doc.body?.classList?.contains?.('claude-mode');
       if (!native) { box.hidden = true; hideCard(); gauges?.sync([], false); return; }
       if (doc.hidden && !force) return;
-      const snap = read();
-      // Nothing to read (the sessions frame still loading, or a page without this list): no strip at all.
-      box.hidden = snap.source === 'unavailable';
+      let snap = read();
+      if (snap.source === 'live') {
+        const at = clock(), incoming = new Map(snap.items.map(item => [item.key, item]));
+        if (!liveItems) liveItems = new Map();
+        for (const key of liveItems.keys()) {
+          if (incoming.has(key)) absentSince.delete(key);
+          else if (!absentSince.has(key)) absentSince.set(key, at);
+          else if (at - absentSince.get(key) >= REMOVAL_HOLD_MS) { liveItems.delete(key); absentSince.delete(key); }
+        }
+        // Map.set updates without moving an existing key; genuinely new keys append in this read's order.
+        for (const [key, item] of incoming) liveItems.set(key, item);
+      } else if (snap.source === 'history') absentSince.clear(); // an intentional pause is not evidence of absence
+      // Only live reads can remove rows. A missing/loading producer cannot empty or hide a list already shown.
+      if (liveItems) snap = {schemaVersion: 1, source: snap.source === 'history' ? 'history' : 'live', items: [...liveItems.values()]};
+      box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       paint(snap, force);
-      // The gauges follow the list: drawn and kept current only while its lines show (never in a hidden page: no tick).
+      // Sync the displayed list, including held rows: their gauges and the shared scale must not vanish early either.
       if (gauges?.sync(snap.items, !list.hidden && !doc.hidden) && hover) {
         if (hover.key === KEY) { card.replaceChildren(...gauges.keyCard()); place(hover.anchor); }
         else if (overGauge) { fillCard(items.get(hover.key)); place(hover.anchor); }
