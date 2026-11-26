@@ -144,6 +144,7 @@ def test_catalog_rate_takes_the_context_tier_a_request_exceeds():
 def _run(tmp_path, messages, entry=None):
     class Run:
         out = tmp_path
+        name = "r3-test-1"
     (tmp_path / "session-export.json").write_text(json.dumps({"data": {"messages": messages}}))
     if entry:
         (tmp_path / "model-entry.json").write_text(json.dumps(entry))
@@ -178,3 +179,91 @@ def test_mounts_parse_mode_fs_and_source_root():
     assert models._mounts(info) == [
         {"at": "/home/daniel347x", "mode": "rw", "fs": "9p", "root": "/__daniel347x/runs/r2-x/home"},
         {"at": "/usr", "mode": "ro", "fs": "ext4", "root": "/usr"}]
+
+
+# --- round 3 ------------------------------------------------------------------------------------------------------
+def test_round_three_arms_go_through_openrouter_at_a_named_level():
+    r3 = {arm: m for arm, m in models.MODEL_ARMS.items() if m["providerID"] == "openrouter"}
+    assert len(r3) == 13 and "grok47-max@openrouter" in r3
+    assert models.MODEL_ARMS["grok47-max"]["providerID"] == "opencode-go"       # round 2's record still means Go
+    assert all(m["variant"] in ("max", "xhigh", "high", "thinking") for m in r3.values())
+    assert models.KEYED["openrouter"] == ("openrouter.ai", "authorization")
+    assert models.ROUNDS["r3-"].endswith("[ap:MU0691]")
+
+
+def _sse(*events):
+    return ("".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n").encode()
+
+
+def test_billed_reads_each_call_s_own_usage_report_from_the_recorded_stream(tmp_path):
+    req = tmp_path / "requests"
+    req.mkdir()
+    rows = [{"n": 1, "path": "/openrouter/api/v1/chat/completions"}, {"n": 2, "path": "/openrouter/api/v1/chat/completions"},
+            {"n": 3, "path": "/exa/search"}]
+    (req / "index.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (req / "0001.response").write_bytes(b": OPENROUTER PROCESSING\n\n" + _sse(
+        {"id": "gen-1", "provider": "Google", "choices": [{"delta": {"content": "hi"}}]},
+        {"id": "gen-1", "provider": "Google", "choices": [], "usage": {
+            "prompt_tokens": 300_000, "completion_tokens": 900, "cost": 0.5,
+            "prompt_tokens_details": {"cached_tokens": 280_000},
+            "completion_tokens_details": {"reasoning_tokens": 700}}}))
+    (req / "0002.response").write_bytes(_sse({"id": "gen-2", "provider": "Google", "usage": {
+        "prompt_tokens": 301_000, "completion_tokens": 100, "cost": 0.25}}))
+    (req / "0003.response").write_bytes(b'{"results": []}')
+    for n, status in ((1, 200), (2, 200)):
+        (req / f"000{n}.response.json").write_text(json.dumps(
+            {"attempts": [{"status": status, "headers": [["content-type", "text/event-stream"]]}]}))
+    b = models.billed(_run(tmp_path, []))
+    assert b["usd"] == 0.75 and b["calls_with_usage"] == 2 and b["providers"] == {"Google": 2}
+    assert b["tokens"] == {"prompt": 601_000, "cached": 280_000, "cache_write": 0, "completion": 1_000,
+                           "reasoning": 700}
+    assert b["statuses"] == {"200": 2} and b["first_call"]["n"] == 1
+    earlier = tmp_path / "round-2-run"                      # no responses recorded: nothing to report
+    earlier.mkdir()
+    assert models.billed(_run(earlier, [])) is None
+
+
+def test_reasoning_kept_copies_the_readable_parts_after_the_cut_in_order(tmp_path):
+    msgs = [{"type": "user", "id": f"u{i}", "content": [{"type": "reasoning", "text": "before the cut"}]}
+            for i in range(54)] + [
+        {"type": "assistant", "id": "msg_a", "content": [{"type": "reasoning", "text": "first thought"},
+                                                         {"type": "tool", "name": "shell"}]},
+        {"type": "assistant", "id": "msg_b", "content": [{"type": "reasoning", "text": "",
+                                                          "native": {"reasoningDetails": [{"type": "reasoning.encrypted"}]}},
+                                                         {"type": "reasoning", "text": "second thought"}]}]
+    r = models.reasoning_kept(_run(tmp_path, msgs))
+    assert (r["parts"], r["readable_parts"], r["without_text"]) == (3, 2, 1)
+    text = (tmp_path / "reasoning.md").read_text()
+    assert "before the cut" not in text and text.index("first thought") < text.index("second thought")
+    assert "## #54 · msg_a · part 0" in text and "## #55 · msg_b · part 1" in text
+
+
+def test_a_recorded_response_keeps_only_the_attempt_that_reached_opencode(tmp_path):
+    from replay_box.proxy_run import RecordedResponse
+    calls = []
+
+    class Witness:
+        base = {"exchange_id": "e:1"}
+
+        def response(self, status, headers):
+            calls.append(("response", status))
+
+        def chunk(self, data, written):
+            calls.append(("chunk", data))
+
+        def end(self, phase, **fields):
+            calls.append(("end", phase))
+
+    w = RecordedResponse(Witness(), tmp_path / "0007.response")
+    w.response(429, [("retry-after", "5")])
+    w.chunk(b"never relayed in a real retry", True)
+    w.response(200, [("content-type", "text/event-stream"), ("Set-Cookie", "__cf_bm=x")])
+    w.chunk(b"data: {}\n\n", True)
+    w.end("normal_end", upstream_eof=True, read_error=None)
+    assert (tmp_path / "0007.response").read_bytes() == b"data: {}\n\n"
+    meta = json.loads((tmp_path / "0007.response.json").read_text())
+    assert [a["status"] for a in meta["attempts"]] == [429, 200]
+    assert meta["attempts"][1]["headers"] == [["content-type", "text/event-stream"]]
+    assert meta["end"] == {"phase": "normal_end", "upstream_eof": True, "read_error": None}
+    assert w.base == {"exchange_id": "e:1"} and [c[0] for c in calls] == ["response", "chunk", "response", "chunk",
+                                                                           "end"]

@@ -11,7 +11,10 @@ writes the next step.
 Run it in a scratch root of its own (`REPLAY_ROOT=…/oc-scratch/opencode-companion/model-ab-1142`): its kit is a copy
 of the late-cut kit plus the rebuilt history and the provider keys, and its runs never touch the A/B replay's.
 Round 2 ([ap:HF67P7]) adds an arm per model Dan named, each at the highest level its route accepts; a fallback route is
-an arm of its own (`arm@route`), used only when the first route refuses.
+an arm of its own (`arm@route`), used only when the first route refuses. Round 3 ([ap:MU0691]) adds 13 arms through
+OpenRouter (Dan's choice), each at the highest level OpenCode's catalog offers there. The proxy now also records every
+response as relayed beside its request (requests/NNNN.response), so a run keeps each call's raw stream, OpenRouter's
+own billed cost (`billed`) and, in out/reasoning.md, every readable reasoning part after #54 (`reasoning_kept`).
 
 Dan's ruling (Manager-Session-328): the history up to the cut is rebuilt the same way for every model, GPT included.
 `rebuild_messages` takes messages #0–#53 of the worker's session and removes every reasoning part and every
@@ -78,10 +81,36 @@ MODEL_ARMS = {
     "musesparkopen-max": {"providerID": "ollama-cloud", "id": "muse-spark-open", "variant": "max"},
     # Thinking Machines Inkling 2 Small, the Manager's ruling (Manager-Session-329): run after Muse Spark Open
     "inkling2small": {"providerID": "ollama-cloud", "id": "inkling-2-small", "variant": "max"},
+    # round 3 ([ap:MU0691], DECISION [ap:CGEI56]): 13 arms through OpenRouter, Dan's choice, each at the highest level
+    # OpenCode's catalog offers for it there (read 2026-11-26). Grok keeps round 2's arm name with its route after @.
+    "haiku55-max": {"providerID": "openrouter", "id": "anthropic/claude-haiku-5.5", "variant": "max"},
+    "minimaxm3-max": {"providerID": "openrouter", "id": "minimax/minimax-m3", "variant": "thinking"},
+    "mimo26pro-max": {"providerID": "openrouter", "id": "xiaomi/mimo-v2.6-pro", "variant": "thinking"},
+    "mistrallarge4-max": {"providerID": "openrouter", "id": "mistralai/mistral-large-4-0", "variant": "high"},
+    "mistralmedium35-max": {"providerID": "openrouter", "id": "mistralai/mistral-medium-3-5", "variant": "high"},
+    "qwen4max-max": {"providerID": "openrouter", "id": "qwen/qwen4-max", "variant": "xhigh"},
+    "grok47-max@openrouter": {"providerID": "openrouter", "id": "x-ai/grok-4.7", "variant": "xhigh"},
+    "gemini4hydrogen-max": {"providerID": "openrouter", "id": "google/gemini-4-hydrogen", "variant": "xhigh"},
+    "gemini4argon-max": {"providerID": "openrouter", "id": "google/gemini-4-argon", "variant": "high"},
+    "gemini4carbon-max": {"providerID": "openrouter", "id": "google/gemini-4-carbon", "variant": "high"},
+    "gemini4neon-max": {"providerID": "openrouter", "id": "google/gemini-4-neon", "variant": "xhigh"},
+    "sonnet55-max": {"providerID": "openrouter", "id": "anthropic/claude-sonnet-5.5", "variant": "max"},
+    "musewonder-max": {"providerID": "openrouter", "id": "meta/muse-wonder", "variant": "max"},
 }
+_TOP = "the highest level OpenCode's catalog offers it on OpenRouter"
 ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model",       # carried on every run label
              "inkling2small": "Thinking Machines Inkling 2 Small: suggested by the legality piece [ap:2QUB8I], "
-                              "not named by Dan"}
+                              "not named by Dan",
+             "minimaxm3-max": f"thinking: {_TOP} (its levels: none, thinking)",
+             "mimo26pro-max": f"thinking: {_TOP} (its levels: none, thinking)",
+             "mistrallarge4-max": f"high: {_TOP} (its levels: low, medium, high)",
+             "mistralmedium35-max": f"high: {_TOP} (its levels: none, high)",
+             "qwen4max-max": f"xhigh: {_TOP} (its levels: none, low, high, xhigh)",
+             "grok47-max@openrouter": f"xhigh: {_TOP} (its levels: low, medium, high, xhigh)",
+             "gemini4hydrogen-max": f"xhigh: {_TOP} (its levels: low, medium, high, xhigh)",
+             "gemini4argon-max": f"high: {_TOP} (its levels: low, medium, high)",
+             "gemini4carbon-max": f"high: {_TOP} (its levels: low, medium, high)",
+             "gemini4neon-max": f"xhigh: {_TOP} (its levels: low, medium, high, xhigh)"}
 # provider → (upstream host, auth header) for the static keys the box's proxy substitutes
 KEYED = {
     "anthropic": ("api.anthropic.com", "x-api-key"),
@@ -91,7 +120,9 @@ KEYED = {
     "opendesign": ("amr-link.open-design.ai", "authorization"),
     "zai-coding-plan": ("api.z.ai", "authorization"),
     "kimi-code-plan-global": ("api.kimi.ai", "authorization"),
+    "openrouter": ("openrouter.ai", "authorization"),
 }
+ROUNDS = {"r2-": "; round 2 [ap:HF67P7]", "r3-": "; round 3 [ap:MU0691]"}     # a run's name prefix → its study label
 # USD per million tokens: fresh input, cached input, cache write, output (reasoning included). Claude and DeepSeek
 # are the box catalog's own prices; the GPT rows are the Rate Card's Standard [ap:I7KY90], their long rate above 272K
 # input (GPT-5.6 Sol, not on the card, at OpenAI's list as the box catalog's Command Code entry gives it). A model not
@@ -515,10 +546,76 @@ def catalog_rate(entry: dict | None, context: int) -> tuple | None:
     return (pick.get("input") or 0, cache.get("read") or 0, cache.get("write") or 0, pick.get("output") or 0)
 
 
+def _sse_json(raw: bytes, encoding: str | None) -> list:
+    """The JSON events of one recorded response: an SSE stream's `data:` lines, or a plain JSON body."""
+    import zlib
+    if encoding in ("gzip", "deflate"):
+        try:
+            raw = zlib.decompress(raw, 47 if encoding == "gzip" else 15)
+        except zlib.error:
+            return []
+    events = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        if line.startswith("{"):
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+    return events
+
+
+# @beacon[
+#   id=oc-replay-box@models.billed,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=What the provider itself reported for each call, from the responses the proxy recorded beside their requests: OpenRouter's billed cost (usage.cost), prompt, cached, cache-write and reasoning tokens, and the upstream provider that served the call.,
+# ]
+def billed(run: box.Run) -> dict | None:
+    """Each model call's own usage report, read from the stream the proxy relayed (requests/NNNN.response, the last
+    event carrying `usage`): OpenRouter's billed cost in USD, its token counts and the upstream provider that served
+    the call. None for a run that recorded no responses (rounds 1 and 2)."""
+    index = run.out / "requests/index.jsonl"
+    if not index.exists():
+        return None
+    calls, providers, statuses = [], Counter(), Counter()
+    for line in index.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        raw = run.out / f"requests/{row['n']:04d}.response"
+        if not any(row.get("path", "").endswith(p) for p in MODEL_PATHS) or not raw.exists():
+            continue
+        meta_path = raw.with_name(raw.name + ".json")
+        meta = read_json(meta_path) if meta_path.exists() else {}
+        last = (meta.get("attempts") or [{}])[-1]
+        statuses[str(last.get("status"))] += 1
+        encoding = next((v for k, v in last.get("headers") or [] if k.lower() == "content-encoding"), None)
+        events = _sse_json(raw.read_bytes(), encoding)
+        use = next((e["usage"] for e in reversed(events) if isinstance(e.get("usage"), dict)), None)
+        served = next((e["provider"] for e in events if isinstance(e.get("provider"), str)), None)
+        if served:
+            providers[served] += 1
+        if use is None:
+            continue
+        details = use.get("prompt_tokens_details") or {}
+        calls.append({"n": row["n"], "cost": use.get("cost"), "prompt": use.get("prompt_tokens") or 0,
+                      "cached": details.get("cached_tokens") or 0, "cache_write": details.get("cache_write_tokens") or 0,
+                      "completion": use.get("completion_tokens") or 0,
+                      "reasoning": (use.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0})
+    costed = [c for c in calls if isinstance(c["cost"], (int, float))]
+    return {"responses": sum(statuses.values()), "statuses": dict(statuses), "calls_with_usage": len(calls),
+            "usd": round(sum(c["cost"] for c in costed), 4) if costed else None, "providers": dict(providers),
+            "tokens": {k: sum(c[k] for c in calls) for k in ("prompt", "cached", "cache_write", "completion",
+                                                             "reasoning")},
+            "first_call": calls[0] if calls else None}
+
+
 def usage(run: box.Run) -> dict:
     """Model calls after #54, tokens and cost, from the run's own session export (OpenCode's per-call counts: fresh
     input, cache read and write, visible output, reasoning). Priced from PRICES, else from the run's own catalog
-    entry (out/model-entry.json): the list price of the pool a subscription route draws on."""
+    entry (out/model-entry.json): the list price of the pool a subscription route draws on. Where the proxy recorded
+    the responses, `usd_billed` is what the provider itself billed (OpenRouter's usage.cost; `billed`)."""
     from replay_box.option1 import _messages
     calls = [m for m in _messages(run)[54:] if m.get("type") == "assistant"]
     entry_path = run.out / "model-entry.json"
@@ -551,6 +648,9 @@ def usage(run: box.Run) -> dict:
            "calls_after_first_with_cache_reads": [reads_after_first, max(0, len(calls) - 1)]}
     if any(k.startswith("openai/") for k in models):
         out["chatgpt_points"] = [round(usd / USD_PER_CHATGPT_POINT[1], 2), round(usd / USD_PER_CHATGPT_POINT[0], 2)]
+    bill = billed(run)
+    if bill is not None:
+        out.update(usd_billed=bill["usd"], billed=bill)
     return out
 
 
@@ -572,12 +672,45 @@ def final_answer(run: box.Run) -> dict:
             "session_export": str(run.out / "session-export.json")}
 
 
+# @beacon[
+#   id=oc-replay-box@models.reasoning_kept,
+#   slice_labels=oc-replay-box,
+#   kind=ast,
+#   comment=Where a run's own reasoning is: counts the reasoning parts after #54 in the session export (readable text, or none: encrypted or redacted only) and copies the readable ones in order, with message id and index, to out/reasoning.md.,
+# ]
+def reasoning_kept(run: box.Run) -> dict:
+    """The model's own reasoning after #54, wherever its route returned it: every reasoning part in
+    out/session-export.json, kept there as received; the readable ones copied in order to out/reasoning.md, each
+    headed by its message index and id, so a reader can find them. The raw streams stay in requests/NNNN.response."""
+    from replay_box.option1 import _messages
+    msgs = _messages(run)
+    sections, parts, chars, without_text = [], 0, 0, 0
+    for i in range(54, len(msgs)):
+        for j, p in enumerate(msgs[i].get("content") or []):
+            if p.get("type") != "reasoning":
+                continue
+            parts += 1
+            text = p.get("text") or ""
+            if not text.strip():
+                without_text += 1
+                continue
+            chars += len(text)
+            sections.append(f"## #{i} · {msgs[i].get('id')} · part {j}\n\n{text}\n")
+    path = run.out / "reasoning.md"
+    if sections:
+        write_private(path, f"# {run.name} · reasoning after #54, as the route returned it\n\n" + "\n".join(sections))
+    return {"parts": parts, "readable_parts": len(sections), "readable_chars": chars, "without_text": without_text,
+            "file": str(path) if sections else None,
+            "source": "out/session-export.json: the reasoning parts of messages after #54 (raw streams: "
+                      "out/requests/NNNN.response)"}
+
+
 def gather(run: box.Run) -> dict:
     from replay_box.option1 import gather as packet
     p = packet(run)
     u = usage(run)
     write_json(run.out / "usage.json", u)
-    return {**p, "usage": u, "final_answer": final_answer(run)}
+    return {**p, "usage": u, "final_answer": final_answer(run), "reasoning": reasoning_kept(run)}
 
 
 # --- Grok's safety: where a run can write, checked from inside a box --------------------------------------------
@@ -722,7 +855,7 @@ def sandbox_check(run: box.Run, in_box, server_pid: int | None) -> dict:
 #   id=oc-replay-box@models.main,
 #   slice_labels=oc-replay-box,
 #   kind=ast,
-#   comment=The model A/B CLI: rebuild or recheck the history and stage keys, capture an arm's first request offline, diff the captures, check where a run can write, or run one arm in a fresh box and write its grader packet, usage, cost and final-answer pointer.,
+#   comment=The model A/B CLI: rebuild or recheck the history and stage keys, capture an arm's first request offline, diff the captures, check where a run can write, or run one arm in a fresh box and write its grader packet, usage, list and billed cost, final-answer and reasoning pointers.,
 # ]
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -756,7 +889,8 @@ def main(argv=None) -> int:
         return cmd_diff(a.runs)
     if a.verb == "sandbox":
         run = box.prepare(a.run)
-        write_json(run.out / "run-label.json", {"run": a.run, "study": "model A/B round 2 [ap:HF67P7]",
+        write_json(run.out / "run-label.json", {"run": a.run, "study": "model A/B at the 11:42 cut [ap:LE090B]" +
+                                                ROUNDS.get(a.run[:3], ""),
                                                 "check": "sandbox", "dry": True, "counted": False,
                                                 "started": time.strftime("%Y-%m-%d %H:%M:%S %Z")})
         code = box.launch(run, "sandboxm", [])
@@ -777,8 +911,8 @@ def main(argv=None) -> int:
     live_gpt = a.verb == "run" and model["providerID"] == "openai"
     fresh = (login.ensure_fresh() if live_gpt else login.grant_state()) if login.GRANT.exists() else {"present": False}
     run = box.prepare(a.run)
-    label = {"run": a.run, "study": "model A/B at the 11:42 cut [ap:LE090B]" +
-             ("; round 2 [ap:HF67P7]" if a.run.startswith("r2-") else ""), "arm": a.arm, "model": model,
+    label = {"run": a.run, "study": "model A/B at the 11:42 cut [ap:LE090B]" + ROUNDS.get(a.run[:3], ""),
+             "arm": a.arm, "model": model,
              **({"arm_note": ARM_NOTES[a.arm]} if a.arm in ARM_NOTES else {}),
              "history": "rebuilt without thinking", "history_sha256": sha256_file(REBUILT),
              "dry": a.verb == "capture" or a.dry, "counted": a.verb == "run" and not a.dry,
@@ -804,7 +938,7 @@ def main(argv=None) -> int:
     print(json.dumps({k: label.get(k) for k in ("run", "arm", "dry", "outcome", "ok", "error", "stopped",
                                                   "provider_error", "result_source", "result_chars", "human_child",
                                                   "files_changed", "s5_box_blocked", "s5_stub_unanswered", "usage",
-                                                  "final_answer")},
+                                                  "final_answer", "reasoning")},
                      ensure_ascii=False))
     return 3 if label.get("box_failure") else code
 
