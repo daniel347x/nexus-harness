@@ -38,6 +38,18 @@
     const summary = field('summary') || (history ? decode(/<summary>([\s\S]*?)<\/summary>/.exec(String(text || ''))?.[1] || '').trim() : '');
     return field('description') || /"([^"]+)"/.exec(summary)?.[1] || summary || '';
   }
+  // The identity of a rounds() call's task facts: for each task its run id and the four label values the task loop reads,
+  // so a label changed under the same run id is a new call rather than a repeated one.
+  function taskKey(tasks) {
+    if (!Array.isArray(tasks)) return '';
+    const facts = [];
+    for (const task of tasks) {
+      if (typeof task?.run_id !== 'string' || !task.run_id) continue;
+      facts.push([task.run_id, task.description, task.tool_input?.description, task.tool_input?.command, task.task_type]
+        .map(value => value == null ? '' : value).join('\u0001'));
+    }
+    return facts.join('\n');
+  }
   // What woke a round, from rows alone: Dan's message, an OpenCode notice (a background shell's command, a subagent's
   // description, a system line) or, on live Claude, the receipt's origin joined to the waking task by its run id.
   // History Claude has the raw task notification at the start instead; null when nothing says.
@@ -258,7 +270,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store.,
+    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store. An exact repeat of the window (the same items array and element references), outline, epoch, end, History mode and task facts regroups nothing: it re-judges read marks over the memoized list, and version moves only when the listed rounds changed (a new or regrouped call, a changed read or first unread round, the round under way beginning or ending).,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -271,48 +283,68 @@
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null, reads = null} = {}) {
       tally();  // the round under way: whatever of it is on screen now is no longer new
       const ledger = ledgerOf(key), on = shown(), store = reads && !reads.gone?.() && (reads.available || reads.status?.() === 'unavailable') ? reads : null;
-      if (history && ledger.historyEpoch !== epoch) {
-        ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
+      // An exact repeat (the same window array and element references, outline object, epoch, end, History mode and
+      // task facts) regroups nothing: callers replace their items array when the conversation grows, so the window,
+      // its grouping and the task labels are the same. Only the read marks are judged again, over the memoized list.
+      const ids = taskKey(tasks), input = ledger.input;
+      const repeat = !!input && input.items === items && input.epoch === epoch &&
+        input.end === end && input.history === history && input.outline === outline &&
+        input.tasks === ids && input.length === items.length &&
+        input.elements.every((element, i) => element === items[i]);
+      let list, rows, whole, lo, hi, tail;
+      if (repeat) ({list, rows, whole, lo, hi, tail} = ledger.memo);
+      else {
+        if (history && ledger.historyEpoch !== epoch) {
+          ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
+        }
+        if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
+        for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
+          ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
+        const seqs = items.map(item => item.seq).filter(Number.isSafeInteger);
+        lo = seqs.length ? Math.min(...seqs) : Infinity; hi = seqs.length ? Math.max(...seqs) : -Infinity;
+        let all = items;
+        if (outline && (history || outline !== ledger.outline) && outline.epoch === epoch && outline.end >= lo) {
+          ledger.outline = outline;
+          all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
+        }
+        for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
+          ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
+        const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
+        // A stored marker first found in the earlier outline replaces provisional run metadata, not any item favorite.
+        // Retain it for a window with no marker of its own; an archive epoch change starts its map afresh.
+        if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
+        const parts = split(all, history, exact), groups = parts.groups;
+        rows = parts.rows; whole = parts.whole;
+        const loaded = new Set(), present = new Set(all.map(item => item.seq));
+        for (const group of groups) {
+          const facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
+          const id = facts.readKey || group.end.uuid || 'seq:' + epoch + ':' + group.end.seq;
+          let entry = ledger.entries.get(id);
+          if (!entry) ledger.entries.set(id, entry = {id, read: null, info: null});
+          if (!entry.info || group.whole || !entry.info.whole)
+            entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.final?.star || null,
+              seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
+          entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
+          // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
+          for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
+        }
+        for (const [id, entry] of ledger.entries) if (!loaded.has(entry)) {
+          // A native message can gain another block: its uuid or partial flag changes while its item key and position
+          // stay the same. Replace that represented message, but keep rounds merely outside the resident window.
+          if (entry.info.epoch === epoch && present.has(entry.info.seq)) ledger.entries.delete(id);
+          else { entry.node = null; entry.nodes = []; }
+        }
+        const order = entry => [ledger.epochs.indexOf(entry.info.epoch), entry.info.receipt];
+        list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
+          const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
+        });
+        tail = !history && end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null;
+        const live = tail?.target ? tail : null;
+        ledger.input = {items, elements: items.slice(), length: items.length, epoch, end, history, outline, tasks: ids};
+        ledger.memo = {list, rows, whole, lo, hi, tail, tailNodes: rows.map(row => row.node).filter(Boolean),
+          placed: items.map(item => ({seq: item.seq, node: item.node})),
+          liveOut: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null, epoch}};
       }
-      if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
-      for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
-        ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
-      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity, hi = seqs.length ? Math.max(...seqs) : -Infinity;
-      let all = items;
-      if (outline && (history || outline !== ledger.outline) && outline.epoch === epoch && outline.end >= lo) {
-        ledger.outline = outline;
-        all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
-      }
-      for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
-        ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
-      const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
-      // A stored marker first found in the earlier outline replaces provisional run metadata, not any item favorite.
-      // Retain it for a window with no marker of its own; an archive epoch change starts its map afresh.
-      if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
-      const {groups, rows, whole} = split(all, history, exact);
-      const loaded = new Set(), present = new Set(all.map(item => item.seq));
-      for (const group of groups) {
-        const facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
-        const id = facts.readKey || group.end.uuid || 'seq:' + epoch + ':' + group.end.seq;
-        let entry = ledger.entries.get(id);
-        if (!entry) ledger.entries.set(id, entry = {id, read: null, info: null});
-        if (!entry.info || group.whole || !entry.info.whole)
-          entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.final?.star || null,
-            seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
-        entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
-        // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
-        for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
-      }
-      for (const [id, entry] of ledger.entries) if (!loaded.has(entry)) {
-        // A native message can gain another block: its uuid or partial flag changes while its item key and position
-        // stay the same. Replace that represented message, but keep rounds merely outside the resident window.
-        if (entry.info.epoch === epoch && present.has(entry.info.seq)) ledger.entries.delete(id);
-        else { entry.node = null; entry.nodes = []; }
-      }
-      const order = entry => [ledger.epochs.indexOf(entry.info.epoch), entry.info.receipt];
-      const list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
-        const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
-      });
       let above = 0, below = 0, total = 0, first = null; const loose = [];
       for (const entry of list) {
         // Dan's explicit marks alone decide (the store's default rule for a round he never marked).
@@ -326,14 +358,19 @@
       }
       if (loose.length && on) {
         const v = viewport.getBoundingClientRect();
-        const top = items.find(item => item.node?.isConnected && item.node.getClientRects().length && item.node.getBoundingClientRect().bottom > v.top);
+        const top = ledger.memo.placed.find(({node}) => node?.isConnected && node.getClientRects().length && node.getBoundingClientRect().bottom > v.top);
         for (const entry of loose) if (top && entry.info.seq < top.seq) above++; else below++;
       }
-      const tail = !history && end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
-      const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
-      const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
-      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
-        live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null, epoch}};
+      const live = ledger.memo.liveOut, judged = ledger.judged;
+      const fresh = !!live && ledger.memo.tailNodes.some(node => unseen.has(node));
+      const working = fresh && ledger.memo.tailNodes.some(node => unseen.has(node) && where(node) === 'below');
+      // The list version moves on a new or regrouped call, and on a repeat only when the listed rounds could have changed.
+      const moved = !repeat || !judged || (first?.id ?? null) !== judged.first || !!live !== judged.live ||
+        list.some(entry => !judged.reads.has(entry) || judged.reads.get(entry) !== entry.read);
+      if (moved) ledger.version = (ledger.version || 0) + 1;
+      ledger.judged = {first: first?.id ?? null, live: !!live, reads: new Map(list.map(entry => [entry, entry.read]))};
+      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list, version: ledger.version,
+        live};
     }
     // @beacon[
     //   id=opc-pane@notedPlaces,
