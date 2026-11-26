@@ -615,6 +615,7 @@ def test_the_browser_fixture_is_this_modules_own_answers(ledger, monkeypatch):
     answers = json.loads(json.dumps({
         'all': ask(ledger, ALL), 'full': ask(ledger, ALL, programs=[FULL], groupBy=['line'], lines=True),
         'pieces': ask(ledger, C, mode='pieces'), 'pivot': ask(ledger, ALL, groupBy=['kind', 'family']),
+        'pivotNames': ask(ledger, ALL, groupBy=['kind', 'program']),    # columns with long names: the pane's short codes
         'earlier': ask(ledger, (T0 - 3 * H, T0)), 'hist': ask(ledger, ALL, hist='kind')}))
     if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
         FIXTURE.parent.mkdir(parents=True, exist_ok=True)

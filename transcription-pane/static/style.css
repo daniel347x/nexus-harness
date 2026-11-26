@@ -275,6 +275,28 @@ body.claude-mode #transcript { min-width: 0; white-space: pre-wrap; overflow-wra
 #view-sheet[hidden] { display: none; }
 .view-sheet-head { flex: none; display: flex; align-items: baseline; gap: 10px; }
 #view-sheet #desktop-view-frame { flex: 1; min-height: 0; width: 100%; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+/* 📊 Tokens, docked (index.html #tokens-dock; app.js tokensDock): a band across the bottom under every pane, in either mode.
+   Its height is one remembered percent of the window (--tokens-split on body, set by the bar above it: columnDivider, axis
+   y); the panes keep their own layout, toggles and dividers in what is left above. Pixel floors keep both usable whatever
+   the percent says: the band gives way (it alone shrinks) before the panes' area goes under 450px, and never goes under
+   120px itself. The /tokens page scrolls inside its frame; the page around it does not. */
+#tokens-dock { flex: 0 1 var(--tokens-split, 40%); min-width: 0; min-height: 120px; display: flex; flex-direction: column; gap: 4px; }
+#tokens-dock[hidden], #tokens-divider[hidden] { display: none; }
+#tokens-frame { flex: 1; min-height: 0; width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #11151c; }
+/* The bar between the panes and the band: the column dividers' look, lying down (the body's 6px gap either side, halved). */
+.row-divider { flex: 0 0 8px; margin: -3px 0; cursor: row-resize; touch-action: none; border-block: 1px solid var(--line); background: var(--panel); }
+.row-divider:hover, .row-divider.dragging { background: color-mix(in srgb, var(--blue) 25%, var(--panel)); }
+.row-divider:focus-visible { outline: 2px solid var(--blue); }
+/* A frame swallows pointer moves: while the bar drags, neither the conversation above nor the Tokens page below takes them. */
+body.row-dragging :is(#claude-sessions-frame, #tokens-frame) { pointer-events: none; }
+body.row-dragging { cursor: row-resize; user-select: none; }
+/* With the band on, the panes' area is a box of its own, in the wide layout and the stacked one: at least 450px (the
+   sessions page's own floor is 444px: under it that page would scroll as a whole and hide the newest turn), the 600px
+   floors of the full-height layout lifted, and Dictation's rows free to close up. If Dictation still needs more (details or
+   Refine settings open), this box scrolls inside itself: never the page, never over the band. */
+body.claude-mode.tokens-docked #pane-layout { flex: 1 1 0; min-height: 450px; overflow: hidden auto; }
+body.claude-mode.tokens-docked :is(#claude-viewer, #claude-sessions-frame) { min-height: 0; }
+body.claude-mode.tokens-docked #work-area { min-height: 0; }
 #claude-effective { display:inline-block; margin:4px 0 8px; padding:6px 10px; border:1px solid #8392aa; border-radius:6px; background:#252d3b; color:#e1e5eb; font-size:15px; font-weight:650; overflow-wrap:anywhere; }
 #claude-effective[data-state="pending"] { border-color:#d7b77a; }
 #claude-effective[data-state="unverified"] { border-color:#e6a23c; color:#f3c27a; }

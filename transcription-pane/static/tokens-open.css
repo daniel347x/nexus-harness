@@ -1,4 +1,4 @@
-/* 📊 Tokens' sheet (tokens-open.js), over the whole page on the desktop and on /m, as OpenCode mode's View sheet is. */
+/* 📊 Tokens' sheet (tokens-open.js), over the whole page on /m; the desktop docks the pane as a band instead (style.css #tokens-dock). */
 #tokens-sheet { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; background: #11151c; }
 #tokens-sheet[hidden] { display: none; }
 .tokens-sheet-head { flex: none; display: flex; align-items: center; gap: 10px; padding: max(6px, env(safe-area-inset-top)) 10px 6px; border-bottom: 1px solid #273041; color: #c9d4e3; font: 14px system-ui, -apple-system, "Segoe UI", sans-serif; }

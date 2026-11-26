@@ -4089,8 +4089,14 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 
 ### 📊 Tokens: where every subscription's tokens go
 
-**📊 Tokens** in the desktop header (the last button of the pane toggles, in either mode), or **📊 Tokens: where they go** in `/m`'s Context view (under Manager context), opens
-a sheet over the whole page; Close or Escape returns to everything as it was. The same pane is a page of its own at
+**📊 Tokens** in the desktop header (the last button of the pane toggles, in either mode) docks the pane as a band across
+the bottom of the App, under every other pane: the header and the panes stay above it with their own toggles and dividers,
+and the band stays on until the button is pressed again. Drag the bar above it (or focus it: Up, Down, Home, End) to set its
+height. On or off and the height (a percent of the window) are remembered in this browser (`pane_tokens_pane_v1`,
+`pane_tokens_split_v1`). The band gives way before the panes' area goes under 450 px and never goes under 120 px itself; it
+scrolls inside itself, the page around it does not. It is a region, not a dialog: no Close, no Escape, no focus of its own.
+On the phone, **📊 Tokens: where they go** in `/m`'s Context view (under Manager context) opens the pane as a sheet over the
+whole page; Close or Escape returns to everything as it was. The same pane is a page of its own at
 `/tokens` (↗ own tab), and a link may carry a view: `/tokens?view={"preset":"7d","programs":[{"key":"[ap:CORE]","label":"…"}],"dim":"line"}`.
   It reads the usage ledger (`usage.sqlite`, `docs/usage-db.md`) and nothing else; it never writes.
 - **Pick a window and programs:** presets (1 h … 30 d, Today, Yesterday, All, each Claude login's week), ‹ ›, zoom out, exact
@@ -4103,7 +4109,10 @@ a sheet over the whole page; Close or Escape returns to everything as it was. Th
   in 30 s, 1 min, 5 min, 15 min, 1 h, 6 h or day buckets, whose hover names a bucket's series and the sessions with the most
   tokens (⚑ a round trip over 15 minutes); the breakdown by any of 17 dimensions (program, quick or full, line, kind of work,
   component, session type, seat role, session, model, thinking level, subscription, provider, account, phase, leg, backend,
-  hour of day) as bars and a sortable table, with a second dimension as a pivot; for one program, its **lines** as swimlanes
+  hour of day) as bars and a sortable table, with a second dimension as a pivot: a heat map (the brighter the cell, the more
+  tokens), whose column names over 16 characters are shown as short codes (the initials of the name before its first colon:
+  *Conversation view: …* is CV, `claude-sonnet-5-5` is CS55; a number is added when two would read the same), with a key
+  right above the table and the whole name on hover (a click on a key line opens a name cut short); for one program, its **lines** as swimlanes
   on the timeline's own axis (a bar per component from its first round trip to its last, coloured by kind, unnamed work
   session by session) with the share of worker tokens placed in a line; histograms; a second window to compare.
 - **What it does not hide:** *unplaced* (with the reason), *unknown* kind, *no row*, *program-wide*, *several units*,
@@ -4115,10 +4124,11 @@ a sheet over the whole page; Close or Escape returns to everything as it was. Th
   recorded time, so adjacent windows add up and the totals equal the CLI's); each one is drawn in the bucket of its start.
   *Whole pieces* adds the earlier round trips of every line the window touched, back to that line's first and never
   further (work without a line session by session), drawn lighter.
-- **Snapshots are files:** ⤓ PNG (the canvases on screen under the caption), ⤓ CSV (bucket × series), ⤓ table, ⤓ JSON (the
-  request and the answer). There is no saved-view store.
+- **Snapshots are files:** ⤓ PNG (the canvases on screen under the caption, then the pivot with its key), ⤓ CSV (bucket ×
+  series), ⤓ table, ⤓ JSON (the request and the answer; whole names, never the pivot's codes). There is no saved-view store.
 - **How it works:** `static/tokens.js` (`opcTokens.mount`, host-neutral, canvases) with `tokens-core.js` (requests, words,
-  CSV; Node-tested), `tokens.html`, `tokens.css`, and `tokens-open.js` for the sheet. `POST /api/tokens` (`server.py`
+  CSV, the pivot's codes `columnCodes`; Node-tested), `tokens.html`, `tokens.css`. The desktop's band is `app.js` `tokensDock`
+  with `columnDivider` (axis y) and `style.css` `#tokens-dock`; the phone's sheet is `tokens-open.js`. `POST /api/tokens` (`server.py`
   `_tokens_route`, `pane_tokens.py` `PaneTokens`, `compute`) takes `{schemaVersion 1, last | from+to, bucket, mode, programs,
   groupBy, filters, measure, top, lines, hist}` behind the App's origin guard, reads one `mode=ro` snapshot on a worker
   thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
@@ -4127,7 +4137,8 @@ a sheet over the whole page; Close or Escape returns to everything as it was. Th
 - **Activation and checks:** one guarded pane restart for the route, then a page reload; before it the pane says it needs
   the restart. `bash scripts/run_tests.sh transcription-pane/tests/test_pane_tokens.py` (a synthetic ledger, never the live
   one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite tokens-view` (desktop width, a 390 px
-  frame, the sheet), whose answers are `pane_tokens`' own for that ledger.
+  frame, the pivot's codes and key, the band docked on the actual desktop page, the phone's sheet), whose answers are
+  `pane_tokens`' own for that ledger. The band and the pivot's codes are browser assets: a page reload activates them.
 
 ### View: images, the lightbox and side by side
 

@@ -57,6 +57,8 @@ const K = {
   starsPane: 'pane_stars_pane_v1', // ★ Starred's own toggle: the same rule as 📄 View's
   roundsPane: 'pane_rounds_pane_v1', // Rounds' own toggle: hidden unless shown, like View and Starred
   usageOpen: 'pane_usage_open_v1', // the header's Usage: 'true' shows the account widgets
+  tokensPane: 'pane_tokens_pane_v1', // 📊 Tokens' own toggle: 'shown' docks the band, else hidden (View's rule)
+  tokensSplit: 'pane_tokens_split_v1', // the docked Tokens band's height, percent of the window
 };
 // The one provider/model table lives in refine-settings.js (opcRefineResolver.PROVIDERS);
 // this page keeps only the reference, so no second default table exists here.
@@ -910,6 +912,23 @@ function usageToggle(flip = false) {
   group.hidden = !open; button.setAttribute?.('aria-pressed', String(open));
 }
 // @beacon[
+//   id=opc-pane@tokensDock,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The header's 📊 Tokens button: shows or hides the Tokens band docked across the bottom under every pane (index.html #tokens-dock with its bar #tokens-divider; style.css body.tokens-docked), in either mode. Hidden unless its own key says shown and remembered in this browser, as View's toggle is; its height is the bar's (columnDivider, axis y). The /tokens page loads in its frame on the first showing and is kept; a showing asks it to read again if its answer is older than a ledger build. Not one of paneToggles' panes: it remounts nothing, tells the sessions frame nothing and takes no focus or key.,
+// ]
+function tokensDock(flip = false) {
+  const button = $('tokens-open'), dock = $('tokens-dock'), divider = $('tokens-divider'), frame = $('tokens-frame');
+  if (!button || !dock || !frame) return;
+  let on = ls.get(K.tokensPane, 'hidden') === 'shown';
+  if (flip) { on = !on; try { ls.set(K.tokensPane, on ? 'shown' : 'hidden'); } catch (_) { /* display preference only */ } }
+  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/tokens.html?embedded=1');
+  dock.hidden = !on; if (divider) divider.hidden = !on;
+  document.body?.classList?.toggle('tokens-docked', on);
+  button.setAttribute?.('aria-pressed', String(on));
+  if (on) { try { frame.contentWindow?.opcTokensView?.shown?.(); } catch (_) { /* not loaded yet: it reads by itself */ } }
+}
+// @beacon[
 //   id=opc-pane@placeToolInspector,
 //   slice_labels=opc-pane,
 //   kind=ast,
@@ -925,10 +944,23 @@ function placeToolInspector(native) {
 //   id=opc-pane@columnDivider,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Draggable vertical divider (pointer capture, arrow keys, Home/End) writing one percent width within its own bounds to a CSS variable, remembered in this browser; CSS pixel floors keep the editor and Tool visible even below the old outer 20 percent limit.,
+//   comment=Draggable divider (pointer capture, arrow keys, Home/End) writing one percent size within its own bounds to a CSS variable, remembered in this browser. The two vertical column dividers set a width; CSS pixel floors keep the editor and Tool visible even below the old outer 20 percent limit. With axis y it is the horizontal bar over the docked Tokens band and sets a height (Up/Down keys; percent of the container's content height): a drag or key starts from the size its pane really has on screen and saves that, so the CSS floors that stop the band never leave a dead stretch in the bar's travel. Only the CSS variable changes: the frames resize as with any window resize.,
 // ]
-function columnDivider(divider, container, property, key, initial, minimum, maximum, fromRight = false) {
+function columnDivider(divider, container, property, key, initial, minimum, maximum, fromRight = false, {axis = 'x', pane = null} = {}) {
   if (!divider?.addEventListener || typeof container?.style?.setProperty !== 'function') return;
+  const y = axis === 'y', dragClass = y ? 'row-dragging' : 'column-dragging';
+  // The length a percent is of: the container's width, or for a height its content box (what a percent flex-basis resolves on).
+  const extent = () => {
+    const box = container.getBoundingClientRect();
+    if (!y) return box.width;
+    const style = globalThis.getComputedStyle?.(container);
+    return box.height - (parseFloat(style?.paddingTop) || 0) - (parseFloat(style?.paddingBottom) || 0);
+  };
+  // What the pane really measures now, as a percent (a CSS floor may hold it away from the saved one); null: not on screen.
+  const onScreen = () => {
+    const size = pane?.getBoundingClientRect?.()[y ? 'height' : 'width'], whole = size ? extent() : 0;
+    return whole > 0 ? size / whole * 100 : null;
+  };
   let percentage = Number(ls.get(key, String(initial))), dragging = null;
   const apply = (value, save = false) => {
     percentage = Math.max(minimum, Math.min(maximum, Number.isFinite(value) ? value : initial));
@@ -938,23 +970,23 @@ function columnDivider(divider, container, property, key, initial, minimum, maxi
   };
   divider.setAttribute?.('aria-valuemin', String(minimum)); divider.setAttribute?.('aria-valuemax', String(maximum));
   apply(percentage);
-  const finish = () => { if (!dragging) return; dragging = null; divider.classList?.remove('dragging'); document.body?.classList?.remove('column-dragging'); apply(percentage, true); };
+  const finish = () => { if (!dragging) return; dragging = null; divider.classList?.remove('dragging'); document.body?.classList?.remove(dragClass); apply(onScreen() ?? percentage, true); };
   divider.addEventListener('pointerdown', event => {
     if (event.button !== 0) return;
     event.preventDefault(); divider.focus?.(); try { divider.setPointerCapture?.(event.pointerId); } catch (_) { /* synthetic or ended pointer: drag still works inside the divider */ }
-    dragging = { id: event.pointerId, x: event.clientX, percentage };
-    divider.classList?.add('dragging'); document.body?.classList?.add('column-dragging');
+    dragging = { id: event.pointerId, at: y ? event.clientY : event.clientX, percentage: onScreen() ?? percentage };
+    divider.classList?.add('dragging'); document.body?.classList?.add(dragClass);
   });
   divider.addEventListener('pointermove', event => {
     if (!dragging || dragging.id !== event.pointerId) return;
-    const width = container.getBoundingClientRect().width;
-    if (width) apply(dragging.percentage + (event.clientX - dragging.x) / width * 100 * (fromRight ? -1 : 1));
+    const whole = extent();
+    if (whole) apply(dragging.percentage + ((y ? event.clientY : event.clientX) - dragging.at) / whole * 100 * (fromRight ? -1 : 1));
   });
   divider.addEventListener('pointerup', finish); divider.addEventListener('pointercancel', finish);
   divider.addEventListener('lostpointercapture', finish);
   divider.addEventListener('keydown', event => {
-    const step = (fromRight ? -1 : 1) * 2;
-    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); apply(percentage + (event.key === 'ArrowLeft' ? -step : step), true); }
+    const step = (fromRight ? -1 : 1) * 2, [back, forward] = y ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight'];
+    if (event.key === back || event.key === forward) { event.preventDefault(); apply((onScreen() ?? percentage) + (event.key === back ? -step : step), true); }
     else if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); apply(event.key === 'Home' ? minimum : maximum, true); }
   });
 }
@@ -3910,6 +3942,9 @@ function wire() {
     button.dataset.paneToggle === 'view' && !document.body?.classList?.contains('claude-mode') ? desktopOpenInView() : paneToggles(button.dataset.paneToggle);
   $('claude-sessions-frame')?.addEventListener?.('load', () => paneToggles()); // a (re)loaded sessions page gets its hide-*/view-on marks again
   if ($('usage-toggle')) { $('usage-toggle').onclick = () => usageToggle(true); usageToggle(); }
+  // 📊 Tokens docks under every pane; its bar is the band's top edge, so dragging it up makes the band taller (fromRight).
+  columnDivider($('tokens-divider'), document.body, '--tokens-split', K.tokensSplit, 40, 10, 85, true, {axis: 'y', pane: $('tokens-dock')});
+  if ($('tokens-open')) { $('tokens-open').onclick = () => tokensDock(true); tokensDock(); }
   $('recovery-close').onclick = () => $('recovery-dialog').close();
   $('backend-select').onchange = (e) => setBackend(e.target.value);
   $('claude-state-refresh').onclick = pollClaudeManager;

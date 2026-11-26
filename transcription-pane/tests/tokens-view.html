@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, inert transport</title>
+<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, and the desktop page's docked band, inert transport</title>
 <link rel="stylesheet" href="../static/tokens.css">
 <style>body{margin:0;background:#11151c}pre{white-space:pre-wrap;color:#ccc}#desk{width:1300px}iframe#phone{border:0;display:block;width:390px;height:760px}</style>
 <div id="desk"></div><iframe id="phone" title="A phone-wide page"></iframe>
@@ -12,12 +12,16 @@
 // from fixtures/tokens/answers.json, which test_pane_tokens.py proves to be pane_tokens' own answers for its synthetic
 // ledger (23 round trips in three hours; a full program with lines, a quick one, lanes). No server, ledger or provider.
 (async()=>{
-  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});return !!ok;};
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});document.getElementById('results').textContent='running… '+checks.length+' checks so far at '+Math.round(performance.now())+' ms, the last: '+name.slice(0,120);return !!ok;};
   const errors=[];window.addEventListener('error',e=>errors.push(e.message));window.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
   const sleep=ms=>new Promise(r=>setTimeout(r,ms)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  // ?shot=pivot|dock stops the run there, leaving that state alone on screen for a Chrome screenshot
+  // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/tokens-view.html?shot=dock).
+  const SHOT=new URLSearchParams(location.search).get('shot'),alone=(node,lift)=>{for(const n of [...document.body.children])if(n!==node)n.style.display='none';
+    if(lift){const box=document.createElement('div');box.className='tk';box.style.width='1340px';box.append(node);document.body.prepend(box);}scrollTo(0,0);};   // a screenshot is of the page's top
   const A=await (await fetch('fixtures/tokens/answers.json')).json();
   const FULL='[ap:FULLAA]',T0=1800000000,H=3600,NOW=T0+3*H+240;
-  const pick=b=>b.mode==='pieces'?'pieces':b.hist?'hist':Array.isArray(b.programs)?'full':b.groupBy.length===2?'pivot':(b.to!==undefined&&b.to<=T0+1)?'earlier':'all';
+  const pick=b=>b.mode==='pieces'?'pieces':b.hist?'hist':Array.isArray(b.programs)?'full':b.groupBy.length===2?(b.groupBy[1]==='program'?'pivotNames':'pivot'):(b.to!==undefined&&b.to<=T0+1)?'earlier':'all';
   const good=name=>({status:200,data:{...A[name],servedAt:NOW*1000,cacheHit:false,readSeconds:0.03}});
   function harness(host,component=opcTokens){
     const h={asked:[],held:[],hold:false,files:[],host},store=new Map();
@@ -27,6 +31,8 @@
     h.text=sel=>h.q(sel)?.textContent||'';
     return h;
   }
+  // A snapshot file read at once: Chrome's virtual clock does not wait for an asynchronous blob read, and can end the run under it.
+  const readNow=blob=>{const url=URL.createObjectURL(blob),x=new XMLHttpRequest();x.open('GET',url,false);x.send();URL.revokeObjectURL(url);return x.responseText;};
   const painted=canvas=>{if(!canvas||!canvas.width)return false;const d=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;let n=0;for(let i=3;i<d.length;i+=4)if(d[i]>0&&++n>200)return true;return false;};
   const point=(canvas,type,x,y)=>{const r=canvas.getBoundingClientRect();canvas.dispatchEvent(new PointerEvent(type,{clientX:r.left+x,clientY:r.top+y,pointerId:1,bubbles:true}));};
   try{
@@ -117,16 +123,50 @@
       d.all('.tk-table th').some(th=>th.textContent==='Compared')&&d.all('.tk-table th').some(th=>th.textContent==='Δ')&&/vs/.test(d.text('[data-card="tokens"]')));
     await d.api.set({compare:'',dim:'kind',dim2:'family'});await sleep(10);
     check('two dimensions make a pivot whose columns are subscriptions',same(d.last().groupBy,['kind','family'])&&!!d.q('.tk-pivot')&&d.all('.tk-pivot th').some(th=>th.textContent==='Claude')&&d.all('.tk-pivot tr').length===A.pivot.rows.length+1&&d.q('.tk-chart[data-slot="other"]').hidden);
+    check('a pivot whose column names are all short shows them whole, with no key',!d.q('.tk-key')&&!d.q('.tk-pivot abbr')&&d.all('.tk-pivot th').slice(1).map(th=>th.textContent).join('|')===A.pivot.pivot.columns.map(c=>c.label).join('|'));
+    // ---- the pivot's column headers: a name over 16 characters is a short code, with a key right above the table
+    await d.api.set({dim:'kind',dim2:'program'});await sleep(10);
+    const NP=A.pivotNames.pivot,heads=()=>d.all('.tk-pivot tr:first-child th').slice(1),codeOf=label=>heads()[NP.columns.findIndex(c=>c.label===label)];
+    check('kind by program: a name over 16 characters is a short code, a name of 16 or less is whole, the columns in the answer\'s own order ['+heads().map(th=>th.textContent).join(' · ')+']',
+      same(d.last().groupBy,['kind','program'])&&heads().length===NP.columns.length&&codeOf('The quick fixture').textContent==='TQF'&&codeOf('Manager conversations').textContent==='MC'&&
+      codeOf('The full fixture').textContent==='The full fixture'&&!codeOf('The full fixture').querySelector('abbr')&&codeOf('Boom seats').textContent==='Boom seats'&&codeOf('Unattributed').textContent==='Unattributed');
+    check('hovering a column header gives the whole name, with its handle where it has one ['+codeOf('The quick fixture').title+']',codeOf('The quick fixture').title==='The quick fixture · [ap:QUICKA]'&&
+      codeOf('Manager conversations').title==='Manager conversations'&&codeOf('The full fixture').title==='The full fixture · [ap:FULLAA]'&&getComputedStyle(codeOf('The quick fixture').querySelector('abbr')).cursor==='help');
+    const key=d.q('.tk-key'),items=d.all('.tk-keyitem');
+    check('the key is right above the pivot\'s table, under its heading, and gives every code its whole name ['+items.map(i=>i.textContent).join(' | ')+']',
+      !!key&&key.nextElementSibling===d.q('.tk-pivot').parentElement&&key.previousElementSibling.matches('h2.tk-h')&&/^Pivot · kind of work by program/.test(key.previousElementSibling.textContent)&&
+      same(items.map(i=>[i.dataset.code,i.querySelector('.tk-keytext').textContent,i.title]),NP.columns.filter(c=>c.label.length>16).map(c=>[c.label==='The quick fixture'?'TQF':'MC',c.label,c.label+(c.detail?' · '+c.detail:'')]))&&
+      key.getBoundingClientRect().bottom<=d.q('.tk-pivot').getBoundingClientRect().top+1);
+    const cellText=(r,c)=>{const cell=NP.cells.find(x=>x.row===r.key&&x.column===c.key);return cell&&cell.tokens?opcTokensCore.fmtTokens(cell.tokens):'';};
+    const drawn=d.all('.tk-pivot tr').slice(1).map(tr=>[...tr.children].slice(1).map(td=>td.textContent)),sorted=A.pivotNames.rows.slice().sort((p,q)=>q.tokens-p.tokens);
+    check('the cells are where they were and coloured as before: rows in the breakdown\'s order, a brighter cell for more tokens, an empty one dark',
+      same(drawn,sorted.map(r=>NP.columns.map(c=>cellText(r,c))))&&d.all('.tk-pivot td.tk-num').some(td=>/rgba\(90, 169, 255/.test(td.style.background))&&
+      d.all('.tk-pivot td.tk-num').every(td=>!!td.textContent===!!td.style.background)&&!d.q('.tk-pivot [draggable], .tk-pivot .resizer'));
+    const wide=codeOf('The full fixture').getBoundingClientRect().width,narrow=codeOf('The quick fixture').getBoundingClientRect().width;
+    check('a coded column is as narrow as its numbers, narrower than a 16-character name\'s ['+Math.round(narrow)+' < '+Math.round(wide)+' px]; nothing in the pivot wraps',narrow<wide&&
+      d.all('.tk-pivot th, .tk-pivot td').every(c=>getComputedStyle(c).whiteSpace==='nowrap')&&d.q('.tk-pivot').parentElement.scrollWidth<=d.q('.tk-pivot').parentElement.clientWidth+1);
+    if(SHOT==='pivot'){alone(d.q('.tk-pivotwrap'),true);return;}
+    items[0].click();const opened=items[0].classList.contains('tk-open')&&getComputedStyle(items[0].querySelector('.tk-keytext')).whiteSpace==='normal';items[0].click();
+    check('a click on a key line opens its whole name, another closes it',opened&&!items[0].classList.contains('tk-open'));
+    d.api.files('json');const kept=JSON.parse(readNow(d.files[d.files.length-1].blob));
+    check('the JSON snapshot keeps the whole names and carries no code',same(kept.answer.pivot.columns.map(c=>c.label),NP.columns.map(c=>c.label))&&!/"code"/.test(JSON.stringify(kept.answer.pivot))&&!/TQF/.test(JSON.stringify(kept)));
+    d.api.files('breakdown');check('the table CSV is untouched by the codes',!/TQF|,MC,/.test(readNow(d.files[d.files.length-1].blob)));
+    const filesBefore=d.files.length,picture=d.api.picture(),bare=d.api.state.dim2;
+    const blue=(cv,top)=>{const y=Math.round(top*cv.height),px=cv.getContext('2d').getImageData(0,y,cv.width,cv.height-y).data;let count=0;for(let i=0;i<px.length;i+=4)if(px[i+2]>px[i]+25&&px[i+2]>70&&px[i+1]>px[i])count++;return count;};
+    const heat=picture?blue(picture.sheet,1-picture.pivot.height/picture.height):0;
+    check('the picture a PNG is made of carries the pivot under the charts, with its key: the same codes, a key line a code, its heat painted ['+(picture&&JSON.stringify(picture.pivot))+' · '+heat+' heat pixels]',
+      !!picture&&d.files.length===filesBefore&&/^tokens_.*\.png$/.test(picture.name)&&same(picture.pivot.codes,NP.columns.filter(c=>c.label.length>16).map(c=>c.label==='The quick fixture'?'TQF':'MC'))&&
+      picture.pivot.keyLines===2&&picture.pivot.columns===NP.columns.length&&picture.pivot.rows===A.pivotNames.rows.length&&picture.height>picture.pivot.height+200&&heat>400&&bare==='program');
     await d.api.set({dim:'program',dim2:'',hist:true});await sleep(10);
     check('histograms: round trips by tokens and by context, sessions by tokens',d.last().hist==='kind'&&d.all('canvas[data-chart="hist"]').length===3&&d.all('canvas[data-chart="hist"]').every(painted));
     // ---- snapshots are files: the canvases on screen, and the numbers
     const shot=await d.api.snapshot();
-    check('the PNG is made from the canvases on screen ['+(shot&&shot.canvases)+' canvases, '+(shot&&shot.blob.size)+' bytes]',!!shot&&shot.blob.type==='image/png'&&shot.blob.size>3000&&shot.canvases===5&&/^tokens_20270115T0800Z_20270115T1100Z_all-programs\.png$/.test(d.files[d.files.length-1].name));
-    d.api.files('timeline');const csv=await d.files[d.files.length-1].blob.text();
+    check('the PNG is made from the canvases on screen ['+(shot&&shot.canvases)+' canvases, '+(shot&&shot.blob.size)+' bytes]; a view without a pivot draws none',!!shot&&shot.blob.type==='image/png'&&shot.blob.size>3000&&shot.canvases===5&&shot.pivot===null&&/^tokens_20270115T0800Z_20270115T1100Z_all-programs\.png$/.test(d.files[d.files.length-1].name));
+    d.api.files('timeline');const csv=readNow(d.files[d.files.length-1].blob);
     check('the timeline CSV carries the caption, then one line per bucket ['+d.files[d.files.length-1].name+']',/_timeline\.csv$/.test(d.files[d.files.length-1].name)&&csv.startsWith('# Tokens · all programs\n')&&/# Ledger through 01-15 11:00Z/.test(csv)&&csv.trim().split('\n').length===5+360&&/bucket_start,bucket_start_utc,in_window/.test(csv));
-    d.api.files('breakdown');const table=await d.files[d.files.length-1].blob.text();
+    d.api.files('breakdown');const table=readNow(d.files[d.files.length-1].blob);
     check('the table CSV has every row and the total',/_breakdown\.csv$/.test(d.files[d.files.length-1].name)&&table.trim().split('\n').length===3+1+A.hist.rows.length+1&&/TOTAL,,total,23,/.test(table));
-    d.api.files('json');const saved=JSON.parse(await d.files[d.files.length-1].blob.text());
+    d.api.files('json');const saved=JSON.parse(readNow(d.files[d.files.length-1].blob));
     check('the JSON holds the caption, the request and the whole answer',saved.caption.length===3&&saved.request.from===T0&&saved.answer.totals.trips===23&&saved.answer.asOf===T0+3*H);
     {const linked=document.createElement('div');linked.style.width='900px';document.body.append(linked);const asked=[];
       opcTokens.mount(linked,{transport:b=>{asked.push(b);return Promise.resolve(good(pick(b)));},clock:()=>NOW,storage:null,initial:{preset:'7d',programs:[{key:FULL,label:'The full fixture'}],dim:'line'}});await sleep(10);
@@ -142,6 +182,107 @@
     check('at 390 px nothing runs off the side: the page, every group and every canvas stay within it ['+pd.documentElement.scrollWidth+']',pd.documentElement.scrollWidth<=390&&p.all('.tk-bar, .tk-sel, .tk-ctl, .tk-totals, canvas.tk-canvas, .tk-scroll').every(within));
     check('at 390 px the table scrolls inside its own box and its cells are never broken a letter at a time',p.q('.tk-scroll').scrollWidth>p.q('.tk-scroll').clientWidth&&p.all('.tk-table td').every(td=>pw.getComputedStyle(td).whiteSpace==='nowrap'&&td.getBoundingClientRect().width>=30));
     check('at 390 px the timeline is painted and the totals read',painted(p.q('canvas[data-chart="timeline-main"]'))&&p.text('[data-card="trips"] .tk-cvalue')==='23'&&p.api.ui.geometry.main.width<=390);
+    // ================================================================ the desktop page: Tokens docked at the bottom
+    // The actual index.html, style.css and app.js in a 1400 × 1000 frame, as claude-mode.html loads them: transport and
+    // storage inert (the store outlives a reload of the frame), the Tokens frame given its src but never navigated.
+    {
+      const base=new URL('../static/',location.href),read=async name=>await (await fetch(new URL(name,base))).text();
+      const [html,app,defaults,refineCore,refineSettings,refineView,reader]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','conversation-reader.js'].map(read));
+      const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x});
+      window.dock={store:new Map(),srcs:[],shown:0,requests:[]};
+      dock.transport=async url=>{dock.requests.push(url);
+        const d=url.startsWith('/api/claude/sessions')?env({sessions:[],status:'complete',hasMore:false}):url==='/api/pins'?{schemaVersion:1,pins:{}}:url==='/api/tool-selection'?{epoch:'mail',revision:0,selection:null}:
+          url==='/api/active-session'?{sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1}:url==='/oc/api/session/ses_fixture'?{data:{title:'CodeNomad',agent:'manager'}}:env({});
+        return new Response(JSON.stringify(d));};
+      const mock=`window.fixture={errors:[]};addEventListener('error',e=>fixture.errors.push(e.message));const dock=top.dock;window.fetch=(...a)=>dock.transport(...a);
+        Object.defineProperty(window,'localStorage',{value:{getItem:k=>dock.store.get(k)??null,setItem:(k,v)=>dock.store.set(k,String(v)),removeItem:k=>dock.store.delete(k)}});
+        window.BroadcastChannel=class{postMessage(){}close(){}};
+        (()=>{const f=document.getElementById('tokens-frame');let src=null;const get=f.getAttribute.bind(f),set=f.setAttribute.bind(f);
+          f.getAttribute=n=>n==='src'?src:get(n);f.setAttribute=(n,v)=>{if(n!=='src')return set(n,v);src=String(v);dock.srcs.push(src);f.contentWindow.opcTokensView={shown:()=>dock.shown++};};})();`;
+      const markup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(reader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,tokensDock,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+      const frame=document.createElement('iframe');frame.style.cssText='display:block;border:0;width:1400px;height:1000px';frame.title='The actual desktop page';document.body.append(frame);
+      let w,dd;const el=id=>dd.getElementById(id);
+      const load=async(mode='claude')=>{frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(60);w=frame.contentWindow;dd=w.document;if(mode==='claude'&&!dd.body.classList.contains('claude-mode')){w.fixture.api.setBackend('claude');await sleep(40);}};
+      const R=n=>n.getBoundingClientRect(),H=n=>R(n).height,near=(a,b,by=2)=>Math.abs(a-b)<=by,visible=n=>!!n&&n.getClientRects().length>0&&R(n).height>0;
+      const band=()=>el('tokens-dock'),bar=()=>el('tokens-divider'),btn=()=>el('tokens-open'),panes=()=>el('pane-layout'),toggle=p=>dd.querySelector('[data-pane-toggle="'+p+'"]');
+      const noPageScroll=()=>dd.documentElement.scrollHeight<=1001&&dd.documentElement.scrollWidth<=1401&&w.scrollY===0;
+      const drag=(dy)=>{const r=R(bar()),x=r.left+300,y=r.top+4;for(const [type,cy] of [['pointerdown',y],['pointermove',y+dy/2],['pointermove',y+dy],['pointerup',y+dy]])bar().dispatchEvent(new w.PointerEvent(type,{pointerId:9,button:0,clientX:x,clientY:cy,bubbles:true,cancelable:true}));};
+      const press=k=>bar().dispatchEvent(new w.KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true})),saved=()=>Number(dock.store.get('pane_tokens_split_v1'));
+      await load();
+      const full=R(panes());
+      check('before it is turned on: no band, no bar, the button unpressed, the Tokens page not loaded, the panes as tall as the window allows ['+Math.round(full.height)+' px]',
+        band().hidden&&bar().hidden&&!visible(band())&&!visible(bar())&&btn().getAttribute('aria-pressed')==='false'&&!dock.srcs.length&&!dd.body.classList.contains('tokens-docked')&&
+        near(full.bottom,990)&&w.getComputedStyle(el('claude-sessions-frame')).minHeight==='600px'&&btn().parentElement===el('pane-toggles')&&!btn().disabled&&noPageScroll());
+      btn().click();await sleep(40);
+      const b0=R(band()),p0=R(panes()),head=R(dd.querySelector('header')),inner=980;
+      check('📊 Tokens docks a band across the whole bottom, under every pane, at 40% of the window; the header and its toggles stay on top ['+Math.round(b0.height)+' px band · '+Math.round(p0.height)+' px panes]',
+        visible(band())&&near(b0.height,inner*.4)&&near(b0.bottom,990)&&near(b0.left,12)&&near(b0.width,1376)&&near(p0.width,1376)&&p0.bottom<=R(bar()).top+1&&R(bar()).bottom<=b0.top+1&&
+        head.top>=0&&head.bottom<=p0.top&&visible(el('pane-toggles'))&&btn().getAttribute('aria-pressed')==='true'&&dock.store.get('pane_tokens_pane_v1')==='shown'&&dd.body.classList.contains('tokens-docked'));
+      check('the band holds the Tokens page in its frame, loaded on this first showing and asked to read; it is a region, never a dialog',same(dock.srcs,['/tokens.html?embedded=1'])&&dock.shown===1&&
+        band().getAttribute('role')==='region'&&!band().hasAttribute('aria-modal')&&!band().querySelector('button')&&near(R(el('tokens-frame')).bottom,b0.bottom)&&H(el('tokens-frame'))>b0.height-40&&
+        bar().getAttribute('role')==='separator'&&bar().getAttribute('aria-orientation')==='horizontal'&&w.getComputedStyle(bar()).cursor==='row-resize'&&band().querySelector('.pane-title').textContent==='Tokens'&&visible(band().querySelector('.pane-title')));
+      check('nothing above is cut or doubled: the page does not scroll, the panes\' area does not scroll, the sessions frame and both columns end where that area ends',noPageScroll()&&
+        panes().scrollHeight<=panes().clientHeight+1&&near(R(el('claude-sessions-frame')).bottom,p0.bottom)&&near(H(el('claude-sessions-frame')),p0.height)&&near(R(el('editor-main')).bottom,p0.bottom)&&
+        near(R(el('tool-column')).bottom,p0.bottom)&&R(el('send-btn')).bottom<=p0.bottom&&w.getComputedStyle(el('claude-sessions-frame')).minHeight==='0px');
+      if(SHOT==='dock'){alone(frame);return;}
+      const focused=dd.activeElement;dd.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      check('Escape is not the band\'s: it stays, and focus is where it was',visible(band())&&dd.activeElement===focused&&btn().getAttribute('aria-pressed')==='true');
+      // the other panes come and go above; the band stays where it is
+      const steady=()=>{const r=R(band());return near(r.top,b0.top,1)&&near(r.height,b0.height,1)&&near(r.width,b0.width,1)&&noPageScroll();};
+      toggle('tool').click();await sleep(30);const noTool=!visible(el('tool-column'))&&steady();
+      toggle('dictation').click();toggle('sidebar').click();toggle('conversation').click();await sleep(30);
+      const allOff=!visible(el('pane-editor'))&&!visible(el('claude-viewer'))&&steady()&&visible(el('pane-toggles'));
+      for(const p of ['tool','dictation','sidebar','conversation'])toggle(p).click();await sleep(30);
+      check('the other panes appear and disappear above it with their own toggles; the band keeps its place, even with every pane off',noTool&&allOff&&visible(el('editor-main'))&&visible(el('tool-column'))&&visible(el('claude-viewer'))&&steady()&&near(H(panes()),p0.height,1));
+      const mainBefore=R(el('pane-editor')).width;el('main-divider').dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+      check('the panes keep their own vertical dividers above the band',R(el('pane-editor')).width>mainBefore+4&&w.getComputedStyle(el('main-divider')).cursor==='col-resize'&&steady());
+      // the bar: a drag sets the height, live, and it is remembered
+      drag(-60);await sleep(20);
+      const h1=H(band());
+      check('dragging the bar up 60 px makes the band 60 px taller and the panes\' area that much shorter; the height is remembered as a percent ['+saved()+'%]',near(h1,b0.height+60)&&near(H(panes()),p0.height-60)&&
+        near(saved(),(b0.height+60)/inner*100,.3)&&near(parseFloat(dd.body.style.getPropertyValue('--tokens-split')),saved(),.06)&&/%$/.test(dd.body.style.getPropertyValue('--tokens-split'))&&near(R(band()).bottom,990)&&noPageScroll()&&!dd.body.classList.contains('row-dragging')&&!bar().classList.contains('dragging'));
+      bar().dispatchEvent(new w.PointerEvent('pointerdown',{pointerId:4,button:0,clientX:300,clientY:R(bar()).top+4,bubbles:true,cancelable:true}));
+      const dragging=dd.body.classList.contains('row-dragging')&&w.getComputedStyle(el('claude-sessions-frame')).pointerEvents==='none'&&w.getComputedStyle(el('tokens-frame')).pointerEvents==='none';
+      bar().dispatchEvent(new w.PointerEvent('pointerup',{pointerId:4,button:0,clientX:300,clientY:R(bar()).top+4,bubbles:true,cancelable:true}));
+      check('while the bar is held neither frame takes the pointer, and a press without a move changes nothing',dragging&&!dd.body.classList.contains('row-dragging')&&near(H(band()),h1,1));
+      drag(-2000);await sleep(20);
+      const top=H(band());
+      check('sensible bounds, upward: the band stops when the panes\' area is down to 450 px, and what is remembered is what is on screen ['+Math.round(top)+' px · '+saved()+'%]',near(H(panes()),450)&&top>b0.height+50&&
+        near(saved(),top/inner*100,.3)&&saved()<85&&near(R(band()).bottom,990)&&noPageScroll()&&panes().scrollHeight<=panes().clientHeight+1&&near(H(el('claude-sessions-frame')),450));
+      drag(50);await sleep(20);
+      check('from that stop the bar moves at once the other way: 50 px down is 50 px shorter',near(H(band()),top-50));
+      drag(2000);await sleep(20);
+      check('sensible bounds, downward: the band never goes under 120 px ['+Math.round(H(band()))+' px · '+saved()+'%]',near(H(band()),120)&&near(saved(),120/inner*100,.3)&&near(R(band()).bottom,990)&&noPageScroll());
+      press('ArrowUp');const up=H(band());press('ArrowDown');const down=H(band());press('End');const most=H(band());press('Home');
+      check('the bar works from the keyboard: Up taller, Down shorter, End and Home its bounds ['+[up,down,most,H(band())].map(Math.round).join(' · ')+']',near(up,120+inner*.02)&&near(down,120)&&near(most,top)&&near(H(band()),120)&&bar().getAttribute('aria-valuenow')==='10');
+      drag(-240);await sleep(20);
+      const kept=H(band()),keptSaved=dock.store.get('pane_tokens_split_v1');
+      // a reload keeps it on, at its height
+      await load();
+      check('after a reload the band is on again at the same height, its page loaded again, the button pressed ['+Math.round(H(band()))+' px]',visible(band())&&near(H(band()),kept)&&btn().getAttribute('aria-pressed')==='true'&&
+        dock.store.get('pane_tokens_split_v1')===keptSaved&&same(dock.srcs,['/tokens.html?embedded=1','/tokens.html?embedded=1'])&&near(R(band()).bottom,990)&&noPageScroll());
+      // OpenCode mode: the same band
+      w.fixture.api.setBackend('opencode');await sleep(40);
+      check('in OpenCode mode the band is docked at the bottom too, the header above, the page not scrolling ['+Math.round(H(band()))+' px]',visible(band())&&near(R(band()).bottom,990)&&H(band())>=120&&near(R(band()).width,1376)&&
+        R(dd.querySelector('header')).top>=0&&R(el('transcript')).bottom<R(band()).top&&noPageScroll()&&!visible(band().querySelector('.pane-title')));
+      w.fixture.api.setBackend('claude');await sleep(40);
+      // narrow: the stacked panes scroll in their own area, the band stays docked
+      frame.style.width='420px';await sleep(60);
+      check('in the narrow stacked layout the panes scroll inside their own area and the band stays docked under them',visible(band())&&near(R(band()).bottom,990)&&panes().scrollHeight>panes().clientHeight+100&&
+        dd.documentElement.scrollHeight<=1001&&dd.documentElement.scrollWidth<=421&&R(band()).width<=420);
+      frame.style.width='1400px';await sleep(60);
+      // off: the panes get the whole height back, and that is remembered too
+      btn().click();await sleep(40);
+      check('turned off, the band and its bar go and the panes have the full height back; its page stays loaded',!visible(band())&&!visible(bar())&&band().hidden&&btn().getAttribute('aria-pressed')==='false'&&near(R(panes()).bottom,990)&&
+        near(H(panes()),full.height,1)&&dock.store.get('pane_tokens_pane_v1')==='hidden'&&!dd.body.classList.contains('tokens-docked')&&w.getComputedStyle(el('claude-sessions-frame')).minHeight==='600px'&&dock.srcs.length===2&&noPageScroll());
+      btn().click();await sleep(30);const again=visible(band())&&near(H(band()),kept)&&dock.srcs.length===2&&dock.shown===3;btn().click();await sleep(30);
+      check('on again it is the same page at the same height, asked to read again, never loaded twice in one page',again&&!visible(band()));
+      await load();
+      check('off survives a reload: no band, and the Tokens page is not loaded until it is asked for',band().hidden&&btn().getAttribute('aria-pressed')==='false'&&dock.srcs.length===2&&near(R(panes()).bottom,990));
+      check('the desktop page ran without an error and asked for nothing live',w.fixture.errors.length===0&&dock.requests.every(u=>u.startsWith('/')));
+      frame.remove();
+    }
     // ================================================================ the way in
     await new Promise(r=>{const s=document.createElement('script');s.src='../static/tokens-open.js';s.onload=r;document.body.append(s);});
     const sheet=document.getElementById('tokens-sheet'),open=document.getElementById('open');
@@ -151,12 +292,19 @@
     check('Escape closes it',sheet.hidden&&open.getAttribute('aria-pressed')==='false');
     open.click();document.getElementById('close').click();check('Close closes it',sheet.hidden);
     const text=async path=>await (await fetch(path)).text(),desk=await text('../static/index.html'),phone=await text('../static/m.html'),page=await text('../static/tokens.html');
-    check('the desktop page carries the 📊 Tokens button, the sheet and its script',/id="tokens-open"[^>]*data-tokens-open/.test(desk)&&/id="tokens-sheet"/.test(desk)&&/src="tokens-open\.js"/.test(desk)&&/href="tokens-open\.css"/.test(desk));
-    check('/m carries the button in its Context view, the sheet and its script',/id="m-context"[\s\S]{0,700}data-tokens-open/.test(phone)&&/id="tokens-sheet"/.test(phone)&&/src="\/tokens-open\.js"/.test(phone));
+    check('the desktop page carries the 📊 Tokens button as a toggle of the docked band: a region with its bar, no dialog, sheet, Close or sheet script',
+      /<button id="tokens-open"[^>]*aria-pressed="false"[^>]*aria-controls="tokens-dock"/.test(desk)&&!/id="tokens-open"[^>]*aria-haspopup/.test(desk)&&
+      /<div id="tokens-divider" class="row-divider" role="separator"[^>]*aria-orientation="horizontal"[^>]*hidden>/.test(desk)&&/<section id="tokens-dock" role="region" aria-label="Tokens" hidden>/.test(desk)&&
+      /id="tokens-dock"[\s\S]{0,200}<iframe id="tokens-frame"/.test(desk)&&!/id="tokens-sheet"|data-tokens-close|data-tokens-open|<script src="tokens-open\.js"|href="tokens-open\.css"|aria-modal="true" aria-label="Tokens"/.test(desk)&&
+      desk.indexOf('id="tokens-dock"')>desk.indexOf('id="claude-viewer"')&&desk.indexOf('id="tokens-open"')>desk.indexOf('data-pane-toggle="view"')&&desk.indexOf('id="tokens-open"')<desk.indexOf('id="status"'));
+    check('/m carries the button in its Context view, the sheet as a dialog with Close, its stylesheet and its script, as before',/id="m-context"[\s\S]{0,700}data-tokens-open/.test(phone)&&
+      /<section id="tokens-sheet" role="dialog" aria-modal="true" aria-label="Tokens" hidden>/.test(phone)&&/data-tokens-close>Close</.test(phone)&&/src="\/tokens-open\.js"/.test(phone)&&/href="\/tokens-open\.css"/.test(phone)&&!/tokens-dock/.test(phone));
+    const sheetCss=await text('../static/tokens-open.css');
+    check('the sheet\'s stylesheet still lays it over the whole page',/#tokens-sheet \{ position: fixed; inset: 0;/.test(sheetCss)&&!/tokens-dock/.test(sheetCss));
     check('the page itself loads the core, the component and mounts it',/src="\/tokens-core\.js"/.test(page)&&/src="\/tokens\.js"/.test(page)&&/opcTokens\.mount/.test(page)&&/get\('view'\)/.test(page)&&/href="\/tokens\.css"/.test(page));
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>

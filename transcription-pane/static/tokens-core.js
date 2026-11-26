@@ -148,6 +148,34 @@ const opcTokensCore = (() => {
     return map;
   }
 
+  // ---- the pivot's column headers
+  // A name longer than CODE_LIMIT characters would make its column as wide as itself, and a heat map is read whole only when
+  // its columns are narrow. So a long name is shown as a short code read off its own words: the initials of what stands
+  // before the first colon ("Conversation view: a deep audit…" → CV, "claude-sonnet-5-5" → CS55), small lowercase words
+  // left out, one word alone as its first four letters, and a number added when two columns would read the same. The same
+  // columns always give the same codes. One entry per column, in order: {code (null: the name is shown whole), full (the
+  // name), title (the name and its detail: the hover text)}.
+  const CODE_LIMIT = 16, CODE_LENGTH = 5;
+  const SMALL_WORDS = new Set(['a', 'an', 'and', 'at', 'by', 'for', 'in', 'of', 'on', 'or', 'the', 'to', 'vs', 'with']);
+  function codeFor(label) {
+    const words = String(label).split(/:\s/)[0].match(/\p{L}+|\p{N}+/gu) || [], kept = words.filter(w => !SMALL_WORDS.has(w));
+    const parts = kept.length >= 2 ? kept : words;
+    if (parts.length === 1 && /^\p{L}/u.test(parts[0])) return parts[0].slice(0, 4).toUpperCase();
+    return parts.map(w => (/^\p{N}/u.test(w) ? w.slice(0, 2) : w[0].toUpperCase())).join('').slice(0, CODE_LENGTH) || '?';
+  }
+  function columnCodes(columns, limit = CODE_LIMIT) {
+    const name = c => String(c.label ?? ''), taken = new Set(columns.map(name).filter(text => text.length <= limit));
+    return columns.map(c => {
+      const full = name(c), title = full + (c.detail ? ' · ' + c.detail : '');
+      if (full.length <= limit) return {code: null, full, title};
+      const base = codeFor(full);
+      let code = base;
+      for (let n = 2; taken.has(code); n++) code = base + n;
+      taken.add(code);
+      return {code, full, title};
+    });
+  }
+
   // ---- axes
   function niceTicks(max, count = 4) {
     if (!(max > 0)) return [0];
@@ -253,7 +281,8 @@ const opcTokensCore = (() => {
 
   return {SCHEMA, BUCKETS, DIMENSIONS, LINE_DIMENSIONS, NEXT, PRESETS, PALETTE, TAG_COLORS, CLASS_COLORS, CLASSES, KIND_COLORS,
     familyName, fmtTokens, fmtInt, fmtUsd, fmtPoints, fmtShare, fmtDuration, fmtBucket, fmtClock, fmtZulu, ageText, resolvePreset,
-    buildRequest, compareWindow, rowValue, fmtMeasure, measureName, seriesValues, stack, colorOf, colorMap, niceTicks, timeTicks,
+    buildRequest, compareWindow, rowValue, fmtMeasure, measureName, seriesValues, stack, colorOf, colorMap, CODE_LIMIT, columnCodes,
+    niceTicks, timeTicks,
     selectionText, modeText, caption, honesty, csvTimeline, csvBreakdown, fileStem};
 })();
 globalThis.opcTokensCore = opcTokensCore;   // a top-level const is no property of the page: tokens.js finds it here

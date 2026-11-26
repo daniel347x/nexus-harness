@@ -55,6 +55,39 @@ test('special rows keep their own colours: what is missing never borrows a serie
   assert.deepEqual(byTag('several'),[C.TAG_COLORS.several]);assert.ok(byTag('value').every(c=>C.PALETTE.includes(c)));
 });
 
+test('a pivot column whose name is over 16 characters gets a short code read off its words; shorter names stay whole',()=>{
+  const col=(label,detail=null,tag='value')=>({key:label,label,detail,tag}),codes=labels=>C.columnCodes(labels.map(l=>col(l))).map(k=>k.code);
+  assert.equal(C.CODE_LIMIT,16);
+  // exactly 16 characters is shown whole; 17 is coded
+  assert.deepEqual(codes(['The full fixture','The quick fixture','helper','claude-fable-5-2']),[null,'TQF',null,null]);
+  // program titles: the initials of the name before the colon, small lowercase words left out, capped at five characters
+  assert.deepEqual(codes(['Conversation view: a deep audit and respecification, desktop and phone',
+    'Claude login expiry: year-long tokens, recovery, blazing warnings','Wispr Flow on the iPhone: dictate with the screen visible again',
+    "A/B replay: would 'code changes allowed anywhere' have stopped the live-resume hint?",'Relay-series instrument: the state table',
+    'Verdict deciders and findings auditors beyond Claude and GPT: a bake-off','Archiving: the daily timer back, pile-up alerts',
+    'Model A/B at the 11:42 cut: the study worker','Manager conversations','Forks and forklifts']),
+    ['CV','CLE','WFI','ABR','RSI','VDFAB','ARCH','MAB11','MC','FF']);
+  // models and session types: digits are kept, punctuation separates words
+  assert.deepEqual(codes(['deepseek-v4.1-flash','claude-sonnet-5-5','google/gemini-4-carbon','google/gemini-4-neon','EXPERIMENT_SUBJECT.trial','HELPER.Research and analysis']),
+    ['DV41F','CS55','GG4C','GG4N','EST','HRA']);
+  // two columns that would read the same are numbered in column order, and a code never repeats a name shown whole
+  assert.deepEqual(codes(['Claude · personal','ChatGPT · personal','Claude Manager conversation','Claude Manager conversation','Claude Manager conversation']),['CP','CP2','CMC','CMC2','CMC3']);
+  assert.deepEqual(codes(['CV','Conversation view: one','Conversation view: two']),[null,'CV2','CV3']);
+  assert.deepEqual(codes(['·····················','—————————————————————']),['?','?2']);
+  // the same columns always give the same codes, and nothing is mutated
+  const columns=[col('The quick fixture','[ap:QUICKA]'),col('Boom seats'),col('Ollama · account unknown',null,'missing')],before=JSON.stringify(columns);
+  assert.deepEqual(C.columnCodes(columns),C.columnCodes(columns));assert.equal(JSON.stringify(columns),before);
+  // every entry carries the whole name, and the hover text adds the detail
+  assert.deepEqual(C.columnCodes(columns),[{code:'TQF',full:'The quick fixture',title:'The quick fixture · [ap:QUICKA]'},
+    {code:null,full:'Boom seats',title:'Boom seats'},{code:'OAU',full:'Ollama · account unknown',title:'Ollama · account unknown'}]);
+  assert.deepEqual(C.columnCodes([col('a name of twenty chars')],30).map(k=>k.code),[null]);   // the limit is the caller's to move
+  // the fixture's own pivots: subscriptions stay whole, program names are coded
+  assert.deepEqual(C.columnCodes(A.pivot.pivot.columns).map(k=>k.code),A.pivot.pivot.columns.map(()=>null));
+  const named=C.columnCodes(A.pivotNames.pivot.columns);
+  assert.deepEqual(named.filter(k=>k.code).map(k=>[k.code,k.full]).sort(),[['MC','Manager conversations'],['TQF','The quick fixture']]);
+  assert.ok(named.some(k=>k.code===null&&k.full==='The full fixture'&&k.title==='The full fixture · [ap:FULLAA]'));
+});
+
 test('the caption and About say the window, mode, bucket, as-of and what the ledger cannot say',()=>{
   const caption=C.caption(A.all,{programs:'all',filters:{}});
   assert.equal(caption.length,3);assert.match(caption[0],/^Tokens · all programs$/);

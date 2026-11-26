@@ -3,7 +3,8 @@
 // 📊 Tokens: where every subscription's tokens go, from the usage ledger through POST /api/tokens (read-only).
 // One host-neutral component, as Boom is: a host hands it an element and, when it wants, a transport, a clock and a download
 // callback; it owns its own choices (kept in localStorage), its last good answers and its canvases, nothing else. The page
-// static/tokens.html mounts it; the desktop opens that page in a sheet (📊 Tokens) and /m from its Context view.
+// static/tokens.html mounts it; the desktop docks that page as a band under its panes (📊 Tokens; app.js tokensDock) and /m
+// opens it in a sheet from its Context view.
 // Every chart is drawn on a canvas from the answer's own numbers, and a snapshot's PNG is made from those very canvases, so
 // the picture is the numbers. What the data cannot say (unplaced, unknown, no row, program-wide, several, unpriced, "in
 // output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
@@ -47,7 +48,7 @@ const opcTokens = (() => {
   //   id=opc-pane@tokensMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download and storage. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline with its bucket's top contributors, the breakdown bars and sortable table, one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown, CSV, JSON). A late answer never replaces a newer one and a failed read keeps the last good answer with its own as-of. Returns {state, slots, load, set, drill, snapshot, files, element}.,
+  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download and storage. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline with its bucket's top contributors, the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). A late answer never replaces a newer one and a failed read keeps the last good answer with its own as-of. Returns {state, slots, load, set, drill, snapshot, picture, files, element}.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -281,7 +282,7 @@ const opcTokens = (() => {
         l.append(c, doc.createTextNode(' ' + label)); l.title = title; box.append(l);
       }
       const files = el('div', 'tk-group tk-files');
-      files.append(button('tk-chip', '⤓ PNG', () => snapshot(), 'The charts on screen, with the window, mode, bucket, selection and as-of written above them'),
+      files.append(button('tk-chip', '⤓ PNG', () => snapshot(), 'The charts on screen, with the window, mode, bucket, selection and as-of written above them; the pivot, when there is one, with its key'),
         button('tk-chip', '⤓ CSV', () => files_('timeline'), 'Bucket × series, in the chosen measure'),
         button('tk-chip', '⤓ table', () => files_('breakdown'), 'The breakdown table as CSV'),
         button('tk-chip', '⤓ JSON', () => files_('json'), 'The request and the whole answer'));
@@ -519,21 +520,84 @@ const opcTokens = (() => {
       table.append(sum); scroller.append(table); box.append(scroller);
       if (a.pivot) box.append(pivotTable(a));
     }
-    function pivotTable(a) {
-      const p = a.pivot, scroller = el('div', 'tk-scroll'), table = el('table', 'tk-table tk-pivot'), head = el('tr'), cell = new Map(p.cells.map(c => [c.row + '\u0000' + c.column, c]));
+    // The pivot's own numbers, made once for the table on screen and for the snapshot's picture of it: the rows in the
+    // breakdown's order, each cell's text and heat (its share of the largest cell), every column's header (a name over 16
+    // characters as a short code: tokens-core.js columnCodes) and the key those codes need.
+    function pivotModel(a) {
+      const p = a.pivot, cell = new Map(p.cells.map(c => [c.row + '\u0000' + c.column, c]));
       const value = c => (!c ? 0 : state.measure === 'trips' ? c.trips : state.measure === 'usd' ? (c.usd || 0) : state.noCache ? c.tokensNoCache : c.tokens), measure = state.measure === 'points' ? 'tokens' : state.measure;
-      const most = Math.max(1e-9, ...p.cells.map(value));
-      head.append(el('th', null, dimName(a.groupBy[0]) + ' × ' + dimName(p.dimension) + (state.measure === 'points' ? ' (tokens)' : '')));
-      for (const c of p.columns) { const th = el('th', c.tag !== 'value' ? 'tk-special' : null, c.label); th.title = c.detail || c.label; head.append(th); }
+      const most = Math.max(1e-9, ...p.cells.map(value)), codes = C.columnCodes(p.columns);
+      const columns = p.columns.map((c, i) => ({...codes[i], special: c.tag !== 'value'}));
+      return {columns, key: columns.filter(k => k.code),
+        title: 'Pivot · ' + dimName(a.groupBy[0]) + ' by ' + dimName(p.dimension) + (p.folded ? ' · ' + p.folded + ' more columns not shown' : ''),
+        corner: dimName(a.groupBy[0]) + ' × ' + dimName(p.dimension) + (state.measure === 'points' ? ' (tokens)' : ''),
+        rows: sortedRows(a).map(r => ({tag: r.tag, label: r.label + (r.tag !== 'value' && r.detail ? ' · ' + r.detail : ''),
+          cells: p.columns.map(c => { const v = value(cell.get(r.key + '\u0000' + c.key)); return {text: v ? C.fmtMeasure(v, measure) : '', heat: v ? 0.06 + 0.5 * v / most : 0}; })}))};
+    }
+    const heatColor = heat => 'rgba(90,169,255,' + heat.toFixed(3) + ')';
+    function pivotTable(a) {
+      const m = pivotModel(a), scroller = el('div', 'tk-scroll'), table = el('table', 'tk-table tk-pivot'), head = el('tr');
+      head.append(el('th', null, m.corner));
+      for (const k of m.columns) {
+        const th = el('th', k.special ? 'tk-special' : null, k.code ? null : k.full); th.title = k.title;   // hover: the whole name
+        if (k.code) { th.dataset.code = k.code; th.append(el('abbr', 'tk-code', k.code)); }
+        head.append(th);
+      }
       table.append(head);
-      for (const r of sortedRows(a)) {
-        const tr = el('tr', 'tk-tag-' + r.tag); tr.append(el('td', 'tk-name', r.label + (r.tag !== 'value' && r.detail ? ' · ' + r.detail : '')));
-        for (const c of p.columns) { const v = value(cell.get(r.key + '\u0000' + c.key)), td = el('td', 'tk-num', v ? C.fmtMeasure(v, measure) : ''); td.style.background = v ? 'rgba(90,169,255,' + (0.06 + 0.5 * v / most).toFixed(3) + ')' : ''; tr.append(td); }
+      for (const r of m.rows) {
+        const tr = el('tr', 'tk-tag-' + r.tag); tr.append(el('td', 'tk-name', r.label));
+        for (const c of r.cells) { const td = el('td', 'tk-num', c.text); td.style.background = c.heat ? heatColor(c.heat) : ''; tr.append(td); }
         table.append(tr);
       }
       scroller.append(table);
-      const wrap = el('div'); wrap.append(el('h2', 'tk-h', 'Pivot · ' + dimName(a.groupBy[0]) + ' by ' + dimName(p.dimension) + (p.folded ? ' · ' + p.folded + ' more columns not shown' : '')), scroller);
+      const wrap = el('div', 'tk-pivotwrap'); wrap.append(el('h2', 'tk-h', m.title));
+      if (m.key.length) {          // right above the table: every code with its whole name (cut to one line: the rest on hover, or a click)
+        const key = el('div', 'tk-key'); key.setAttribute('role', 'list'); key.setAttribute('aria-label', 'Key to the column codes');
+        key.append(el('span', 'tk-keyhead', 'Key · a column whose name is over ' + C.CODE_LIMIT + ' characters shows a code · hover a column, or click a line here, for the whole name'));
+        for (const k of m.key) {
+          const item = el('span', 'tk-keyitem' + (k.special ? ' tk-special' : '')); item.setAttribute('role', 'listitem'); item.dataset.code = k.code; item.title = k.title;
+          item.append(el('span', 'tk-code', k.code), el('span', 'tk-keytext', k.full)); item.addEventListener('click', () => item.classList.toggle('tk-open')); key.append(item);
+        }
+        wrap.append(key);
+      }
+      wrap.append(scroller);
       return wrap;
+    }
+    // The pivot in a snapshot's picture: its title, the key in full (a long name wraps, never cut) and the heat map with the
+    // same codes, texts and heat as the table on screen. Measured first (the sheet may have to be wider), drawn second.
+    function pivotPicture(m, measure, room) {
+      measure.font = FONT;
+      const w = text => measure.measureText(String(text)).width, rowH = 20, pad = 14;
+      const first = Math.min(360, Math.max(w(m.corner), ...m.rows.map(r => w(r.label))) + pad);
+      const widths = m.columns.map((k, i) => Math.max(40, w(k.code || k.full) + pad, ...m.rows.map(r => w(r.cells[i].text) + pad)));
+      const width = Math.max(room, first + widths.reduce((sum, x) => sum + x, 0)), codeW = Math.max(0, ...m.key.map(k => w(k.code))) + 10;
+      const lines = [];
+      for (const k of m.key) {
+        let line = '', firstLine = true;
+        for (const word of k.title.split(' ')) {
+          if (line && w(line + ' ' + word) > width - codeW) { lines.push({code: firstLine ? k.code : '', text: line}); firstLine = false; line = word; } else line = line ? line + ' ' + word : word;
+        }
+        lines.push({code: firstLine ? k.code : '', text: line});
+      }
+      const height = 20 + lines.length * 16 + (lines.length ? 6 : 0) + rowH * (m.rows.length + 1);
+      const draw = (ctx, x0, y0) => {
+        let y = y0 + 9;
+        ctx.font = 'bold 12px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillStyle = DIM; ctx.fillText(m.title, x0, y); y += 20;
+        for (const line of lines) { ctx.font = 'bold 12px system-ui, sans-serif'; ctx.fillStyle = INK; ctx.fillText(line.code, x0, y); ctx.font = FONT; ctx.fillStyle = DIM; ctx.fillText(line.text, x0 + codeW, y); y += 16; }
+        if (lines.length) y += 6;
+        ctx.font = FONT; ctx.fillStyle = DIM; ctx.fillText(clip(ctx, m.corner, first - 8), x0, y);
+        let x = x0 + first;
+        m.columns.forEach((k, i) => { ctx.textAlign = 'right'; ctx.fillStyle = k.special ? '#e9c9c4' : k.code ? INK : DIM; ctx.fillText(k.code || k.full, x + widths[i] - 6, y); x += widths[i]; });
+        for (const r of m.rows) {
+          y += rowH; x = x0 + first;
+          ctx.textAlign = 'left'; ctx.fillStyle = r.tag === 'value' ? INK : '#e9c9c4'; ctx.fillText(clip(ctx, r.label, first - 8), x0, y);
+          r.cells.forEach((c, i) => {
+            if (c.heat) { ctx.fillStyle = heatColor(c.heat); ctx.fillRect(x + 1, y - rowH / 2 + 1, widths[i] - 2, rowH - 2); }
+            ctx.textAlign = 'right'; ctx.fillStyle = INK; ctx.fillText(c.text, x + widths[i] - 6, y); x += widths[i];
+          });
+        }
+      };
+      return {width, height, draw, keyLines: lines.length};
     }
 
     // ---- one program's lines
@@ -668,16 +732,19 @@ const opcTokens = (() => {
       const text = kind === 'breakdown' ? C.csvBreakdown(a, state) : C.csvTimeline(a, state);
       return download(stem + (kind === 'breakdown' ? '_breakdown' : '_timeline') + '.csv', new win.Blob([text], {type: 'text/csv'}));
     }
-    // The PNG is the canvases on screen, copied as they are, under the caption every view carries.
-    function snapshot() {
-      const a = slots.main.answer; if (!a) return Promise.resolve(null);
+    // The picture a PNG is made of: the canvases on screen, copied as they are, under the caption every view carries; then
+    // the pivot, when there is one, with its key (pivotPicture). Drawn at once on a canvas of its own (sheet).
+    function picture() {
+      const a = slots.main.answer; if (!a) return null;
       const canvases = [...host.querySelectorAll('canvas.tk-canvas')].filter(c => c.width && c.offsetParent !== null);
-      const width = Math.max(640, ...canvases.map(c => c.clientWidth)) + 24, lines = [...C.caption(a, state), 'Measure: ' + C.measureName(state.measure, state.noCache, state.family) + ' · split by ' + dimName(state.dim)
+      const sheet = doc.createElement('canvas'), measure = sheet.getContext('2d'), model = a.pivot ? pivotModel(a) : null;
+      const pivot = model ? pivotPicture(model, measure, Math.max(640, ...canvases.map(c => c.clientWidth))) : null;
+      const width = Math.max(640, ...canvases.map(c => c.clientWidth), pivot ? pivot.width : 0) + 24, lines = [...C.caption(a, state), 'Measure: ' + C.measureName(state.measure, state.noCache, state.family) + ' · split by ' + dimName(state.dim)
         + ' · ' + C.fmtInt(a.totals.trips) + ' round trips · ' + C.fmtTokens(a.totals.tokens) + ' tokens (' + C.fmtTokens(a.totals.tokensNoCache) + ' without cache reads)'];
       const legend = a.series.map(s => [ui.colors.main.get(s.key), s.label + (s.tag !== 'value' && s.detail ? ' · ' + s.detail : '')]);
-      const sheet = doc.createElement('canvas'), measure = sheet.getContext('2d'); measure.font = FONT;
+      measure.font = FONT;
       const rowsOf = () => { let x = 12, rows = 1; for (const [, label] of legend) { const w = measure.measureText(label).width + 26; if (x + w > width - 12) { rows++; x = 12; } x += w; } return rows; };
-      const height = 14 + lines.length * 18 + rowsOf() * 18 + 8 + canvases.reduce((h, c) => h + c.clientHeight + 10, 0) + 8, ctx = prep(sheet, width, height);
+      const height = 14 + lines.length * 18 + rowsOf() * 18 + 8 + canvases.reduce((h, c) => h + c.clientHeight + 10, 0) + (pivot ? pivot.height + 10 : 0) + 8, ctx = prep(sheet, width, height);
       ctx.fillStyle = BG; ctx.fillRect(0, 0, width, height);
       let y = 16;
       lines.forEach((line, i) => { ctx.fillStyle = i ? DIM : INK; ctx.font = i ? FONT : 'bold 13px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillText(clip(ctx, line, width - 24), 12, y); y += 18; });
@@ -685,7 +752,13 @@ const opcTokens = (() => {
       for (const [color, label] of legend) { const w = ctx.measureText(label).width + 26; if (x + w > width - 12) { y += 18; x = 12; } ctx.fillStyle = color; ctx.fillRect(x, y - 5, 10, 10); ctx.fillStyle = INK; ctx.fillText(label, x + 14, y); x += w; }
       y += 18;
       for (const canvas of canvases) { ctx.drawImage(canvas, 12, y, canvas.clientWidth, canvas.clientHeight); y += canvas.clientHeight + 10; }
-      return new Promise(resolve => sheet.toBlob(blob => { if (blob) download(C.fileStem(a, state) + '.png', blob); resolve(blob ? {blob, width, height, canvases: canvases.length} : null); }, 'image/png'));
+      if (pivot) pivot.draw(ctx, 12, y);       // the pivot is a table on screen, so it is drawn here from the same model, its key with it
+      return {sheet, width, height, canvases: canvases.length, name: C.fileStem(a, state) + '.png',
+        pivot: pivot ? {columns: model.columns.length, rows: model.rows.length, codes: model.key.map(k => k.code), keyLines: pivot.keyLines, height: pivot.height} : null};
+    }
+    function snapshot() {
+      const made = picture(); if (!made) return Promise.resolve(null);
+      return new Promise(resolve => made.sheet.toBlob(blob => { if (blob) download(made.name, blob); resolve(blob ? {...made, blob} : null); }, 'image/png'));
     }
 
     function paint() {
@@ -699,7 +772,7 @@ const opcTokens = (() => {
     const onShow = () => { if (doc.visibilityState !== 'hidden' && slots.main.answer && !slots.main.pending && now() - slots.main.answer.asOf > STALE_SECONDS && clock() - slots.main.at > 60) load(); };
     doc.addEventListener('visibilitychange', onShow);
     paint();
-    const api = {state, slots, ui, load, set, setWindow, drill, snapshot, files: files_, paint, shown: onShow, element: host};
+    const api = {state, slots, ui, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, element: host};
     if (options.autoload !== false) load();
     return api;
   }
