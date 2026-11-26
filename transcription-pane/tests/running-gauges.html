@@ -19,6 +19,8 @@
     frame.srcdoc=html.replace(/<script\b[^>]*><\/script>/g,'').replace('<head>','<head><base href="'+base.href+'">').replace('<body>','<body class="claude-mode">');
     await new Promise(r=>{frame.onload=r;});
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    // The strip's existing removal hold uses a monotonic clock. Advance this fixture clock, not thirty real seconds.
+    let stripClock=0;Object.defineProperty(w.performance,'now',{value:()=>stripClock});
     w.addEventListener('error',e=>errors.push(e.message));w.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
     const FULL='[ap:FULLAA]',QUICK='[ap:QUICKA]';
     const item=(key,kind,name,ledger,extra={})=>({key,kind,name,title:name,handle:null,busy:1,waiting:0,lines:['its Programs facts'],sessions:[],opens:'it',ledger,started:T0-6*H,...extra});
@@ -87,10 +89,10 @@
     // ================================================================ the Running section keeps its layout
     const top=()=>rect(box).top,at=top(),section=rect(pane).height,share=section/rect(el('editor-main')).height;
     check('the section is still its share of the dictation column, with the bar under it ['+share.toFixed(3)+']',section>60&&shown(el('running-divider'))&&rect(el('running-divider')).top>=rect(pane).bottom-0.5);
-    state.snapshot={schemaVersion:1,source:'live',items:[]};strip.tick(true);await sleep(20);const none=top(),keyGone=!shown(key);
+    state.snapshot={schemaVersion:1,source:'live',items:[]};strip.tick(true);stripClock+=30000;strip.tick(true);await sleep(20);const none=top(),keyGone=!shown(key);
     state.snapshot={schemaVersion:1,source:'live',items:Array.from({length:40},(_,i)=>item('s:many'+i,'quick-worker','Running item '+i,{sessions:['job']}))};strip.tick(true);await sleep(20);
     const many=top(),scrolls=list.scrollHeight>list.clientHeight+10&&shown(key);
-    state.snapshot={schemaVersion:1,source:'live',items:ITEMS};strip.tick(true);await sleep(20);
+    state.snapshot={schemaVersion:1,source:'live',items:ITEMS};strip.tick(true);stripClock+=30000;strip.tick(true);await sleep(20);
     pane.style.maxWidth='230px';strip.tick(true);await sleep(20);
     const narrow=top(),fits=items_=>[...swatches.querySelectorAll('.rs-key-item')].filter(shown),seen=fits(),inside=rect(key).bottom<=rect(pane).bottom+0.5&&rect(list).bottom<=rect(pane).bottom+0.5;
     const fitted=shown(chip)&&chip.textContent==='+'+(8-seen.length)&&seen.length>=1&&seen.length<8&&Math.abs(rect(key).height-keyLine)<0.5&&swatches.scrollWidth<=swatches.clientWidth&&shown(select)&&rect(select).right<=rect(pane).right+0.5;

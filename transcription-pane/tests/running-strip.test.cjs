@@ -262,8 +262,8 @@ test('progressParts tells a percentage from a sentence by how the line starts; a
 });
 
 test('a program\'s progress sits at the right end of its line: a bar and the number for a percentage, the words for a sentence, no cell without progress', () => {
-  const at = Math.floor(Date.now() / 1000) - 2405;
-  const f = fixture({now: Date.now(), snapshot: live([program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · follow-up 3 (Leg 8): the App rows', at, by: 'Conductor -001'}}),
+  const now = 1800000000000, at = now / 1000 - 2405; // A minute boundary, so the next minute repaint has the next age.
+  const f = fixture({now, snapshot: live([program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · follow-up 3 (Leg 8): the App rows', at, by: 'Conductor -001'}}),
     program('p:QUIK01', 'quick', 'Quick one', {progress: {text: 'two lines: the parser ~60%', at, by: 'Conductor -002'}}), SNAP.items[2]])});
   const pct = cell(f.list.children[0]);
   assert.equal(pct.hidden, false);
