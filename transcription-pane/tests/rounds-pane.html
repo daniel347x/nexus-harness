@@ -439,6 +439,70 @@
      }catch(error){record('P3.28 a Rounds-list row menu receives a Copy text source that answers that row whole message',false,
        {failureKind:'fixture failure',reason:String(error.stack||error)});}
 
+     // T26c: the permitted late anchor read keeps older clipped rows from moving the reading position.
+     {
+       const name='P3.29 older clipped rounds arriving above the docked list keep the exact reading position';
+       const uuid='55555555-5555-4555-8555-555555555555',
+         session={...A,sessionRef:'p329-session',uuid,executionId:'cc-'+uuid,title:'Older rounds fixture',
+           scopes:[{scopeRef:'p329-main',label:'main'}]},
+         data=build('O','claude:'+session.executionId),native=inert.transport,requests=[];
+       data.R[1].reply.text=Array.from({length:9},(_,i)=>'Older short reply line '+i+'.').join('\n');
+       const styles=hd.createElement('style');
+       // Integer line boxes avoid a rounding tolerance; native anchoring cannot mask the painter's correction.
+       styles.textContent='#history-rounds-list{overflow-anchor:none}'+
+         '#history-rounds-list :is(.round-head,.round-wake,.round-meta){font-size:20px;line-height:24px}'+
+         '#history-rounds-list .round-text{font-size:20px;line-height:27px}';
+       let release,held=false,result={passed:false};
+       const gate=new Promise(resolve=>release=resolve);
+       inert.transport=async(url,init)=>{
+         const address=new URL(String(url),location.href),q=Object.fromEntries(address.searchParams);
+         if(address.pathname!=='/api/claude/events'||q.sessionRef!==session.sessionRef)return native(url,init);
+         inert.requests.push(String(url));requests.push({url:String(url),lean:!!q.lean,from:q.fromSeq});
+         if(q.lean&&q.fromSeq==='0'){held=true;await gate;}
+         const cursor=q.cursor||'',at=cursor?Number(cursor.split('-').at(-1)):q.fromSeq!==undefined?Number(q.fromSeq):data.E.length-100,
+           end=cursor.startsWith('p329-delta-')?data.E.length:Math.min(data.E.length,at+100),more=end<data.E.length;
+         return response(env('claude',{sessionRef:session.sessionRef,scopeRef:session.scopes[0].scopeRef,fileEpoch:'p329-epoch',leafRef:'leaf',
+           events:data.E.slice(at,end).map(event=>({...event,calls:q.lean?event.calls.map(call=>({id:call.id,block:call.block,name:call.name})):event.calls})),
+           status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'p329-forward-'+end:null,
+           deltaCursor:'p329-delta-'+end,branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})}));
+       };
+       try{
+         hd.head.append(styles);
+         if(button('rounds').getAttribute('aria-pressed')!=='true'){button('rounds').click();await frames();}
+         await api.browse(session);api.setFollow(false,{byScroll:true});
+         await until(()=>held&&!api.state.loading&&api.state.rows.size===100&&list.children.length>2,'P3.29 current window before the older outline');
+         const outline=[...api.state.outlines.values()].find(value=>value.epoch==='p329-epoch');
+         if(!outline?.reading||outline.end!==0||outline.view)throw Error('The held older outline must be the actual current owner');
+         panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));
+         const target=[...list.children].find(entry=>entry.whole?.uuid===data.R[55].reply.uuid);
+         if(!target)throw Error('The retained reading-position entry is not resident');
+         list.scrollTop+=target.getBoundingClientRect().top-list.getBoundingClientRect().top-18;await frames();
+         const view=list.getBoundingClientRect(),anchor=[...list.children].find(entry=>entry.getBoundingClientRect().bottom>view.top),
+           before={key:anchor?.dataset.key,offset:anchor?.getBoundingClientRect().top-view.top,top:list.scrollTop,
+             entries:[...list.children],posts:inert.posts.length,stars:inert.starPosts.length};
+         if(!anchor||list.scrollTop===0||api.state.roundsAim)throw Error('The docked list must have a touched, retained reading position');
+         release();await until(()=>!outline.reading&&list.children.length>before.entries.length,'P3.29 older rounds painted');await frames();
+         const afterView=list.getBoundingClientRect(),afterAnchor=[...list.children].find(entry=>entry.getBoundingClientRect().bottom>afterView.top),
+           offset=afterAnchor?.getBoundingClientRect().top-afterView.top,
+           older=[...list.children].find(entry=>entry.whole?.uuid===data.R[1].reply.uuid),
+           clip=older?.querySelector('.round-text')?.dataset.clip;
+         result={passed:panel.parentElement===he('rounds-pane')&&shown(panel)&&older&&clip==='split'&&
+           !before.entries.includes(older)&&before.entries.every(entry=>[...list.children].includes(entry))&&
+           afterAnchor===anchor&&offset===before.offset&&inert.posts.length===before.posts&&inert.starPosts.length===before.stars,
+           before:{key:before.key,offset:before.offset,top:before.top,entries:before.entries.length},
+           after:{key:afterAnchor?.dataset.key,offset,top:list.scrollTop,entries:list.children.length},
+           clippedOlderReply:older?.dataset.key,clip,shortReplyChars:data.R[1].reply.text.length,
+           integerLineBoxes:true,requests};
+       }catch(error){result={passed:false,failureKind:'fixture failure',reason:String(error.stack||error),requests};}
+       finally{
+         release();
+         try{if(api.state.session?.sessionRef===session.sessionRef)await api.browse(A);}
+         catch(error){result.passed=false;result.cleanupError=String(error.stack||error);}
+         inert.transport=native;styles.remove();
+       }
+       record(name,result.passed,result);
+     }
+
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
     check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}

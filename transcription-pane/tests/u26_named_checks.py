@@ -87,17 +87,40 @@ def select_checks(rows, args):
     return selected, missing
 
 
+def id_boundary(value):
+    """Translate one relay file and exact name into the existing runner boundary."""
+    file_name, separator, check = value.partition("::")
+    if not separator or not file_name or not check:
+        raise ValueError("A relay id must contain FILE::NAME.")
+    file = Path(file_name)
+    if file.parts[:2] == ("transcription-pane", "tests"):
+        file = REPO / file
+    else:
+        file = TESTS / file
+    relative = file.resolve().relative_to(TESTS)
+    if relative.name.endswith(".test.cjs"):
+        return str(relative), [], check
+    if relative == Path("conversation-harness-browser.js"):
+        return None, ["conversation-faults"], check
+    if relative.suffix == ".html":
+        return None, [relative.stem], check
+    raise ValueError("No existing runner boundary maps this file: " + file_name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     boundary = parser.add_mutually_exclusive_group(required=True)
     boundary.add_argument("--node", metavar="FILE")
     boundary.add_argument("--suite", action="append", default=[])
+    boundary.add_argument("--id", action="append", default=[], metavar="FILE::NAME")
     parser.add_argument("--check", action="append", default=[])
     parser.add_argument("--prefix", action="append", default=[])
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--all-except", action="append", default=[])
     args = parser.parse_args()
-    if not (args.check or args.prefix or args.all or args.all_except):
+    if args.id and (len(args.id) != 1 or args.check or args.prefix or args.all or args.all_except):
+        parser.error("--id must be given once per call and without another selector or boundary.")
+    if not (args.id or args.check or args.prefix or args.all or args.all_except):
         parser.error("Name at least one check selector.")
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     parent = scratch_root() / "named-checks"
@@ -107,6 +130,9 @@ def main():
     error = None
     command = []
     try:
+        if args.id:
+            args.node, args.suite, check = id_boundary(args.id[0])
+            args.check = [check]
         if args.node:
             file = (TESTS / args.node).resolve()
             file.relative_to(TESTS)
