@@ -6641,6 +6641,10 @@
       for(const key of tail){const row=mount(key);host.append(row.node);touched.push(row);}
       classify();if(phase==='rows')renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=tail.length;
+      // Read dots are row layout (U25 P2-C2): paint this patch's own rows from the current shared read index before the
+      // one geometry step, so restoreAnchor/stickToLatest and the samples see their final heads. controls() below still
+      // recounts and repaints every row; for these rows it changes nothing unless their read state itself changed.
+      for(const row of [...above,...touched])if(rowView(row.key)===row)paintRead(row);
       attachRows(above);attachRows(touched);  // write phase done: sentinels last before the one geometry step; trackRows then only reads
       if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor,navIntent);
       trackRows(above,false);
