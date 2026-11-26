@@ -12,7 +12,8 @@
   let w=null,d=null,diagnostics=null;
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
-    const read=async u=>(u==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(u,base))).text();
+    const read=async u=>(u==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(u,base))).text()+
+      (u==='conversation.js'||u==='sessions.css'?await fetch(new URL(u==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
     const reader=await read('conversation-reader.js');
     const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs,managerOrder,marksJs,shim]=await Promise.all([

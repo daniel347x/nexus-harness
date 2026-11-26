@@ -8,7 +8,8 @@
   const test=async(name,run)=>{try{await run();checks.push({name,passed:true});}catch(e){checks.push({name,passed:false,error:String(e.stack||e)});}};
   const until=async(fn)=>{for(let i=0;i<300;i++){if(fn())return;await sleep(5);}throw Error('fixture did not settle');};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const [desktop, phone, css, pcss, conversationReader, model, viewer, order, marksJs, shim]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js', 'marks.js', '../tests/marks-legacy-shim.js'].map(read));
     const js=model+'\n'+viewer;
     window.marksFixture={stars:{'program:MARK01':{pinned_at:1,mark:'keep'}},bookmarks:{},notes:{},calls:[],posts:[],errors:[]};

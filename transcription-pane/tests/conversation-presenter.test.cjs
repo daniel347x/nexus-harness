@@ -238,7 +238,8 @@ function actualFactory({tracker = 'current', rows = 0, limits = {}} = {}) {
   const ctx = {TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, Response,
     Date, performance, queueMicrotask, setTimeout: clock.setTimeout, clearTimeout() {}, setInterval() {}};
   vm.createContext(ctx);
-  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'seen-latest.js'])
+  if (fs.existsSync(path.join(root, 'conversation-presenter.js'))) ctx.document = dom.doc;
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
     vm.runInContext(source(name), ctx, {filename: name});
   const modelAPI = ctx.opcConversation, projection = ctx.opcConversationRow, seenAPI = ctx.opcSeenLatest;
   let model, realTracker, pulses = 0;
