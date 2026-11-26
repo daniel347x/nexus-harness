@@ -21,7 +21,7 @@
   const realClock=w=>({Date:w.Date,performance:w.performance,now:()=>w.Date.now(),setTimeout:w.setTimeout.bind(w),clearTimeout:w.clearTimeout.bind(w),
     setInterval:w.setInterval.bind(w),clearInterval:w.clearInterval.bind(w),requestAnimationFrame:w.requestAnimationFrame.bind(w),cancelAnimationFrame:w.cancelAnimationFrame.bind(w)});
 
-  async function loadActualPage(frame,name,{reader,storage,observe,host,tab,limits={}}) {
+  async function loadActualPage(frame,name,{reader,storage,observe,host,tab,limits={},onAsset}) {
     const parsed=new DOMParser().parseFromString(await asset(name),'text/html');
     const scripts=[...parsed.querySelectorAll('script')].map(s=>({src:s.getAttribute('src'),text:s.textContent}));
     for(const script of parsed.querySelectorAll('script'))script.remove();
@@ -50,11 +50,16 @@
     // Nothing navigates to a production route or substitutes another page.
     const sessions=d.getElementById('claude-sessions-frame');
     if(sessions){let requested='';Object.defineProperty(sessions,'src',{configurable:true,get:()=>requested,set:value=>{requested=String(value);}});}
+    // U26 mounts the actual Programs frame with inert IO, using the same lazy
+    // navigation witness as the editor's sessions frame.
+    const programs=onAsset&&d.getElementById('m-programs-frame');
+    if(programs){let requested='';Object.defineProperty(programs,'src',{configurable:true,get:()=>requested,set:value=>{requested=String(value);}});}
     for(const spec of scripts){
       const script=d.createElement('script');
       if(spec.src)script.textContent=await asset(spec.src);else script.textContent=spec.text;
       if(/(?:^|\/)(?:sessions|m)\.js$/.test(spec.src || ''))script.conversationDependencies={reader:transport,clock,limits,observe};
       d.body.append(script); // Exact asset bytes; no production source-string substitution.
+      if(spec.src)onAsset?.(w,spec.src);
     }
     return {w,d,clock,disconnect:local.disconnect};
   }
@@ -160,18 +165,21 @@
   //   kind=ast,
   //   comment=Mounts real editor/sessions or phone/Programs with fixture dependencies and direct-parent wiring; can capture the first native page before a later Following settle and waits for the exact validated destination generation before a scheduled Send.,
   // ]
-  async function mountConversationShell({device,id,reader,storage=H.makeStorage(),limits={},programs=false}) {
+  async function mountConversationShell({device,id,reader,storage=H.makeStorage(),limits={},programs=false,onAsset}) {
     const frame=document.createElement('iframe');frame.className='fixture-shell'+(device==='phone'?' fixture-phone':'');frame.title='Actual '+device+' fixture '+id;document.body.append(frame);
-    let api=null,editor=null,view=null,w,d;
+    let api=null,editor=null,view=null,programView=null,w,d;
     async function boot(){
     if(device==='desktop'){
       storage.setItem('pane_backend_v1','claude');
       editor=await loadActualPage(frame,'index.html',{reader,storage,host:'desktop-editor',tab:id});
       const child=editor.d.getElementById('claude-sessions-frame');
-      view=await loadActualPage(child,'sessions.html',{reader,storage,host:device,tab:id,limits,observe:value=>api=value});
+      view=await loadActualPage(child,'sessions.html',{reader,storage,host:device,tab:id,limits,observe:value=>api=value,onAsset});
     }else{
-      view=await loadActualPage(frame,'m.html',{reader,storage,host:device,tab:id,limits,observe:value=>api=value});
-      if(programs){const child=view.d.getElementById('m-programs-frame');await loadActualPage(child,'m-programs.html',{reader,storage,host:'phone-programs',tab:id});}
+      view=await loadActualPage(frame,'m.html',{reader,storage,host:device,tab:id,limits,observe:value=>api=value,onAsset});
+      if(programs){const child=view.d.getElementById('m-programs-frame');let programsApi;
+        programView=await loadActualPage(child,'m-programs.html',{reader,storage,host:'phone-programs',tab:id,onAsset,observe:value=>programsApi=value});
+        programView.api=programsApi;
+      }
     }
     await until(()=>api,'actual presenter facade');
     ({w,d}=view);
@@ -233,7 +241,7 @@
           rounds:{total:state.rounds?.total ?? null,items:state.rounds?.rounds?.length ?? null,
             entries:(state.rounds?.rounds || []).map(entry=>({id:entry.id,seq:entry.info?.seq,uuid:entry.info?.uuid,readKey:entry.info?.readKey,readTime:entry.info?.readTime,read:entry.read}))}};
       }
-    const adapter={id,device,frame,get w(){return w;},get d(){return d;},get api(){return api;},storage,reader,get clock(){return view.clock;},get editor(){return editor;},settle,snapshot:snapshotConversationShell,
+    const adapter={id,device,frame,get w(){return w;},get d(){return d;},get api(){return api;},storage,reader,get clock(){return view.clock;},get editor(){return editor;},get programView(){return programView;},settle,snapshot:snapshotConversationShell,
       async dispatch(action){
         const started=performance.now();
         if(action.type==='paneReset'){
@@ -317,7 +325,7 @@
           const store=w.opcItemStars;await store.saveNote(action.key,action.text);await sleep(10);
         }else throw Error('unmodelled actual presenter action: '+action.type);
         timings.push({actor:id,source:selected?.source,action:action.type,ms:performance.now()-started});
-      },dispose(){view.disconnect();editor?.disconnect();frame.remove();}
+      },dispose(){view.disconnect();editor?.disconnect();programView?.disconnect();frame.remove();}
     };
     return adapter;
   }
@@ -1215,8 +1223,8 @@
       window.conversationFixtureEvidence.phase='faults:lean400';
       for(const actor of actors)reader.plan({id:'lean400-'+actor.id,lane:'read',tab:actor.id,source:'opencode',lean:true,error:'fixture lean unsupported',status:400});
       await drive([{type:'open',source:'opencode'},{type:'rounds'}]);
-      await until(()=>actors.every(a=>a.snapshot().outline.some(o=>o.unsupported)),'actual lean-400 observation');
-      observations.push({probe:'MN9-lean400',snapshots:actors.map(a=>a.snapshot()),future_full_outline:false});
+      await until(()=>phone.snapshot().outline.some(o=>o.unsupported),'actual phone lean-400 observation');
+      observations.push({probe:'MN9-lean400',phase:'lean400:before-fallback',snapshots:actors.map(a=>a.snapshot()),legacyPhoneFallback:false});
       check('lean-400 remains explicit actual-builder baseline evidence, not a counterfeit complete outline',actors.every(a=>reader.requests.some(r=>r.rule==='lean400-'+a.id&&r.status===400)));
       await u24FaultCase('outline interruption keeps the last good reply and its read witness',[desktop,other],async report=>{
         const outline=failedOutlines[0].outline.find(o=>o.failed&&o.end>=100);
@@ -1225,7 +1233,7 @@
         const retried=observations.findLast(o=>o.probe==='MN9-outline-fail-retry')?.after[0].outline.find(o=>o.end>=outline?.end);
         report('supported pages after the failed continuation preserve its old key',retried?.rows.some(r=>r.rowId===reply.uuid&&r.readKey===reply.star.key)&&
           reader.requests.some(r=>r.tab===desktop.id&&r.source==='host-replay'&&r.query.lean==='1'&&r.query.fromSeq==='100'&&r.status===200));
-        const fallback=desktop.snapshot();
+        const fallback=phone.snapshot();
         report('a lean 400 does not publish a complete empty outline',fallback.outline.some(o=>o.unsupported&&!o.complete)&&fallback.rows.length>0);
       });
       for(const actor of actors)actor.dispose();
@@ -1294,7 +1302,7 @@
     try{await body(report,projection);}catch(error){report(String(error.stack || error),false,'unperformed');}
   }
   if(scenario==='faults'){
-    const sample=H.makeScaleFixture({source:'host-stored',rows:13});
+      const sample=H.makeScaleFixture({source:'host-stored',rows:13});
     const source=sample.source, original=sample.events.at(-1), noteKey=sample.events[1].star.key;
     const latest={...original,text:'Settled U24 reply',textBytes:H.bytes('Settled U24 reply'),partial:false,
       semanticKind:'assistant',prose:{availability:'stored',hasProse:true}};
@@ -1394,6 +1402,10 @@
           reply:replyPage(view,more,{eventUpdates:[settled],deltaCursor:deltaRef})});
         const reads=reader24.mutations.length,pending=api.page(api.state.next,'forward');
         await until(()=>[...reader24.pending.values()].some(p=>p.request.rule==='u24-next-page'),'U24 progressive page held');
+        const progressiveBefore=api.state.rows.size===4&&anchor.prose.textContent.includes('History words')&&
+          api.state.rows.get(expanded.recordRef)===anchor;
+        const disclosure=api.state.rows.get(initial[2].recordRef)?.thinking?.[0]?.node;
+        const wasOpen=disclosure?.open;
         report('first page is usable while the next response is still held',api.state.rows.size===4&&anchor.prose.textContent.includes('History words')&&
           api.state.rows.get(expanded.recordRef)===anchor);
         reader24.release('u24-next-page');await pending;
@@ -1401,6 +1413,11 @@
         report('next page extends contiguous coverage without moving the selected row',api.state.rows.size===8&&api.conversationSnapshot().coverage.hi===7&&
           anchor.deferred&&selection.toString().includes('History words')&&
           Math.abs(anchor.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-offset)<1);
+        checks.push({name:'P3.12 progressive pages preserve the reading place selection and disclosure',
+          passed:progressiveBefore&&api.conversationSnapshot().coverage.hi===7&&api.state.rows.get(expanded.recordRef)===anchor&&
+            selection.toString().includes('History words')&&Math.abs(anchor.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-offset)<1&&
+            (!disclosure||disclosure.open===wasOpen&&disclosure.isConnected)&&reader24.mutations.length===reads,
+          disclosureWitness:!!disclosure,openDisclosureWitness:wasOpen===true});
         if(projection)report('the first row adopts current model and source while the inserted page is visible',anchor.facts.model===settled.model&&
           anchor.facts.effort===settled.effort&&anchor.facts.prose.source===settled.text&&historical.node.isConnected);
         report('historical arrival is born seen without a read mutation',api.state.seen.isSeen(historical.node)&&reader24.mutations.length===reads);
@@ -1424,6 +1441,637 @@
       for(const actor of actors24)actor.dispose();
       for(const {request} of reader24.pending.values())reader24.release(request.id);
     }
+  }
+  if(scenario==='faults')await u26RoundsFaults();
+
+  async function u26RoundsFaults() {
+    const results=[],observed=new WeakMap();
+    function report(name,passed,detail,failureKind='behavioral red'){
+      const record={name,passed:!!passed,detail,...(passed?{}:{failureKind})};
+      results.push(record);checks.push(record);
+    }
+    async function arm(name,body){
+      try{await body();}catch(error){report(name,false,{reason:error.message},'unperformed');}
+    }
+    const gate=(name,win,detail)=>{
+      if(observed.get(win)?.loaded)return true;
+      report(name,false,{reason:'module absent: conversation-rounds.js',...detail},'interface absent');
+      return false;
+    };
+    function onAsset(win,src){
+      if(/(?:^|\/)conversation\.js$/.test(src)){
+        const modelAPI=win.opcConversation, watch={loaded:false,created:[],patches:[]};
+        if(typeof modelAPI?.createConversation!=='function')throw Error('Actual model export not loaded');
+        observed.set(win,watch);
+        win.opcConversation={...modelAPI,createConversation(...args){
+          const model=modelAPI.createConversation.apply(this,args);
+          model.subscribe(patch=>watch.patches.push({phase:patch.phase,coverage:{...patch.coverage},
+            prepend:patch.prepend?.length,append:patch.append?.length,remove:patch.remove?.length}));
+          return model;
+        }};
+      }
+      if(!/(?:^|\/)conversation-rounds\.js$/.test(src))return;
+      const slot=Object.getOwnPropertyNames(win).find(key=>{
+        const value=Object.getOwnPropertyDescriptor(win,key)?.value;
+        return typeof value?.createConversationRounds==='function'&&typeof value?.toRoundItem==='function';
+      });
+      if(!slot)throw Error('Rounds script loaded without the C6 exports');
+      const api=win[slot], watch=observed.get(win) || {created:[],patches:[]};
+      watch.loaded=true;observed.set(win,watch);
+      win[slot]={...api,createConversationRounds(...args){
+        const instance=api.createConversationRounds.apply(this,args);
+        watch.created.push({instance,model:args[0]?.model});return instance;
+      }};
+    }
+    async function mount(device,id,reader,extra={}){
+      return mountConversationShell({device,id,reader,onAsset,...extra});
+    }
+    const marksRoute='/api/marks/round-reads';
+    const panel=a=>a.d.getElementById('history-rounds');
+    const list=a=>a.d.getElementById('history-rounds-list');
+    const rows=a=>Array.from(a.d.querySelectorAll('#history-events > article'));
+    const entries=a=>Array.from(list(a).children);
+    const ledger=a=>a.api.state.rounds;
+    const openPanel=a=>{if(panel(a).hidden)a.d.getElementById('history-latest-badge').click();};
+    const frames=async a=>{for(let i=0;i<2;i++)await new Promise(resolve=>a.w.requestAnimationFrame(resolve));};
+    const pending=(r,id)=>[...r.pending.values()].some(p=>p.request.rule===id);
+    const response=(r,id)=>r.requests.find(q=>q.rule===id&&q.deliveredAt!==undefined);
+    const reads=(r,id)=>r.requests.filter(q=>q.tab===id&&q.lane==='read');
+    const marksWrites=r=>r.requests.filter(q=>q.path===marksRoute&&q.method==='POST');
+    const roundKeys=fixture=>fixture.events.filter(e=>e.kind==='assistant'&&e.star&&!e.partial).map(e=>e.star.key);
+    function moduleInstance(w,viewer){
+      const instances=observed.get(w)?.created || [];
+      if(!viewer)return instances.at(-1)?.instance;
+      const liveModel=viewer.api.conversationSnapshot().modelId;
+      return instances.findLast(({model})=>model?.snapshot().modelId===liveModel)?.instance;
+    }
+    function showCounts(view){
+      const {d,api}=view;
+      for(const key of [...api.state.sections.collapsed])d.querySelector(`[data-group="${key}"] > h3`)?.click();
+      api.detailFlush();
+    }
+    const badgeText=view=>view.d.querySelector('.session-item .unread-count, #sessions-pinned-fold .unread-count')?.textContent ?? '';
+    const sample=H.makeScaleFixture({source:'host-stored',rows:134});
+    sample.descriptor.realRole='manager';
+    sample.descriptor.turnFacts={lastAt:sample.events.at(-1).time};
+    const resolver=()=>H.makeReader({fixtures:[sample],origin:location.origin});
+    const label='P4.19 MN9 lean 400 falls back to ordinary coverage';
+    const failureFacts=r=>r.requests.filter(q=>q.rule?.startsWith('u26-')).map(q=>({rule:q.rule,host:q.host,path:q.path,status:q.status,
+      fromSeq:q.query.fromSeq,lean:q.query.lean,delivered:q.deliveredAt!==undefined}));
+    function fallbackPlan(r,tab,host,viewer=false){
+      const start=q=>q.query.fromSeq==='0'&&(!viewer||!!q.query.fileEpoch);
+      r.plan({id:'u26-lean-400',tab,host,lane:'read',source:sample.source,lean:true,match:start,status:400,error:'fixture lean unsupported'});
+      r.plan({id:'u26-hold-fallback',tab,host,lane:'read',source:sample.source,
+        match:q=>start(q)&&!q.query.lean,hold:true,...(viewer?{}:{short:4})});
+    }
+    const held400=async (r,id)=>until(()=>response(r,'u26-lean-400')?.status===400||false,id+' actual lean response');
+    function ordinaryReached(r,id,endPositions=[]){
+      const fault=response(r,'u26-lean-400'),trail=r.requests.slice(r.requests.indexOf(fault)+1)
+        .filter(q=>q.tab===id&&q.host===fault.host&&q.source===fault.source&&q.lane==='read'&&q.query.fromSeq!==undefined),
+        positions=new Set(endPositions);
+      for(const q of trail)for(const event of q.reply?.events || [])positions.add(event.seq);
+      return trail.some(q=>q.query.fromSeq==='0'&&!q.query.lean&&q.status===200)&&
+        trail.every(q=>!q.query.lean)&&sample.events.every(e=>positions.has(e.seq));
+    }
+
+    await arm(label+' · desktop',async()=>{
+      const r=resolver(),id='u26-desktop-fallback';
+      fallbackPlan(r,id,'desktop',true);
+      const a=await mount('desktop',id,r);
+      try{
+        await a.dispatch({type:'open',source:sample.source});openPanel(a);
+        await held400(r,'desktop');
+        const baseline={journal:failureFacts(r),resident:rows(a).length,rounds:entries(a).length};
+        if(!gate(label+' · desktop',a.w,baseline))return;
+        await until(()=>pending(r,'u26-hold-fallback'),'desktop first ordinary outline page held');
+        const held=entries(a), before=moduleInstance(a.w,a);
+        report(label+' · desktop before fallback',held.length>0&&before?.outline().state==='unsupported'&&before.total().complete===false,
+          {journal:failureFacts(r),keys:held.map(li=>li.dataset.key)});
+        r.release('u26-hold-fallback');
+        await until(()=>moduleInstance(a.w,a)?.total().complete,'desktop fallback complete');
+        const found=entries(a).filter(li=>li.querySelector('button.round-read')).map(li=>li.dataset.round);
+        report(label+' · desktop',ordinaryReached(r,id,a.snapshot().rows.map(e=>e.seq))&&
+          roundKeys(sample).every(key=>found.includes(key))&&held.every(li=>entries(a).includes(li))&&marksWrites(r).length===0,
+          {journal:failureFacts(r),found});
+        report('P4.2 desktop Rounds delegates without an independent feeder · actual consumer',
+          !!moduleInstance(a.w,a)&&moduleInstance(a.w,a).rounds().total===ledger(a).total);
+      }finally{if(pending(r,'u26-hold-fallback'))r.release('u26-hold-fallback');a.dispose();}
+    });
+
+    await arm(label+' · Programs',async()=>{
+      const r=resolver(),id='u26-programs-fallback';
+      fallbackPlan(r,id,'phone-programs');
+      for(let i=0;i<34;i++)r.plan({id:'u26-short-ordinary-'+i,tab:id,host:'phone-programs',lane:'read',source:sample.source,
+        match:q=>q.query.fromSeq!==undefined&&!q.query.lean,short:4});
+      const a=await mount('phone',id,r,{programs:true,storage:H.makeStorage({pane_sidebar_pinned_open:'true'})});
+      try{
+        a.d.getElementById('m-view-programs').click();
+        const view=a.programView;
+        await until(()=>view.api?.state.inventory?.length,'actual Programs inventory');
+        view.api.selectManagerFamily(view.api.state.inventory[0],view.api.state.inventory);
+        // Use the actual flat Manager view. A folded family bar is above the
+        // scroll viewport used to admit ordinary detail reads.
+        const filter=view.d.getElementById('sessions-role');
+        filter.value='manager';filter.dispatchEvent(new view.w.Event('change',{bubbles:true}));
+        showCounts(view);
+        await until(()=>view.d.querySelector('#sessions-list .session-open')?.getClientRects().length,'visible Manager row in Programs');
+        view.d.querySelector('#sessions-list .session-open').scrollIntoView({block:'nearest'});
+        view.api.detailFlush();
+        try{await held400(r,'Programs');}
+        catch(error){
+          const requests=r.requests.filter(q=>q.path===marksRoute||q.lane==='read');
+          report(label+' · Programs',false,{reason:error.message,requests:requests.slice(-10),
+            visible:!a.d.getElementById('m-programs').hidden,managers:view.d.querySelectorAll('.session-item').length,
+            pending:[...view.api.state.detailWanted.keys()],running:[...view.api.state.detailRunning],
+            outerPill:a.w.opcPillUnread?.(),shownFrame:!view.w.frameElement.closest('[hidden]'),
+            row:rect(view.d.querySelector('#sessions-list .session-open')),
+            scroller:rect(view.d.getElementById('sessions-scroll'))},'unperformed');
+          return;
+        }
+        if(!gate(label+' · Programs',view.w,{journal:failureFacts(r),badge:badgeText(view)})){
+          gate('P4.36 phone Programs does not replace a complete total with unproved Chat data',view.w);
+          gate('P4.3 both Programs shells use the same membership owner · phone Programs consumer',view.w);
+          return;
+        }
+        await until(()=>pending(r,'u26-hold-fallback'),'Programs first ordinary outline page held');
+        const before=moduleInstance(view.w)?.total();
+        report(label+' · Programs before fallback',before?.complete===false&&marksWrites(r).length===0,
+          {journal:failureFacts(r),badge:badgeText(view)});
+        r.release('u26-hold-fallback');
+        const want=String(roundKeys(sample).length);
+        await until(()=>badgeText(view)===want,'actual Programs complete badge');
+        report(label+' · Programs',ordinaryReached(r,id)&&marksWrites(r).length===0,
+          {journal:failureFacts(r),badge:badgeText(view)});
+        report('P4.3 both Programs shells use the same membership owner · phone Programs consumer',
+          moduleInstance(view.w)?.total().complete===true&&moduleInstance(view.w).total().unread===Number(want));
+        report('P4.22 short pages beyond the old Programs walk ceiling retain every round',
+          reads(r,id).filter(q=>q.rule?.startsWith('u26-short-ordinary-')&&q.status===200).length>25&&
+          ordinaryReached(r,id)&&badgeText(view)===want);
+        r.plan({id:'u26-phone-partial',tab:id,host:'phone',lane:'read',source:sample.source,lean:true,
+          status:503,error:'fixture Chat outline interrupted'});
+        await a.dispatch({type:'open',source:sample.source});
+        await a.dispatch({type:'rounds'});
+        await until(()=>response(r,'u26-phone-partial')?.status===503,'legacy partial Chat outcome');
+        const chat=await until(()=>a.w.opcPillUnread?.(),'legacy Chat publishes its existing pill payload');
+        a.d.getElementById('m-view-programs').click();
+        view.api.inventory();
+        await frames(a);
+        report('P4.36 phone Programs does not replace a complete total with unproved Chat data',
+          chat?.key===sample.sessionKey&&String(chat.total)!==want&&badgeText(view)===want,
+          {chat,programs:badgeText(view),complete:want});
+      }finally{if(pending(r,'u26-hold-fallback'))r.release('u26-hold-fallback');a.dispose();}
+    });
+
+    function domJournal(a){
+      const w=a.w,ops=[],undo=[];
+      let flushMutations=()=>{};
+      const identify=n=>{
+        if(n?.nodeType!==1)return null;
+        if(n.matches('.seen-end'))return {kind:'sentinel',id:nodeId(n.parentElement)};
+        const row=n.closest('#history-events > article');
+        if(row)return {kind:'row',id:nodeId(row)};
+        const li=n.closest('#history-rounds-list > li');
+        if(li)return {kind:'list',id:nodeId(li)};
+        return n.id==='history-viewport'||n.id==='history-rounds-list'?{kind:'host',id:n.id}:null;
+      };
+      function wrap(proto,prop,action){
+        const descriptor=Object.getOwnPropertyDescriptor(proto,prop);
+        if(!descriptor)return;
+        let next;
+        if(typeof descriptor.value==='function'){
+          next={...descriptor,value:function(...args){
+            if(action==='geometry')flushMutations();
+            const who=identify(this);
+            if(who)ops.push({...who,action,prop,sentinel:args.some(x=>x?.nodeType===1&&x.matches('.seen-end'))});
+            return Reflect.apply(descriptor.value,this,args);
+          }};
+        }else if(descriptor.get){
+          next={...descriptor,get:function(){
+            if(action==='geometry')flushMutations();
+            const who=identify(this);if(who)ops.push({...who,action,prop});
+            return Reflect.apply(descriptor.get,this,[]);
+          }};
+        }else return;
+        Object.defineProperty(proto,prop,next);
+        undo.push(()=>Object.defineProperty(proto,prop,descriptor));
+      }
+      for(const method of ['getBoundingClientRect','getClientRects','clientHeight','clientWidth','scrollHeight','scrollWidth'])
+        wrap(w.Element.prototype,method,'geometry');
+      for(const method of ['offsetHeight','offsetWidth','offsetTop','offsetLeft'])wrap(w.HTMLElement.prototype,method,'geometry');
+      for(const method of ['append','prepend','replaceChildren','insertBefore','remove','removeChild','setAttribute','removeAttribute','toggleAttribute']){
+        wrap(w.Element.prototype,method,'write');wrap(w.Node.prototype,method,'write');
+      }
+      for(const method of ['querySelector','querySelectorAll','getAttribute','children'])wrap(w.Element.prototype,method,'visit');
+      // Mutation records complement property coverage, including dataset/text writes.
+      const mutationObserver=new w.MutationObserver(records=>trackMutations(records));
+      const trackMutations=records=>{for(const r of records){const who=identify(r.target);if(who)ops.push({...who,action:'mutation',prop:r.attributeName || r.type});}};
+      flushMutations=()=>trackMutations(mutationObserver.takeRecords());
+      mutationObserver.observe(a.d.getElementById('history-events'),{subtree:true,attributes:true,childList:true});
+      mutationObserver.observe(list(a),{subtree:true,attributes:true,childList:true});
+      return {ops,finish(){trackMutations(mutationObserver.takeRecords());mutationObserver.disconnect();for(const restore of undo.reverse())restore();}};
+    }
+    const page=(view,events,extra={})=>({schemaVersion:1,backend:view.descriptor.backend,source:view.descriptor.source,
+      sessionRef:view.descriptor.sessionRef,scopeRef:view.descriptor.scopeRef,fileEpoch:view.epoch,role:view.descriptor.role,
+      executionId:view.descriptor.executionId,generation:view.descriptor.generation,targetRef:view.descriptor.targetRef,
+      status:'complete',change:'append',events,eventUpdates:[],summaryUpdates:[],branches:[],rowsAhead:false,hasMore:false,...extra});
+
+    await arm('P4.18 MN9 outline failure keeps progress and a successful retry clears it',async()=>{
+      const wide=H.makeScaleFixture({source:'host-stored',rows:244});
+      wide.descriptor.realRole='manager';wide.descriptor.turnFacts={lastAt:wide.events.at(-1).time};
+      const r=H.makeReader({fixtures:[wide],origin:location.origin}),id='u26-outline',a=await mount('desktop',id,r);
+      const view=r.datasets.get(wide.source),want=String(roundKeys(view).length),writes=marksWrites(r).length;
+      const names={
+        gap:'P4.17 outline coverage never jumps a missing position or joins a foreign projection',
+        fail:'P4.18 MN9 outline failure keeps progress and a successful retry clears it',
+        epoch:'P4.20 MN9 a held old-epoch outline does not complete the new epoch',
+        tail:'P4.21 MN9 a growing tail advances coverage without claiming a stale end',
+        total:'P4.23 partial desktop pill cannot overwrite a complete Programs total',
+        start:'P4.24 live Manager opens start outline and other views use list open',
+        identity:'P4.6 round coverage keys on stable conversation projection and scope',
+      };
+      const current=()=>moduleInstance(a.w,a);
+      const watched=q=>!!q.query.of&&q.method==='GET';
+      const outlineAt=(q,seq)=>q.query.fromSeq===String(seq)&&!!q.query.fileEpoch;
+      let afterComplete=0;
+      const active=()=>r.requests.slice(afterComplete).filter(q=>q.tab===id&&q.lane==='read'&&q.query.lean&&q.query.fileEpoch);
+      const open=async()=>{await a.dispatch({type:'open',source:wide.source});openPanel(a);await frames(a);};
+      const release=id=>{if(pending(r,id))r.release(id);};
+      try{
+        await until(()=>a.api.state.inventory?.length,'desktop Programs inventory');
+        showCounts(a);
+        await until(()=>badgeText(a)===want,'complete off-selection Programs baseline');
+        afterComplete=r.requests.length;
+        r.plan({id:'u26-held-marks',tab:id,path:marksRoute,match:watched,hold:true});
+        r.plan({id:'u26-fail-after-prefix',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,100),hold:true,
+          status:503,error:'fixture outline interrupted after a contiguous prefix'});
+        await a.dispatch({type:'open',source:wide.source});await frames(a);
+        try{await until(()=>pending(r,'u26-held-marks')||active().length>0,'live Manager open observation');}
+        finally{release('u26-held-marks');}
+        await until(()=>active().some(q=>q.query.fromSeq==='0'),'selected outline starts in background');
+        report(names.start,panel(a).hidden&&active().length>0,{unopened:panel(a).hidden,background:active().map(q=>q.url)});
+        openPanel(a);
+        await until(()=>pending(r,'u26-fail-after-prefix'),'second outline page held after real prefix');
+        const heldRows=entries(a), heldCount=badgeText(a);
+        release('u26-fail-after-prefix');
+        await until(()=>current()?.outline().state==='failed'||a.snapshot().outline.some(o=>o.failed),'actual failed outline');
+        const failed=current()?.outline() || a.snapshot().outline.find(o=>o.failed);
+        const failedTotal=current()?.total().complete ?? !!a.api.state.pillUnread;
+        const retainedOnError=heldRows.length>0&&heldRows.every(li=>entries(a).includes(li));
+        report(names.total,heldCount===want&&badgeText(a)===want&&!failedTotal,{want,heldCount,observed:badgeText(a),failedTotal});
+        if(!panel(a).hidden)a.d.getElementById('history-rounds-close').click();
+        openPanel(a);
+        await until(()=>active().some(q=>q.query.fromSeq==='100'&&q.status===200),'retry the missing extent');
+        await frames(a);
+        const after=current()?.outline() || a.snapshot().outline.find(o=>!o.reading);
+        report(names.fail,!failedTotal&&retainedOnError&&after&&!after.failed&&!after.error&&after.state!=='failed'&&
+          active().filter(q=>q.query.fromSeq==='0').length===1&&marksWrites(r).length===writes,
+          {failedState:failed?.state || failed?.failed,afterState:after?.state || after?.failed,requests:failureFacts(r)});
+
+        if(!observed.get(a.w)?.loaded){
+          for(const name of [names.gap,names.epoch,names.tail,names.identity])gate(name,a.w);
+          return;
+        }
+        await until(()=>current()?.total().complete,'current full outline before epoch and tail cases');
+        const key=HClone(current().total().key);
+        const oldEpoch=view.epoch;
+        r.renew(view.source,{generation:view.descriptor.generation+1});
+        view.descriptor.title='The same Manager renamed';
+        r.plan({id:'u26-gap',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,0),reply:page(view,
+          view.events.slice(0,32).filter(e=>e.seq!==3),{lean:true})});
+        await open();
+        await until(()=>response(r,'u26-gap'),'gapped outline delivered');
+        await frames(a);
+        const gapComplete=current().total().complete;
+        r.renew(view.source);
+        r.plan({id:'u26-foreign-outline',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,0),reply:page(view,
+          view.events.slice(0,32),{scopeRef:'fixture-foreign-scope',lean:true})});
+        await open();
+        await until(()=>response(r,'u26-foreign-outline'),'foreign outline delivered');
+        await frames(a);
+        report(names.gap,!gapComplete&&!current().total().complete&&marksWrites(r).length===writes,
+          {gapComplete,foreignComplete:current().total().complete});
+
+        r.renew(view.source);
+        r.plan({id:'u26-old-epoch',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,100),hold:true});
+        await open();
+        await until(()=>pending(r,'u26-old-epoch'),'old epoch continuation held');
+        r.renew(view.source);
+        r.plan({id:'u26-new-epoch-head',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,0),hold:true});
+        await open();
+        await until(()=>pending(r,'u26-new-epoch-head'),'current epoch head held');
+        release('u26-old-epoch');await frames(a);
+        const notCompletedFromOld=!current().total().complete;
+        release('u26-new-epoch-head');
+        await until(()=>current()?.total().complete,'current epoch complete');
+        report(names.epoch,notCompletedFromOld&&current().total().unread===roundKeys(view).length&&
+          view.epoch!==oldEpoch&&marksWrites(r).length===writes,{epoch:view.epoch,requests:failureFacts(r)});
+        report(names.identity,key!=null&&JSON.stringify(current().total().key)===JSON.stringify(key),
+          {before:key,after:current().total().key,scope:'same stable identity despite renewed bindings and title'});
+
+        const prior=current().total().unread,newRows=H.makeScaleFixture({source:wide.source,rows:wide.events.length+10}).events.slice(wide.events.length);
+        view.events.push(...newRows);
+        const next=a.api.state.delta;
+        r.plan({id:'u26-held-tail',tab:id,lane:'read',match:q=>q.query.cursor===next,hold:true});
+        const advancing=a.api.page(next,'delta');
+        await until(()=>pending(r,'u26-held-tail'),'growth held at actual tail');
+        const retained=entries(a),stillKnown=current().total().unread===prior;
+        release('u26-held-tail');await advancing;await frames(a);
+        report(names.tail,stillKnown&&current().total().complete&&current().total().unread===roundKeys(view).length&&
+          retained.every(li=>entries(a).includes(li))&&marksWrites(r).length===writes,
+          {before:prior,after:current().total(),expected:roundKeys(view).length});
+
+        // Same permanent item stamps in a different projection are not outline
+        // coverage from the live run. Keep the existing ordinary archive read.
+        const archived=H.makeScaleFixture({source:'history',rows:wide.events.length});
+        archived.sessionKey=view.sessionKey;
+        archived.descriptor.key=view.sessionKey;
+        archived.descriptor.archived.key=view.sessionKey;
+        archived.descriptor.uuid=view.descriptor.uuid;
+        archived.events=view.events.filter(e=>e.kind!=='result').map((e,seq)=>({...e,seq}));
+        r.datasets.set('history',archived);
+        await a.dispatch({type:'open',source:'history'});openPanel(a);
+        await until(()=>current()?.outline().state==='completeThrough','same identity archive outline complete');
+        report(names.identity+' · archive projection does not take the live coverage key',
+          JSON.stringify(current().total().key)!==JSON.stringify(key)&&
+          reads(r,id).some(q=>q.source==='history'&&!q.query.lean&&q.query.fromSeq==='0')&&marksWrites(r).length===writes,
+          {live:key,archive:current().total().key});
+      }finally{
+        for(const {request} of r.pending.values())r.release(request.id);
+        a.dispose();
+      }
+    });
+
+    await arm('P3.1 actual page registration does not alternate writes and geometry per row',async()=>{
+      const library=await H.makeLibraryFixture({count:10,fixture:sample,longNoteEvery:100});
+      const r=H.makeReader({fixtures:[sample],origin:location.origin,library}),a=await mount('desktop','u26-work',r);
+      try{
+        await a.dispatch({type:'open',source:sample.source});openPanel(a);
+        await until(()=>entries(a).length>0,'mounted actual Rounds entries');await frames(a);
+        const pre=domJournal(a);
+        try{a.api.controls();pre.ops.push({action:'controls returned'});await frames(a);}finally{pre.finish();}
+        const visited=pre.ops.filter(op=>op.kind==='row'||op.kind==='list');
+        report('P3.2 an unchanged pill pass visits and mutates no row or list entry',visited.length===0,
+          {operations:visited.slice(0,12),observed:visited.length,pureVisitWitness:false});
+        const head=a.d.getElementById('history-rounds-summary');
+        const pill=a.d.getElementById('history-latest-badge'),beforeHead=head.textContent,beforePill=pill.textContent;
+        const viewport=a.d.getElementById('history-viewport'),beforePlace=viewport.scrollTop;
+        list(a).scrollTop=list(a).scrollHeight;
+        list(a).dispatchEvent(new a.w.Event('scroll'));await frames(a);
+        report('P3.8 list head counts its own viewport independently of the pill',
+          list(a).scrollTop>0&&head.textContent!==beforeHead&&pill.textContent===beforePill&&viewport.scrollTop===beforePlace,
+          {beforeHead,afterHead:head.textContent,beforePill,afterPill:pill.textContent});
+        if(!panel(a).hidden)a.d.getElementById('history-rounds-close').click();
+        const retained=new Set(rows(a).map(nodeId)),before=a.api.conversationSnapshot().coverage;
+        const trace=domJournal(a);
+        try{await a.api.toFirst();trace.ops.push({action:'First returned'});await frames(a);}finally{trace.finish();}
+        const newKeys=new Set(rows(a).map(nodeId).filter(id=>!retained.has(id)));
+        const sentinels=trace.ops.map((op,i)=>({...op,i})).filter(op=>op.action==='write'&&op.sentinel&&newKeys.has(op.id));
+        const samples=trace.ops.map((op,i)=>({...op,i})).filter(op=>op.action==='geometry'&&newKeys.has(op.id));
+        const split=sentinels.at(-1)?.i ?? -1;
+        const flushes=sentinels.slice(0,-1).filter((op,i)=>trace.ops.slice(op.i+1,sentinels[i+1].i)
+          .some(read=>read.action==='geometry'&&(newKeys.has(read.id)||read.id==='history-viewport')));
+        // One bounded host flush is not the per-row chain. Count alternating
+        // write groups, including geometry on a row end or the scroller.
+        report('P3.1 actual page registration does not alternate writes and geometry per row',before.lo>0&&
+          a.api.conversationSnapshot().coverage.lo===0&&newKeys.size>1&&sentinels.length>1&&
+          flushes.length<2,
+          {changed:newKeys.size,markerWrites:sentinels,samples,geometryBetweenMarkerWrites:flushes.map(op=>op.id),
+            lastMarker:split,patches:observed.get(a.w)?.patches.slice(-8),frameOperations:trace.ops.slice(-12)});
+
+        await arm('P3.3 page insert replace and removal visit only the changed round seam · replacement',async()=>{
+          openPanel(a);await frames(a);
+          const view=r.datasets.get(sample.source),reply=view.events[11],before=entries(a),target=reply.star.key;
+          const eligible=new Set(before.filter(li=>li.dataset.round===target).map(nodeId)),delta=a.api.state.delta;
+          const replacement={...reply,text:'Exact replacement prose on the represented reply',textBytes:48};
+          replacement.textBytes=H.bytes(replacement.text);
+          r.plan({id:'u26-replace-seam',tab:a.id,lane:'read',match:q=>q.query.cursor===delta,
+            reply:page(view,[],{deltaCursor:delta,eventUpdates:[replacement]})});
+          const trace=domJournal(a);
+          try{await a.api.page(delta,'delta');await frames(a);}finally{trace.finish();}
+          const unchanged=trace.ops.filter(op=>op.kind==='list'&&op.action!=='geometry'&&!eligible.has(op.id));
+          const landed=entries(a).some(li=>li.dataset.round===target&&li.textContent.includes(replacement.text));
+          report('P3.3 page insert replace and removal visit only the changed round seam · replacement',
+            eligible.size>0&&landed&&unchanged.length===0&&before.every(li=>entries(a).includes(li)),
+            {target,affected:[...eligible],landed,received:!!response(r,'u26-replace-seam'),
+              unchangedOperations:unchanged.length,pureVisitWitness:false,example:unchanged.slice(0,8)});
+        });
+
+        await arm('P3.7 a note delta updates the one conversation badge without scanning unrelated rows',async()=>{
+          openPanel(a);await frames(a);
+          const store=a.w.opcItemStars,key=Object.keys(library.entries).find(item=>entries(a).some(li=>li.noteItem?.key===item));
+          if(!key)throw Error('fixture note has no listed carrier');
+          const before=entries(a),affected=new Set(before.filter(li=>li.noteItem?.key===key).map(nodeId));
+          const noteBadge=a.d.getElementById('history-notes-badge'),beforeBadge=noteBadge.textContent;
+          const noteCount=text=>[...text.matchAll(/[↑●↓](\d+)/g)].reduce((total,m)=>total+Number(m[1]),0);
+          const expectedCount=Object.values(library.entries).filter(e=>e.session===sample.sessionKey&&e.note).length;
+          const trace=domJournal(a),words='Exact changed Rounds note from the isolated Library';
+          try{await store.saveNote(key,words);await frames(a);}finally{trace.finish();}
+          const other=trace.ops.filter(op=>op.kind==='list'&&op.action!=='geometry'&&!affected.has(op.id));
+          const saved=r.mutations.filter(m=>m.kind==='item'&&m.key===key&&m.committed.note===words);
+          report('P3.7 a note delta updates the one conversation badge without scanning unrelated rows',
+            saved.length===1&&!noteBadge.hidden&&noteCount(beforeBadge)===expectedCount&&noteCount(noteBadge.textContent)===expectedCount&&
+            entries(a).some(li=>li.noteItem?.key===key&&li.textContent.includes(words))&&other.length===0,
+            {saved:saved.length,otherVisits:other.length,affected:[...affected],expectedCount,beforeBadge,afterBadge:noteBadge.textContent,pureVisitWitness:false});
+        });
+
+        await arm('P3.13 an interrupted page walk leaves the last readable run and round list',async()=>{
+          const view=r.datasets.get(sample.source),ranged=80,oldCursor=a.api.state.delta;
+          if(!panel(a).hidden)a.d.getElementById('history-rounds-close').click();
+          r.plan({id:'u26-short-open',tab:a.id,lane:'read',match:q=>!q.query.lean&&!q.query.cursor,
+            reply:page(view,view.events.slice(0,ranged),{hasMore:true,rowsAhead:true,nextCursor:'u26-owed-page',deltaCursor:oldCursor})});
+          await a.dispatch({type:'open',source:sample.source});openPanel(a);
+          const kept=rows(a),before=a.api.conversationSnapshot().coverage,keys=ledger(a)?.rounds.map(e=>e.info?.readKey);
+          const markCount=marksWrites(r).length;
+          r.plan({id:'u26-page-failure',tab:a.id,lane:'read',match:q=>q.query.cursor==='u26-owed-page',
+            status:503,error:'fixture ordinary page unavailable'});
+          await a.api.loadNewer();await frames(a);
+          report('P3.13 an interrupted page walk leaves the last readable run and round list',
+            response(r,'u26-page-failure')?.status===503&&kept.length>0&&kept.every((n,i)=>rows(a)[i]===n)&&
+            JSON.stringify(a.api.conversationSnapshot().coverage)===JSON.stringify(before)&&
+            JSON.stringify(ledger(a)?.rounds.map(e=>e.info?.readKey))===JSON.stringify(keys)&&marksWrites(r).length===markCount,
+            {before,after:a.api.conversationSnapshot().coverage,requests:failureFacts(r)});
+        });
+      }finally{a.dispose();}
+    });
+
+    await arm('P3.3 page insert replace and removal visit only the changed round seam · append and eviction',async()=>{
+      const data=H.makeScaleFixture({source:'host-stored',rows:130});
+      data.descriptor.realRole='manager';
+      const r=H.makeReader({fixtures:[data],origin:location.origin}),id='u26-seam';
+      // The injected model fixture bound makes a real remove patch reachable.
+      // The test neither prescribes a production limit nor asserts an eviction count.
+      const a=await mount('desktop',id,r,{limits:{maxResidentRows:80}});
+      try{
+        await a.dispatch({type:'open',source:data.source});
+        a.api.setFollow(false,{byScroll:true});
+        openPanel(a);await until(()=>entries(a).length>20,'populated list before the append');await frames(a);
+        list(a).dispatchEvent(new a.w.WheelEvent('wheel',{bubbles:true}));
+        const modelBefore=a.api.conversationSnapshot();
+        const old={lo:modelBefore.coverage.lo,hi:modelBefore.coverage.hi,count:modelBefore.order.length};
+        const stableKeys=new Set(data.events.filter(e=>e.seq>=old.lo+20&&e.seq<=old.hi-20).map(e=>e.star?.key).filter(Boolean));
+        const peers=entries(a).filter(li=>stableKeys.has(li.dataset.round));
+        const peerIds=new Set(peers.map(nodeId)),watch=observed.get(a.w),beforePatch=watch.patches.length;
+        const view=r.datasets.get(data.source),next=a.api.state.delta;
+        const added=H.makeScaleFixture({source:data.source,rows:data.events.length+10}).events.slice(data.events.length);
+        view.events.push(...added);
+        const beforeWrites=marksWrites(r).length,trace=domJournal(a);
+        try{await a.api.page(next,'delta');await frames(a);}finally{trace.finish();}
+        const hit=trace.ops.filter(op=>op.kind==='list'&&op.action!=='geometry'&&peerIds.has(op.id));
+        const patches=watch.patches.slice(beforePatch),after=a.api.conversationSnapshot().coverage;
+        const reached=patches.some(p=>p.phase==='rows'&&p.append>0&&p.remove>0);
+        report('P3.3 page insert replace and removal visit only the changed round seam · append and eviction',
+          reached&&peers.length>0&&peers.every(li=>entries(a).includes(li))&&after.hi>old.hi&&
+          hit.length===0&&marksWrites(r).length===beforeWrites,
+          {old,after,patches,peerEntries:peers.length,peerOperations:hit.length,example:hit.slice(0,8),pureVisitWitness:false},
+          reached&&peers.length?'behavioral red':'unperformed');
+      }finally{a.dispose();}
+    });
+
+    await arm('P4.15 MN9 History names its wake without a receipt or live read · actual archive',async()=>{
+      const hist=H.makeScaleFixture({source:'history',rows:120});
+      const wake=hist.events[0],reply=hist.events[1];
+      hist.descriptor.realRole='manager';
+      Object.assign(wake,{kind:'task',text:'<task-notification><summary>Background command &quot;archive check&quot; completed</summary></task-notification>'});
+      delete wake.star;
+      // History has no live receipts or a live route for this archived projection.
+      hist.events.forEach(e=>{if(e.kind==='result'){e.kind='system';delete e.receipt;}});
+      const r=H.makeReader({fixtures:[hist],origin:location.origin}),a=await mount('desktop','u26-archive',r);
+      try{
+        await a.dispatch({type:'open',source:hist.source});
+        const before=reads(r,a.id).length;openPanel(a);
+        await until(()=>entries(a).some(li=>li.dataset.round===reply.star.key),'receipt-less History reply in the real list');
+        const rendered=entries(a).find(li=>li.dataset.round===reply.star.key);
+        const outline=reads(r,a.id).slice(before);
+        report('P4.15 MN9 History names its wake without a receipt or live read · actual archive',
+          rendered.textContent.includes('archive check')&&!ledger(a)?.live&&outline.length>0&&outline.every(q=>q.path==='/api/history/events'&&!q.query.lean)&&
+          r.requests.every(q=>q.method!=='POST'&&q.path!=='/api/claude/state'),
+          {key:reply.star.key,reads:outline.map(q=>q.url)});
+        report('P4.24 live Manager opens start outline and other views use list open · ordinary archive',
+          reads(r,a.id).slice(0,before).every(q=>q.query.fromSeq!=='0')&&
+          outline.some(q=>q.path==='/api/history/events'&&q.query.fromSeq==='0'&&!q.query.lean));
+      }finally{a.dispose();}
+    });
+
+    await arm('P4.16 MN9 limit rows retain boundary identity and represented key · actual viewer',async()=>{
+      const data=H.makeScaleFixture({source:'host-stored',rows:13});
+      data.descriptor.realRole='manager';
+      const held=data.events[11],notice=data.events[8];
+      // The response-limit substitution from conversation_rows.limit_row leaves
+      // the existing native stamp and byte witness. The Python test exercises
+      // that producer, not the inert transport in this browser arm.
+      Object.assign(held,{status:'response-limit',text:null,semanticKind:'assistant',
+        prose:{availability:'unavailable',hasProse:true},bodyBytes:9000000,limitBytes:8388608});
+      Object.assign(notice,{semanticKind:'system',prose:{availability:'stored',hasProse:false}});
+      const r=H.makeReader({fixtures:[data],origin:location.origin}),a=await mount('desktop','u26-limit',r);
+      try{
+        await a.dispatch({type:'open',source:data.source});
+        await a.dispatch({type:'markRefresh'});
+        openPanel(a);await frames(a);
+        const record=a.api.conversationSnapshot().rowsById.get(held.recordRef) || a.api.state.rows.get(held.recordRef);
+        const represented=ledger(a)?.rounds.find(e=>e.info?.readKey===held.star.key);
+        const delivered=reads(r,a.id).some(q=>q.reply?.events?.some(e=>e.seq===held.seq&&e.status==='response-limit'));
+        report('P4.16 MN9 limit rows retain boundary identity and represented key · actual viewer',
+          delivered&&record?.seq===held.seq&&represented?.info?.seq===held.seq&&
+          entries(a).some(li=>li.querySelector('button.round-read')?.readKey===held.star.key)&&marksWrites(r).length===0,
+          {delivered,resident:record?.seq,represented:represented?.info?.seq,expected:held.seq,key:held.star.key});
+      }finally{a.dispose();}
+    });
+
+    await arm('P4.32 MN9 two viewers converge on the same explicit marked round',async()=>{
+      const data=H.makeScaleFixture({source:'host-stored',rows:13});data.descriptor.realRole='manager';
+      const library=await H.makeLibraryFixture({count:8,fixture:data});
+      const r=H.makeReader({fixtures:[data],origin:location.origin,library}),
+        storage=H.makeStorage({refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'});
+      const a=await mount('desktop','u26-tab-A',r,{storage}),b=await mount('desktop','u26-tab-B',r,{storage});
+      const key=data.events[1].star.key,noteKey=Object.keys(library.entries).find(k=>k!==key&&library.entries[k].role==='assistant');
+      r.marks.set('round-reads:'+data.sessionKey,{entries:{[key]:{read:false,at:1}},revision:1});
+      const dot=actor=>entries(actor).map(li=>li.querySelector('button.round-read')).find(button=>button?.readKey===key);
+      try{
+        await Promise.all([a,b].map(actor=>actor.dispatch({type:'open',source:data.source})));
+        for(const actor of [a,b]){
+          await actor.dispatch({type:'markRefresh'});openPanel(actor);await frames(actor);
+        }
+        if(dot(a)?.textContent!=='●'||dot(b)?.textContent!=='●'){
+          report('P4.32 MN9 two viewers converge on the same explicit marked round',false,
+            {reason:'initial captured dot not rendered',viewers:[a,b].map(actor=>({id:actor.id,hidden:panel(actor).hidden,
+              entries:entries(actor).length,markStatus:actor.w.opcMarks.kind('round-reads').status(),ledger:ledger(actor)?.rounds.map(e=>[e.info.readKey,e.read])}))},'unperformed');
+          return;
+        }
+        dot(a).click();
+        await until(()=>marksWrites(r).some(q=>q.status===200),'one explicit dot publication');
+        await b.dispatch({type:'markRefresh'});
+        const posts=marksWrites(r);
+        report('P4.32 MN9 two viewers converge on the same explicit marked round',
+          posts.length===1&&posts[0].tab===a.id&&posts[0].body.session===data.sessionKey&&
+          JSON.stringify(posts[0].body.set)===JSON.stringify({[key]:true})&&
+          dot(a)?.textContent==='○'&&dot(b)?.textContent==='○');
+
+        await arm('P4.33 MN9 background RA&S repaints the exact retained note without altering marks',async()=>{
+          await a.dispatch({type:'noteOpen',key:noteKey,text:'A fixture note while the other tab is reading'});
+          r.plan({id:'u26-ras',tab:a.id,path:'/__fixture__/refine',hold:true});
+          await a.dispatch({type:'noteRAS'});
+          await until(()=>pending(r,'u26-ras'),'background fixture Refine held');
+          const kept=entries(b),before=marksWrites(r).length,beforeNote=b.w.opcItemStars.noteOf(noteKey);
+          r.release('u26-ras');
+          await until(()=>r.mutations.some(m=>m.kind==='item'&&m.key===noteKey&&m.committed.note!==beforeNote),'one exact background note save');
+          await b.w.opcItemStars.refresh();await frames(b);
+          const changed=r.mutations.filter(m=>m.kind==='item');
+          report('P4.33 MN9 background RA&S repaints the exact retained note without altering marks',
+            kept.length>0&&kept.every((node,i)=>entries(b)[i]===node)&&changed.length===1&&
+            changed[0].key===noteKey&&b.w.opcItemStars.noteOf(noteKey)===changed[0].committed.note&&
+            entries(b).some(li=>li.noteItem?.key===noteKey&&li.textContent.includes(changed[0].committed.note))&&
+            marksWrites(r).length===before&&dot(b)?.textContent==='○');
+        });
+        await arm('P4.34 MN9 pane restart preserves stamped reads and does not certify an old outline',async()=>{
+          const before=marksWrites(r).length,oldFrame=a.w;
+          r.restart(data.source);await a.dispatch({type:'paneReset'});openPanel(a);
+          await until(()=>dot(a)?.textContent==='○','committed read on actual remount');
+          report('P4.34 MN9 pane restart preserves stamped reads and does not certify an old outline · retained stamp',
+            a.w!==oldFrame&&marksWrites(r).length===before&&ledger(a)?.rounds.some(e=>e.info?.readKey===key&&e.read===true),
+            {certificateFromStaleRequest:'not exercised in this remount control'});
+          const name='P4.34 MN9 pane restart preserves stamped reads and does not certify an old outline · held old response';
+          if(!gate(name,a.w))return;
+          const view=r.datasets.get(data.source);
+          view.events=H.makeScaleFixture({source:data.source,rows:134}).events;
+          r.renew(data.source);
+          const oldEpoch=view.epoch,old='u26-before-restart',fresh='u26-after-restart';
+          const beginning=q=>q.query.fromSeq==='0'&&!!q.query.fileEpoch;
+          r.plan({id:old,tab:a.id,lane:'read',lean:true,match:beginning,hold:true});
+          await a.dispatch({type:'open',source:data.source});openPanel(a);
+          await until(()=>pending(r,old),'old outline page held before restart');
+          r.restart(data.source);r.renew(data.source);
+          r.plan({id:fresh,tab:a.id,lane:'read',lean:true,match:beginning,hold:true});
+          await a.dispatch({type:'paneReset'});openPanel(a);
+          await until(()=>pending(r,fresh),'new outline page held after restart');
+          const now=()=>moduleInstance(a.w,a);
+          const oldStillPending=pending(r,old);
+          if(oldStillPending)r.release(old);
+          await frames(a);
+          const stayedPartial=now()?.total().complete===false;
+          r.release(fresh);
+          await until(()=>now()?.total().complete&&dot(a)?.textContent==='○','current outline and retained stamped read');
+          report(name,stayedPartial&&a.api.conversationSnapshot().epoch!==oldEpoch&&marksWrites(r).length===before,
+            {oldStillPending,stayedPartial,oldEpoch,currentEpoch:a.api.conversationSnapshot().epoch,journal:failureFacts(r)});
+        });
+        await arm('P4.31 only recorded Manager conversations get round read state · unknown role',async()=>{
+          const view=r.datasets.get(data.source),before=r.requests.length,marks=marksWrites(r).length;
+          view.descriptor.role='unknown';view.descriptor.displayRole='unknown';delete view.descriptor.realRole;
+          await b.dispatch({type:'open',source:data.source});openPanel(b);await frames(b);
+          const asks=r.requests.slice(before).filter(q=>q.tab===b.id&&q.path===marksRoute&&q.query.of);
+          report('P4.31 only recorded Manager conversations get round read state · unknown role',
+            b.api.state.session?.role==='unknown'&&entries(b).length>0&&!dot(b)&&
+            !list(b).querySelector('button.round-read')&&!!list(b).querySelector('.round-star')&&
+            ledger(b)?.total===0&&asks.length===0&&marksWrites(r).length===marks,
+            {title:view.descriptor.title,role:b.api.state.session?.role,watchedReads:asks.length});
+        });
+      }finally{
+        for(const {request} of r.pending.values())r.release(request.id);
+        a.dispose();b.dispose();
+      }
+    });
+
+    const evidence=window.conversationFixtureEvidence || {};
+    window.conversationFixtureEvidence={...evidence,u26Rounds:results};
   }
   const evidence=window.conversationFixtureEvidence,failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks,...evidence},null,2);

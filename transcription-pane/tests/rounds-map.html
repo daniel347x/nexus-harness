@@ -120,7 +120,16 @@
     filter.click();close.click();delete w.opcItemStars;await sleep(30);
   };
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    let roundsModule;
+    const base=new URL('../static/',location.href),read=async name=>{
+      const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
+      const bytes=await (await fetch(new URL(name,base))).text();
+      if(name!=='conversation.js')return row+bytes;
+      const response=await fetch(new URL('conversation-rounds.js',base));
+      if(response.status===404){roundsModule='absent';return row+bytes;}
+      if(!response.ok)throw Error('Rounds loader response: '+response.status);
+      roundsModule='loaded';return row+bytes+'\n'+await response.text();
+    };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)
     const [html, css, glare, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks]=await Promise.all(['m.html', 'm.css', 'glare.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js'].map(read));
@@ -891,13 +900,34 @@
     check('desktop ⤓: clicking a round older than the window bridges to its exact row and keeps the tail',dpanel.hidden&&!!drow('D02 answer')&&
       drow('D02 answer').classList.contains('reveal-flash')&&drow('D30 answer')===keptD30&&
       dapi.state.rows.get(dapi.state.order[0]).seq<=d02.seq);
-    await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s3'));
-    await until(()=>dapi.state.session?.sessionRef==='s3'&&!dapi.state.loading&&drow('D30 answer'),'desktop old-server open');await sleep(80);
-    const dstatus=de('history-status').textContent;
-    badge.click();await until(()=>dleanReads('s3').length===1,'desktop lean read');await sleep(120);
-    check('desktop ⤓ old server: lean answered 400 quietly: the loaded rounds listed as before, no error shown ['+ditems().split(',').slice(0,2).join()+']',
-      !dpanel.hidden&&dreplies().length===drounds().rounds.length&&dreplies().length<30&&!/D01/.test(ditems())&&de('history-status').textContent===dstatus&&
-      !/schema|400|unavailable/i.test(de('history-rounds-summary').textContent));
+    const originalFetch=dw.fetch;
+    let releaseFallback,fallbackAsked=false;
+    const fallbackGate=new Promise(resolve=>releaseFallback=resolve);
+    dw.fetch=async (url,...args)=>{
+      const address=new URL(String(url),location.href),q=address.searchParams;
+      if(address.pathname==='/api/claude/events'&&q.get('sessionRef')==='s3'&&!q.has('lean')&&q.get('fromSeq')==='0'){
+        fallbackAsked=true;await fallbackGate;
+      }
+      return originalFetch.call(dw,url,...args);
+    };
+    try{
+      await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s3'));
+      await until(()=>dapi.state.session?.sessionRef==='s3'&&!dapi.state.loading&&drow('D30 answer'),'desktop old-server open');await sleep(80);
+      const dstatus=de('history-status').textContent;
+      badge.click();await until(()=>dleanReads('s3').length===1,'desktop lean read');
+      if(roundsModule==='loaded')await until(()=>fallbackAsked,'desktop ordinary fallback held');
+      check('desktop ⤓ old server, before fallback: lean 400 answered quietly, loaded rounds listed, no error',
+        !dpanel.hidden&&dreplies().length===drounds().rounds.length&&dreplies().length<30&&!/D01/.test(ditems())&&de('history-status').textContent===dstatus&&
+        !/schema|400|unavailable/i.test(de('history-rounds-summary').textContent));
+      releaseFallback();
+      if(roundsModule==='absent')record('P4.19 desktop ⤓ old server, after fallback · module absent: conversation-rounds.js',false);
+      else{
+        await until(()=>dreplies().length===30&&/D01/.test(ditems()),'desktop ordinary outline complete');
+        check('P4.19 desktop ⤓ old server, after fallback: full ordinary outline',
+          fallbackAsked&&dreplies().length===drounds().rounds.length&&dleanReads('s3').length===1&&
+          !/schema|400|unavailable/i.test(de('history-rounds-summary').textContent));
+      }
+    }finally{releaseFallback();dw.fetch=originalFetch;}
     de('history-rounds-close').click();await sleep(40);badge.click();await sleep(80);de('history-rounds-close').click();await sleep(40);
     check('desktop ⤓ old server: not asked again ('+dleanReads('s3').length+')',dleanReads('s3').length===1);
     // A pane server with lean pages but no textEnd yet (before its restart): a cut text's end is unknown, so its row shows

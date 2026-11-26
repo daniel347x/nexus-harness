@@ -68,7 +68,15 @@
   const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
     const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.M2=null;F.EM2=[];F.requests=[];F.errors=[];F.replies=[];F.subs=[];F.gold=null;return C;};
   try {
-    const base=new URL('../static/',location.href),read=async name=>{const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';const r=await fetch(new URL(name,base));return r.ok?row+await r.text():'';};
+    const base=new URL('../static/',location.href),read=async name=>{
+      const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
+      const r=await fetch(new URL(name,base)),bytes=r.ok?row+await r.text():'';
+      if(name!=='conversation.js')return bytes;
+      const rounds=await fetch(new URL('conversation-rounds.js',base));
+      if(rounds.status===404){window.u26RoundsModule='absent';return bytes;}
+      if(!rounds.ok)throw Error('Rounds loader response: '+rounds.status);
+      window.u26RoundsModule='loaded';return bytes+'\n'+await rounds.text();
+    };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, itemStars, editRecords, noteEditor, noteCSS, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'reply.css'].map(read));
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),Promise.all(['conversation.js','sessions.js'].map(read)).then(s=>s.join('\n')),read('sessions.css'),read('message-markdown.js'),
@@ -321,6 +329,8 @@
         q.dli('Fifth').dataset.state==='unread');
       q.de('history-rounds-close').click();await sleep(40);
       check('desktop R2: no write, no error ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
+      record('P4.28 scroll jump Following reload and observation never write read state · scroll and jump',
+        RR.posts.length===0&&['Fourth','Fifth','Sixth'].every(word=>q.dstate(word)===false));
     });
 
     // ================================================================ R3 · the state survives a reload and a second page
@@ -355,10 +365,16 @@
         q.drounds().total===3&&q.dstate('Second')===false&&q.dstate('Sixth')===true&&q.dstate('Fourth')===false&&q.dstate('Fifth')===false&&q.dstate('Opening')===true);
       check('desktop R3: the writes were exactly the two marks '+JSON.stringify(RR.posts),RR.posts.length===2&&JSON.stringify(RR.posts[0].set)===JSON.stringify({[C.keyOf('Sixth')]:true})&&
         JSON.stringify(RR.posts[1].set)===JSON.stringify({[C.keyOf('Second')]:false}));
+      record('P4.27 a deliberate dot tap writes exactly its captured reply key',
+        RR.posts.length===2&&RR.posts.every(b=>b.schemaVersion===1&&b.session===C.session)&&
+        JSON.stringify(RR.posts.map(b=>b.set))===JSON.stringify([{[C.keyOf('Sixth')]:true},{[C.keyOf('Second')]:false}])&&
+        q.ddot('Sixth answer')==='○'&&q.ddot('Second answer')==='●');
       const p=await phone();await p.ready();await sleep(60);
       check('desktop R3: a second page on the same server (the phone) sees the same state '+p.say()+' '+['Opening','Second','Third','Fourth','Fifth','Sixth'].map(p.state).join(),
         p.rounds().total===3&&p.state('Second')===false&&p.state('Sixth')===true&&p.state('Fourth')===false&&p.state('Fifth')===false&&p.dot('Sixth answer')==='○'&&p.dot('Fifth answer')==='●');
       check('desktop R3: no error ['+F.errors.join('; ')+']',F.errors.length===0);
+      record('P4.28 scroll jump Following reload and observation never write read state · persisted reload',
+        RR.posts.length===2&&q.dstate('Sixth')===true&&q.dstate('Second')===false);
     });
 
     // ================================================================ D1 · a worker's conversation: no read state at all
@@ -389,6 +405,9 @@
         q.dreplies().every(n=>n.dataset.state==='read')&&q.de('history-rounds-summary').textContent==='Nothing unread'&&q.de('history-rounds-seen').hidden);
       q.de('history-rounds-close').click();await sleep(40);
       check('desktop D1: the store was never asked about the Conductor ['+RR.gets.join()+']',!RR.gets.includes('claude:cc-'+W.uuid)&&F.errors.length===0);
+      record('P4.31 only recorded Manager conversations get round read state · visible non-Manager',
+        q.drounds().total===0&&!q.dlist.querySelector('.round-read')&&!RR.gets.includes('claude:cc-'+W.uuid)&&
+        !!wrow.querySelector('.opc-star')&&!wrow.querySelector('.opc-star').hidden);
     });
 
     // ================================================================ A · a Manager row's unread count is its pill's total
@@ -602,7 +621,7 @@
 
     await capturedReadCases();
   } catch(e) { checks.push({name:e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,u10ReadEvidence:window.u10ReadEvidence},null,2);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,u10ReadEvidence:window.u10ReadEvidence,module:window.u26RoundsModule},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>

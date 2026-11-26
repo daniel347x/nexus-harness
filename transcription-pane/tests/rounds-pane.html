@@ -5,11 +5,21 @@
 // The existing pane-toggles suite owns all 128 layouts. This suite owns the second rounds host, its controls and K1–K7.
 // Measurement uses rounds-map's 60 x 11-row conversation (660 rows / 120 prose messages), actual documents and CDP frames.
 (async()=>{
-  const checks=[],timings={},check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const checks=[],timings={},record=(name,passed,detail)=>checks.push({name,passed:!!passed,...(detail===undefined?{}:{detail})}),
+    check=(name,passed)=>{record(name,passed);if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms)),frames=async(n=2)=>{for(let i=0;i<n;i++)await new Promise(requestAnimationFrame);};
   const until=async(fn,what)=>{for(const end=Date.now()+5000;Date.now()<end;await sleep(5))if(fn())return;throw Error(what+' did not settle');};
   try{
-    const base=new URL('../static/',location.href),read=async n=>(n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const base=new URL('../static/',location.href),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const read=async n=>{
+      const row=n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
+      const bytes=await (await fetch(new URL(n,base))).text();
+      if(n!=='conversation.js')return row+bytes;
+      const r=await fetch(new URL('conversation-rounds.js',base));
+      if(r.status===404){window.u26RoundsModule='absent';return row+bytes;}
+      if(!r.ok)throw Error('Rounds loader response: '+r.status);
+      window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text();
+    };
     const reader=await read('conversation-reader.js');
     const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
@@ -89,6 +99,9 @@
       if(url.startsWith('/api/claude/sessions'))return response(env('claude',{sessions:[A,B],status:'complete',hasMore:false}));
       if(url.startsWith('/api/claude/events')){
         if(q.lean&&inert.hold)await inert.hold;
+        if(inert.u26Jump&&q.sessionRef==='s1'&&!q.lean&&q.fromSeq!==undefined){
+          inert.u26Jump.reached=q.fromSeq;await inert.u26Jump.gate;
+        }
         const E=q.sessionRef==='s2'?D.E:C.E,cur=q.cursor||'',at=cur?Number(cur.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):E.length-100;
         const end=cur.startsWith('delta-')?E.length:Math.min(E.length,at+100),more=end<E.length,n=q.sessionRef==='s2'?2:1;
         return response(env('claude',{sessionRef:q.sessionRef,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',events:E.slice(at,end).map(e=>q.lean?{...e,calls:e.calls.map(c=>({id:c.id,block:c.block,name:c.name}))}:{...e}),
@@ -172,8 +185,11 @@
       const t=performance.now();li(5+i).querySelector('.round-jump').click();await until(()=>row(5+i)?.classList.contains('reveal-flash'),'cold flash');const ms=performance.now()-t;cold.push(ms);await frames();
       const reads=inert.requests.slice(before).filter(u=>u.startsWith('/api/claude/events'));coldReads.push(reads);
       check('cold '+i+': same-conversation reset keeps list nodes/scroll/place, ↩, and pane; exact row centred without a mark',centred(row(5+i))&&shown(panel)&&near(list.scrollTop,scroll)&&
-        builds===b0&&placements===p0&&snapshot.every((n,j)=>list.children[j]===n)&&li(5+i).dataset.opened==='true'&&inert.posts.length===postCount&&reads.some(u=>u.includes('fromSeq=')&&!u.includes('lean=1')));
+         builds===b0&&placements===p0&&snapshot.every((n,j)=>list.children[j]===n)&&li(5+i).dataset.opened==='true'&&inert.posts.length===postCount&&reads.some(u=>u.includes('fromSeq=')&&!u.includes('lean=1')));
     }
+    record('P3.9 docked host retains its list and never takes focus on jump',
+      checks.filter(c=>/^pane resident \d: centred/.test(c.name)&&c.passed).length===5&&
+      checks.filter(c=>/^cold \d: same-conversation reset/.test(c.name)&&c.passed).length===5);
     // Same cold read through the unchanged pop-up as a like-for-like baseline.
     button('rounds').click();await frames();
     for(let i=0;i<5;i++){await open();pill.click();const t=performance.now();li(5+i).querySelector('.round-jump').click();await until(()=>row(5+i)?.classList.contains('reveal-flash'),'popup cold');popupCold.push(performance.now()-t);await frames();check('pop-up cold '+i+': correct row and closed host',panel.hidden&&centred(row(5+i)));}
@@ -245,15 +261,63 @@
     const beforeHistory=inert.requests.length;await api.browse({backend:'history',storeRef:'history',key:SK,source:'history',role:'Manager',host:{role:'manager'},title:'Archived rounds',sessionRef:'hs-1',scopes:[{scopeRef:'hsc-1',label:'main'}]});
     await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60,'History rounds');await frames();
     check('📦 History uses pane with all rounds and ordinary archive reads only',shown(panel)&&list.children.length===120&&!api.state.rounds.live&&inert.requests.slice(beforeHistory).filter(u=>u.startsWith('/api/history/events')).every(u=>!u.includes('lean=')));
+    record('P4.25 docked first rows start the outline without reopening the list',
+      panel.parentElement===he('rounds-pane')&&inert.requests.slice(beforeHistory).some(u=>u.startsWith('/api/history/events')&&u.includes('fromSeq=0')&&!u.includes('lean='))&&
+      list.children.length===120);
     // A standalone sessions document has no editor and cannot acquire this host, even with the saved editor preference.
     const solo=hd.createElement('iframe');hd.body.append(solo);solo.srcdoc=viewer;await new Promise(r=>solo.onload=r);await frames();
     check('standalone sessions page never shows Rounds pane',!shown(solo.contentDocument.getElementById('rounds-pane'))&&!solo.contentDocument.documentElement.classList.contains('rounds-on'));solo.remove();
     measure('popup_open_painted_placed',openSamples);measure('popup_resident_jump',popup);measure('pane_resident_jump',pane);measure('pane_read_jump',cold);measure('popup_read_jump',popupCold);
     timings.fixture={rows:660,prose_messages:120,rounds:60,samples_per_case:5,clock:'performance.now; real CDP frames, no virtual time',transport:'in-memory readers, zero network latency',coldReads,
       server_adds:'ordinary position read and server serialization for a nonresident jump; sequential lean outline reads on an opened conversation'};
+    // Untimed CV-05 arm. Hold the viewer's own position read, not a mock of Show
+    // or a private reset. Keep the original timing samples and assertions above.
+    const cv05='P3.11 star and mark notices repaint the docked list while a jump read is held';
+    const scope='P3.4 one changed mark touches only the affected dots and list entries';
+    let releaseJump;
+    try{
+      await open();
+      show(li(5));await frames();
+      const original=[...list.children],at=list.scrollTop,focus=el('transcript');focus.focus();
+      const markClient=hw.opcMarks.kind('round-reads'),change=C.R[56].reply.star,key=change.key;
+      const oldDot=li(56).querySelector('button.round-read')?.textContent;
+      const oldStar=li(56).querySelector('.round-star')?.textContent;
+      const prior=inert.posts.length;
+      const gate=new Promise(resolve=>releaseJump=resolve);
+      inert.u26Jump={gate,reached:null};
+      li(5).querySelector('.round-jump').click();
+      await until(()=>inert.u26Jump.reached!==null,'CV-05 position read held');
+      await frames();
+      const arrivedBeforeStore=!!row(5);
+      const markedRead=oldDot==='●';
+      await hw.opcItemStars.set(change,oldStar==='☆');
+      await frames();
+      // Count real operations on unrelated retained list entries during the mark
+      // notification. No claim about a pure computation that never accesses a node.
+      const visits=[],restore=[];
+      for(const node of original.filter(n=>n.dataset.round!==key)){
+        for(const method of ['querySelector','setAttribute','toggleAttribute','getBoundingClientRect']){
+          const own=Object.getOwnPropertyDescriptor(node,method),native=node[method];
+          node[method]=function(...args){visits.push({key:this.dataset.key,method});return native.apply(this,args);};
+          restore.push(()=>own?Object.defineProperty(node,method,own):delete node[method]);
+        }
+      }
+      try{await markClient.set(key,markedRead);await frames();}
+      finally{for(const undo of restore)undo();}
+      const changed=oldDot&&li(56).querySelector('button.round-read')?.textContent===(markedRead?'○':'●')&&
+        oldStar&&li(56).querySelector('.round-star')?.textContent===(oldStar==='☆'?'★':'☆');
+      record(scope,changed&&visits.length===0,{retainedPeerOperations:visits});
+      const beforeLanding=changed&&!arrivedBeforeStore&&!row(5)&&shown(panel)&&near(list.scrollTop,at)&&d.activeElement===focus&&
+        original.every((n,i)=>list.children[i]===n)&&inert.posts.length===prior+1&&
+        JSON.stringify(inert.posts.at(-1).set)===JSON.stringify({[key]:markedRead});
+      releaseJump();inert.u26Jump=null;
+      await until(()=>row(5)?.classList.contains('reveal-flash'),'CV-05 exact landing');await frames();
+      record(cv05,beforeLanding&&shown(panel)&&near(list.scrollTop,at)&&original.every((n,i)=>list.children[i]===n)&&inert.posts.length===prior+1);
+    }catch(e){record(cv05,false,{fixture:e.message});}
+    finally{releaseJump?.();inert.u26Jump=null;}
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
     check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}
-  window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings};document.body.dataset.testPassed=String(!testResults.failed);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings,module:window.u26RoundsModule};document.body.dataset.testPassed=String(!testResults.failed);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
 </script>

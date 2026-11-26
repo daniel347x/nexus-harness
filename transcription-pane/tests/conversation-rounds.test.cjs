@@ -1,0 +1,666 @@
+'use strict';
+
+// P1 uses the real tracker. This trace records operation order, not browser layouts.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(
+  process.env.SEEN_LATEST_TEST_SOURCE || path.join(__dirname, '../static/seen-latest.js'), 'utf8');
+
+const write = (target, action) => ['write', target, action];
+const read = (target, action) => ['read', target, action];
+const shownReads = [read('viewport', 'getClientRects'), read('frame', 'getClientRects')];
+const endReads = [read('end-1', 'getClientRects'), read('end-1', 'getBoundingClientRect'),
+  read('viewport', 'getBoundingClientRect')];
+const sampleHeight = read('row', 'offsetHeight');
+const appendEnd = (row, n = 1) => write(row, `append end-${n}`);
+
+function attachmentWrites(row, n = 1) {
+  const end = `end-${n}`;
+  return [write('document', `createElement i ${end}`), write(end, 'className seen-end'),
+    write(end, 'setAttribute aria-hidden true'), appendEnd(row, n), write(end, 'observe')];
+}
+
+function trackerFixture({hidden = false, intersectionObserver = true} = {}) {
+  const log = [], observations = [], elements = new WeakMap(), stores = new Set();
+  let endCount = 0, notifyCount = 0, deliver;
+
+  // Forward real WeakMap operations. Look up the known row and sentinel, not map allocation order.
+  class ObservedWeakMap extends WeakMap {
+    set(key, value) {
+      stores.add(this);
+      return super.set(key, value);
+    }
+  }
+  const valuesFor = key => [...stores].filter(map => map.has(key)).map(map => map.get(key));
+  const recordFor = node => valuesFor(node).find(value => value && Object.hasOwn(value, 'end'));
+  const win = {};
+  const doc = {
+    defaultView: win, hidden,
+    createElement(tag) {
+      const name = `end-${++endCount}`;
+      log.push(write('document', `createElement ${tag} ${name}`));
+      return element(name, {tag, connected: false});
+    },
+  };
+  function detach(node) {
+    const data = elements.get(node);
+    if (data.parent) {
+      const siblings = elements.get(data.parent).children;
+      siblings.splice(siblings.indexOf(node), 1);
+    }
+    data.parent = null;
+    data.connected = false;
+  }
+  function adopt(parent, child) {
+    detach(child);
+    elements.get(child).parent = parent;
+    elements.get(parent).children.push(child);
+  }
+  function element(name, {tag = 'div', top = 20, height = 120, connected = true} = {}) {
+    const data = {name, top, height, connected, rendered: true, parent: null, children: []};
+    const attrs = new Map();
+    let className = '';
+    const rendered = () => node.isConnected && data.rendered && (!data.parent || elements.get(data.parent).rendered);
+    const rect = () => {
+      const parent = tag === 'i' && data.parent ? elements.get(data.parent) : null;
+      const top = parent ? parent.top + parent.height - 1 : data.top;
+      const height = parent ? 1 : data.height;
+      return {top, bottom: top + height, left: 0, right: 300, height, width: 300};
+    };
+    const node = {
+      ownerDocument: doc, tagName: tag.toUpperCase(),
+      get lastChild() { return data.children.at(-1) ?? null; },
+      get isConnected() { return data.parent ? data.parent.isConnected : data.connected; },
+      get className() { return className; },
+      set className(value) { log.push(write(name, `className ${value}`)); className = value; },
+      setAttribute(key, value) { log.push(write(name, `setAttribute ${key} ${value}`)); attrs.set(key, String(value)); },
+      getAttribute(key) { return attrs.get(key) ?? null; },
+      append(child) { log.push(write(name, `append ${elements.get(child).name}`)); adopt(node, child); },
+      replaceChildren(...children) {
+        log.push(write(name, 'replaceChildren'));
+        for (const child of [...data.children]) detach(child);
+        for (const child of children) adopt(node, child);
+      },
+      remove() { log.push(write(name, 'remove')); detach(node); },
+      getClientRects() { log.push(read(name, 'getClientRects')); return rendered() ? [rect()] : []; },
+      getBoundingClientRect() { log.push(read(name, 'getBoundingClientRect')); return rect(); },
+    };
+    for (const [prop, field] of Object.entries({
+      offsetHeight: 'height', offsetWidth: 'width', offsetTop: 'top', offsetLeft: 'left',
+      clientHeight: 'height', clientWidth: 'width', clientTop: 'left', clientLeft: 'left',
+      scrollHeight: 'height', scrollWidth: 'width', scrollTop: 'left', scrollLeft: 'left',
+    })) {
+      Object.defineProperty(node, prop, {get() {
+        log.push(read(name, prop));
+        return rendered() ? rect()[field] : 0;
+      }});
+    }
+    elements.set(node, data);
+    return node;
+  }
+
+  win.frameElement = element('frame');
+  if (intersectionObserver) win.IntersectionObserver = class {
+    constructor(callback) { deliver = (target, isIntersecting) => callback([{target, isIntersecting}]); }
+    observe(end) {
+      log.push(write(elements.get(end).name, 'observe'));
+      const owner = elements.get(end).parent;
+      observations.push({end, owner, owned: !!owner && valuesFor(end).includes(owner) && recordFor(owner)?.end === end});
+    }
+  };
+  const viewport = element('viewport', {top: 0, height: 200});
+  const ctx = {setTimeout, clearTimeout, WeakMap: ObservedWeakMap};
+  vm.runInNewContext(source, ctx);
+  const lib = ctx.opcSeenLatest;
+  const tracker = lib.create(viewport, {onChange: () => { notifyCount++; log.push(['notify', 'tracker', 'onChange']); }});
+
+  return {
+    tracker, lib, doc, frame: win.frameElement, observations, recordFor,
+    get notifications() { return notifyCount; },
+    row: (name = 'row', opts) => element(name, opts),
+    extra: () => element('extra', {connected: false}),
+    place: (node, bounds) => Object.assign(elements.get(node), bounds),
+    takeLog: () => log.splice(0),
+    deliver: (end, intersects = true) => deliver(end, intersects),
+  };
+}
+
+function assertRecord(f, row, expected) {
+  const record = f.recordFor(row);
+  assert.ok(record, 'the tracked node owns a sentinel record');
+  assert.equal(record.end, row.lastChild, 'the same sentinel is last');
+  for (const [field, value] of Object.entries(expected)) assert.equal(record[field], value, field);
+}
+
+function assertNoUnseen(f, row) {
+  assert.equal(f.tracker.isSeen(row), false, 'attachment alone does not mark the node seen');
+  const {count, final} = f.tracker.tally();
+  assert.deepEqual({count, final}, {count: 0, final: 0}, 'no unsampled arrival cue');
+  assert.deepEqual(f.takeLog(), [], 'querying an unsampled tracker needs no geometry');
+}
+
+function assertOnlyDisplayReads(f) {
+  const log = f.takeLog();
+  assert.ok(log.every(([kind, target, operation]) =>
+    kind === 'read' && (target === 'viewport' || target === 'frame') && operation === 'getClientRects'),
+    `only viewport/frame display checks may run: ${JSON.stringify(log)}`);
+}
+
+const firstPaths = [
+  {name: 'historical', live: false, top: 240, hidden: false, seen: true, height: 120, viewed: false, reads: [sampleHeight]},
+  {name: 'live in view', live: true, top: 20, hidden: false, seen: true, height: 120, viewed: true,
+    reads: [...shownReads, ...endReads, sampleHeight]},
+  {name: 'live offscreen', live: true, top: 240, hidden: false, seen: false, height: 0, viewed: false,
+    reads: [...shownReads, ...endReads]},
+  {name: 'live when the page is hidden', live: true, top: 20, hidden: true, seen: false, height: 0, viewed: false, reads: []},
+];
+
+function checkFirstSamples(preattach) {
+  for (const {name, live, top, hidden, seen, height, viewed, reads} of firstPaths) {
+    const f = trackerFixture({hidden}), row = f.row('row', {top});
+    if (preattach) {
+      f.tracker.attach(row);
+      assert.deepEqual(f.takeLog(), attachmentWrites('row'), name);
+    }
+    assert.equal(f.tracker.track(row, {live, version: 's1'}), !seen, name);
+    assert.deepEqual(f.takeLog(), preattach ? reads : [...attachmentWrites('row'), ...reads], name);
+    assert.equal(f.tracker.isSeen(row), seen, name);
+    assertRecord(f, row, {version: 's1', height, viewed, ...(preattach ? {sampled: true} : {})});
+    assert.equal(f.observations.length, 1, name);
+  }
+}
+
+test('P1.1 attach writes one sentinel without sampling', () => {
+  const f = trackerFixture(), row = f.row();
+  row.append(f.extra());
+  f.takeLog();
+  assert.equal(f.tracker.attach(row), undefined);
+  assert.deepEqual(f.takeLog(), attachmentWrites('row'));
+  const end = row.lastChild;
+  assert.equal(end.tagName, 'I');
+  assert.equal(end.className, 'seen-end');
+  assert.equal(end.getAttribute('aria-hidden'), 'true');
+  assert.deepEqual(f.observations, [{end, owner: row, owned: true}]);
+  assertRecord(f, row, {version: null, height: 0, viewed: false, sampled: false});
+  assertNoUnseen(f, row);
+  assert.equal(f.notifications, 0);
+});
+
+test('P1.2 attach repairs only the same displaced or detached sentinel', () => {
+  for (const state of ['unsampled', 'seen', 'unseen']) {
+    const f = trackerFixture(), row = f.row('row', {top: state === 'unseen' ? 240 : 20});
+    f.tracker.attach(row);
+    if (state !== 'unsampled') f.tracker.track(row, {live: true, version: 's1'});
+    const end = row.lastChild;
+    const before = {...f.recordFor(row)};
+    f.takeLog();
+    for (const [setup, expected] of [
+      [() => {}, []],
+      [() => row.append(f.extra()), [appendEnd('row')]],
+      [() => row.replaceChildren(f.extra()), [appendEnd('row')]],
+    ]) {
+      setup();
+      f.takeLog();
+      assert.equal(f.tracker.attach(row), undefined);
+      assert.deepEqual(f.takeLog(), expected);
+      assert.equal(row.lastChild, end);
+      assert.deepEqual({...f.recordFor(row)}, before);
+      assert.equal(f.tracker.isSeen(row), state === 'seen');
+      assert.equal(f.tracker.below(), state === 'unseen' ? 1 : 0);
+      assert.deepEqual(f.observations, [{end, owner: row, owned: true}]);
+    }
+    assert.equal(f.notifications, 0);
+  }
+});
+
+test('P1.3 first track samples an attached node in all three paths', () => checkFirstSamples(true));
+
+test('P1.4 single-call track preserves first and repaint operation order', () => {
+  checkFirstSamples(false);
+  const f = trackerFixture(), row = f.row();
+  f.tracker.track(row, {live: true, version: 's1'});
+  const end = row.lastChild;
+  row.append(f.extra());
+  f.takeLog();
+  assert.equal(f.tracker.track(row, {live: true, version: 's1'}), false);
+  assert.deepEqual(f.takeLog(), [appendEnd('row')], 'reattach even on an equal version');
+  assert.equal(row.lastChild, end);
+  assertRecord(f, row, {version: 's1', height: 120, viewed: true});
+  row.replaceChildren(f.extra());
+  f.place(row, {height: 160});
+  f.takeLog();
+  assert.equal(f.tracker.track(row, {version: 's2'}), false);
+  assert.deepEqual(f.takeLog(), [appendEnd('row'), sampleHeight], 'reattach before a changed version samples');
+  assert.equal(row.lastChild, end);
+  assertRecord(f, row, {version: 's2', height: 160, viewed: true});
+  assert.equal(f.tracker.isSeen(row), true);
+  assert.deepEqual(f.observations, [{end, owner: row, owned: true}]);
+  assert.equal(f.notifications, 0);
+});
+
+test('P1.5 control: single-call repaint compares versions by equality', () => {
+  const f = trackerFixture(), row = f.row();
+  f.tracker.track(row, {version: 's1'});
+  f.takeLog();
+  f.place(row, {height: 160});
+  assert.equal(f.tracker.track(row, {live: true, version: 's1'}), false);
+  assert.deepEqual(f.takeLog(), []);
+  assertRecord(f, row, {version: 's1', height: 120, viewed: false});
+  for (const [version, height] of [['s2', 160], ['s0', 90]]) {
+    f.place(row, {height});
+    assert.equal(f.tracker.track(row, {version}), false);
+    assert.deepEqual(f.takeLog(), [sampleHeight]);
+    assertRecord(f, row, {version, height, viewed: false});
+    assert.equal(f.tracker.isSeen(row), true);
+  }
+});
+
+test('P1.5 sampled state is independent of version equality', () => {
+  const f = trackerFixture(), row = f.row();
+  f.tracker.attach(row);
+  assertNoUnseenAfterAttach(f, row);
+  assert.equal(f.tracker.track(row), false);
+  assert.deepEqual(f.takeLog(), [sampleHeight], 'the default empty version still samples once');
+  assertRecord(f, row, {version: '', height: 120, viewed: false, sampled: true});
+  assert.equal(f.tracker.isSeen(row), true);
+  assert.equal(f.tracker.track(row), false);
+  assert.deepEqual(f.takeLog(), [], 'now the empty version is already sampled');
+});
+
+function assertNoUnseenAfterAttach(f, row) {
+  assert.deepEqual(f.takeLog(), attachmentWrites('row'));
+  assertNoUnseen(f, row);
+}
+
+function checkGrowth(preattach) {
+  const f = trackerFixture(), row = f.row();
+  if (preattach) f.tracker.attach(row);
+  assert.equal(f.tracker.track(row, {live: true, version: 's1'}), false);
+  f.takeLog();
+  const track = (version, live = true) => f.tracker.track(row, {live, version});
+  f.place(row, {height: 130});
+  assert.equal(track('s2'), false, 'growing live prose is already in view');
+  assert.deepEqual(f.takeLog(), [sampleHeight, ...shownReads, ...endReads, sampleHeight]);
+  assertRecord(f, row, {version: 's2', height: 130, viewed: true});
+  f.place(row, {top: 240, height: 131});
+  assert.equal(track('s3'), false, 'the existing one-pixel growth guard');
+  assert.deepEqual(f.takeLog(), [sampleHeight, sampleHeight]);
+  assert.equal(f.tracker.isSeen(row), true);
+  assertRecord(f, row, {version: 's3', height: 131, viewed: true});
+  f.place(row, {height: 150});
+  assert.equal(track('s4', false), false, 'a non-live repaint is not an arrival');
+  assert.deepEqual(f.takeLog(), [sampleHeight]);
+  assert.equal(f.tracker.isSeen(row), true);
+  assertRecord(f, row, {version: 's4', height: 150, viewed: true});
+  f.place(row, {height: 152});
+  assert.equal(track('s5'), true, 'live growth below the displayed viewport becomes unseen');
+  assert.deepEqual(f.takeLog(), [sampleHeight, ...shownReads, ...endReads]);
+  assert.equal(f.tracker.isSeen(row), false);
+  assertRecord(f, row, {version: 's5', height: 150, viewed: false});
+  assert.equal(f.tracker.below(), 1);
+  f.takeLog();
+  f.place(row, {height: 200});
+  assert.equal(track('s6'), false, 'a new version of an unseen row is not a new arrival');
+  assert.deepEqual(f.takeLog(), []);
+  assert.equal(f.tracker.isSeen(row), false);
+  assertRecord(f, row, {version: 's6', height: 150, viewed: false});
+  assert.equal(f.notifications, 0);
+}
+
+test('P1.6 control: single-call growth preserves seen and unseen repaint decisions', () => checkGrowth(false));
+
+test('P1.6 offscreen live growth can become unseen but a historical repaint cannot', () => checkGrowth(true));
+
+function checkUnseenObserver(f, row) {
+  f.place(row, {top: 240});
+  assert.equal(f.tracker.track(row, {live: true, version: 's1'}), true);
+  const end = row.lastChild;
+  assert.equal(f.tracker.below(), 1);
+  f.takeLog();
+
+  f.deliver(end);
+  assert.deepEqual(f.takeLog(), [...shownReads, ...endReads], 'an old intersecting entry is checked against current geometry');
+  assert.equal(f.tracker.isSeen(row), false);
+  assert.equal(f.notifications, 0);
+
+  f.place(row, {top: 20, height: 130});
+  f.place(f.frame, {rendered: false});
+  f.deliver(end);
+  assertOnlyDisplayReads(f);
+  assert.equal(f.tracker.isSeen(row), false, 'the hidden frame cannot mark this row seen');
+  assertRecord(f, row, {version: 's1', height: 0, viewed: false});
+  assert.equal(f.notifications, 0);
+
+  f.place(f.frame, {rendered: true});
+  f.deliver(end, false);
+  assertOnlyDisplayReads(f);
+  assert.equal(f.tracker.isSeen(row), false);
+  f.deliver(end);
+  assert.deepEqual(f.takeLog(), [...shownReads, ...endReads, sampleHeight, ['notify', 'tracker', 'onChange']]);
+  assert.equal(f.tracker.isSeen(row), true);
+  assertRecord(f, row, {version: 's1', height: 130, viewed: true});
+  f.deliver(end);
+  assertOnlyDisplayReads(f);
+  assert.equal(f.notifications, 1, 'a subsequent entry does not notify again');
+}
+
+test('P1.7 control: single-call observer waits for the actual displayed row end', () => {
+  const f = trackerFixture(), row = f.row();
+  checkUnseenObserver(f, row);
+});
+
+test('P1.7 observer distinguishes attachment from the first sample', () => {
+  const f = trackerFixture(), row = f.row();
+  f.tracker.attach(row);
+  assertNoUnseenAfterAttach(f, row);
+  const end = row.lastChild;
+  f.deliver(end);
+  assertOnlyDisplayReads(f);
+  assertNoUnseen(f, row);
+  assert.equal(f.notifications, 0);
+  checkUnseenObserver(f, row);
+  row.replaceChildren(f.extra());
+  f.takeLog();
+  f.tracker.attach(row);
+  assert.deepEqual(f.takeLog(), [appendEnd('row')]);
+  assert.deepEqual(f.observations, [{end, owner: row, owned: true}]);
+});
+
+function roundPosition(f, node) {
+  // Drive the existing ledger with real fixture wire data and C2 facts, solely to observe the row's position.
+  const {makeScaleFixture} = require('./conversation-harness.cjs');
+  const {projectEvent} = require('../static/conversation-row.js');
+  const event = makeScaleFixture({source: 'host-stored', rows: 2}).events[1];
+  const {rowId, semanticKind, prose, round} = projectEvent(event, {backend: 'claude', history: false});
+  const {rounds, above, below, total} = f.tracker.rounds('tracker-fixture', [
+    {...round, seq: event.seq, rowId, semanticKind, hasProse: prose.hasProse, node, shown: round.content},
+  ], {epoch: 'fixture-epoch', reads: {available: true, isRead: key => {
+    assert.equal(key, event.star.key);
+    return false;
+  }}});
+  assert.equal(rounds.length, 1, 'reach the position query for an unread entry');
+  assert.equal(rounds[0].node, node, 'the ledger has the same rendered node');
+  assert.equal(rounds[0].info.readKey, event.star.key);
+  return {above, below, total};
+}
+
+test('P1.8 control: the ledger distinguishes untracked and sampled node positions', () => {
+  const f = trackerFixture(), row = f.row();
+  assert.deepEqual(roundPosition(f, row), {above: 0, below: 1, total: 1});
+  f.tracker.track(row);
+  f.takeLog();
+  assert.deepEqual(roundPosition(f, row), {above: 0, below: 0, total: 1});
+  assert.ok(f.takeLog().some(([kind, name]) => kind === 'read' && name === 'end-1'), 'sampled position reads the sentinel');
+});
+
+test('P1.8 detach and quiet leave unsampled nodes untracked', () => {
+  const f = trackerFixture(), row = f.row();
+  const untracked = roundPosition(f, row);
+  f.takeLog();
+  f.tracker.attach(row);
+  const end = row.lastChild;
+  assertNoUnseenAfterAttach(f, row);
+  assert.deepEqual(roundPosition(f, row), untracked, 'an unsampled sentinel does not decide round position');
+  assert.ok(f.takeLog().every(([kind, name]) => kind !== 'read' || name !== 'end-1'),
+    'rounds does not read geometry from the unsampled sentinel');
+  f.tracker.quiet();
+  assertNoUnseen(f, row);
+  row.remove();
+  f.takeLog();
+  f.deliver(end);
+  assertOnlyDisplayReads(f);
+  f.tracker.quiet();
+  assertNoUnseen(f, row);
+  assert.equal(f.notifications, 0);
+
+  const replacement = f.row(); // Same logical fixture row, a different node lifetime.
+  f.tracker.attach(replacement);
+  assert.deepEqual(f.takeLog(), attachmentWrites('row', 2));
+  assert.notEqual(replacement.lastChild, end);
+  assertNoUnseen(f, replacement);
+  assert.equal(f.tracker.track(replacement, {version: 's1'}), false);
+  assert.deepEqual(f.takeLog(), [sampleHeight]);
+  assertRecord(f, replacement, {version: 's1', height: 120, viewed: false, sampled: true});
+  assert.equal(f.tracker.isSeen(replacement), true);
+  assert.equal(f.tracker.isSeen(row), false);
+  assert.equal(f.observations.length, 2);
+});
+
+test('P1.9 control: without IntersectionObserver the single-call tracker is inert', () => {
+  const f = trackerFixture({intersectionObserver: false}), row = f.row();
+  assert.equal(f.tracker.enabled, false);
+  assert.equal(f.tracker, f.lib.create(null));
+  assert.equal(f.tracker.track(row, {live: true}), false);
+  assert.deepEqual(f.takeLog(), []);
+});
+
+test('P1.9 inert tracker exposes a no-op attach', () => {
+  const f = trackerFixture({intersectionObserver: false}), row = f.row();
+  assert.equal(f.tracker.attach(row), undefined);
+  assert.deepEqual(f.takeLog(), []);
+  const {tracker} = trackerFixture();
+  assert.equal(tracker.enabled, true);
+  assert.ok(Object.isFrozen(tracker));
+  for (const name of ['attach', 'track', 'quiet', 'isSeen', 'below', 'tally', 'rounds', 'noted']) {
+    assert.equal(typeof tracker[name], 'function', name);
+  }
+});
+
+const batchNames = ['row A', 'row B', 'row C'];
+
+test('P1.10 control: direct track interleaves each sentinel write group and sample', () => {
+  const f = trackerFixture(), rows = batchNames.map(name => f.row(name));
+  for (const row of rows) assert.equal(f.tracker.track(row), false);
+  assert.deepEqual(f.takeLog(), batchNames.flatMap((name, i) => [
+    ...attachmentWrites(name, i + 1), read(name, 'offsetHeight'),
+  ]));
+});
+
+test('P1.10 attach all then sample all removes per-row write-read alternation', () => {
+  const f = trackerFixture(), rows = batchNames.map(name => f.row(name));
+  for (const row of rows) f.tracker.attach(row);
+  for (const row of rows) assert.equal(f.tracker.track(row), false);
+  assert.deepEqual(f.takeLog(), [
+    ...batchNames.flatMap((name, i) => attachmentWrites(name, i + 1)),
+    ...batchNames.map(name => read(name, 'offsetHeight')),
+  ]);
+});
+
+test('P3.6 tally examines unseen ends without visiting the seen population', () => {
+  const f = trackerFixture();
+  for (let i = 0; i < 12; i++) f.tracker.track(f.row(`seen-${i}`));
+  const rows = ['below', 'hidden', 'removed', 'now in view'].map(name => f.row(name, {top: 240}));
+  for (const row of rows) assert.equal(f.tracker.track(row, {live: true}), true);
+  f.place(rows[1], {rendered: false});
+  rows[2].remove();
+  f.place(rows[3], {top: 10});
+  f.takeLog();
+  const {count, final} = f.tracker.tally();
+  assert.deepEqual({count, final}, {count: 1, final: 0});
+  const ops = f.takeLog();
+  assert.ok(ops.some(([, target, method]) => target === 'end-13' && method === 'getBoundingClientRect'));
+  assert.ok(ops.some(([, target, method]) => target === 'now in view' && method === 'offsetHeight'));
+  const seen = new Set(Array.from({length: 12}, (_, i) => [`seen-${i}`, `end-${i + 1}`]).flat());
+  assert.deepEqual(ops.filter(([, target]) => seen.has(target)), []);
+  assert.equal(f.tracker.isSeen(rows[3]), true);
+  assert.equal(f.notifications, 0);
+});
+
+const staticPath = name => path.join(__dirname, '../static', name);
+const staticSource = name => fs.readFileSync(staticPath(name), 'utf8');
+
+function roundsModule() {
+  const file = staticPath('conversation-rounds.js');
+  assert.ok(fs.existsSync(file), 'module absent: conversation-rounds.js');
+  return require(file);
+}
+
+test('P4.1 the rounds module exports the two C6 entry points', () => {
+  const {createConversationRounds, toRoundItem} = roundsModule();
+  assert.equal(typeof createConversationRounds, 'function');
+  assert.equal(typeof toRoundItem, 'function');
+});
+
+// Pin the moved decision bodies, not all occurrences of their names. Legacy controls,
+// styling and the unmigrated phone do not become a second Rounds feeder.
+function namedBody(text, name) {
+  const definition = new RegExp(`^([ \\t]*)(?:async )?function ${name}\\(`, 'm');
+  const arrow = new RegExp(`^([ \\t]*)const ${name}[ \\t]*=`, 'm');
+  const at = definition.exec(text) || arrow.exec(text);
+  if (!at) return '';
+  const start = at.index + at[0].length;
+  const lineEnd = text.indexOf('\n', start);
+  const sameLine = text.slice(start, lineEnd);
+  if (/}\s*;?\s*$/.test(sameLine) && /\{/.test(sameLine)) return sameLine;
+  const end = new RegExp(`^${at[1]}};?[ \\t]*$`, 'm').exec(text.slice(lineEnd + 1));
+  return end ? text.slice(start, lineEnd + 1 + end.index) : sameLine;
+}
+
+function noOldDecision(text, names) {
+  for (const name of names) assert.doesNotMatch(namedBody(text, name),
+    /\b(?:while|for)\s*\(|\bset(?:Interval|Timeout)\s*\(|\bstate\.outlines\b|\bstate\.unread\b|\bseen\(\)\.rounds\b|\.watch\(|\.items\.push\(/,
+    `${name} may adapt an owner call, not keep the old decision body`);
+}
+
+test('P4.2 desktop Rounds delegates without an independent feeder', () => {
+  const text = staticSource('sessions.js');
+  noOldDecision(text, ['historyRounds', 'historyOutline', 'outlineSettled', 'roundItem', 'roundReads']);
+  assert.doesNotMatch(namedBody(text, 'classify'), /\bstate\.roundItems\s*=\s*order\.map/, 'classification is not a membership feeder');
+  assert.doesNotMatch(namedBody(text, 'outlineSettled'), /\.tried\s*&&\s*!.*\.reading/, 'failed is not complete coverage');
+});
+
+test('P4.3 both Programs shells use the same membership owner', () => {
+  noOldDecision(staticSource('sessions.js'), ['unreadOf', 'unreadRead', 'unreadOutline']);
+});
+
+test('P4.4 membership and controls do not depend on node visibility or final styling', () => {
+  const viewer = staticSource('sessions.js'), engine = staticSource('seen-latest.js');
+  // The existing tracker's cosmetic tally is not a read eligibility decision.
+  for (const caller of ['roundReads', 'paintRead', 'latestBadge']) {
+    assert.doesNotMatch(namedBody(viewer, caller), /turn-final/, `${caller} does not decide eligibility by CSS`);
+  }
+  assert.doesNotMatch(namedBody(engine, 'judge'), /row\s*=>\s*row\.node\s*\|\|\s*row\.shown/);
+  assert.ok(!/\bstar:\s*facts\.final\?\.star/.test(engine), 'controls follow the represented item');
+});
+
+test('P4.5 both production viewer loaders load Rounds before the consumer', () => {
+  for (const page of ['sessions.html', 'm-programs.html']) {
+    const tags = [...staticSource(page).matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map(m => path.basename(m[1]));
+    const rounds = tags.indexOf('conversation-rounds.js');
+    assert.equal(tags.filter(name => name === 'conversation-rounds.js').length, 1, `${page}: exact new loader`);
+    assert.ok(rounds > tags.indexOf('conversation.js') && rounds < tags.indexOf('sessions.js'), page);
+    for (const input of ['conversation-row.js', 'seen-latest.js', 'marks.js']) {
+      assert.ok(tags.indexOf(input) >= 0 && tags.indexOf(input) < rounds, `${page}: ${input} is ready first`);
+    }
+  }
+});
+
+const {projectEvent} = require('../static/conversation-row.js');
+const {makeScaleFixture} = require('./conversation-harness.cjs');
+const host = {backend: 'claude', history: false};
+const projected = (event, descriptor = host) => ({...projectEvent(event, descriptor), seq: event.seq});
+const roundFacts = ({round, seq, rowId, semanticKind, prose}) => ({...round, seq, rowId, semanticKind, hasProse: prose.hasProse, shown: round.content});
+const vmLedger = (f, rows, extra = {}) =>
+  f.tracker.rounds('c2-rounds-fixture', rows, {epoch: 'c2-epoch', reads: {available: true, isRead: () => false}, ...extra});
+
+// Wire witnesses paired with the real stamp_row, stamp_refs, make_row_record and
+// lean_page case in test_lean_rows.py. The lean input below states the granted
+// two-field addition; it is not a claim that the pinned producer supplies it.
+function producerPairs() {
+  const text = ' '.repeat(2000) + 'Genuine reply in the middle.' + ' '.repeat(600);
+  const ref = 'r1.WyJjbGF1ZGUiLFsic2Vzcy0xIiwic2NvcGUtMSJdLDQxXQ';
+  const star = {key: 'item:claude:cc-11111111-1111-4111-8111-111111111111@msg_01', ref};
+  const call = {id: 'toolu_01', block: 1, name: 'Bash', star: {key: 'item:claude:cc-11111111-1111-4111-8111-111111111111@msg_01/toolu_01', ref}};
+  const kept = {seq: 41, uuid: 'u41', recordRef: 'r41', kind: 'assistant', scope: 'main', status: 'stored',
+    time: 1760000041, partial: false, textBytes: Buffer.byteLength(text), star, semanticKind: 'assistant',
+    prose: {availability: 'stored', hasProse: true}};
+  const full = {...kept, rowId: kept.uuid, aliases: ['fixture-native-alias'], originKind: 'assistant',
+    text, calls: [{...call, status: 'stored', callRef: 'cr41'}]};
+  const lean = {...kept, text: ' '.repeat(2000), textEnd: ' '.repeat(600), calls: [call]};
+  const unavailable = {status: 'response-limit', prose: {availability: 'unavailable', hasProse: true}, text: null};
+  // limit_row removes bodies, not the native stamp. lean_event keeps text:null,
+  // bytes, and the admitted calls; no fabricated textEnd on an unavailable body.
+  const limited = {...full, ...unavailable};
+  const limitedLean = {...kept, ...unavailable, calls: [call]};
+  return {full, lean, limited, limitedLean, star, call};
+}
+
+test('P4.7 resident outline and Programs inputs yield the same stamped round facts', () => {
+  const {toRoundItem} = roundsModule(), {full, lean, star, call} = producerPairs();
+  const f = trackerFixture(), node = f.row();
+  f.tracker.track(node);
+  const mounted = toRoundItem(projected(full), {node, outline: false});
+  const nodeLess = toRoundItem(projected(full), {outline: false});
+  const outline = toRoundItem(projected(lean), {outline: true});
+  assert.equal(mounted.node, node);
+  assert.equal(nodeLess.node ?? null, null);
+  assert.equal(outline.node ?? null, null);
+  const facts = item => Object.fromEntries(['seq', 'rowId', 'time', 'semanticKind', 'hasProse', 'text', 'end',
+    'partial', 'calls', 'receipt', 'runId', 'turnEnd', 'star', 'keys', 'shown'].map(field => [field, item[field]]));
+  assert.deepEqual(facts(mounted), facts(nodeLess));
+  assert.deepEqual(facts(outline), facts(nodeLess));
+  f.place(node, {rendered: false});
+  assert.deepEqual(facts(toRoundItem(projected(full), {node, outline: false})), facts(mounted));
+  assert.deepEqual(outline.keys, [star.key, call.star.key]);
+  assert.deepEqual(outline.star, star);
+  assert.equal(outline.hasProse, true);
+  for (const item of [mounted, nodeLess, outline]) {
+    const result = vmLedger(f, [item]);
+    assert.equal(result.total, 1);
+    assert.deepEqual([...f.lib.readReplies(result).keys()], [star.key]);
+  }
+});
+
+test('P4.13 C2 role and prose facts decide split you and wake without preview blanking', () => {
+  const {full} = producerPairs(), f = trackerFixture();
+  const inputs = makeScaleFixture({source: 'host-stored', rows: 5}).events;
+  const prompt = roundFacts(projected({...inputs[0], seq: 0, kind: 'user', isMeta: true, star: undefined}));
+  const details = roundFacts(projected({...inputs[1], seq: 1, kind: 'assistant', isMeta: true, star: undefined}));
+  const carrier = roundFacts(projected({...inputs[4], seq: 2}));
+  const genuine = roundFacts(projected({...full, seq: 3, text: 'Genuine reply beside a call.'}));
+  const check = items => {
+    const result = vmLedger(f, items);
+    assert.equal(result.rounds.length, 1);
+    assert.equal(result.rounds[0].info.readKey, full.star.key);
+    assert.equal(result.rounds[0].info.you.length, 0);
+    assert.notEqual(result.rounds[0].info.wake?.kind, 'you');
+  };
+  check([prompt, details, carrier, genuine]);
+  check([{...prompt, text: 'Recorded user detail'}, {...details, text: 'Recorded assistant detail'},
+    {...carrier, text: 'Recorded tool detail'}, genuine]);
+});
+
+test('P4.13 a typed outline does not mistake a blank preview for no prose', () => {
+  const {toRoundItem} = roundsModule(), {full, lean} = producerPairs();
+  const f = trackerFixture();
+  for (const [row, outline] of [[full, false], [lean, true]]) {
+    const item = toRoundItem(projected(row), {outline});
+    assert.equal(item.hasProse, true);
+    assert.equal(vmLedger(f, [item]).rounds[0].info.readKey, full.star.key);
+  }
+});
+
+test('P4.16 MN9 limit rows retain boundary identity and represented key', () => {
+  const {toRoundItem} = roundsModule(), {limited, limitedLean, star, call} = producerPairs();
+  const f = trackerFixture();
+  for (const [row, outline] of [[limited, false], [limitedLean, true]]) {
+    const facts = projected(row);
+    assert.deepEqual(facts.prose, {availability: 'unavailable', hasProse: true, source: null, bytes: row.textBytes});
+    const item = toRoundItem(facts, {outline});
+    assert.equal(item.rowId, limited.rowId);
+    assert.equal(item.seq, limited.seq);
+    assert.equal(item.hasProse, true);
+    assert.equal(item.text || '', '', 'no made-up body text');
+    assert.deepEqual(item.keys, [star.key, call.star.key]);
+    assert.deepEqual([...f.lib.readReplies(vmLedger(f, [item])).keys()], [star.key]);
+  }
+});
+
+test('P4.22 short pages beyond the old Programs walk ceiling retain every round', () => {
+  // Behavioural reach is recorded separately in the actual Programs fixture.
+  assert.ok(!/\bUNREAD_PAGES\b/.test(staticSource('sessions.js')), 'the old Programs feeder ceiling is reachable at the base');
+});

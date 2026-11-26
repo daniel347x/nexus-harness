@@ -21,6 +21,7 @@
   const sessionOf=key=>typeof key==='string'&&key.startsWith('item:')&&key.lastIndexOf('@')>5?key.slice(5,key.lastIndexOf('@')):null;
   window.roundReads=(url,init)=>{
     if(RR.gone)return {status:404,data:{schemaVersion:1,status:'missing',error:'missing'}};
+    if(RR.unavailable&&(!init?.method||init.method==='GET'))return {status:503,data:{schemaVersion:1,status:'unavailable',error:'fixture read unavailable'}};
     const u=new URL(url,location.href),doc=s=>RR.docs[s]||(RR.docs[s]={}),rev=s=>String(RR.revs[s]||0);
     const reply=s=>({schemaVersion:1,kind:'round-reads',session:s,since:SINCE,revision:rev(s),reads:JSON.parse(JSON.stringify(doc(s)))});
     if(!init?.method||init.method==='GET'){const s=sessionOf(u.searchParams.get('of'));
@@ -48,7 +49,15 @@
     const keyOf=word=>E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'))?.star.key;
     return {E,add,tools,reply,round,keyOf,later(){late=true;}};};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>{
+      const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
+      const bytes=await (await fetch(new URL(name,base))).text();
+      if(name!=='conversation.js')return row+bytes;
+      const r=await fetch(new URL('conversation-rounds.js',base));
+      if(r.status===404){window.u26RoundsModule='absent';return row+bytes;}
+      if(!r.ok)throw Error('Rounds loader response: '+r.status);
+      window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text();
+    };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js'].map(read));
@@ -231,6 +240,10 @@ let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.le
     check('phone: its receipt arrives: red "↓1" '+say(),pill.textContent==='↓1'&&pill.dataset.unseen==='final');
     await endInView('Interim answer');dotOf('Interim').click();await sleep(20);
     check('phone: read to its end it is still unread until Dan\'s ● marks it read '+say(),rounds().total===0&&state('Interim')===true);
+    record('P3.5 historical and viewed arrivals stay seen while offscreen live work cues amber · legacy host control',
+      checks.some(c=>c.passed&&c.name.startsWith('phone: your new message below, its round under way: amber'))&&
+      checks.some(c=>c.passed&&c.name.startsWith('phone: its receipt arrives: red'))&&
+      state('Opening')===true&&state('Interim')===true&&!pill.dataset.unseen);
 
     // A round with no reply at all (interrupted): no reply, so no read key: never unread, no dot.
     await touchTo(0);
@@ -554,15 +567,28 @@ let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.le
     // An older pane server: /api/marks/round-reads answers 404. Nothing unread, no dot, no Mark all read.
     await dscroll(0);D.round('Iota');dapi.state.nextPoll=0;await until(()=>!!drow('Iota answer')&&drounds().total===1,'desktop Iota');
     check('desktop 404: before it, one unread round below '+dsay(),drounds().total===1&&badge.textContent==='↓1');
+    badge.click();await sleep(30);
+    const keptReplies=dreplies(),keptDot=ddot('Iota'),keptTotal=drounds().total,beforeFailurePosts=RR.posts.length;
+    RR.unavailable=true;
+    try{
+      await deskReads.refresh();await sleep(20);
+      record('P4.29 unavailable marks keep last good values and read controls',
+        deskReads.status()==='unavailable'&&!deskReads.gone()&&keptTotal===drounds().total&&
+        keptReplies.every((li,i)=>dreplies()[i]===li)&&keptDot?.textContent==='●'&&ddot('Iota')?.textContent==='●'&&RR.posts.length===beforeFailurePosts);
+    }finally{RR.unavailable=false;await deskReads.refresh();}
+    de('history-rounds-close').click();await sleep(20);
     RR.gone=true;await dw.opcMarks.kind('round-reads').refresh();await sleep(20);
     badge.click();await sleep(30);
     check('desktop 404: the store answering 404 leaves nothing unread: the pill grey, no dot or gutter in the panel, no Mark all read '+dsay(),
       !dw.opcMarks.kind('round-reads').available&&drounds().total===0&&!badge.dataset.unseen&&!dlist.querySelector('.round-read')&&
       dreplies().every(n=>n.dataset.state==='read')&&de('history-rounds-seen').hidden&&de('history-rounds-summary').textContent==='Nothing unread');
+    record('P4.30 a marks kind 404 removes read controls without removing represented items',
+      !!keptDot&&deskReads.gone()&&!dlist.querySelector('.round-read')&&!!dli('Iota')&&
+      dreplies().length===keptReplies.length&&RR.posts.length===beforeFailurePosts);
     de('history-rounds-close').click();RR.gone=false;
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,module:window.u26RoundsModule},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>
