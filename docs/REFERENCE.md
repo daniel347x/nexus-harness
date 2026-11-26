@@ -1209,13 +1209,13 @@ not ready, open it and run `oc.sh standing ensure` once.
 
 ## The frozen state: freeze, unfreeze, frozen, pin, unpin, release
 
-MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole subtree) is finished: the Workflowy daemon refuses every write to it (`frozen_target`, nothing written) while it stays in place, readable, with its handle. A pinned page (`#pinned`) will still be written and cannot be frozen. The daemon keeps a register of freezes and a journal of writes under the archive folder's `state\`; the archive cut will move only frozen pages that waited out the window. These commands share `scripts/oc_freeze.py`; each prints what the daemon answered. Until Dan's attended daemon restart the daemon has none of these verbs: each command says so and changes nothing.
+MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole subtree) is finished: the Workflowy daemon refuses every write to it (`frozen_target`, nothing written) while it stays in place, readable, with its handle. A pinned page (`#pinned`) will still be written and cannot be frozen. The daemon keeps a register of freezes and a journal of writes under the archive folder's `state\`; the archive cut moves only frozen pages that waited out the window. A page with neither mark is live: writable, and never moved by the cut. On a frozen page the daemon still allows other trailing tags, completing and uncompleting, and a move of the frozen root as a whole; `#frozen` and `#pinned` themselves change only through the freeze and pin verbs, never through a tag verb or a rename. A `#frozen` typed or deleted by hand is adopted at the daemon's next cache refresh. A refused write, or a change made outside the daemon, makes the root **contested**: the cut never moves it until it is unfrozen or reaffirmed (`node.freeze.reaffirm`, which has no companion command). These commands share `scripts/oc_freeze.py`; each prints what the daemon answered. A daemon without these verbs makes each command say so and change nothing. The daemon's own verbs are `node.freeze`, `unfreeze`, `pin`, `unpin`, `freeze.status`, `freeze.verify`, `freeze.reaffirm`, `freeze.release`, `freeze.release_revoked` and `activity`: `freeze.status` and `activity` only read, and `freeze.verify` records a root it finds changed as contested.
 
 - `oc.sh freeze "[ap:X]" … --basis CODE [--basis-ref "[ap:R]"] [--by WHO]` freezes pages. Basis codes: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once`, `backfill`. It refuses, before calling the daemon, a program's `📁 Working notes` or `📚 Doctrine pointers` container (a direct child of the root): freeze the finished pages inside it. The daemon refuses a `#prog-root` node, a Cartographer-mapped node and a subtree holding a pinned page.
 - `oc.sh unfreeze "[ap:X]" … --reason "…"` reopens pages whose work continues (only pages you own and still work). A node that is only inside a frozen page is refused, naming the root to unfreeze.
 - `oc.sh pin | unpin "[ap:X]" … --reason "…"` marks or clears pages that live long.
 - `oc.sh frozen "[ap:PROG]" [--json]` lists the program's frozen roots (registered or only marked, contested or not) with the complete work days each has waited of W, its pins and release, and the work-day evidence.
-- `oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. A program that is not running then empties after the grace.
+- `oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. It records the word and moves nothing: roots frozen before it become ripe once the grace has passed, each only if still frozen, uncontested, verified equal, unpinned and free of a live socket, and only when a cut runs. A work write in the program ends it. A seal is a different act: it archives the whole program at the next archive run, and discharges nothing its card still owes.
 - `oc.sh card "[ap:PROG]" --result "…" --halted --pin "[ap:HALT]" --pin "[ap:…]"` is the one act at a halt (§8.2): it pins the halt record, its page for the human and every page the program writes when it resumes.
 - `oc.sh registry state "[ap:PROG]" [--target "[ap:S]"] [--apply]` writes the root's `program_interface.state` pointer to its one ConductorState (§9.2; dry run by default). It refuses unless the target is the direct root child titled `⚙️ ConductorState ·`, and when two children carry that title; it changes nothing else in the root note. `oc.sh launch` writes it too. Every ConductorState reader takes the pointer, else the one root child titled `⚙️ ConductorState ·`; a pointer that does not resolve, two titled children or a state that does not parse is an error, never a read of another page. `oc.sh records_check` prints the pointer and whether it resolves.
 - `oc.sh freeze_sweep "[ap:PROG]" [--apply] [--json]` (§7.3) freezes what the program's own records already show as finished: S1 an accepted FINAL's scope; S2 `prog-steer`/`prog-closed` records, finished Navigator accounts and Conductor Reports, one work day old; S3 a page ending in a Result not titled as continuing, and S4 a typed record beneath the root, each untouched for W work days. Dry run by default: every match with the gate that holds it (control record, pin, live socket, no work day, the rule's window) and the live-session list (each session of the program, its recorded socket and why it is live: turn running, input unanswered, background work pending, or unclear). `--apply` freezes only ungated matches, basis `sweep_S1` … `sweep_S4`.
@@ -1225,7 +1225,7 @@ MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole
 
 ## Archive cut at a wave boundary
 
-`bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews a cut; `--apply` moves what ripened. A **candidate** is a frozen
+`bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews a cut; `--apply` moves what ripened. The preview moves nothing and writes no page, but it is not write-free: planning calls `freeze.verify` on every candidate (`read_facts`), and a root found changed is recorded as contested. `oc.sh frozen`, `oc.sh freeze_sweep` without `--apply` and the offline `--snapshot` plan write nothing. A **candidate** is a frozen
 root — a page carrying `#frozen`, or one the daemon's freeze register holds frozen — with no frozen ancestor beneath the
 program root; a program root that is itself frozen, or lies inside a frozen page, has none, and its pages leave with that
 page. A candidate is **ripe** when (1) the register holds it frozen and uncontested and its mark is on the page; (2) W
@@ -1239,7 +1239,7 @@ facts (ids, parents, bytes): never a ConductorState, keep list, scope list, in-f
 record. A title only names the Dock and its archive file. The registry is read only for the earlier-record Dock's Conductor
 number and to find the program's sessions. The freeze sweep (`oc.sh freeze_sweep`) is what freezes finished pages from the
 program's records; the cut never decides that a page is finished. A program is **held**, and nothing moves, only when a fact
-cannot be read: a daemon without the freeze verbs (before Dan's attended restart every program is held this way), an
+cannot be read: a daemon without the freeze verbs, an
 unreadable or partly malformed register, an unreadable journal, live sessions or a live socket that cannot be read, a failed
 `freeze.verify`, a parent cycle.
 `--finished`, `--narrow-keep`, `--empty-keep` and every keep-list hold, warning and override are removed. With
@@ -1286,8 +1286,8 @@ every day, at a wave boundary, and when it is finished*.
 
 ## Archive daily
 
-`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing to Workflowy;
-the daily archive stays halted until Dan turns it back on (§11). With `--apply`, it seals done quick programs after two
+`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing a page. It is not write-free: like the cut's preview it calls `freeze.verify` on every candidate, so a changed root is contested, and it writes its own `daily-‹UTC›Z.json` report, which `--status` then reads as the newest whole run. Bare `oc.sh archive_schedule` runs this same preview.
+The daily archive stays halted until Dan turns it back on (MasterSpec [ap:NMAS6N] §11): its timer is disabled on purpose. With `--apply`, it seals done quick programs after two
 quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
 least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's
 clock, so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic
@@ -1312,10 +1312,10 @@ but a seal archived with its program cannot be undone.
 `oc-archive-daily.timer` is the only scheduled owner. It runs `oc.sh archive_daily --apply` at **19:00 UTC**
 (2 PM Eastern standard time, 3 PM daylight time), once a day with no catch-up runs. It is a **system** unit in
 `/etc/systemd/system` running as the installing user (User, Group, HOME), like the backup and History-capture
-timers, so a lost home cannot take it. Install it, or refresh it after a unit change, from the primary checkout
+timers, so a lost home cannot take it. Turning it on is Dan's act alone, and `--install` is that act: it installs or refreshes the units and then runs `systemctl enable --now`, so no form of it only installs. It runs from the primary checkout
 with `bash scripts/oc.sh archive_schedule --install` (as the user, not root: it calls `sudo -n` itself; rewrites a
 unit only when its text changed; keeps the slot clock; disables, never deletes, an old user-unit copy). Stop
-future runs with `sudo systemctl disable --now oc-archive-daily.timer`. The service needs the Windows Workflowy
+future runs with `sudo systemctl disable --now oc-archive-daily.timer`. Before it is enabled again §11 must hold: the daemon and the doctrine installed, the plan over every program checked, the backfill reported with Dan's release answers, one attended plan and apply, the window settings confirmed; and, before any unattended `--sweep-apply`, the open question of pages beneath a live or unclear session's socket settled. The service needs the Windows Workflowy
 daemon and may need a connected tab; a run longer than 20 hours is stopped. It writes the usual
 `~/.local/state/opencode-companion/archive/daily/daily-‹UTC›Z.json` receipt and logs to
 `journalctl -u oc-archive-daily.service`.
@@ -1353,7 +1353,7 @@ check-in run.
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
 ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
-verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks.
+verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. While the halt stands, a disabled timer is the expected reading: the line `⚠️ the archive timer is disabled: oc.sh archive_schedule --install` and the missed-slot line are not faults, and the hint is not permission to install. The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
 `--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`
@@ -1382,10 +1382,11 @@ daily's own still-large rule), or never planned it (a quick program is never cut
 labelled hint. Each is a failure to archive the Manager looks into; the daily's notice names a full program again
 every run while it stays large. The plan ends with the Residue and Board lines that will point at a moved or an
 archived node, for the Manager. Each move row in the apply receipt keeps the root's clock from before the move.
+The dry run exports the block once to a private folder it removes, calls no `freeze.verify` and contests nothing. Its plan is deterministic (no model: the same records give the same plan), but it rests on records, not on the frozen state: cards and status words, seals, Residue and the Board, Keep marks, the seal's quiescence check and, for the external write targets, each forward program's ConductorState `keep_writable.nodes` (`keep_targets`). A stale list moves the wrong pages or leaves a written one behind, and a page in the block that a program outside the block still writes is not seen unless Residue cites it or `--forward` names it. There is no range form: the command plans, exports and deletes exactly one subtree, and `--apply` honours only a dry run of that same `--from`, so one session Dock at a time or one container holding only session Docks is the check.
 `--apply` needs a dry run of the same `--from` in the last 24 hours and stops if anything that dry run moved forward
 would now be archived, or a root it never showed would be. It refuses within an hour before the daily's 19:00 UTC
 slot and while it runs, while a Seal all is queued or running, and while the daily's cut lock
-(`/tmp/oc_archive_cut.lock`) is held. Then: the moves (each read live first; gone or already moved is normal), and,
+(`/tmp/oc_archive_cut.lock`) is held. With the timer disabled the slot never advances, so the slot refusal covers 18:00 UTC to midnight UTC every day. Then: the moves (each read live first; gone or already moved is normal), and,
 under the block's programs' seal locks, one verified export installed as `ManagerLibrary\workflowy\manager-sessions-
 NNN-MMM.json` (never replacing a file), the export checked again, one `system.cache.refresh`, a second export
 compared with the first (an edit between export and delete stops the run and removes its file), then `node.delete`: a
