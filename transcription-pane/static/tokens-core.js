@@ -1,8 +1,9 @@
 'use strict';
 
 // 📊 Tokens, the DOM-free half: how a request is built from the pane's choices, how numbers and times are written, how
-// series stack, what the snapshot files hold and what the "about this view" panel says. Nothing here reads the page or the
-// network, so Node tests it directly (tests/tokens-core.test.cjs); static/tokens.js draws with it.
+// series stack, where a subscription's window lands (the burn overlay's arithmetic), what the snapshot files hold and what
+// the "about this view" panel says. Nothing here reads the page or the network, so Node tests it directly
+// (tests/tokens-core.test.cjs); static/tokens.js draws with it.
 const opcTokensCore = (() => {
   const SCHEMA = 1;
   const BUCKETS = [30, 60, 300, 900, 3600, 21600, 86400];
@@ -253,6 +254,186 @@ const opcTokensCore = (() => {
     return map;
   }
 
+  // ---- subscription burn (the answer's `burn`: pane_tokens._burn)
+  // One pill per thing that can be burned through. The server sends each window's reset periods with what was used at
+  // their start, their recorded reset time and cells of burn [index, metered, provisional, outside] in points of the
+  // window (a percent of its allowance); everything else is arithmetic here, so another granularity asks nothing.
+  // The one number: WHERE THE WINDOW LANDS. A stretch's pace, kept up to the window's recorded reset, added to what was
+  // used when the stretch began: over 100 it runs out before the reset (too fast). A stretch as long as the window or
+  // longer has no landing: it is a share, how much of one window's allowance that stretch burned. Too slow is judged on
+  // the pace of the last day (or the stretch, when longer), never on one quiet quarter-hour: under burn.cold (70).
+  const BURN = [['auto', 'auto'], ['900', '15 min'], ['3600', '1 h'], ['21600', '6 h'], ['86400', 'day'], ['604800', 'week'], ['off', 'off']];
+  const BURN_SIZES = [900, 3600, 21600, 86400, 604800], BURN_COLUMNS = 200, BURN_BANDS = 3, BURN_DAY = 86400;
+  const BURN_CENT = 0.005;     // dollars under half a cent in a stretch are no burn worth a number
+  // One hue per provider, lightness by account, Fable its own violet; never the bars' palette, which changes with the split.
+  const BURN_COLORS = {claude: ['#ff8a3d', '#ffc08a', '#c2652b'], chatgpt: ['#2fd39a', '#8be8c8', '#1f9a70'], kimi: ['#4c9bff', '#9cc6ff'], glm: ['#35d0e0', '#98e6ee'],
+    grok: ['#9fb4cc', '#ced9e6'], openrouter: ['#7f8cff', '#b9c0ff'], ollama: ['#c9b38a', '#e3d5b9'], go: ['#a8e05f', '#cfee9f'], cmdcode: ['#f2d45c', '#f8e79f'],
+    opendesign: ['#e58fd0', '#f2c2e6'], other: ['#8794a8', '#b4bdcb']};
+  const BURN_MODEL_COLORS = {fable: ['#b48cff', '#d3bcff', '#8b63d9']};
+  const burnChoice = value => (BURN.some(b => b[0] === String(value)) ? String(value) : 'auto');
+  const fmtBurn = size => (BURN.find(b => b[0] === String(size)) || [0, fmtDuration(size)])[1];
+  // auto: the finest size that is no finer than the bars' own bucket nor the server's cell and gives at most 200 buckets.
+  const burnAuto = (bucket, cell, span) => BURN_SIZES.find(s => s >= bucket && s >= cell && span / s <= BURN_COLUMNS) || BURN_SIZES[BURN_SIZES.length - 1];
+  // The granularity in use for a choice on an answer: {choice, size (0: nothing to draw), auto (what auto gives), refused
+  // {size: why} (finer than the server's cells for this view), fallback (a refused choice is drawn as auto)}.
+  function burnPlan(choice, answer) {
+    choice = burnChoice(choice);
+    const burn = answer?.burn, out = {choice, size: 0, auto: 0, refused: {}, fallback: false};
+    if (!burn || !Array.isArray(burn.pills)) return out;
+    out.auto = burnAuto(answer.bucket.seconds, burn.cell, answer.window.to - answer.bucket.t0);
+    for (const size of BURN_SIZES) if (size < burn.cell) out.refused[size] = fmtBurn(size) + ' needs a view of ' + (size < 3600 ? '8' : '45') + ' days or less';
+    if (choice === 'off') return out;
+    out.fallback = choice !== 'auto' && !!out.refused[choice];
+    out.size = choice === 'auto' || out.fallback ? out.auto : Number(choice);
+    return out;
+  }
+  // Buckets sit on the clock in New York (burn.offset), as the bars' own six-hour and day buckets do; weeks start Monday.
+  function burnStart(burn, size, at) {
+    const shift = size === 604800 ? 345600 : 0;
+    return Math.floor((at + burn.offset - shift) / size) * size - burn.offset + shift;
+  }
+  function burnBuckets(burn, size, from, to) {
+    const out = [];
+    for (let at = burnStart(burn, size, from); at < to && out.length < 6000; at += size) out.push({from: at, to: at + size});
+    return out;
+  }
+  // The burn made ready for judging: every period's cells with running sums, so any stretch is two look-ups.
+  function burnIndex(burn) {
+    const cells = list => { const idx = [], cum = [[0, 0, 0]]; for (const c of list || []) { const last = cum[cum.length - 1]; idx.push(c[0]); cum.push([last[0] + (c[1] || 0), last[1] + (c[2] || 0), last[2] + (c[3] || 0)]); } return {idx, cum}; };
+    const ready = w => ({...w, periods: (w.periods || []).map((p, k) => ({from: p.from, to: w.periods[k + 1] ? w.periods[k + 1].from : Infinity, usedAtStart: p.usedAtStart, resetsAt: p.resetsAt, ...cells(p.cells)}))});
+    return {burn, pills: (burn.pills || []).map(pill => ({pill, windows: (pill.windows || []).map(ready), balance: pill.balance ? ready(pill.balance) : null, usd: pill.usd ? cells(pill.usd) : null}))};
+  }
+  function burnSum(rows, c0, c1) {
+    const at = c => { let lo = 0, hi = rows.idx.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (rows.idx[mid] < c) lo = mid + 1; else hi = mid; } return lo; };
+    const a = rows.cum[at(c0)], b = rows.cum[at(c1)];
+    return [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  }
+  const burnCell = (burn, at, up) => (up ? Math.ceil : Math.floor)((at - burn.t0) / burn.cell);
+  // One window in one stretch [from, to): {burn, metered, provisional, outside (points), used (at its start), rate (points a
+  // second, on the part that has passed), left (seconds to the reset), lands | share, total (all its parts)}; null where
+  // the meter was not read. A stretch that holds a reset is judged in its parts and the worse one is given; a part under
+  // a third of the stretch is ignored. No reset time on the readings (a rolling window nobody has opened): lands = rate × P.
+  function burnJudge(index, w, from, to) {
+    const burn = index.burn, a = Math.max(from, burn.t0), b = Math.min(to, burn.asOf), size = to - from, P = w.seconds || null, parts = [];
+    if (!(b > a)) return null;
+    const c0 = burnCell(burn, a), c1 = burnCell(burn, b, true), total = {burn: 0, metered: 0, provisional: 0, outside: 0};
+    for (const p of w.periods) {
+      const lo = Math.max(a, p.from), hi = Math.min(b, p.to);
+      if (!(hi > lo)) continue;
+      const s = burnSum(p, c0, c1), before = burnSum(p, -Infinity, c0), amount = s[0] + s[1] + s[2];
+      const part = {from: lo, to: hi, burn: amount, metered: s[0], provisional: s[1], outside: s[2], used: p.usedAtStart + before[0] + before[1] + before[2],
+        rate: amount / (hi - lo), left: null, lands: null, share: null};
+      if (P && size >= P) part.share = part.rate * P;
+      else { part.left = finite(p.resetsAt) && p.resetsAt > lo ? p.resetsAt - lo : P; if (part.left) part.lands = part.used + part.rate * part.left; }
+      total.burn += amount; total.metered += s[0]; total.provisional += s[1]; total.outside += s[2];
+      parts.push(part);
+    }
+    if (!parts.length) return null;
+    const long = parts.filter(p => p.to - p.from >= (b - a) / 3), pool = long.length ? long : parts, value = p => p.lands ?? p.share ?? -1;
+    return {...pool.reduce((x, y) => (value(y) > value(x) ? y : x)), total, parts: parts.length};
+  }
+  // The slow lens at one moment (a stretch's end): the pace of the trailing max(size, a day), kept up to the reset. null
+  // where it cannot be judged: under a day of readings before it, no reset ahead, or a meter not read around that moment.
+  function burnCold(index, w, at, size) {
+    const burn = index.burn, e = Math.min(at, burn.asOf), h = Math.max(size, BURN_DAY);
+    if (!w.reading || e - h < burn.t0 || e > w.reading.at + burn.staleAfter) return null;
+    const p = w.periods.find(q => q.from <= e && e < q.to);
+    if (!p || !(finite(p.resetsAt) && p.resetsAt > e)) return null;
+    const c0 = burnCell(burn, e - h), c1 = burnCell(burn, e, true), sum = v => v[0] + v[1] + v[2];
+    const rate = w.periods.reduce((all, q) => all + sum(burnSum(q, c0, c1)), 0) / h, used = p.usedAtStart + sum(burnSum(p, -Infinity, c1));
+    const lands = used + rate * (p.resetsAt - e);
+    return {lands, used, rate, left: p.resetsAt - e, cold: lands < burn.cold};
+  }
+  const burnLongest = entry => entry.windows.reduce((best, w) => (!best || (w.seconds || 0) > (best.seconds || 0) ? w : best), null);
+  // One pill in one stretch: what its number is there. kind 'window': the worse landing of its windows (short: it is not
+  // its longest one), or its longest window's share when the stretch is as long as every window; over (lands past
+  // burn.over with burn there); approx (over half of the burn is provisional); stale (the stretch runs past the meter's
+  // newest reading by more than staleAfter); cold (the slow lens on its longest window; never for a model's own pill).
+  // kind 'balance': dollars an hour and the days the balance lasts at that pace. kind 'usd': list-price dollars only (no
+  // meter, or a meter gone quiet). burning: anything of this pill in the stretch.
+  function pillJudge(index, entry, from, to) {
+    const burn = index.burn, pill = entry.pill, a = Math.max(from, burn.t0), b = Math.min(to, burn.asOf), hours = (b - a) / 3600;
+    const dollars = rows => (rows && b > a ? burnSum(rows, burnCell(burn, a), burnCell(burn, b, true)) : [0, 0, 0]);
+    const usd = dollars(entry.usd)[0];
+    if (!entry.windows.length) {
+      if (!entry.balance) return {kind: 'usd', usd, perHour: hours > 0 ? usd / hours : 0, burning: usd >= BURN_CENT, over: false, cold: null};
+      const s = entry.balance.periods.reduce((all, p) => { const v = dollars(p); return [all[0] + v[0], all[1] + v[1], all[2] + v[2]]; }, [0, 0, 0]), spent = s[0] + s[1] + s[2], perHour = hours > 0 ? spent / hours : 0, left = entry.balance.reading?.remaining;
+      return {kind: 'balance', usd: spent, perHour, outside: s[2], provisional: s[1], daysLeft: perHour > 0 && finite(left) ? left / perHour / 24 : null, remaining: left,
+        burning: spent >= BURN_CENT, over: false, cold: null, stale: !!entry.balance.reading?.stale};
+    }
+    const longest = burnLongest(entry), judged = entry.windows.map(w => ({w, j: burnJudge(index, w, from, to)})).filter(x => x.j);
+    const landings = judged.filter(x => x.j.lands !== null), main = landings.length ? landings.reduce((x, y) => (y.j.lands > x.j.lands ? y : x)) : judged.find(x => x.w === longest) || judged[0];
+    const cold = pill.model ? null : burnCold(index, longest, to, to - from);
+    const burning = judged.some(x => x.j.total.burn > 0) || usd > 0;
+    if (!main) return {kind: 'window', window: longest, none: true, burning, over: false, cold, usd, stale: !!longest.reading?.stale};
+    const j = main.j, stale = !!main.w.reading && b > main.w.reading.at + burn.staleAfter;
+    return {kind: 'window', window: main.w, short: main.w !== longest, ...j, over: burnOver(j.lands, burn.over) && j.burn > 0, approx: j.burn > 0 && j.provisional > j.burn / 2,
+      stale, cold, burning, usd, pending: main.w.pending || null};
+  }
+  // Over the line: the figure as it is written (a whole percent) is past it, so "→ 100%" is never called too fast.
+  const burnOver = (lands, over = 100) => finite(lands) && Math.round(lands) > over;
+  // The shade's strength: faint just over the line, clear at 300 (Dan's own figure), full from 1,000.
+  const burnAlpha = (lands, over = 100) => (burnOver(lands, over) ? 0.08 + 0.34 * Math.min(1, Math.log10(lands / over)) : 0);
+  const burnColdAlpha = (lands, cold = 70) => (lands < cold ? 0.35 + 0.5 * Math.min(1, (cold - Math.max(0, lands)) / cold) : 0);
+  // A pill's colour: its family's hue, lighter for its second and third account; a model's own pill (Fable) its own hue.
+  function burnColor(pill, pills) {
+    const accounts = [...new Set((pills || []).filter(p => p.family === pill.family).map(p => p.account))], n = Math.max(0, accounts.indexOf(pill.account));
+    const scale = (pill.model && BURN_MODEL_COLORS[String(pill.model).toLowerCase()]) || BURN_COLORS[pill.family] || BURN_COLORS.other;
+    return scale[n % scale.length];
+  }
+  const fmtLands = n => '→ ' + Math.round(n).toLocaleString('en-US') + '%';
+  const fmtRate = perHour => (perHour >= 0.995 ? '$' + perHour.toFixed(perHour >= 100 ? 0 : 2) : perHour >= 0.01 ? '$' + perHour.toFixed(2) : perHour > 0 ? '<$0.01' : '$0') + '/h';
+  const windowName = w => (!w ? '' : w.seconds === 18000 ? '5h' : w.seconds === 604800 ? 'week' : w.seconds >= 28 * 86400 ? 'month' : w.label || w.id);
+  // What a pill says for a judged stretch: {text ('' when there is nothing to say), mark ('▲' over, '▼' cold, '')}.
+  function pillWords(j) {
+    if (!j) return {text: '', mark: ''};
+    if (j.kind === 'usd') return {text: j.burning ? fmtRate(j.perHour) : '', mark: ''};
+    if (j.kind === 'balance') return {text: j.burning ? fmtRate(j.perHour) + (j.daysLeft !== null ? ' · ' + (j.daysLeft >= 100 ? Math.round(j.daysLeft) : j.daysLeft.toFixed(1)) + ' d left' : '') : '', mark: ''};
+    const mark = j.over ? '▲' : j.cold?.cold ? '▼' : '';
+    if (j.none || !(j.burn > 0)) return {text: j.cold?.cold ? fmtLands(j.cold.lands) : '', mark};
+    if (j.lands === null) return {text: (j.approx ? '~' : '') + Math.round(j.share) + '% of a ' + windowName(j.window), mark};
+    return {text: (j.short ? windowName(j.window) + ' ' : '') + (j.approx ? '~' : '') + fmtLands(j.lands), mark};
+  }
+  const fmtPoints2 = n => (Math.abs(n) >= 10 ? n.toFixed(1) : n.toFixed(2));
+  // A pill's own explanation (its hover text): each window in words for the whole view (rest: pillJudge over it).
+  function pillTitle(index, entry, from, to) {
+    const burn = index.burn, pill = entry.pill, lines = [pill.name + (pill.plan ? ' · ' + pill.plan : '') + (pill.labels?.length > 1 ? ' · read as ' + pill.labels.join(' and ') : '')];
+    const age = at => (burn.asOf - at < 90 ? 'at the view’s edge' : fmtDuration(burn.asOf - at) + ' before the view’s edge');
+    if (pill.noMeter) lines.push(pill.noMeter.since ? 'No meter reading since ' + fmtClock(pill.noMeter.since) + ': list-price dollars only, never a percent.' : 'No meter reading: list-price dollars only, never a percent.');
+    for (const w of entry.windows) {
+      const j = burnJudge(index, w, from, to), cold = pill.model ? null : burnCold(index, w, to, to - from), r = w.reading, bits = [];
+      bits.push((w.label || w.id) + (w.estimated ? ' (est.: our own calls at list prices)' : '') + ': ' + fmtPoints2(r.used) + '% used');
+      if (finite(r.resetsAt) && r.resetsAt > burn.asOf) bits.push('resets in ' + fmtDuration(r.resetsAt - burn.asOf));
+      const apart = j ? [[j.total.outside, ' outside the ledger'], [j.total.provisional, ' provisional']].filter(x => x[0] > 0.005).map(x => fmtPoints2(x[0]) + x[1]) : [];
+      if (j && j.total.burn > 0) bits.push('this view burned ' + fmtPoints2(j.total.burn) + ' points' + (apart.length ? ' (' + apart.join(', ') + ')' : '') + (j.lands !== null ? ', ' + fmtLands(j.lands) : j.share !== null ? ', ' + Math.round(j.share) + '% of one ' + windowName(w) : ''));
+      else bits.push('no burn in this view');
+      if (cold) bits.push('the last day’s pace ' + fmtLands(cold.lands));
+      bits.push((r.stale ? 'meter last read ' : 'meter read ') + age(r.at));
+      if (finite(w.step)) bits.push('reports in steps of ' + (w.step >= 0.5 ? Math.round(w.step) : w.step.toFixed(2)));
+      if (w.pending) bits.push(fmtInt(w.pending.trips) + ' call' + (w.pending.trips === 1 ? '' : 's') + ' not yet on the meter');
+      lines.push(bits.join(' · '));
+    }
+    if (entry.balance) { const r = entry.balance.reading; lines.push((entry.balance.label || 'balance') + ': ' + fmtUsd(r.remaining) + ' left · no window, so no percent and no shade: dollars an hour, and the days it lasts at that pace' + (r.stale ? ' · last read ' + age(r.at) : '')); }
+    if (pill.trips) lines.push(fmtInt(pill.trips) + ' round trip' + (pill.trips === 1 ? '' : 's') + ' in this view' + (pill.unpriced ? ' (' + fmtInt(pill.unpriced) + ' unpriced)' : ''));
+    lines.push('→ N%: where the window lands if this pace keeps up to its reset. Over 100 it runs out early (▲); under ' + burn.cold + ' on the last day’s pace it is left unused (▼). Click: mute.');
+    return lines.join('\n');
+  }
+  // What the ribbon's ⓘ and "About this view" say of the burn: the measure, the two lines, and what was merged, left out,
+  // unmatched or has no meter.
+  function burnAbout(burn) {
+    const out = ['Subscription burn: one pill per account (a model’s own weekly meter, Fable’s, is a pill of its own). The meter says how much (readings every five minutes), the ledger’s calls say when: between two readings the meter’s own movement is shared over that subscription’s calls by their value; a movement with none of our calls is “outside the ledger”; calls since the meter last moved are provisional (~). It counts every call on the subscription, whatever programs are selected.',
+      '→ N% is where a window lands if a stretch’s pace keeps up to the window’s recorded reset: over ' + burn.over + ' it runs out early (the shade behind the bars); under ' + burn.cold + ' on the last day’s pace it is being left unused (the strip under the axis). These are the allocator’s own line and formula. The “points per subscription” cards above are another estimate (by family, on the last six hours’ rate): never read the two as one figure.'];
+    const none = burn.pills.filter(p => p.noMeter).map(p => p.name), stale = burn.pills.filter(p => !p.noMeter && p.windows?.length && p.windows.every(w => w.reading.stale)).map(p => p.name);
+    if (none.length) out.push('No meter reading in this span: ' + none.join(', ') + ' (list-price dollars only).');
+    if (stale.length) out.push('Meter not read near the view’s edge: ' + stale.join(', ') + '.');
+    for (const m of burn.merged || []) out.push('Merged: ' + m.provider + ' ' + m.labels.join(' + ') + ' as ' + m.as + ' (' + m.why + ').');
+    for (const s of burn.skipped || []) out.push('Left out: ' + s.provider + ' ' + s.account + ' ' + s.window + ' (' + s.why + ').');
+    const lost = (burn.unmatched || []).filter(u => u.trips > 0);
+    if (lost.length) out.push('Calls that match no login, given to no pill: ' + lost.map(u => fmtInt(u.trips) + ' on ' + u.provider + ' labelled “' + (u.account || 'none') + '” (' + fmtUsd(u.usd) + ')').join('; ') + '.');
+    out.push('Burn through ' + fmtClock(burn.asOf) + ', in ' + fmtDuration(burn.cell) + ' cells; a meter’s age is counted from there.');
+    return out;
+  }
+
   // ---- the pivot's column headers
   // A name longer than CODE_LIMIT characters would make its column as wide as itself, and a heat map is read whole only when
   // its columns are narrow. So a long name is shown as a short code read off its own words: the initials of what stands
@@ -348,6 +529,7 @@ const opcTokensCore = (() => {
     if (answer.forkliftSessions) out.push('A forklift’s own sessions count in the program it launched, as in oc.sh view --usage.');
     if (answer.bucket.adjusted) out.push('The ' + fmtBucket(answer.bucket.asked) + ' bucket would make too many bars for this range, so it is ' + fmtBucket(answer.bucket.seconds) + '.');
     if (answer.windowTotals?.outsideSelection) out.push(fmtInt(answer.windowTotals.outsideSelection) + ' round trips in this window are outside the selection.');
+    if (answer.burn?.pills) out.push(...burnAbout(answer.burn));
     return out;
   }
 
@@ -389,6 +571,8 @@ const opcTokensCore = (() => {
     buildRequest, compareWindow, REFRESH, PROBE, ON_SHOW, RETRY, AUTO, refreshChoice, pace, dueAt, fmtPace, nextCheck, ledgerWords,
     lookWords, refreshTitle, rowValue, fmtMeasure, measureName, seriesValues, stack, hitStack, splitIndex, segmentRows, colorOf,
     colorMap, CODE_LIMIT, columnCodes,
+    BURN, BURN_SIZES, BURN_BANDS, BURN_COLORS, burnChoice, fmtBurn, burnAuto, burnPlan, burnStart, burnBuckets, burnIndex, burnJudge, burnCold, pillJudge,
+    burnOver, burnAlpha, burnColdAlpha, burnColor, fmtLands, pillWords, pillTitle, burnAbout,
     niceTicks, timeTicks,
     selectionText, modeText, caption, honesty, csvTimeline, csvBreakdown, fileStem};
 })();

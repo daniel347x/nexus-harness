@@ -211,3 +211,111 @@ test('the snapshot files: bucket by series, every row with the total, and a name
   assert.equal(C.fileStem(A.all,state),'tokens_20270115T0800Z_20270115T1100Z_all-programs');
   assert.equal(C.fileStem(A.pieces,{programs:[{key:'[ap:FULLAA]',label:'The full fixture'}]}),'tokens_20270115T1000Z_20270115T1100Z_pieces_The-full-fixture');
 });
+
+// ---- subscription burn: where a window lands (the arithmetic behind the ribbon, the shade and the strip)
+const B=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/tokens/burn.json'),'utf8'));
+const WEEK=604800,EVEN=100/(WEEK/900);            // a week's even pace: points per 15 minutes
+// A burn of one pill with one window: periods are [from, usedAtStart, resetsAt, {seconds from t0: [metered, provisional, outside]}].
+function burnOf(periods,{seconds=WEEK,t0=T0-86400,asOf=T0+7*86400,cell=900,model=null,stale=false,readAt=null}={}){
+  const window={id:'w',label:'weekly',seconds,step:1,estimated:false,rate:null,pending:null,reading:{at:readAt??asOf,used:0,resetsAt:periods[periods.length-1][2],stale},
+    periods:periods.map(([from,usedAtStart,resetsAt,cells])=>({from,usedAtStart,resetsAt,cells:Object.entries(cells).map(([at,v])=>[(Number(at)-t0)/cell,...v]).sort((a,b)=>a[0]-b[0])}))};
+  const burn={asOf,cell,step:60,t0,count:Math.ceil((asOf-t0)/cell),lead:86400/cell,offset:-18000,over:100,cold:70,staleAfter:900,
+    pills:[{key:'p',family:'claude',account:'personal',labels:['personal'],name:'Claude personal',model,plan:null,trips:1,unpriced:0,windows:[window]}],unmatched:[],merged:[],skipped:[]};
+  const index=C.burnIndex(burn);
+  return {burn,index,entry:index.pills[0],w:index.pills[0].windows[0]};
+}
+const near=(a,b,eps=1e-6)=>assert.ok(Math.abs(a-b)<=eps,a+' is not '+b);
+
+test('the number is where the window lands: Dan\'s 532% at a window\'s start, and one tenth left with ten times the pace is on track',()=>{
+  const fresh=burnOf([[T0,0,T0+WEEK,{[T0]:[5.32*EVEN,0,0]}]]),j=C.burnJudge(fresh.index,fresh.w,T0,T0+900);
+  near(j.lands,532);near(j.used,0);assert.equal(j.left,WEEK);assert.equal(C.fmtLands(j.lands),'→ 532%');
+  const judged=C.pillJudge(fresh.index,fresh.entry,T0,T0+900);
+  assert.equal(judged.over,true);assert.deepEqual(C.pillWords(judged),{text:'→ 532%',mark:'▲'});
+  const late=T0+WEEK-WEEK/10,tenth=burnOf([[T0,0,T0+WEEK,{[late]:[10*EVEN,0,0]}]]),k=C.pillJudge(tenth.index,tenth.entry,late,late+900);
+  near(k.lands,100);assert.equal(k.over,false);assert.equal(C.burnAlpha(k.lands),0);     // right on track: no shading
+  const used=burnOf([[T0,40,T0+WEEK,{[T0]:[1,0,0],[late]:[10*EVEN,0,0]}]]),m=C.burnJudge(used.index,used.w,late,late+900);
+  near(m.used,41);near(m.lands,141);                                // what was used before the stretch counts: the same pace now overruns
+});
+
+test('a stretch as long as the window is a share, never a landing; the newest stretch is judged on the part that has passed',()=>{
+  const five=burnOf([[T0,0,T0+18000,{[T0]:[10,0,0],[T0+3600]:[20,0,0]}]],{seconds:18000}),j=C.pillJudge(five.index,five.entry,T0,T0+21600);
+  assert.equal(j.lands,null);near(j.share,30/21600*18000);assert.equal(j.over,false);assert.equal(C.pillWords(j).text,'25% of a 5h');
+  const hour=C.burnJudge(five.index,five.w,T0,T0+3600);near(hour.lands,0+10/3600*18000);          // inside the window: a landing again
+  const now=burnOf([[T0,0,T0+WEEK,{[T0]:[1,0,0]}]],{asOf:T0+300}),part=C.burnJudge(now.index,now.w,T0,T0+900);
+  near(part.rate,1/300);near(part.lands,1/300*WEEK);                // five minutes have passed, not fifteen
+  assert.equal(C.burnJudge(now.index,now.w,T0+900,T0+1800),null);   // nothing of this stretch has happened yet
+  assert.equal(C.burnJudge(now.index,now.w,T0-3*86400,T0-2*86400),null);   // before the first reading: not judged
+});
+
+test('a stretch that holds a reset is judged in its two parts, the worse one given; a part under a third is ignored',()=>{
+  const reset=T0+1800,two=burnOf([[T0-3600,90,reset,{[T0]:[2,0,0]}],[reset,0,reset+WEEK,{[T0]:[1,0,0],[T0+3600]:[0.5,0,0]}]],{cell:3600});
+  const j=C.burnJudge(two.index,two.w,T0,T0+3600);
+  assert.equal(j.parts,2);near(j.total.burn,3);                     // 2 points before the reset, 1 after, one cell shared by both periods
+  near(j.used,0);near(j.burn,1);near(j.lands,1/1800*WEEK);          // the new period's half lands worse than the old one's (90 + 2 at its reset)
+  const old=C.burnJudge(two.index,two.w,T0-3600,T0);near(old.used,90);
+  const sliver=burnOf([[T0-3600,90,T0+600,{[T0]:[9,0,0]}],[T0+600,0,T0+600+WEEK,{[T0]:[0.1,0,0]}]],{cell:3600}),s=C.burnJudge(sliver.index,sliver.w,T0,T0+3600);
+  near(s.used,0);near(s.burn,0.1);                                  // the ten minutes before the reset are under a third: ignored
+});
+
+test('too slow is judged on the last day\'s pace, at a stretch\'s end, and only where the meter was read',()=>{
+  const cells={};for(let n=0;n<24;n++)cells[T0+n*3600]=[0.5,0,0];                     // 12 points in the day before T0 + 24 h
+  const slow=burnOf([[T0,30,T0+3*86400,cells]],{t0:T0,asOf:T0+2*86400}),at=T0+86400;
+  const cold=C.burnCold(slow.index,slow.w,at,900);
+  near(cold.used,42);near(cold.lands,42+12/86400*(2*86400));assert.equal(cold.cold,true);          // 66: under 70
+  assert.equal(C.burnCold(slow.index,slow.w,at-3600,900),null);     // under a day of readings before it
+  assert.equal(C.burnCold(slow.index,slow.w,T0+2*86400,WEEK),null);  // a week's stretch needs a week before it
+  const quiet=C.pillJudge(slow.index,slow.entry,at,at+900);         // an idle quarter-hour is not "too slow": the day decides
+  assert.equal(quiet.burning,false);assert.equal(quiet.cold.cold,true);assert.deepEqual(C.pillWords(quiet),{text:'→ 65%',mark:'▼'});   // its slow number: the day's landing
+  const stale=burnOf([[T0,30,T0+3*86400,cells]],{t0:T0,asOf:T0+2*86400,readAt:T0+86400,stale:true});
+  assert.equal(C.burnCold(stale.index,stale.w,T0+86400+7200,900),null);
+  const fable=burnOf([[T0,30,T0+3*86400,cells]],{t0:T0,asOf:T0+2*86400,model:'Fable'});
+  assert.equal(C.pillJudge(fable.index,fable.entry,at,at+900).cold,null);   // a model's own room is not wasted money
+});
+
+test('the granularity: auto on a day, a week and a month; a choice finer than the server\'s cells falls back; off draws nothing',()=>{
+  assert.equal(C.burnAuto(300,900,86400),900);assert.equal(C.burnAuto(3600,900,7*86400),3600);assert.equal(C.burnAuto(21600,3600,30*86400),21600);
+  assert.equal(C.burnAuto(60,900,3*86400),3600);assert.equal(C.burnAuto(86400,21600,400*86400),604800);   // at most 200 buckets
+  assert.deepEqual(C.burnPlan('auto',B.day),{choice:'auto',size:900,auto:900,refused:{},fallback:false});
+  assert.deepEqual(C.burnPlan('86400',B.day),{choice:'86400',size:86400,auto:900,refused:{},fallback:false});
+  assert.deepEqual(C.burnPlan('900',B.wide),{choice:'900',size:21600,auto:21600,refused:{900:'15 min needs a view of 8 days or less'},fallback:true});
+  assert.equal(C.burnPlan('off',B.day).size,0);assert.equal(C.burnPlan('nonsense',B.day).choice,'auto');
+  assert.equal(C.burnPlan('auto',A.all).size,0);                    // an answer without burn: nothing to draw
+  assert.deepEqual(C.buildRequest({},{last:86400},{burn:true}),{schemaVersion:1,last:86400,bucket:'auto',mode:'window',programs:'all',groupBy:['program'],measure:'tokens',top:12,burn:true});
+});
+
+test('buckets sit on New York\'s clock, weeks from Monday; the shade is a ramp; colours are fixed by account',()=>{
+  const burn=B.day.burn,day=C.burnStart(burn,86400,T0),week=C.burnStart(burn,WEEK,T0);
+  assert.equal(new Date(day*1000).toISOString(),'2027-01-15T05:00:00.000Z');          // midnight in New York
+  assert.equal(new Date(week*1000).toISOString(),'2027-01-11T05:00:00.000Z');assert.equal(new Date(week*1000).getUTCDay(),1);
+  assert.deepEqual(C.burnBuckets(burn,21600,T0,T0+3*H+1).map(b=>(b.from-T0)/H),[-3,3]);   // 05:00 and 11:00 UTC: 00:00 and 06:00 there
+  assert.equal(C.burnBuckets(burn,900,T0,T0+3*H).length,12);
+  assert.equal(C.burnAlpha(100),0);near(C.burnAlpha(300),0.08+0.34*Math.log10(3));near(C.burnAlpha(1000),0.42);near(C.burnAlpha(5000),0.42);
+  assert.ok(C.burnAlpha(101)>0.08&&C.burnAlpha(101)<0.09);assert.equal(C.burnAlpha(100.4),0);assert.equal(C.burnOver(100.4),false);assert.equal(C.burnOver(100.6),true);
+  const colors=burn.pills.map(p=>C.burnColor(p,burn.pills));
+  assert.deepEqual(colors.slice(0,4),['#ff8a3d','#b48cff','#ffc08a','#2fd39a']);         // Claude personal, its Fable, Claude work, ChatGPT
+  assert.equal(new Set(colors).size,colors.length);
+});
+
+test('a pill\'s words on the fixture: the worse window, provisional, a balance, no meter, and what About says',()=>{
+  const a=B.day,ix=C.burnIndex(a.burn),by=Object.fromEntries(ix.pills.map(e=>[e.pill.key,e])),bucket=n=>[T0+n*900,T0+(n+1)*900];
+  const words=(key,n)=>C.pillWords(C.pillJudge(ix,by[key],...(n===undefined?[T0,a.window.to]:bucket(n))));
+  assert.deepEqual(words('claude:personal'),{text:'→ 250%',mark:'▲'});assert.deepEqual(words('claude:personal/fable',0),{text:'→ 387%',mark:'▲'});
+  assert.deepEqual(words('claude:work'),{text:'→ 5%',mark:'▼'});assert.deepEqual(words('claude:personal',11),{text:'~→ 172%',mark:'▲'});   // over half provisional
+  const chat=C.pillJudge(ix,by['chatgpt:work'],...bucket(2));       // an hour's worth of a point with its reset five hours off: on track
+  assert.equal(chat.over,false);assert.ok(chat.lands>41&&chat.lands<100&&chat.burn>0);
+  const glm=C.pillJudge(ix,by.glm,...bucket(1));assert.equal(glm.short,false);assert.equal(glm.window.id,'weekly');assert.equal(C.pillWords(glm).text,'→ 30%');   // its week lands worse than its five hours
+  const tight=burnOf([[T0,10,T0+6*86400,{[T0]:[0.2,0,0]}]]),five={...tight.burn.pills[0].windows[0],id:'5h',label:'five-hour',seconds:18000,periods:[{from:T0,usedAtStart:80,resetsAt:T0+7200,cells:[[96,10,0,0]]}]};
+  tight.burn.pills[0].windows.unshift(five);const both=C.burnIndex(tight.burn),short=C.pillJudge(both,both.pills[0],T0,T0+900);
+  assert.equal(short.short,true);near(short.lands,80+10/900*7200);assert.deepEqual(C.pillWords(short),{text:'5h → 160%',mark:'▲'});   // the short window is the worse one: tagged
+  assert.deepEqual(words('openrouter',7),{text:'$5.36/h · 3.1 d left',mark:''});assert.deepEqual(words('openrouter',0),{text:'',mark:''});   // a cent smeared over a day is no burn
+  assert.deepEqual(words('go',3),{text:'$2.56/h',mark:''});assert.equal(C.pillJudge(ix,by.go,...bucket(3)).kind,'usd');
+  assert.deepEqual(words('grok'),{text:'',mark:''});assert.equal(C.pillJudge(ix,by.grok,T0,a.window.to).stale,true);   // not read for two hours: no slow verdict
+  const kimi=C.pillJudge(ix,by.kimi,...bucket(4));assert.equal(kimi.over,true);near(kimi.outside,kimi.burn);         // the meter's own movement, none of our calls
+  const title=C.pillTitle(ix,by['claude:personal'],T0,a.window.to);
+  assert.match(title,/weekly: 27\.0% used · resets in 3\.9 d · this view burned 7\.19 points \(3\.00 outside the ledger, 0\.39 provisional\), → 250%/);
+  assert.match(C.pillTitle(ix,by.go,T0,a.window.to),/No meter reading since Jan 1\d \d\d:00: list-price dollars only, never a percent/);
+  const about=C.honesty(a).join('\n');
+  assert.match(about,/The meter says how much/);assert.match(about,/No meter reading in this span: Go/);assert.match(about,/Meter not read near the view’s edge: Grok/);
+  assert.match(about,/Merged: zai default \+ main as main/);assert.match(about,/Left out: kimi main monthly:code \(the same meter as monthly\)/);
+  assert.ok(!C.honesty(A.all).some(line=>/Subscription burn/.test(line)));
+});
