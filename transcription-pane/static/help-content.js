@@ -6808,7 +6808,7 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['Nothing has left yet', 'After the cut everything is still in Workflowy, readable and writable. The cut only moves.'],
+              ['Nothing has left yet', 'After the cut everything is still in Workflowy, and still readable. The moved pages stay frozen, so writes to them are refused as before. The cut only moves pages within Workflowy: the export and the delete are later stages.'],
               ['By hand', '`oc.sh archive_cut "[ap:PROG]"` previews: it prints what would move, what stays, and why. `--apply` moves.'],
               ['A preview is not a write-free read', 'It moves nothing and writes no page. But to plan, it asks the daemon to check that every frozen page it considers is still exactly as it was frozen, and a page found changed is marked [[contested]] then and there. The mark is true, and it stays until the page is unfrozen or its freeze reaffirmed.'],
               ['Reads that write nothing', '`oc.sh frozen` and `oc.sh freeze_sweep` without `--apply`. And `oc.sh archive_cut "[ap:PROG]" --snapshot FILE`, which plans from a saved copy without the daemon: with no register and no journal in a file, it shows nothing as ripe.'],
