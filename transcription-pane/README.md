@@ -4130,6 +4130,28 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   right above the table and the whole name on hover (a click on a key line opens a name cut short); for one program, its **lines** as swimlanes
   on the timeline's own axis (a bar per component from its first round trip to its last, coloured by kind, unnamed work
   session by session) with the share of worker tokens placed in a line; histograms; a second window to compare.
+- **Subscription burn, on the timeline:** between the timeline's heading and its bars, a ribbon with **burn: auto · 15 min ·
+  1 h · 6 h · day · week · off** and one pill per subscription account (each Claude and ChatGPT login its own; Fable's weekly
+  meter a pill of its own, right after its login). A pill's number is **where the window lands**: *→ 335%* means that at
+  this pace, kept up to the window's recorded reset, it ends at 335% of its allowance (what is already used counts, so
+  one tenth of a week left with nothing used takes ten times the even pace and still reads *→ 100%*). At rest it is the
+  whole view's pace, with ▲ over 100 and ▼ when the last day's pace lands under 70 (the allocator's own *cold*, and its
+  formula). **Behind the bars** a stretch is shaded in the subscription's colour where its pace lands over 100: faint just
+  over, clear at 300, full from 1,000; several at once split the column (hottest on top, three at most, colours never
+  merged); hatched where over half of the burn is provisional or the meter was not read near that moment. **Under the
+  axis** a thin strip, one lane per subscription, is lit where the last day's pace leaves it unused. Pointing at a
+  bucket (anywhere in its column) fills the pills that are over there, outlines the ones that burn, dots the cold ones,
+  each with that bucket's number; the bar's own pop-up stays under the ribbon. A click mutes a pill (out of the shade and
+  the strip, still answering the pointer). The measure: the meter says how much (the readings the 5-minute sampler stores
+  in `quota_readings`), the ledger's calls say when (between two readings that differ, the movement is shared over that
+  subscription's calls by their value); a movement with none of our calls is *outside the ledger*, calls since the meter
+  last moved are *provisional* (`~`, at most one meter step). Never a guess shown as a number: a subscription with no
+  reading in the span (today Go, Command Code and Open Design, while `subscriptions.json` is missing) is a dashed pill
+  with list-price dollars an hour and *no meter since ‹date›*; a cash balance (OpenRouter) shows dollars an hour and the
+  days it lasts, no percent and no shade; a stretch as long as its window is a share (*25% of a 5h*), never a landing;
+  calls whose label matches no login are counted in the ribbon's ⓘ and in *About this view*, given to no pill. The burn
+  counts every call on the subscription, whatever programs are selected. `burn` and `burnMuted` are remembered with the
+  pane's other choices; another granularity asks the server nothing (15 min needs a view of 8 days or less, 1 h one of 45).
 - **What it does not hide:** *unplaced* (with the reason), *unknown* kind, *no row*, *program-wide*, *several units*,
   *(unnamed)* and *other* are rows of their own, never folded together; Claude's reasoning reads *in output*; unpriced and
   unknown-usage round trips are counted beside the totals; a subscription without a meter rate shows dollars or credits,
@@ -4145,7 +4167,7 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   CSV, the pivot's codes `columnCodes`; Node-tested), `tokens.html`, `tokens.css`. The desktop's band is `app.js` `tokensDock`
   with `columnDivider` (axis y) and `style.css` `#tokens-dock`; the phone's sheet is `tokens-open.js`. `POST /api/tokens` (`server.py`
   `_tokens_route`, `pane_tokens.py` `PaneTokens`, `compute`) takes `{schemaVersion 1, last | from+to, bucket, mode, programs,
-  groupBy, filters, measure, top, lines, hist}` behind the App's origin guard, reads one `mode=ro` snapshot on a worker
+  groupBy, filters, measure, top, lines, hist, burn}` behind the App's origin guard, reads one `mode=ro` snapshot on a worker
   thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
   helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
   (the Programs rows) is another route. Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
@@ -4157,11 +4179,23 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   and `hover` the one place that knows the pointer's bucket and colour (`ui.hover`). The route has no poller: the page's follower is `tokens.js` `arm`,
   `beat` and `check` (one timer, none while hidden) on `tokens-core.js` `nextCheck` and `PROBE`; `tokens.html` turns it on
   in a tab of its own and with `?live=1` (the band). A failed read keeps the last good answer with its own as-of.
+  The burn rides the view's own request (`burn: true`; never the compared window, the overview strip or a check, so
+  there is no second poller): `pane_tokens._burn` reads `quota_readings` from a day before the view's grid up to
+  `min(the window's end, asOf)` and makes one pass over `calls` on the same snapshot (periods by
+  `usage_db_quota._segments`, families by `oc_posture`'s own tables), and answers pills → windows → reset periods (what
+  was used at their start, their recorded reset time) → cells `[index, metered, provisional, outside]` in points of the
+  window, 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid; kept by build (`Cache.burns`). Measured on
+  the live ledger: 0.11 s for a day (26 KB), 0.35 s for a week (109 KB), about 1 s for a month. The page does the rest:
+  `tokens-core.js` `burnPlan`, `burnJudge` (lands, or a share), `burnCold`, `pillJudge`, `burnAlpha`, `BURN_COLORS`;
+  `tokens.js` `burnModel`, `paintRibbon`, `lightPills` (one more reader of `ui.hover`) and `drawTimeline`'s first layer and
+  strip. A server from before the flag refuses the body (400): the page asks once more without it and the ribbon says it
+  needs the restart.
 - **Activation and checks:** one guarded pane restart for the route, then a page reload; before it the pane says it needs
   the restart. `python3 transcription-pane/tests/run_isolated_pytest.py transcription-pane/tests/test_pane_tokens.py` (a
   synthetic ledger, never the live one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite
   tokens-view` (desktop width, a 390 px frame, the pivot's codes and key, the pop-up by colour, following the ledger on a clock moved by hand,
-  the band docked on the actual desktop page, the phone's sheet), whose answers are `pane_tokens`' own for that ledger.
+  the subscription-burn overlay down to its pixels, the band docked on the actual desktop page, the phone's sheet), whose
+  answers are `pane_tokens`' own for that ledger (`fixtures/tokens/answers.json`; with meter readings, `burn.json`).
   The band, the pivot's codes and the follower are browser assets: a page reload activates them. `buildSeconds` is the
   route's: until the pane server has restarted once, the page takes the nominal 15 minutes as the pace.
 

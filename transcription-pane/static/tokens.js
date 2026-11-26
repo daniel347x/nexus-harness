@@ -7,6 +7,9 @@
 // opens it in a sheet from its Context view. In a host that keeps it in view (options.live: the band, the page in a tab of
 // its own) it follows the ledger while it shows: a light check as often as the refresh choice says, and the view read again
 // when a new build has landed. Hidden (the band off, the tab away), it asks nothing.
+// The timeline carries the subscription-burn overlay: a ribbon of pills above it (one per subscription account, each with
+// where its window lands at the view's pace), shading behind the bars where a stretch's pace would run a window out before
+// its reset, and a thin strip under the axis where one is being left unused. The view's own request asks for it (burn).
 // Every chart is drawn on a canvas from the answer's own numbers, and a snapshot's PNG is made from those very canvases, so
 // the picture is the numbers. What the data cannot say (unplaced, unknown, no row, program-wide, several, unpriced, "in
 // output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
@@ -16,7 +19,8 @@ const opcTokens = (() => {
   const INK = '#c9d4e3', DIM = '#8794a8', GRID = '#273041', BG = '#11151c';
   const FONT = '12px system-ui, -apple-system, "Segoe UI", sans-serif';
   const DEFAULTS = {preset: '24h', custom: null, mode: 'window', bucket: 'auto', programs: 'all', dim: 'program', dim2: '', filters: {},
-    measure: 'tokens', family: 'claude', noCache: false, hist: false, histBy: 'kind', compare: '', inFlight: false, about: false, refresh: 'auto'};
+    measure: 'tokens', family: 'claude', noCache: false, hist: false, histBy: 'kind', compare: '', inFlight: false, about: false, refresh: 'auto',
+    burn: 'auto', burnMuted: []};
 
   function errorText(reply) {
     if (!reply || !reply.status) return 'the pane server did not answer' + (reply?.error ? ' (' + reply.error + ')' : '');
@@ -50,7 +54,7 @@ const opcTokens = (() => {
   //   id=opc-pane@tokensMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline whose pop-up gives the bar under the pointer (every colour, largest first) and under it the colour the pointer is on, split by the second dimension (pointAt is the one hit-test and hover the one place that knows the pointer's bucket and colour, ui.hover; tokens-core.js hitStack, segmentRows; with one dimension, or off the colours, the bucket's top sessions), the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. A repaint draws an open pop-up again from the new answer. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, pointAt, element}.,
+  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline whose pop-up gives the bar under the pointer (every colour, largest first) and under it the colour the pointer is on, split by the second dimension (pointAt is the one hit-test and hover the one place that knows the pointer's bucket and colour, ui.hover; tokens-core.js hitStack, segmentRows; with one dimension, or off the colours, the bucket's top sessions), the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. A repaint draws an open pop-up again from the new answer. The subscription-burn overlay rides the view's own request (burn true on the main read only; a server that refuses the flag is asked again without it and the ribbon says it needs a restart): the ribbon between the timeline's heading and its canvas holds the granularity (burn: auto, 15 min, 1 h, 6 h, day, week, off; remembered as burn; another size asks nothing, tokens-core.js burnPlan) and one pill per subscription (name, where its window lands at the view's pace, ▲ over 100, ▼ cold on the last day's pace; a click mutes it, remembered as burnMuted); drawTimeline draws first the shade behind the bars (burnModel: per burn bucket the pills over the line, split equally, hottest on top, three at most, alpha by tokens-core.js burnAlpha, hatched where provisional or stale) and under the baseline the strip of cold lanes; hover lights the pills from ui.hover (lightPills: filled where over, outlined where burning, dotted where cold, dimmer otherwise, each with that bucket's number) and placeTip keeps the pop-up under the ribbon. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, pointAt, burnModel, element}.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -64,9 +68,11 @@ const opcTokens = (() => {
     if (options.initial && typeof options.initial === 'object') Object.assign(state, options.initial);   // a link's own view (tokens.html?view=…)
     if (typeof state.filters !== 'object' || !state.filters) state.filters = {};
     state.refresh = C.refreshChoice(state.refresh);
+    state.burn = C.burnChoice(state.burn);
+    if (!Array.isArray(state.burnMuted)) state.burnMuted = [];
     const slots = {main: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}, other: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0},
       over: {answer: null, error: null, pending: 0, latest: 0, applied: 0, at: 0}};
-    const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0, hover: null};
+    const ui = {sort: {col: 'value', dir: -1}, history: [], geometry: {}, picker: '', hits: {lanes: []}, offset: 0, hover: null, noBurn: false, burn: null, lit: null};
     // Following the ledger. checked: when the view was last known to be current (read, or checked and found on the same
     // build); tried: the last attempt, which may have failed; note: what the last look found; next: the next check's moment.
     const follow = {timer: null, busy: false, checked: 0, tried: 0, next: null, note: null, error: null, checks: 0};
@@ -106,7 +112,8 @@ const opcTokens = (() => {
           slot.answer = data; slot.asked = asked; slot.error = null; slot.applied = mine; slot.at = clock();
           if (typeof data.servedAt === 'number') ui.offset = data.servedAt / 1000 - clock();
           if (main) { follow.checked = follow.tried = now(); follow.error = null; follow.note = {at: follow.checked, read: true, news: before ? (data.asOf !== before.asOf ? true : again ? false : null) : null}; }
-        } else slot.error = errorText(reply);  // the last good answer stays, with its own as-of
+        } else if (main && body.burn === true && reply?.status === 400 && /burn/.test(errorText(reply))) slot.refused = true;   // a server from before the burn: load asks again without it
+        else slot.error = errorText(reply);    // the last good answer stays, with its own as-of
       }
       if (same) paintStatus(); else if (name === 'over') { paintOver(); paintStatus(); } else paint();
       if (main) arm();
@@ -115,7 +122,10 @@ const opcTokens = (() => {
     // why: 'view' (the choices changed, or the first reading), or the same view read again: 'manual' (↻), 'show' (shown
     // again after five minutes), 'auto' (the follower found another build).
     async function load(why = 'view') {
-      const again = why !== 'view', good = await ask('main', C.buildRequest(state, windowOf()), again);
+      // The view's own request asks for its subscription burn (never the compared window, the overview strip or a check).
+      const again = why !== 'view', body = () => C.buildRequest(state, windowOf(), state.burn !== 'off' && !ui.noBurn ? {burn: true} : {});
+      let good = await ask('main', body(), again);
+      if (!good && slots.main.refused) { slots.main.refused = false; ui.noBurn = true; good = await ask('main', body(), again); }
       if (good && state.compare && slots.main.answer) {
         const w = C.compareWindow(slots.main.answer.window, state.compare);
         await ask('other', C.buildRequest({...state, lines: false, hist: false}, w, {bucket: slots.main.answer.bucket.seconds}), again);
@@ -387,11 +397,27 @@ const opcTokens = (() => {
     }
 
     // ---- the timeline
-    function drawTimeline(canvas, answer, colors, top) {
-      const width = Math.max(320, canvas.parentElement.clientWidth), height = width < 520 ? 190 : 250, ctx = prep(canvas, width, height);
-      const m = {l: 54, r: 10, t: 12, b: 22}, st = C.stack(answer.series, state.measure, state.noCache), n = answer.bucket.count;
+    // `over` (the main timeline with its subscription burn; else null): the shade is drawn first, behind the grid and the
+    // bars, over the plot only, and the strip under the baseline, above the time labels; the canvas grows by the strip.
+    function drawTimeline(canvas, answer, colors, top, over = null) {
+      const lanes = over ? over.lanes : [], laneH = lanes.length ? Math.max(2, Math.min(4, Math.floor(18 / lanes.length))) : 0, strip = lanes.length ? Math.min(18, lanes.length * laneH) + 3 : 0;
+      const width = Math.max(320, canvas.parentElement.clientWidth), height = (width < 520 ? 190 : 250) + strip, ctx = prep(canvas, width, height);
+      const m = {l: 54, r: 10, t: 12, b: 22 + strip}, st = C.stack(answer.series, state.measure, state.noCache), n = answer.bucket.count;
       const ticks = C.niceTicks(Math.max(top || 0, st.max)), peak = ticks[ticks.length - 1] || 1, bw = (width - m.l - m.r) / n, ph = height - m.t - m.b;
       const y = v => m.t + ph - (v / peak) * ph, t0 = answer.bucket.t0, size = answer.bucket.seconds, t1 = t0 + n * size;
+      if (over) {
+        const left = m.l, right = width - m.r, px = at => Math.max(left, Math.min(right, m.l + (at - t0) / size * bw));
+        over.buckets.forEach((bucket, k) => {
+          const x0 = px(bucket.from), x1 = px(bucket.to); if (!(x1 > x0)) return;
+          const hot = over.hot[k];                                  // the pills over the line there, hottest first, three at most
+          hot.forEach((h, row) => shade(ctx, x0, m.t + row * ph / hot.length, x1 - x0, ph / hot.length, over.colors[h.p], C.burnAlpha(h.j.lands, over.burn.over), h.j.approx || h.j.stale));
+          lanes.forEach((p, lane) => {                              // too slow: one thin lane per pill, lit where the last day's pace lands under the line
+            const j = over.judged[k][p];
+            if (!j.cold?.cold || j.over || lane * laneH + laneH > 18) return;
+            ctx.globalAlpha = C.burnColdAlpha(j.cold.lands, over.burn.cold); ctx.fillStyle = over.colors[p]; ctx.fillRect(x0, m.t + ph + 3 + lane * laneH, x1 - x0, Math.max(1, laneH - 1)); ctx.globalAlpha = 1;
+          });
+        });
+      }
       ctx.strokeStyle = GRID; ctx.fillStyle = DIM; ctx.lineWidth = 1; ctx.textAlign = 'right';
       for (const v of ticks) { ctx.beginPath(); ctx.moveTo(m.l, y(v) + 0.5); ctx.lineTo(width - m.r, y(v) + 0.5); ctx.stroke(); ctx.fillText(C.fmtMeasure(v, state.measure), m.l - 6, y(v)); }
       const edge = (answer.window.from - t0) / size, gap = bw > 3 ? 1 : 0;
@@ -417,9 +443,90 @@ const opcTokens = (() => {
         ctx.stroke(); ctx.fillStyle = INK; ctx.textAlign = 'right'; ctx.fillText('in flight: up to ' + most, width - m.r - 2, m.t + 6);
       }
       ctx.fillStyle = DIM; ctx.textAlign = 'center';
-      for (const tick of C.timeTicks(t0, t1, Math.max(3, Math.floor(width / 110)))) ctx.fillText(tick.label, Math.min(width - m.r - 16, Math.max(m.l + 14, m.l + (tick.at - t0) / size * bw)), height - m.b / 2);
-      canvas.setAttribute('aria-label', 'Timeline of ' + C.measureName(state.measure, state.noCache, state.family) + ': ' + n + ' buckets of ' + C.fmtBucket(size) + ', peak ' + C.fmtMeasure(st.max, state.measure));
-      return {m, bw, gap, n, width, height, ph, t0, size, stack: st, peak};
+      for (const tick of C.timeTicks(t0, t1, Math.max(3, Math.floor(width / 110)))) ctx.fillText(tick.label, Math.min(width - m.r - 16, Math.max(m.l + 14, m.l + (tick.at - t0) / size * bw)), height - 11);
+      canvas.setAttribute('aria-label', 'Timeline of ' + C.measureName(state.measure, state.noCache, state.family) + ': ' + n + ' buckets of ' + C.fmtBucket(size) + ', peak ' + C.fmtMeasure(st.max, state.measure)
+        + (over ? '; behind the bars, shading where a subscription burns past its pace (' + C.fmtBurn(over.plan.size) + ' buckets)' + (lanes.length ? '; under the axis, a strip where one is left unused' : '') : ''));
+      return {m, bw, gap, n, width, height, ph, t0, size, stack: st, peak, strip, laneH};
+    }
+    // One band of the shade: the subscription's colour at the ramp's strength; hatched where the number is an estimate
+    // (over half of the burn provisional, or a meter not read near that moment).
+    function shade(ctx, x, y, w, h, color, alpha, hatched) {
+      ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+      ctx.globalAlpha = hatched ? alpha * 0.45 : alpha; ctx.fillStyle = color; ctx.fillRect(x, y, w, h);
+      if (hatched) { ctx.globalAlpha = Math.min(0.75, alpha * 1.7); ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.beginPath(); for (let d = -h; d < w + h; d += 6) { ctx.moveTo(x + d, y + h); ctx.lineTo(x + d + h, y); } ctx.stroke(); }
+      ctx.restore();
+    }
+    // ---- subscription burn: the ribbon's pills, the shade behind the bars, the strip under the axis
+    // Everything the overlay draws for one answer and one granularity, judged once (tokens-core.js pillJudge): per burn
+    // bucket every pill's number, the pills over the line there (not muted, hottest first, BURN_BANDS at most), each pill's
+    // number for the whole view (rest), and the pills that are cold anywhere in the view (the strip's lanes). null: off, or
+    // an answer without burn.
+    function burnModel(a) {
+      const plan = C.burnPlan(state.burn, a), key = state.burn + '|' + state.burnMuted.join(',');
+      if (ui.burn && ui.burn.answer === a && ui.burn.key === key) return ui.burn.model;
+      let model = null;
+      if (plan.size) {
+        const burn = a.burn, index = C.burnIndex(burn), muted = new Set(state.burnMuted), view = [burn.t0 + burn.lead * burn.cell, a.window.to];
+        const buckets = C.burnBuckets(burn, plan.size, a.bucket.t0, a.window.to), judged = buckets.map(b => index.pills.map(e => C.pillJudge(index, e, b.from, b.to)));
+        const hot = judged.map(row => row.map((j, p) => ({j, p})).filter(x => x.j.over && !muted.has(index.pills[x.p].pill.key)).sort((x, y) => y.j.lands - x.j.lands).slice(0, C.BURN_BANDS));
+        const lanes = index.pills.map((e, p) => p).filter(p => !muted.has(index.pills[p].pill.key) && judged.some(row => row[p].cold?.cold && !row[p].over));
+        model = {plan, burn, index, buckets, judged, hot, lanes, view, muted, colors: index.pills.map(e => C.burnColor(e.pill, burn.pills)), rest: index.pills.map(e => C.pillJudge(index, e, view[0], view[1]))};
+      }
+      ui.burn = {answer: a, key, model, plan};
+      return model;
+    }
+    // The ribbon: the granularity, one pill per subscription, an ⓘ. Made again with the timeline; a hover only relights it.
+    function paintRibbon(box, a) {
+      const model = burnModel(a), plan = ui.burn.plan; box.textContent = ''; ui.lit = null;
+      const pick = el('select', 'tk-select tk-burnpick'); pick.setAttribute('aria-label', 'Subscription burn: the stretch each pace is judged on');
+      for (const [id, label] of C.BURN) {
+        const o = el('option', null, id === 'auto' ? 'burn: auto' + (plan.auto ? ' (' + C.fmtBurn(plan.auto) + ')' : '') : id === 'off' ? 'burn: off' : label); o.value = id;
+        if (plan.refused[id]) { o.disabled = true; o.title = plan.refused[id]; }
+        pick.append(o);
+      }
+      pick.value = state.burn;
+      pick.title = 'Subscription burn. Each stretch of this length is judged on its own: where would the subscription’s window land if that pace kept up to its reset? Another length asks the server nothing.';
+      // off → on needs the burn from the server; any other change is arithmetic on what is here
+      pick.addEventListener('change', () => { const next = C.burnChoice(pick.value), ask_ = next !== 'off' && !a.burn && !ui.noBurn; set({burn: next}, ask_); });
+      box.append(pick);
+      if (!model) {
+        const why = state.burn === 'off' ? '' : ui.noBurn ? 'Subscription burn needs the pane server restarted once (it does not send it yet).' : a.burn ? '' : 'This answer carries no subscription burn.';
+        if (why) box.append(el('span', 'tk-burnnote', why));
+        box.dataset.state = state.burn === 'off' ? 'off' : 'none';
+        return;
+      }
+      box.dataset.state = 'on';
+      const pills = el('span', 'tk-pills'); pills.setAttribute('role', 'group'); pills.setAttribute('aria-label', 'Subscriptions: where each one’s window lands at this view’s pace');
+      model.index.pills.forEach((entry, p) => {
+        const pill = entry.pill, b = el('button', 'tk-pill'); b.type = 'button'; b.dataset.pill = pill.key; b.style.setProperty('--pill', model.colors[p]);
+        b.append(el('span', 'tk-dot'), el('span', 'tk-pname', pill.name), el('span', 'tk-pnum'), el('span', 'tk-pmark'));
+        b.title = C.pillTitle(model.index, entry, model.view[0], model.view[1]);
+        b.addEventListener('click', () => { const muted = new Set(state.burnMuted); if (muted.has(pill.key)) muted.delete(pill.key); else muted.add(pill.key); set({burnMuted: [...muted]}, false); });
+        pills.append(b);
+      });
+      box.append(pills);
+      const info = el('span', 'tk-burninfo', 'ⓘ'); info.tabIndex = 0; info.setAttribute('role', 'note'); info.title = C.burnAbout(model.burn).join('\n\n'); box.append(info);
+      if (plan.fallback) box.append(el('span', 'tk-burnnote', plan.refused[state.burn] + ': showing ' + C.fmtBurn(plan.size) + '.'));
+      lightPills();
+    }
+    // The pills for the pointer's bucket (ui.hover on the main timeline), or at rest: each pill's number there, filled with
+    // its colour where it is over the line (the shade's colour), outlined where it burns, dotted where it is being left
+    // unused, dimmer where it does nothing. A muted pill stays hollow and still answers.
+    function lightPills() {
+      const model = ui.burn?.model, ribbon = root.timeline.querySelector('.tk-burn');
+      if (!model || !ribbon) return;
+      const h = ui.hover, k = h && h.slot === 'main' && h.answer === ui.burn.answer ? model.buckets.findIndex(b => h.at >= b.from && h.at < b.to) : -1;
+      if (ui.lit === k) return;
+      ui.lit = k; ribbon.dataset.bucket = k < 0 ? '' : String(k);
+      ribbon.querySelectorAll('.tk-pill').forEach((b, p) => {
+        const entry = model.index.pills[p], j = k < 0 ? model.rest[p] : model.judged[k][p], words = C.pillWords(j), muted = model.muted.has(entry.pill.key);
+        b.children[2].textContent = words.text; b.children[3].textContent = words.mark;
+        const quiet = !words.text && !words.mark;
+        b.className = 'tk-pill' + (muted ? ' tk-muted' : '') + (entry.pill.noMeter ? ' tk-nometer' : '') + (j.stale ? ' tk-stale' : '')
+          + (k < 0 ? (quiet ? ' tk-quiet' : '') : j.over ? ' tk-lit' : j.burning ? ' tk-on' : j.cold?.cold ? ' tk-coldnow' : ' tk-off');
+        b.dataset.state = k < 0 ? (j.over ? 'over' : j.cold?.cold ? 'cold' : quiet ? 'quiet' : 'rest') : j.over ? 'lit' : j.burning ? 'on' : j.cold?.cold ? 'cold' : 'off';
+        b.setAttribute('aria-pressed', String(!muted));
+      });
     }
     // The pop-up of one bar. Its top half is the bar itself: every colour, largest first. Its bottom half follows the colour
     // under the pointer (layer: that colour's place in the stack, or -1): that colour of that bar by the second dimension,
@@ -459,10 +566,16 @@ const opcTokens = (() => {
     }
     // Under the pointer and to its right; where that would run off what is on screen (a band a few hundred pixels tall), as
     // far up as it must go, and to the pointer's left when the right has no room, so it never covers the bar pointed at.
+    // Never over the ribbon of subscription pills (they are the burn's own pop-up): its top stays under the ribbon's bottom
+    // edge, and where a short band then leaves it no room it is cut at the band's edge.
     function placeTip(at) {
       const bounds = host.getBoundingClientRect(), x = at.clientX - bounds.left, y = at.clientY - bounds.top, wide = tip.offsetWidth;
+      const ribbon = root.timeline.querySelector('.tk-burn'), under = ribbon && ribbon.getClientRects().length ? ribbon.getBoundingClientRect().bottom - bounds.top + 2 : 4;
+      tip.style.maxHeight = '';
       tip.style.left = (x + 14 + wide <= bounds.width - 6 ? x + 14 : Math.max(4, Math.min(x - 14 - wide, bounds.width - wide - 6))) + 'px';
-      tip.style.top = Math.max(4, 4 - bounds.top, Math.min(y + 16, win.innerHeight - bounds.top - tip.offsetHeight - 4)) + host.scrollTop + 'px';
+      const top = Math.max(4, 4 - bounds.top, under, Math.min(y + 16, win.innerHeight - bounds.top - tip.offsetHeight - 4));
+      tip.style.top = top + host.scrollTop + 'px';
+      if (top + tip.offsetHeight > win.innerHeight - bounds.top - 4) tip.style.maxHeight = Math.max(40, win.innerHeight - bounds.top - 4 - top) + 'px';
     }
     function showTip(content, at) { tip.textContent = ''; tip.append(content); tip.hidden = false; placeTip(at); }
     const hideTip = () => { tip.hidden = true; };
@@ -479,18 +592,21 @@ const opcTokens = (() => {
       return {slot: slotName, geo, x, y, i, layer: onBar ? C.hitStack(geo.stack, i, height, THIN / geo.ph * geo.peak) : -1, clientX, clientY};
     }
     // The one place that knows where the pointer is on a timeline: ui.hover = {slot, i, layer, key (the series under it,
-    // or null), clientX, clientY, answer}, or null off the bars. The pop-up is drawn from it, and whatever else follows
-    // the pointer reads it here. The same bar and colour only moves the pop-up; anything else draws it again.
+    // or null), clientX, clientY, answer, at (the moment under it)}, or null off the bars. The pop-up is drawn from it, the
+    // subscription pills are lit from it (lightPills), and whatever else follows the pointer reads it here. The same bar
+    // and colour only moves the pop-up; anything else draws it again.
     function hover(point) {
       const before = ui.hover, answer = point && point.i >= 0 ? slots[point.slot].answer : null;
-      if (!answer) { ui.hover = null; hideTip(); return; }
+      if (!answer) { ui.hover = null; hideTip(); lightPills(); return; }
       const key = point.layer >= 0 ? point.geo.stack.layers[point.layer].series.key : null;
-      ui.hover = {slot: point.slot, i: point.i, layer: point.layer, key, clientX: point.clientX, clientY: point.clientY, answer};
+      ui.hover = {slot: point.slot, i: point.i, layer: point.layer, key, clientX: point.clientX, clientY: point.clientY, answer,
+        at: point.geo.t0 + (point.x - point.geo.m.l) / point.geo.bw * point.geo.size};      // the moment under the pointer
+      lightPills();                                               // the subscription pills follow the pointer's bucket
       if (before && !tip.hidden && before.answer === answer && before.slot === point.slot && before.i === point.i && before.layer === point.layer) placeTip(point);
       else showTip(bucketTip(answer, point.geo, ui.colors[point.slot], point.i, point.layer), point);
     }
     // After a repaint: the pop-up of the bar still under the pointer is drawn again from the new answer; any other is put away.
-    function rehover() { if (ui.hover) hover(pointAt(ui.hover.slot, ui.hover.clientX, ui.hover.clientY)); else hideTip(); }
+    function rehover() { if (ui.hover) hover(pointAt(ui.hover.slot, ui.hover.clientX, ui.hover.clientY)); else { hideTip(); lightPills(); } }
     function wireTimeline(canvas, brush, slotName) {
       let down = null;
       const at = event => pointAt(slotName, event.clientX, event.clientY);
@@ -513,19 +629,21 @@ const opcTokens = (() => {
       const a = slots.main.answer, b = state.compare ? slots.other.answer : null, box = root.timeline;
       if (!a) { box.textContent = ''; return; }
       if (!box.firstChild) {
-        box.append(el('h2', 'tk-h', ''));
+        const ribbon = el('div', 'tk-burn'); ribbon.setAttribute('role', 'group'); ribbon.setAttribute('aria-label', 'Subscription burn');
+        box.append(el('h2', 'tk-h', ''), ribbon);
         for (const name of ['main', 'other']) {
           const wrap = el('div', 'tk-chart'), canvas = el('canvas', 'tk-canvas'), brush = el('div', 'tk-brush'); brush.hidden = true;
           canvas.dataset.chart = 'timeline-' + name; wrap.dataset.slot = name; wrap.append(el('div', 'tk-chartlabel'), canvas, brush); box.append(wrap); wireTimeline(canvas, brush, name);
         }
         box.append(el('div', 'tk-legend'));
       }
-      const [title, mainWrap, otherWrap, legend] = box.children;
+      const [title, ribbon, mainWrap, otherWrap, legend] = box.children;
       title.textContent = 'Timeline · ' + C.measureName(state.measure, state.noCache, state.family) + ' by ' + dimName(state.dim) + ' · drag across it to zoom';
       ui.colors = {main: C.colorMap(a.series), other: null};
       const peakOf = answer => C.stack(answer.series, state.measure, state.noCache).max, top = b ? Math.max(peakOf(a), peakOf(b)) : 0;
       mainWrap.firstChild.textContent = b ? 'This window: ' + C.fmtClock(a.window.from) + ' → ' + C.fmtClock(a.window.to) : '';
-      ui.geometry.main = drawTimeline(mainWrap.children[1], a, ui.colors.main, top);
+      paintRibbon(ribbon, a);
+      ui.geometry.main = drawTimeline(mainWrap.children[1], a, ui.colors.main, top, burnModel(a));
       otherWrap.hidden = !b;
       if (b) {
         ui.colors.other = new Map(b.series.map((s, i) => [s.key, ui.colors.main.get(s.key) || C.colorOf(s, a.series.length + i)]));
@@ -834,6 +952,9 @@ const opcTokens = (() => {
       const pivot = model ? pivotPicture(model, measure, Math.max(640, ...canvases.map(c => c.clientWidth))) : null;
       const width = Math.max(640, ...canvases.map(c => c.clientWidth), pivot ? pivot.width : 0) + 24, lines = [...C.caption(a, state), 'Measure: ' + C.measureName(state.measure, state.noCache, state.family) + ' · split by ' + dimName(state.dim)
         + ' · ' + C.fmtInt(a.totals.trips) + ' round trips · ' + C.fmtTokens(a.totals.tokens) + ' tokens (' + C.fmtTokens(a.totals.tokensNoCache) + ' without cache reads)'];
+      const over = burnModel(a);                                  // the shade and the strip are on the timeline's own canvas; the caption says what they are
+      if (over) lines.push('burn: ' + C.fmtBurn(over.plan.size) + ' · where each subscription’s window lands at this view’s pace: '
+        + (over.index.pills.map((e, p) => [e.pill.name, C.pillWords(over.rest[p])]).filter(x => x[1].text).map(x => x[0] + ' ' + x[1].text + (x[1].mark ? ' ' + x[1].mark : '')).join(' · ') || 'nothing burning'));
       const legend = a.series.map(s => [ui.colors.main.get(s.key), s.label + (s.tag !== 'value' && s.detail ? ' · ' + s.detail : '')]);
       measure.font = FONT;
       const rowsOf = () => { let x = 12, rows = 1; for (const [, label] of legend) { const w = measure.measureText(label).width + 26; if (x + w > width - 12) { rows++; x = 12; } x += w; } return rows; };
@@ -846,7 +967,7 @@ const opcTokens = (() => {
       y += 18;
       for (const canvas of canvases) { ctx.drawImage(canvas, 12, y, canvas.clientWidth, canvas.clientHeight); y += canvas.clientHeight + 10; }
       if (pivot) pivot.draw(ctx, 12, y);       // the pivot is a table on screen, so it is drawn here from the same model, its key with it
-      return {sheet, width, height, canvases: canvases.length, name: C.fileStem(a, state) + '.png',
+      return {sheet, width, height, canvases: canvases.length, name: C.fileStem(a, state) + '.png', lines,
         pivot: pivot ? {columns: model.columns.length, rows: model.rows.length, codes: model.key.map(k => k.code), keyLines: pivot.keyLines, height: pivot.height} : null};
     }
     function snapshot() {
@@ -930,7 +1051,7 @@ const opcTokens = (() => {
     }
     doc.addEventListener('visibilitychange', onShow);
     paint();
-    const api = {state, slots, ui, follow, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, check, pointAt, element: host};
+    const api = {state, slots, ui, follow, load, set, setWindow, drill, snapshot, picture, files: files_, paint, shown: onShow, check, pointAt, burnModel, element: host};
     if (options.autoload !== false) load();
     return api;
   }
