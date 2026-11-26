@@ -126,6 +126,7 @@
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     const views=new Map(), rowIdsByNode=new WeakMap(), readingGeometry=new WeakMap();
     let pendingReadingWrite=null;
+    let anchorResidual=0; // restoreAnchor's current sub-pixel margin-top on #history-events, in CSS px (|value| < 1)
     const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
     const model=createConversation({reader:pageReader,limits,clock:{now:()=>Date.now()},
       schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
@@ -4959,6 +4960,7 @@
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
       state.readingWidth=0;state.readingOwnTop=null;pendingReadingWrite=null; // model.close already discarded the old reading point
+      if(anchorResidual){anchorResidual=0;$('history-events').style.marginTop='';}
       state.scrollIntent=0;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -5419,14 +5421,30 @@
       state.readingOwnTop=top;
       pendingReadingWrite={viewId,modelId,bindingRevision,epoch,intent,requested,top,maximum};
     }
+    // @beacon[
+    //   id=opc-conversation@restoreAnchor,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Keeps the saved anchor row on its exact client pixel when a paused page arrives: requests the scroll with the current sub-pixel residual folded out, reads the realized scroll, then moves the run by the remaining residual through an inline margin-top on #history-events (under 1 CSS px). No added read in the common case and at most one style write per call; rows, marks and Following untouched.,
+    // ]
     function restoreAnchor(saved,intent) {
       const row=saved&&rowView(saved.key);
       if(!row)return;
       const viewport=$('history-viewport'), before=viewport.scrollTop;
-      const requested=before+(row.node.getBoundingClientRect().top-saved.y);
+      // Requested as if no residual were applied, so each call replaces the residual and never accumulates it.
+      const requested=before+(row.node.getBoundingClientRect().top-anchorResidual-saved.y);
       viewport.scrollTop=requested;
+      const placed=viewport.scrollTop;
       // Keeping a row in place is our scroll, not a request to resume Following.
-      if(viewport.scrollTop!==before)recordReadingWrite(viewport,requested,intent);
+      if(placed!==before)recordReadingWrite(viewport,requested,intent);
+      // A browser realizes a scroll only on its own grid (whole CSS px in Chrome at scale 1), leaving the row off by
+      // placed-requested; shift the run by exactly that. A clamped request keeps the residual it has, and so does a
+      // shrink within 1 px of the end, where the shorter run would clamp the scroll again.
+      const residual=placed-requested;
+      if(Math.abs(residual)>=1 || residual===anchorResidual)return;
+      if(residual<anchorResidual && placed>viewport.scrollHeight-viewport.clientHeight-1)return;
+      anchorResidual=residual;
+      $('history-events').style.marginTop=residual?residual+'px':'';
     }
     // @beacon[
     //   id=opc-pane@readingPoint,
