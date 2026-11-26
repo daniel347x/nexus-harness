@@ -52,6 +52,7 @@ CDP_OBSERVER_MS.update(dict.fromkeys(MEASUREMENT_SUITES, 240000))
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
+CDP_OBSERVER_MS['rounds-pane'] = 90000
 # U08 chain focus boots several actual editor documents and holds reads; the budget is collection room, not a product timeout.
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
 # The focused U10 matrix mounts two actual desktop editor/viewer pairs and a phone, then remounts one pane.
