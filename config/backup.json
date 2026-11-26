@@ -67,6 +67,7 @@
       ],
       "required": [
         ".config/opencode-companion",
+        ".config/opencode-companion/subscriptions.json",
         ".config/opencode",
         ".local/state/opencode-companion",
         ".claude.json",
