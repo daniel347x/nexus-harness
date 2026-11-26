@@ -184,7 +184,11 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   schema, identity, sequence and retained-fact checks. A positive revalidation durably supersedes the same source's
   legacy replacement latch even when an older checkpoint returns; confirmed replacement, shrink, changed prefixes,
   invalid records and gaps remain qualified. Checkpoint v3 carries these byte witnesses, separate passive step
-  display records and their exact closure facts, plus source qualifications and needed-key/witness certificates.
+  display records and their need-scoped exact closure facts, plus source qualifications and needed-key/witness
+  certificates. Closure masks release only after no current row, live peer or durable snapshot can still supply
+  the open display they mask; an unknown or changed source keeps its mask. An atomic own-snapshot replacement
+  can remove the last source, and lifecycle compaction corrects only dead sources. No history, age or count cap
+  expires an open display or a still-needed closure mask.
   Display records never become unresolved authorities, recovery obligations or model controls.
   Immutable birth descriptors freeze the local primary tail before
   forwarding; new foreign needs never rewind it. Exact usable certificates seed scoped recovery, while uncertified

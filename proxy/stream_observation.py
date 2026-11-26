@@ -466,7 +466,7 @@ class ObservationQueue:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-    #   comment=Original relay publication stays independent of cooperative metadata parsing; incremental byte witnesses and separate durable open-step displays preserve observation without changing unresolved authority or controlling model work.,
+    #   comment=Original relay publication stays independent of cooperative metadata parsing; byte witnesses and durable open-step displays use need-scoped closure masks without changing unresolved authority or controlling model work.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -480,8 +480,9 @@ class ObservationStore:
     Native cursors and needed scalar witnesses are checkpointed atomically with
     the unresolved projection. A chained SHA-256 witness advances with consumed
     metadata lines; mtime alone is not replacement evidence. Restart reads only
-    appended/new bytes after a witnessed checkpoint. Legacy prefixes are rebuilt
-    once, and a complete positive revalidation supersedes only their unconfirmed
+    appended/new bytes after a witnessed checkpoint. Unwitnessed legacy prefixes
+    are rebuilt once; an existing from-zero witness also handles a late latch.
+    Complete positive revalidation supersedes only an unconfirmed legacy
     replacement latch, never confirmed loss, invalid records or sequence gaps.
     There is no age-based read filter. File anomalies qualify their generation,
     never unrelated work; lost
@@ -992,9 +993,10 @@ class ObservationStore:
     #   id=opc-stream@native_slices,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Tails a finite native frontier cooperatively with an incremental prefix witness; verifies mtime-only changes and rebuilds legacy evidence once without healing confirmed replacement or byte gaps.,
+    #   comment=Tails a finite native frontier with an incremental prefix witness; an existing complete from-zero cursor also revalidates a late legacy latch, while confirmed loss and byte gaps remain qualified.,
     # ]
     def _native_slices(self):
+        """Tail a finite frontier and recognize complete from-zero legacy witnesses."""
         try:
             paths = list(self.native_root.glob("*/*.jsonl"))
             if self.finalizing:
@@ -1086,21 +1088,26 @@ class ObservationStore:
                     # Do not donate a later append's timestamp to this cursor.
                     previous["mtime_ns"] = stat.st_mtime_ns
                     self.native_files[path] = previous
-                if rebuild and previous["offset"] >= rebuild["offset"]:
+                rebuilt = bool(rebuild and previous["offset"] >= rebuild["offset"])
+                if rebuilt:
                     if expected:
                         self._file_error(path, "native_file_replaced")
                     previous.pop("prefix_rebuild", None)
-                    state = self.native_generations.get((path.parent.name, path.stem), {})
-                    if (not state.get("evidence_gap_confirmed") and
-                            not set(previous["coverage"]) & {"native_file_gap", "native_file_invalid"}):
-                        proof = {k: previous[k] for k in ("offset", "seq", "prefix_digest")}
-                        proof["identity"] = list(identity)
-                        state["revalidated_prefix"] = proof
-                        if state.get("legacy_gap_identity") in (None, list(identity)):
-                            state.pop("evidence_gap", None)
-                        previous["coverage"] = [c for c in previous["coverage"] if c != "native_file_replaced"]
-                        self.native_revision += 1
-                        self.changed_generations.add((path.parent.name, path.stem))
+                state = self.native_generations.get((path.parent.name, path.stem), {})
+                # A late old-code latch can arrive after our own from-zero
+                # read. Its complete chained witness needs no second rebuild.
+                if ((rebuilt or state.get("evidence_gap") and not state.get("revalidated_prefix")) and
+                        previous["offset"] and previous.get("prefix_digest") and not previous.get("prefix_rebuild") and
+                        not state.get("evidence_gap_confirmed") and
+                        state.get("legacy_gap_identity") in (None, list(identity)) and
+                        not set(previous["coverage"]) & {"native_file_gap", "native_file_invalid"}):
+                    proof = {k: previous[k] for k in ("offset", "seq", "prefix_digest")}
+                    proof["identity"] = list(identity)
+                    state["revalidated_prefix"] = proof
+                    state.pop("evidence_gap", None)
+                    previous["coverage"] = [c for c in previous["coverage"] if c != "native_file_replaced"]
+                    self.native_revision += 1
+                    self.changed_generations.add((path.parent.name, path.stem))
                 # A failed read did not skip bytes. A successful retry recovers
                 # that I/O qualification; byte loss/replacement remains explicit.
                 if "native_reader_error" in previous["coverage"]:
@@ -1496,10 +1503,10 @@ class ObservationStore:
     #   id=opc-stream@refresh_step_displays,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Maintains content-free open-step display records independently of unresolved authority; exact native endings or generation retirement clear them across pruning and warm restarts without controlling work.,
+    #   comment=Maintains passive displays independently of unresolved authority; exact step endings, session-wide execution ends and generation retirement close them, with closure masks released only after all open sources are corrected.,
     # ]
     def _refresh_step_displays(self, changed):
-        """Retain only passive reply/step evidence, never new recovery obligations."""
+        """Keep passive displays and needed closure masks, never new recovery obligations."""
         candidates = {}
         for key in changed:
             cell = self.transport.get(key)
@@ -1510,6 +1517,7 @@ class ObservationStore:
                 candidates[key] = row
         keys = set(candidates) | {key for key, row in self.step_displays.items() if
             (row.get("native_epoch"), row["session_id"]) in self.changed_sessions or
+            (None, row["session_id"]) in self.changed_sessions or
             (row.get("native_epoch"), row.get("plugin_generation")) in self.changed_generations}
         for key in keys:
             row = candidates.get(key) or self.step_displays.get(key)
@@ -1543,6 +1551,58 @@ class ObservationStore:
                 self.step_displays[key] = display
                 self.native_revision += 1
 
+    # @beacon[
+    #   id=opc-stream@step_display_sources,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Finds every still-mergeable open display under the snapshot transaction; unknown or changed disk sources retain masks, and only positive absence permits their atomic release.,
+    # ]
+    def _step_display_sources(self, *, replacement=None, snapshots=None):
+        """Return open source keys, or unknown; caller holds the snapshot EX transaction.
+
+        Include current rows, cached live peers and every durable source. A new,
+        changed or unread source is not positive absence. Our proposed atomic
+        replacement may supersede our own old disk snapshot, but its masks are
+        released in memory only after that write succeeds.
+        """
+        keys = set(self.step_displays)
+        def add_rows(rows):
+            for row in rows:
+                key = need_key(row)
+                if key and row.get("resolved_by") != "native_execution_end" and (
+                        row.get("step_unresolved") or row.get("step_phase") == "open" and
+                        row.get("native_step") and row.get("native_attempt") and
+                        row.get("semantic", {}).get("terminal_type") == "response.completed"):
+                    keys.add(key)
+        add_rows(self._project(cell, self.enrichment.get(key), self.clock()) for key, cell in list(self.transport.items()))
+        add_rows(self.retained.values())
+        add_rows(self.foreign_live.values())
+        for data in self.live_snapshots.values():
+            add_rows(data.get("streams", []))
+        if snapshots is None:
+            if self.seed_files:
+                return None  # immutable birth descriptors have not been consumed
+            snapshots = dict(self.epoch_snapshots)
+            try:
+                for path in self._snapshot_paths():
+                    if replacement is not None and path == self.persist_path:
+                        continue
+                    stat = path.stat()
+                    stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                    if path not in snapshots or self.snapshot_stamps.get(path) != stamp:
+                        return None
+            except OSError:
+                return None
+        else:
+            snapshots = dict(snapshots)
+        if replacement is not None:
+            snapshots[self.persist_path] = replacement
+        for data in snapshots.values():
+            add_rows(data.get("streams", []))
+            keys.update(key for row in data.get("native_checkpoint", {}).get("step_displays", [])
+                        if (key := need_key(row)))
+        return keys
+
     def _snapshot_paths(self):
         paths = list(self.epoch_dir.glob("*.json"))
         if self.legacy_path.exists():
@@ -1558,15 +1618,13 @@ class ObservationStore:
             yield
 
     def _merge_checkpoint_facts(self, checkpoint):
-        """Merge monotone facts; a positive source witness supersedes only its legacy latch."""
+        """Merge source facts; imported closure masks await a coherent positive-absence check."""
         if not checkpoint or checkpoint.get("root") != str(self.native_root):
             return
         if checkpoint.get("version") == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}:
             return  # unscoped legacy facts need our own qualified full read
         for item in checkpoint.get("step_display_ends", []):
-            key = (item["exchange_id"], item["proxy_attempt"]) if (
-                isinstance(item, dict) and scalar_id(item.get("exchange_id")) and
-                type(item.get("proxy_attempt")) is int and item["proxy_attempt"] > 0) else None
+            key = step_display_end_key(item)
             if key and key not in self.step_display_ends:
                 self.step_display_ends.add(key)
                 self.step_displays.pop(key, None)
@@ -1631,7 +1689,7 @@ class ObservationStore:
             if len(relative.parts) == 2 and set(item.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}:
                 state = self.native_generations.setdefault((relative.parent.name, relative.stem),
                     {"state": "observing", "coverage": [], "as_of_ms": None})
-                if not state.get("evidence_gap"):
+                if not state.get("evidence_gap_confirmed"):
                     state["evidence_gap"] = True
                     state["evidence_gap_confirmed"] = True
                     self.changed_generations.add((relative.parent.name, relative.stem))
@@ -1914,7 +1972,7 @@ class ObservationStore:
     #   id=opc-stream@sync_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Changed durable authorities reconcile one indexed proof union under the short transaction; unchanged snapshots skip merges and proof scans while live original-owner reads stay outside the transaction.,
+    #   comment=Reconciles changed durable authorities under the short transaction; changed display sources also schedule a needed-mask check, while live original-owner reads stay outside the transaction.,
     # ]
     def _sync_epochs(self):
         unavailable = False
@@ -1944,6 +2002,8 @@ class ObservationStore:
                 # leaves a valid empty authority. Unexpected disappearance is
                 # unavailable evidence, never a resolution inferred from age.
                 unavailable = True
+            if changed and self.step_display_ends:
+                self.native_revision += 1  # a source may have dropped its last open display
             alive = {path: snapshot_owner_alive(data) for path, data in self.epoch_snapshots.items()}
             token = (alive, self.foreign_resolutions.copy())
             if changed or token != getattr(self, "epoch_union_token", None):
@@ -2204,7 +2264,7 @@ class ObservationStore:
             self.seed_files = []
 
     def _checkpoint(self, projected):
-        """Certify needs, incremental byte witnesses and legacy revalidation independently."""
+        """Certify native needs separately; closure masks are trimmed atomically when written."""
         needed = [r for r in projected if (r["unresolved"] or r.get("relay_end_at_ms") is None) and
                   (r.get("proxy_epoch") == self.epoch or self.retirement_needs is None or need_key(r) in self.retirement_needs)]
         pending = {key: need for key, need in self.pending_native_needs.items()
@@ -2274,17 +2334,29 @@ class ObservationStore:
                 "native_checkpoint": checkpoint}
 
     def _write_snapshot(self, payload):
-        """One epoch-unique atomic/fsynced write, under a short snapshot transaction."""
+        """Atomically publish facts and release only masks with no remaining open source."""
         stable = json.dumps(payload, sort_keys=True)
-        if stable == self.last_persisted:
+        if stable == self.last_persisted and not self.step_display_ends:
             return
         temp = self.persist_path.with_suffix(".tmp")
         try:
             with self._state_transaction(exclusive=True):
-                self.epoch_dir.mkdir(parents=True, exist_ok=True)
-                self.write_sequence += 1
-                text = json.dumps({**payload, "write_seq": self.write_sequence}, sort_keys=True)
-                atomic_snapshot_write(self.persist_path, temp, text)
+                kept = set(self.step_display_ends)
+                if kept:
+                    sources = self._step_display_sources(replacement=payload)
+                    if sources is not None:
+                        kept.intersection_update(sources)
+                        payload = {**payload, "native_checkpoint": {**payload["native_checkpoint"],
+                            "step_display_ends": [{"exchange_id": key[0], "proxy_attempt": key[1]} for key in sorted(kept)]}}
+                        stable = json.dumps(payload, sort_keys=True)
+                if stable != self.last_persisted:
+                    self.epoch_dir.mkdir(parents=True, exist_ok=True)
+                    self.write_sequence += 1
+                    text = json.dumps({**payload, "write_seq": self.write_sequence}, sort_keys=True)
+                    atomic_snapshot_write(self.persist_path, temp, text)
+                if self.step_display_ends - kept:
+                    self.step_display_ends.intersection_update(kept)
+                    self.native_revision += 1
             self.last_persisted = stable
             self.committed_checkpoint = payload["native_checkpoint"]
             self.health = {**self.health, "persistence_state": "written"}
@@ -2320,7 +2392,9 @@ class ObservationStore:
 
         Needed native/session witnesses and unfinished recovery outlive display
         history. Separate passive step records retain only their scalar native
-        evidence, not transport cells or completion obligations. Positive
+        evidence, not transport cells or completion obligations. Their closure
+        masks release at a successful snapshot write only by positive absence
+        of every mergeable open source, never by this retention clock. Positive
         execution resolution is never parser-input completion.
         """
         now = self.clock()
@@ -2533,9 +2607,14 @@ class ObservationStore:
         files remain explicit acknowledgements, not missing-file/age guesses.
         Obsolete wire-competition dependencies release only after the coherent
         original need/proof union no longer needs their native/session scope.
+        Exact display closures first remove stale displays from dead sources;
+        masks release only after the coherent source union no longer needs them.
         """
         proofs = {}
+        display_ends = set(self.step_display_ends)
         for data in snapshots.values():
+            display_ends.update(key for item in data.get("native_checkpoint", {}).get("step_display_ends", [])
+                                if (key := step_display_end_key(item)))
             for proof in data.get("resolutions", []):
                 key = resolution_key(proof)
                 if key:
@@ -2557,15 +2636,19 @@ class ObservationStore:
                         acknowledged.append(proof)
             rows = [row for row in data.get("streams", []) if not any(resolution_applies(proof, row)
                 for proof in proofs.get((row.get("exchange_id"), row.get("proxy_attempt")), []))]
-            if rows != data.get("streams", []):
+            checkpoint = data.get("native_checkpoint", {})
+            displays = [row for row in checkpoint.get("step_displays", []) if need_key(row) not in display_ends]
+            if rows != data.get("streams", []) or displays != checkpoint.get("step_displays", []):
                 # First durably apply every target acknowledgement while ALL
                 # proof carriers still exist. A crash between files cannot drop
                 # the only resolution before its stale source is corrected.
-                commit(path, {**data, "streams": rows, "acknowledgements": acknowledged})
+                commit(path, {**data, "streams": rows, "acknowledgements": acknowledged,
+                    "native_checkpoint": {**checkpoint, "step_displays": displays}})
         remaining = {(row.get("exchange_id"), row.get("proxy_attempt")) for data in snapshots.values()
                       for row in data.get("streams", []) if row.get("unresolved")}
         scopes = {(need.get("native_epoch"), need["session_id"])
                   for need in current_native_needs(snapshots.values(), alive).values()}
+        display_sources = self._step_display_sources(snapshots=snapshots)
         for path, data in snapshots.items():
             if snapshot_owner_alive(data, alive) is not False:
                 continue
@@ -2573,8 +2656,11 @@ class ObservationStore:
                         proof.get("requires_source_ack") is True and not resolution_acknowledged(proof, snapshots.values())]
             checkpoint = data.get("native_checkpoint", {})
             wire = [w for w in checkpoint.get("wire_witnesses", []) if (w.get("native_epoch"), w.get("session_id")) in scopes]
-            if retained != data.get("resolutions", []) or wire != checkpoint.get("wire_witnesses", []):
-                commit(path, {**data, "resolutions": retained, "native_checkpoint": {**checkpoint, "wire_witnesses": wire}})
+            ends = [item for item in checkpoint.get("step_display_ends", []) if step_display_end_key(item) in display_sources]
+            if (retained != data.get("resolutions", []) or wire != checkpoint.get("wire_witnesses", []) or
+                    ends != checkpoint.get("step_display_ends", [])):
+                commit(path, {**data, "resolutions": retained,
+                    "native_checkpoint": {**checkpoint, "wire_witnesses": wire, "step_display_ends": ends}})
         return len(changed)
 
     def _run(self):
@@ -2757,6 +2843,14 @@ def need_key(need):
             need["proxy_attempt"] > 0 and scalar_id(need.get("session_id")) and
             (need.get("native_epoch") is None or scalar_id(need.get("native_epoch")))):
         return need["exchange_id"], need["proxy_attempt"]
+    return None
+
+
+def step_display_end_key(item):
+    """Decode the exact exchange/attempt key of a passive display closure."""
+    if (isinstance(item, dict) and scalar_id(item.get("exchange_id")) and
+            type(item.get("proxy_attempt")) is int and item["proxy_attempt"] > 0):
+        return item["exchange_id"], item["proxy_attempt"]
     return None
 
 
