@@ -113,7 +113,8 @@ window.opcHelpContent = {
     + 'three asides: the one fork and its family, what comes back, again or later, the boom\'s history, `oc.sh engage`), against the shipped-behaviour page [ap:E4TLRL] '
     + 'and, where they differ, the code on `main` at `9dcbab2b`: `oc_seat.py` (`manager_fork_prompt`, `cmd_report`, `fork_wait`, `cmd_fork_reads`), `oc_engage.py`, '
     + '`oc_ask.py` (`qa_home`, `asked_from_outside`, `write_pointer`), `oc_view_run.py` (`show_asked`, `show_answer`, `keep_answer`), `oc_view_find.py`, '
-    + '`claude_headless/manager.py` (`NATIVE_RUNTIME`) and the `--help` texts of `oc.sh view`, `seat`, `engage` and `human`.',
+    + '`claude_headless/manager.py` (`NATIVE_RUNTIME`) and the `--help` texts of `oc.sh view`, `seat`, `engage` and `human`.'
+    + ' 2026-11-26 · the Archiving and backups tab\'s Workflowy layer brought to the frozen state as built and running: the two marks and who sets them, the refusal, work days, a release against a seal, the halted daily archive and the one command that turns it on, previews that are not write-free, and the check for old Manager Sessions; against `scripts/oc_freeze.py`, `oc_freeze_sweep.py`, `oc_archive_cut.py`, `oc_archive_daily.py`, `oc_archive_schedule.py`, `oc_archive_alerts.py`, `oc_carry_forward.py` and `oc_card.py` on `main` at `d1735c06`, the daemon\'s own descriptions of its `node` freeze verbs, and MasterSpec [ap:NMAS6N] rev 4.',
   glance: {
     title: 'At a glance',
     sub: 'what you say, what happens, what comes back: six questions',
@@ -5641,9 +5642,9 @@ window.opcHelpContent = {
           '**The seal.** And a ★ on a program keeps its conversations live.',
         ]},
         {section: 'ab-workflowy', kind: '8 · Workflowy', sub: 'cut, export, delete', cells: [
-          'Finished pages are frozen; after two untouched work days they move out into archive files. Every handle still opens.',
-          'Once a day: the cut, the export and the delete, in one run. Halted today.',
-          '**Turning it back on**, each **release**, and **the seal** on a full program. Workflowy\'s own cloud copy is Workflowy\'s.',
+          'Finished pages are frozen. After two work days untouched, they move into archive files.',
+          'Once a day: the cut, the export and the delete, in one run. Halted today, on purpose.',
+          '**Turning it back on**, each **release**, and **the seal** on a full program.',
         ]},
       ],
       whyTitle: 'What to hold on to',
@@ -5669,7 +5670,7 @@ window.opcHelpContent = {
             'Three layers, so that one bad command costs minutes. The **delete guard** refuses it before it runs. The **sentinel tripwire** catches what the guard cannot see, and freezes every agent. The **backups** bring back what was lost anyway: most things as they were 15 minutes ago.',
           ]},
           {cat: 'ab-archive', title: 'What happens to old material', lines: [
-            'It moves out of the way, and stays readable. A sealed program\'s conversations are trimmed after a week: History keeps a compact copy for good, and a full copy goes to E: first. Finished Workflowy records move into archive files every day, and every handle still opens.',
+            'It moves out of the way, and stays readable. A sealed program\'s conversations are trimmed after a week: History keeps a compact copy for good, and a full copy goes to E: first. Finished Workflowy pages are frozen first, then move into archive files once a day, and every handle still opens. That daily run is halted today.',
           ]},
           {cat: 'ab-yours', title: 'What stays yours', lines: [
             'Three things. **A copy off this machine:** every copy we make lives on its E: drive. **Files that Git ignores,** repository by repository. And **the seal:** it is your word that a program is over, and only then are its conversations trimmed and its whole record archived.',
@@ -5692,7 +5693,7 @@ window.opcHelpContent = {
             '04:30                     the usage database\'s own copy, into the Manager Library',
             '05:15                     the daily base: everything whole, then Git, then one set for the Library',
             '09:00                     not ours: the developer\'s own backup tool copies the Library to a second disk',
-            '14:00                     the Workflowy archive: cut, export, delete (19:00 UTC all year: 15:00 in summer)',
+            '14:00                     the Workflowy archive, halted today (19:00 UTC all year: 15:00 in summer)',
             'while the App runs        History\'s sweep: the month\'s image, then trimming',
             '# once a week',
             'Sunday 05:45              the backup proves that its copies read back',
@@ -5732,6 +5733,7 @@ window.opcHelpContent = {
               ['Fixing what stops a program from archiving', '**The Manager**', 'Under your standing ruling. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
               ['Recovering after a trip', '**The Manager**, through a worker', 'Under your standing ruling; or it keeps everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
               ['Sealing a program', '**You**', 'A done quick program seals itself after two quiet days. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
+              ['Turning the daily archive back on, and each release', '**You**', 'Your recorded word, each time. Nothing else switches it on. {{ab-workflowy/ab-y-on|Before the daily archive comes back}}'],
               ['A copy off this machine', '**You**', 'Your own backup tool and your own cloud. Not part of this system. {{ab-edge/ab-e-yours|A copy off this machine}}'],
               ['Files that Git ignores', '**You**', 'Repository by repository. {{ab-files/ab-f-ignored|Files that Git ignores}}'],
             ],
@@ -5916,12 +5918,13 @@ window.opcHelpContent = {
               ['**The backup\'s watchdog**', 'From Windows PowerShell, not as administrator: `wsl_backup_watchdog.ps1 -Install`', 'The same script with `-Status`; `-Test` shows one notification.', 'A notification appears.'],
               ['**History\'s 15-minute copy**', '`oc.sh backup units --install`, the same step as the backup; `oc.sh history install-capture` installs that pair alone', '`oc.sh history status`', '`"capture_timer":"enabled"`, `"capture_state":"ok"`'],
               ['**The usage database**', '`oc.sh usage_db timers --install`', '`oc.sh usage_db timers`', 'Three timers, each with a next run.'],
-              ['**The daily archive**', '`oc.sh archive_schedule --install`', '`oc.sh archive_schedule --status`', '`Archive: ✅ daily timer on, the newest due slot ran`'],
+              ['**The daily archive**', '`oc.sh archive_schedule --install`. **This switches it on:** it enables the timer and starts it in one step', '`oc.sh archive_schedule --status`', 'On: `Archive: ✅ daily timer on, the newest due slot ran`. Halted, as today: `⚠️ the archive timer is disabled`'],
               ['**The tripwire**', '`oc.sh tripwire install --mode halt`, then `oc.sh tripwire place`', '`oc.sh tripwire status`', 'It ends `All sentinels present and watched.`'],
               ['**The delete guard**', 'Nothing to install: it comes with the Claude host\'s hook and the OpenCode plugin, enforcing. The live switch outranks the default', '`oc.sh delete_guard status`', '`delete guard: enforce (repository default)`'],
             ],
           }},
           {note: '**What the installers need:** WSL with systemd, and your passwordless `sudo`. They call it themselves, so run them as yourself, never as root. The whole order for a new machine is the setup checklist [ap:MESGYS], rows 14, 14b and 14c.'},
+          {note: '**Installing the daily archive is switching it on.** No form of that command only installs. While Dan\'s halt stands the timer is disabled on purpose, and `--status` prints `⚠️ the archive timer is disabled: oc.sh archive_schedule --install`. That line is a reading, not an instruction: {{ab-workflowy/ab-y-on|Before the daily archive comes back}}.'},
           {group: 'Where it is written', cat: 'ab-tell'},
           {note: 'Each schedule is owned by its unit file: `scripts/systemd/` for the seven system timers, `usage_db timers --install` for the three user timers, `scripts/windows/` for the two Windows tasks. The archive\'s hour is also `SLOT_UTC` in `scripts/oc_archive_schedule.py`. Why system timers: `docs/backup.md`, *Schedules and alarms*. What starts after a restart: the startup page [ap:5BMTLI].'},
         ],
@@ -6452,6 +6455,7 @@ window.opcHelpContent = {
               ['Its road', 'To the Manager on duty. While the inbox agent covers, to the inbox, which passes it to the primary in its next batch. {{ib-reaches|What reaches it}}'],
               ['If it cannot be delivered', '`oc.sh archive_schedule --pending` shows it at the next Manager\'s start.'],
               ['Check at any time', '`oc.sh archive_schedule --status`, or the `Archive:` line of `oc.sh managers`.'],
+              ['While the daily archive is halted', 'No run, so no notice. `--status` still lists the holds of the last run before the halt. They are the old cut\'s (a missing keep list, a state note that would not parse), and the cut no longer reads either. Do not repair them, and do not install the timer to clear them.'],
               ['Where it is written', 'Your ruling [ap:G5MLJR]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `notice_text` and `deliver_notice` in `scripts/oc_archive_schedule.py`; `scripts/oc_archive_alerts.py` owns *large* (4 MiB) and *about a day*.'],
             ],
           },
@@ -6600,7 +6604,7 @@ window.opcHelpContent = {
         sub: 'cut, export, delete',
         lead: [
           '**A program keeps its whole record in Workflowy, so Workflowy is where finished material piles up. A finished page is frozen, and once it has stayed untouched through two work days of its program, it can move out of Workflowy into an archive file on E:. It stays readable by the same handle.**',
-          'Archiving a running program has three stages, and they are three different things. **The cut** moves the ripe frozen pages aside. **The export** writes them to a file. **The delete** takes them out of Workflowy. Each is explained on its own below. One daily run does all three; it stays halted until Dan turns it back on.',
+          'Archiving a running program has three stages, and they are three different things. **The cut** moves the ripe frozen pages aside. **The export** writes them to a file. **The delete** takes them out of Workflowy. Each is explained on its own below, and one daily run does all three. That run is halted today, on purpose, until Dan turns it back on.',
         ],
         cards: [
           {cat: 'ab-archive', title: '1 · The cut', lines: [
@@ -6628,16 +6632,156 @@ window.opcHelpContent = {
             ],
           },
           {note: '**Why archive it anyway: size, and independence.** A long program piles up thousands of nodes and tens of megabytes, and every refresh of the Workflowy daemon\'s cache pays for every node. An archive file takes them out of the document, and gives the program a copy on your own disk.'},
-          {group: 'The frozen state', sub: 'finished pages, and safe to archive', cat: 'ab-archive'},
-          {note: '**A page marked `#frozen` is finished.** Its whole subtree stays in place, readable, with its handle, and the Workflowy daemon refuses every write to it: nothing is written, and the refusal is `frozen_target`. If the page is yours and its work continues, unfreeze it with a reason; otherwise leave it and carry on in a new page that cites it. A page that will still be written is pinned instead, and a pinned page cannot be frozen. The archive cut moves only frozen pages that have waited out the window.'},
+          {group: 'The frozen state', sub: 'two marks, and who sets them', cat: 'ab-archive'},
+          {note: '**A page leaves Workflowy only when nothing can write to it any more, and nothing has tried.** "Cannot write" is the frozen state: a mark on the page that the Workflowy daemon enforces. Nothing is guessed from a note, a title or a list.'},
+          {
+            id: 'ab-y-frozen', cat: 'ab-archive', name: 'Frozen and pinned: the two marks', toc: 'Frozen and pinned',
+            in: 'Two tags at the end of a page\'s name. `#frozen`: this page, and everything under it, is finished. `#pinned`: this page will still be written.',
+            lives: 'The daemon refuses every agent write to a [[frozen page]] or beneath it, and it refuses to freeze anything that holds a [[pinned page]]. A page with neither mark is simply live: writable, and never moved by the cut.',
+            back: '**At every write**, by the Workflowy daemon. No agent or script has to remember.',
+            brief: [
+              {title: 'What a freeze changes', lines: [
+                'Only writes. The page keeps its place, its handle and its content, and reads exactly as before. One command unfreezes it.',
+              ]},
+              {title: 'What is refused', lines: [
+                'Editing its name or its note. Adding anything under it. Moving a page into it, or out of its inside. Deleting it. And changing `#frozen` or `#pinned` with an ordinary tag command or a rename: only the freeze and pin commands change those two.',
+              ]},
+              {title: 'What still works', lines: [
+                'Reading it. Completing it, or uncompleting it. Adding or removing any other tag. And moving the frozen page as a whole: it stays frozen.',
+              ]},
+              {title: 'A pin beats a freeze', lines: [
+                'A freeze whose pages include a pinned one is refused, and names the pin. Pins are for pages that live long: a job that takes follow-ups, a page a halted program will write when it resumes.',
+              ]},
+              {title: 'No mark is not a verdict', lines: [
+                'An unmarked page stays in Workflowy because nothing says it is finished. That is the safe side, never a failure. It is not a licence to archive it either: unknown stays.',
+              ]},
+            ],
+            fields: [
+              ['Never frozen', 'A program\'s own root. A page mapped from source code. And a program\'s `📁 Working notes` or `📚 Doctrine pointers` container: the finished pages inside it are frozen one by one.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §4. Code: `freeze_state.py` in the Workflowy daemon (NEXUS); `scripts/oc_freeze.py`.'],
+            ],
+          },
+          {
+            id: 'ab-y-who', cat: 'ab-archive', name: 'Who freezes a page, and when', toc: 'Who freezes',
+            in: 'The act that finishes a piece of work freezes it. Nothing is frozen by a guess, and the cut never freezes anything.',
+            lives: 'A Conductor freezes at each acceptance, right after it changes the title. The scripts freeze the records they write once. The [[freeze sweep]] freezes what a program\'s own records already show finished. And you can type the tag yourself.',
+            back: '**At each act**, by whoever performs it: a Conductor, a script, the sweep, or you.',
+            brief: [
+              {title: 'The acts', lines: [
+                '- **A closing summary is accepted** (a [[FINAL]]): the whole unit or wave it closes.',
+                '- **A running summary is accepted** (a PREFIX): the earlier summary and the work behind it, never the newest work.',
+                '- **A result is accepted**, in a program without summaries: that result.',
+                '- **A specification is locked:** its reviews and decisions, never the specification, which can still be revised.',
+                '- **A Conductor Report is published:** the report, and its page for you.',
+                '- **A question and its answer, or a steer, is recorded:** `oc.sh ask` and `oc.sh steer` freeze their own record once it is complete.',
+              ]},
+              {title: 'The sweep', lines: [
+                'It reads a program\'s own records and lists what they show finished, with whatever holds each page back. It only reports, unless it is told to apply: {{ab-workflowy/ab-y-finished|Finished, or still live}}.',
+              ]},
+              {title: 'Programs from before the frozen state', lines: [
+                'A backfill freezes their finished records, in one pass. A running program\'s Conductor is asked first, page by page, and nothing is guessed for a Conductor that cannot be reached.',
+              ]},
+              {title: 'Your own hand', lines: [
+                'Type `#frozen` at the end of a page\'s name, or delete it. The daemon notices at its next cache refresh: a typed tag is taken as a freeze, a deleted one as an unfreeze, and both are recorded.',
+              ]},
+            ],
+            fields: [
+              ['The order', 'First the title or status changes, then the freeze. Tidying moves come before the freeze: a frozen page refuses moves inside it.'],
+              ['A wrong freeze', 'Costs one refused write and an unfreeze. The page never left Workflowy.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §7; CONSOLIDATION [ap:VL689Q] §3, *The freeze*. Code: `freeze_record` in `scripts/oc_steer.py`; `freeze_qa` in `scripts/oc_ask.py`; `scripts/oc_freeze_sweep.py`.'],
+            ],
+          },
+          {
+            id: 'ab-y-refused', cat: 'ab-tell', name: 'A refused write: what it means', toc: 'A refused write',
+            in: 'An agent tried to write to a frozen page. Nothing was written, and nothing is broken.',
+            lives: 'The refusal is named `frozen_target`. It says which frozen page stopped the write, when and why that page was frozen, and what to do next.',
+            back: '**At the write**, by the daemon. **The agent** then does one of two things.',
+            brief: [
+              {title: 'What the agent does', lines: [
+                '- **The page is its own, and its work continues:** it unfreezes the page with a reason, then writes.',
+                '- **Otherwise:** it leaves the page alone and carries on in a new page that cites it.',
+              ]},
+              {title: 'What is never done', lines: [
+                'History that an accepted record covers is not reopened. And a frozen record is not unfrozen just to tidy its wording: a correction goes in a new page beside it.',
+              ]},
+              {title: 'What a refusal leaves behind', lines: [
+                'The attempt is recorded, and the page is now [[contested]]. The cut will not move a contested page until someone settles it: its owner unfreezes it, or the freeze is reaffirmed.',
+              ]},
+            ],
+            fields: [
+              ['Three edges', 'Changing a frozen Dock\'s local or favorite setting is refused. So is a touch of a frozen page. And a hand edit the daemon has not yet seen can make an agent\'s tag change look like a rename, which is refused: the safe direction.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §4.4; UNIVERSAL RULES [ap:93GK36], R5. Every agent\'s instructions carry it: `agents/AGENTS.md` in the repository.'],
+            ],
+          },
+          {note: '**The commands, and the daemon\'s own verbs.** Naming a command here is not a go-ahead to run it: all but the listings change a mark or the daemon\'s record.'},
           {list: [
-            ['`oc.sh freeze "[ap:X]" … --basis CODE`', 'Freezes finished pages. The basis code says why they are finished: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once` or `backfill`. Only the finished pages inside a program\'s `📁 Working notes` or `📚 Doctrine pointers` container: never the container itself.'],
-            ['`oc.sh unfreeze "[ap:X]" … --reason "…"`', 'Reopens a page whose work continues, with the reason. A node that is only inside a frozen page is refused, naming the root to unfreeze.'],
-            ['`oc.sh frozen "[ap:PROG]" [--json]`', 'The program\'s frozen roots, each with the complete work days it has waited, its pins, its release and the work-day evidence.'],
+            ['`oc.sh freeze "[ap:X]" … --basis CODE`', 'Freezes finished pages. The basis code says why: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once` or `backfill`. `--basis-ref` names the record the freeze rests on.'],
+            ['`oc.sh unfreeze "[ap:X]" … --reason "…"`', 'Reopens a page whose work continues. A page that is only inside a frozen page is refused, naming the page to unfreeze.'],
             ['`oc.sh pin "[ap:X]" … --reason "…"` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
-            ['`oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`', 'Your word only (or the Manager\'s on your standing word), never a sweep, timer or Conductor: a program that is not running empties after the grace.'],
+            ['`oc.sh card "[ap:PROG]" --result "…" --halted --pin "[ap:X]"`', 'The one act at a halt: the card is written, and each named page is pinned for the resume. `--pin` repeats.'],
+            ['`oc.sh frozen "[ap:PROG]" [--json]`', 'A listing: the program\'s frozen pages, the complete work days each has waited, its pins, its release, and the journal lines counted and left out.'],
+            ['`oc.sh freeze_sweep "[ap:PROG]" [--apply]`', 'A listing: what the records show finished, and what holds each page. `--apply` freezes the pages nothing holds.'],
+            ['`oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`', 'Records your word for a program that is not running: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}.'],
+            ['The daemon\'s verbs, for agents', '`node.freeze`, `node.unfreeze`, `node.pin`, `node.unpin`, `node.freeze.reaffirm`, `node.freeze.release` and `node.freeze.release_revoked` change a mark or the record. `node.freeze.status` and `node.activity` only read. `node.freeze.verify` reads, and records a page it finds changed as contested.'],
           ]},
-          {mark: 'Today', note: '**The daily archive stays halted until Dan turns it back on.**'},
+          {group: 'The wait', sub: 'work days, a release, a seal', cat: 'ab-archive'},
+          {
+            id: 'ab-y-window', cat: 'ab-archive', name: 'Work days, and the two-day wait', toc: 'Work days',
+            in: 'A frozen page waits until its program has really worked on two more days. Idle time does not count, so a holiday moves nothing.',
+            lives: 'The daemon keeps a journal of every agent write, accepted or refused. A [[work day]] of a program is a calendar day, New York time, with at least one write of real work. A frozen page has waited once two complete work days lie after the day it was frozen. Today never counts as complete.',
+            back: '**Counted at each plan**, from the journal, by the script. Nobody keeps a list.',
+            brief: [
+              {title: 'What counts as work', lines: [
+                'A job page created, a result written, a decision recorded: any accepted write in the program that is not on the list below.',
+              ]},
+              {title: 'What does not', lines: [
+                '- A Conductor keeping its own records: its state, the Ledger, the card, its list of sessions, its reports and settings.',
+                '- A question and its answer, or a steer.',
+                '- A write to the program\'s root page itself.',
+                '- Freezing, unfreezing, pinning and releasing, and the few writes a frozen page still allows.',
+                '- The archive\'s own moves and deletes.',
+              ]},
+              {title: 'So an idle program never empties by itself', lines: [
+                'No work days, no wait completed. Its frozen pages stay until it resumes and works, until you seal it, or until you release it.',
+              ]},
+              {title: 'If the journal has a gap', lines: [
+                'Pages wait longer. A missing day never makes a page leave sooner.',
+              ]},
+            ],
+            fields: [
+              ['The numbers', 'Two work days, New York time: `window_work_days` and `day_zone` in `config/session-history.json`.'],
+              ['See it for one program', '`oc.sh frozen "[ap:PROG]"` shows each frozen page with the work days it has waited, and the work days themselves.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §5. Code: `work_days`, `waited` and `program_facts` in `scripts/oc_freeze.py`.'],
+            ],
+          },
+          {
+            id: 'ab-y-release', cat: 'ab-yours', name: 'A release, a seal, or waiting', toc: 'Release, seal or wait', cmd: 'oc.sh release "[ap:PROG]" --by Dan --reason "…"',
+            in: 'For a program that is not running, you choose one of three. **Wait:** everything stays. **Release:** its frozen pages may leave. **Seal:** the whole program leaves.',
+            lives: 'A [[release]] records your word for one program. Two calendar days later, each page frozen before it may be cut, if it is still frozen, unchanged, uncontested, unpinned and free of live work. A release moves nothing by itself: a cut still has to run.',
+            back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
+            brief: [
+              {title: 'A release', lines: [
+                '- It covers only what was frozen **before** it.',
+                '- **Work ends it.** One write of real work in the program, and the program counts as running again: the two work days apply.',
+                '- `--revoke` undoes it for whatever has not moved.',
+                '- The rest of the program stays in Workflowy, and can resume.',
+              ]},
+              {title: 'A seal', lines: [
+                'Your word that the program is over. Its conversations are copied into History at once, and trimmed a week later ({{ab-sessions/ab-s-trim|Trimming}}), whatever the daily archive does. Its Workflowy record leaves whole at the next archive run: the daily one, or one run by hand on your word. So the halt does not make a seal harmless.',
+                'And a seal is not a to-do list. It archives the record; it does not do what the program\'s card still asks of you under *Owed*.',
+              ]},
+              {title: 'Waiting', lines: [
+                'Nothing happens and nothing is lost. The program stays as large as it is.',
+              ]},
+              {title: 'No release by the calendar', lines: [
+                'A setting exists to release idle programs after a number of days, `idle_release_after_days`. It is off, and this build does not apply it even when it is set: the cut only prints that it is set. Idle time is not evidence.',
+              ]},
+            ],
+            fields: [
+              ['The grace', 'Two calendar days: `release_grace_days` in `config/session-history.json`.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §5.5; [ap:8Z49BK], *Archiving a live program*. Code: `release_state` in `scripts/oc_archive_cut.py`; `scripts/oc_freeze.py`.'],
+            ],
+          },
           {group: 'Stage 1 · The cut', cat: 'ab-archive'},
           {
             id: 'ab-y-cut', cat: 'ab-archive', name: 'The cut', cmd: 'oc.sh archive_cut "[ap:PROG]"',
@@ -6648,6 +6792,9 @@ window.opcHelpContent = {
               {title: 'What may move', lines: [
                 'Only a **frozen** page: marked `#frozen`, or held frozen by the daemon, with no frozen page between it and the program root. It must have waited two complete work days after its freeze day (by default), or have a recorded release whose grace has passed with no work write since; the daemon must still verify it unchanged; and it must hold no pinned page and no page a live session still writes.',
                 'A page is frozen because it is finished. The **freeze sweep** (`oc.sh freeze_sweep`) is what freezes finished pages from the program\'s own records: the cut never decides that something is finished.',
+              ]},
+              {title: 'What it never reads', lines: [
+                'No keep list, no list of open work, no state note, no title. Only the mark, the daemon\'s register and journal, the pins, a release, and who is live.',
               ]},
               {title: 'Which way it goes', lines: [
                 '**The frozen material moves out. The live program stays in place,** under the same root, the same handle and the same registry.',
@@ -6661,14 +6808,16 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['Nothing has left yet', 'After the cut everything is still in Workflowy, readable and writable. The cut only moves.'],
-              ['By hand', '`oc.sh archive_cut "[ap:PROG]"` is a dry run: it prints what would move, what stays, and why. `--apply` moves.'],
+              ['Nothing has left yet', 'After the cut everything is still in Workflowy, and still readable. The moved pages stay frozen, so writes to them are refused as before. The cut only moves pages within Workflowy: the export and the delete are later stages.'],
+              ['By hand', '`oc.sh archive_cut "[ap:PROG]"` previews: it prints what would move, what stays, and why. `--apply` moves.'],
+              ['A preview is not a write-free read', 'It moves nothing and writes no page. But to plan, it asks the daemon to check that every frozen page it considers is still exactly as it was frozen, and a page found changed is marked [[contested]] then and there. The mark is true, and it stays until the page is unfrozen or its freeze reaffirmed.'],
+              ['Reads that write nothing', '`oc.sh frozen` and `oc.sh freeze_sweep` without `--apply`. And `oc.sh archive_cut "[ap:PROG]" --snapshot FILE`, which plans from a saved copy without the daemon: with no register and no journal in a file, it shows nothing as ripe.'],
               ['Where it is written', 'Archiving a live program [ap:6DVSJP]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: `ripeness`, `plan_cut` and `apply_cut` in `scripts/oc_archive_cut.py`.'],
             ],
           },
           {
             id: 'ab-y-finished', cat: 'ab-archive', name: 'Finished, or still live: how it is told', toc: 'Finished, or still live',
-            in: 'By a freeze, never by the cut. A page is finished once it is frozen, and the cut moves only frozen pages that nothing has tried to write through two work days.',
+            in: 'By a freeze, never by the cut. A page is finished once it is frozen. The cut then moves it only after its two work days, and only if nothing has tried to write it.',
             lives: 'The act that accepts a piece of work **freezes it**: an accepted [[FINAL]] freezes the scope it closes, and a recorded steer or question and answer freezes itself. The **freeze sweep** freezes what the program\'s own records already show finished, from [[close evidence]]. A wrong freeze costs one refused write and an unfreeze; the page never left.',
             back: '**At each act**, by the script that records it; **the sweep** before each daily plan, a dry run unless `--sweep-apply`.',
             brief: [
@@ -6690,6 +6839,8 @@ window.opcHelpContent = {
             fields: [
               ['Whole subtrees', 'A frozen page leaves with everything beneath it, and never without its frozen root.'],
               ['No model is asked', 'The same records give the same freezes, and the same freeze facts the same plan.'],
+              ['By hand', '`oc.sh freeze_sweep "[ap:PROG]"` lists every match and what holds it, and changes nothing. `--apply` freezes the matches nothing holds.'],
+              ['Its list can fall short', 'The sweep misses some finished pages: a decision filed one level down, a result written in an unusual shape. It errs toward not freezing, so a missed page simply stays.'],
               ['Where it is written', 'MasterSpec [ap:NMAS6N] §7; [ap:8Z49BK], *Archiving a live program*. Code: `matches`, `gate` and `sweep` in `scripts/oc_freeze_sweep.py`; `ripeness` in `scripts/oc_archive_cut.py`.'],
             ],
           },
@@ -6719,6 +6870,7 @@ window.opcHelpContent = {
             ],
           },
           {group: 'All three, once a day', cat: 'ab-clock'},
+          {mark: 'Today', note: '**The daily archive is halted, on purpose.** Its timer is installed but disabled, so nothing is cut, exported or deleted by itself, and `oc.sh archive_schedule --status` shows a warning. That warning is expected. *Ends when* Dan turns it back on: {{ab-workflowy/ab-y-on|Before the daily archive comes back}}.'},
           {code: [
             '# every day at 19:00 UTC, once Dan turns it back on:   oc.sh archive_daily --apply',
             '1 · sweep    every running full program: what its records show finished (a dry run unless --sweep-apply)',
@@ -6747,17 +6899,47 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Each line says', 'What moved or would, the frozen pages still waiting and why, and what the sweep found quiet and not frozen.'],
-              ['Without `--apply`', 'A dry run: it shows the sweeps, the cuts, the seals and the archives it would make, and writes nothing in Workflowy.'],
+              ['Without `--apply`', 'A preview: it moves, seals, exports and deletes nothing. It is not write-free: it checks every frozen page as the cut\'s preview does, so a changed page is marked contested, and it leaves a report of its own that `--status` then reads as the newest run.'],
+              ['Not a status command', '`oc.sh archive_schedule` with no flag runs this same preview. The read-only one is `oc.sh archive_schedule --status`.'],
               ['Is it working?', '`oc.sh archive_schedule --status`: the timer, the last run, and what is being held.'],
               ['Its records', 'One report a run, and a ledger of every cut, export and delete, in the companion\'s state folder: `archive/daily/` and `archive/cuts.jsonl`.'],
               ['Where it is written', '[ap:8Z49BK], *Archiving a live program*; the Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry. Code: `scripts/oc_archive_daily.py`; the timer starts it through `scripts/oc_archive_schedule.py`.'],
             ],
           },
           {
+            id: 'ab-y-on', cat: 'ab-yours', name: 'Before the daily archive comes back', toc: 'Turning it back on', cmd: 'oc.sh archive_schedule --install',
+            in: 'The daily archive is off on purpose. Turning it back on is your decision alone, and one command does it.',
+            lives: '`oc.sh archive_schedule --install` enables the timer and starts it in the same step. No form of it only installs. So that command **is** the switch, even where a status line offers it as a repair.',
+            back: '**You**, once the conditions below hold. No agent, script or status hint turns it on.',
+            brief: [
+              {title: 'What must be true first', lines: [
+                '- The daemon runs the frozen state, and every agent has been told what a refusal means.',
+                '- The plan over every program has been checked: it lists only frozen pages, and holds nothing because of a note.',
+                '- The older programs have been brought up to the frozen state, and you have given or withheld each release.',
+                '- One attended run: the plan is read, then applied, by you or on your word.',
+                '- The numbers are as you want them: the two work days, the two-day grace, and the two quiet days after which a done quick program is sealed.',
+              ]},
+              {title: 'One more, before the sweep freezes unattended', lines: [
+                'The daily run freezes nothing by itself: its sweep only reports unless `--sweep-apply` is added. Before that is ever added, one question must be settled. A page beneath a live worker\'s page is not held merely for being beneath it.',
+              ]},
+              {title: 'While it is off', lines: [
+                '`--status` prints `⚠️ the archive timer is disabled: oc.sh archive_schedule --install`, and adds that the last slot did not run. Both are expected. The command it names is not a repair: it is the switch.',
+              ]},
+              {title: 'Switching it off again', lines: [
+                '`sudo systemctl disable --now oc-archive-daily.timer`. The script has no command of its own for that.',
+              ]},
+            ],
+            fields: [
+              ['Is it on?', '`oc.sh archive_schedule --status`, or the `Archive:` line of `oc.sh managers`.'],
+              ['Old lines under the status', 'Its *held since* lines are kept from the last run before the halt. They are the old cut\'s (a missing keep list, a state note that would not parse). The cut no longer reads either: do not repair them.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §11. Code: `install` in `scripts/oc_archive_schedule.py`; `status` in `scripts/oc_archive_alerts.py`.'],
+            ],
+          },
+          {
             id: 'ab-y-sealed', cat: 'ab-archive', name: 'A sealed program, whole', toc: 'A sealed program',
-            in: 'Sealing a program is your word that it is over. At the next daily run its whole record is exported, verified, and taken out of Workflowy.',
-            lives: 'No cut is needed: the whole root goes to one file. A done [[quick program]] seals itself once it has been quiet for two days. A [[full program]] waits for your seal.',
-            back: '**You** seal. **The daily run** archives, the same day or the next.',
+            in: 'Sealing a program is your word that it is over. At the next archive run its whole record is exported, verified, and taken out of Workflowy.',
+            lives: 'No cut is needed: the whole root goes to one file. A done [[quick program]] seals itself once it has been quiet for two days; the daily run does that, so not while it is halted. A [[full program]] waits for your seal.',
+            back: '**You** seal. **The next archive run** exports and deletes: the daily one, or one run by hand while it is halted.',
             brief: [
               {title: 'What holds a quick program back', lines: [
                 'An explicit Keep mark. A follow-up still owed. One of its sessions still busy. Fewer than two quiet days.',
@@ -6768,15 +6950,19 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Then its conversations', 'A week after the seal they are trimmed: {{ab-sessions/ab-s-trim|Trimming}}.'],
+              ['While the daily archive is halted', '`oc.sh archive_daily --sealed-only --apply` archives the sealed programs by hand, on your word. It skips the cuts, but it also seals the done quick programs that have been quiet for two days.'],
+              ['A seal is not a to-do list', 'It archives the record. It does not do what the program\'s card still asks of you: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}.'],
               ['Where it is written', '[ap:8AWIWO], *What you can do with archiving*; [ap:8Z49BK], *Archiving a live program*. Code: `archive_batch`, `self_seal`, `stage` and `commit_staged` in `scripts/oc_archive_sealed.py`; its `QUIET_SECONDS` owns the two days.'],
             ],
           },
           {mark: 'Not yet', note: '**An archived program cannot be resumed.** Its record is read-only, and bringing a program\'s record back into Workflowy under its original handles is designed, not built. Archived material can be copied back as new nodes with new handles: that lifts knowledge out, it does not carry a program on. So seal a program when it is truly over.'},
           {code: [
-            '# oc.sh archive_schedule --status   (the shape of a reading of 2026-11-24, shortened; the hold reasons as the cut gives them now)',
-            'Archive: ✅ daily timer on, the newest due slot ran · next run Wed 2026-11-25 14:00:00 EST · held 43.9 MiB in 8 programs (2 need a fix); 2 more still large (31.1 MiB)',
-            '  held since 2026-11-24 · 4.0 MiB · [ap:Z362II] 🧱 MCI · … · the freeze facts cannot be read: journal unavailable: the daemon has no archive folder',
-            '  held since 2026-11-24 · 1.4 MiB · [ap:RJWKG8] 🔁 PROGRAM · … · live sessions unclear: the Claude host does not answer (…): its sessions are unclear',
+            '# oc.sh archive_schedule --status   (as read on 2026-11-26, with the daily archive halted; shortened)',
+            'Archive: ⚠️ the archive timer is disabled: oc.sh archive_schedule --install; the 2026-11-25 19:00 UTC slot did not run … · held 43.9 MiB in 8 programs …',
+            '  ⚠️  the archive timer is disabled: oc.sh archive_schedule --install',
+            '  held since 2026-11-24 · 1.4 MiB · [ap:RJWKG8] 🔁 PROGRAM · … · no keep list recorded (keep_writable absent or null)',
+            '# the first two lines are expected while it is halted; the command they name is the switch, not a repair',
+            '# the last line is kept from the run of 2026-11-24, in the old cut\'s words: nothing to fix',
           ]},
           {group: 'Old Manager Sessions', cat: 'ab-archive'},
           {
@@ -6784,12 +6970,34 @@ window.opcHelpContent = {
             in: 'A block of old Manager Sessions is archived in one go. What is still live moves forward first, and the rest goes to one file.',
             lives: 'Live or uncertain work moves into the current session\'s Dock, handles unchanged. Everything else, finished programs included, is exported to one file, `manager-sessions-NNN-MMM.json`, verified twice, then deleted. A block holding a frozen page is deleted only after the daemon confirms that page is unchanged, naming its verified file.',
             back: '**The Manager**, by hand, when a block is ready. It is on no timer.',
+            brief: [
+              {title: 'The check: can this block go?', lines: [
+                'Run it without `--apply`, on one old session Dock, or on one container that holds only old session Docks. It prints the whole plan and changes nothing in Workflowy: every program in the block on one of two lists, *moves forward* or *archived with the block*, each with its size and its reason.',
+              ]},
+              {title: 'What moves forward', lines: [
+                '- A program that is not finished, or that it cannot judge.',
+                '- A finished one that still owes you something besides its seal, has a Keep mark, owes a quick follow-up, or may have a live session.',
+                '- Any page that Residue, the Manager\'s agenda, still points at, and anything you name with `--forward`.',
+                '- The pages outside its own root that a program moving forward still writes.',
+                '- The newest curation checkpoint.',
+              ]},
+              {title: 'What is archived', lines: [
+                'Everything else in the block: the sessions\' own pages, and the finished programs that only await a seal. Those can still be sealed afterwards, never resumed.',
+              ]},
+              {title: 'What the plan rests on', lines: [
+                'Records, read the same way every time: each program\'s card and status, its seal, Residue and the Board, Keep marks, a check for live sessions, and each program\'s own list of outside pages it still writes (`keep_writable`, in its state note). No model is asked, so the same records give the same plan.',
+                'But it is only as good as those records. It is **not** the frozen state\'s proof: the cut reads no such note, and this command still does. A stale list moves the wrong pages forward, or leaves behind one the program still writes. And a page in the block that a program *outside* the block still writes is not seen at all, unless Residue points at it or you pass `--forward`. So read the plan before you apply it.',
+              ]},
+              {title: 'Why there is no range form', lines: [
+                'A block is one Workflowy subtree: the command exports, verifies and deletes exactly one. A range of sessions becomes a block only once its Docks sit in one container, and `--apply` accepts only a dry run of that same block. A range check would be a second plan, one the real run never uses and could contradict. So: one Dock at a time, or the container.',
+              ]},
+            ],
             fields: [
               ['This is the one that carries forward', 'Here, and only here, the live work moves, and the finished work stays behind to be archived.'],
-              ['Always a dry run first', 'Without `--apply` it prints the plan and writes nothing. `--apply` needs that dry run from the last 24 hours, and stops if the plan has changed.'],
+              ['Always a dry run first', 'Without `--apply` it prints the plan, writes nothing in Workflowy and contests nothing. `--apply` needs that dry run from the last 24 hours, and stops if anything it showed moving forward would now be archived.'],
               ['A frozen page inside', 'The block is deleted only after the daemon\'s `freeze.verify` answers equal for it, naming its verified file. A daemon that does not know that check deletes nothing: the file is kept, and the run stops with that reason.'],
-              ['It keeps off the daily run', 'Never within an hour before 19:00 UTC, nor while the daily run works.'],
-              ['Where it is written', 'The Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry; [ap:8AWIWO]. Code: `scripts/oc_carry_forward.py`.'],
+              ['When it will not start', 'Never within an hour before 19:00 UTC or while the daily run works, nor during a Seal all. While the daily archive is halted its 19:00 slot never runs, so `--apply` answers *not now* from 18:00 UTC to midnight UTC, every day.'],
+              ['Where it is written', 'The Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry; [ap:8AWIWO]. Code: `Planner`, `keep_targets` and `window_problem` in `scripts/oc_carry_forward.py`.'],
             ],
           },
           {group: 'How many files', sub: 'today, and the plan', cat: 'ab-tell'},
@@ -6812,6 +7020,7 @@ window.opcHelpContent = {
             ['The backup plan [ap:UT4IK9]', 'Why each choice was made; the developer\'s own external setup as read on 2026-11-23 (§2, §4.3); a whole lost home (§6.2).'],
             ['Your ruling for a real trip [ap:9P73OJ] · your ruling on archive failures [ap:G5MLJR]', 'What the Manager may do on your behalf, in your words.'],
             ['📦 ARCHIVING, the whole picture [ap:8AWIWO]', 'Conversations and Workflowy together: what you can do, how the seal ties them, scale at a year.'],
+            ['MasterSpec · Safe Workflowy archiving [ap:NMAS6N]', 'The frozen state as specified: the two marks, the journal and work days, releases, the cut, and what must be true before the daily archive returns (§11).'],
             ['HOW THE MANAGER APP KEEPS ITS HISTORY [ap:BZ38US]', 'The three copies of a conversation, trimming, restoring one, why everything lines up by id.'],
             ['THE MANAGER LIBRARY [ap:83WM6D]', 'Its folders, its settings, a move to another machine.'],
             ['Archiving a live program [ap:6DVSJP]', 'The cut, for you: what moves, what stays, and why.'],
@@ -6836,9 +7045,13 @@ window.opcHelpContent = {
               ['`oc.sh uncaptured --backend all`', 'The conversations History does not hold yet.', 'No'],
               ['`oc.sh history restore KEY`', 'Makes one trimmed conversation live again.', 'Yes'],
               ['`oc.sh archive_schedule --status`', 'The daily archive: its timer, its last run, what is held.', 'No'],
-              ['`oc.sh archive_daily` · `oc.sh archive_cut "[ap:PROG]"`', 'What the daily run (halted today), or one cut, would do.', 'No: both are dry runs without `--apply`'],
+              ['`oc.sh archive_schedule --install`', 'Enables and starts the daily archive\'s timer.', 'Yes: it switches the daily archive on. Dan\'s word only'],
+              ['`oc.sh archive_daily` · `oc.sh archive_cut "[ap:PROG]"`', 'A preview of what the daily run (halted today), or one cut, would do.', 'It writes no page, but it is not write-free: a frozen page found changed is marked contested. `--apply` moves, exports and deletes'],
+              ['`oc.sh frozen "[ap:PROG]"` · `oc.sh freeze_sweep "[ap:PROG]"`', 'What is frozen and how long it has waited; what the records show finished, and what holds it.', 'No. `freeze_sweep --apply` freezes'],
+              ['`oc.sh freeze` · `unfreeze` · `pin` · `unpin`', 'Set or clear the two marks, each with its reason.', 'Yes: the mark on the page, and the daemon\'s record of it'],
+              ['`oc.sh release "[ap:PROG]" --by … --reason …`', 'Records your word that a stopped program\'s frozen pages may leave after the grace.', 'Yes: one line in the daemon\'s record. It moves nothing'],
               ['`oc.sh records_check "[ap:PROG]"`', 'Every record of a program that does not parse, with its exact repair.', 'No'],
-              ['`oc.sh carry_forward --from … --to …`', 'The plan for archiving a block of old Manager Sessions.', 'No: a dry run without `--apply`'],
+              ['`oc.sh carry_forward --from … --to …`', 'The plan for archiving a block of old Manager Sessions.', 'No: a dry run without `--apply`, and it contests nothing'],
             ],
           }},
           {group: 'Where each number lives', sub: 'this Help names the owner; it is never the owner', cat: 'ab-tell'},
@@ -6857,6 +7070,8 @@ window.opcHelpContent = {
               ['History\'s copy turning stale at 45 minutes', '`CAPTURE_STALE_MINUTES` in `scripts/oc_history.py`.'],
               ['A done quick program\'s two quiet days', '`QUIET_SECONDS` in `scripts/oc_archive_sealed.py`.'],
               ['The smallest cut worth making, 1 MiB', '`--min-mib` in `scripts/oc_archive_daily.py`.'],
+              ['The two work days and their time zone; a release\'s two-day grace', '`window_work_days`, `day_zone` and `release_grace_days` in `config/session-history.json`.'],
+              ['The names of the two marks, `#frozen` and `#pinned`', '`freeze_tag` and `pin_tag`, settings of the Workflowy daemon.'],
               ['An archive notice for a held program: 4 MiB, held about a day', '`LARGE_BYTES` and `STANDING_SECONDS` in `scripts/oc_archive_alerts.py`.'],
               ['The App box\'s five minutes; the watchdog\'s 45', '`GRACE_MS` in `static/backup-warning.js`; `scripts/windows/wsl_backup_watchdog.ps1`.'],
               ['The inbox\'s batch', 'The 📥 Inbox tab: {{ib-batch|The batch}}.'],
@@ -6873,6 +7088,7 @@ window.opcHelpContent = {
             ['`scripts/oc_uncaptured.py` · `scripts/oc_usage_db.py`', 'What History lacks; the usage database, its timers and its own copy.'],
             ['`scripts/oc_archive_daily.py` · `scripts/oc_archive_schedule.py` · `scripts/oc_archive_alerts.py`', 'The daily archive: `run_sweep`, `one_program`, `plan_holds`, `export_pending`; its timer, its slot and its notice; which holds are worth a message.'],
             ['`scripts/oc_archive_cut.py` · `scripts/oc_archive_sealed.py`', 'The cut: `ripeness`, `plan_cut`, `apply_cut`, `read_move_evidence`, `archive_target`. Sealed programs, whole: `archive_batch`, `self_seal`, `stage`, `commit_staged`.'],
+            ['`scripts/oc_freeze.py` · `scripts/oc_freeze_sweep.py`', 'The frozen state: its commands, the work-day reader (`work_days`, `program_facts`), who is live (`live_sessions`), the checked delete (`archive_delete`); the sweep\'s rules and gates (`matches`, `gate`).'],
             ['`scripts/oc_carry_forward.py` · `scripts/oc_records_check.py`', 'Old Manager Sessions; and every record of a program that does not parse.'],
             ['`transcription-pane/static/backup-warning.js`', 'The App\'s amber 💾 box.'],
           ]},
@@ -7126,10 +7342,16 @@ window.opcHelpContent = {
         {term: 'History capture', also: ['capture'], text: 'The copy of every changed conversation into History, every 15 minutes, by a system timer: `oc.sh history capture`. It needs neither the App nor an agent.'},
         {term: 'History sweep', also: ['daily sweep'], text: 'The Manager App\'s once-a-day job: it rewrites the month\'s image in the Manager Library, then trims the conversations of programs sealed a week ago. It runs only while the App runs.'},
         {term: 'Full original', also: ['full originals'], text: 'A whole conversation, thinking and tool outputs included, saved to the Manager Library just before trimming removes its live copy. `oc.sh history restore` brings it back to life from there.'},
-        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its frozen pages that nothing has tried to write through two work days are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
+        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its frozen pages that have waited two work days, and that nothing has tried to write, are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
         {term: 'Daily archive', also: ['daily archive run'], text: 'The run at 19:00 UTC that sweeps every running full program and cuts its ripe frozen pages, seals the quick programs that are done and quiet, then exports and deletes every pending cut and every sealed program: `oc.sh archive_daily --apply`. Halted until Dan turns it back on.'},
         {term: 'Archive file', also: ['archive files'], text: 'One verified export of a Workflowy subtree, in the Manager Library\'s `workflowy\\` folder. Its nodes still open by handle, read-only.'},
         {term: 'Close evidence', text: 'What the freeze sweep takes as proof that a piece of a program finished: an accepted FINAL, a `## Result` with no later `## PARTIAL`, or a record written once and closed.'},
+        {term: 'Frozen page', also: ['frozen pages', 'frozen state'], text: 'A page marked `#frozen`: finished, with everything under it. It stays in place and readable, and the Workflowy daemon refuses every agent write to it. One command unfreezes it. Not the tripwire\'s freeze, which stops processes.'},
+        {term: 'Pinned page', also: ['pinned pages'], text: 'A page marked `#pinned`: it will still be written, so it cannot be frozen, and neither can anything that holds it. Not the 📌 pin on a program in the App.'},
+        {term: 'Work day', also: ['work days'], text: 'A calendar day, New York time, on which a program wrote real work: not its Conductor\'s own bookkeeping, not an answer to a question, not a freeze. A frozen page waits two complete work days before it may be cut.'},
+        {term: 'Release', also: ['releases', 'released'], text: 'Your recorded word that a stopped program\'s frozen pages may leave: `oc.sh release`. They become eligible two calendar days later, and a cut still has to run. Work in the program ends it. Not a seal.'},
+        {term: 'Contested', text: 'A frozen page that something tried to write, or that changed outside the daemon. The cut never moves it until it is settled: unfrozen, or its freeze reaffirmed.'},
+        {term: 'Freeze sweep', text: 'The script that freezes what a program\'s own records already show finished: `oc.sh freeze_sweep`. It only reports unless it is told to apply, and it can only freeze.'},
         {term: 'Held program', also: ['held programs'], text: 'A program the daily archive would not cut, with the reason: a fact it cannot read (the freeze register, the journal, who is live, a quick program\'s records), or a daemon that does not know the freeze verbs yet. The Manager fixes what can be fixed under your standing ruling. Not the allocator\'s hold.'},
         {term: '`carry_forward`', also: ['carry_forward'], text: 'The command that archives a block of old Manager Sessions: live work moves into the current session, handles unchanged, and the rest goes to one file. Run by hand, never by a timer.'},
       ]},
