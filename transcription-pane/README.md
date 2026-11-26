@@ -4137,9 +4137,10 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   one tenth of a week left with nothing used takes ten times the even pace and still reads *→ 100%*). At rest it is the
   whole view's pace, with ▲ over 100 and ▼ when the last day's pace lands under 70 (the allocator's own *cold*, and its
   formula). **Behind the bars** a stretch is shaded in the subscription's colour where its pace lands over 100: faint just
-  over, clear at 300, full from 1,000; several at once split the column (hottest on top, three at most, colours never
-  merged); hatched where over half of the burn is provisional or the meter was not read near that moment. **Under the
-  axis** a thin strip, one lane per subscription, is lit where the last day's pace leaves it unused. Pointing at a
+  over, clear at 300, full from 1,000; several at once split the column (the three hottest, each in its own place, the
+  pills' order, so a subscription's shade runs on as one ribbon; colours never merged); hatched where over half of the burn is provisional or the meter was not read near that moment. **Under the
+  axis** a thin strip, one lane per subscription, is lit where the last day's pace leaves it unused (a meter with under a
+  day of readings is not judged). Pointing at a
   bucket (anywhere in its column) fills the pills that are over there, outlines the ones that burn, dots the cold ones,
   each with that bucket's number; the bar's own pop-up stays under the ribbon. A click mutes a pill (out of the shade and
   the strip, still answering the pointer). The measure: the meter says how much (the readings the 5-minute sampler stores

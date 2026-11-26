@@ -551,10 +551,11 @@
       // ---- too fast: the shade behind the bars
       check('a single subscription over the line takes the whole column in its own colour, behind the bars ['+px(cv,col(1),top)+' | '+px(cv,col(5),mid)+']',tint(px(cv,col(1),top),CP)&&tint(px(cv,col(5),mid),KI)&&tint(px(cv,col(5),top),KI)&&
         px(cv,col(1),g.m.t+g.ph-3)[3]===255);                       // inside a bar: the bar, opaque
-      check('two over the line split the column, hottest on top, colours never merged ['+px(cv,col(2),top)+' | '+px(cv,col(2),mid)+']',tint(px(cv,col(2),top),CP)&&tint(px(cv,col(2),mid),KI)&&tint(px(cv,col(0),top),FB));
+      check('two over the line split the column, each in its own place (the pills\' order), colours never merged ['+px(cv,col(2),top)+' | '+px(cv,col(2),mid)+']',tint(px(cv,col(2),top),CP)&&tint(px(cv,col(2),mid),KI)&&tint(px(cv,col(0),top),CP)&&
+        same(u.api.ui.burn.model.hot[0].map(x=>keys[x.p]),['claude:personal','claude:personal/fable']));
       const row=(k,y)=>[10,14,18,22,26,30,34,38].map(dx=>px(cv,g.m.l+k*g.bw+dx,y)[3]);
       check('the shade is a ramp: the further past the line, the stronger ['+px(cv,col(1),top)[3]+' > '+px(cv,col(5),mid)[3]+'], and three at once split the column in three',px(cv,col(1),top)[3]>px(cv,col(5),mid)[3]+20&&new Set(row(1,top)).size===1&&
-        u.api.ui.burn.model.hot[11].length===3&&tint(px(cv,col(11),top),FB)&&tint(px(cv,col(11),mid),KI));
+        same(u.api.ui.burn.model.hot[11].map(x=>keys[x.p]),['claude:personal','claude:personal/fable','kimi'])&&tint(px(cv,col(11),mid),FB));
       // ---- too slow: the strip under the axis
       const lane=n=>g.m.t+g.ph+3+n*g.laneH+0.5,lanes=u.api.ui.burn.model.lanes.map(p=>keys[p]);
       check('under the axis a thin lane per subscription that is cold somewhere in the view, lit where the last day\'s pace lands under 70 ['+lanes+'; strip '+g.strip+' px]',same(lanes,['claude:personal','claude:work','chatgpt:work','kimi','glm','grok'])&&g.strip===21&&g.height===271&&
@@ -578,7 +579,7 @@
       const g2=u.geo(),cv2=u.canvas();
       check('a click mutes a pill: hollow, out of the shade and the strip, and nothing is asked ['+px(cv2,col(5),mid)+']',u.pill('kimi').classList.contains('tk-muted')&&u.pill('kimi').getAttribute('aria-pressed')==='false'&&px(cv2,col(5),mid)[3]===0&&
         tint(px(cv2,col(2),mid),CP)&&!u.api.ui.burn.model.lanes.map(p=>keys[p]).includes('kimi')&&g2.strip===18&&u.asked.length===before&&same(JSON.parse(u.store.get('opc_tokens_v1')).burnMuted,['kimi']));
-      const hatch=[10,14,18,22,26,30,34,38].map(dx=>px(cv2,g2.m.l+11*g2.bw+dx,mid)[3]);
+      const hatch=[10,14,18,22,26,30,34,38].map(dx=>px(cv2,g2.m.l+11*g2.bw+dx,top)[3]);
       check('the shade is hatched where over half of the burn is provisional ['+hatch+']',new Set(hatch).size>1&&u.api.ui.burn.model.judged[11][0].approx===true&&u.api.ui.burn.model.hot[11].length===2);
       point(cv2,'pointermove',col(5),g2.m.t+30);
       check('a muted pill still answers the pointer, hollow ['+u.num('kimi')+']',u.num('kimi')==='→ 238%▲'&&u.pill('kimi').classList.contains('tk-muted')&&getComputedStyle(u.pill('kimi')).backgroundColor==='rgba(0, 0, 0, 0)'&&lit().length===1);

@@ -263,6 +263,8 @@ test('too slow is judged on the last day\'s pace, at a stretch\'s end, and only 
   const cold=C.burnCold(slow.index,slow.w,at,900);
   near(cold.used,42);near(cold.lands,42+12/86400*(2*86400));assert.equal(cold.cold,true);          // 66: under 70
   assert.equal(C.burnCold(slow.index,slow.w,at-3600,900),null);     // under a day of readings before it
+  const fresh=burnOf([[T0+20*3600,30,T0+3*86400,{[T0+22*3600]:[0.5,0,0]}]],{t0:T0,asOf:T0+2*86400});
+  assert.equal(C.burnCold(fresh.index,fresh.w,at,900),null);        // a meter first read four hours before: its day's pace is not known, so not "unused"
   assert.equal(C.burnCold(slow.index,slow.w,T0+2*86400,WEEK),null);  // a week's stretch needs a week before it
   const quiet=C.pillJudge(slow.index,slow.entry,at,at+900);         // an idle quarter-hour is not "too slow": the day decides
   assert.equal(quiet.burning,false);assert.equal(quiet.cold.cold,true);assert.deepEqual(C.pillWords(quiet),{text:'→ 65%',mark:'▼'});   // its slow number: the day's landing

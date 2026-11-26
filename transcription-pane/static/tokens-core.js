@@ -333,10 +333,11 @@ const opcTokensCore = (() => {
     return {...pool.reduce((x, y) => (value(y) > value(x) ? y : x)), total, parts: parts.length};
   }
   // The slow lens at one moment (a stretch's end): the pace of the trailing max(size, a day), kept up to the reset. null
-  // where it cannot be judged: under a day of readings before it, no reset ahead, or a meter not read around that moment.
+  // where it cannot be judged: under a day of readings before it (a meter first read an hour ago has no day's pace: not
+  // knowing is not "unused"), no reset ahead, or a meter not read around that moment.
   function burnCold(index, w, at, size) {
     const burn = index.burn, e = Math.min(at, burn.asOf), h = Math.max(size, BURN_DAY);
-    if (!w.reading || e - h < burn.t0 || e > w.reading.at + burn.staleAfter) return null;
+    if (!w.reading || !w.periods.length || e - h < burn.t0 || w.periods[0].from > e - h + burn.cell || e > w.reading.at + burn.staleAfter) return null;
     const p = w.periods.find(q => q.from <= e && e < q.to);
     if (!p || !(finite(p.resetsAt) && p.resetsAt > e)) return null;
     const c0 = burnCell(burn, e - h), c1 = burnCell(burn, e, true), sum = v => v[0] + v[1] + v[2];
