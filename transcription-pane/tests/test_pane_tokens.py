@@ -24,6 +24,7 @@ import oc_view_usage  # noqa: E402
 import pane_tokens  # noqa: E402
 import server  # noqa: E402
 import usage_db_lines  # noqa: E402
+import usage_db_quota  # noqa: E402
 from usage_db_store import connect, update_session_bounds  # noqa: E402
 
 T0, H = 1_800_000_000.0, 3600.0          # 2027-01-15T08:00:00Z, on every bucket's grid
@@ -539,7 +540,8 @@ def test_bucket_choice(span, want, expected):
     {'schemaVersion': 1, 'last': 3600, 'groupBy': []}, {'schemaVersion': 1, 'last': 3600, 'filters': {'sql': ['x']}},
     {'schemaVersion': 1, 'last': 3600, 'filters': {'kind': 'audit'}}, {'schemaVersion': 1, 'last': 3600, 'measure': 'dollars'},
     {'schemaVersion': 1, 'last': 3600, 'top': 0}, {'schemaVersion': 1, 'last': 3600, 'hist': True},
-    {'schemaVersion': 1, 'last': 3600, 'lines': 1}, {'schemaVersion': 1, 'last': 3600, 'db': '/etc/passwd'}])
+    {'schemaVersion': 1, 'last': 3600, 'lines': 1}, {'schemaVersion': 1, 'last': 3600, 'db': '/etc/passwd'},
+    {'schemaVersion': 1, 'last': 3600, 'burn': 1}, {'schemaVersion': 1, 'last': 3600, 'burn': 'weekly'}])
 def test_bad_bodies_are_refused_before_any_read(body):
     with pytest.raises(pane_tokens.TokensError) as refused:
         pane_tokens.plan(body)
@@ -550,6 +552,8 @@ def test_a_plan_is_canonical_whatever_order_the_browser_sent():
     one = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:boom'], 'filters': {'kind': ['b', 'a']}})
     two = pane_tokens.plan({'filters': {'kind': ['a', 'b', 'a']}, 'programs': ['lane:boom', 'FULLAA'], 'last': 3600.0, 'schemaVersion': 1, 'refresh': True})
     assert one['key'] == two['key'] and one['programs'] == ['[ap:FULLAA]', 'lane:boom'] and two['refresh'] is True
+    burning = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:boom'], 'filters': {'kind': ['b', 'a']}, 'burn': True})
+    assert burning['burn'] is True and one['burn'] is False and burning['key'] != one['key']     # a view with its burn is another kept answer
 
 
 # ------------------------------------------------------------------------------------------------ the owner
@@ -716,3 +720,326 @@ def test_the_browser_fixture_is_this_modules_own_answers(ledger, monkeypatch):
         FIXTURE.parent.mkdir(parents=True, exist_ok=True)
         FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
     assert json.loads(FIXTURE.read_text(encoding='utf-8')) == answers
+
+
+# ------------------------------------------------------------------------------------------------ subscription burn
+
+M = 60.0
+BURN_FIXTURE = FIXTURE.with_name('burn.json')
+
+
+def described(window, *, label='main', origin='file', seconds=604800, model=None, scope='account', resolution=None,
+              sources=None, balance=None):
+    """A stored reading's raw, in the shape `oc.sh usage --json` writes (the part the pane reads)."""
+    what = ({'id': window.split(':', 1)[1], 'kind': balance, 'label': 'prepaid credit'} if balance
+            else {'id': window, 'label': window, 'seconds': seconds, 'model': model, 'scope': scope, 'percent_resolution': resolution})
+    raw = {'account': {'label': label, 'origin': origin, 'plan': 'Max'}, 'balance' if balance else 'window': what}
+    if sources:
+        raw.update(estimated=True, provider_data={'opencode_providers': sources})
+    return raw
+
+
+def meter(db, provider, account, window, series, *, resets=None, raw=None, status='ok', source=pane_tokens.NORMALIZED, **shape):
+    """Readings of one window: `series` is [(moment, percent)], or [(moment, dollars left)] for a balance."""
+    balance = window.startswith('balance:')
+    raw = raw if raw is not None else described(window, label=account, balance='prepaid' if balance else None, **shape)
+    for at, value in series:
+        db.execute('INSERT INTO quota_readings(id, sampled_at, observed_at, provider, account, window, unit, used, limit_value, remaining, '
+                   'used_percent, resets_at, age_seconds, status, source, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (f'{provider}:{account}:{window}:{at}:{source}:{status}', at, at, provider, account, window, 'usd' if balance else 'percent',
+                    None if balance else value, None if balance else 100.0, value if balance else None, None if balance else value,
+                    resets(at) if callable(resets) else resets, 0.0, status, source, json.dumps(raw)))
+
+
+def trip(db, cid, at, provider, account, usd, *, model='m-1', credits=None, cost=None):
+    db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, billing_account, api_proxy_usd, glm_credits, source_cost_usd, '
+               'model_start, usage_known) VALUES (?,?,?,?,?,?,?,?,?,?,1)', (cid, 's-' + cid, at + 5, provider, model, account, usd, credits, cost, at))
+
+
+@pytest.fixture
+def meters(tmp_path, monkeypatch):
+    """An empty ledger with the quota tables: each test writes its own calls and readings; `burn()` reads T0 … T0 + 3 h."""
+    for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'):
+        monkeypatch.setenv(name, str(tmp_path / name.lower()))
+    path = tmp_path / 'meters.sqlite'
+    db = connect(path)
+    usage_db_quota._ensure_schema(db)
+    db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (1, ?, ?, ?, ?)', (T0 + 3 * H, T0 + 3 * H + 30, T0 - 30 * H, T0 + 3 * H))
+    db.commit()
+    return db, path
+
+
+def burn(path, window=ALL, **body):
+    return pane_tokens.read({'schemaVersion': 1, 'from': window[0], 'to': window[1], 'bucket': 900, 'burn': True, **body}, path)['burn']
+
+
+def pill(answer, key):
+    return next(p for p in answer['pills'] if p['key'] == key)
+
+
+def cells_of(answer, period, column=None):
+    """{seconds from T0: value}: a period's cells by their start, one column (1 metered, 2 provisional, 3 outside) or all."""
+    at = lambda index: answer['t0'] + index * answer['cell'] - T0  # noqa: E731
+    return {at(c[0]): (sum(c[1:]) if column is None else c[column]) for c in period['cells'] if column is None or c[column]}
+
+
+def test_a_periods_cells_add_up_to_the_meters_own_movement(meters):
+    db, path = meters
+    whole = [(T0 - 2 * H + n * 300, 10 + n // 5) for n in range(61)]                    # a whole-percent meter: a point every 25 minutes
+    fine = [(T0 - 2 * H + n * 300, round(40 + 0.07 * n + (0.03 if n % 3 == 0 else 0), 2)) for n in range(61)]
+    meter(db, 'grok', 'main', 'weekly', whole, resets=T0 + 100 * H, resolution=1)
+    meter(db, 'kimi', 'main', 'monthly', fine, resets=T0 + 400 * H, seconds=None)
+    for n in range(40):
+        trip(db, f'x{n}', T0 - 2 * H + 30 + n * 431, 'xai', 'main', 0.5 + n % 7)
+        if n % 4:
+            trip(db, f'k{n}', T0 - 2 * H + 90 + n * 433, 'kimi-code-plan-global', 'main', 1.0 + n % 3)
+    db.commit()
+    answer = burn(path)
+    assert (answer['cell'], answer['step'], answer['lead'], answer['t0'], answer['over'], answer['cold']) == (900, 60, 96, T0 - 24 * H, 100.0, 70.0)
+    for key, series in (('grok', whole), ('kimi', fine)):
+        (window,) = pill(answer, key)['windows']
+        (period,) = window['periods']
+        assert period['from'] == series[0][0] and period['usedAtStart'] == series[0][1]
+        assert math.isclose(sum(cells_of(answer, period).values()), series[-1][1] - series[0][1], abs_tol=1e-3)
+        assert all(value >= 0 for cell in period['cells'] for value in cell[1:])
+        assert window['reading'] == {'at': series[-1][0], 'used': series[-1][1], 'resetsAt': period['resetsAt'], 'stale': False}
+    assert pill(answer, 'grok')['windows'][0]['step'] == 1 and math.isclose(pill(answer, 'kimi')['windows'][0]['step'], 0.04, abs_tol=1e-9)   # the smallest movements seen
+    assert pill(answer, 'kimi')['windows'][0]['seconds'] == 720 * 3600                  # a monthly window: its length off its name
+
+
+def test_a_step_is_split_between_cells_by_the_calls_value_and_a_gap_without_calls_is_outside(meters):
+    db, path = meters
+    meter(db, 'grok', 'main', 'weekly', [(T0, 10), (T0 + 30 * M, 11), (T0 + 60 * M, 11), (T0 + 90 * M, 13)], resets=T0 + 100 * H)
+    trip(db, 'a', T0 + 10 * M, 'xai', 'main', 1.0)
+    trip(db, 'b', T0 + 20 * M, 'xai', 'main', 3.0)
+    db.commit()
+    (period,) = pill(burn(path), 'grok')['windows'][0]['periods']
+    assert cells_of(burn(path), period, 1) == {0: 0.25, 900: 0.75}                      # one point, by value: a quarter and three quarters
+    outside = cells_of(burn(path), period, 3)        # two points and no call since the meter last moved: minutes 31 … 90, by time
+    assert outside == {1800: round(2 * 14 / 60, 5), 2700: 0.5, 3600: 0.5, 4500: 0.5, 5400: round(2 / 60, 5)} and not cells_of(burn(path), period, 2)
+
+
+def test_calls_since_the_newest_movement_are_provisional_capped_at_one_step_or_pending_without_a_rate(meters):
+    db, path = meters
+    meter(db, 'grok', 'main', 'weekly', [(T0 - H, 9), (T0, 10), (T0 + 30 * M, 13), (T0 + 60 * M, 13)], resets=T0 + 100 * H)
+    trip(db, 'a', T0 - 30 * M, 'xai', 'main', 1.0)
+    trip(db, 'b', T0 + 10 * M, 'xai', 'main', 3.0)
+    trip(db, 'c', T0 + 40 * M, 'xai', 'main', 4.0)                                       # after the newest movement
+    trip(db, 'd', T0 + 100 * M, 'xai', 'main', 1.0)
+    meter(db, 'kimi', 'main', 'monthly', [(T0, 5.0), (T0 + 30 * M, 5.5), (T0 + 60 * M, 5.5)], resets=T0 + 400 * H, seconds=None)
+    trip(db, 'e', T0 + 10 * M, 'kimi-code-plan-global', 'main', 2.0)
+    trip(db, 'f', T0 + 50 * M, 'kimi-code-plan-global', 'main', 6.0)
+    trip(db, 'g', T0 + 70 * M, 'kimi-code-plan-global', 'main', 1.0)
+    db.commit()
+    answer = burn(path)
+    grok = pill(answer, 'grok')['windows'][0]
+    assert grok['step'] == 1 and grok['rate'] == {'pointsPerUnit': 1.0, 'unit': 'usd'} and grok['pending'] is None   # 4 points by $4 in the last day
+    provisional = cells_of(answer, grok['periods'][0], 2)
+    assert provisional == {1800: 0.8, 5400: 0.2} and math.isclose(sum(provisional.values()), grok['step'])     # $5 at the rate, capped at one step
+    kimi = pill(answer, 'kimi')['windows'][0]                                           # one movement only: no rate, so no number
+    assert kimi['rate'] is None and kimi['pending'] == {'trips': 2, 'value': 7.0} and not cells_of(answer, kimi['periods'][0], 2)
+
+
+def test_a_reset_starts_a_new_period_and_nothing_is_carried_or_negative(meters):
+    db, path = meters
+    resets = lambda at: T0 + 62 * M if at < T0 + 62 * M else T0 + 62 * M + 7 * 86400  # noqa: E731
+    meter(db, 'grok', 'main', 'weekly', [(T0, 60), (T0 + 30 * M, 62), (T0 + 60 * M, 62), (T0 + 65 * M, 0), (T0 + 95 * M, 3)], resets=resets)
+    for n, at in enumerate((10, 20, 70, 80)):
+        trip(db, f't{n}', T0 + at * M, 'xai', 'main', 1.0)
+    db.commit()
+    answer = burn(path)
+    old, new = pill(answer, 'grok')['windows'][0]['periods']
+    assert (old['from'], old['usedAtStart'], old['resetsAt']) == (T0, 60, T0 + 62 * M)
+    assert (new['from'], new['usedAtStart'], new['resetsAt']) == (T0 + 65 * M, 0, T0 + 62 * M + 7 * 86400)
+    assert math.isclose(sum(cells_of(answer, old).values()), 2) and math.isclose(sum(cells_of(answer, new).values()), 3)
+    assert min(value for period in (old, new) for cell in period['cells'] for value in cell[1:]) >= 0
+    segments = usage_db_quota._segments                              # the pane leans on this private function: its rules, pinned
+    assert len(segments([(0, 5, 1000), (10, 4, 1000)])) == 2         # a falling reading
+    assert len(segments([(0, 5, 1000), (2000, 5, 1000)])) == 2       # a reset that passed before the reading
+    assert len(segments([(0, 5, 1000), (10, 5, 30000)])) == 2        # a reset moved by more than six hours
+    assert len(segments([(0, 5, 1000), (10, 6, 1900), (20, 6, None)])) == 1   # a rolling window's drift, and a missing reset time
+
+
+def test_default_merges_with_one_other_label_never_with_two_and_never_for_enrolled_logins(meters):
+    db, path = meters
+    flat = lambda value: [(T0 + n * 300, value) for n in range(37)]  # noqa: E731
+    meter(db, 'kimi', 'main', 'monthly', flat(10)[::2], resets=T0 + 400 * H, source='cache:kimi:main')
+    meter(db, 'kimi', 'default', 'monthly', flat(10)[1::2], resets=T0 + 400 * H, origin='discovered')
+    meter(db, 'kimi', 'default', 'monthly:code', flat(10), resets=T0 + 400 * H, origin='discovered', scope='product')
+    for label in ('main', 'second', 'default'):
+        meter(db, 'zai', label, 'weekly', flat(20), resets=T0 + 100 * H)
+    meter(db, 'claude', 'personal', 'weekly', flat(30), resets=T0 + 100 * H, origin='enrolled')
+    meter(db, 'claude', 'default', 'weekly', flat(31), resets=T0 + 100 * H, origin='discovered')
+    meter(db, 'claude', 'personal', 'balance:extra_usage', flat(94.0), raw=described('balance:extra_usage', label='personal', origin='enrolled', balance='spend_cap'))
+    trip(db, 'k', T0 + 10 * M, 'kimi-code-plan-global', '', 1.0)     # one pill: its provider's calls are its own, whatever their label
+    trip(db, 'z', T0 + 10 * M, 'zai-coding-plan', 'second', None, credits=5.0)
+    db.commit()
+    answer = burn(path)
+    assert [p['key'] for p in answer['pills']] == ['claude:personal', 'claude:default', 'kimi', 'glm:main', 'glm:default', 'glm:second']
+    kimi = pill(answer, 'kimi')
+    assert kimi['labels'] == ['default', 'main'] and kimi['account'] == 'main' and kimi['name'] == 'Kimi' and kimi['trips'] == 1
+    assert [w['id'] for w in kimi['windows']] == ['monthly'] and len(kimi['windows'][0]['periods']) == 1
+    assert kimi['windows'][0]['seconds'] == 604800                   # the normalized reading describes it, not the cache's row
+    assert answer['merged'] == [{'provider': 'kimi', 'labels': ['default', 'main'], 'as': 'main', 'why': 'the same meter under two labels'}]
+    assert {(s['provider'], s['window']): s['why'] for s in answer['skipped']} == {
+        ('kimi', 'monthly:code'): 'the same meter as monthly', ('claude', 'balance:extra_usage'): 'a spend cap beside its windows'}
+    assert pill(answer, 'glm:second')['trips'] == 1 and pill(answer, 'glm:main')['trips'] == 0 and pill(answer, 'glm:second')['name'] == 'GLM second'
+    assert pill(answer, 'claude:personal')['name'] == 'Claude personal' and 'balance' not in pill(answer, 'claude:personal')
+
+
+def test_a_model_scoped_window_is_a_pill_of_its_own_fed_by_that_models_calls_only(meters):
+    db, path = meters
+    for window, values, shape in (('weekly', (10, 15), {}), ('weekly:fable', (2, 4), {'model': 'Fable', 'scope': 'model'})):
+        meter(db, 'claude', 'personal', window, [(T0, values[0]), (T0 + 50 * M, values[1])], resets=T0 + 100 * H, origin='enrolled', **shape)
+    trip(db, 'opus', T0 + 10 * M, 'anthropic', 'personal', 4.0, model='claude-opus-5-5')
+    trip(db, 'fable', T0 + 40 * M, 'anthropic', 'personal', 1.0, model='claude-fable-5-2')
+    trip(db, 'other', T0 + 20 * M, 'anthropic', 'default', 9.0)                          # a label no login carries
+    trip(db, 'blank', T0 + 20 * M, 'anthropic', '', 2.0)
+    db.commit()
+    answer = burn(path)
+    assert [(p['key'], p['name'], p['model'], p['trips']) for p in answer['pills']] == [
+        ('claude:personal', 'Claude personal', None, 2), ('claude:personal/fable', 'Fable personal', 'Fable', 1)]
+    login, fable = (p['windows'][0]['periods'][0] for p in answer['pills'])
+    assert cells_of(answer, login, 1) == {0: 4.0, 1800: 1.0}        # the login's week: every call of that login, the Fable one too
+    assert cells_of(answer, fable, 1) == {1800: 2.0}                 # Fable's week: the Fable call alone; nothing is summed across pills
+    assert answer['unmatched'] == [{'provider': 'anthropic', 'account': '', 'trips': 1, 'usd': 2.0},
+                                   {'provider': 'anthropic', 'account': 'default', 'trips': 1, 'usd': 9.0}]
+
+
+def test_readings_after_as_of_change_nothing_and_the_ledger_is_never_written(meters):
+    db, path = meters
+    meter(db, 'grok', 'main', 'weekly', [(T0 + n * 300, 10 + n // 4) for n in range(37)], resets=T0 + 100 * H)
+    trip(db, 'a', T0 + 50 * M, 'xai', 'main', 1.0)
+    db.execute('UPDATE builds SET until = ?', (T0 + 2 * H,))        # the ledger's edge: an hour before the window's end
+    db.commit()
+    db.close()
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    first = burn(path)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    assert first['asOf'] == T0 + 2 * H and pill(first, 'grok')['windows'][0]['reading']['at'] == T0 + 2 * H
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute('DELETE FROM quota_readings WHERE observed_at > ?', (T0 + 2 * H,))
+        writer.commit()
+    assert burn(path) == first                                       # the readings past the edge were never used
+    with closing(pane_tokens.open_ledger(path)) as conn:
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            conn.execute('DELETE FROM quota_readings')
+
+
+def test_a_family_with_calls_and_no_reading_is_a_pill_without_a_meter_and_dollars_only(meters):
+    db, path = meters
+    trip(db, 'a', T0 + 10 * M, 'opencode-go', 'cred_x', 0.25)
+    trip(db, 'b', T0 + 100 * M, 'opencode-go', 'cred_x', 0.5)
+    trip(db, 'c', T0 - 2 * H, 'opencode-go', 'cred_x', 8.0)          # in the lead, not in the view
+    trip(db, 'd', T0 + 20 * M, 'commandcode', '', 0.75)
+    db.commit()
+    answer = burn(path)
+    go, command = pill(answer, 'go'), pill(answer, 'cmdcode')
+    assert (go['name'], go['windows'], go['noMeter'], go['trips']) == ('Go', [], {'since': None}, 2) and 'balance' not in go
+    view = {at: usd for at, usd in ((answer['t0'] + c[0] * answer['cell'] - T0, c[1]) for c in go['usd']) if at >= 0}
+    assert view == {0: 0.25, 5400: 0.5} and command['name'] == 'Command Code' and command['usd'][0][1] == 0.75
+    meter(db, 'ledger', 'go', 'weekly', [(T0 - 60 * H, 1.0), (T0 - 50 * H, 1.5)], resets=T0 + 100 * H, sources=['opencode-go'])
+    db.execute('UPDATE builds SET until = until + 1')                # another build: nothing kept stands in the way
+    db.commit()
+    assert pill(burn(path), 'go')['noMeter'] == {'since': T0 - 50 * H}                 # read once, two days before this span
+    meter(db, 'ledger', 'go', 'weekly', [(T0 - 2 * H, 2.0), (T0 + 30 * M, 2.4)], resets=T0 + 100 * H, sources=['opencode-go'])
+    db.commit()
+    metered = pill(burn(path, (T0, T0 + 3 * H + 1)), 'go')            # read in the span: an estimate, stale at the edge, dollars kept
+    assert 'noMeter' not in metered and metered['windows'][0]['estimated'] is True and metered['windows'][0]['reading']['stale'] is True
+    assert metered['windows'][0]['pending'] == {'trips': 1, 'value': 0.5} and sum(c[1] for c in metered['usd']) == 8.75
+
+
+def test_a_balance_is_dollars_spent_and_a_top_up_starts_a_new_stretch(meters):
+    db, path = meters
+    meter(db, 'openrouter', 'default', 'balance:credits', [(T0, 100.0), (T0 + 30 * M, 96.0), (T0 + 60 * M, 200.0), (T0 + 90 * M, 199.0), (T0 + 120 * M, 197.5)], origin='discovered')
+    trip(db, 'a', T0 + 10 * M, 'openrouter', 'cred_y', 9.0, cost=3.0)                    # its recorded dollars weigh, not the list price
+    trip(db, 'b', T0 + 20 * M, 'openrouter', 'cred_y', 9.0, cost=1.0)
+    trip(db, 'c', T0 + 70 * M, 'openrouter', 'cred_y', 1.0, cost=1.0)
+    db.commit()
+    answer = burn(path)
+    router = pill(answer, 'openrouter')
+    assert router['windows'] == [] and router['name'] == 'OpenRouter' and router['balance']['id'] == 'credits' and router['balance']['unit'] == 'usd'
+    assert router['balance']['reading'] == {'at': T0 + 120 * M, 'remaining': 197.5, 'stale': True}
+    first, second = router['balance']['periods']
+    assert cells_of(answer, first, 1) == {0: 3.0, 900: 1.0} and second['from'] == T0 + 60 * M     # $4 spent, by its calls; the top-up is no burn
+    assert cells_of(answer, second, 1) == {3600: 1.0} and math.isclose(sum(cells_of(answer, second, 3).values()), 1.5)   # $1.50 no call of ours explains
+
+
+def test_the_burn_is_kept_while_a_build_stands_and_an_answer_without_it_is_as_it_was(ledger):
+    with closing(sqlite3.connect(ledger)) as db:
+        usage_db_quota._ensure_schema(db)
+        meter(db, 'claude', 'personal', 'weekly', [(T0 + n * 300, 10 + n // 3) for n in range(37)], resets=T0 + 100 * H, origin='enrolled')
+        db.commit()
+    plain, burning = ask(ledger, ALL), ask(ledger, ALL, burn=True)
+    assert 'burn' not in plain and {k: v for k, v in burning.items() if k != 'burn'} == plain
+    assert json.dumps(plain, sort_keys=True) == json.dumps({k: v for k, v in burning.items() if k != 'burn'}, sort_keys=True)
+    tokens = owner(ledger)
+    one, two = tokens.answer({**BODY, 'burn': True})[1], tokens.answer({**BODY, 'burn': True, 'groupBy': ['kind']})[1]
+    assert two['cacheHit'] is False and one['burn'] is two['burn'] and len(tokens.cache.burns) == 1     # another split, the same grid: reused
+    assert 'burn' not in tokens.answer(BODY)[1] and tokens.answer({**BODY, 'burn': True})[1]['cacheHit'] is True
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (2, ?, ?, ?, ?)', (T0 + 4 * H, T0 + 4 * H + 30, T0, T0 + 4 * H))
+        db.commit()
+    later = tokens.answer({**BODY, 'burn': True})[1]
+    assert later['burn'] is not one['burn'] and len(tokens.cache.burns) == 1 and later['burn']['asOf'] == T0 + 3 * H
+    with closing(sqlite3.connect(ledger)) as db:                    # a ledger without the meter table: every family a pill without a meter
+        db.execute('DROP TABLE quota_readings')
+        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (3, ?, ?, ?, ?)', (T0 + 5 * H, T0 + 5 * H + 30, T0, T0 + 5 * H))
+        db.commit()
+    bare = ask(ledger, ALL, burn=True)['burn']
+    assert bare['pills'] and all(p['windows'] == [] and p['noMeter'] == {'since': None} for p in bare['pills'])
+
+
+# ------------------------------------------------------------------------------------------------ the browser's burn fixture
+
+def add_meters(path):
+    """Meter readings for the synthetic ledger, every five minutes from 26 hours before T0 to its end: logins that burn
+    fast, one near its reset, idle ones, a merged pair of labels, a five-hour window that expires, a balance with a
+    top-up, a meter moving with none of our calls, one gone stale, and a subscription with no reading in the span."""
+    grid = [T0 - 26 * H + n * 300 for n in range(29 * 12 + 1)]
+
+    def sampled(changes, keep=lambda at: True):
+        return [(at, [value for since, value in changes if since <= at][-1]) for at in grid if keep(at)]
+    start = T0 - 26 * H
+    with closing(sqlite3.connect(path)) as db:
+        usage_db_quota._ensure_schema(db)
+        week = dict(resets=T0 + 96 * H, origin='enrolled')
+        meter(db, 'claude', 'personal', 'weekly', sampled([(start, 18), (T0 - 5 * H, 19), (T0 - 4 * H, 20)] + [(T0 + 600 * n, 20 + n) for n in range(1, 7)]
+                                                           + [(T0 + 2 * H + 1800, 27)]), **week)
+        meter(db, 'claude', 'personal', 'weekly:fable', sampled([(start, 3), (T0 + 300, 4), (T0 + 3 * H, 5)]), model='Fable', scope='model', **week)
+        meter(db, 'claude', 'work', 'weekly', sampled([(start, 5)]), resets=T0 + 48 * H, origin='enrolled')
+        meter(db, 'chatgpt', 'work', 'weekly', sampled([(start, 40), (T0 + 2400, 41), (T0 + H + 2700, 43)]), resets=T0 + 6 * H, origin='enrolled')
+        meter(db, 'zai', 'main', 'weekly', sampled([(start, 26.40), (T0 + 1500, 26.41)], lambda at: at % 600 == 0), resets=T0 + 90 * H, source='cache:zai:main')
+        meter(db, 'zai', 'default', 'weekly', sampled([(start, 26.40), (T0 + 1500, 26.41)], lambda at: at % 600), resets=T0 + 90 * H, origin='discovered')
+        meter(db, 'zai', 'default', '5h', sampled([(start, 3.00), (T0 + 1500, 3.05), (T0 + 2 * H + 300, 0.0)], lambda at: at >= T0 - 3 * H),
+              resets=lambda at: T0 + 2 * H if at <= T0 + 2 * H else T0 + 7 * H, origin='discovered', seconds=18000)
+        meter(db, 'openrouter', 'default', 'balance:credits', sampled([(start, 300.0), (T0 + H + 3000, 299.99), (T0 + 2 * H, 298.5), (T0 + 2 * H + 1800, 400.0)]), origin='discovered')
+        meter(db, 'kimi', 'main', 'monthly', sampled([(start, 51.0)] + [(T0 + 1800 * n, round(51.0 + 0.3 * n, 2)) for n in range(1, 7)]), resets=T0 + 312 * H, seconds=None)
+        meter(db, 'kimi', 'main', 'monthly:code', sampled([(start, 51.0)]), resets=T0 + 312 * H, seconds=None, scope='product')
+        meter(db, 'grok', 'main', 'weekly', sampled([(start, 13)], lambda at: at <= T0 + H), resets=T0 + 80 * H, resolution=1)
+        meter(db, 'grok', 'main', 'weekly', sampled([(start, 13)], lambda at: at > T0 + H), resets=T0 + 80 * H, resolution=1, status='stale')
+        meter(db, 'ledger', 'go', 'weekly', [(T0 - 72 * H, 0.45)], resets=T0 + 100 * H, sources=['opencode-go'])
+        db.commit()
+    return path
+
+
+def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger, monkeypatch):
+    """tests/tokens-view.html paints the ribbon, the shade and the strip from these: pane_tokens' own answers for the
+    synthetic ledger with add_meters' readings, never hand-made. OC_WRITE_TOKENS_FIXTURE=1 writes the file again."""
+    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+    add_meters(ledger)
+    day, fine = ask(ledger, ALL, bucket=900, burn=True), ask(ledger, ALL, burn=True)
+    assert fine['bucket']['seconds'] == 30 and fine['burn'] == day['burn']               # the burn is the grid's, whatever the bars' bucket
+    wide = ask(ledger, (T0 + 3 * H - 9 * 86400, T0 + 3 * H), burn=True)
+    assert (day['burn']['cell'], wide['burn']['cell'], wide['burn']['lead']) == (900, 3600, 24)
+    keys = [p['key'] for p in day['burn']['pills']]
+    assert keys == ['claude:personal', 'claude:personal/fable', 'claude:work', 'chatgpt:work', 'kimi', 'glm', 'grok', 'openrouter', 'go']
+    by = {p['key']: p for p in day['burn']['pills']}
+    assert by['go']['noMeter'] == {'since': T0 - 72 * H} and by['grok']['windows'][0]['reading']['stale'] is True
+    assert [w['id'] for w in by['glm']['windows']] == ['5h', 'weekly'] and len(by['glm']['windows'][0]['periods']) == 2
+    assert by['glm']['labels'] == ['default', 'main'] and len(by['openrouter']['balance']['periods']) == 2
+    assert day['burn']['unmatched'] == [{'provider': 'openai', 'account': 'work', 'trips': 0, 'usd': 0.0}][:0]   # every login's calls carry its label here
+    answers = json.loads(json.dumps({'day': day, 'wide': wide}))
+    if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
+        BURN_FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    assert json.loads(BURN_FIXTURE.read_text(encoding='utf-8')) == answers
