@@ -683,10 +683,10 @@
           panelOf(m).classList.contains('opc-stars-menu')&&panelOf(m).classList.contains('opc-item-menu')&&nrow().contains(panelOf(m))&&dw.getComputedStyle(panelOf(m).firstElementChild).fontSize==='14px');
       });
       await piece('actions per kind',async()=>{
-        for(const [name,b,want] of [['a starred message with a note',labelMore(nrow()),'Edit note|Remove star|↩ Reply|Copy|Delete note'],
-          ['a starred message with no note',labelMore(mrow()),'Add note|Remove star|↩ Reply|Copy'],
-          ['a message never starred',labelMore(plain()),'☆ Star|↩ Reply|Copy'],
-          ['an unstarred call keeping its note',dcall(DK.never).more,'Edit note|☆ Star|↩ Reply|Copy|Delete note']]){
+        for(const [name,b,want] of [['a starred message with a note',labelMore(nrow()),'Edit note|Remove star|↩ Reply|Copy text|Copy for Manager|Delete note'],
+          ['a starred message with no note',labelMore(mrow()),'Add note|Remove star|↩ Reply|Copy text|Copy for Manager'],
+          ['a message never starred',labelMore(plain()),'☆ Star|↩ Reply|Copy text|Copy for Manager'],
+          ['an unstarred call keeping its note',dcall(DK.never).more,'Edit note|☆ Star|↩ Reply|Copy for Manager|Delete note']]){
           await menuOpen(b);const seen=labels(b);closeMenus();await sleep(10);
           check('desktop ⋯ '+name+': '+want+' '+JSON.stringify(seen),seen===want);
         }
@@ -723,7 +723,7 @@
         answer=false;
       });
       await piece('Copy and Escape',async()=>{
-        await pick(labelMore(plain()),'Copy');await until(()=>dcopied.length,'desktop copied');
+        await pick(labelMore(plain()),'Copy for Manager');await until(()=>dcopied.length,'desktop copied');
         check('desktop ⋯ Copy: a message never starred copies as a plain Message with its key '+JSON.stringify(dcopied.at(-1)?.split('\n')[0]),
           dcopied.at(-1).startsWith('**Message** · Dan\'s')&&dcopied.at(-1).includes('- Key: `'+C1.E[16].star.key+'`')&&!dcopied.at(-1).includes('(starred'));
         const b=labelMore(plain());await menuOpen(b);dd.body.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(20);
@@ -731,8 +731,41 @@
       });
       dw.confirm=realConfirm;
     }
+    {
+      const row=[...de('history-events').querySelectorAll('article.history-event')].find(node=>
+        node.querySelector('.event-prose')?.textContent.includes('D message 16'));
+      const more=row?.querySelector('.event-more'),before=DS.posts.length;
+      if(more){
+        more.click();await sleep(20);
+        const panel=dd.getElementById(more.getAttribute('popovertarget')),labels=[...(panel?.children||[])].map(node=>node.textContent);
+        record('U25 P5.22 never-starred note applicability is unchanged and opening its menu does not star',
+          !labels.includes('Add note')&&DS.posts.length===before);
+        panel?.hidePopover();
+      }else checks.push({name:'U25 P5.22 note applicability prerequisite',passed:false,failureKind:'unreached'});
+    }
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
+  // Name the retained real-action oracles in the U25 matrix without changing them.
+  const retained=(id,title,patterns)=>{
+    const source=patterns.map(pattern=>checks.find(item=>pattern.test(item.name)));
+    checks.push({name:'U25 '+id+' '+title,passed:source.every(item=>item?.passed),
+      detail:{sourceChecks:source.map(item=>item?{name:item.name,passed:item.passed}:null)},
+      ...(source.some(item=>!item)?{failureKind:'unreached'}:{})});
+  };
+  retained('P5.21','the row and call menus have the prescribed distinct actions',[
+    /^desktop ⋯ a starred message with a note:/,/^desktop ⋯ a starred message with no note:/,
+    /^desktop ⋯ a message never starred:/,/^desktop ⋯ an unstarred call keeping its note:/]);
+  retained('P5.22','Add and Edit note open the existing editor immediately',[
+    /^desktop ⋯ Edit note:/,/^desktop: one click on 📝 opens/]);
+  retained('P5.23','row star and unstar keep exact targets and ask no new question',[
+    /^desktop ⋯ Remove star:/,/^desktop ⋯ ☆ Star:/]);
+  retained('P5.24','Delete note always asks and a declined question writes nothing',[
+    /^desktop ⋯ Delete note:/]);
+  retained('P5.31','menu actions do not Inspect and Escape retains its original focus rule',[
+    /^desktop ⋯: a click on a tool line/,/^desktop ⋯: Escape closes only the menu/]);
+  retained('P5.54','background RA&S keeps exact row status and the reading-place controls',[
+    /^desktop: RA&S outlines the row/,/^desktop: a note arriving inside the row being read/,
+    /^desktop: an eight-line note arriving on the newest row/]);
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();

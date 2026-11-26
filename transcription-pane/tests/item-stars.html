@@ -422,7 +422,7 @@
         more.click();await sleep(5);
         const popup=menu(message),bounds=popup.getBoundingClientRect(),buttons=[...popup.querySelectorAll('button')];
         record(prefix+': ⋯ opens Copy and Delete note in a viewport-fitted top-layer popover, each hit-testable '+JSON.stringify([bounds.left,bounds.top,bounds.right,bounds.bottom]),
-           popup.matches(':popover-open')&&more.getAttribute('aria-expanded')==='true'&&buttons.map(b=>b.textContent).join('|')==='Copy|Delete note|Remove star and delete note'&&
+           popup.matches(':popover-open')&&more.getAttribute('aria-expanded')==='true'&&buttons.map(b=>b.textContent).join('|')==='Copy for Manager|Delete note|Remove star and delete note'&&
           bounds.left>=0&&bounds.right<=w.innerWidth&&bounds.top>=0&&bounds.bottom<=w.innerHeight&&buttons.every(b=>{const r=b.getBoundingClientRect();return b.contains(d.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}));
         const trigger=more.getBoundingClientRect();
         record(prefix+': the menu opens adjacent to its ⋯, not at the page origin '+JSON.stringify({menu:[bounds.left,bounds.top,bounds.right,bounds.bottom],trigger:[trigger.left,trigger.top,trigger.right,trigger.bottom]}),
@@ -737,8 +737,8 @@
       const choose=async(key,cls)=>{await open(key);menu(key).querySelector(cls).click();await sleep(20);};
       for(const px of resize?[375,390]:[null]){
         if(resize)await resize(px);
-        for(const [id,want] of [['noted','Edit note|Remove star|Copy|⤢ Large view|Delete note|Remove star and delete note'],['plain','Add note|Remove star|Copy|⤢ Large view|Remove star and delete note'],
-          ['call','Add note|Remove star|Copy|⤢ Large view|Remove star and delete note'],['kept','Edit note|☆ Star again|Copy|⤢ Large view|Delete note|Remove star and delete note']]){
+        for(const [id,want] of [['noted','Edit note|Remove star|Copy for Manager|⤢ Large view|Delete note|Remove star and delete note'],['plain','Add note|Remove star|Copy for Manager|⤢ Large view|Remove star and delete note'],
+          ['call','Add note|Remove star|Copy for Manager|⤢ Large view|Remove star and delete note'],['kept','Edit note|☆ Star again|Copy for Manager|⤢ Large view|Delete note|Remove star and delete note']]){
           const key=keys[id],row=item(key),b=more(key),s=row.querySelector(':scope > .opc-stars-heading > .opc-stars-show'),h=row.querySelector('.opc-stars-heading').getBoundingClientRect();
           const placed=resize?!b.getClientRects().length:Math.abs((b.getBoundingClientRect().top+b.getBoundingClientRect().bottom)-(s.getBoundingClientRect().top+s.getBoundingClientRect().bottom))<=4&&
             b.getBoundingClientRect().left>=s.getBoundingClientRect().right&&b.getBoundingClientRect().right<=h.right+1;
@@ -779,7 +779,7 @@
       const kept=writes()===n&&api.noteOf(keys.noted)==='Edited from the menu'&&questions.at(-1)==='Delete this note?';
       answer=true;n=writes();await choose(keys.noted,'.opc-stars-menu-delete');await until(()=>!api.noteOf(keys.noted),'menu delete');await sleep(10);
       record(prefix+': Delete note asks Delete this note?; declined nothing, accepted one empty-note write; the menu then offers Add note and no Delete',
-        kept&&writes()===n+1&&S.posts.at(-1).text===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy|⤢ Large view|Remove star and delete note');
+        kept&&writes()===n+1&&S.posts.at(-1).text===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy for Manager|⤢ Large view|Remove star and delete note');
       // Remove star in This conversation: no question; it stays, dimmed, and ☆ Star again (no question) restores it exactly.
       questions.length=0;n=writes();await choose(keys.plain,'.opc-stars-menu-star');await until(()=>!api.isStarred(keys.plain),'menu unstar');await sleep(10);
       const dimmed=item(keys.plain)?.dataset.unstarred==='true'&&labels(keys.plain).startsWith('Add note|☆ Star again')&&questions.length===0&&S.posts.at(-1).starred===false;

@@ -340,10 +340,10 @@
           held&&isOpen(b)&&!panel.hidden&&flashes()===0&&!big()&&b.getAttribute('aria-expanded')==='true'&&row.contains(panelOf(b)));
       });
       await step('actions per kind',async()=>{
-        const kinds=desktop?[['a starred reply with a note',reply(39),'Edit note|Remove star|Copy|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'Add note|Remove star|Copy|⤢ Large view'],
-            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy|⤢ Large view']]:
-          [['a starred reply with a note',reply(39),'Edit note|Remove star|Copy|⤢ Large view|Delete note'],['a starred reply with no note',reply(36),'Add note|Remove star|Copy|⤢ Large view'],
-            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy|⤢ Large view']];
+        const kinds=desktop?[['a starred reply with a note',reply(39),'Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy text|Copy for Manager|⤢ Large view']]:
+          [['a starred reply with a note',reply(39),'Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred reply with no note',reply(36),'Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy text|Copy for Manager|⤢ Large view']];
         for(const [name,row,want] of kinds){
           await open(row);const seen=labels(more(row)),p=panelOf(more(row)),menu=p.getBoundingClientRect(),view=w.innerWidth,heights=[...p.children].map(x=>Math.round(x.getBoundingClientRect().height));closeMenus();await sleep(10);
           check(prefix+' G '+name+': '+want+' (the ★ list\'s own popover, inside the screen) '+JSON.stringify({seen,left:Math.round(menu.left),right:Math.round(menu.right),view,heights}),
@@ -384,8 +384,8 @@
         check(prefix+' G ⤢ Large view: the row\'s own press-and-hold reader, the whole message over the list; Close returns to it as it was',shownWhole&&!big()&&host.hidden&&!panel.hidden);
       });
       await step('Copy',async()=>{
-        const before=copied.length;await pick(reply(33),'Copy');await until(()=>copied.length===before+1,prefix+' copied');
-        const plain=copied.at(-1);await pick(reply(39),'Copy');await until(()=>copied.length===before+2,prefix+' copied twice');const starred=copied.at(-1);
+        const before=copied.length;await pick(reply(33),'Copy for Manager');await until(()=>copied.length===before+1,prefix+' copied');
+        const plain=copied.at(-1);await pick(reply(39),'Copy for Manager');await until(()=>copied.length===before+2,prefix+' copied twice');const starred=copied.at(-1);
         check(prefix+' G Copy: the ★ list\'s block for a Manager; a reply never starred a plain Message, a starred one ★ Starred, each with its key '+JSON.stringify({plain:plain.split('\n')[0],starred:starred.split('\n')[0]}),
           plain.startsWith('**Message** · ')&&plain.includes('- Key: `'+R[33].reply.star.key+'`')&&!plain.includes('(starred')&&plain.includes('> '+word(33)+' answer.')&&
           starred.startsWith('**★ Starred message** · ')&&starred.includes('- Key: `'+R[39].reply.star.key+'`'));
@@ -962,6 +962,11 @@
 
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
+  {
+    const source=checks.filter(item=>/^desktop C: (?:a right-click on a row opens|Close returns to the rounds panel)/.test(item.name));
+    record('U25 P5.30 supplied Large view retains the real whole-reader and return oracles',
+      source.length===2&&source.every(item=>item.passed));
+  }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks,module:window.u26RoundsModule},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();

@@ -921,6 +921,755 @@
     } finally { actor.dispose(); }
   }
 
+  // U25 uses these same actual-shell loaders. No presenter, navigation or tracker is
+  // implemented in the fixture. The optional module is observed only if it exists.
+  async function u25Acceptance(geometryOnly=false) {
+    checks.push(...(window.u25PriorChecks || []));
+    const evidence={cases:[],registrations:[],readerRequests:[],environment:'Isolated actual desktop shells; not iPhone or layout timing evidence.'};
+    const report=(id,name,passed,detail={},failureKind='behavioral red')=>{
+      const row={name:'U25 '+id+' '+name,passed:!!passed,detail,...(passed?{}:{failureKind})};
+      checks.push(row);evidence.cases.push(row);return row.passed;
+    };
+    const arm=async(id,name,body)=>{
+      try{await body((passed,detail={},kind)=>report(id,name,passed,detail,kind));}
+      catch(error){report(id,name,false,{error:String(error.stack || error)},'fixture failure');}
+      finally{for(const a of mounted)for(const panel of a.d.querySelectorAll('.opc-item-menu:popover-open'))panel.hidePopover();}
+    };
+    const frames=async(actor,n=2)=>{for(let i=0;i<n;i++)await new Promise(resolve=>actor.w.requestAnimationFrame(resolve));};
+    const data=H.makeScaleFixture({source:'host-stored',rows:geometryOnly?140:28,seed:'u25-acceptance-v1'});
+    data.descriptor.realRole='manager';
+    for(const event of data.events){
+      if(event.kind==='assistant'&&event.text)Object.assign(event,{semanticKind:'assistant',prose:{availability:'stored',hasProse:true}});
+      if(event.kind==='user')Object.assign(event,{semanticKind:'user',prose:{availability:'stored',hasProse:true}});
+    }
+    const library=await H.makeLibraryFixture({count:28,fixture:data}),reader=H.makeReader({fixtures:[data],library,origin:location.origin});
+    const storage=H.makeStorage({refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'});
+    const instances=[],bindings=[],registrations=[],raSpecs=[],audio=[],waiters=new Set();
+    let waitingKey=null,trackerOwner=null,actor,other;
+    const onAsset=(w,name)=>{
+      if(!w.u25Boundary){
+        const original=w.fetch.bind(w),config={configured:true,voiceId:'fixture',voiceName:'Fixture voice',modelId:'fixture',playbackRate:1,chunkChars:1000};
+        w.u25Boundary={audioHeld:false,audioRelease:null};
+        w.Audio=class {
+          constructor(){this._src='';this.readyState=0;this.duration=3;this.currentTime=0;this.paused=true;this.listeners={};this.playbackRate=1;audio.push(this);}
+          get src(){return this._src;}
+          set src(value){this._src=value;this.readyState=0;if(value)w.queueMicrotask(()=>{this.readyState=1;for(const fn of this.listeners.loadedmetadata || [])fn();});}
+          addEventListener(type,fn){(this.listeners[type] ||= []).push(fn);}
+          removeEventListener(type,fn){this.listeners[type]=(this.listeners[type] || []).filter(item=>item!==fn);}
+          play(){this.paused=false;this.onplay?.();return Promise.resolve();}
+          pause(){this.paused=true;this.onpause?.();}
+          removeAttribute(){this._src='';}load(){}
+        };
+        w.fetch=async(input,init)=>{
+          const url=new URL(String(input),location.href);
+          if(url.pathname==='/api/read-aloud/settings')return new w.Response(JSON.stringify({schemaVersion:1,backend:'read-aloud',...config,
+            key:{set:true,masked:'fixture'},voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}}));
+          if(url.pathname==='/api/read-aloud/item'&&(!init?.method||init.method==='GET')){
+            const key=Object.fromEntries(url.searchParams),text='An inert saved reading.';
+            return new w.Response(JSON.stringify({schemaVersion:1,backend:'read-aloud',found:true,config,
+              item:{id:'u25-audio-'+key.message,key,sourceHash:'0'.repeat(64),text,chunks:[{index:0,text,chars:text.length,seconds:3}],
+                createdAt:1,complete:true,voice:null,meta:{model:'fixture',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0}}}));
+          }
+          if(url.pathname==='/api/read-aloud/audio'){
+            if(w.u25Boundary.audioHeld)await new Promise(resolve=>{w.u25Boundary.audioRelease=resolve;});
+            return new w.Response(new w.Blob(['inert audio'],{type:'audio/mpeg'}),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':'3'}});
+          }
+          return original(input,init);
+        };
+      }
+      if(/\/item-stars\.js$/.test(name)){
+        const original=w.opcItemStars,wrapped={...original};
+        for(const key of ['button','noteButton','noteLine','itemMenu'])wrapped[key]=(...args)=>{
+          const node=original[key](...args);bindings.push({key,get:args[0],node});return node;
+        };
+        w.opcItemStars=Object.freeze(wrapped);
+      }
+      if(/\/read-aloud\.js$/.test(name)){
+        const original=w.opcReadAloud;
+        w.opcReadAloud=Object.freeze({...original,open(spec){raSpecs.push(spec);return original.open(spec);}});
+      }
+      if(/\/conversation-presenter\.js$/.test(name)){
+        const lib=w.opcConversationPresenter;
+        if(!lib)return; // The separate export assertion reports this exact absence.
+        w.opcConversationPresenter=Object.freeze({...lib,createConversationPresenter(options){
+          const calls=[],owner=lib.createConversationPresenter({...options,replyOpener(row){
+            calls.push({method:'replyOpener',row});return options.replyOpener(row);
+          }});
+          const instance={owner,calls,options};instances.push(instance);
+          const forwarded={...owner};
+          for(const method of ['mountRow','upsertRow','paintRow','disposeView'])forwarded[method]=(...args)=>{
+            calls.push({method,args});return owner[method](...args);
+          };
+          return Object.freeze(forwarded);
+        }});
+      }
+      if(/\/seen-latest\.js$/.test(name)){
+        const lib=w.opcSeenLatest;
+        w.opcSeenLatest=Object.freeze({...lib,create(viewport,options){
+          const tracker=lib.create(viewport,options),forward={...tracker};
+          trackerOwner=tracker;
+          if(typeof tracker.attach==='function')forward.attach=node=>{registrations.push({kind:'attach',node});return tracker.attach(node);};
+          forward.track=(node,args)=>{const entry={kind:'track',node,args:{...args}};registrations.push(entry);entry.result=tracker.track(node,args);return entry.result;};
+          return Object.freeze(forward);
+        }});
+      }
+    };
+    const mounted=[];
+    const mount=async(id,shared=storage)=>{
+      const result=await mountConversationShell({device:'desktop',id,reader,storage:shared,onAsset});
+      mounted.push(result);
+      const reply=result.editor.w.opcReply;
+      if(reply)result.editor.w.opcReply=Object.freeze({...reply,waiting:key=>key===waitingKey||reply.waiting(key),
+        subscribe(fn){waiters.add(fn);const stop=reply.subscribe(fn);return()=>{waiters.delete(fn);stop?.();};}});
+      await result.dispatch({type:'open',source:data.source});
+      await result.dispatch({type:'markRefresh'});
+      return result;
+    };
+    const rowOf=(a,event)=>a.api.state.rows.get(event.recordRef);
+    const actualData=()=>reader.datasets.get(data.source);
+    const itemRef=seq=>{
+      const d=actualData().descriptor;
+      return 'r1.'+btoa(JSON.stringify(['claude',[d.sessionRef,d.scopeRef],seq])).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+    };
+    const event=(seq,text,extra={})=>{
+      const native='u25_message_'+seq;
+      return {seq,uuid:native,recordRef:'u25_record_'+seq,kind:'assistant',scope:'main',status:'stored',time:1792400000+seq,
+        text,textBytes:H.bytes(text ?? ''),partial:false,calls:[],thinking:[],semanticKind:'assistant',
+        prose:{availability:typeof text==='string'?'stored':'unavailable',hasProse:true},
+        star:{key:'item:'+data.sessionKey+'@'+native,ref:itemRef(seq)},...extra};
+    };
+    const next=(text,extra={})=>event(actor.api.conversationSnapshot().coverage.hi+1,text,extra);
+    const publish=(record,mode='delta',a=actor)=>{
+      if(typeof record.text==='string')record={...record,textBytes:H.bytes(record.text)};
+      actualData().events[record.seq]=HClone(record);actualData().revision++;
+      a.api.reconcile([record],mode,actualData().epoch);
+      return rowOf(a,record);
+    };
+    const select=(a,node)=>{
+      const selection=a.w.getSelection(),range=a.d.createRange();range.selectNodeContents(node);
+      selection.removeAllRanges();selection.addRange(range);a.d.dispatchEvent(new a.w.Event('selectionchange'));
+      return selection;
+    };
+    const release=a=>{a.w.getSelection().removeAllRanges();a.api.flushRepaints();};
+    const proseText=row=>{
+      const copy=row.prose.cloneNode(true);for(const node of copy.querySelectorAll('.event-read-room,.code-copy'))node.remove();
+      return copy.textContent;
+    };
+    const renderedText=text=>{
+      const node=actor.d.createElement('div');actor.w.opcMessageMarkdown.render(node,text,true);return node.textContent;
+    };
+    const posts=()=>reader.requests.filter(request=>request.method==='POST'&&request.path==='/api/marks/round-reads');
+    const instance=()=>instances.find(item=>item.options.itemActions===actor.w.opcItemStars)||instances.at(-1);
+    const ownerGate=(id,name)=>{
+      if(!actor.w.opcConversationPresenter){report(id,name,false,{reason:'opcConversationPresenter is absent at the base'},'interface absent');return false;}
+      if(!instance()){report(id,name,false,{reason:'actual desktop did not call the common factory'});return false;}
+      return true;
+    };
+    const menu=async(row,label)=>{
+      const button=row.more || row.node.querySelector('.event-more');
+      if(!button)return {button:null,panel:null,action:null};
+      const old=actor.d.getElementById(button.getAttribute('popovertarget'));
+      if(!old?.matches(':popover-open'))button.click();await frames(actor);
+      const panel=actor.d.getElementById(button.getAttribute('popovertarget'));
+      return {button,panel,action:[...(panel?.children || [])].find(node=>node.textContent===label)};
+    };
+    try{
+      actor=await mount('u25-A');
+      const w=actor.w,d=actor.d,box=d.getElementById('history-viewport');
+      if(geometryOnly){
+        const future=w.opcConversationPresenter;
+        await arm('P2.10','a page above preserves the exact paused reading-place pixel',async check=>{
+          const e={...actualData().events[81],text:Array.from({length:45},(_,i)=>'Reading paragraph '+i+'. Exact words stay on this line.').join('\n\n')};
+          const view=publish(e),line=view.prose.querySelectorAll('p')[10] || view.prose;
+          actor.api.setFollow(false,{byScroll:true});
+          box.scrollTop+=line.getBoundingClientRect().top-(box.getBoundingClientRect().top+box.clientHeight/2);
+          box.dispatchEvent(new w.Event('scroll'));await frames(actor);
+          const before=line.getBoundingClientRect().top,marks=posts().length,node=view.node;
+          await actor.api.loadOlder();await frames(actor);
+          check(line.isConnected&&view.node===node&&line.getBoundingClientRect().top===before&&!actor.api.state.follow&&posts().length===marks,
+            {before,after:line.getBoundingClientRect().top,lo:actor.api.conversationSnapshot().coverage.lo});
+        });
+        await arm('P2.11','Following remains pinned through an arrival and body growth',async check=>{
+          actor.api.setFollow(true,{byScroll:true});const e=next('Following arrival'),view=publish(e);await frames(actor);
+          const first=box.scrollHeight-box.clientHeight-box.scrollTop;
+          publish({...e,text:e.text+'\n\n'+'Growth stays pinned. '.repeat(100)});await frames(actor);
+          check(actor.api.state.follow&&first<=1&&box.scrollHeight-box.clientHeight-box.scrollTop<=1&&view.node.isConnected,
+            {first,gap:box.scrollHeight-box.clientHeight-box.scrollTop});
+        });
+        await arm('P5.47','a real width observer initiates no read or mark',async check=>{
+          actor.api.setFollow(false,{byScroll:true});
+          const before=reader.requests.filter(request=>request.tab===actor.id&&request.lane==='read').length,marks=posts().length,width=w.innerWidth;
+          w.frameElement.style.setProperty('width',(width-40)+'px','important');await frames(actor,3);
+          check(w.innerWidth!==width&&reader.requests.filter(request=>request.tab===actor.id&&request.lane==='read').length===before&&posts().length===marks,
+            {beforeWidth:width,afterWidth:w.innerWidth});
+        });
+        const fixture=next('A fixed plain line for the head.'),row=publish(fixture);
+        d.documentElement.classList.add('hide-sidebar','hide-stars','hide-view');
+        const glare=d.createElement('style');glare.textContent=await asset('glare.css');d.head.append(glare);
+        const rectOf=node=>{const r=node.getBoundingClientRect();return [r.left,r.top,r.width,r.height];};
+        const geometry=()=>({head:rectOf(row.label),rail:row.node.querySelector('.opc-rail')?[...row.node.querySelector('.opc-rail').children].map(rectOf):[],
+          prose:row.prose.getBoundingClientRect().top-row.node.getBoundingClientRect().top});
+        const constant=(before,after)=>JSON.stringify(before)===JSON.stringify(after);
+        for(const px of [375,390])for(const glareOn of [false,true]){
+          w.frameElement.style.setProperty('width',px+'px','important');
+          w.frameElement.style.setProperty('min-width',px+'px','important');
+          w.frameElement.style.setProperty('max-width',px+'px','important');
+          d.documentElement.dataset.glare=glareOn?'on':'off';
+          actor.api.setFollow(false,{byScroll:true});box.scrollTop=0;await frames(actor);
+          const cell=px+' px, '+(glareOn?'glare':'normal');
+          report('P5.11','metadata and six default rail slots · '+cell,
+            !row.node.querySelector('.event-label .event-copy')&&
+            [...row.label.children].slice(0,3).map(node=>node.className).join('|')==='event-role|event-model|event-meta'&&
+            row.label.lastElementChild?.classList.contains('opc-rail')&&row.label.lastElementChild.children.length===6,
+            {headChildren:[...row.label.children].map(node=>node.className)});
+          await arm('P5.13','inapplicable slots reserve space without focus · '+cell,async check=>{
+            if(!ownerGate('P5.13','reserved slot prerequisite · '+cell))return;
+            const rail=row.label.querySelector('.opc-rail'),all=[...rail.children],empty=all.filter(node=>node.classList.contains('opc-rail-empty'));
+            check(all.length===6&&all.every(node=>node.getBoundingClientRect().width===all[0].getBoundingClientRect().width)&&
+              empty.every(node=>node.tagName==='SPAN'&&node.getAttribute('aria-hidden')==='true'&&!node.hasAttribute('tabindex')&&node.tabIndex<0&&node.onclick===null),
+              {slotWidths:all.map(node=>node.getBoundingClientRect().width),empty:empty.length});
+          });
+          const transition=async(id,name,change)=>{
+            await arm(id,name+' · '+cell,async check=>{
+              if(!ownerGate(id,'head transition prerequisite · '+cell))return;
+              const before=geometry();await change();await frames(actor);const after=geometry();
+              check(constant(before,after),{before,after});
+            });
+          };
+          await transition('P5.16','settle does not grow the head',async()=>{
+            publish({...fixture,partial:true,star:undefined});await frames(actor);
+            const before=geometry();publish(fixture);await frames(actor);
+            report('P5.16','partial-to-final boxes · '+cell,constant(before,geometry()),{before,after:geometry()});
+          });
+          await transition('P5.17','mark state does not grow the head',async()=>{
+            const store=w.opcMarks.kind('round-reads');store.watch(fixture.star.key);await store.refresh();await store.set(fixture.star.key,false);
+          });
+          await transition('P5.18','menu state does not grow the head',async()=>{
+            const opened=await menu(row,'Copy text');report('P5.18','menu has the active Copy text action · '+cell,!!opened.action);
+            opened.panel?.hidePopover();
+          });
+          await transition('P5.19','Reply waiting cue does not grow the head',async()=>{
+            waitingKey=fixture.star.key;for(const fn of waiters)fn();await frames(actor);
+            report('P5.19','head and end share waiting · '+cell,row.reply?.dataset.waiting==='true'&&row.replyEnd?.dataset.waiting==='true');
+            waitingKey=null;for(const fn of waiters)fn();
+          });
+          await transition('P5.20','Read Aloud waiting and playing do not grow the head',async()=>{
+            w.u25Boundary.audioHeld=true;row.speak.click();
+            await until(()=>w.u25Boundary.audioRelease,'inert audio synthesis is held');
+            const during=geometry();w.u25Boundary.audioHeld=false;w.u25Boundary.audioRelease();w.u25Boundary.audioRelease=null;
+            await until(()=>audio.some(node=>!node.paused),'actual player is playing inert audio');
+            report('P5.20','waiting and playing boxes · '+cell,constant(during,geometry()));
+            w.opcReadAloud.close();
+          });
+        }
+        // These cases use actual fitting and overflowing last lines, never a
+        // handcrafted end-room implementation.
+        for(const ending of ['A short final line.','- Last list item','## Last heading','> Last quote',
+          '```text\ncode\n```','| A | B |\n|---|---|\n| x | y |',
+          '```fen\n8/8/8/8/8/8/8/K6k w - - 0 1\n```','---']){
+          await arm(/```|\|---|^---/.test(ending)?'P5.34':'P5.33','common end room for '+ending.split('\n')[0],async check=>{
+            const e=next(ending),view=publish(e);await actor.dispatch({type:'markRefresh'});
+            const store=w.opcMarks.kind('round-reads');await store.set(e.star.key,false);await frames(actor);
+            const room=view.readRoom,host=w.opcConversationPresenter?.readEndHost(view.prose);
+            if(!room?.isConnected){check(false,{reason:'end room is unavailable'},future?'behavioral red':'interface absent');return;}
+            const blocks=[...view.prose.querySelectorAll('p,li,h1,h2,blockquote,pre,table,figure,hr')];
+            const before=blocks.map(node=>[node,node.getBoundingClientRect().width,node.getBoundingClientRect().height]);
+            const width=room.getBoundingClientRect().width;
+            await store.set(e.star.key,true);await frames(actor);
+            check(view.prose.querySelectorAll('.event-read-room').length===1&&
+              (!view.replyEnd||!view.readEnd||view.replyEnd.compareDocumentPosition(view.readEnd)&w.Node.DOCUMENT_POSITION_FOLLOWING)&&
+              width===room.getBoundingClientRect().width&&before.every(([node,x,y])=>node.getBoundingClientRect().width===x&&node.getBoundingClientRect().height===y)&&
+              (!host||host.contains(room)),{width,afterWidth:room.getBoundingClientRect().width,roomParent:room.parentNode.tagName});
+            report('P5.35','read and unread preserve room width and earlier block geometry',width===room.getBoundingClientRect().width,
+              {width,afterWidth:room.getBoundingClientRect().width});
+          });
+        }
+        await arm('P5.33b','a full ordinary last line drops one line without earlier rewrap',async check=>{
+          const e=next('Earlier line.\n\n'+('Final ordinary words '.repeat(14))),view=publish(e);await actor.dispatch({type:'markRefresh'});await frames(actor);
+          const room=view.readRoom;if(!room){check(false,{reason:'no end room'},'interface absent');return;}
+          const para=view.prose.querySelector('p:last-child'),oldWidth=view.prose.style.width,measure=()=>{
+            const range=d.createRange();range.selectNodeContents(para.firstChild);
+            return [...range.getClientRects()].map(r=>[r.top,r.left,r.right]);
+          };
+          let witness=null;
+          for(let width=240;width>=160;width--){
+            view.prose.style.width=width+'px';await frames(actor,1);
+            const withRoom=measure(),height=para.getBoundingClientRect().height,where=room.getBoundingClientRect();
+            room.remove();const without=measure(),plainHeight=para.getBoundingClientRect().height;
+            para.append(room);
+            if(height>plainHeight&&where.top>=without.at(-1)?.[0]&&JSON.stringify(withRoom)===JSON.stringify(without)){
+              witness={withRoom,without,height,plainHeight,line:without[1][0]-without[0][0]};break;
+            }
+          }
+          view.prose.style.width=oldWidth;
+          check(!!witness&&JSON.stringify(witness.withRoom)===JSON.stringify(witness.without)&&
+            witness.height-witness.plainHeight===witness.line,{witness});
+        });
+        return;
+      }
+
+      await arm('P5.2','actual desktop uses the frozen keyed presenter owner',async check=>{
+        if(!ownerGate('P5.2','actual presenter factory prerequisite'))return;
+        const found=instance(),e=next('Keyed source'),row=publish(e),node=row.node;
+        publish({...e,text:'Current keyed source'});check(Object.isFrozen(found.owner)&&
+          Object.keys(found.owner).sort().join('|')==='disposeView|mountRow|paintRow|upsertRow'&&rowOf(actor,e)===row&&row.node===node&&row.facts.prose.source==='Current keyed source');
+      });
+      await arm('P5.3','actual desktop paint reuses unchanged content nodes',async check=>{
+        if(!ownerGate('P5.3','actual painter prerequisite'))return;
+        const e=next('Unchanged source'),row=publish(e),node=row.prose.firstChild;
+        publish({...e,status:'future-cosmetic'});check(row.prose.firstChild===node&&instance().calls.some(call=>call.method==='paintRow'));
+      });
+      await arm('P5.7','controls bind once and their getters read refreshed refs',async check=>{
+        if(!ownerGate('P5.7','common binding prerequisite'))return;
+        const e=HClone(actualData().events[1]),row=rowOf(actor,e),before=bindings.filter(binding=>binding.node&&row.node.contains(binding.node));
+        const freshRef='r1.'+btoa(JSON.stringify(['claude',['u25_refreshed_session',actualData().descriptor.scopeRef],e.seq]))
+          .replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+        try{
+          publish({...e,star:{...e.star,ref:freshRef}});
+          const after=bindings.filter(binding=>binding.node&&row.node.contains(binding.node));
+          check(before.length>0&&after.length===before.length&&after.every(binding=>binding.get()?.key===e.star.key&&binding.get()?.ref===freshRef)&&
+            after.filter(binding=>binding.key==='itemMenu').length===1);
+        }finally{publish(e);}
+        const tool=HClone(actualData().events[4]),callKey=tool.calls[0].star.key,toolView=rowOf(actor,tool);
+        const freshCallRef='r1.'+btoa(JSON.stringify(['claude',['u25_refreshed_session',actualData().descriptor.scopeRef],tool.seq]))
+          .replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+        const original=bindings.filter(binding=>binding.node&&toolView.node.contains(binding.node)&&binding.get()?.key===callKey);
+        try{
+          publish({...tool,calls:tool.calls.map(call=>({...call,star:{...call.star,ref:freshCallRef}}))});
+          const after=bindings.filter(binding=>binding.node&&toolView.node.contains(binding.node)&&binding.get()?.key===callKey);
+          check(original.length>0&&after.length===original.length&&after.every(binding=>binding.get()?.ref===freshCallRef));
+        }finally{publish(tool);}
+      });
+      await arm('P5.12','calls share the common slots without a round-dot action',async check=>{
+        const row=rowOf(actor,actualData().events[4]),line=row.calls[0]?.line;
+        check(!!line?.querySelector('.opc-rail')&&line.querySelectorAll('.opc-rail-slot').length===6&&
+          !line.querySelector('button.event-read,button.opc-read'),{line:line?.className});
+      });
+      await arm('P2.8','observer delivery and its following frame are inside the registration witness',async check=>{
+        const arms=[];
+        for(const legacy of [false,true]){
+          const trace={legacy,ops:[],geometry:[],allGeometry:[],callbacks:0,inside:false,armed:false};
+          let callbackDelivered;const delivered=new Promise(resolve=>callbackDelivered=resolve);
+          const install=(win,name)=>{
+            onAsset(win,name);
+            if(!/\/seen-latest\.js$/.test(name))return;
+            for(const method of ['getBoundingClientRect','getClientRects']){
+              const original=win.Element.prototype[method];
+              win.Element.prototype[method]=function(...args){
+                if(trace.armed)trace.allGeometry.push({method,tag:this.tagName,owner:trace.inside?'observer':'caller or following frame'});
+                if(trace.inside)trace.geometry.push({method,tag:this.tagName,className:this.className});
+                return original.apply(this,args);
+              };
+            }
+            const height=Object.getOwnPropertyDescriptor(win.HTMLElement.prototype,'offsetHeight');
+            Object.defineProperty(win.HTMLElement.prototype,'offsetHeight',{...height,get(){
+              if(trace.armed)trace.allGeometry.push({method:'offsetHeight',tag:this.tagName,owner:trace.inside?'observer':'caller or following frame'});
+              if(trace.inside)trace.geometry.push({method:'offsetHeight',tag:this.tagName,className:this.className});
+              return height.get.call(this);
+            }});
+            const Native=win.IntersectionObserver;
+            win.IntersectionObserver=class extends Native{
+              constructor(fn,options){super(entries=>{
+                trace.inside=true;trace.callbacks++;trace.ops.push('observer begin');
+                try{fn(entries);}finally{trace.inside=false;trace.ops.push('observer end');callbackDelivered();}
+              },options);}
+            };
+            if(legacy){
+              const lib=win.opcSeenLatest;
+              win.opcSeenLatest=Object.freeze({...lib,create(...args){const tracker=lib.create(...args),copy={...tracker};delete copy.attach;return Object.freeze(copy);}});
+            }
+          };
+          const probe=await mountConversationShell({device:'desktop',id:legacy?'u25-observer-legacy':'u25-observer',reader,storage:H.makeStorage(),onAsset:install});
+          mounted.push(probe);const start=posts().length,baseline=JSON.stringify([...reader.marks]);trace.armed=true;
+          await probe.dispatch({type:'open',source:data.source});await delivered;await frames(probe);
+          trace.ops.push('following frame');trace.armed=false;
+          trace.callerAttach=registrations.filter(entry=>entry.kind==='attach'&&entry.node.ownerDocument===probe.d).length;
+          trace.markWrites=posts().length-start;trace.baselineUnchanged=JSON.stringify([...reader.marks])===baseline;
+          arms.push(trace);probe.dispose();mounted.splice(mounted.indexOf(probe),1);
+        }
+        check(arms.every(trace=>trace.callbacks>0&&trace.ops.at(-1)==='following frame'&&trace.markWrites===0&&trace.baselineUnchanged)&&
+          arms[0].geometry.length<=arms[1].geometry.length&&arms[0].callerAttach>0,
+          {arms});
+        evidence.registrations.push({case:'P2.8',arms});
+      });
+      await arm('P2.15','pages publish before a held next read and keep the last good run on failure',async check=>{
+        const large=H.makeScaleFixture({source:'host-stored',rows:235,seed:'u25-progressive'});
+        large.descriptor.realRole='manager';const r=H.makeReader({fixtures:[large],origin:location.origin});
+        const a=await mountConversationShell({device:'desktop',id:'u25-progress',reader:r});mounted.push(a);
+        await a.dispatch({type:'open',source:large.source});
+        const before=a.api.conversationSnapshot(),nodes=[...a.api.state.rows.values()].map(row=>row.node);
+        r.plan({id:'u25-next-page',tab:a.id,lane:'read',hold:true});
+        const first=a.api.toFirst();await until(()=>[...r.pending.values()].some(p=>p.request.rule==='u25-next-page'),'next page is held');
+        const held=a.api.conversationSnapshot();
+        const stayed=held.modelId===before.modelId&&nodes.every(node=>node.isConnected);
+        r.release('u25-next-page');await first;
+        const final=a.api.conversationSnapshot();
+        check(stayed&&final.coverage.lo===0&&final.order.length===235&&r.mutations.length===0,
+          {before:before.order.length,held:held.order.length,after:final.order.length,coverage:final.coverage});
+      });
+      for(const [id,record,pattern] of [
+        ['P5.36',next('Repeated answer',{kind:'result',semanticKind:'receipt',prose:{availability:'stored',hasProse:false},star:undefined,receipt:{subtype:'success'}}),/End of turn/],
+        ['P5.37',null,null],['P5.38',null,/Stored body unavailable/],['P5.39',null,/\(omitted\)/]]){
+        await arm(id,'typed content retains its labelled meaning',async check=>{
+          if(id==='P5.37'){
+            const views=[];
+            for(const kind of ['system','shell','task','future-kind']){
+              const e=next('Labelled '+kind,{kind,semanticKind:kind==='future-kind'?'unknown':kind,prose:{availability:'stored',hasProse:false},star:undefined});
+              const row=publish(e);views.push(row.node.textContent.includes(kind)||row.facts.semanticKind===kind);
+            }check(views.every(Boolean));return;
+          }
+          const e=record?{...record,seq:actor.api.conversationSnapshot().coverage.hi+1}:
+            id==='P5.38'?next(null,{status:'response-limit',textBytes:9000000,bodyBytes:9000400,limitBytes:8388608}):
+            next('Words beside omitted thinking',{thinking:[{blockIndex:0,availability:'omitted',streaming:false,text:null}]});
+          const row=publish(e);
+          check(pattern.test(row.node.textContent)&&(id!=='P5.38'||row.node.textContent.includes('9000400'))&&
+            (id!=='P5.36'||!row.node.querySelector('.event-prose')),{text:row.node.textContent.slice(0,200)});
+        });
+      }
+      await arm('P5.40','an unavailable C2 assistant keeps its answer role and placeholder',async check=>{
+        const e=next(null,{textBytes:9000000,bodyBytes:9000000,status:'response-limit'}),row=publish(e);
+        check(row.facts.display.role==='assistant'&&row.facts.prose.hasProse&&row.node.classList.contains('turn-final')&&/unavailable/i.test(row.node.textContent));
+      });
+      await arm('P5.25','Copy text reads current exact source while selected DOM stays old',async check=>{
+        const original=HClone(actualData().events[1]),row=rowOf(actor,original),words=row.prose.textContent;
+        const selection=select(actor,row.prose),current={...original,text:'# Current row source\n\nExact **Markdown**, Unicode 🌱 and trailing space. '};
+        try{
+          publish(current);
+          const opened=await menu(row,'Copy text');
+          if(!opened.action){check(false,{reason:'Copy text is absent from the row menu'});return;}
+          const before=reader.requests.length;storage.removeItem('fixture_copied');opened.action.click();
+          await until(()=>storage.getItem('fixture_copied')!==null,'row-source copy completed');
+          const read=reader.requests.slice(before).some(request=>request.method==='GET'&&
+            (request.query.fromSeq===String(current.seq)||request.query.ref===current.star.ref));
+          check(storage.getItem('fixture_copied')===current.text&&selection.toString()===words,
+            {copied:storage.getItem('fixture_copied'),rowReadObserved:read});
+        }finally{release(actor);}
+      });
+      await arm('P5.25','an unavailable displayed body still copies by row read, never the placeholder',async check=>{
+        const text='Exact row source never mounted or saved before this action. 🌱\n';
+        const unavailable=next(null,{status:'response-limit',textBytes:H.bytes(text),bodyBytes:9000000,limitBytes:8388608});
+        const row=publish(unavailable);
+        // The ordinary page was body-limited; the subsequent exact row read can
+        // return its source. No source words enter the model or saved-copy index.
+        actualData().events[unavailable.seq]={...unavailable,text,prose:{availability:'stored',hasProse:true}};
+        const opened=await menu(row,'Copy text');
+        if(!opened.action){check(false,{reason:'unavailable-body row has no Copy text action'});return;}
+        storage.removeItem('fixture_copied');opened.action.click();
+        await until(()=>storage.getItem('fixture_copied')!==null,'unavailable row copy completed');
+        check(storage.getItem('fixture_copied')===text&&!storage.getItem('fixture_copied').includes('Stored body unavailable'));
+      });
+      await arm('P5.26','Copy for Manager remains a distinct annotated action',async check=>{
+        const source=actualData().events[1],row=rowOf(actor,source),opened=await menu(row,'Copy for Manager');
+        if(!opened.action){check(false,{reason:'Copy for Manager label is absent'});return;}
+        storage.removeItem('fixture_copied');opened.action.click();await until(()=>storage.getItem('fixture_copied')!==null,'annotated copy completed');
+        const copied=storage.getItem('fixture_copied');
+        check(copied!==source.text&&copied.includes(source.star.key)&&copied.startsWith('**'),{heading:copied.split('\n')[0]});
+      });
+      await arm('P5.27','row Copy is not the whole saved-item reader',async check=>{
+        const source=actualData().events[1],row=rowOf(actor,source),opened=await menu(row,'Copy text');
+        if(!opened.action){check(false,{reason:'row Copy text prerequisite is absent'});return;}
+        const saved=reader.library.bodies[reader.library.entries[source.star.key].hash].text;
+        storage.removeItem('fixture_copied');opened.action.click();await until(()=>storage.getItem('fixture_copied')!==null,'row copy completed');
+        check(storage.getItem('fixture_copied')===source.text&&source.text!==saved,{source:source.text,saved});
+      });
+      await arm('P5.25','calls, metadata and receipts do not offer Copy text',async check=>{
+        const call=rowOf(actor,actualData().events[4]).calls[0],callMenu=await menu(call,'Copy text');
+        callMenu.panel?.hidePopover();const observed=[!callMenu.action];
+        for(const kind of ['system','task','future-kind','result']){
+          const e=next('Recorded '+kind,{kind,semanticKind:kind==='result'?'receipt':kind==='future-kind'?'unknown':kind,
+            prose:{availability:'stored',hasProse:false},star:undefined});
+          const row=publish(e),opened=await menu(row,'Copy text');observed.push(!opened.action);opened.panel?.hidePopover();
+        }
+        check(observed.every(Boolean));
+      });
+      await arm('P5.25','a failed row read reports Copy failed and copies no placeholder',async check=>{
+        const text='Unread source for the explicit row-read failure case.';
+        const unavailable=next(null,{status:'response-limit',textBytes:H.bytes(text),bodyBytes:9000000,limitBytes:8388608}),row=publish(unavailable);
+        actualData().events[unavailable.seq]={...unavailable,text,prose:{availability:'stored',hasProse:true}};
+        const opened=await menu(row,'Copy text');
+        if(!opened.action){check(false,{reason:'Copy text is absent before the failed-read arm'});return;}
+        reader.plan({id:'u25-copy-read-failure',tab:actor.id,lane:'read',fail:'inert row read failed'});
+        storage.removeItem('fixture_copied');opened.action.click();
+        await until(()=>/Copy failed/.test(d.body.textContent),'the existing Copy failure report');
+        check(storage.getItem('fixture_copied')===null&&/Copy failed/.test(d.body.textContent));
+      });
+      await arm('P5.28','a delayed star keeps the exact key and ref captured before a view switch',async check=>{
+        release(actor);
+        const e=HClone(actualData().events[1]),row=rowOf(actor,e);
+        await w.opcItemStars.set(row.starData,false);
+        const before=reader.requests.length;
+        reader.plan({id:'u25-held-star',tab:actor.id,path:H.ITEM_FAVORITES,match:request=>request.method==='POST',hold:true});
+        row.star.click();
+        await until(()=>[...reader.pending.values()].some(item=>item.request.rule==='u25-held-star'),'captured star ACK is held');
+        const second=H.makeScaleFixture({source:'host-replay',rows:13,seed:'u25-other-view'});
+        reader.datasets.set(second.source,second);
+        await actor.dispatch({type:'open',source:second.source});
+        reader.release('u25-held-star');await frames(actor);
+        const requests=reader.requests.slice(before).filter(request=>request.method==='POST'&&request.path===H.ITEM_FAVORITES);
+        check(requests.length===1&&requests[0].body.key===e.star.key&&requests[0].body.ref===row.starData.ref&&
+          actor.api.state.session.sessionRef===second.descriptor.sessionRef,{requests:requests.map(request=>request.body)});
+        await actor.dispatch({type:'open',source:data.source});
+      });
+      await arm('P5.29','head, end and menu use the same Reply opener and exact row',async check=>{
+        if(!ownerGate('P5.29','common Reply callback prerequisite'))return;
+        const e=actualData().events[1],row=rowOf(actor,e),found=instance(),before=found.calls.filter(call=>call.method==='replyOpener').length;
+        const close=()=>actor.editor.d.querySelector('.opc-reply-close')?.click();
+        row.reply.click();await frames(actor);close();
+        row.replyEnd.click();await frames(actor);close();
+        const opened=await menu(row,'↩ Reply');
+        if(!opened.action){check(false,{reason:'menu Reply is absent'});return;}
+        opened.action.click();await frames(actor);close();
+        const calls=found.calls.filter(call=>call.method==='replyOpener').slice(before);
+        check(calls.length===3&&calls.every(call=>call.row===row)&&row.starData.key===e.star.key);
+      });
+      const held=next('Selected old prefix',{partial:true,model:'old-model',effort:'medium',
+        thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'Selected old reasoning'}]});
+      const heldStamp=held.star;delete held.star;
+      let heldRow=publish(held),latest;
+      await arm('P5.41','facts advance while selected prose remains mounted',async check=>{
+        const selection=select(actor,heldRow.prose),node=heldRow.prose.firstChild;
+        latest={...held,star:heldStamp,text:'Current settled reader words',partial:false,model:'new-model',effort:'high'};
+        publish(latest);
+        check(heldRow.facts.partial===false&&heldRow.facts.prose.source===latest.text&&
+          selection.toString()===held.text&&heldRow.prose.firstChild===node);
+      });
+      await arm('P5.41','the whole-message reader consumes current source, not the held prefix',async check=>{
+        d.getElementById('history-latest-badge').click();await frames(actor);
+        const list=d.getElementById('history-rounds-list'),entry=[...list.children].find(node=>
+          node.noteItem?.key===heldStamp.key||node.querySelector('.round-read')?.readKey===heldStamp.key);
+        if(!entry){check(false,{reason:'the current represented row is not in the actual Rounds host'},'unreached');return;}
+        entry.querySelector('.round-jump').dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+        await until(()=>d.getElementById('item-stars').querySelector('.opc-stars-reader'),'whole-message reader opened');
+        storage.removeItem('fixture_copied');d.getElementById('item-stars').querySelector('.opc-stars-copy-saved').click();
+        await until(()=>storage.getItem('fixture_copied')!==null,'whole-message reader exact Copy');
+        const content=storage.getItem('fixture_copied');
+        check(content===latest.text,{expected:latest.text,actual:content});
+        d.body.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+        d.getElementById('history-rounds-close').click();await frames(actor);
+      });
+      await arm('P5.41','row Read Aloud consumes current reader words while selected DOM stays held',async check=>{
+        if(heldRow.speak.hidden){check(false,{reason:'the current settled Read Aloud control is not painted during the hold'});return;}
+        const before=raSpecs.length;heldRow.speak.click();
+        await until(()=>raSpecs.length>before,'actual row Read Aloud opener');
+        check(raSpecs.at(-1).message===held.uuid&&raSpecs.at(-1).text===latest.text,
+          {expected:latest.text,actual:raSpecs.at(-1).text});
+        w.opcReadAloud.close();
+      });
+      await arm('P5.41','Read and next preparation reads the current held reply without marking',async check=>{
+        const entries={};
+        for(const row of actualData().events)if(row?.star&&row.kind==='assistant')
+          entries[row.star.key]={read:row.star.key!==heldStamp.key,at:1};
+        reader.marks.set('round-reads:'+data.sessionKey,{entries,revision:100});
+        await actor.dispatch({type:'markRefresh'});
+        const previous=rowOf(actor,actualData().events[1]),before=raSpecs.length,marks=posts().length;
+        previous.speak.click();await until(()=>raSpecs.length>before,'previous actual Read Aloud opener');
+        const prepared=await raSpecs.at(-1).next?.prepare();
+        check(prepared?.message===held.uuid&&prepared.text===latest.text&&posts().length===marks,
+          {expected:latest.text,actual:prepared?.text,target:prepared?.message});
+        w.opcReadAloud.close();
+      });
+      await arm('P5.43','unselected head and tools update while selected prose stays held',async check=>{
+        const before=heldRow.meta?.textContent;
+        latest={...latest,time:latest.time+100,model:'latest-model',effort:'xhigh'};
+        publish(latest);
+        check(heldRow.prose.textContent===held.text&&heldRow.meta?.textContent!==before&&heldRow.model?.textContent.includes('latest-model'),
+          {caption:heldRow.meta?.textContent,model:heldRow.model?.textContent});
+      });
+      await arm('P5.45','release paints only the newest selected-row version',async check=>{
+        latest={...latest,text:'Newest released words'};publish(latest);release(actor);await frames(actor);
+        check(rowOf(actor,held)===heldRow&&proseText(heldRow)===renderedText('Newest released words')&&!heldRow.deferred,
+          {painted:proseText(heldRow),deferred:!!heldRow.deferred});
+      });
+      await arm('P5.42','selected thinking remains visible across the body limit until release',async check=>{
+        const block=heldRow.thinking[0];block.node.open=true;await frames(actor);
+        const selection=select(actor,block.body),text=selection.toString();
+        if(!text){check(false,{reason:'the opened thinking block has no selectable fixture words'},'fixture failure');return;}
+        const limited={...latest,text:null,textBytes:9000000,status:'response-limit',prose:{availability:'unavailable',hasProse:true},
+          thinking:[{blockIndex:0,availability:'body-limit',streaming:false,text:null}]};
+        publish(limited);const kept=selection.toString()===text&&block.node.isConnected&&block.body.textContent===text;
+        release(actor);await frames(actor);
+        check(kept&&heldRow.facts.prose.availability==='unavailable'&&/unavailable/i.test(heldRow.prose.textContent),
+          {kept,availability:heldRow.facts.prose.availability,painted:proseText(heldRow)});
+      });
+      await arm('P5.54','background RA&S paints its current note without disturbing selected words or reading place',async check=>{
+        const e=actualData().events[1],row=rowOf(actor,e),key=e.star.key;
+        await actor.dispatch({type:'noteOpen',key,text:'A note refined through the inert background path.'});
+        reader.plan({id:'u25-background-refine',tab:actor.id,path:'/__fixture__/refine',hold:true});
+        await actor.dispatch({type:'noteRAS'});
+        await until(()=>[...reader.pending.values()].some(item=>item.request.rule==='u25-background-refine'),'actual background Refine is held');
+        w.focus();actor.api.setFollow(false,{byScroll:true});
+        box.scrollTop+=row.prose.getBoundingClientRect().top-box.getBoundingClientRect().top;
+        const selection=select(actor,row.prose),words=selection.toString(),where=row.prose.getBoundingClientRect().top,focus=d.activeElement,marks=posts().length;
+        reader.release('u25-background-refine');
+        await until(()=>reader.mutations.some(item=>item.kind==='item'&&item.key===key&&item.committed.note?.includes('Refined fixture note')),'background note save completed');
+        await w.opcItemStars.refresh();await frames(actor);
+        check(selection.toString()===words&&d.activeElement===focus&&row.prose.getBoundingClientRect().top===where&&
+          row.note.textContent.includes('Refined fixture note')&&posts().length===marks,
+          {where,after:row.prose.getBoundingClientRect().top,note:w.opcItemStars.noteOf(key)});
+        release(actor);
+      });
+      await arm('P5.44','unchanged disclosure and focused tool nodes survive metadata updates',async check=>{
+        const e=HClone(actualData().events[4]),row=rowOf(actor,e),call=row.calls[0],node=call.node;
+        node.focus();publish({...e,time:e.time+1});
+        check(row.calls[0].node===node&&d.activeElement===node&&node.isConnected);
+      });
+      await arm('P5.46','an old epoch highlight is not transferred to a new source',async check=>{
+        const row=rowOf(actor,actualData().events[1]),old=row.node;
+        old.classList.add('reveal-flash');
+        reader.renew(data.source);await actor.dispatch({type:'open',source:data.source});
+        check(!old.isConnected&&!d.querySelector('.reveal-flash')&&posts().length===0);
+      });
+      other=await mount('u25-B',storage);
+      await arm('P5.48','two actual tabs converge on the exact explicit marked row',async check=>{
+        const e=actualData().events[1],key=e.star.key;
+        const store=w.opcMarks.kind('round-reads'),value=store.explicit(key)?.read!==true,before=posts().length;
+        await store.set(key,value);await other.dispatch({type:'markRefresh'});
+        check(posts().length===before+1&&posts().at(-1).body.set[key]===value&&
+          other.w.opcMarks.kind('round-reads').explicit(key)?.read===value,
+          {value,actual:other.w.opcMarks.kind('round-reads').explicit(key),writes:posts().slice(before).map(request=>request.body)});
+      });
+      for(const [id,name,mark] of [['P5.49','streaming selection then receipt',false],['P5.50','streaming selection then mark',true],['P5.51','repeated deferred updates',false]]){
+        await arm(id,name,async check=>{
+          const e=next('Held matrix words',{partial:true}),stamp=e.star;delete e.star;
+          const row=publish(e),selection=select(actor,row.prose),node=row.prose.firstChild;
+          for(const text of ['First deferred words','Latest deferred words'])publish({...e,star:stamp,text,partial:false});
+          const before=posts().length;
+          if(mark){
+            const store=other.w.opcMarks.kind('round-reads'),key=actualData().events[1].star.key;
+            await store.set(key,store.explicit(key)?.read!==true);
+          }
+          else publish(next('',{kind:'result',semanticKind:'receipt',prose:{availability:'stored',hasProse:false},star:undefined,receipt:{subtype:'success'}}));
+          const kept=selection.toString()===e.text&&row.prose.firstChild===node&&row.facts.prose.source==='Latest deferred words';
+          release(actor);
+          check(kept&&proseText(row)===renderedText('Latest deferred words')&&posts().length===before+(mark?1:0),
+            {kept,painted:proseText(row),writes:posts().length-before});
+        });
+      }
+      await arm('P5.52','tools settling preserve exact call identity and focus',async check=>{
+        const original=HClone(actualData().events[4]),row=rowOf(actor,original),call=row.calls[0];
+        call.node.focus();publish({...original,calls:original.calls.map(item=>({...item,status:'stored',outputBytes:1234}))});
+        check(row.calls[0]===call&&d.activeElement===call.node&&call.node.isConnected&&row.facts.callItems[0].callRef===original.calls[0].callRef);
+      });
+      await arm('P5.53','an unavailable body stays labelled through ref and metadata updates',async check=>{
+        const e=next(null,{status:'response-limit',textBytes:9000000,bodyBytes:9000000}),row=publish(e),node=row.node;
+        publish({...e,time:e.time+1});check(row.node===node&&/Stored body unavailable/.test(node.textContent)&&node.textContent.includes('9000000'));
+      });
+      await arm('P5.53','held OpenCode prose that settles empty stays visible until release',async check=>{
+        const oc=H.makeScaleFixture({source:'opencode',rows:13,seed:'u25-held-opencode'});
+        const e=oc.events[1];Object.assign(e,{semanticKind:'assistant',prose:{availability:'stored',hasProse:true}});
+        reader.datasets.set(oc.source,oc);await actor.dispatch({type:'open',source:oc.source});
+        const row=rowOf(actor,e),selection=select(actor,row.prose),words=selection.toString(),node=row.prose.firstChild;
+        const empty={...e,text:'',textBytes:0,prose:{availability:'stored',hasProse:false}};
+        reader.datasets.get(oc.source).events[e.seq]=empty;actor.api.reconcile([empty],'delta',oc.epoch);
+        const kept=selection.toString()===words&&row.prose.firstChild===node&&row.prose.getClientRects().length>0;
+        const current=row.facts.prose.hasProse===false;
+        release(actor);await frames(actor);
+        check(kept&&current&&row.prose.textContent!==words,{kept,current});
+        await actor.dispatch({type:'open',source:data.source});
+      });
+      await arm('P5.66','docked Rounds keep their nodes, scroll, open state and focus',async check=>{
+        const toggle=actor.editor.d.querySelector('[data-pane-toggle="rounds"]');
+        if(!toggle){check(false,{reason:'actual dock toggle is absent'},'unreached');return;}
+        if(toggle.getAttribute('aria-pressed')!=='true')toggle.click();
+        await frames(actor);actor.api.roundsHost();await frames(actor);
+        const panel=d.getElementById('history-rounds'),list=d.getElementById('history-rounds-list');
+        const nodes=[...list.children];list.scrollTop=Math.min(30,list.scrollHeight-list.clientHeight);
+        const top=list.scrollTop,focus=d.activeElement,parentFocus=actor.editor.d.activeElement,marks=posts().length;
+        const key=actualData().events[11].star.key,target=[...list.children].find(node=>
+          node.noteItem?.key===key||node.querySelector('.round-read')?.readKey===key);
+        if(!target){check(false,{reason:'the addressed reply is absent from the actual dock'},'unreached');return;}
+        target.querySelector('.round-jump').click();await frames(actor);
+        check(toggle.getAttribute('aria-pressed')==='true'&&!panel.hidden&&nodes.length>0&&
+          nodes.every((node,i)=>list.children[i]===node)&&list.scrollTop===top&&d.activeElement===focus&&
+          actor.editor.d.activeElement===parentFocus&&posts().length===marks,
+          {pressed:toggle.getAttribute('aria-pressed'),hidden:panel.hidden,nodes:nodes.length,
+            sameNodes:nodes.every((node,i)=>list.children[i]===node),top,afterTop:list.scrollTop,
+            sameFocus:d.activeElement===focus,sameParentFocus:actor.editor.d.activeElement===parentFocus,writes:posts().length-marks});
+        toggle.click();await frames(actor);
+      });
+      for(const [id,name,renew] of [
+        ['P5.55','pane handle renewal',()=>reader.restart(data.source)],
+        ['P5.56','generation renewal',()=>reader.renew(data.source,{epoch:actualData().epoch,generation:actualData().descriptor.generation+1})],
+        ['P5.57','epoch renewal',()=>reader.renew(data.source,{generation:actualData().descriptor.generation})]]){
+        await arm(id,name+' resync keeps selected DOM, current facts and exact identity',async check=>{
+          release(actor);
+          const original=HClone(actualData().events[1]),row=rowOf(actor,original),node=row.node;
+          w.focus();actor.api.setFollow(false,{byScroll:true});
+          const selection=select(actor,row.prose),words=selection.toString(),before=posts().length,delta=actor.api.state.delta;
+          const modelId=actor.api.conversationSnapshot().modelId;
+          renew();
+          const text='Current words after '+name+'.',current={...actualData().events[1],text,textBytes:H.bytes(text)};
+          actualData().events[1]=current;
+          reader.plan({id:'u25-refused-'+id,tab:actor.id,path:'/api/claude/events',status:409,
+            reply:{schemaVersion:1,backend:'claude',status:'stale',error:'Inert renewal of this exact source'}});
+          await actor.api.page(delta,'delta');
+          await actor.api.resync();await frames(actor);
+          const active=rowOf(actor,current),run=actor.api.conversationSnapshot();
+          const kept=active===row&&active.node===node&&selection.toString()===words;
+          const facts=active?.facts.prose.source===current.text;
+          release(actor);await frames(actor);
+          check(kept&&facts&&run.modelId===modelId&&run.epoch===actualData().epoch&&
+            proseText(active)===renderedText(current.text)&&posts().length===before,
+            {kept,facts,modelId,afterModel:run.modelId,epoch:run.epoch,expectedEpoch:actualData().epoch,
+              painted:active?proseText(active):null,resyncPending:!!actor.api.state.resync});
+        });
+      }
+      await arm('P5.58','header and end dots write the same exact round once per tap',async check=>{
+        await actor.dispatch({type:'markRefresh'});const e=actualData().events[1],row=rowOf(actor,e),before=posts().length;
+        if(!row.read||!row.readEnd||row.read.hidden){check(false,{reason:'captured reply dots are absent'},'unreached');return;}
+        row.read.click();await frames(actor);row.readEnd.click();await frames(actor);
+        const sent=posts().slice(before);
+        check(sent.length===2&&sent.every(request=>request.body.session===data.sessionKey&&
+          Object.keys(request.body.set).join()===e.star.key)&&row.read.textContent===row.readEnd.textContent,{sent:sent.map(request=>request.body)});
+      });
+      await arm('P5.59','non-command scroll, jump, Following, reload and observation write no marks',async check=>{
+        const before=posts().length;box.scrollTop=0;box.dispatchEvent(new w.Event('scroll'));await frames(actor);
+        await actor.dispatch({type:'show',rowId:actualData().events[1].uuid});
+        actor.api.setFollow(true,{byScroll:true});await frames(actor);
+        await actor.dispatch({type:'paneReset'});await frames(actor);
+        check(posts().length===before);
+      });
+      await arm('P5.60','unavailable marks keep the last good list and controls',async check=>{
+        await actor.dispatch({type:'markRefresh'});
+        const store=actor.w.opcMarks.kind('round-reads'),known=JSON.stringify(store.explicit(actualData().events[1].star.key));
+        reader.plan({id:'u25-marks-unavailable',tab:actor.id,path:'/api/marks/round-reads',status:503});
+        await store.refresh();
+        check(store.status()==='unavailable'&&JSON.stringify(store.explicit(actualData().events[1].star.key))===known&&
+          [...actor.api.state.rows.values()].some(row=>row.read&&!row.read.hidden),
+          {status:store.status(),known,actual:store.explicit(actualData().events[1].star.key)});
+      });
+      await arm('P5.61','a genuine marks-kind 404 hides controls without a mark',async check=>{
+        const before=posts().length,store=actor.w.opcMarks.kind('round-reads');
+        reader.plan({id:'u25-marks-gone',tab:actor.id,path:'/api/marks/round-reads',status:404});
+        await store.refresh();await frames(actor);
+        check(store.gone()&&[...actor.api.state.rows.values()].every(row=>!row.read||row.read.hidden)&&posts().length===before);
+      });
+      await arm('P5.4','disposed actual rows ignore later public paint and upsert calls',async check=>{
+        if(!ownerGate('P5.4','actual dispose prerequisite'))return;
+        const e=actualData().events[1],row=rowOf(actor,e),record=actor.api.conversationSnapshot().rowsById.get(row.key),owner=instance().owner;
+        owner.disposeView(row);const html=row.node.outerHTML;
+        owner.paintRow(row,record.rendered,record.renderedEpoch);owner.upsertRow(row,record);
+        check(!row.node.isConnected&&row.node.outerHTML===html);
+      });
+      report('P5.68','actual integration globals and source keys remain available',
+        ['opcClaudeHistory','opcSidebar','opcShowTurn','opcCurrentManager','opcDesktopView'].every(key=>!!actor.w[key])&&reader.mutations.every(item=>item.kind!=='inert-send'));
+      report('P5.70','actual shell reports no unexpected loader errors',errors.length===0,{errors},'fixture failure');
+    }finally{
+      for(const {request} of reader.pending.values())reader.release(request.id);
+      for(const a of mounted){try{a.w.opcReadAloud?.close();}finally{a.dispose();}}
+      evidence.readerRequests=reader.requests.map(request=>({id:request.id,tab:request.tab,path:request.path,method:request.method,body:request.body,status:request.status}));
+      window.conversationFixtureEvidence={u25:evidence,timings:window.u25PriorTimings || {}};
+    }
+  }
+
+  if(scenario==='u25-acceptance'||scenario==='u25-geometry'){
+    try{await u25Acceptance(scenario==='u25-geometry');}
+    catch(error){checks.push({name:'U25 actual-shell fixture setup',passed:false,failureKind:'fixture failure',detail:String(error.stack || error)});}
+    const result={passed:checks.filter(item=>item.passed).length,failed:checks.filter(item=>!item.passed).length,checks,...window.conversationFixtureEvidence};
+    window.testResults=result;document.getElementById('results').textContent=JSON.stringify(result,null,2);
+    document.body.dataset.testPassed=String(result.failed===0);return;
+  }
+
   try{
     check('fixture origin is ephemeral loopback, never production',/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(location.origin)&&!['9911','9899'].includes(location.port));
     const manifest=await(await fetch('fixtures/conversation/manifest.json')).json(),traceFile=await(await fetch('fixtures/conversation/traces.json')).json();

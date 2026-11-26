@@ -244,6 +244,14 @@
     record('the page initialized and ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
     if(hw.fixture.errors.length)record('errors: '+hw.fixture.errors.join(' | '),false);
   }catch(e){checks.push({name:e.message,passed:false});}
+  window.u25PriorChecks=checks;
+  try{
+    for(const [src,scenario] of [['conversation-harness.cjs',null],['conversation-harness-browser.js','u25-geometry']]){
+      const script=document.createElement('script');script.src=src;if(scenario)script.dataset.scenario=scenario;
+      await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=()=>reject(Error('U25 fixture dependency failed: '+src));document.body.append(script);});
+    }
+    return;
+  }catch(error){checks.push({name:'U25 geometry fixture loader',passed:false,failureKind:'fixture failure',detail:String(error.stack||error)});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};document.getElementById('results').textContent=JSON.stringify(testResults,null,2);document.body.dataset.testPassed=String(testResults.failed===0);
 })();
 </script>

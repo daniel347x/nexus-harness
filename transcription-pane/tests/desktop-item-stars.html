@@ -358,6 +358,25 @@
       recJump&&!api.state.archive&&api.state.session?.source==='host'&&api.state.session?.uuid===recUuid&&api.state.session?.program==='REC123'&&
       api.state.session!==recListed&&recListed?.lineage?.program==='REC123'&&recListed?.program!=='SAVED1'&&
       recPost?.key===recFresh&&recPost?.label?.program==='REC123'&&recPost?.label?.program!=='SAVED1');
+    {
+      const current=articles().find(node=>node.querySelector('.event-more')&&!node.querySelector('.event-more').hidden);
+      const more=current?.querySelector('.event-more'),star=current?.querySelector('.event-star'),before=inert.requests.length;
+      if(more){
+        star.focus({preventScroll:true});
+        const focused=hd.activeElement===star&&hw.getComputedStyle(star).opacity==='1';
+        const first=current.getBoundingClientRect().height,top=current.querySelector('.event-prose').getBoundingClientRect().top;
+        more.click();await sleep(20);
+        record('U25 P5.14 keyboard focus and menu reveal keep the actual row geometry',
+          focused&&current.getBoundingClientRect().height===first&&
+          current.querySelector('.event-prose').getBoundingClientRect().top===top);
+        const panel=hd.getElementById(more.getAttribute('popovertarget'));panel?.hidePopover();
+        record('U25 P5.31 opening a tool-adjacent action does not Inspect or Send',
+          !inert.requests.slice(before).some(([url])=>/inspect|send/.test(url)));
+      }else record('U25 P5.14 actual head action prerequisite',false);
+      const targets=checks.filter(item=>/^one tap on a (?:message|tool bar) ☆ saves/.test(item.name));
+      record('U25 P5.63 exact message and tool callbacks retain their original request oracles',
+        targets.length===2&&targets.every(item=>item.passed));
+    }
     check('actual scripts ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){checks.push({name:e.message,passed:false});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
