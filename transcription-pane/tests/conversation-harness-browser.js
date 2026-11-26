@@ -1248,7 +1248,8 @@
       await arm('P2.8','observer delivery and its following frame are inside the registration witness',async check=>{
         const arms=[];
         for(const legacy of [false,true]){
-          const trace={legacy,ops:[],geometry:[],allGeometry:[],callbacks:0,inside:false,armed:false};
+          const trace={legacy,ops:[],geometry:[],allGeometry:[],callbackReads:[],callbacks:0,inside:false,armed:false};
+          let activeCallback=null;
           let callbackDelivered;const delivered=new Promise(resolve=>callbackDelivered=resolve);
           const install=(win,name)=>{
             onAsset(win,name);
@@ -1257,21 +1258,32 @@
               const original=win.Element.prototype[method];
               win.Element.prototype[method]=function(...args){
                 if(trace.armed)trace.allGeometry.push({method,tag:this.tagName,owner:trace.inside?'observer':'caller or following frame'});
-                if(trace.inside)trace.geometry.push({method,tag:this.tagName,className:this.className});
+                if(trace.inside){
+                  const read={method,tag:this.tagName,className:this.className};
+                  trace.geometry.push(read);activeCallback.reads.push(read);
+                }
                 return original.apply(this,args);
               };
             }
             const height=Object.getOwnPropertyDescriptor(win.HTMLElement.prototype,'offsetHeight');
             Object.defineProperty(win.HTMLElement.prototype,'offsetHeight',{...height,get(){
               if(trace.armed)trace.allGeometry.push({method:'offsetHeight',tag:this.tagName,owner:trace.inside?'observer':'caller or following frame'});
-              if(trace.inside)trace.geometry.push({method:'offsetHeight',tag:this.tagName,className:this.className});
+              if(trace.inside){
+                const read={method:'offsetHeight',tag:this.tagName,className:this.className};
+                trace.geometry.push(read);activeCallback.reads.push(read);
+              }
               return height.get.call(this);
             }});
             const Native=win.IntersectionObserver;
             win.IntersectionObserver=class extends Native{
               constructor(fn,options){super(entries=>{
-                trace.inside=true;trace.callbacks++;trace.ops.push('observer begin');
-                try{fn(entries);}finally{trace.inside=false;trace.ops.push('observer end');callbackDelivered();}
+                const callback={index:++trace.callbacks,reads:[],beganInsideWitness:trace.armed,endedInsideWitness:false};
+                trace.callbackReads.push(callback);activeCallback=callback;
+                trace.inside=true;trace.ops.push('observer begin');
+                try{fn(entries);}finally{
+                  callback.endedInsideWitness=trace.armed;
+                  trace.inside=false;activeCallback=null;trace.ops.push('observer end');callbackDelivered();
+                }
               },options);}
             };
             if(legacy){
@@ -1287,8 +1299,15 @@
           trace.markWrites=posts().length-start;trace.baselineUnchanged=JSON.stringify([...reader.marks])===baseline;
           arms.push(trace);probe.dispose();mounted.splice(mounted.indexOf(probe),1);
         }
-        check(arms.every(trace=>trace.callbacks>0&&trace.ops.at(-1)==='following frame'&&trace.markWrites===0&&trace.baselineUnchanged)&&
-          arms[0].geometry.length<=arms[1].geometry.length&&arms[0].callerAttach>0,
+        const inventory=reads=>reads.reduce((counts,read)=>{counts[read.method]=(counts[read.method]||0)+1;return counts;},{});
+        const noNewReads=(current,compatibility)=>{
+          const allowed=inventory(compatibility.reads);
+          return Object.entries(inventory(current.reads)).every(([method,count])=>count<=(allowed[method]||0));
+        };
+        check(arms.every(trace=>trace.callbacks>0&&trace.ops.at(-1)==='following frame'&&trace.markWrites===0&&trace.baselineUnchanged&&
+          trace.callbackReads.length===trace.callbacks&&trace.callbackReads.every(callback=>callback.beganInsideWitness&&callback.endedInsideWitness)&&
+          trace.callbackReads.reduce((count,callback)=>count+callback.reads.length,0)===trace.geometry.length)&&
+          arms[0].callbackReads.every(callback=>arms[1].callbackReads.some(compatibility=>noNewReads(callback,compatibility)))&&arms[0].callerAttach>0,
           {arms});
         evidence.registrations.push({case:'P2.8',arms});
       });
@@ -1388,10 +1407,16 @@
         actualData().events[unavailable.seq]={...unavailable,text,prose:{availability:'stored',hasProse:true}};
         const opened=await menu(row,'Copy text');
         if(!opened.action){check(false,{reason:'Copy text is absent before the failed-read arm'});return;}
+        const readStart=reader.requests.length;
         reader.plan({id:'u25-copy-read-failure',tab:actor.id,lane:'read',fail:'inert row read failed'});
         storage.removeItem('fixture_copied');opened.action.click();
         await until(()=>/Copy failed/.test(d.body.textContent),'the existing Copy failure report');
-        check(storage.getItem('fixture_copied')===null&&/Copy failed/.test(d.body.textContent));
+        const failedRead=reader.requests.slice(readStart).find(request=>request.rule==='u25-copy-read-failure'&&
+          request.tab===actor.id&&request.source===data.source&&request.method==='GET'&&request.lane==='read'&&
+          request.query.fromSeq===String(unavailable.seq)&&request.error==='inert row read failed');
+        check(storage.getItem('fixture_copied')===null&&/Copy failed/.test(d.body.textContent)&&!!failedRead,
+          {failedReadReached:!!failedRead,expectedRow:{key:unavailable.star.key,seq:unavailable.seq,uuid:unavailable.uuid},
+            failedRead:failedRead?{id:failedRead.id,source:failedRead.source,tab:failedRead.tab,query:failedRead.query,error:failedRead.error}:null});
       });
       await arm('P5.28','a delayed star keeps the exact key and ref captured before a view switch',async check=>{
         release(actor);
