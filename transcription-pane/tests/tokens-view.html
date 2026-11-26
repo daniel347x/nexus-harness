@@ -354,6 +354,12 @@
       const band=document.createElement('iframe');band.title='A band-sized page';band.style.cssText='display:block;border:0;width:900px;height:320px';document.body.append(band);
       await new Promise(r=>{band.onload=r;band.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="../static/tokens.css"><main id="tokens"></main><script src="../static/tokens-core.js"><\/script><script src="../static/tokens.js"><\/script>';});
       const bw=band.contentWindow,bd=bw.document,b=follower(bd.getElementById('tokens'),bw.opcTokens,{initial:{dim:'kind',dim2:'program',programs:'all'}});await settle();
+      {const bc=b.q('canvas[data-chart="timeline-main"]'),bg=b.api.ui.geometry.main,bi=bg.stack.totals.findIndex(v=>v>0);bc.scrollIntoView({block:'end'});
+        const br=bc.getBoundingClientRect(),at={clientX:br.left+bg.m.l+(bi+0.5)*bg.bw,clientY:br.top+bg.m.t+bg.ph-2,pointerId:1,bubbles:true};bc.dispatchEvent(new bw.PointerEvent('pointermove',at));
+        const tr=b.q('.tk-tip').getBoundingClientRect();
+        check('in a band-sized frame the pop-up stays on screen: with no room under the pointer it moves up, beside the bar pointed at ['+Math.round(tr.top)+' to '+Math.round(tr.bottom)+' of '+bw.innerHeight+' px, pointer at '+Math.round(at.clientY)+']',
+          !b.q('.tk-tip').hidden&&tr.height>40&&at.clientY+16+tr.height>bw.innerHeight&&tr.bottom<=bw.innerHeight&&tr.top>=0&&(tr.left>at.clientX||tr.right<at.clientX));
+        bc.dispatchEvent(new bw.PointerEvent('pointerleave',{pointerId:1}));}
       const page=bd.scrollingElement;page.scrollTop=420;const scroller=b.q('.tk-scroll');scroller.style.maxWidth='300px';scroller.scrollLeft=90;
       b.q('.tk-picker > summary').click();await sleep(10);const search=b.q('.tk-search');search.focus({preventScroll:true});search.value='fix';search.dispatchEvent(new bw.Event('input',{bubbles:true}));search.setSelectionRange(1,2);page.scrollTop=420;
       const left=b.q('.tk-scroll').scrollLeft,viewBefore=JSON.stringify(b.api.state);

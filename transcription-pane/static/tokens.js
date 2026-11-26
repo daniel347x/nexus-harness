@@ -457,10 +457,12 @@ const opcTokens = (() => {
       if (flagged) box.append(el('div', 'tk-warn', '⚑ ' + flagged[1] + ' round trip' + (flagged[1] === 1 ? '' : 's') + ' over 15 minutes started here'));
       return box;
     }
+    // Under the pointer and to its right; where that would run off what is on screen (a band a few hundred pixels tall), as
+    // far up as it must go, and to the pointer's left when the right has no room, so it never covers the bar pointed at.
     function placeTip(at) {
-      const bounds = host.getBoundingClientRect(), x = at.clientX - bounds.left, y = at.clientY - bounds.top;
-      tip.style.left = Math.max(4, Math.min(x + 14, bounds.width - tip.offsetWidth - 6)) + 'px';
-      tip.style.top = Math.max(4, y + 16 + host.scrollTop) + 'px';
+      const bounds = host.getBoundingClientRect(), x = at.clientX - bounds.left, y = at.clientY - bounds.top, wide = tip.offsetWidth;
+      tip.style.left = (x + 14 + wide <= bounds.width - 6 ? x + 14 : Math.max(4, Math.min(x - 14 - wide, bounds.width - wide - 6))) + 'px';
+      tip.style.top = Math.max(4, 4 - bounds.top, Math.min(y + 16, win.innerHeight - bounds.top - tip.offsetHeight - 4)) + host.scrollTop + 'px';
     }
     function showTip(content, at) { tip.textContent = ''; tip.append(content); tip.hidden = false; placeTip(at); }
     const hideTip = () => { tip.hidden = true; };
