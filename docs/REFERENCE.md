@@ -106,12 +106,17 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   POST, then holds the existing five-second settle inside `max_s` and re-observes before creating and prompting the
   one worker session. It never substitutes a new folder/session or restarts OpenCode to heal the connection.
 - **Response observation:** `/_proxy/status[?session=ses_…]` adds exact `streams` and qualified `observation`
-  coverage beside the legacy `sessions` retry projection. A busy session holds one unresolved relay ending per
-  model call of its open turn, so the lean surfaces condense them (`scripts/oc_relay_marker.py`): the boom's
+  coverage beside the legacy `sessions` retry projection. Provider return resolves relay authority, not native
+  step closure. Separate content-free `step_unresolved` display evidence survives ordinary row pruning and warm
+  proxy restarts until that exact step ends or its native generation retires. The lean surfaces condense these
+  facts (`scripts/oc_relay_marker.py`): the boom's
   running/recent rows, every `seat wait` return but done, and `seat info` by default show at most one marker per
   session, `⚠ final reply reached proxy 3m ago, turn still open`, only when the newest reply reached the proxy,
   nothing streams since and the turn stayed open past its kind's threshold (final text 2 min, unparsed 5 min,
-  tool call 15 min, a bad relay end 1 min). `seat info SID --relay` prints the exact list (every unresolved
+  tool call 15 min, a bad relay end 1 min). A completed reply with an exactly bound open step and settled tools
+  uses 2 min from the later of reply completion, native provider return and tool settlement, including a
+  tool-call reply; ordinary turns closing within seconds show nothing new.
+  `seat info SID --relay` prints the exact unresolved-authority list (every unresolved
   ending and coverage line) before slow native/history reads. Exit codes and
   polling remain unchanged: 0 needs native run-ended proof, 2 still running at `--max`, 5 UNKNOWN, 1 gone,
   9 superseded (and existing Manager-fork outcomes). Relay/provider/tool/step phases are independent facts,
@@ -173,8 +178,15 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   observer is not healthy-observer evidence. Healthy new work after a proxy restart prints no
   observation line; retained unresolved rows keep their restart/evidence qualification, and genuine unavailability
   still prints. Native file anomalies qualify their source generation, not every new session. Vanished source
-  cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v3 carries source qualifications
-  plus exact needed-key/witness certificates. Immutable birth descriptors freeze the local primary tail before
+  cursors/codes clear, but facts relying on lost evidence stay qualified. A checkpointed chained SHA-256 witness
+  advances with each consumed metadata line. An EOF mtime change verifies that prefix instead of declaring
+  replacement; ordinary appends do not rehash history. Legacy unwitnessed prefixes are reconstructed once, with
+  schema, identity, sequence and retained-fact checks. A positive revalidation durably supersedes the same source's
+  legacy replacement latch even when an older checkpoint returns; confirmed replacement, shrink, changed prefixes,
+  invalid records and gaps remain qualified. Checkpoint v3 carries these byte witnesses, separate passive step
+  display records and their exact closure facts, plus source qualifications and needed-key/witness certificates.
+  Display records never become unresolved authorities, recovery obligations or model controls.
+  Immutable birth descriptors freeze the local primary tail before
   forwarding; new foreign needs never rewind it. Exact usable certificates seed scoped recovery, while uncertified
   old living peers recover actual durable evidence without waiting for their next checkpoint. Cooperative native/
   recovery slices alternate with FIFO consumption; a packed ephemeral session-byte index scans skipped uncertified

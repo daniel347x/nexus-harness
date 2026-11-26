@@ -332,6 +332,7 @@ def test_partial_recovery_transfers_without_a_certificate_then_releases_after_or
     native_file(source, witness.base["native_epoch"], witness.base["plugin_generation"], suffix, append=True)
     # Carrier does not discover the need before consuming/pruning the suffix.
     carrier.retained = {}; carrier.pending_native_needs = {}
+    carrier.step_displays = {}  # this fixture intentionally forgets every discovered source scope
     carrier._tail_native(); carrier._reduce(); carrier._prune(); carrier._persist(final=True)
     assert not carrier.native_events
     recovering = ObservationStore(state, native_root=root, clock=lambda: when[0])
@@ -358,7 +359,9 @@ def test_partial_recovery_transfers_without_a_certificate_then_releases_after_or
         assert not read_snapshot(recovering)["native_checkpoint"]["recovering"]
         after = ObservationStore(state, native_root=root, clock=lambda: when[0])
         after._load(); after._tail_native(); after._reduce(); after._persist()
-        assert not after.snapshot()["streams"] and not read_snapshot(after)["native_checkpoint"]["recovering"]
+        assert not any(r["unresolved"] for r in after.snapshot()["streams"])
+        assert all(r["step_unresolved"] for r in after.snapshot()["streams"])
+        assert not read_snapshot(after)["native_checkpoint"]["recovering"]
     finally:
         for store in (source, carrier, recovering, successor, after):
             if store is not None:

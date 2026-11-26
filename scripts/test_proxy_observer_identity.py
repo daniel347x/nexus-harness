@@ -211,7 +211,11 @@ def test_distinct_typed_witness_binds_each_prepared_exchange_exactly(tmp_path, s
         fresh = serving(ObservationStore(a.state_dir, native_root=a.native_root))
         stores.append(fresh)
         fresh._load()
-        assert visible(fresh) == {}
+        # Provider-return authority remains resolved. The exact still-open
+        # steps now survive separately as passive display facts across restart.
+        assert not any(r["unresolved"] for r in visible(fresh).values())
+        assert {r["native_step"]["assistant_message_id"] for r in visible(fresh).values()} == {"msg_first", "msg_second"}
+        assert all(r["step_unresolved"] for r in visible(fresh).values())
         assert read_snapshot(a)["resolutions"] == [] and read_snapshot(b)["resolutions"] == []
     finally:
         finish_all(stores)
@@ -354,7 +358,8 @@ def test_delayed_wire_competitor_survives_complete_final_cycle(tmp_path, shared,
             assert not visible(b)[second_key[0]]["unresolved"]
             b._persist(final=True); b.finish()
             fresh._sync_epochs(); fresh._reduce()
-            assert visible(fresh) == {}
+            assert not any(r["unresolved"] for r in visible(fresh).values())
+            assert all(r["step_unresolved"] for r in visible(fresh).values())
             return
         assert_unbound_ambiguous(visible(b), second_key)
         assert_unbound_ambiguous(visible(fresh), second_key)

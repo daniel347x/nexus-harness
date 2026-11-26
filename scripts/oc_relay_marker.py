@@ -1,7 +1,7 @@
 """The lean surfaces' reading of the proxy's relay facts: at most one short marker per session.
 
-The proxy's status keeps every relay end it has not yet seen a native turn end for, so a busy session
-carries one per model call of its current turn. The lean surfaces (the boom's running and recent rows,
+The proxy separates unresolved relay authority from passive open-step display evidence, so a returned
+provider reply does not hide a native step that still has not ended. The lean surfaces (the boom's running and recent rows,
 every `seat wait` return, `seat info` by default) show at most one marker per session, and only when it
 says something: the newest reply reached the proxy, nothing is streaming since, and the turn has stayed
 open past the threshold for that kind of reply. That is the stall signature; a long tool after a
@@ -60,13 +60,14 @@ def reply_kind(stream: dict) -> str:
 #   id=oc-relay@relay_marker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The lean surfaces' one relay marker per session: shown only when the newest reply reached the proxy, nothing streams since and the turn stayed open past the threshold for that reply kind (final 2m · unknown 5m · tool call 15m · bad relay end 1m); else None. Display only.,
+#   comment=Shows one passive marker for the newest ended reply with no later stream; a positively open step with settled tools uses two minutes from reply/tool settlement even after provider return, with legacy thresholds otherwise unchanged.,
 # ]
 def relay_marker(payload, session: str, *, at_ms: float | None = None) -> str | None:
     """One short marker, or None when the facts say nothing.
 
-    Nothing while a model call is streaming or in backoff, nothing once a native turn end follows the newest
-    relay end, and nothing before the threshold for the newest reply's kind."""
+    Nothing while a model call is streaming or in backoff, nothing once the native step ends, and
+    nothing before the reply-kind threshold. Positive completed-reply/open-step evidence with settled
+    tools uses two minutes from the later reply/provider return/tool settlement, even after Streamed."""
     rows = _streams(payload, session)
     if any(s.get("relay_end_at_ms") is None and (s.get("retry") or {}).get("phase") != "retried" for s in rows):
         return None
@@ -74,8 +75,15 @@ def relay_marker(payload, session: str, *, at_ms: float | None = None) -> str | 
     if not ended:
         return None
     newest = max(ended, key=lambda s: s["relay_end_at_ms"])
-    if not newest.get("unresolved"):
+    if not (newest.get("unresolved") or newest.get("step_unresolved")):
         return None
+    if newest.get("step_unresolved"):
+        since = newest.get("step_unresolved_since_ms") or newest["relay_end_at_ms"]
+        age = (now_ms(payload) if at_ms is None else at_ms) - since
+        if age < TEXT_REPLY_S * 1000:
+            return None
+        what = "tool-call reply" if reply_kind(newest) == "tool call" else "final reply"
+        return f"⚠ {what} reached proxy {ago(age)} ago, turn still open"
     age = (now_ms(payload) if at_ms is None else at_ms) - newest["relay_end_at_ms"]
     phase = newest.get("relay_phase")
     if phase not in (None, "normal_end"):
@@ -116,8 +124,8 @@ def observer_note(payload) -> str | None:
 
 def info_lines(payload, session: str, *, full: bool = False) -> list[str]:
     """`seat info`'s proxy lines, printed before any native read. Default: live backoffs and retry outcomes of the
-    last ten minutes, the one marker and the observer note; full=True (`--relay`): the exact list, every unresolved
-    relay end and coverage line (oc_stream_status.status_lines)."""
+    last ten minutes, the one marker (including passive open-step evidence) and the observer note;
+    full=True (`--relay`): the exact unresolved-authority list and coverage (oc_stream_status.status_lines)."""
     from oc_stream_status import retry_lines, status_lines
     if full:
         return status_lines(payload, session)
@@ -142,5 +150,5 @@ def relay_footer(lines, payload) -> list[str]:
 
 
 def relay_count(payload, session: str) -> int:
-    """How many relay ends of this session await a native turn end: the size of the exact list."""
-    return sum(1 for s in _streams(payload, session) if s.get("unresolved") and s.get("relay_end_at_ms") is not None)
+    """How many relay ends of this session have unresolved authority or passive open-step evidence."""
+    return sum(1 for s in _streams(payload, session) if (s.get("unresolved") or s.get("step_unresolved")) and s.get("relay_end_at_ms") is not None)

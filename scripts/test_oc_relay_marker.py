@@ -35,6 +35,14 @@ def test_final_reply_marks_after_two_minutes():
     assert marker.relay_marker(status(reply(1 * MIN)), "ses_a") is None
     assert marker.relay_marker(status(reply(3 * MIN)), "ses_a") == "⚠ final reply reached proxy 3m ago, turn still open"
 
+def test_completed_settled_open_step_remains_visible_after_provider_return():
+    open_step = reply(3 * MIN, kind="tool call", unresolved=False, step_unresolved=True,
+        resolved_by="native_provider_return", provider_phase="returned", step_phase="open",
+        tools={"phase": "settled"})
+    assert marker.relay_marker(status(open_step), "ses_a") == "⚠ tool-call reply reached proxy 3m ago, turn still open"
+    assert marker.relay_count(status(open_step), "ses_a") == 1
+    assert marker.relay_marker(status({**open_step, "step_unresolved": False, "step_phase": "ended"}), "ses_a") is None
+
 
 def test_tool_call_reply_waits_out_a_long_tool():
     assert marker.relay_marker(status(reply(12 * MIN, kind="tool call")), "ses_a") is None

@@ -466,7 +466,7 @@ class ObservationQueue:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Original physical publication stays independent while one change-indexed worker fairly consumes FIFO and scoped durable recovery; exact certificates proofs and finite retirement retain authority without re-owning foreign rows or controlling model work.,
+    #   comment=Original relay publication stays independent of cooperative metadata parsing; incremental byte witnesses and separate durable open-step displays preserve observation without changing unresolved authority or controlling model work.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -478,9 +478,13 @@ class ObservationStore:
     Outside the OpenAI Responses route, relay end is resolved history immediately,
     even before enrichment; retry and transport observations remain available.
     Native cursors and needed scalar witnesses are checkpointed atomically with
-    the unresolved projection. Restart reads only appended/new native bytes in
-    every epoch (one full read if no usable checkpoint), with no age-based read
-    filter. File anomalies qualify their generation, never unrelated work; lost
+    the unresolved projection. A chained SHA-256 witness advances with consumed
+    metadata lines; mtime alone is not replacement evidence. Restart reads only
+    appended/new bytes after a witnessed checkpoint. Legacy prefixes are rebuilt
+    once, and a complete positive revalidation supersedes only their unconfirmed
+    replacement latch, never confirmed loss, invalid records or sequence gaps.
+    There is no age-based read filter. File anomalies qualify their generation,
+    never unrelated work; lost
     evidence remains qualified after its source disappears. Native-file retention
     belongs only to the immediately-before-restart lifecycle, not this worker.
     Each serving epoch owns one atomic snapshot, never another epoch's rows.
@@ -574,6 +578,10 @@ class ObservationStore:
         self.foreign_resolutions = {}
         self.acknowledged_resolutions = {}
         self.settled = {}
+        # Passive display evidence is not an unresolved authority, recovery need,
+        # completion proof or reason to hold a retiring observer open.
+        self.step_displays = {}
+        self.step_display_ends = set()
         self.pending_native_needs = {}
         self.native_obligations = set()
         self.foreign_live = {}
@@ -781,7 +789,8 @@ class ObservationStore:
         """No parser/native/file/formatting lock: physical after-states are immediately visible."""
         now = self.clock()
         reduced = self.enrichment
-        rows = dict(self.retained)
+        rows = dict(self.step_displays)
+        rows.update(self.retained)
         rows.update(self.foreign_live)
         for key, task in list(self.recoveries.items()):
             if key in rows:
@@ -795,10 +804,12 @@ class ObservationStore:
                   "proxy_hash": self.proxy_hash, "as_of_ms": now, **self.health,
                   "progress": self.jobs.snapshot(), "recovering_needs": len(self.recoveries),
                   "native_catchup": self.tail_work is not None, "retiring": self.retiring.is_set()}
-        return {"schema": 2, "streams": [r for r in rows.values() if session is None or r["session_id"] == session],
+        return {"schema": 2, "streams": [{**r, "step_unresolved": False} if key in self.step_display_ends else r
+                    for key, r in rows.items() if session is None or r["session_id"] == session],
                 "observation": health, "sessions": self.legacy_sessions(session)}
 
     def _project(self, cell, enrichment, now):
+        """Keep provider-return authority separate from a completed reply's open native step."""
         extra = enrichment or {}
         coverage = set(extra.get("coverage", []))
         if cell["request_metadata"] != "complete":
@@ -816,12 +827,17 @@ class ObservationStore:
             coverage.add("outside_route_coverage")
             if ended:
                 resolved_by = "outside_route_coverage"
+        step_unresolved = bool((cell["exchange_id"], cell["proxy_attempt"]) not in self.step_display_ends and
+            ended and not auxiliary and resolved_by not in ("native_execution_end", "outside_route_coverage") and
+            extra.get("semantic", {}).get("terminal_type") == "response.completed" and extra.get("native_step") and
+            extra.get("step_phase") == "open" and extra.get("tools", {}).get("phase") in ("settled", "none"))
         return {**cell, **extra, "as_of_ms": now, "coverage": sorted(coverage),
                 "semantic": extra.get("semantic", {"coverage": "pending"}),
                 "native_step": extra.get("native_step"), "native_attempt": extra.get("native_attempt"),
                 "provider_phase": extra.get("provider_phase", "unknown"), "step_phase": extra.get("step_phase", "unknown"),
                 "tools": extra.get("tools", {"phase": "unknown"}), "native_as_of_ms": extra.get("native_as_of_ms"),
-                "unresolved": bool(ended and not resolved_by), "resolved_by": resolved_by}
+                "unresolved": bool(ended and not resolved_by), "resolved_by": resolved_by,
+                "step_unresolved": step_unresolved}
 
     def _consume(self, kind, value):
         if kind == "native":
@@ -976,7 +992,7 @@ class ObservationStore:
     #   id=opc-stream@native_slices,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One finite native frontier is tailed in cooperative file/record slices so cold accumulated history and continuing appends cannot monopolize the local observation FIFO; partial cursors never certify EOF.,
+    #   comment=Tails a finite native frontier cooperatively with an incremental prefix witness; verifies mtime-only changes and rebuilds legacy evidence once without healing confirmed replacement or byte gaps.,
     # ]
     def _native_slices(self):
         try:
@@ -997,13 +1013,31 @@ class ObservationStore:
             try:
                 stat = path.stat()
                 identity = (stat.st_dev, stat.st_ino)
-                if ((previous["identity"] and identity != previous["identity"]) or stat.st_size < previous["offset"] or
-                        (previous["offset"] and stat.st_size == previous["offset"] and
-                         previous.get("mtime_ns", stat.st_mtime_ns) != stat.st_mtime_ns)):
+                replaced = bool(previous["identity"] and identity != previous["identity"]) or stat.st_size < previous["offset"]
+                if (not replaced and previous["offset"] and previous.get("prefix_digest") and
+                        not previous.get("prefix_rebuild") and stat.st_size == previous["offset"] and
+                        previous.get("mtime_ns", stat.st_mtime_ns) != stat.st_mtime_ns):
+                    replaced = not (yield from self._check_native_prefix(path, previous, identity))
+                if replaced:
                     self._file_error(path, "native_file_replaced")
                     previous = {"offset": 0, "seq": 0, "identity": identity,
                                 "coverage": list(self.native_files[path]["coverage"])}
                     self.native_files[path] = previous
+                # Old checkpoints have no positive byte witness. Reuse the
+                # existing tail/parser for one reconstruction, not a second
+                # observer or a full rehash on ordinary polls.
+                rebuild = previous.get("prefix_rebuild")
+                if previous["offset"] and not previous.get("prefix_digest"):
+                    rebuild = {"offset": previous["offset"], "seq": previous["seq"]}
+                expected = {}
+                if rebuild:
+                    previous.update(offset=0, seq=0, prefix_rebuild=rebuild)
+                    previous.pop("prefix_digest", None)
+                    self.history_indexes.pop(path, None)
+                    expected = {key: event for key, event in self.native_events.items()
+                        if (event["native_epoch"], event["plugin_generation"]) == (path.parent.name, path.stem) and
+                        event.get("observation_seq", 0) <= rebuild["seq"]}
+                previous.setdefault("prefix_digest", hashlib.sha256(b"native-prefix-v1").hexdigest())
                 previous["mtime_ns"] = stat.st_mtime_ns
                 if stat.st_size == previous["offset"]:
                     # A persisted EOF is not missing history and does not require an open/read.
@@ -1020,6 +1054,7 @@ class ObservationStore:
                             if not line or not line.endswith(b"\n"):
                                 break
                             previous["offset"] = f.tell()
+                            previous["prefix_digest"] = hashlib.sha256(bytes.fromhex(previous["prefix_digest"]) + line).hexdigest()
                             self.native_cursor_revision += 1
                             try:
                                 fact = json.loads(line)
@@ -1031,6 +1066,12 @@ class ObservationStore:
                                     self._file_error(path, "native_file_gap")
                                 previous["seq"] = seq if isinstance(seq, int) else previous["seq"]
                                 self.native_fact(fact)
+                                key = (fact["native_epoch"], fact.get("event_id"))
+                                prior = expected.pop(key, None)
+                                if prior is not None and prior != self.native_events.get(key):
+                                    self._file_error(path, "native_file_replaced")
+                                if rebuild and previous["offset"] == rebuild["offset"] and previous["seq"] != rebuild["seq"]:
+                                    self._file_error(path, "native_file_gap")
                                 self._history_span(path, identity, start, previous["offset"], fact)
                             except (ValueError, AttributeError, TypeError):
                                 self._history_span(path, identity, start, previous["offset"], {})
@@ -1038,10 +1079,28 @@ class ObservationStore:
                             count += 1
                             if count % 128 == 0:
                                 yield
-                        stat = os.fstat(f.fileno())  # include appends consumed after the initial stat
+                        after = os.fstat(f.fileno())
+                        if (after.st_dev, after.st_ino) != identity or after.st_size < previous["offset"]:
+                            self._file_error(path, "native_file_replaced")
                     previous["identity"] = identity
+                    # Do not donate a later append's timestamp to this cursor.
                     previous["mtime_ns"] = stat.st_mtime_ns
                     self.native_files[path] = previous
+                if rebuild and previous["offset"] >= rebuild["offset"]:
+                    if expected:
+                        self._file_error(path, "native_file_replaced")
+                    previous.pop("prefix_rebuild", None)
+                    state = self.native_generations.get((path.parent.name, path.stem), {})
+                    if (not state.get("evidence_gap_confirmed") and
+                            not set(previous["coverage"]) & {"native_file_gap", "native_file_invalid"}):
+                        proof = {k: previous[k] for k in ("offset", "seq", "prefix_digest")}
+                        proof["identity"] = list(identity)
+                        state["revalidated_prefix"] = proof
+                        if state.get("legacy_gap_identity") in (None, list(identity)):
+                            state.pop("evidence_gap", None)
+                        previous["coverage"] = [c for c in previous["coverage"] if c != "native_file_replaced"]
+                        self.native_revision += 1
+                        self.changed_generations.add((path.parent.name, path.stem))
                 # A failed read did not skip bytes. A successful retry recovers
                 # that I/O qualification; byte loss/replacement remains explicit.
                 if "native_reader_error" in previous["coverage"]:
@@ -1055,8 +1114,33 @@ class ObservationStore:
                 self._forget_native_file(path)
         self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
 
+    # @beacon[
+    #   id=opc-stream@check_native_prefix,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Positively verifies a consumed metadata prefix only on an ambiguous EOF mtime change; ordinary appends extend the checkpointed hash chain without rereading history.,
+    # ]
+    def _check_native_prefix(self, path, cursor, identity):
+        """Content-free, cooperative verification of the exact consumed bytes."""
+        digest = hashlib.sha256(b"native-prefix-v1").hexdigest()
+        with path.open("rb") as file:
+            count = 0
+            while file.tell() < cursor["offset"]:
+                line = file.readline(cursor["offset"] - file.tell())
+                if not line or not line.endswith(b"\n"):
+                    return False
+                digest = hashlib.sha256(bytes.fromhex(digest) + line).hexdigest()
+                count += 1
+                if count % 128 == 0:
+                    yield
+            after = os.fstat(file.fileno())
+            current = path.stat()
+        return (digest == cursor["prefix_digest"] and
+            (after.st_dev, after.st_ino) == identity == (current.st_dev, current.st_ino) and
+            min(after.st_size, current.st_size) >= cursor["offset"])
+
     def _file_error(self, path, code):
-        """A source qualification belongs to its file, not global observer health."""
+        """Scope qualifications to a file; confirmed loss cannot be healed by a legacy revalidation."""
         cursor = self.native_files[path]
         if code not in cursor["coverage"]:
             cursor["coverage"] = sorted(set(cursor["coverage"]) | {code})
@@ -1066,15 +1150,20 @@ class ObservationStore:
             self.history_indexes.pop(path, None)
             state = self.native_generations.setdefault((path.parent.name, path.stem),
                 {"state": "observing", "coverage": [], "as_of_ms": None})
+            if not state.get("evidence_gap_confirmed"):
+                self.native_revision += 1
+                self.changed_generations.add((path.parent.name, path.stem))
             state["evidence_gap"] = True
+            state["evidence_gap_confirmed"] = True
 
     def _forget_native_file(self, path):
-        """Drop vanished cursors/codes, but never heal facts relying on lost evidence."""
+        """Drop vanished cursors/codes and confirm evidence loss, never a healable legacy latch."""
         self.native_files.pop(path, None)
         self.history_indexes.pop(path, None)
         generation = (path.parent.name, path.stem)
         state = self.native_generations.setdefault(generation, {"state": "observing", "coverage": [], "as_of_ms": None})
         state["evidence_gap"] = True
+        state["evidence_gap_confirmed"] = True
         self.native_revision += 1
         self.changed_generations.add(generation)
 
@@ -1170,7 +1259,7 @@ class ObservationStore:
     #   id=opc-stream@reduce,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Joins changed keys and native scopes through typed indexes and revisits a known competition scope once on new admission; partial recovery stays qualified and exact proofs acknowledgements and transferable wire witnesses remain independent of retirement completion.,
+    #   comment=Rejoins changed local and retained rows through exact typed identities after positive source revalidation; provider-return authority remains separate from passive step visibility and scoped recovery proofs.,
     # ]
     def _reduce(self):
         changed = set(self.dirty) | self.foreign_dirty
@@ -1237,10 +1326,13 @@ class ObservationStore:
         wire_index = self.wire_index
         result = self.enrichment
         for key in changed:
-            cell = self.transport.get(key)
+            local = key in self.transport
+            cell = self.transport.get(key) or self.foreign_live.get(key) or self.retained.get(key)
             if cell is None:
                 continue
-            sem = semantic.get(key, {"coverage": "pending" if responses_route(cell["route"], cell["path"]) else "outside_route_coverage"})
+            if not local and not self.native_generations.get((cell.get("native_epoch"), cell.get("plugin_generation")), {}).get("revalidated_prefix"):
+                continue  # healthy foreign authority keeps its original binding/proof ownership
+            sem = semantic.get(key, {"coverage": "pending" if responses_route(cell["route"], cell["path"]) else "outside_route_coverage"}) if local else cell.get("semantic", {})
             coverage = self._native_coverage(cell["native_epoch"], {cell["plugin_generation"]})
             pairs = {(field, value) for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")) for value in sem.get(plural, [])}
             candidates = list({id(a): a for field, value in pairs for a in self.native_index.get((cell["native_epoch"], cell["session_id"], field, value), {}).values()}.values()) if cell["route"] == "openai" else []
@@ -1271,12 +1363,15 @@ class ObservationStore:
                           "native_attempt": {"start_event_id": start["event_id"], "start_seq": start["aggregate_seq"]},
                           "provider_phase": "returned" if returned else "unknown" if uncertain else "open",
                           "step_phase": "failed" if "session.step.failed" in types else "ended" if "session.step.ended" in types else "unknown" if uncertain else "open",
-                          "tools": tools, "native_as_of_ms": a["as_of_ms"]}
+                          "tools": tools, "native_as_of_ms": a["as_of_ms"],
+                          "step_unresolved_since_ms": max([cell.get("relay_end_at_ms") or 0] +
+                              [e.get("observed_at_ms", e.get("created", 0)) for e in a["events"] if
+                               e["type"] in ("session.step.streamed", "session.tool.success", "session.tool.failed")])}
                 if gap:
                     # A missing Started on a reused assistant must not donate the older attempt's
                     # Streamed/Ended to this exchange. Retain a *previously proved* binding only
                     # as qualified last facts; a newly gapped join remains unbound until positive coverage.
-                    previous = self.enrichment.get(key) or {}
+                    previous = (self.enrichment.get(key) if local else cell) or {}
                     same = previous.get("native_step") == native["native_step"] and previous.get("native_attempt") == native["native_attempt"]
                     coverage.append("native_binding_coverage_gap")
                     if same:
@@ -1296,6 +1391,25 @@ class ObservationStore:
                 resolved = "native_execution_end"
             if cell["relay_end_at_ms"] is not None and cell["kind"] in ("title", "generate", "compaction"):
                 resolved = "auxiliary_relay_end"
+            if not local:
+                # Reconstruct qualified retained rows too. A false legacy latch
+                # may have prevented their first binding, not just their phases.
+                old_codes = set(cell.get("coverage", []))
+                if any(self.native_generations.get((cell.get("native_epoch"), gen), {}).get("revalidated_prefix")
+                       for gen in {cell.get("plugin_generation")}):
+                    old_codes -= {"native_file_replaced", "native_evidence_unavailable", "native_binding_coverage_gap",
+                                  "native_binding_absent", "native_recovering"}
+                updated = {**cell, **native, "coverage": sorted(old_codes | set(coverage)),
+                    "step_unresolved": bool(cell.get("relay_end_at_ms") is not None and
+                        cell.get("kind") not in ("title", "generate", "compaction") and
+                        sem.get("terminal_type") == "response.completed" and native.get("native_step") and
+                        native.get("step_phase") == "open" and native.get("tools", {}).get("phase") in ("settled", "none") and
+                        resolved != "native_execution_end")}
+                if key in self.retained:
+                    self.retained[key] = updated
+                if key in self.foreign_live:
+                    self.foreign_live[key] = updated
+                continue  # the existing foreign proof/acknowledgement owner resolves it
             if resolved:
                 self.settled[key] = resolved
             result[key] = {"semantic": sem, **native, "coverage": sorted(set(coverage)), "resolved_by": resolved}
@@ -1307,6 +1421,10 @@ class ObservationStore:
                 self.settled[key] = proof["resolved_by"]
                 if proof.get("requires_source_ack") is True:
                     self.acknowledged_resolutions[key] = proof
+        # Capture passive evidence before the authority owner below releases a
+        # positively resolved retained row. These are not new completion needs.
+        self.enrichment = result
+        self._refresh_step_displays(changed)
         # Resolution (c) is session-only across native epochs, never a step/phase join.
         for key in changed:
             row = self.foreign_live.get(key) or self.retained.get(key)
@@ -1374,6 +1492,57 @@ class ObservationStore:
         self.changed_generations.clear()
         self.reduced_native_revision = self.native_revision
 
+    # @beacon[
+    #   id=opc-stream@refresh_step_displays,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Maintains content-free open-step display records independently of unresolved authority; exact native endings or generation retirement clear them across pruning and warm restarts without controlling work.,
+    # ]
+    def _refresh_step_displays(self, changed):
+        """Retain only passive reply/step evidence, never new recovery obligations."""
+        candidates = {}
+        for key in changed:
+            cell = self.transport.get(key)
+            row = self._project(cell, self.enrichment.get(key), self.clock()) if cell else self.foreign_live.get(key) or self.retained.get(key)
+            if (row and row.get("relay_end_at_ms") is not None and row.get("kind") not in ("title", "generate", "compaction") and
+                    row.get("semantic", {}).get("terminal_type") == "response.completed" and
+                    row.get("native_step") and row.get("native_attempt") and row.get("step_phase") == "open"):
+                candidates[key] = row
+        keys = set(candidates) | {key for key, row in self.step_displays.items() if
+            (row.get("native_epoch"), row["session_id"]) in self.changed_sessions or
+            (row.get("native_epoch"), row.get("plugin_generation")) in self.changed_generations}
+        for key in keys:
+            row = candidates.get(key) or self.step_displays.get(key)
+            if row is None or key in self.step_display_ends:
+                continue
+            bound, attempt = row["native_step"], row["native_attempt"]
+            matched = self.attempt_map.get((bound["native_epoch"], bound["session_id"], bound["assistant_message_id"], attempt["start_event_id"]))
+            generations = {row.get("plugin_generation")} | {e["plugin_generation"] for e in matched["events"]} if matched else {row.get("plugin_generation")}
+            retired = any(self.native_generations.get((bound["native_epoch"], gen), {}).get("state") == "retired" for gen in generations)
+            ended = bool(matched and matched["types"] & {"session.step.ended", "session.step.failed"})
+            execution = self.execution_ends.get((None, row["session_id"]), 0) > row["started_at_ms"]
+            if ended or retired or execution:
+                self.step_displays.pop(key, None)
+                self.step_display_ends.add(key)
+                self.native_revision += 1
+                continue
+            codes = self._native_coverage(bound["native_epoch"], generations)
+            if matched and not codes:
+                tools = {name: sum(s == name for s in matched["tools"].values()) for name in ("streaming", "running", "completed", "error")}
+                tools["phase"] = "pending" if tools["streaming"] + tools["running"] else "settled" if matched["tools"] else "none"
+                since = max([row["relay_end_at_ms"]] + [e.get("observed_at_ms", e.get("created", 0))
+                    for e in matched["events"] if e["type"] in ("session.step.streamed", "session.tool.success", "session.tool.failed")])
+                row = {**row, "step_phase": "open", "tools": tools, "native_as_of_ms": matched["as_of_ms"],
+                    "provider_phase": "returned" if "session.step.streamed" in matched["types"] else "open",
+                    "step_unresolved": tools["phase"] in ("settled", "none"), "step_unresolved_since_ms": since}
+            # These copies do not become stream authorities. The ordinary row
+            # still overrides them while its original transport is available.
+            display = {**row, "unresolved": False, "coverage": sorted(set(row.get("coverage", [])) | set(codes))}
+            display.pop("observer", None)
+            if self.step_displays.get(key) != display:
+                self.step_displays[key] = display
+                self.native_revision += 1
+
     def _snapshot_paths(self):
         paths = list(self.epoch_dir.glob("*.json"))
         if self.legacy_path.exists():
@@ -1389,10 +1558,26 @@ class ObservationStore:
             yield
 
     def _merge_checkpoint_facts(self, checkpoint):
+        """Merge monotone facts; a positive source witness supersedes only its legacy latch."""
         if not checkpoint or checkpoint.get("root") != str(self.native_root):
             return
         if checkpoint.get("version") == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}:
             return  # unscoped legacy facts need our own qualified full read
+        for item in checkpoint.get("step_display_ends", []):
+            key = (item["exchange_id"], item["proxy_attempt"]) if (
+                isinstance(item, dict) and scalar_id(item.get("exchange_id")) and
+                type(item.get("proxy_attempt")) is int and item["proxy_attempt"] > 0) else None
+            if key and key not in self.step_display_ends:
+                self.step_display_ends.add(key)
+                self.step_displays.pop(key, None)
+                self.native_revision += 1
+        for row in checkpoint.get("step_displays", []):
+            key = need_key(row)
+            if (key and key not in self.step_display_ends and native_step_identity(row.get("native_step")) and
+                    native_attempt_identity(row.get("native_attempt"))):
+                self.step_displays[key] = {**row, "unresolved": False}
+                self.changed_generations.add((row.get("native_epoch"), row.get("plugin_generation")))
+                self.native_revision += 1
         for item in checkpoint.get("wire_witnesses", []):
             key = need_key(item)
             witness = wire_identity_witness(item, item, self.wire_witnesses.get(key))
@@ -1409,7 +1594,30 @@ class ObservationStore:
             merged = {"state": "retired" if "retired" in (state.get("state"), observed.get("state")) else "observing",
                 "coverage": sorted((set(state.get("coverage", [])) | set(observed.get("coverage", []))) & NATIVE_COVERAGE_CODES),
                 "as_of_ms": max(state.get("as_of_ms") or 0, number(observed.get("as_of_ms")) or 0) or None}
-            if state.get("evidence_gap") or observed.get("evidence_gap"):
+            proofs = [proof for source in (state, observed) if (proof := native_prefix_proof(source.get("revalidated_prefix")))]
+            if proofs:
+                merged["revalidated_prefix"] = max(proofs, key=lambda p: (p["offset"], p["seq"], p["prefix_digest"]))
+            identities = {tuple(source["legacy_gap_identity"]) for source in (state, observed)
+                if source.get("legacy_gap_identity") is not None}
+            confirmed = state.get("evidence_gap_confirmed") or observed.get("evidence_gap_confirmed")
+            for source, files in ((state, self.native_files.values()), (observed, checkpoint.get("files", []))):
+                if source.get("evidence_gap") and not source.get("evidence_gap_confirmed") and source.get("legacy_gap_identity") is None:
+                    if source is state:
+                        cursor = self.native_files.get(self.native_root / epoch / (generation + ".jsonl"))
+                    else:
+                        cursor = next((f for f in files if f.get("path") == str(Path(epoch) / (generation + ".jsonl"))), None)
+                    if cursor and cursor.get("identity") is not None:
+                        identities.add(tuple(cursor["identity"]))
+                    else:
+                        confirmed = True  # missing evidence is not an mtime-only latch
+            if len(identities) == 1:
+                merged["legacy_gap_identity"] = list(next(iter(identities)))
+            elif identities:
+                confirmed = True
+            if confirmed:
+                merged["evidence_gap_confirmed"] = True
+            proof = merged.get("revalidated_prefix")
+            if confirmed or identities and (not proof or identities != {tuple(proof["identity"])}):
                 merged["evidence_gap"] = True
             if merged != state:
                 self.native_generations[(epoch, generation)] = merged
@@ -1425,6 +1633,7 @@ class ObservationStore:
                     {"state": "observing", "coverage": [], "as_of_ms": None})
                 if not state.get("evidence_gap"):
                     state["evidence_gap"] = True
+                    state["evidence_gap_confirmed"] = True
                     self.changed_generations.add((relative.parent.name, relative.stem))
                     self.native_revision += 1
 
@@ -1441,7 +1650,8 @@ class ObservationStore:
         files = cached[1] if same_files else checkpoint_files(checkpoint, self.native_root)
         needs = {key for need in (checkpoint or {}).get("needs", []) if (key := need_key(need))}
         if files is not None:
-            same_facts = same_files and all(checkpoint.get(name) == cached[0].get(name) for name in ("events", "generations", "wire_witnesses"))
+            same_facts = same_files and all(checkpoint.get(name) == cached[0].get(name) for name in
+                ("events", "generations", "wire_witnesses", "step_displays", "step_display_ends"))
             if not same_facts:
                 self._merge_checkpoint_facts(checkpoint)
             if checkpoint.get("version") == 3:
@@ -1461,6 +1671,8 @@ class ObservationStore:
 
         No later owner's EOF can advance the local birth frontier. A primary EOF
         without a need's witnesses is explicitly NOT that need's certificate.
+        At an equal frontier, prefer a checkpointed positive prefix witness to
+        an obsolete unwitnessed cursor; confirmed source loss remains qualified.
         """
         candidates = []
         for data in snapshots:
@@ -1484,13 +1696,14 @@ class ObservationStore:
             # already-read replacement back to byte zero on every restart.
             # This checks a positive FILE witness, never a native phase/time join.
             cursor = dict(max(current or available, key=lambda c: (c["offset"],
-                observed is not None and c["mtime_ns"] == observed.st_mtime_ns, c["mtime_ns"])))
+                bool(c.get("prefix_digest")), observed is not None and c["mtime_ns"] == observed.st_mtime_ns, c["mtime_ns"])))
             cursor["coverage"] = sorted({code for c in available for code in c["coverage"]})
             if len({c["identity"] for c in available}) > 1:
                 if not current:
                     cursor.update(offset=0, seq=0)
                 state = self.native_generations.setdefault((path.parent.name, path.stem), {"state": "observing", "coverage": [], "as_of_ms": None})
                 state["evidence_gap"] = True
+                state["evidence_gap_confirmed"] = True
             files[path] = cursor
         self.native_files = files
         for path in list(files):
@@ -1595,7 +1808,7 @@ class ObservationStore:
     #   id=opc-stream@recovery_slices,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Coalesced recovery builds missing byte-span indexes once and rereads only exact session evidence including cross-epoch execution ends; unfinished or lost prefixes remain uncertified and do not monopolize FIFO or retirement.,
+    #   comment=Coalesced recovery indexes missing spans once and rereads exact session evidence; unavailable sources carry confirmed loss rather than a healable legacy latch, without monopolizing FIFO or retirement.,
     # ]
     def _recovery_slices(self, tasks):
         paths = {path for task in tasks.values() for path in task["files"]}
@@ -1681,6 +1894,7 @@ class ObservationStore:
                     generation = (path.parent.name, path.stem)
                     state = self.native_generations.setdefault(generation, {"state": "observing", "coverage": [], "as_of_ms": None})
                     state["evidence_gap"] = True
+                    state["evidence_gap_confirmed"] = True
                     self.changed_generations.add(generation)
                 self.native_revision += 1
             yield
@@ -1746,7 +1960,7 @@ class ObservationStore:
         self._sync_live_epochs()
 
     def _reconcile_epochs(self, alive):
-        """One coherent changed-authority union; exact-key proof lookup is shared with IPC."""
+        """Share one exact-key authority union with IPC; execution proofs also clear passive markers."""
         rows, sources, pending = {}, {}, {}
         transferred = set()
         authorities = {}
@@ -1802,6 +2016,8 @@ class ObservationStore:
                 proof = next((p for p in candidates.get((row.get("exchange_id"), row.get("proxy_attempt")), []) if resolution_applies(p, row)), None)
                 if proof:
                     row.update(unresolved=False, resolved_by=proof["resolved_by"])
+                    if proof["resolved_by"] == "native_execution_end":
+                        row["step_unresolved"] = False
         self.foreign_resolutions = {key: proof for key, proof in self.foreign_resolutions.items()
             if key in rows or key in pending or proof.get("requires_source_ack") is True and
             not resolution_acknowledged(proof, self.epoch_snapshots.values())}
@@ -1843,7 +2059,7 @@ class ObservationStore:
     #   id=opc-stream@sync_live_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Off-path exact-incarnation reads preserve complete legacy replies through close resets and reuse declared revision requests; fresh progress keyed proofs scoped recovery and original acknowledgements keep their existing authority.,
+    #   comment=Reads original epochs off-path with legacy and revision IPC; exact execution proofs clear passive step markers while provider-return proofs and scoped recovery keep their existing authority.,
     # ]
     def _sync_live_epochs(self):
         """Read old send-first and revision peers; never acquire foreign durable ownership."""
@@ -1934,6 +2150,8 @@ class ObservationStore:
                         proof = next((p for p in getattr(self, "proof_index", {}).get(key, []) if resolution_applies(p, row)), None)
                     if proof and resolution_applies(proof, row):
                         row.update(unresolved=False, resolved_by=proof["resolved_by"])
+                        if proof["resolved_by"] == "native_execution_end":
+                            row["step_unresolved"] = False
                     rows[key] = row
                     if row.get("unresolved") or row.get("relay_end_at_ms") is None:
                         native_sources[key] = data
@@ -1986,7 +2204,7 @@ class ObservationStore:
             self.seed_files = []
 
     def _checkpoint(self, projected):
-        """Certify completed needs separately from recovery bounds and transferable wire dependencies."""
+        """Certify needs, incremental byte witnesses and legacy revalidation independently."""
         needed = [r for r in projected if (r["unresolved"] or r.get("relay_end_at_ms") is None) and
                   (r.get("proxy_epoch") == self.epoch or self.retirement_needs is None or need_key(r) in self.retirement_needs)]
         pending = {key: need for key, need in self.pending_native_needs.items()
@@ -2032,6 +2250,8 @@ class ObservationStore:
                 self._index_wire(key, None)
         self.native_obligations.intersection_update(needs)
         return {"version": 3, "root": str(self.native_root),
+                        "step_displays": list(self.step_displays.values()),
+                        "step_display_ends": [{"exchange_id": key[0], "proxy_attempt": key[1]} for key in sorted(self.step_display_ends)],
                         "needs": [need for key, need in needs.items() if key not in self.recoveries],
                         "recovering": [{**task["need"], "coverage": "unavailable" if task.get("unavailable") else "recovering",
                             "files": [{"path": str(path.relative_to(self.native_root)), **cursor} for path, cursor in task["files"].items()]}
@@ -2099,7 +2319,9 @@ class ObservationStore:
         """Snapshot relay membership; release input only after its terminal FIFO job was consumed.
 
         Needed native/session witnesses and unfinished recovery outlive display
-        history. Positive execution resolution is never parser-input completion.
+        history. Separate passive step records retain only their scalar native
+        evidence, not transport cells or completion obligations. Positive
+        execution resolution is never parser-input completion.
         """
         now = self.clock()
         removed = set()
@@ -2119,6 +2341,7 @@ class ObservationStore:
         for eid in removed - exchanges:
             self.requests.pop(eid, None)
         held_sessions = {(c.get("native_epoch"), c["session_id"]) for c in list(self.transport.values()) + list(self.retained.values())}
+        held_sessions.update((c.get("native_epoch"), c["session_id"]) for c in self.step_displays.values())
         held_sessions.update((c.get("native_epoch"), c["session_id"]) for c in self.foreign_live.values()
                              if (c.get("unresolved") or c.get("relay_end_at_ms") is None) and
                              (self.retirement_needs is None or need_key(c) in self.retirement_needs))
@@ -2585,6 +2808,7 @@ def current_native_needs(snapshots, alive):
 
 
 def checkpoint_files(checkpoint, root):
+    """Decode file geometry and incremental byte witnesses without promoting display records to needs."""
     if (not checkpoint or checkpoint.get("version") not in (1, 2, 3) or checkpoint.get("root") != str(root) or
             checkpoint["version"] == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}):
         return None
@@ -2599,7 +2823,29 @@ def checkpoint_files(checkpoint, root):
         files[root / relative] = {**{k: item[k] for k in ("offset", "seq", "mtime_ns")},
             "identity": tuple(item["identity"]), "coverage": [code for code in item.get("coverage", [])
                 if code in ("native_file_gap", "native_file_invalid")]}
+        cursor = files[root / relative]
+        if "prefix_digest" in item:
+            proof = native_prefix_proof(item)
+            if proof is None:
+                raise ValueError("native_prefix_witness")
+            cursor["prefix_digest"] = proof["prefix_digest"]
+        if "prefix_rebuild" in item:
+            rebuild = item["prefix_rebuild"]
+            if not isinstance(rebuild, dict) or not all(type(rebuild.get(k)) is int and rebuild[k] >= 0 for k in ("offset", "seq")):
+                raise ValueError("native_prefix_rebuild")
+            cursor["prefix_rebuild"] = {k: rebuild[k] for k in ("offset", "seq")}
     return files
+
+
+def native_prefix_proof(value):
+    """Decode only content-free prefix geometry and its chained SHA-256 digest."""
+    if (not isinstance(value, dict) or not all(type(value.get(k)) is int and value[k] >= 0 for k in ("offset", "seq")) or
+            not isinstance(value.get("identity"), (list, tuple)) or len(value["identity"]) != 2 or
+            not all(type(v) is int for v in value["identity"]) or
+            not isinstance(value.get("prefix_digest"), str) or len(value["prefix_digest"]) != 64 or
+            any(c not in "0123456789abcdef" for c in value["prefix_digest"])):
+        return None
+    return {**{k: value[k] for k in ("offset", "seq", "prefix_digest")}, "identity": list(value["identity"])}
 
 
 def resolution_key(proof):
