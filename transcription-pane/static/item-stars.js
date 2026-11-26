@@ -1091,6 +1091,14 @@
   // Copy for a Manager (Dan, 2026-11-21): success is silent — the clipboard holds it and the menu has closed; only a
   // failed copy says why, through the host's status line.
   async function copyItem(key, entry, doc) { const ok = await copyText(forManager(key, entry), doc); if (!ok) report('Copy failed'); }
+  // Copy text: the row's own Markdown source, through the caller's getter (a promise or a string; a throw or a
+  // rejection is no source). Success is silent as with the annotated copy; no source, or a refused write, says why.
+  async function copyCurrent(entry, doc) {
+    let source = null;
+    try { source = await entry.copySource(); } catch (_) { source = null; }
+    if (typeof source === 'string' && await copyText(source, doc)) return;
+    report('Copy failed');
+  }
   // Delete note: always asked (Delete this note?), then the note's own empty-text save; a failure keeps the note and says why.
   async function deleteItemNote(key, event) {
     if (!globalThis.confirm('Delete this note?')) return;
@@ -1120,16 +1128,17 @@
   //   id=opc-pane@opcItemStars.menuControls,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds the shared item menu from caller-owned handlers: Edit/Add note star Reply Copy Large view Delete note. The ★ list alone supplies removeBoth for its one-confirmation combined action; conversation and rounds menus keep their existing actions. Missing handlers omit actions and titles overrides hover text.,
+  //   comment=Builds the shared item menu from caller-owned handlers: Edit/Add note star ↩ Reply Copy text (the row's exact source through the caller's getter) Copy for Manager (the annotated copy) Large view Delete note. The ★ list alone supplies removeBoth for its one-confirmation combined action; conversation and rounds menus keep their existing actions. Missing handlers omit actions and titles overrides hover text.,
   // ]
-  function menuControls(el, {note = '', starred = true, again = false, call = false, edit = null, star = null, reply = null, waiting = false, copy = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
+  function menuControls(el, {note = '', starred = true, again = false, call = false, edit = null, star = null, reply = null, waiting = false, copy = null, copyText: copyTextAction = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
     const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; };
     const out = [];
     if (edit) out.push(act(note ? 'Edit note' : 'Add note', 'opc-stars-menu-note', edit, (note ? 'Edit your note' : 'Add a note') + ' in the Edit Note window'));
     if (star) out.push(act(starred ? 'Remove star' : again ? '☆ Star again' : '☆ Star', 'opc-stars-menu-star', star,
       titles.star || (starred ? MENU_TITLES.unstar : again ? MENU_TITLES.again : MENU_TITLES.star)));
     if (reply) { const b = act('↩ Reply', 'opc-stars-menu-reply', reply, MENU_TITLES.reply(call)); b.dataset.waiting = String(!!waiting); out.push(b); }
-    if (copy) out.push(act('Copy', 'opc-stars-menu-copy', copy, MENU_TITLES.copy));
+    if (copyTextAction) out.push(act('Copy text', 'opc-stars-menu-copy-text', copyTextAction, 'Copy this message (Markdown source; no thinking or tools)'));
+    if (copy) out.push(act('Copy for Manager', 'opc-stars-menu-copy', copy, MENU_TITLES.copy));
     if (large) out.push(act('⤢ Large view', 'opc-stars-menu-large', large, titles.large || 'Read it in the large reader; Close or Escape comes back here'));
     if (remove && note) out.push(act('Delete note', 'opc-stars-menu-delete', remove, MENU_TITLES.remove));
     if (removeBoth) out.push(act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both));
@@ -1211,12 +1220,12 @@
   //   id=opc-pane@opcItemStars.itemMenu,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ⋯ of one conversation entry (a message's head, a tool bar) or rounds-list row: the ★ list's own entry menu (entryMenu) for that row's item, by its stamped star (star(): {key, ref}; hidden while the row has none, painted by paint as its ☆ is). Built as it opens (itemControls), from the item as it is then: Edit note (Add note only where a note can be saved: starred, a star still being saved, or an item keeping its note), Remove star or ☆ Star (the row's ☆ toggle itself: set with the row's ref, never asked, the conversation and its rounds list being one conversation's view), ↩ Reply (the page's own handler for that row when it gives one, the same its ↩ calls; else replyTo from the item's record), Copy (the ★ list's block; an item never starred from describe's record), ⤢ Large view (only where the page gives one: the rounds list's own press-and-hold reader) and, only with a note, Delete note (always asked). hint(): the row's own facts for an item the index does not hold (describe). Its panel mounts in the row (the nearest article or li, never inside a tool bar's summary), so the page's tap rules there hold for it and it goes with the row; its tap never reaches what it sits in.,
+  //   comment=The ⋯ of one conversation entry (a message's head, a tool bar) or rounds-list row: the ★ list's own entry menu (entryMenu) for that row's item, by its stamped star (star(): {key, ref}; hidden while the row has none, painted by paint as its ☆ is). Built as it opens (itemControls), from the item as it is then: Edit note (Add note only where a note can be saved: starred, a star still being saved, or an item keeping its note), Remove star or ☆ Star (the row's ☆ toggle itself: set with the row's ref, never asked, the conversation and its rounds list being one conversation's view), ↩ Reply (the page's own handler for that row when it gives one, the same its ↩ calls; else replyTo from the item's record), Copy text (only where the caller supplies the row's own source getter, so only conversation message rows: that row's exact Markdown through the row read, never the annotated copy) and Copy for Manager (the ★ list's block; an item never starred from describe's record), ⤢ Large view (only where the page gives one: the rounds list's own press-and-hold reader) and, only with a note, Delete note (always asked). hint(): the row's own facts for an item the index does not hold (describe). Its panel mounts in the row (the nearest article or li, never inside a tool bar's summary), so the page's tap rules there hold for it and it goes with the row; its tap never reaches what it sits in.,
   // ]
-  function itemMenu(star, hint = null, {className = '', reply = null, large = null} = {}) {
-    const node = document.createElement('button'), entry = {node, star, hint, reply, large, seen: false};
+  function itemMenu(star, hint = null, {className = '', reply = null, large = null, copyText: copySource = null} = {}) {
+    const node = document.createElement('button'), entry = {node, star, hint, reply, large, copySource, seen: false};
     node.type = 'button'; node.className = 'opc-item-more' + (className ? ' ' + className : ''); node.hidden = true; node.textContent = '⋯';
-    node.title = 'This entry’s actions: its note, its star, ↩ Reply, Copy';
+    node.title = 'This entry’s actions: its note, its star, ↩ Reply, ' + (copySource ? 'Copy text, ' : '') + 'Copy for Manager';
     const panel = entryMenu(node, () => itemControls(entry), node.ownerDocument, {mount: menu => (node.closest('article, li') || node.parentElement)?.append(menu)});
     panel.classList.add('opc-item-menu');
     node.addEventListener('click', event => event.stopPropagation());  // a phone tool bar never opens or closes, a row never jumps
@@ -1233,7 +1242,8 @@
       edit: noteEditor() && (starred || !!note) ? () => editFrom(entry) : null,
       star: () => { const now = entry.star(); if (validStar(now)) void set(now, !isStarred(now.key)); },
       reply: entry.reply || (replies ? () => replyTo(star, record, text) : null), waiting: !!replies?.waiting?.(key),
-      copy: () => void copyItem(key, record, doc), large: entry.large, remove: event => void deleteItemNote(key, event),
+      copy: () => void copyItem(key, record, doc), copyText: entry.copySource ? () => void copyCurrent(entry, doc) : null,
+      large: entry.large, remove: event => void deleteItemNote(key, event),
       titles: {large: 'Read the whole message in the large reader over the list (as a press and hold on the row does)'}});
   }
   // @beacon[
@@ -1311,12 +1321,12 @@
       const {bottomMenu, more, editButton, starButton} = row;
       const controls = [
         ...(replies ? [act('↩ Reply', 'opc-stars-reply', reply, MENU_TITLES.reply(call))] : []),
-        act('Copy', 'opc-stars-copy', copy, MENU_TITLES.copy),
+        act('Copy for Manager', 'opc-stars-copy', copy, MENU_TITLES.copy),
         ...(note ? [act('Delete note', 'opc-stars-note-delete', remove, MENU_TITLES.remove)] : []),
         act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both)];
       if (replies) controls[0].dataset.waiting = String(waiting);
       bottomMenu.paintControls(controls);
-      attrOf(more, 'title', 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ', Delete note' : '') + ', Remove star and delete note');
+      attrOf(more, 'title', 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy for Manager' + (note ? ', Delete note' : '') + ', Remove star and delete note');
       if (editButton) attrOf(editButton, 'title', (note ? 'Edit your note' : 'Add a note') +
         ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
       textOf(starButton, off ? '☆ Star' : '★ Unstar');

@@ -6317,7 +6317,7 @@
       if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
       // ⋯ this message's actions (item-stars.js itemMenu: the ★ list's own menu), after the ☆ at the label's upper right, on
       // hover as the ☆; its ↩ Reply is the label's own (openRowReply).
-      row.more=row.star && globalThis.opcItemStars?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>openRowReply(row):null}) || null;
+      row.more=row.star && globalThis.opcItemStars?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>openRowReply(row):null,copyText:()=>row.copySource ?? null}) || null;
       if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star,...(row.more?[row.more]:[]));
       // The message's note, under its label (thinking blocks go in before the prose, so after it).
       row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;
