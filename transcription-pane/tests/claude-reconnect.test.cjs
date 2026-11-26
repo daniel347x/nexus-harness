@@ -118,7 +118,7 @@ test('Dan: Send to a sleeping Manager reconnects it, waits for readiness, and de
   const key=f.api.K.claudeSend+':'+EX+'/2';
   assert.equal(JSON.parse(f.storage.get(key)).original,'wake up 🌙');
   assert.equal(f.storage.get(f.api.K.claudeSend+':'+EX+'/1')??null,null);// no journal rode the old generation
-  assert.match(f.el('claude-send-receipt').textContent,/accepted yes/);
+  assert.equal(f.api.state.claudeSend.receipt?.durable,true);
   ack(f);await f.api.pollClaudeManager();
   assert.equal(f.box.value,'');
   assert.equal(f.storage.get(f.api.K.lastSent),'wake up 🌙');
@@ -290,7 +290,7 @@ test('an earlier Send on the same conversation is reconciled before any new UUID
   assert.equal(f.box.value,'new deliberate message');
   assert.match(f.el('status').textContent,/the earlier Send .*is not reconciled yet/);
   assert.equal(f.api.state.claudeSends.get(EX+'/1'),earlier);      // the old journal survives intact
-  assert.match(f.el('claude-send-receipt').textContent,/Old Manager.*query only; never resend/);
+  assert.notEqual(f.api.state.claudeSend,earlier);               // it stays in its own slot, query only
   // Its exact durable receipt resolves (as the resumed replay acknowledges it): one new Send.
   f.server.earlierReceipt={execution_id:EX,generation:1,message_uuid:earlier.messageUuid,
     original:'uncertain earlier message',submitted:'uncertain earlier message',
@@ -381,13 +381,13 @@ test('a sleeping target enables Send with the sleeping wording; a live one keeps
   const f=setup();
   f.api.renderTarget();
   assert.equal(f.el('send-btn').disabled,false);
-  assert.match(f.el('backend-status').textContent,/This Manager is sleeping \(reconnects on Send\).*The live Manager is Manager-Session-182\./);
+  assert.match(f.el('dictation-details-target').textContent,/^Send → Claude · Manager · Manager-Session-181/);
   assert.equal(f.api.reconnectableManager(f.api.state.claudeTarget),true);
   assert.equal(f.api.sleepingManagerText(f.api.state.claudeTarget),'This Manager is sleeping (reconnects on Send). The live Manager is Manager-Session-182.');
   const g=setup({target:liveSnapshot()});
   g.api.renderTarget();
   assert.equal(g.el('send-btn').disabled,false);
-  assert.doesNotMatch(g.el('backend-status').textContent,/sleeping/);
+  assert.doesNotMatch(g.el('dictation-details-target').textContent,/sleeping/);
   assert.equal(g.api.reconnectableManager(g.api.state.claudeTarget),false);
   assert.equal(g.api.endedManagerText(g.api.state.claudeTarget),'This Manager has ended. The live Manager is Manager-Session-182. Send to it reconnects the conversation.');
 });
@@ -423,7 +423,7 @@ test('guard sweep: a refused reconnect keeps the host reason on screen with the 
   assert.equal(f.api.state.claudeTargetError,null);                 // not a broken target: no flash-and-replace
   assert.ok(!f.server.calls.some(c=>c.url.startsWith('/api/claude/sessions')));
   f.api.renderTarget();
-  assert.match(f.el('backend-status').textContent,/could not be reconnected: the running Claude host/);
+  assert.match(f.el('status').textContent,/Not sent — Claude would not reconnect Manager-Session-181: the running Claude host/); // a repaint keeps it
 });
 
 test('guard sweep: an ended Manager the host will not reconnect says why instead of promising a reconnect',()=>{

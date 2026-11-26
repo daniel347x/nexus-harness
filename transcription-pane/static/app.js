@@ -48,10 +48,11 @@ const K = {
   // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
   claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
   claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
-  // display only: Claude-mode column widths (percent) and the details fold
+  // display only: Claude-mode column widths (percent), the Running section's height and the details over the box
   mainSplit: 'pane_main_split_v1',
   toolSplit: 'pane_tool_split_v1',
-  detailsOpen: 'pane_claude_details_open_v1',
+  runningSplit: 'pane_running_split_v1', // the Running section's height, percent of the dictation column
+  dictationDetailsOpen: 'pane_dictation_details_open_v1', // 'true' opens the details over the box (closed by default)
   hiddenPanes: 'pane_hidden_panes_v1', // the header's pane toggles: JSON list of the hidden original panes
   viewPane: 'pane_view_pane_v1', // 📄 View's own toggle: 'shown', else hidden (a layout saved before it has none)
   starsPane: 'pane_stars_pane_v1', // ★ Starred's own toggle: the same rule as 📄 View's
@@ -245,7 +246,7 @@ const state = {
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
   claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
-  claudeLaunch: null, claudeReconnectRefusal: null,
+  claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
   managerMove: null,
 };
@@ -351,7 +352,7 @@ function invalidateTarget() {
   state.targetValidationAbort?.abort(); state.targetValidationAbort = null;
   state.ctx = null;
   if (state.refineAbort && !drafts) { state.refineAbort.reason_ = 'target'; state.refineAbort.abort(); }
-  $('ctx-info').textContent = '—'; $('cache-info').textContent = '—';
+  $('ctx-info').textContent = '—';
 }
 
 function draftChanged() {
@@ -834,7 +835,7 @@ async function resolveTarget() {
       } catch (e) { /* keep the watcher's title */ }
       refreshContext(false);
     } else {
-      $('ctx-info').textContent = '—'; $('cache-info').textContent = '—';
+      $('ctx-info').textContent = '—';
     }
   }
   renderTarget();
@@ -851,7 +852,6 @@ function renderClaudeLayout(native) {
   // container that stops rendering loses them.
   const readers = ['inspector-input', 'inspector-output'].map(id => $(id)), kept = readers.map(r => [r?.scrollTop, r?.scrollLeft]);
   document.body?.classList?.toggle('claude-mode', native);
-  document.body?.classList?.toggle('fold-closed', ls.get(K.detailsOpen, 'false') !== 'true');
   const viewer = $('claude-viewer'), frame = $('claude-sessions-frame');
   if (viewer) viewer.hidden = !native;
   if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/sessions?embedded=1');
@@ -990,11 +990,24 @@ function columnDivider(divider, container, property, key, initial, minimum, maxi
     else if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); apply(event.key === 'Home' ? minimum : maximum, true); }
   });
 }
-function toggleClaudeDetails(open = ls.get(K.detailsOpen, 'false') !== 'true') {
-  try { ls.set(K.detailsOpen, String(open)); } catch (_) { /* display preference only */ }
-  document.body?.classList?.toggle('fold-closed', !open);
-  const button = $('claude-fold');
-  if (button) { button.textContent = (open ? '▾' : '▸') + ' details'; button.setAttribute?.('aria-expanded', String(open)); }
+// @beacon[
+//   id=opc-pane@paintDetailsSummary,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied, word for word its status line inside (#claude-effective, or an OpenCode Manager's session readback), then Send → the target pill's words. data-state on the details gives the edge its colour (green applied, amber pending or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
+// ]
+function paintDetailsSummary() {
+  const details = $('dictation-details'), line1 = $('dictation-details-model'), line2 = $('dictation-details-target');
+  if (!details || !line1 || !line2) return;
+  const native = state.backend === 'claude', oc = native && !!state.ocManagerTarget, panel = $('claude-manager-panel');
+  const effective = native && !oc && panel?.hidden === false ? $('claude-effective') : null, pill = $('target-pill');
+  const model = oc ? openCodeEffective(state.ocManager?.model) : effective ? String(effective.textContent || '') :
+    native ? 'No live Manager selected' : 'OpenCode / CodeNomad (legacy)';
+  const send = 'Send → ' + String(pill?.textContent || 'no session');
+  if (line1.textContent !== model) line1.textContent = model;
+  if (line2.textContent !== send) line2.textContent = send;
+  line1.title = effective?.title || model; line2.title = pill?.title || send;
+  if (details.dataset) details.dataset.state = oc ? (state.ocManager?.model ? 'applied' : 'pending') : effective?.dataset?.state || '';
 }
 
 // The text box's own Send state (status-toast.js sendCue), made on first use. A Manager target only: the legacy CodeNomad
@@ -1139,15 +1152,13 @@ function renderTarget() {
     if ($('refine-send-btn')) $('refine-send-btn').disabled=$('send-btn').disabled;  // Refine and Send is a Send: available when Send is
     if (!state.refineAbort) $('refine-btn').disabled=!!state.targetValidationAbort && ls.get(K.nativeNoContext,'false') !== 'true';
     $('native-context-choice').hidden=false; $('native-no-context').checked=ls.get(K.nativeNoContext,'false') === 'true';
-    $('backend-status').textContent='OpenCode Manager · direct Send (busy → native steer) · no CodeNomad required';
     $('claude-reselect').hidden=true;
     const pill=$('target-pill'); pill.className='pill pill-manual';
     pill.textContent='OpenCode · Manager · '+(state.ocManager?.title || t.sessionId);
     pill.title=t.sessionId+'\n'+(state.ocManager?.directory || '')+'\nTargetRevision '+state.targetRevision;
     if (ls.get(K.nativeNoContext,'false') === 'true') $('ctx-info').textContent='Conversation context omitted by explicit choice';
     else if (state.ctx?.backend !== 'opencode') $('ctx-info').textContent='— · refresh OpenCode main conversation context';
-    $('cache-info').textContent=opcOpenCodeManager.contextLabel(state.ocManager?.context);
-    renderClaudeManager(); renderNewManager(); return;
+    renderClaudeManager(); renderNewManager(); paintDetailsSummary(); return;
   }
   $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
    (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
@@ -1156,13 +1167,6 @@ function renderTarget() {
   if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
-  $('backend-status').textContent = native ? (isClaudeManager() ? 'Claude · Manager selected for Send · history/inspector/context notices do not revoke Send' :
-    (state.sending && reconnectableManager(state.claudeTarget)) ? 'Claude · Reconnecting to '+state.claudeTarget.title+' … · the message follows when the Manager is ready; draft retained' :
-    (state.claudeReconnectRefusal && state.claudeReconnectRefusal.executionId === state.claudeTarget?.executionId &&
-      state.claudeReconnectRefusal.generation === state.claudeTarget?.generation) ?
-      'Claude · '+state.claudeTarget.title+' could not be reconnected: '+state.claudeReconnectRefusal.reason+' · ＋ New Manager starts a fresh one; your draft is kept' :
-    (state.claudeTarget?.lifecycle === 'ended' || state.claudeTarget?.lifecycle === 'sleeping') ? endedManagerText(state.claudeTarget) :
-    'Claude · '+state.nativeTargetStatus+' · Send unavailable until a live Manager is selected · Refine may use history or explicitly omit context') : 'OpenCode / CodeNomad';
   renderClaudeManager(); renderNewManager();
   const reselect = $('claude-reselect');
   if (reselect) { reselect.hidden = !native || (!state.claudeReselect && !state.claudeSuccessor); reselect.disabled = !!state.sending || !!state.refineAbort || !!state.claudeControlSending;
@@ -1178,8 +1182,7 @@ function renderTarget() {
     pill.title = t ? [t.title + ' · ' + state.nativeTargetStatus,t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
     if (ls.get(K.nativeNoContext, 'false') === 'true') $('ctx-info').textContent = 'Conversation context omitted by explicit choice';
     else if (!state.ctx || state.ctx.backend !== 'claude') $('ctx-info').textContent = '— · select a main Claude target / refresh context';
-    $('cache-info').textContent = '— · native metric unavailable';
-    return;
+    paintDetailsSummary(); return;
   }
   const t = state.target;
   if (!t) {
@@ -1190,13 +1193,14 @@ function renderTarget() {
     pill.textContent = ls.get(K.targetMode, 'follow') !== 'follow' ? 'OpenCode · no session' :
       reporting ? 'OpenCode · no session (the CodeNomad watcher sees none it recognises; if one is open, CodeNomad may have changed)' :
       'OpenCode · no session (CodeNomad watcher silent)';
-    return;
+    paintDetailsSummary(); return;
   }
   const cls = { codenomad: 'pill-live', manual: 'pill-manual', stale: 'pill-stale' }[state.targetSource] || 'pill-none';
   const how = { codenomad: 'following CodeNomad', manual: 'picked by hand', stale: 'CodeNomad watcher silent: last known' }[state.targetSource] || '';
   pill.className = 'pill ' + cls;
   pill.textContent = 'OpenCode · ' + (['manager', 'manager-gpt'].includes(t.agent) ? '🛰️ ' : (t.agent ? '⚠ ' + t.agent + ' · ' : '')) + t.title + ' · ' + t.id + ' · ' + how;
   pill.title = t.id + '\n' + how + (t.model ? '\n' + t.model.providerID + '/' + t.model.id + (t.model.variant ? ' · ' + t.model.variant : '') : '');
+  paintDetailsSummary();
 }
 
 // ---------------------------------------------------------------- context from the conversation
@@ -1306,20 +1310,6 @@ async function buildContext(sid, signal) {
   return { sid, text, bytes: whole ? utf8len(text) : used, turns, users, lastTokens, historyMode: mode, historyBoundaries, at: new Date() };
 }
 
-function renderCache(msgs) {
-  const el = $('cache-info');
-  if (!msgs || !msgs.length) { el.textContent = '—'; return; }
-  const fmt = (n) => (n || 0).toLocaleString();
-  const parts = msgs.slice(0, 5).map((m) => {
-    const t = m.tokens || {}; const c = t.cache || {};
-    const total = (t.input || 0) + (c.read || 0) + (c.write || 0);
-    return total ? Math.round(100 * (c.read || 0) / total) + '%' : '–';
-  });
-  const t0 = msgs[0].tokens || {}; const c0 = t0.cache || {};
-  el.textContent = 'last turn: in ' + fmt(t0.input) + ' · cache read ' + fmt(c0.read) + ' · write ' + fmt(c0.write)
-    + ' · out ' + fmt(t0.output) + '   |   cached, newest first: ' + parts.join(' ');
-}
-
 // Rows a replay diagnostic kept out of the context: named on the context line, never silent.
 function replayExclusions(ctx) {
   const n = Array.isArray(ctx?.exclusions) ? ctx.exclusions.filter(e => /^replay diagnostic/.test(String(e?.reason || ''))).length : 0;
@@ -1334,7 +1324,6 @@ async function refreshContext(announce = true) {
       if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed');
       state.ctx = ctx;
       $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · read ' + ctx.at.toLocaleTimeString() + replayExclusions(ctx);
-      $('cache-info').textContent = '— · native metric unavailable';
       if (announce) status('Claude main-path context refreshed', 'ok');
       return ctx;
     } catch (e) {
@@ -1351,7 +1340,6 @@ async function refreshContext(announce = true) {
     if (state.backend === 'claude' || state.targetRevision !== revision || !state.target || state.target.id !== ctx.sid) return null;
     state.ctx = ctx;
     $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' turns (' + ctx.users + ' yours) · read ' + ctx.at.toLocaleTimeString();
-    renderCache(ctx.lastTokens);
     if (announce) status('context refreshed', 'ok');
     return ctx;
   } catch (e) {
@@ -1867,11 +1855,14 @@ function selectedOpenCodeModel(select,variants) {
   if (slash<1) throw new Error('Choose a catalog model');
   return {providerID:value.slice(0,slash),id:value.slice(slash+1),...(variants?.value ? {variant:variants.value} : {})};
 }
+// An OpenCode Manager's model and thinking as its session reads them back: its status line, and the closed details' first line.
+function openCodeEffective(model) {
+  return model ? model.providerID+'/'+model.id+' · thinking '+(model.variant || 'Default')+' · session readback' : 'Model readback unknown';
+}
 function renderOpenCodeManager(fresh=false) {
   const t=state.ocManagerTarget, panel=$('opencode-manager-panel'); if (!t || !panel) return;
   const data=state.ocManager, model=data?.model;
-  $('opencode-effective').textContent=(model ? model.providerID+'/'+model.id+' · thinking '+(model.variant || 'Default')+' · session readback' : 'Model readback unknown')+
-    ' · affects future calls, not a running call';
+  $('opencode-effective').textContent=openCodeEffective(model)+' · affects future calls, not a running call';
   $('opencode-context').textContent=opcOpenCodeManager.contextLabel(data?.context);
   $('opencode-observation').textContent=(data?.busy === true ? 'Working · Send steers at the next step boundary' : data?.busy === false ? 'Idle · Send goes directly to this Manager' : 'Activity unknown · Send remains available')+
     (state.ocManagerError ? ' · '+state.ocManagerError : '');
@@ -1881,13 +1872,9 @@ function renderOpenCodeManager(fresh=false) {
     fillOpenCodeModels($('opencode-model'),$('opencode-variant'),state.ocManagerCatalog,model);
     $('opencode-model').dataset.target=choices;
   }
-  let entries=[]; try { entries=openCodeManagerApi().entries(); } catch (e) { state.ocManagerError=e.message; }
-  $('opencode-receipts').textContent=entries.filter(r=>r.kind !== 'launch').map(r=>
-    (r.kind === 'send' ? 'Send ' : 'Control ')+r.operationId+' · '+r.intent.target.sessionId+' · '+
-    (r.notSent ? 'not sent: '+r.notSent.reason : r.receipt?.state || r.phase)+(r.releasedAt ? ' · released by Dan, never resent' : '')+
-    (r.receipt?.detail ? ' · '+r.receipt.detail : '')+(r.error ? ' · '+r.error : '')).join('\n') || 'No pane OpenCode receipt';
   let pending=null; try { pending=openCodeManagerApi().pending(t); } catch (e) { state.ocManagerError=e.message; }
   $('opencode-send-release').hidden=state.backend !== 'claude' || !pending; $('opencode-send-release').disabled=false;
+  paintDetailsSummary();
 }
 // @beacon[
 //   id=opc-pane@releaseOpenCodeSend,
@@ -2997,28 +2984,25 @@ function claudeSteerBlock(s) {
   // Neither is a scheduled recovery: the host decides (supersede, or "sending right now").
   return '';
 }
-// A pending automatic recovery in plain words: a wait after a capacity/quota error or a crash.
-function claudeRecoveryNote(s) {
-  return s?.pending_recovery ? 'An automatic recovery is scheduled (after a capacity/quota error or a crash): '+
-    'your Send replaces its “continue”; only while it is sending right now does the host ask you to wait a moment. ' : '';
-}
 // @beacon[
 //   id=opc-pane@renderClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The selected Manager controls dispatch by runtime with their existing readback and receipt owners; every unresolved Send exposes an enabled explanatory release button beside Send immediately, while the original receipt and journal-export surfaces remain. No identity or control policy is shared across runtimes.,
+//   comment=The selected Manager controls dispatch by runtime with their existing readback owners; every unresolved Send exposes an enabled explanatory release button beside Send immediately, and a Claude Manager's open incidents and the journal-export way out show by themselves outside the details over the box. Each repaint repaints the details' closed line (paintDetailsSummary). No identity or control policy is shared across runtimes.,
 // ]
 function renderClaudeManager() {
-  // These buttons live beside Send, outside the runtime panels: a target/backend switch hides the other one too.
+  // These live outside the runtime panels (beside Send, or over the box): a target/backend switch hides the other runtime's too.
   if ($('claude-send-release')) $('claude-send-release').hidden=true;
   if ($('opencode-send-release')) $('opencode-send-release').hidden=true;
   if ($('opencode-manager-panel')) $('opencode-manager-panel').hidden=!(state.backend === 'claude' && state.ocManagerTarget);
   if (state.backend === 'claude' && state.ocManagerTarget) {
-    $('claude-manager-panel').hidden=true; renderOpenCodeManager(); return;
+    $('claude-manager-panel').hidden=true;
+    for (const id of ['claude-incidents','claude-way-out']) if ($(id)) $(id).hidden=true;
+    renderOpenCodeManager(); paintDetailsSummary(); return;
   }
   const panel = $('claude-manager-panel'); if (!panel) return;
   const manager = state.backend === 'claude' && isClaudeManager();
-  panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeSend && !state.claudeControl && !state.claudeSends.size && !state.claudeControls.size && !state.claudeJournalError);
+  panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeJournalError);
   const observed = manager && state.claudeManager?.targetRef === state.claudeTarget.targetRef ? state.claudeManager : null;
   const s = observed?.liveState, applied = s?.controls_effective;
   const verified = !!applied && typeof applied.model === 'string' && !!applied.model && typeof applied.effort === 'string' && !!applied.effort &&
@@ -3049,29 +3033,20 @@ function renderClaudeManager() {
     // Keep the last verified pair even when a local choice/control prevents following it.
     Object.assign(state.claudeAppliedChoices,{model:applied.model,effort:applied.effort});
   }
-  $('claude-effective').textContent = state.claudeJournalError ? 'RECOVERY BLOCKED · '+state.claudeJournalError : !manager ? 'View-only target; any receipt below belongs to its labeled original Manager' :
+  $('claude-effective').textContent = state.claudeJournalError ? 'RECOVERY BLOCKED · '+state.claudeJournalError : !manager ? 'View-only target' :
     (applied?.model || 'Model unknown')+' · thinking '+(applied?.effort || 'unknown')+' · '+(verified ? 'applied' : unverified ? '⚠ settings unverified' : 'pending');
   if ($('claude-effective').dataset) $('claude-effective').dataset.state = verified ? 'applied' : unverified ? 'unverified' : 'pending';
   $('claude-effective').title = verified ? 'Native effective model and thinking level verified by applied settings readback.' :
     unverified ? 'Settings unverified: the host could not confirm this Manager’s model and thinking level ('+
       (typeof s.settings_unverified_disclosure === 'string' ? s.settings_unverified_disclosure : 'no usable readback')+'). Send still goes through; press Re-check settings to verify.' :
     'Pending / unverified. Values, if present, are the last effective readback, not the requested selection; Send authority remains host-checked.';
-  const observation = $('claude-manager-observation');
-  if (observation) observation.textContent = !manager ? '' : observed?.error ? 'Observation unavailable: '+observed.error :
-    state.claudeJournalError ? 'Recovery blocked; preserve originals.' : !s ? 'Awaiting host observation.' :
-    (claudeBusy(s) ? 'Busy: '+claudeBusy(s)+'. '+(claudeSteerBlock(s) ? 'Send waits for it' :
-      'Send reaches it at its next tool step (one long-running command delays it until that command ends)')+'; ■ Interrupt stops it. ' : '')+
-    claudeRecoveryNote(s)+
-    (unverified ? '⚠ Settings unverified: the host could not confirm the model and thinking level; Send goes through, warned. Press Re-check settings to verify. ' :
-      !verified ? 'Settings pending — press Re-check settings. ' : '')+
-    (s.pending_escalations?.length ? s.pending_escalations.length+' open incident(s) for you (listed below, each with Resolve).' : '');
   renderClaudeIncidents(manager && !observed?.error ? observed?.openIncidents : null);
   // The ways out, always in view while they apply: a Send whose receipt never resolved, a bad journal.
   const stuck = state.backend === 'claude' && !state.claudeJournalError ? stuckClaudeSend() : null;
   const release = $('claude-send-release'), exporter = $('claude-journal-export'), wayOut = $('claude-way-out');
   if (release) { release.hidden = !stuck; release.disabled = false; }
   if (exporter) exporter.hidden = !state.claudeJournalError;
-  if (wayOut) wayOut.hidden = !stuck && !state.claudeJournalError;
+  if (wayOut) wayOut.hidden = state.backend !== 'claude' || (!stuck && !state.claudeJournalError);
   if ($('claude-way-out-text')) $('claude-way-out-text').textContent = state.claudeJournalError ?
     'This browser’s Send/control journal cannot be read, so Send and the controls wait: export it (originals included) and clear it.' :
     stuck ? 'Send waits for message '+stuck.messageUuid.slice(0,8)+' ('+(stuck.note || 'receipt unresolved')+'). Check the conversation, then release it; it is never resent.' : '';
@@ -3085,25 +3060,7 @@ function renderClaudeManager() {
     quick.classList?.toggle('busy', !!(s && claudeBusy(s)));
     quick.title = s && claudeBusy(s) ? 'Stop the Manager’s current turn ('+claudeBusy(s)+'). Your draft stays.' : 'Stop the Manager’s current turn, if it is working. Your draft stays.'; }
   $('claude-model').disabled = !manager; $('claude-effort').disabled = !manager;
-  $('claude-wait').disabled = !manager;
-  const op = state.claudeSend, r = op?.receipt;
-  $('claude-send-receipt').textContent = !op ? 'No pane Send receipt' : (op.steer ? 'Steer ' : 'Send ')+op.messageUuid+' · '+op.target.uuid+' / g'+op.target.generation+
-    ' · accepted '+(r?.durable === true ? 'yes' : 'not proved')+(op.steer ? ' · queued '+(r?.queued === true ? 'yes' : 'no')+' · delivered '+(op.acknowledged ? 'yes' : 'no') :
-    ' · replay-acknowledged '+(op.acknowledged ? 'yes' : 'no'))+
-    ' · started '+(r?.started === true ? 'yes' : 'no')+' · completed '+(r?.completed === true ? 'yes (receipt, not task acceptance)' : 'no')+
-    ' · uncertain '+(op.uncertain || r?.uncertain || r?.status === 'uncertain' ? 'yes' : 'no')+
-    (op.refused ? (op.notSent ? ' · not sent: ' : ' · refused: ')+op.error : '')+(op.note ? ' · '+op.note : '');
-  const c = state.claudeControl, cr = c?.receipt;
-  $('claude-control-receipt').textContent = !c ? 'No pane control receipt' : 'Control '+c.requestId+' · '+c.target.uuid+' / g'+c.target.generation+' · '+c.operation+
-    (c.value ? ' requested '+c.value : '')+
-    ' · '+(cr?.state || cr?.status || (c.refused ? 'refused' : 'uncertain/pending'))+' · applied '+(cr?.applied === true ? 'verified' : 'not proved')+
-    (cr?.effective ? ' · readback '+(cr.effective.model || 'unknown')+' / '+(cr.effective.effort || 'unknown') : '')+
-    (cr?.disclosure ? ' · '+cr.disclosure : '')+(c.error ? ' · '+c.error : '')+
-    (c.operation === 'interrupt' ? ' · task settlement '+(cr?.settlement?.settled === true ? 'proved' : 'not proved')+'; interruption receipt alone is not settlement' : '');
-  const historicalSends = [...state.claudeSends.values()].filter(o=>o !== op);
-  const historicalControls = [...state.claudeControls.values()].filter(o=>o !== c);
-  for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.notSent?'not sent':old.acknowledged?'exact ACK':old.released?'released by Dan':'pending/uncertain')+' · '+(old.notSent?'never resend':'query only; never resend')+(old.note?' · '+old.note:'');
-  for (const old of historicalControls) $('claude-control-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · control '+old.requestId+' · '+(old.settled?'settled':'pending/uncertain')+' · query only; never repeat'+(old.error?' · '+old.error:'');
+  paintDetailsSummary();
 }
 // The Manager's open incidents (escalations addressed to Dan), each with its way out: Resolve.
 function renderClaudeIncidents(items) {
@@ -3365,12 +3322,10 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
       let record;
       try { record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), null), t); }
       catch (e) {
-        // A refused reconnect is not a broken target: keep the host's exact reason on screen.
-        if (e.status === 409) { e.reconnectRefused = true;
-          state.claudeReconnectRefusal = {executionId:t.executionId, generation:t.generation, reason:e.message}; }
+        // A refused reconnect is not a broken target: the status line says the host's exact reason (below).
+        if (e.status === 409) e.reconnectRefused = true;
         throw e;
       }
-      state.claudeReconnectRefusal = null;
       original();
       const ready = await awaitReconnectedManager(t, record, original);
       original();
@@ -3697,10 +3652,6 @@ function renderPart() {
   const broken = opcRefineResolver.readPart(settingsStorage, part).invalid;
   if (broken) $('part-note').textContent += ' ⚠ invalid (a required placeholder is missing); the default is used until it is fixed';
 }
-// DevTools' copy() returns undefined, which reads like a failure; the wrapper returns a confirmation instead
-// (the count and the key NAMES, never the values, so no API key is echoed into the console). The key set is the
-// one codec's (opcRefineResolver.isImportable), so the snippet can never drift from what Import accepts.
-const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>opcRefineResolver.isImportable(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
 
 function wireSettings() {
   $('provider-select').onchange = (e) => { ls.set(K.provider, e.target.value); renderModelSelect(); };
@@ -3764,21 +3715,6 @@ function wireSettings() {
   };
   $('part-restore').onclick = () => { const part = PROMPT_PARTS.find((x) => x.id === $('part-select').value); ls.del(part.storage); renderPart(); status('default restored', 'ok'); };
   renderPart();
-
-
-  $('export-snippet').textContent = EXPORT_SNIPPET;
-  $('export-copy').onclick = () => navigator.clipboard.writeText(EXPORT_SNIPPET).then(() => status('snippet copied', 'ok'));
-  $('import-btn').onclick = () => {
-    let obj; try { obj = JSON.parse($('import-text').value); } catch (e) { return ($('import-note').textContent = 'not valid JSON'); }
-    const result = opcRefineResolver.importCompatible(settingsStorage, obj);  // one codec; the deprecated dictionary is quietly ignored
-    $('import-note').textContent = 'imported ' + result.imported + ' settings'
-      + (result.ignored.length ? ' (the deprecated protected-terms list is no longer used; it was ignored)' : '')
-      + (result.stored ? '' : '; browser storage failed: the imported settings are only on this page until it reloads');
-    $('import-text').value = '';
-    if ($('history-mode')) $('history-mode').value = refineHistoryMode();
-    renderModelSelect(); renderPart();
-    thinkingChanged();
-  };
   renderModelSelect();
   paintThinking();
 }
@@ -3935,7 +3871,14 @@ function wire() {
     box.value = last; draftChanged(); saveDraft(); box.focus();
   };
   $('recovery-btn').onclick = showRecovery;
-  if ($('claude-fold')) { $('claude-fold').onclick = () => toggleClaudeDetails(); toggleClaudeDetails(ls.get(K.detailsOpen, 'false') === 'true'); }
+  // The details over the box: closed by default, open or closed as it was left in this browser.
+  const details = $('dictation-details');
+  if (details) {
+    details.open = ls.get(K.dictationDetailsOpen, 'false') === 'true';
+    details.addEventListener?.('toggle', () => { try { ls.set(K.dictationDetailsOpen, String(details.open)); } catch (_) { /* display preference only */ } });
+  }
+  // The Running section's height: the bar under it (dragged down, the section grows; the box below takes what is left).
+  columnDivider($('running-divider'), $('editor-main'), '--running-split', K.runningSplit, 16, 4, 60, false, {axis: 'y', pane: $('running-pane')});
   columnDivider($('main-divider'), $('pane-layout'), '--main-split', K.mainSplit, 40, 0, 80);
   columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 85, true);
   for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) button.onclick = () =>
@@ -3947,7 +3890,6 @@ function wire() {
   if ($('tokens-open')) { $('tokens-open').onclick = () => tokensDock(true); tokensDock(); }
   $('recovery-close').onclick = () => $('recovery-dialog').close();
   $('backend-select').onchange = (e) => setBackend(e.target.value);
-  $('claude-state-refresh').onclick = pollClaudeManager;
   if ($('claude-settings-recheck')) $('claude-settings-recheck').onclick = () => void recheckClaudeSettings();
   $('claude-reselect').onclick = reselectCurrentManager;
   wireNewManager(); $('claude-sessions-frame')?.addEventListener?.('load', wireNewManager);
@@ -3956,7 +3898,6 @@ function wire() {
   if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');
   if ($('claude-send-release')) $('claude-send-release').onclick = () => releaseClaudeSend();
   if ($('claude-journal-export')) $('claude-journal-export').onclick = () => exportClearClaudeJournal();
-  $('claude-wait').onclick = () => { status('Waiting only — draft retained; nothing queued or sent','info'); pollClaudeManager(); };
   if ($('opencode-model')) $('opencode-model').onchange=()=>fillOpenCodeModels($('opencode-model'),$('opencode-variant'),state.ocManagerCatalog);
   if ($('opencode-model-apply')) $('opencode-model-apply').onclick=()=>controlOpenCodeManager('set_model');
   if ($('opencode-refresh')) $('opencode-refresh').onclick=()=>pollOpenCodeManager();

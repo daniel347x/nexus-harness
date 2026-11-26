@@ -486,7 +486,7 @@
     el('transcript').value='a'.repeat(300);el('transcript').scrollLeft=1000;
     check('even an unbroken draft wraps inside the narrow textarea, never setting its width',el('transcript').scrollWidth<=el('transcript').clientWidth+1&&el('transcript').scrollLeft===0);
     el('claude-manager-panel').hidden=false;el('claude-interrupt-now').hidden=false;
-    el('claude-fold').click();el('settings').open=true;el('cost-info').textContent='Cost totals for the current dictation and previous calls';
+    el('dictation-details').open=true;el('settings').open=true;el('prompt-settings').open=true;el('cost-info').textContent='Cost totals for the current dictation and previous calls';
     const controls=[...d.querySelectorAll('#editor-main button, #editor-main select')].filter(shown);
     const controlIssues=(root,selector='button, select, input, summary')=>{
       const missed=[];
@@ -547,8 +547,8 @@
           d.documentElement.scrollWidth<=frame.clientWidth+1&&!layoutOf(hidden).length);
         if(dictation){
           el('claude-manager-panel').hidden=false;el('claude-interrupt-now').hidden=false;
-          if(el('claude-fold').getAttribute('aria-expanded')!=='true')el('claude-fold').click();
-          el('settings').open=true;
+          el('dictation-details').open=true;
+          el('settings').open=true;el('prompt-settings').open=true;
         }
         if(tool)el('inspector-details').open=true;
         const issues=[...(dictation?controlIssues(el('editor-main')):[]),...(tool?controlIssues(el('tool-inspector')):[])];

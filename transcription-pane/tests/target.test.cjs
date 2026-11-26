@@ -89,7 +89,6 @@ test('explicit validated native target has full server identity, ACK, versioned 
   assert.match(f.el('target-pill').textContent,/Claude.*Native history.*read-only/);
   assert.doesNotMatch(f.el('target-pill').textContent,/11111111/);
   assert.match(f.el('target-pill').title,/11111111[\s\S]*windows-history/);
-  assert.match(f.el('cache-info').textContent,/—/);
 });
 test('target channel presence is explicit, schema bounded, duplicate actions rejected and absent editor never applies a target', async () => {
   const f = targets();
@@ -158,7 +157,7 @@ test('reload revalidates saved opaque target and discards saved binding; stale s
     assert.match(f.el('target-pill').textContent,stale ? /blocked.*expired/ : /read-only/);
   }
 });
-test('CodeNomad heartbeat/context read completing inside Claude mode cannot update native target or cache', async () => {
+test('CodeNomad heartbeat/context read completing inside Claude mode cannot update the native target or its context', async () => {
   const f = targets(); await f.api.handleTargetMessage({data:f.message()});
   const before = JSON.stringify(f.api.state.claudeTarget), revision = f.api.state.targetRevision;
   f.ctx.fetch = async url => {assert.equal(url,'/api/active-session'); return {json:async()=>({sessionId:'ses_other',title:'other',model:{id:'changed'}})};};
@@ -166,14 +165,14 @@ test('CodeNomad heartbeat/context read completing inside Claude mode cannot upda
   assert.equal(f.api.state.watcher,null); // Claude polling is independent of OpenCode services.
   await f.api.resolveTarget(); // explicit native refresh is now a U3 context operation, not a watcher effect
   assert.equal(JSON.stringify(f.api.state.claudeTarget),before); assert.equal(f.api.state.targetRevision,revision);
-  assert.equal(f.api.state.target,null); assert.equal(f.api.state.ctx,null); assert.match(f.el('cache-info').textContent,/—/);
+  assert.equal(f.api.state.target,null); assert.equal(f.api.state.ctx,null);
   let finish;
   f.api.setBackend('opencode');
   f.api.state.target = {id:'ses_context'};
   f.ctx.buildContext = () => new Promise(resolve=>{finish=resolve;});
   const context = f.api.refreshContext(); f.api.setBackend('claude');
   finish({sid:'ses_context',text:'old',bytes:3,turns:1,users:1,at:new Date()}); await context;
-  assert.equal(f.api.state.ctx,null); assert.match(f.el('cache-info').textContent,/—/);
+  assert.equal(f.api.state.ctx,null);
 });
 test('unselected native required-context Refine and unqualified Send have no provider/OpenCode traffic or recovery side effects', async () => {
   const f = targets(); f.api.state.backend = 'claude'; f.box.value = 'full retained';

@@ -99,12 +99,24 @@
   <div class="pane-title">Dictation</div>
   <!-- The Running strip (running-strip.js, Claude mode, desktop only): one small line per running full program, quick program,
        quick worker, fork worker and forklift, from the Programs pane's own data (opcSidebar.running); Managers are never listed.
-       ▾/▸ folds it to its header line (remembered); hover a line for its Programs entry, click it to open its conversation. -->
+       ▾/▸ folds it to its header line (remembered); hover a line for its Programs entry, click it to open its conversation.
+       It sits in a section of its own (#running-pane) whose height the bar under it sets (#running-divider; app.js columnDivider,
+       remembered in this browser): the list scrolls inside it, and a refresh that empties and refills it never moves what is below.
+       Folded, the section is its header line and the bar goes. -->
+  <div id="running-pane" class="running-pane">
   <section id="running-strip" class="running-strip" aria-label="Running: programs, quick jobs and forks" hidden>
     <div class="rs-head"><button type="button" class="rs-toggle" aria-expanded="true" aria-controls="running-strip-list">▾ Running</button><span class="rs-summary dim" role="status"></span></div>
     <div id="running-strip-list" class="rs-list"></div>
     <div class="rs-card" role="tooltip" hidden></div>
   </section>
+  </div>
+  <div id="running-divider" class="row-divider" role="separator" tabindex="0" aria-label="Resize the Running list above the dictation" aria-orientation="horizontal" aria-controls="running-pane"></div>
+  <!-- The details over the box (app.js paintDetailsSummary): closed by default (remembered in this browser), two lines kept live:
+       the selected Manager's model and thinking and whether they are applied (its status line inside, word for word; a green edge
+       when applied, amber while pending or unverified), then the conversation Send goes to. Open, the surface and target, the
+       Manager's model and thinking with Apply (and Re-check settings), and the context line. -->
+  <details id="dictation-details" class="dictation-details">
+    <summary title="Show or hide the surface, target, Manager model and thinking, and the context line"><span id="dictation-details-model">model · thinking</span><span id="dictation-details-target">Send →</span></summary>
   <section id="target-row" class="row">
     <label for="backend-select">surface</label>
     <select id="backend-select" aria-label="Conversation surface"><option value="opencode">OpenCode / CodeNomad (legacy)</option><option value="claude">Managers · Claude / OpenCode</option></select>
@@ -112,32 +124,15 @@
     <span id="target-pill" class="pill pill-none">no session</span>
     <select id="target-select" title="Which session Send and Refine use"></select>
   </section>
-  <div id="backend-status" class="small dim fold" role="status">OpenCode / CodeNomad</div>
-  <button id="claude-reselect" class="mini" hidden>Reselect current Manager</button>
-  <div id="native-context-choice" class="small fold" hidden>
-    <label><input id="native-no-context" type="checkbox"> Refine without conversation context</label>
-    <span class="dim">Explicit choice only. A failed required context read blocks Refine and keeps the full original. Refine uses your independent provider, not native subscription inference.</span>
-  </div>
   <section id="claude-manager-panel" class="small" aria-label="Native Manager controls" hidden>
     <div id="claude-effective" role="status">Model unknown · thinking unknown · pending</div>
-    <div id="claude-manager-observation" class="fold" role="status"></div>
-    <div id="claude-incidents" class="incidents" role="status" hidden></div>
-    <div id="claude-way-out" class="row" role="status" hidden><span id="claude-way-out-text"></span>
-      <button id="claude-journal-export" class="mini" title="Download the unreadable Send/control journal (originals included), keep a copy here when there is room, record the disposition, then clear it so Send opens. Nothing is resent." hidden>Export &amp; clear journal</button></div>
     <div class="row claude-choices">
       <label>Manager model <select id="claude-model"><option value="claude-haiku-5-5">Haiku 5.5</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-fable-5-2">Fable 5.2</option></select></label>
       <button id="claude-model-apply" class="mini">Apply model</button>
       <label>thinking <select id="claude-effort"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
       <button id="claude-effort-apply" class="mini">Apply thinking</button>
-    </div>
-    <div class="row fold">
-      <button id="claude-state-refresh" class="mini">Refresh state / receipts</button>
       <button id="claude-settings-recheck" class="mini" title="Ask Claude Code for the applied model and thinking now. A matching readback clears a stale settings hold; nothing is changed or sent.">Re-check settings</button>
-      <button id="claude-wait" class="mini">Wait (keep draft)</button>
     </div>
-    <div class="dim fold">Next turns only · model changes may invalidate cache · no global defaults changed. Max native inference; Refine keeps its independent API billing. Context is the last completed model call’s input. Inspector, subagent and context notices do not revoke Send.</div>
-    <div id="claude-send-receipt" class="fold" role="status">No pane Send receipt</div>
-    <div id="claude-control-receipt" class="fold" role="status">No pane control receipt</div>
   </section>
 
   <section id="opencode-manager-panel" class="small" aria-label="OpenCode Manager controls" hidden>
@@ -148,9 +143,8 @@
       <div class="oc-model-picker"><label for="opencode-model">Manager model</label><select id="opencode-model"></select></div>
       <label>thinking <select id="opencode-variant"><option value="">Default</option></select></label>
       <button id="opencode-model-apply" class="mini">Apply model / thinking</button>
-      <button id="opencode-refresh" class="mini">Refresh state / receipts</button>
+      <button id="opencode-refresh" class="mini">Refresh state</button>
     </div>
-    <pre id="opencode-receipts" class="fold" role="status"></pre>
   </section>
 
   <section id="ctx-row" class="row small">
@@ -158,14 +152,14 @@
     <span id="ctx-info" class="dim">—</span>
     <button id="ctx-refresh" class="mini" title="Re-read the context now">↻</button>
     <button id="ctx-view" class="mini" title="Show exactly what Refine will send as context">view</button>
-    <span class="spacer"></span>
-    <button id="claude-fold" class="mini" aria-expanded="false" aria-controls="claude-manager-panel" title="Show or hide the session details: receipts, status, refresh/wait, Re-check settings, Refine-without-context, New Manager">▸ details</button>
   </section>
-
-  <section class="row small fold">
-    <span class="label">cache</span>
-    <span id="cache-info" class="dim">—</span>
-  </section>
+  </details>
+  <!-- Outside the details, each shown by itself only while it applies: reselecting the Manager, its open incidents, and the
+       way out of a Send or journal that is stuck. -->
+  <button id="claude-reselect" class="mini" hidden>Reselect current Manager</button>
+  <div id="claude-incidents" class="incidents" role="status" hidden></div>
+  <div id="claude-way-out" class="row small" role="status" hidden><span id="claude-way-out-text"></span>
+    <button id="claude-journal-export" class="mini" title="Download the unreadable Send/control journal (originals included), keep a copy here when there is room, record the disposition, then clear it so Send opens. Nothing is resent." hidden>Export &amp; clear journal</button></div>
 
   <main id="work-area">
   <section id="dictation-area" aria-label="Dictation">
@@ -260,34 +254,32 @@
       <label>budget <input id="ctx-kb" type="number" min="5" max="400" step="5"> KB</label>
       <span class="dim">(your messages and the assistant's replies; tool calls never included. The budget applies to Budgeted history.)</span>
     </div>
+    <!-- The explicit no-context choice, Managers only (app.js renderTarget shows it). -->
+    <div id="native-context-choice" class="row small" hidden>
+      <label title="Explicit choice only. A failed required context read blocks Refine and keeps the full original. Refine uses your independent provider, not native subscription inference."><input id="native-no-context" type="checkbox"> Refine without conversation context</label>
+    </div>
     <div class="row small">
       <label>Refine output cap <input id="output-tokens" type="number" min="1024" step="1"> tokens</label>
       <button id="output-reset" class="mini">Use model default</button>
       <span id="output-note" class="dim"></span>
     </div>
 
-    <h4>📜 Prompt</h4>
-    <div class="row small">
-      <select id="part-select"></select>
-      <button id="part-save" class="mini">Save</button>
-      <button id="part-restore" class="mini">Restore default</button>
-      <span id="part-note" class="dim"></span>
-    </div>
-    <textarea id="part-text" class="code" rows="12"></textarea>
-    <!-- 🔊 Read Aloud settings beside its prompt parts (read-aloud.js settingsPanel; read only when opened). -->
+    <!-- 📜 Prompt: Refine's and Read Aloud's prompt parts, a section of its own inside Refine settings, closed by default. -->
+    <details id="prompt-settings" class="settings-section">
+      <summary>📜 Prompt</summary>
+      <div class="row small">
+        <select id="part-select"></select>
+        <button id="part-save" class="mini">Save</button>
+        <button id="part-restore" class="mini">Restore default</button>
+        <span id="part-note" class="dim"></span>
+      </div>
+      <textarea id="part-text" class="code" rows="12"></textarea>
+    </details>
+    <!-- 🔊 Read Aloud settings, its own closed section beside the prompt (read-aloud.js settingsPanel; read only when opened). -->
     <div id="read-aloud-settings" data-read-aloud-settings></div>
 
     <!-- The deprecated 📖 Dictionary (protected-terms) section is gone: Dan's ruling, 2026-11-01.
-         An old saved refine_dictionary value stays inert; imports quietly ignore it. -->
-
-    <h4>⇪ Import settings from the TypingMind widget</h4>
-    <div class="small dim">In TypingMind, open DevTools (F12) → Console, paste this, press Enter. It copies your Refine settings (keys included) to the clipboard and answers "Copied N Refine settings: …". Then paste below straight away, before you copy anything else.</div>
-    <div class="row small">
-      <code id="export-snippet" class="snippet"></code>
-      <button id="export-copy" class="mini">copy</button>
-    </div>
-    <textarea id="import-text" class="code" rows="3" placeholder='{"refine_provider":"anthropic", ...}'></textarea>
-    <div class="row small"><button id="import-btn" class="mini">Import</button><span id="import-note" class="dim"></span></div>
+         An old saved refine_dictionary value stays inert. -->
   </details>
 
   <dialog id="ctx-dialog" aria-labelledby="ctx-title">

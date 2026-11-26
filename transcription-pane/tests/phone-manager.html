@@ -1169,13 +1169,11 @@
     targetChip.click();await until(()=>!api.state.pollBusy);
     check('a tap on the target chip goes to Chat, where it hides again',api.state.view==='chat'&&!el('chat-view').hidden&&targetChip.hidden);
 
-    // One pasted PC export, carrying the deprecated dictionary and overrides; no PC draft touched.
-    phoneFixture.store.set('pane_draft','PC draft');phoneFixture.store.set('refine_total_cost','PC cost');
-    el('import').value=JSON.stringify({refine_provider:'openrouter',refine_openrouter_api_key:'offline-not-a-key',refine_openrouter_model:'fixture/model',refine_think_level:'medium',
-      refine_dictionary:JSON.stringify(['buildContext','[ap:ABC123]']),refine_system_prompt:'Imported system',refine_context_preamble:'broken context override',
-      refine_total_cost:'999',pane_draft:'WRONG'});el('import').dispatchEvent(new w.Event('change'));
-    check('one-paste import persists browser key/model, quietly ignores the deprecated dictionary, leaves the PC draft',phoneFixture.store.get('refine_openrouter_api_key')==='offline-not-a-key'&&
-      phoneFixture.store.get('refine_openrouter_model')==='fixture/model'&&!phoneFixture.store.has('refine_dictionary')&&phoneFixture.store.get('pane_draft')==='PC draft');
+    // This browser's saved Refine settings (the phone has no settings import): key, model, overrides, and an old saved
+    // deprecated dictionary that must stay inert.
+    for(const [k,v] of Object.entries({refine_provider:'openrouter',refine_openrouter_api_key:'offline-not-a-key',refine_openrouter_model:'fixture/model',refine_think_level:'medium',
+      refine_dictionary:JSON.stringify(['buildContext','[ap:ABC123]']),refine_system_prompt:'Imported system',refine_context_preamble:'broken context override'}))phoneFixture.store.set(k,v);
+    check('the phone has no settings import field',!el('import')&&!d.getElementById('m-import'));
     check('phone Refine thinking offers low through max, the API names',[...el('thinking').options].map(o=>o.value).join()==='low,medium,high,xhigh,max');
     edit('  alpha bravo charlie one two three buildContext  \n');
     await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
@@ -1190,9 +1188,8 @@
       phoneFixture.coreOptions.cacheKey==='claude:'+A.executionId);
     check('phone Refine reads the WHOLE selected-Manager conversation by default and retains full original',phoneFixture.contexts.at(-1).historyMode==='whole'&&!Object.hasOwn(phoneFixture.contexts.at(-1),'budgetBytes')&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&
       el('original').value==='  alpha bravo charlie one two three buildContext  \n'&&phoneFixture.store.get('pane_m_v1:original')===el('original').value);
-    // The shared setting selects the established 50 KiB read, and one phone import carries it.
-    el('import').value=JSON.stringify({refine_history_mode:'budgeted'});el('import').dispatchEvent(new w.Event('change'));
-    check('phone Import settings honours the shared refine_history_mode',phoneFixture.store.get('refine_history_mode')==='budgeted');
+    // The shared setting selects the established 50 KiB read.
+    phoneFixture.store.set('refine_history_mode','budgeted');
     check('whole-box Refine leaves only the caret at the end, no selection or Refine ring',box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&!box.classList.contains('m-refined'));
     // A Refine completed at xhigh or max says so in red beneath its line (max costs real money on Dan's key); high and below say nothing.
     check('a Refine at medium thinking adds no reminder',el('status').textContent.startsWith('Refined.')&&!el('status').querySelector('.m-think-warn'));

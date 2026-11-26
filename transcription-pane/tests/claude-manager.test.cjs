@@ -212,7 +212,7 @@ test('long Unicode/multiline full original and exact submission are journaled be
     assert.equal(stored.messageUuid,body.messageUuid);assert.equal(f.api.readOriginals()[0].text,full);
   };
   await f.api.send();assert.equal(posts(f).length,1);assert.equal(posts(f)[0].body.original,full);assert.equal(posts(f)[0].body.submitted,full.trim());
-  assert.equal(f.box.value,full);assert.match(f.el('claude-send-receipt').textContent,/accepted yes.*acknowledged no/);
+  assert.equal(f.box.value,full);assert.equal(f.api.state.claudeSend.receipt?.durable,true);assert.equal(f.api.state.claudeSend.acknowledged,false);
   ack(f);await f.api.pollClaudeManager();assert.equal(f.box.value,'');assert.equal(f.storage.get(f.api.K.lastSent),full.trim());
   assert.equal(f.api.readOriginals()[0].text,full);assert.equal(posts(f).length,1);
 });
@@ -240,7 +240,7 @@ test('round 5: an uncertain Send status line gives way to the receipt that confi
 test('receipt null after lost response remains uncertain, never becomes permission to resend',async()=>{
   const f=setup();f.box.value='keep';f.server.losePost=true;await f.api.send();f.server.receipts.clear();
   for(let i=0;i<3;i++)await f.api.send();assert.equal(posts(f).length,1);assert.equal(f.box.value,'keep');
-  assert.match(f.el('claude-send-receipt').textContent,/uncertain yes/);
+  const kept=f.api.state.claudeSend;assert.ok(kept.uncertain||kept.receipt?.uncertain||kept.receipt?.status==='uncertain');
 });
 for(const race of ['edit','edit-away-back','target-away-back','backend','generation','page'])test('ACK preserves draft on '+race+' race',async()=>{
   const f=setup();f.box.value='original';await f.api.send();
@@ -280,12 +280,12 @@ test('busy Manager: Send is one host steer, queued then delivered at its next to
   assert.match(f.el('status').textContent,/Queued for the busy Manager: it lands at its next tool step/);
   f.server.receipts.get(op.messageUuid).queued=true;await f.api.pollClaudeManager();
   assert.equal(f.box.value,'');assert.match(f.el('status').textContent,/Queued for the Manager: it lands at its next tool step/);
-  assert.match(f.el('claude-send-receipt').textContent,/^Steer .* queued yes · delivered no/);
+  assert.equal(f.api.state.claudeSend.steer,true);assert.equal(f.api.state.claudeSend.receipt?.queued,true);assert.equal(f.api.state.claudeSend.acknowledged,false);
   f.box.value='second thought';await f.api.send();assert.equal(posts(f).length,1);   // one steer in flight at a time
   assert.match(f.el('status').textContent,/previous message is queued for the Manager, not delivered yet/);assert.equal(f.box.value,'second thought');
   Object.assign(f.server.receipts.get(op.messageUuid),{acknowledged:true,delivered:true,status:'delivered'});await f.api.pollClaudeManager();
   assert.match(f.el('status').textContent,/Delivered to the busy Manager at its next tool step/);
-  assert.match(f.el('claude-send-receipt').textContent,/queued yes · delivered yes/);
+  assert.equal(f.api.state.claudeSend.receipt?.queued,true);assert.equal(f.api.state.claudeSend.acknowledged,true);
   Object.assign(f.server.live,{pending_message_uuids:[],native_session_state:'idle'});f.server.receipts.get(op.messageUuid).completed=true;await f.api.pollClaudeManager();
   await f.api.send();assert.equal(posts(f).length,2);assert.equal('steer' in posts(f)[1].body,false);   // idle: an ordinary Send
 });
@@ -301,8 +301,6 @@ test('a queued steer an interrupt cancelled is settled: the next Send goes, noth
 test('audit #3: a scheduled recovery no longer refuses Send: busy, it goes as one steer and the host decides; Interrupt stays a separate control',async()=>{
   const f=setup();f.box.value='waiting draft';f.server.live.pending_message_uuids=['busy'];f.server.live.native_retry_active=true;f.server.live.pending_recovery='rec-1';
   assert.equal(f.api.claudeSteerBlock(f.server.live),'');
-  assert.match(f.api.claudeRecoveryNote(f.server.live),/your Send replaces its “continue”/);
-  assert.doesNotMatch(f.api.claudeRecoveryNote(f.server.live),/crash recovery is pending/);
   await f.api.send();assert.equal(posts(f).length,1);assert.equal(posts(f)[0].body.steer,true);
   await f.api.controlClaude('set_model','claude-opus-5-5');assert.equal(controlPosts(f).length,0);   // still busy with its own turn
   await f.api.controlClaude('interrupt');assert.equal(controlPosts(f).length,1);assert.equal(controlPosts(f)[0].body.operation,'interrupt');
@@ -325,7 +323,7 @@ test('U53 target/draft revision movement after preflight journals not-sent, pres
     reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
     assert.equal(reload.box.value,current);assert.equal(reload.api.pendingConversationSend(),null);assert.equal(reload.el('send-btn').disabled,false);
     assert.equal(reload.server.calls.filter(c=>c.url.includes('/receipt?')).length,0,'a proven non-send needs no host receipt');
-    assert.match(reload.el('claude-send-receipt').textContent,/not sent: target\/draft changed/);
+    assert.equal(reload.api.state.claudeSend.notSent,true);assert.equal(reload.api.state.claudeSend.refused,true);assert.match(reload.api.state.claudeSend.error,/target\/draft changed/);
     await reload.api.send();assert.equal(posts(reload).length,1,'a later deliberate Send is free to use a new ID');
     assert.notEqual(posts(reload)[0].body.messageUuid,op.messageUuid);assert.equal(posts(reload)[0].body.original,current);
   }
@@ -360,7 +358,7 @@ test('native applied readback and caller control UUID survive lost response; no 
   assert.equal(JSON.parse(f.storage.get(f.api.K.claudeControl+':'+f.t.executionId+'/'+f.t.generation)).requestId,op.requestId);assert.equal(controlPosts(f).length,1);
   await f.api.controlClaude('apply_effort','high');assert.equal(controlPosts(f).length,1);
   const r=f.server.controls.get(op.requestId);Object.assign(r,{state:'applied',applied:true,effective:{model:'claude-sonnet-5-5',effort:'high'}});
-  await f.api.pollClaudeManager();assert.equal(op.settled,true);assert.match(f.el('claude-control-receipt').textContent,/applied verified/);
+  await f.api.pollClaudeManager();assert.equal(op.settled,true);assert.equal(f.api.state.claudeControl.receipt?.applied,true);
   assert.equal(f.storage.get('refine_think_level'),'medium');assert.equal(f.box.value,'draft');
 });
 test('workers/history cannot send or control even from direct functions; native identifier never reaches OpenCode',async()=>{
@@ -384,7 +382,7 @@ test('setter acknowledgement alone and uncertain control never enable another se
 test('interrupt reply and task settlement remain separate, later settlement updates without repeating interrupt',async()=>{
   const f=setup();f.server.live.pending_message_uuids=['busy'];await f.api.controlClaude('interrupt');
   const op=f.api.state.claudeControl,r=f.server.controls.get(op.requestId);Object.assign(r,{state:'replied',settlement:{settled:false}});
-  await f.api.pollClaudeManager();assert.equal(op.settled,true);assert.match(f.el('claude-control-receipt').textContent,/task settlement not proved/);
-  r.settlement.settled=true;await f.api.pollClaudeManager();assert.match(f.el('claude-control-receipt').textContent,/task settlement proved/);
+  await f.api.pollClaudeManager();assert.equal(op.settled,true);assert.notEqual(f.api.state.claudeControl.receipt?.settlement?.settled,true);
+  r.settlement.settled=true;await f.api.pollClaudeManager();assert.equal(f.api.state.claudeControl.receipt?.settlement?.settled,true);
   assert.equal(controlPosts(f).length,1);assert.equal(posts(f).length,0);
 });

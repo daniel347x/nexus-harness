@@ -15,10 +15,7 @@
  * The one provider/model table lives here: the catalogue each provider offers when no
  * `refine_‹p›_models_list` override is saved, and the shared default model (Opus 5.5 on
  * Anthropic — the audit's default, not the first catalogue entry — with the phone's
- * OpenRouter id `anthropic/claude-opus-5.5` now in that catalogue too). The one
- * import/export codec (`importCompatible`/`exportCompatible`, `isImportable`) accepts
- * the existing key names minus the deprecated `refine_dictionary`, which an old export
- * may still carry: it is quietly ignored, never a refusal.
+ * OpenRouter id `anthropic/claude-opus-5.5` now in that catalogue too).
  *
  * Storage is injected (Web Storage shape: getItem/setItem/removeItem). `surface` only
  * selects which existing no-context namespace is read ('m' the phone's own key, every
@@ -39,7 +36,7 @@
   });
   const DEFAULT_MODELS = Object.freeze({ anthropic: 'claude-opus-5-5', openrouter: 'anthropic/claude-opus-5.5', deepinfra: 'zai-org/GLM-5.2' });
 
-  // The persisted key names, unchanged from the TypingMind-widget-compatible set.
+  // The persisted key names.
   const KEYS = Object.freeze({
     provider: 'refine_provider',
     think: 'refine_think_level',
@@ -75,13 +72,6 @@
     Object.freeze(['xhigh', 'extra high']), Object.freeze(['max', 'max'])]);
   const WRITER_KEYS = Object.freeze({ model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' });
   const WRITER_DEFAULTS = Object.freeze({ model: 'claude-opus-5-5', thinking: 'medium' });
-
-  // The one import/export codec key set: the existing names minus the deprecated
-  // `refine_dictionary` (Dan's ruling 2026-11-01: the protected-terms list goes; an old
-  // export that still carries it is quietly ignored, not refused).
-  const IMPORTABLE_SOURCE = 'refine_(provider|think_level|history_mode|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))';
-  const IMPORTABLE = new RegExp('^' + IMPORTABLE_SOURCE + '$');
-  const isImportable = (key) => IMPORTABLE.test(String(key));
 
   const BUDGET_MIN_KB = 5, BUDGET_MAX_KB = 400, BUDGET_DEFAULT_KB = 50, OUTPUT_MIN_TOKENS = 1024;
 
@@ -269,40 +259,11 @@
     return notes.length ? 'invalid saved settings ignored: ' + notes.join(' · ') : '';
   }
 
-  // @beacon[
-  //   id=opc-pane@importCompatible,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=The one settings import/export codec every surface shares: exports every stored key the IMPORTABLE set matches; imports string values for those keys (a failed write is reported, the rest still land) and quietly ignores the deprecated refine_dictionary an old export carries — never a refusal, no confirmation, no rewriting of keys not in the pasted object.,
-  // ]
-  function importCompatible(storage, object) {
-    const result = { imported: 0, keys: [], ignored: [], stored: true };
-    for (const [key, value] of Object.entries(object || {})) {
-      if (!isImportable(key)) { if (key === 'refine_dictionary') result.ignored.push(key); continue; }
-      if (typeof value !== 'string') continue;
-      try { storage?.setItem?.(key, value); } catch (e) { result.stored = false; continue; }
-      result.imported++; result.keys.push(key);
-    }
-    return result;
-  }
-  function exportCompatible(storage) {
-    const out = {};
-    try {
-      const n = Number(storage?.length);
-      for (let i = 0; Number.isInteger(n) && i < n; i++) {
-        const key = storage.key(i);
-        if (isImportable(key)) out[key] = storage.getItem(key);
-      }
-    } catch (_) { /* unavailable storage exports nothing, never throws */ }
-    return out;
-  }
-
   globalThis.opcRefineResolver = Object.freeze({
     resolveRefineSettings, resolveWriterSettings, substitutionNote,
     catalogueFor, modelFor, thinkingFor, outputTokensFor, budgetFor,
-    readPart, savePart, restorePart, importCompatible, exportCompatible, isImportable,
+    readPart, savePart, restorePart,
     PROVIDERS, DEFAULT_MODELS, PARTS, KEYS,
     WRITER_MODEL_OPTIONS, WRITER_THINKING_OPTIONS, WRITER_KEYS, WRITER_DEFAULTS,
-    IMPORTABLE, IMPORTABLE_SOURCE,
   });
 })();

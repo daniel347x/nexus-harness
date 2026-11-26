@@ -1,8 +1,7 @@
 // The one Refine settings resolver (static/refine-settings.js): the same persisted
 // values must give the same effective provider, model, thinking, output cap, history
 // mode, budget, no-context and four prompt parts on every surface, an invalid supplied
-// value never refuses or clamps but runs with its shared default and says so, and the
-// one import/export codec quietly drops the deprecated refine_dictionary. Offline: the
+// value never refuses or clamps but runs with its shared default and says so. Offline: the
 // three real scripts in a Node VM, a localStorage stub (Web Storage shape), no page.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -152,42 +151,6 @@ test('unavailable storage resolves to the shared defaults and says so, never ref
   assert.deepEqual(plain(r.invalidFields), {}, 'nothing saved counts as invalid when storage cannot be read');
 });
 
-test('the one import/export codec round-trips settings; refine_dictionary is quietly ignored, never a refusal', () => {
-  const f = boot({ refine_provider: 'deepinfra', refine_deepinfra_model: 'zai-org/GLM-5.2',
-    refine_think_level: 'low', refine_final_fence: 'My fence.' });
-  f.store.setItem('refine_dictionary', '["LegacyTerm"]');
-  f.store.setItem('pane_draft', 'not exported');
-  const exported = f.api.exportCompatible(f.store);
-  assert.ok(!('refine_dictionary' in exported), 'the deprecated key is not exported');
-  assert.ok(!('pane_draft' in exported), 'pane_* keys are not Refine settings');
-  assert.deepEqual(plain(Object.keys(exported)).sort(), ['refine_deepinfra_model', 'refine_final_fence', 'refine_provider', 'refine_think_level']);
-
-  const fresh = boot();
-  const result = fresh.api.importCompatible(fresh.store, { ...exported, refine_dictionary: '["OldTerm"]', pane_draft: 'x', refine_system_prompt: 42 });
-  assert.equal(result.imported, 4, JSON.stringify(result));
-  assert.deepEqual(plain(result.ignored), ['refine_dictionary']);
-  const moved = fresh.api.resolveRefineSettings(fresh.store, 'm');
-  assert.equal(moved.provider, 'deepinfra');
-  assert.equal(moved.outputTokens, 8192, 'the output cap is origin-local, never imported');
-  assert.equal(moved.thinking, 'low');
-  assert.equal(moved.parts.finalfence, 'My fence.');
-  assert.deepEqual(comparable(fresh.api.resolveRefineSettings(fresh.store, 'note')), comparable(moved),
-    'an import lands identically for every surface');
-  assert.equal(fresh.store.getItem('refine_dictionary'), null, 'the deprecated key is never written');
-});
-
-test('isImportable is the one codec key set (no dictionary, keys and model lists included)', () => {
-  const f = boot();
-  for (const key of ['refine_provider', 'refine_think_level', 'refine_history_mode', 'refine_total_cost',
-    'refine_system_prompt', 'refine_context_preamble', 'refine_transcription_preamble', 'refine_final_fence',
-    'refine_read_aloud_system_prompt', 'refine_read_aloud_context_preamble', 'refine_read_aloud_message_preamble',
-    'refine_read_aloud_final_fence', 'refine_anthropic_api_key', 'refine_anthropic_model', 'refine_anthropic_models_list',
-    'refine_openrouter_model', 'refine_deepinfra_models_list'])
-    assert.equal(f.api.isImportable(key), true, key);
-  for (const key of ['refine_dictionary', 'pane_context_kb', 'pane_refine_output_tokens', 'pane_draft', 'refine_note_writer_model', ''])
-    assert.equal(f.api.isImportable(key), false, key);
-});
-
 test('readPart/savePart/restorePart keep overrides byte-exact and mark a broken one invalid', () => {
   const f = boot();
   const part = f.api.PARTS.find((p) => p.id === 'context');
@@ -218,7 +181,6 @@ test('resolveWriterSettings keeps the writer route separate: one table, defaults
   const r = bad.api.resolveWriterSettings(bad.store);
   assert.deepEqual([r.model, r.thinking], ['claude-opus-5-5', 'medium']);
   assert.ok(r.invalidFields.model && r.invalidFields.thinking);
-  assert.ok(!bad.api.isImportable('refine_note_writer_model'), 'writer keys never ride the Refine import codec');
 });
 
 test('the provider/model table is one explicit tested table: Opus 5.5 defaults, the phone OpenRouter id included', () => {

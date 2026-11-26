@@ -162,7 +162,7 @@ test('an old or invalid saved budget cannot block whole history; budgeted runs w
   assert.match(vm.runInContext('opcRefineResolver.budgetFor(settingsStorage).invalid', f.ctx), /5–400 KiB/);
 });
 
-test('the desktop selector defaults to whole, imports the shared key, and switches back in one click', () => {
+test('the desktop selector defaults to whole, reads an invalid saved value as whole, and switches back in one click', () => {
   const f = pane(); f.api.wireSettings();
   assert.equal(f.el('history-mode').value, 'whole');
   assert.equal(f.storage.get('refine_history_mode'), undefined);
@@ -173,10 +173,6 @@ test('the desktop selector defaults to whole, imports the shared key, and switch
 
   const g = pane({storage:new Map([['refine_history_mode','bogus']])}); g.api.wireSettings();
   assert.equal(g.el('history-mode').value, 'whole', 'an old/invalid value reads as the default');
-  g.el('import-text').value = JSON.stringify({refine_history_mode:'budgeted'});
-  g.el('import-btn').onclick();
-  assert.equal(g.storage.get('refine_history_mode'), 'budgeted', 'Import settings carries the shared key');
-  assert.equal(g.el('history-mode').value, 'budgeted');
 });
 
 // A settled-contract core double: it records what the adapter hands the core, then answers the call without a

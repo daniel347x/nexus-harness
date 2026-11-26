@@ -150,7 +150,11 @@ button.mini { padding: 1px 8px; font-size: 12px; }
 details { border-top: 1px solid var(--line); padding-top: 6px; }
 summary { cursor: pointer; color: var(--dim); font-size: 13px; }
 h4 { margin: 10px 0 4px; font-size: 13px; }
-.snippet { background: var(--panel); padding: 3px 6px; border-radius: 4px; font-size: 11px; max-width: 80%; overflow-x: auto; white-space: nowrap; }
+/* A section of its own inside ⚙ Refine settings (index.html #prompt-settings, 📜 Prompt): closed by default. */
+.settings-section { margin-top: 8px; }
+.settings-section > summary { font-weight: 600; }
+.settings-section > .row { margin-top: 4px; }
+.settings-section > textarea { margin-top: 4px; }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; width: 90vw; max-height: 85vh; }
 dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monospace; max-height: 72vh; overflow: auto; }
 /* Refine-context View (refine-view.js): Context | Full prompt; the chat history takes the room,
@@ -174,8 +178,8 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
 .rv-draft .rv-text { max-height: 18vh; }
 .rv-prompt .rv-text { max-height: none; overflow: visible; flex: none; }
 .rv-note { color: var(--dim); font-style: italic; }
-/* Native context choice stays readable at split-view widths; does not resize the held inspector. */
-#native-context-choice { padding: 4px 12px; overflow-wrap: anywhere; }
+/* The explicit no-context choice, in ⚙ Refine settings (Managers only): readable at split-view widths. */
+#native-context-choice { overflow-wrap: anywhere; }
 #native-context-choice label { display: inline-flex; align-items: center; gap: 5px; }
 #native-context-choice[hidden] { display: none; }
 
@@ -183,7 +187,7 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
    component at the same origin; hiding it never remounts editor or inspector. */
 #pane-layout, #pane-editor, #editor-main { display: contents; }
 #claude-viewer[hidden] { display: none; }
-#tool-divider, #tool-column, #main-divider, #claude-fold { display: none; }
+#tool-divider, #tool-column, #main-divider { display: none; }
 /* Claude mode: [transcription column | tool column] | conversation, with two draggable
    dividers (positions remembered in this browser). The tool column is always present. */
 body.claude-mode { --claude-small: 11.5px; }
@@ -239,11 +243,22 @@ body.claude-mode.hide-dictation.hide-tool #pane-layout, body.claude-mode.hide-si
 .account-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; min-width: 0; max-width: 100%; }
 .account-usage[hidden] { display: none; }
 body:has(#account-usage[hidden] #claude-account[data-busy="true"]) #usage-toggle::after { content: " · switching…"; color: var(--blue); }
-/* Fold: in Claude mode only the controls Dan uses stay visible (backend, session, the
-   model/thinking pill, Manager model/thinking/Apply, the context line); everything else
-   above the edit area sits behind "details", collapsed by default. */
-body.claude-mode #claude-fold { display: inline-block; }
-body.claude-mode.fold-closed .fold { display: none !important; }
+/* The details over the box (index.html #dictation-details; app.js paintDetailsSummary): closed, a disclosure arrow and two lines
+   in its own small type, the Manager's model and thinking with their applied state, then what Send goes to, each cut with an
+   ellipsis; a green edge when applied, amber while pending or unverified. Open, the surface and target, the Manager controls and
+   the context line sit under it. */
+#dictation-details { border-top: 0; padding-top: 0; min-width: 0; }
+#dictation-details > summary { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 5px; align-items: baseline; min-width: 0;
+  padding: 1px 0 1px 5px; border-left: 3px solid transparent; font-size: var(--claude-small, 12px); line-height: 1.35; list-style: none; }
+#dictation-details > summary::-webkit-details-marker { display: none; }
+#dictation-details > summary::before { content: '▸'; grid-column: 1; grid-row: 1; }
+#dictation-details[open] > summary::before { content: '▾'; }
+:is(#dictation-details-model, #dictation-details-target) { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+#dictation-details-model { grid-row: 1; }
+#dictation-details-target { grid-row: 2; }
+#dictation-details[data-state="applied"] > summary { border-left-color: var(--green); }
+#dictation-details:is([data-state="pending"], [data-state="unverified"]) > summary { border-left-color: var(--amber); }
+#dictation-details > section { margin-top: 4px; }
 body.claude-mode #target-row, body.claude-mode #ctx-row, body.claude-mode .claude-choices { font-size: var(--claude-small); gap: 6px; }
 body.claude-mode #target-row .label, body.claude-mode #ctx-row .label { font-size: var(--claude-small); min-width: 0; }
 body.claude-mode #target-row .pill { padding: 1px 8px; border-width: 1px; }

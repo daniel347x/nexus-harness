@@ -3413,18 +3413,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     paintThinking();
     $('no-context').checked=noContext();
   }
-  function importSettings() {
-    try {
-      const data=JSON.parse($('import').value);
-      if (!data || Array.isArray(data) || typeof data !== 'object') throw new Error('Paste a settings JSON object');
-      const result=opcRefineResolver.importCompatible(resolverStorage,data);  // one codec; the deprecated dictionary is quietly ignored
-      showSetup(); $('import').value='';
-      opcRefineCore.thinkingChanged();
-      notice('Imported '+result.imported+' Refine settings.'
-        +(result.ignored.length ? ' The deprecated protected-terms list is no longer used; it was ignored.' : '')
-        +(result.stored ? '' : ' Browser storage failed; some settings are only on this page.'),!result.stored,'setup-status');
-    } catch (e) { notice('Import not applied: '+e.message,true,'setup-status'); }
-  }
   // Beneath a completed Refine's line, at xhigh or max: the red reminder of that costly level; the next notice replaces it.
   function remindThinking(level) {
     // It goes the way of its line: under a quiet Refined/Send note, Status messages only (no toast); under an error, in its toast.
@@ -6432,7 +6420,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     opcRefineCore.watchThinkingWarning(paintThinking);
     $('thinking').addEventListener('change',()=>{saveSetting(opcRefineResolver.KEYS.think,$('thinking').value);opcRefineCore.thinkingChanged();});
     $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');for (const job of jobs.values()) job.controller.abort();});
-    $('import').addEventListener('change',importSettings);
     // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only;
     // the batch above is placed once the conversation is still (scrollMoved: any scroll, a moving finger, the wheel).
     const conversation=$('conversation'), intent=()=>{ state.scrollIntent=performance.now(); }, moved=()=>{ state.scrollMoved=performance.now(); };

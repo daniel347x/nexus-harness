@@ -241,7 +241,7 @@
     const heldInput = input.textContent, heldOrigin = el('inspector-origin').textContent;
     await targetAPI.handleTargetMessage(action(1));
     check('real pane target ACK applies full native identity independently of held inspector/draft/focus', acks.at(-1).applied && el('target-pill').textContent.includes('History target') && !el('target-pill').textContent.includes('11111111') && el('target-pill').title.includes('11111111-1111') && input.textContent===heldInput && el('inspector-origin').textContent===heldOrigin && box.value==='dictation\n\nkept' && d.activeElement===box);
-    check('history Refine enabled, Claude Send unavailable and cache never OpenCode tokens', el('send-btn').disabled && !el('refine-btn').disabled && el('backend-status').textContent.includes('Send unavailable until a live Manager is selected') && el('cache-info').textContent.startsWith('—'));
+    check('history Refine enabled, Claude Send unavailable and cache never OpenCode tokens', el('send-btn').disabled && !el('refine-btn').disabled && el('dictation-details-model').textContent === 'No live Manager selected' && !el('cache-info'));
     await targetAPI.send(); const validated = targetState.claudeTarget; targetState.claudeTarget = null; await targetAPI.refine(); targetState.claudeTarget = validated;
     check('real native Send/unselected Refine refuse before routing or changing draft', box.value==='dictation\n\nkept' && el('status').textContent.includes('unavailable'));
     el('backend-select').value='opencode'; el('backend-select').dispatchEvent(new w.Event('change',{bubbles:true}));

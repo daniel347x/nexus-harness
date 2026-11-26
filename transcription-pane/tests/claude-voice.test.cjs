@@ -42,7 +42,7 @@ test('native Refine uses reader exact main prose, freezes identity, verifies ful
   assert.equal(f.box.value,original.substring(0,10)+'refined selection'+original.substring(23));
   assert.equal(f.api.state.draftRevision,1); assert.equal(f.local.filter(u=>u.includes('/events?')).length,3);
   assert.equal(f.storage.get('pane_backend_v1'),undefined); assert.equal(f.storage.get('refine_provider'),'anthropic');
-  assert.match(f.el('status').textContent,/refined ✓/); assert.match(f.el('cache-info').textContent,/—/);
+  assert.match(f.el('status').textContent,/refined ✓/);
 });
 
 test('required native context HTTP/malformed/budget/identity/epoch/count/limit failures NEVER call provider or silently omit context',async()=>{
@@ -156,7 +156,7 @@ test('native missing/limit/incomplete/canceled provider output preserves origina
 test('native context view uses exact reader text and cannot reuse cached context after outage',async()=>{
   const f=native(); const ctx=await f.api.refreshContext(); assert.equal(f.api.state.ctx.text,ctx.text);
   f.setRead(()=>{throw new Error('outage');}); await f.api.refreshContext(); assert.equal(f.api.state.ctx,null);
-  assert.match(f.el('ctx-info').textContent,/Context blocked/); assert.match(f.el('cache-info').textContent,/—/);
+  assert.match(f.el('ctx-info').textContent,/Context blocked/);
 });
 
 test('native Refine status timer restores capability rather than old U2 unconditional disable',async()=>{

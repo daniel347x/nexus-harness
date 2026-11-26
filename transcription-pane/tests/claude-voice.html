@@ -61,7 +61,7 @@
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
     check('real pane/inspector initialize without errors',f.errors.length===0);
     check('visible Claude no-context checkbox defaults OFF with accessible label',!el('native-context-choice').hidden&&!el('native-no-context').checked&&el('native-no-context').labels.length===1);
-    check('history Refine enabled while Claude Send stays unavailable',!el('refine-btn').disabled&&el('send-btn').disabled&&/unavailable/.test(el('backend-status').textContent));
+    check('history Refine enabled while Claude Send stays unavailable',!el('refine-btn').disabled&&el('send-btn').disabled&&el('dictation-details-model').textContent==='No live Manager selected');
     box.value='  full before\n\nselected words\nafter  ';box.setSelectionRange(15,29);const full=box.value;
     await f.api.refine();
     check('selection replaced without losing surrounding untrimmed text',box.value===full.slice(0,15)+f.result+full.slice(29));
@@ -69,7 +69,7 @@
     check('independent provider receives exact prose and complete selection',contentText(f.providers[0].messages[0].content).includes(f.context)&&contentText(f.providers[0].messages[0].content).includes(full.slice(15,29)));
     await sleep(2050);
     check('native Refine stays available after the actual status-button timer',!el('refine-btn').disabled&&el('send-btn').disabled);
-    check('native metric absent, no borrowed OpenCode cache',el('cache-info').textContent.includes('—'));
+    check('no cache line at all, so no borrowed OpenCode cache',!el('cache-info'));
     el('ctx-view').click();await sleep(30);
     check('real context view displays exactly the reader text',el('ctx-pre').textContent===f.context);el('ctx-dialog').close();
     const rv=sel=>d.querySelector('#ctx-body '+sel),rvAll=sel=>[...d.querySelectorAll('#ctx-body '+sel)];
@@ -115,7 +115,7 @@
     check('real Alt+R wiring refines history context with inert provider',f.providers.length===before+1&&box.value===f.result);
     const beforeSend=f.providers.length;box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));await sleep(20);
     check('Ctrl+Enter Claude Send shortcut refuses explicitly with text retained, no inference, no transport',f.providers.length===beforeSend&&box.value===f.result&&/unavailable/.test(el('status').textContent));
-    check('narrow controls stay inside page and dictation readable',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('native-context-choice').getBoundingClientRect().right<=frame.clientWidth);
+    check('narrow controls stay inside page and dictation readable',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&(el('settings').open=true,el('native-context-choice').getBoundingClientRect().right<=frame.clientWidth)&&!(el('settings').open=false));
     check('held inspection remains independent and not opened by Refine',!el('tool-inspector').classList.contains('held'));
     check('no OpenCode/live/provider network was exercised; Claude Send stays unavailable',f.errors.length===0&&el('send-btn').disabled);
   }catch(e){rows.push({name:'fixture error: '+e.message,passed:false});}

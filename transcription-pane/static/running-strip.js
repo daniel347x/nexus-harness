@@ -1,7 +1,9 @@
 /* The Running strip: a small section at the very top of the desktop dictation pane (Claude mode), one text line per running
    full program, quick program, quick worker, fork worker and forklift (a fork that launched); Managers are never listed. Its data is the Programs
    pane's own: the sessions frame's opcSidebar.running, the same rows, reads and activity map that fill Running now. This
-   module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. */
+   module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. It sits in
+   a section of its own (index.html #running-pane, its height set by the bar under it), so emptying, refilling or hiding the
+   strip never moves the dictation box below; running-strip.css says how. */
 (() => {
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
@@ -23,13 +25,15 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. ▸/▾ folds it to its header line, remembered.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads the sessions frame's opcSidebar.running and repaints only on change, one small coloured line per running program or freestanding quick job, kept by key so a line under the pointer is never rebuilt. Hover shows that entry's Programs facts; a click reveals the Conversation pane and asks opcSidebar.openRunning to open the one active session or the Conductor. ▸/▾ folds it to its header line, remembered and marked on the toggle at mount, so its section (#running-pane, sized by the bar under it) takes its folded or open height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane)} = {}) {
     const box = doc.getElementById('running-strip'); if (!box) return null;
     const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
+    // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
+    toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
     let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null;
     const rows = new Map();
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };

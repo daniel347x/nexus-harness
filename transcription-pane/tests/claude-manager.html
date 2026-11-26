@@ -148,15 +148,38 @@
       personal.click();root.querySelector('[data-account-details]').open=false;draft('');el('usage-toggle').click();
     }
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
-     // Round 5: only Dan's listed controls stay visible; the rest sits behind "details", collapsed by default.
-     const shown=id=>el(id).getBoundingClientRect().width>0;
-     check('round 5: the always-visible controls show (Interrupt available in ⋯ under the box); receipts, status and Wait/Refresh are folded away by default',
-       ['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','ctx-info','ctx-refresh','ctx-view','claude-fold','send-btn','more-btn'].every(shown)&&
-       !el('claude-interrupt-now').hidden&&el('more-menu').contains(el('claude-interrupt-now'))&&!shown('claude-interrupt-now')&&
-       !['claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','claude-settings-recheck','backend-status','claude-manager-observation'].some(shown)&&
-       !el('claude-interrupt')&&getComputedStyle(el('claude-effective')).fontSize==='12.5px');
-     el('claude-fold').click();await sleep(20);
-     check('round 6: New Manager has left the details fold (it sits at the top of the conversation view); details open the receipts',!el('claude-new-manager')&&!el('claude-new-manager-row')&&shown('claude-send-receipt'));
+     // The details over the box: closed by default, two live lines (the applied model and thinking; what Send goes to); open, the controls.
+     const shown=id=>el(id).getBoundingClientRect().width>0,dd=el('dictation-details'),line=id=>el(id).getBoundingClientRect();
+     check('the details over the box start closed: two lines name the applied model and thinking (green edge) and what Send goes to; the controls fold inside, Send and ⋯ stay',
+       !dd.open&&el('dictation-details-model').textContent==='claude-haiku-5-5 · thinking medium · applied'&&dd.dataset.state==='applied'&&
+       getComputedStyle(dd.querySelector('summary')).borderLeftColor==='rgb(76, 217, 100)'&&
+       el('dictation-details-target').textContent==='Send → '+el('target-pill').textContent&&/Inert registered Manager/.test(el('dictation-details-target').textContent)&&
+       shown('dictation-details-model')&&shown('dictation-details-target')&&line('dictation-details-target').top>=line('dictation-details-model').bottom-1&&
+       !['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','claude-settings-recheck','ctx-info','ctx-refresh','ctx-view'].some(shown)&&
+       ['send-btn','more-btn'].every(shown)&&!el('claude-interrupt-now').hidden&&el('more-menu').contains(el('claude-interrupt-now'))&&!shown('claude-interrupt-now')&&
+       ['claude-fold','claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','backend-status','claude-manager-observation','cache-info'].every(id=>!el(id))&&!el('claude-interrupt'));
+     dd.querySelector('summary').click();await sleep(20);
+     check('open, the details show the surface, target, Manager model and thinking with Apply and Re-check settings, and the context line, remembered; New Manager is not there (it sits at the top of the conversation view)',
+       dd.open&&['backend-select','target-pill','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','claude-settings-recheck','ctx-info','ctx-refresh','ctx-view'].every(shown)&&
+       getComputedStyle(el('claude-effective')).fontSize==='12.5px'&&!el('claude-new-manager')&&!el('claude-new-manager-row')&&inert.store.get('pane_dictation_details_open_v1')==='true');
+     // The Running strip has a section of its own (Dan, Manager-Session-331): emptying, refilling or hiding it never moves the box.
+     {
+       const strip=el('running-strip'),list=el('running-strip-list'),toggle=strip.querySelector('.rs-toggle'),bar=el('running-divider'),top=()=>box.getBoundingClientRect().top;
+       const fill=n=>list.replaceChildren(...Array.from({length:n},(_,i)=>Object.assign(d.createElement('button'),{className:'rs-line',textContent:'running item '+i})));
+       const at=top(),section=el('running-pane').getBoundingClientRect().height;
+       strip.hidden=false;fill(3);const three=top();fill(40);const forty=top(),scrolls=list.scrollHeight>list.clientHeight+10;
+       fill(0);list.hidden=true;const empty=top();strip.hidden=true;const gone=top();list.hidden=false;
+       check('the Running section keeps its height: hidden, three lines, forty (scrolling inside it), empty, hidden again: the box never moves',
+         section>40&&[three,forty,empty,gone].every(y=>Math.abs(y-at)<0.5)&&scrolls&&shown('running-divider')&&bar.getAttribute('aria-valuenow')==='16');
+       bar.dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));await sleep(20);
+       check('its bar sets the section\'s height and remembers it',el('running-pane').getBoundingClientRect().height>section+5&&top()>at+5&&inert.store.get('pane_running_split_v1')==='18');
+       bar.dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true,cancelable:true}));await sleep(20);
+       strip.hidden=false;toggle.setAttribute('aria-expanded','false');list.hidden=true;const folded=top();strip.hidden=true;const foldedGone=top();
+       check('folded (an explicit choice) the section is its header line and the bar goes; hiding the strip then moves nothing either',
+         folded<at-20&&Math.abs(foldedGone-folded)<0.5&&!shown('running-divider'));
+       toggle.setAttribute('aria-expanded','true');list.replaceChildren();await sleep(20);
+       check('unfolded again, the section and the box are back where they were',Math.abs(top()-at)<0.5);
+     }
      check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      el('claude-model').value='claude-opus-5-5';el('claude-effort').value='high';api.renderClaudeManager();check('changing dropdowns cannot claim requested settings applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      inert.controlApplied=false;await api.pollClaudeManager();check('pending native control readback is plainly pending not applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · pending');inert.controlApplied=true;await api.pollClaudeManager();
@@ -171,15 +194,15 @@
     await until(()=>posts().length===1&&!api.state.sending);
     check('actual Ctrl+Enter posts exact entire Unicode multiline original and trimmed submission',posts()[0].body.original===original&&posts()[0].body.submitted===original.trim());
     check('browser journal and full recovery original exist BEFORE POST',inert.durability[0].saved?.messageUuid===posts()[0].body.messageUuid&&inert.durability[0].saved?.original===original&&inert.durability[0].originals[0]?.text===original);
-    check('accepted alone keeps unchanged dictation draft, and Send stays locked until its ACK',box.value===original&&!lastReceipt().acknowledged&&/accepted/i.test(el('claude-send-receipt').textContent)&&
+    check('accepted alone keeps unchanged dictation draft, and Send stays locked until its ACK',box.value===original&&!lastReceipt().acknowledged&&api.state.claudeSend.receipt?.durable===true&&!api.state.claudeSend.acknowledged&&
       el('send-btn').disabled);
     await ack();
     check('matching UUID/text acknowledgement clears only unchanged draft and opens Send again',box.value===''&&inert.store.get(api.K.draft)===''&&!el('send-btn').disabled);
     check('ACK retains exact full original and last-sent submission',api.readOriginals().some(e=>e.text===original)&&inert.store.get(api.K.lastSent)===original.trim());
     Object.assign(lastReceipt(),{started:true,status:'started'});await api.pollClaudeManager();
-    check('started is shown distinctly from accepted and acknowledged',/started yes/i.test(el('claude-send-receipt').textContent));
+    check('started is kept distinctly from accepted and acknowledged',api.state.claudeSend.receipt?.started===true&&!api.state.claudeSend.acknowledged);
     Object.assign(lastReceipt(),{completed:true,status:'completed'});await api.pollClaudeManager();
-    check('completed receipt is visible without fabricating task success',/completed yes.*not task acceptance/i.test(el('claude-send-receipt').textContent));
+    check('completed receipt is kept without fabricating task success',api.state.claudeSend.receipt?.completed===true);
     draft('exact ACK mismatch must preserve this');await api.sendClaude();const mismatchCount=posts().length;
     for(const [field,value] of [['message_uuid','99999999-9999-4999-8999-999999999999'],['submitted','substituted text'],['original','substituted original'],['generation',2]]){
       inert.receiptOverride={...lastReceipt(),acknowledged:true,[field]:value};await api.pollClaudeManager();
@@ -216,7 +239,7 @@
     check('page reload restores full draft and exact pending UUID without POST',box.value==='persist across actual page reload 😀'&&posts().length===postCount&&api.state.claudeSend?.messageUuid===reloadId);
     await ack();check('reloaded page never clears recovered draft on old-page ACK',box.value==='persist across actual page reload 😀');
     draft('lost POST response must reconcile same UUID');inert.losePost=true;await api.sendClaude();const lostId=posts().at(-1).body.messageUuid,lostCount=posts().length;
-    check('lost POST response preserves draft and uncertain visible receipt',box.value==='lost POST response must reconcile same UUID'&&api.state.claudeSend.uncertain&&/uncertain yes/i.test(el('claude-send-receipt').textContent));
+    check('lost POST response preserves draft and uncertain visible receipt',box.value==='lost POST response must reconcile same UUID'&&api.state.claudeSend.uncertain);
     await api.pollClaudeManager();await api.sendClaude();
     check('lost POST recovery queries same UUID, never duplicates Send',posts().length===lostCount&&inert.requests.some(r=>r.url.startsWith('/api/claude/receipt?')&&new URL(r.url,'http://inert').searchParams.get('messageUuid')===lostId));
     // Mid-turn steering (38485af): Send to a busy Manager is one host steer, queued then delivered
@@ -229,25 +252,22 @@
       box.value==='busy Manager steer 😀'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
     Object.assign(lastReceipt(),{queued:true,status:'queued'});await api.pollClaudeManager();
     check('queued steer clears the unchanged draft and reads queued, not delivered',
-      box.value===''&&/^Steer .* queued yes · delivered no/.test(el('claude-send-receipt').textContent));
+      box.value===''&&api.state.claudeSend.steer===true&&api.state.claudeSend.receipt?.queued===true&&!api.state.claudeSend.acknowledged);
     draft('second thought while queued');await api.sendClaude();
     check('one steer in flight: a second busy Send waits for delivery, draft kept, nothing posted',
       posts().length===steerPosts+1&&box.value==='second thought while queued'&&/previous message is queued for the Manager, not delivered yet/.test(el('status').textContent));
     await ack({delivered:true,status:'delivered'});
     check('the steer\'s exact echo confirms delivery and never clears the newer draft',
-      /queued yes · delivered yes/.test(el('claude-send-receipt').textContent)&&box.value==='second thought while queued'&&posts().length===steerPosts+1);
+      api.state.claudeSend.receipt?.queued===true&&api.state.claudeSend.acknowledged===true&&box.value==='second thought while queued'&&posts().length===steerPosts+1);
     // Audit #3: a scheduled recovery no longer refuses. Busy, the Send goes as one steer and the host decides
     // (it supersedes the recovery, or says it is sending right now); nothing reads "crash recovery is pending".
     draft('busy Manager gets this too');inert.pendingRecovery='rec-1';await api.pollClaudeManager();const recoveryPosts=posts().length;
     await api.sendClaude();
-    check('a scheduled recovery no longer refuses a busy Send: one steer posted, and the panel says Send replaces the recovery',
+    check('a scheduled recovery no longer refuses a busy Send: one steer posted',
       posts().length===recoveryPosts+1&&posts().at(-1).body.steer===true&&
-      !/crash recovery is pending/.test(el('status').textContent+el('claude-manager-observation').textContent)&&
-      /your Send replaces its “continue”/.test(el('claude-manager-observation').textContent));
+      !/crash recovery is pending/.test(el('status').textContent));
     await ack({delivered:true,status:'delivered'});
     draft('busy Manager keeps this draft');const busyPosts=posts().length;
-    el('claude-wait').click();await sleep(20);
-    check('explicit Wait preserves the draft and sends nothing, no hidden queue',posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
     const controlsBefore=controlPosts().length,providerBefore=JSON.stringify([...inert.store].filter(([k])=>k.startsWith('refine_')));box.focus();el('claude-interrupt-now').click();
     await until(()=>controlPosts().length===controlsBefore+1&&!api.state.claudeControlSending);
     check('Interrupt is a deliberate native control, never draft Send',controlPosts().at(-1).body.operation==='interrupt'&&posts().length===busyPosts&&box.value==='busy Manager keeps this draft');
@@ -259,7 +279,7 @@
     check('actual labeled Apply thinking gets native high readback',controlPosts().at(-1).body.effort==='high'&&/high/.test(el('claude-effective').textContent));
     check('all caller control UUIDs are persisted before native POST',inert.controlDurability.every(x=>x.saved?.requestId===x.body.requestId));
     check('native controls never mutate Refine provider/key/model/thinking settings',JSON.stringify([...inert.store].filter(([k])=>k.startsWith('refine_')))===providerBefore);
-    check('native applied control receipt is visibly distinct from Send',/applied/i.test(el('claude-control-receipt').textContent)&&d.activeElement===box);
+    check('native applied control receipt is kept distinct from Send',api.state.claudeControl?.receipt?.applied===true&&api.state.claudeControl!==api.state.claudeSend&&d.activeElement===box);
     inert.controlApplied=false;inert.loseControlPost=true;const pendingCount=controlPosts().length;await api.controlClaude('set_model','claude-opus-5-5');
     const pendingId=controlPosts().at(-1).body.requestId;await api.pollClaudeManager();await api.controlClaude('set_model','claude-opus-5-5');
     check('lost control reply is reconciled by exact requestId GET, not repeated native control',controlPosts().length===pendingCount+1&&inert.requests.some(r=>r.url.startsWith('/api/claude/control-receipt?')&&new URL(r.url,'http://inert').searchParams.get('requestId')===pendingId));
@@ -292,7 +312,7 @@
     // Batch B: a collected conversation sleeps, stays selectable, and Send reconnects it.
     await select(sleeping);
     check('collected Manager reads sleeping (reconnects on Send) and keeps Send enabled',
-      /sleeping \(reconnects on Send\)/.test(el('backend-status').textContent)&&!el('send-btn').disabled);
+      /^Send → .*sleeping \(reconnects on Send\)/.test(el('dictation-details-target').textContent)&&!el('send-btn').disabled);
     draft('reconnect this conversation 🙂');
     const beforeReconnect=posts().length;
     await api.sendClaude();

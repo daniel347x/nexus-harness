@@ -38,7 +38,7 @@ test('automatic row selection retries a transient validation failure neutrally, 
   assert.equal(f.api.state.claudeTarget.executionId,fresh.executionId);assert.equal(f.el('send-btn').disabled,false);assert.equal(acknowledgements.at(-1).applied,true);assert.equal(f.box.value,'new dictation');
   assert.ok(calls.every(url=>!url.includes('/send')&&!url.includes('/control')));
 });
-test('Dan: old pending Send and control remain visible/query-only but new Manager Send and Interrupt are independent',async()=>{
+test('Dan: old pending Send and control remain kept and query-only but new Manager Send and Interrupt are independent',async()=>{
   const f=pane(),extra=expose(f),old=target(),fresh=target(b,'N');f.api.state.backend='claude';f.api.state.claudeTarget=old;f.box.value='old original';const posts=[],queries=[];
   f.ctx.fetch=async(url,options)=>{const body=options?.body&&JSON.parse(options.body),t=body?.executionId===old.executionId||url.includes(encodeURIComponent(old.executionId))?old:f.api.state.claudeTarget;
     if(url.startsWith('/api/claude/state?'))return response({...t,liveState:{state:'ready',pending_message_uuids:[]}});
@@ -51,10 +51,10 @@ test('Dan: old pending Send and control remain visible/query-only but new Manage
   await f.api.send();await f.api.controlClaude('interrupt');await f.api.pollClaudeManager();
   assert.equal(posts.filter(p=>p.executionId===fresh.executionId&&p.messageUuid).length,1);assert.equal(posts.filter(p=>p.executionId===fresh.executionId&&p.operation==='interrupt').length,1);
   assert.equal(f.api.state.claudeSends.get(old.executionId+'/1'),oldSend);assert.equal(f.api.state.claudeControls.get(old.executionId+'/1'),oldControl);
-  assert.match(f.el('claude-send-receipt').textContent,/Old Manager.*query only; never resend/);assert.match(f.el('claude-control-receipt').textContent,/Old Manager.*query only; never repeat/);
+  assert.notEqual(f.api.state.claudeSend,oldSend);assert.notEqual(f.api.state.claudeControl,oldControl);// the new Manager's slots; the old ones stay query only
   assert.ok(queries.some(q=>q.includes(oldSend.messageUuid)));assert.equal(f.box.value,'new deliberate intent');
   const reload=pane({storage:f.storage});reload.api.state.backend='claude';reload.api.initializeClaudeJournal();reload.api.renderTarget();assert.equal(reload.api.state.claudeJournalError,null);assert.equal(reload.api.state.claudeSends.size,2);assert.equal(reload.api.state.claudeControls.size,2);
-  assert.equal(reload.el('send-btn').disabled,true);assert.equal(reload.el('claude-manager-panel').hidden,false); // receipts survive without a selected mutation target
+  assert.equal(reload.el('send-btn').disabled,true);assert.equal(reload.el('claude-manager-panel').hidden,true); // no live Manager, no Manager controls; both journals survive (claudeSends above)
 });
 test('Send ACK for 600K text stores receipt by reference and cannot expand into a second original',async()=>{
   const f=pane(),t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;f.box.value='x'.repeat(600000);let before=0;

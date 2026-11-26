@@ -42,7 +42,7 @@ test('no terminal-input code, controller-only routes, terminal polling or arm/co
 
 test('removed native markup and styles are gone from the real pane documents while retained markup stays', () => {
   for (const id of REMOVED_ELEMENT_IDS) assert.equal(indexHtml.includes(`id="${id}"`), false, id);
-  for (const kept of ['backend-select', 'backend-status', 'target-select', 'target-pill', 'native-context-choice',
+  for (const kept of ['backend-select', 'target-select', 'target-pill', 'native-context-choice',
     'native-no-context', 'transcript', 'refine-btn', 'send-btn', 'restore-btn', 'recovery-btn', 'tool-inspector'])
     assert.equal(indexHtml.includes(`id="${kept}"`), true, kept);
   assert.doesNotMatch(style, /#native-input|native-actions|#native-controls|#native-requested|#native-blocked|#native-delivery/);
@@ -57,7 +57,7 @@ test('Claude Send refuses explicitly with zero transport on a direct call, and t
   f.box.value = '  retained draft 😀  ';
   f.api.renderTarget();
   assert.equal(f.el('send-btn').disabled, true); // unqualified: no OpenCode fall-through possible
-  assert.match(f.el('backend-status').textContent, /unavailable/);
+  assert.equal(f.el('dictation-details-model').textContent, 'No live Manager selected'); // the details' closed line
   await f.api.send();
   assert.equal(f.requests.length, 0);
   assert.equal(f.box.value, '  retained draft 😀  ');

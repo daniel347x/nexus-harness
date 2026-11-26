@@ -48,7 +48,7 @@ function setup({provider}={}) {
 const posts=(f,url)=>f.server.calls.filter(c=>c.url===url);
 const leases=async f=>Promise.all(f.server.beacons.map(async b=>({url:b.url,type:b.blob.type,body:JSON.parse(await b.blob.text())})));
 
-test('settings unverified: the badge warns with the host disclosure and the observation says Send goes through',async()=>{
+test('settings unverified: the badge warns with the host disclosure and its title says Send goes through',async()=>{
   const f=setup();
   Object.assign(f.server.live,{settings_unverified:true,settings_unverified_disclosure:'get_settings readback timed out'});
   await f.api.pollClaudeManager();
@@ -56,7 +56,7 @@ test('settings unverified: the badge warns with the host disclosure and the obse
   assert.equal(badge.textContent,'claude-sonnet-5-5 · thinking high · ⚠ settings unverified');
   assert.equal(badge.dataset.state,'unverified');
   assert.match(badge.title,/get_settings readback timed out/);
-  assert.match(f.el('claude-manager-observation').textContent,/Settings unverified.*Send goes through/);
+  assert.match(badge.title,/Settings unverified.*Send still goes through/);
   // Without a disclosure the title still says why, generically.
   delete f.server.live.settings_unverified_disclosure;await f.api.pollClaudeManager();
   assert.match(badge.title,/no usable readback/);assert.equal(badge.dataset.state,'unverified');
@@ -69,7 +69,7 @@ test('a positive settings mismatch is never shown as merely unverified',async()=
   const badge=f.el('claude-effective');
   assert.doesNotMatch(badge.textContent,/unverified/);assert.match(badge.textContent,/ · pending$/);
   assert.equal(badge.dataset.state,'pending');
-  assert.doesNotMatch(f.el('claude-manager-observation').textContent,/Send goes through, warned/);
+  assert.doesNotMatch(badge.title,/Send still goes through/);
   // Verified readback wins over a stale unverified flag.
   const g=setup();Object.assign(g.server.live,{settings_unverified:true,setting_control_state:'applied'});
   await g.api.pollClaudeManager();
@@ -93,7 +93,7 @@ test('open incidents render one row each with Resolve…, and Resolve posts exac
   }
   assert.match(box.children[0].children[0].textContent,/⚠ capacity error · .* · quota reached/);
   assert.match(box.children[1].children[0].textContent,/⚠ protocol attention · time unknown$/);
-  assert.match(f.el('claude-manager-observation').textContent,/2 open incident\(s\) for you/);
+  assert.equal(f.el('claude-incidents').hidden,false);
   const prompts=[];f.ctx.prompt=(message,initial)=>{prompts.push([message,initial]);return '  looked at it  ';};
   box.children[0].children.find(c=>c.tagName==='BUTTON').onclick();await settle();
   assert.equal(prompts.length,1);assert.match(prompts[0][0],/capacity error/);

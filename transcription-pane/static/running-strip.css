@@ -1,14 +1,28 @@
 /* The Running strip (running-strip.js) at the very top of the desktop dictation pane, Claude mode only: a header line
    (▾ Running · N) and one small text line per running program, quick program, quick worker, fork worker or forklift. */
-.running-strip { flex: none; display: flex; flex-direction: column; min-width: 0; font-size: 11.5px; line-height: 1.35; padding-bottom: 3px; border-bottom: 1px solid var(--line); }
+/* Its section of the pane (index.html #running-pane) has a height of its own, a percent of the dictation column that the bar
+   under it sets (#running-divider; app.js columnDivider writes --running-split on #editor-main, remembered): whether the strip
+   is empty, refilling or hidden, the box below never moves. The list scrolls inside the section, under the header. Folded (▸),
+   the section is its header line (kept even while the strip is hidden) and the bar goes. */
+.running-pane { flex: 0 0 var(--running-split, 16%); min-height: calc(1.35em + 4px); display: flex; flex-direction: column; min-width: 0;
+  overflow: hidden; font-size: 11.5px; line-height: 1.35; }
+.running-pane:has(.rs-toggle[aria-expanded="false"]) { flex: 0 0 auto; }
+.running-pane:has(.rs-toggle[aria-expanded="false"]) + #running-divider { display: none; }
+body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
+/* Stacked (narrow) layout: the column has no height of its own to take a percent of, so the section is a fixed size there. */
+@media (max-width: 800px) {
+  body.claude-mode .running-pane:not(:has(.rs-toggle[aria-expanded="false"])) { flex-basis: 9em; }
+  body.claude-mode #running-divider { display: none; }
+}
+.running-strip { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .running-strip[hidden], body:not(.claude-mode) .running-strip { display: none; }
-.rs-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rs-head { flex: none; display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .rs-toggle { flex: none; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
 .rs-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Ten or fifteen lines fit; more scroll inside the strip, never pushing the box further down. */
-.rs-list { display: flex; flex-direction: column; min-width: 0; max-height: calc(15 * 1.35em + 2px); overflow-y: auto; }
+/* However many lines there are, they scroll inside the section, never pushing the box further down. */
+.rs-list { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; }
 .rs-list[hidden] { display: none; }
-.rs-line { display: flex; align-items: baseline; gap: 6px; width: 100%; min-width: 0; margin: 0; padding: 0 2px 0 12px; border: 0; border-radius: 0;
+.rs-line { flex: none; display: flex; align-items: baseline; gap: 6px; width: 100%; min-width: 0; margin: 0; padding: 0 2px 0 12px; border: 0; border-radius: 0;
   background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
 .rs-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
