@@ -84,6 +84,19 @@ def test_any_real_reader_covering_the_account_needs_no_list_price(ledger):
     assert report(db, [reader, shadow])["gaps"] == []
 
 
+def test_real_go_meter_resolves_all_three_legacy_unknown_usage_findings(ledger):
+    db, _ = ledger
+    old = account(enabled=False)
+    real = account("opencode-go", "go", credentials=(
+        {"kind": "opencode", "integration": "opencode-go", "id": None},))
+    for model in ("deepseek-v4.1-flash", "qwen3.8-max", "qwen4-max"):
+        for billed in ("go", "cred_saved", None):
+            call(db, model=model, billed=billed, usd=None, known=0)
+    result = report(db, [old, real], aliases={("opencode-go", "cred_saved"): real.id})
+    assert result["gaps"] == [] and result["covered_calls"] == 9
+    assert subs.ADAPTERS[real.provider].capabilities(real, None)["model_families"] == ["opencode-go/"]
+
+
 @pytest.mark.parametrize("billed", ["main", "openrouter:main", "cred_pinned", "cred_follow"])
 def test_reader_binding_uses_labels_saved_references_and_existing_aliases(ledger, billed):
     db, _ = ledger

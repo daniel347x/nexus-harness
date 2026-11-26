@@ -153,6 +153,7 @@ import oc_usage_api  # the explicit API-key provider registry, credential select
 # adapter in oc_subscriptions.py; docs/subscription-providers.md lists every step.
 import oc_usage_kimi  # noqa: F401
 import oc_usage_zai  # noqa: F401
+import oc_usage_go  # noqa: F401
 import oc_usage_grok  # noqa: F401
 import oc_usage_openrouter  # noqa: F401
 import oc_usage_ollama  # noqa: F401
@@ -1990,9 +1991,10 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The raw, focused and normalized Claude views use one monthly-first observation batch. The monthly login warning is independent, and the detached worker retains its own stored renewal result. Other providers are unchanged.,
+#   comment=The raw focused and normalized Claude views use one monthly-first observation batch with an independent monthly login warning; registered API-key providers including OpenCode Go retain their account-specific readers and normalized snapshots.,
 # ]
 def main(argv: list[str] | None = None) -> int:
+    """Read native and registered provider accounts without changing the selected login."""
     import oc_subscriptions as subs
 
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -2006,7 +2008,7 @@ def main(argv: list[str] | None = None) -> int:
                          "with --account it selects the account kind")
     ap.add_argument("--account", metavar="P:LABEL",
                     help="read one account explicitly: a bare label means Claude; P:LABEL works for Claude, ChatGPT, "
-                         "Kimi, z.ai, Ollama Cloud, Open Design, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
+                          "Kimi, z.ai, OpenCode Go, Ollama Cloud, Open Design, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
                          "endpoint); --provider P --account LABEL is equivalent; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "

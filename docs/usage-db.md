@@ -90,6 +90,12 @@ bash scripts/oc.sh usage_db timers --uninstall   # stop and remove; data and bac
 | `usage-db-build` | every 15 minutes | `usage_db build --since 2h`: every new call from OpenCode, native Claude and the OpenAI tap |
 | `usage-db-backup` | daily at 04:30, caught up after a missed day | `usage_db backup` |
 
+Go's real meter is sampled as provider `opencode-go`, account `go`, with `5h`,
+`weekly` and `monthly` percent windows and Go's reported resets. `ledger:go` is
+disabled; its old rows remain history. Configured real Go coverage excludes
+those estimates from the allocator, and the Tokens pane joins the estimate to
+the same subscription rather than drawing a second account.
+
 All three are quiet on success; `journalctl --user -u usage-db-sample -u usage-db-build -u usage-db-backup`
 shows their runs. The meter readings exist only here, and old calls cannot be
 rebuilt once their sessions are trimmed, so the backup matters. `usage_db backup`

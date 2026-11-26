@@ -145,12 +145,24 @@ Claude's model-scoped windows retain `allowance_percent_of_weekly` and
 still measures that model's allowance. Banked reset targets use the matching
 normalized window ids, including `weekly:fable`.
 
+OpenCode Go uses `scripts/oc_usage_go.py` and the `opencode-go` adapter. Its saved
+inference key reads `GET https://opencode.ai/inference/go/v1/usage` with Bearer
+authentication: `usage.rolling`, `weekly` and `monthly` report whole percentages,
+status and ISO `resetsAt`. They become the ordinary `5h`, `weekly` and `monthly`
+windows, with one-point resolution and the provider's exact resets. Before first
+use, Go's rolling reset is five hours from now, not evidence that a window opened.
+The response does not report the plan, Extra Usage setting or cash balance.
+Configure `opencode-go:go` with the existing OpenCode credential reference and
+disable `ledger:go`; its old settings and samples remain history, not a second
+live meter. The five-minute sampler needs no change. Go's real windows replace
+the estimate even when the call ledger has missing allowances or prices.
+
 ### b · No usage endpoint: a `ledger` account, no code
 
 `scripts/oc_usage_ledger.py` estimates a plan's windows from the usage database: for each window it sums
 `api_proxy_usd` of this machine's calls on the named OpenCode providers and divides by the plan's allowance. Add one
-account to `~/.config/opencode-companion/subscriptions.json` (Dan's Go Plus, `ledger:go`, lists every model of Go's
-table; shortened here):
+account to `~/.config/opencode-companion/subscriptions.json` (this shortened historical
+Go example illustrates per-model allowances; current Go uses its real reader above):
 
 ```json
 {
@@ -200,11 +212,11 @@ retains only Flash's estimated $600 billing-month allowance because the real end
 Coding Plan counter. Its anchor follows the provider's reported subscription period start, not a guessed
 purchase clock. Its weekly estimate is removed; the separate $300 subscription wallet and recharge balance
 come from the real reader.
-Posture recognizes Ollama's monthly meter and the stored estimates for Go and Command Code as separate
-families (`go`, `cmdcode`). Open Design uses its real weekly meter: while an enabled `opendesign` reader
-account is configured, retained and historical Open Design ledger rows never feed a band. Removing that
-account restores the ledger source. Every other family's handling and the worst-window band formulas
-are unchanged. The normalized live usage snapshot keeps schema version 1 and both honestly labelled sources.
+Posture recognizes Go's real windows, Ollama's monthly meter and Command Code's estimate as separate
+families (`go`, `ollama`, `cmdcode`). While an enabled Go or Open Design reader is configured, that
+provider's retained ledger rows never feed an allocator band. Removing or disabling the real reader
+restores the ledger source. The worst-window formulas and allocator policy data are unchanged.
+The normalized live usage snapshot keeps schema version 1 and honestly labelled sources.
 
 ### c · A meter that can go stale: declare its wake
 

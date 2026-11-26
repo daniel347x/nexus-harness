@@ -71,8 +71,15 @@
       "credentials": [{"kind": "vela"}]
     },
     {
+      "provider": "opencode-go",
+      "label": "go",
+      "plan": "Go Plus",
+      "credentials": [{"kind": "opencode", "integration": "opencode-go", "id": null}]
+    },
+    {
       "provider": "ledger",
       "label": "go",
+      "enabled": false,
       "plan": "Go Plus",
       "credentials": [{"kind": "ledger"}],
       "settings": {

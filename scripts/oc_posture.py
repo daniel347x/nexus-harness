@@ -317,14 +317,14 @@ def login_line(used, hours_left, period, aim) -> tuple[float | None, bool]:
     return max(aim - used, 0.0) / hours_left, False
 
 
-def _opendesign_reader_configured() -> bool:
-    """The private registry alone selects the real meter; no OpenCode or provider read."""
+def _reader_configured(provider: str) -> bool:
+    """The private registry selects an enabled real meter; no OpenCode or provider read."""
     import oc_subscriptions as subs
     try:
         accounts, _ = subs._validate_file(subs.registry_path())
     except subs.RegistryError:
         return False
-    return any(account.provider == "opendesign" and account.enabled for account in accounts)
+    return any(account.provider == provider and account.enabled for account in accounts)
 
 
 def meter_point_scale(unit, limit_value) -> float:
@@ -332,9 +332,15 @@ def meter_point_scale(unit, limit_value) -> float:
     return 100.0 / limit_value if limit_value and str(unit or "percent") != "percent" else 1.0
 
 
+# @beacon[
+#   id=oc-posture@read_logins,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Read each family's current windows from quota samples with original source age; configured real Go and Open Design readers exclude their retained ledger estimates so one account never contributes two sources to the allocator band.,
+# ]
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
-    """Meter and estimated windows retain source age; configured Open Design uses only its real meter,
+    """Meter and estimated windows retain source age; configured Go and Open Design use their real meters,
     never retained or historical ledger rows. Read-only consumers need only the existing meter table."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
@@ -347,14 +353,14 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         # way `oc.sh usage_db pace` does, on pace_report's own connection.
         rows = quota.pace_report(str(db_path), aim=aim, now=now, until=until)
     logins, balances = [], []
-    opendesign_reader = _opendesign_reader_configured()
+    real_readers = {provider for provider in ("opendesign", "opencode-go") if _reader_configured(provider)}
     for row in rows:
         family = METER_FAMILIES.get(row["provider"])
         if row["provider"] == "ledger":
             sources = (row.get("provider_data") or {}).get("opencode_providers") or []
             mapped = {METER_FAMILIES[p] for p in sources if p in METER_FAMILIES}
             family = next(iter(mapped)) if len(mapped) == 1 else None
-            if family == "opendesign" and opendesign_reader:
+            if any(provider in real_readers for provider in sources):
                 continue
         if row.get("kind") == "balance":
             pace = (row.get("pace") or {}).get("burn_per_day") or {}

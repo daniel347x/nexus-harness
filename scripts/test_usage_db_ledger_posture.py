@@ -202,3 +202,36 @@ def test_configured_real_opendesign_meter_excludes_only_its_retained_and_histori
         restored = family(build(conn), "opendesign")
         assert any(login["provider"] == "ledger" for window in restored["windows"] for login in window["logins"])
     conn.close()
+
+
+@pytest.mark.parametrize("reader_enabled", [True, False])
+def test_real_go_meter_replaces_only_go_estimates_without_a_policy_change(tmp_path, monkeypatch, reader_enabled):
+    conn = store.connect(tmp_path / "usage.sqlite")
+    for label, provider, _ in POOLS:
+        quota.import_reading(conn, reading(label, provider), "fixture", sampled_at=NOW)
+    real = {"provider": "opencode-go", "account": {"label": "go"}, "status": "ok", "observed_at": NOW,
+            "source": "inference/go/v1/usage · OpenCode saved credential",
+            "windows": [{"id": window, "unit": "percent", "used": used, "limit": 100,
+                         "percent_used": used, "resets_at": reset}
+                        for window, used, reset in (("5h", 0, NOW + 5 * HOUR),
+                                                   ("weekly", 100, NOW + 100 * HOUR),
+                                                   ("monthly", 68, NOW + 600 * HOUR))]}
+    quota.import_reading(conn, real, "fixture", sampled_at=NOW)
+    registry = tmp_path / "subscriptions.json"
+    registry.write_text(json.dumps({"schemaVersion": 1, "accounts": [
+        {"provider": "opencode-go", "label": "go", "enabled": reader_enabled,
+         "credentials": [{"kind": "opencode", "integration": "opencode-go", "id": None}]},
+    ]}))
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(registry))
+    result = build(conn)
+    go = family(result, "go")
+    logins = [login for window in go["windows"] for login in window["logins"]]
+    assert {login["provider"] for login in logins} == ({"opencode-go"} if reader_enabled else {"ledger", "opencode-go"})
+    assert go["band"] == "wall" and go["decided_by"] == "weekly"
+    assert all(login["estimated"] for name in ("cmdcode", "opendesign")
+               for window in family(result, name)["windows"] for login in window["logins"])
+    if reader_enabled:
+        assert len(logins) == 3 and all(not login["estimated"] for login in logins)
+        # The old samples remain queryable; the allocator simply does not count them.
+        assert conn.execute("SELECT COUNT(*) FROM quota_readings WHERE provider='ledger' AND account='go'").fetchone()[0] == 3
+    conn.close()

@@ -28,7 +28,7 @@
       "required": ["provider", "label", "credentials"],
       "properties": {
         "provider": {
-          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "ledger"],
+          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "ledger"],
           "description": "A built-in adapter key; ledger is the usage-database estimate for a plan with no usage endpoint."
         },
         "label": {
@@ -168,6 +168,15 @@
           }
         },
         {
+          "if": {"properties": {"provider": {"const": "opencode-go"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {"items": {"$ref": "#/$defs/goCredential"}},
+              "settings": {"type": "object", "additionalProperties": false}
+            }
+          }
+        },
+        {
           "if": {"properties": {"provider": {"const": "ledger"}}, "required": ["provider"]},
           "then": {
             "properties": {
@@ -300,6 +309,12 @@
       "allOf": [
         {"$ref": "#/$defs/opencode"},
         {"properties": {"integration": {"const": "ollama-cloud"}}}
+      ]
+    },
+    "goCredential": {
+      "allOf": [
+        {"$ref": "#/$defs/opencode"},
+        {"properties": {"integration": {"const": "opencode-go"}}}
       ]
     },
     "openrouterCredential": {
