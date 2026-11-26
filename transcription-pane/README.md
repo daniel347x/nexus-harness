@@ -4146,11 +4146,21 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   day of readings is not judged). Pointing at a
   bucket (anywhere in its column) fills the pills that are over there, outlines the ones that burn, dots the cold ones,
   each with that bucket's number; the bar's own pop-up stays under the ribbon. A click mutes a pill (out of the shade and
-  the strip, still answering the pointer). The measure: the meter says how much (the readings the 5-minute sampler stores
+  the strip, still answering the pointer). **Under each pill, a line: the meter itself, now.** *29% of the week · 11-29
+  16:00 ET* is what is used of the subscription's window and when that window resets, on New York's clock (ET; the year
+  only when the date is most of a year off; the line's hover text says it whole, with every window). The window is the
+  one that binds: of those longer than five hours, the one furthest used (the month, or a week nearer its end; never the
+  five-hour one beside a longer one); *(est.)* marks a ledger estimate. A cash balance says what is left and *no reset*;
+  a reading not taken in the quarter-hour before the ledger's edge says how old it is (*13% of the week 2.1 h ago · …*);
+  one over a day old, or none at all, is *no meter since ‹date›*, never a percent. It is the meter at the ledger's edge
+  whatever window the view shows, so it does not change with the view, the granularity or the pointer, and it is not
+  dimmed, lit or muted with its pill: the pill's *→ N%* is where that window lands at a pace, and does change with them.
+  A pill narrower than its line is widened to it, so no line runs under the next pill; the key beside the timeline's
+  heading says both meanings. The measure: the meter says how much (the readings the 5-minute sampler stores
   in `quota_readings`), the ledger's calls say when (between two readings that differ, the movement is shared over that
   subscription's calls by their value); a movement with none of our calls is *outside the ledger*, calls since the meter
   last moved are *provisional* (`~`, at most one meter step). Never a guess shown as a number: a subscription with no
-  reading in the span (today Go, Command Code and Open Design, while `subscriptions.json` is missing) is a dashed pill
+  reading in the span (as Go, Command Code and Open Design were while `subscriptions.json` was missing) is a dashed pill
   with list-price dollars an hour and *no meter since ‹date›*; a cash balance (OpenRouter) shows dollars an hour and the
   days it lasts, no percent and no shade; a stretch as long as its window is a share (*25% of a 5h*), never a landing;
   calls whose label matches no login are counted in the ribbon's ⓘ and in *About this view*, given to no pill. The burn
@@ -4193,12 +4203,18 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   `tokens-core.js` `burnPlan`, `burnJudge` (lands, or a share), `burnCold`, `pillJudge`, `burnAlpha`, `BURN_COLORS`;
   `tokens.js` `burnModel`, `paintRibbon`, `lightPills` (one more reader of `ui.hover`) and `drawTimeline`'s first layer and
   strip. A server from before the flag refuses the body (400): the page asks once more without it and the ribbon says it
-  needs the restart.
+  needs the restart. Each pill also carries `now`, its meter at the ledger's edge (`burn.edge`) whatever the view:
+  `pane_tokens._burn_now` (its windows or balance as read in the day before the edge, else `since`; a view ending at the
+  edge has it in its own newest readings, an earlier one takes it from the pills of a view ending at the edge, read once
+  per build and kept in `Cache.burns`). The line is `tokens-core.js` `meterWords` (`meterWindow`, `fmtET`, `BURN_KEY`)
+  drawn by `tokens.js` `paintMeters`, which the status line's own repaint calls, so an old reading's age moves with the
+  clock and nothing else does. A server from before it sends no `now`: a view ending at the edge reads the same from
+  the pills' own readings, an earlier one says it needs the restart.
 - **Activation and checks:** one guarded pane restart for the route, then a page reload; before it the pane says it needs
   the restart. `python3 transcription-pane/tests/run_isolated_pytest.py transcription-pane/tests/test_pane_tokens.py` (a
   synthetic ledger, never the live one), `node --test transcription-pane/tests/tokens-core.test.cjs`, and `--suite
   tokens-view` (desktop width, a 390 px frame, the pivot's codes and key, the pop-up by colour, following the ledger on a clock moved by hand,
-  the subscription-burn overlay down to its pixels, the band docked on the actual desktop page, the phone's sheet), whose
+  the subscription-burn overlay down to its pixels, the line under each pill, the band docked on the actual desktop page, the phone's sheet), whose
   answers are `pane_tokens`' own for that ledger (`fixtures/tokens/answers.json`; with meter readings, `burn.json`).
   The band, the pivot's codes and the follower are browser assets: a page reload activates them. `buildSeconds` is the
   route's: until the pane server has restarted once, the page takes the nominal 15 minutes as the pace.

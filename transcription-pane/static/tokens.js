@@ -8,8 +8,9 @@
 // its own) it follows the ledger while it shows: a light check as often as the refresh choice says, and the view read again
 // when a new build has landed. Hidden (the band off, the tab away), it asks nothing.
 // The timeline carries the subscription-burn overlay: a ribbon of pills above it (one per subscription account, each with
-// where its window lands at the view's pace), shading behind the bars where a stretch's pace would run a window out before
-// its reset, and a thin strip under the axis where one is being left unused. The view's own request asks for it (burn).
+// where its window lands at the view's pace, and under it the line of its meter now: what is used and when it resets, in
+// Eastern time), shading behind the bars where a stretch's pace would run a window out before its reset, and a thin strip
+// under the axis where one is being left unused. The view's own request asks for it (burn).
 // Every chart is drawn on a canvas from the answer's own numbers, and a snapshot's PNG is made from those very canvases, so
 // the picture is the numbers. What the data cannot say (unplaced, unknown, no row, program-wide, several, unpriced, "in
 // output") is drawn and listed as its own row, never folded away. The words and arithmetic live in tokens-core.js.
@@ -54,7 +55,7 @@ const opcTokens = (() => {
   //   id=opc-pane@tokensMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline whose pop-up gives the bar under the pointer (every colour, largest first) and under it the colour the pointer is on, split by the second dimension (pointAt is the one hit-test and hover the one place that knows the pointer's bucket and colour, ui.hover; tokens-core.js hitStack, segmentRows; with one dimension, or off the colours, the bucket's top sessions), the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. A repaint draws an open pop-up again from the new answer. The subscription-burn overlay rides the view's own request (burn true on the main read only; a server that refuses the flag is asked again without it and the ribbon says it needs a restart): the ribbon between the timeline's heading and its canvas holds the granularity (burn: auto, 15 min, 1 h, 6 h, day, week, off; remembered as burn; another size asks nothing, tokens-core.js burnPlan) and one pill per subscription (name, where its window lands at the view's pace, ▲ over 100, ▼ cold on the last day's pace; a click mutes it, remembered as burnMuted); drawTimeline draws first the shade behind the bars (burnModel: per burn bucket the pills over the line, split equally, the three hottest in the pills' own order so each keeps its place, alpha by tokens-core.js burnAlpha, hatched where provisional or stale) and under the baseline the strip of cold lanes; hover lights the pills from ui.hover (lightPills: filled where over, outlined where burning, dotted where cold, dimmer otherwise, each with that bucket's number) and placeTip keeps the pop-up under the ribbon. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, pointAt, burnModel, element}.,
+  //   comment=Mounts the Tokens pane into any host element: options transport (default POST /api/tokens), clock, download, storage, live and timers. Selector (window presets, shift, zoom by dragging the timeline, exact times; in the window or whole pieces; bucket; programs all, quick, full or picked; measure with the without-cache-reads switch; split by one or two of 17 dimensions; filters by clicking a row), totals, the stacked timeline whose pop-up gives the bar under the pointer (every colour, largest first) and under it the colour the pointer is on, split by the second dimension (pointAt is the one hit-test and hover the one place that knows the pointer's bucket and colour, ui.hover; tokens-core.js hitStack, segmentRows; with one dimension, or off the colours, the bucket's top sessions), the breakdown bars and sortable table, a second dimension as a pivot heat map whose long column names are short codes with a key above it and the whole name on hover (pivotModel; tokens-core.js columnCodes), one program's lines as swimlanes with the coverage line, histograms, a second window to compare, About this view, and snapshots (PNG from the canvases shown plus the pivot with its key, CSV, JSON with whole names). The status line says the ledger's edge and age, when the next build is due and what the last look found. Shown again (the tab back, or the host's shown()) it reads at once when its last check is over five minutes old. With live (a host that keeps it in view) it follows the ledger while it shows: the refresh choice in the status line (auto, 1, 5 or 15 min, off; remembered with the other choices) sets how often it checks the frontier with one small kept request (tokens-core.js PROBE, nextCheck), and it reads the view again only when another build has landed; the same build repaints nothing but the status line, and a repaint keeps the scroll. Never while hidden (tab away, band off: no timer, no read), one read in flight at a time. A late answer never replaces a newer one and a failed read or check keeps the last good answer with its own as-of. A repaint draws an open pop-up again from the new answer. The subscription-burn overlay rides the view's own request (burn true on the main read only; a server that refuses the flag is asked again without it and the ribbon says it needs a restart): the ribbon between the timeline's heading and its canvas holds the granularity (burn: auto, 15 min, 1 h, 6 h, day, week, off; remembered as burn; another size asks nothing, tokens-core.js burnPlan) and one pill per subscription (name, where its window lands at the view's pace, ▲ over 100, ▼ cold on the last day's pace; a click mutes it, remembered as burnMuted), each with the line of its meter now under it (paintMeters; tokens-core.js meterWords: what is used of the window that binds and when it resets in Eastern time, what a cash balance has left, or that there is no meter reading; read from the answer's pill.now, the meter at the ledger's edge, so it is the same in every view and under the pointer and only an old reading's age moves with the clock; a pill narrower than its line widens to it), and beside the timeline's heading the key to those two numbers (tokens-core.js BURN_KEY); drawTimeline draws first the shade behind the bars (burnModel: per burn bucket the pills over the line, split equally, the three hottest in the pills' own order so each keeps its place, alpha by tokens-core.js burnAlpha, hatched where provisional or stale) and under the baseline the strip of cold lanes; hover lights the pills from ui.hover (lightPills: filled where over, outlined where burning, dotted where cold, dimmer otherwise, each with that bucket's number) and placeTip keeps the pop-up under the ribbon. Returns {state, slots, follow, load, set, drill, snapshot, picture, files, shown, pointAt, burnModel, element}.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -356,6 +357,7 @@ const opcTokens = (() => {
         parts.lamp.dataset.on = String(on);
         parts.lamp.title = parts.pick.title = C.refreshTitle(state.refresh, a) + (on && follow.next !== null ? ' Next check ≈ ' + C.fmtClock(follow.next, {date: false, seconds: true}) + '.' : '');
       }
+      paintMeters();                                                // the pills' own lines: an old reading's age moves with the clock
     }
 
     // ---- totals
@@ -477,7 +479,9 @@ const opcTokens = (() => {
       ui.burn = {answer: a, key, model, plan};
       return model;
     }
-    // The ribbon: the granularity, one pill per subscription, an ⓘ. Made again with the timeline; a hover only relights it.
+    // The ribbon: the granularity, one pill per subscription with the line of its meter under it, an ⓘ. Made again with
+    // the timeline; a hover only relights the pills. A pill and its line are one cell as wide as the wider of the two, the
+    // pill stretched to it: a short pill widens to its line, so a line never runs under the next pill.
     function paintRibbon(box, a) {
       const model = burnModel(a), plan = ui.burn.plan; box.textContent = ''; ui.lit = null;
       const pick = el('select', 'tk-select tk-burnpick'); pick.setAttribute('aria-label', 'Subscription burn: the stretch each pace is judged on');
@@ -504,12 +508,32 @@ const opcTokens = (() => {
         b.append(el('span', 'tk-dot'), el('span', 'tk-pname', pill.name), el('span', 'tk-pnum'), el('span', 'tk-pmark'));
         b.title = C.pillTitle(model.index, entry, model.view[0], model.view[1]);
         b.addEventListener('click', () => { const muted = new Set(state.burnMuted); if (muted.has(pill.key)) muted.delete(pill.key); else muted.add(pill.key); set({burnMuted: [...muted]}, false); });
-        pills.append(b);
+        const cell = el('span', 'tk-pcell'), line = el('span', 'tk-pstat'); line.dataset.pill = pill.key;
+        cell.append(b, line); pills.append(cell);
       });
       box.append(pills);
       const info = el('span', 'tk-burninfo', 'ⓘ'); info.tabIndex = 0; info.setAttribute('role', 'note'); info.title = C.burnAbout(model.burn).join('\n\n'); box.append(info);
       if (plan.fallback) box.append(el('span', 'tk-burnnote', plan.refused[state.burn] + ': showing ' + C.fmtBurn(plan.size) + '.'));
-      lightPills();
+      lightPills(); paintMeters();
+    }
+    // The line under each pill: the subscription's meter itself, now (tokens-core.js meterWords: what is used of the window
+    // that binds and when it resets, in Eastern time; what a cash balance has left; or that there is no meter reading).
+    // It is the meter at the ledger's edge (the answer's pill.now), so it is the same in every view, at every granularity
+    // and under the pointer, where the pill's own number is not. Only an old reading's age moves, with the clock: the
+    // status line's own repaint (paintStatus) writes it again, and a line is touched only when its words change.
+    function paintMeters() {
+      const model = ui.burn?.model, ribbon = root.timeline.querySelector('.tk-burn');
+      if (!model || !ribbon) return;
+      const t = now(), edge = ui.burn.answer.asOf;
+      ribbon.querySelectorAll('.tk-pstat').forEach((line, p) => {
+        const entry = model.index.pills[p]; if (!entry) return;
+        const words = C.meterWords(model.burn, entry.pill, t, edge);
+        if (line.textContent !== words.text || line.dataset.state !== words.state) {
+          line.textContent = ''; line.dataset.state = words.state;
+          for (const [cls, text] of words.parts) line.append(el('span', cls, text));
+        }
+        if (line.title !== words.title) line.title = words.title;
+      });
     }
     // The pills for the pointer's bucket (ui.hover on the main timeline), or at rest: each pill's number there, filled with
     // its colour where it is over the line (the shade's colour), outlined where it burns, dotted where it is being left
@@ -645,6 +669,8 @@ const opcTokens = (() => {
       const peakOf = answer => C.stack(answer.series, state.measure, state.noCache).max, top = b ? Math.max(peakOf(a), peakOf(b)) : 0;
       mainWrap.firstChild.textContent = b ? 'This window: ' + C.fmtClock(a.window.from) + ' → ' + C.fmtClock(a.window.to) : '';
       paintRibbon(ribbon, a);
+      // beside the heading, the ribbon's key: a pill's number and the line under it are two things, each said once
+      if (ui.burn.model) title.append(el('span', 'tk-burnkey', C.BURN_KEY));
       ui.geometry.main = drawTimeline(mainWrap.children[1], a, ui.colors.main, top, burnModel(a));
       otherWrap.hidden = !b;
       if (b) {

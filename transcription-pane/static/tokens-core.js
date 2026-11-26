@@ -1,8 +1,8 @@
 'use strict';
 
 // 📊 Tokens, the DOM-free half: how a request is built from the pane's choices, how numbers and times are written, how
-// series stack, where a subscription's window lands (the burn overlay's arithmetic), what the snapshot files hold and what
-// the "about this view" panel says. Nothing here reads the page or the network, so Node tests it directly
+// series stack, where a subscription's window lands (the burn overlay's arithmetic), what the line under each pill says of
+// the meter now (in Eastern time), what the snapshot files hold and what the "about this view" panel says. Nothing here reads the page or the network, so Node tests it directly
 // (tests/tokens-core.test.cjs); static/tokens.js draws with it.
 const opcTokensCore = (() => {
   const SCHEMA = 1;
@@ -417,13 +417,100 @@ const opcTokensCore = (() => {
     if (entry.balance) { const r = entry.balance.reading; lines.push((entry.balance.label || 'balance') + ': ' + fmtUsd(r.remaining) + ' left · no window, so no percent and no shade: dollars an hour, and the days it lasts at that pace' + (r.stale ? ' · last read ' + age(r.at) : '')); }
     if (pill.trips) lines.push(fmtInt(pill.trips) + ' round trip' + (pill.trips === 1 ? '' : 's') + ' in this view' + (pill.unpriced ? ' (' + fmtInt(pill.unpriced) + ' unpriced)' : ''));
     lines.push('→ N%: where the window lands if this pace keeps up to its reset. Over 100 it runs out early (▲); under ' + burn.cold + ' on the last day’s pace it is left unused (▼). Click: mute.');
+    lines.push('The line under the pill is another thing: the meter itself, now.');
     return lines.join('\n');
+  }
+
+  // ---- the meter now: the line under each pill
+  // A pill's number is where its window lands at a pace (above). The line under it is another thing, the subscription's
+  // own meter now: what is used of the window that binds and when that resets, in Eastern time. It is read from pill.now
+  // (pane_tokens._burn_now: the meter at the ledger's edge, burn.edge, the same whatever window the view shows), so it
+  // never changes with the view, the granularity or the pointer; only an old reading's age moves, with the clock.
+  const ZONE = 'America/New_York';
+  let zoneClock = null;
+  // A moment on New York's clock, compact: "2026-11-28 03:14 ET", or without its year "11-28 03:14 ET" (ET is Eastern time
+  // as that date falls, EST or EDT). Where the zone's rules are not to be had, the moment in UTC, saying so.
+  function fmtET(epoch, {date = true, year = true} = {}) {
+    if (!finite(epoch)) return '—';
+    const moment = new Date(epoch * 1000);
+    try {
+      zoneClock = zoneClock || new Intl.DateTimeFormat('en-US', {timeZone: ZONE, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
+      const p = {};
+      for (const part of zoneClock.formatToParts(moment)) p[part.type] = part.value;
+      return (date ? (year ? p.year + '-' : '') + p.month + '-' + p.day + ' ' : '') + p.hour + ':' + p.minute + ' ET';
+    } catch (_) {
+      return (date ? (year ? moment.getUTCFullYear() + '-' : '') + pad(moment.getUTCMonth() + 1) + '-' + pad(moment.getUTCDate()) + ' ' : '') + pad(moment.getUTCHours()) + ':' + pad(moment.getUTCMinutes()) + ' UTC';
+    }
+  }
+  // A window in a sentence: "the week", "the month".
+  const windowWords = w => (!w ? '' : w.seconds === 18000 ? 'the five hours' : w.seconds === 86400 ? 'the day' : w.seconds === 604800 ? 'the week' : w.seconds >= 28 * 86400 ? 'the month' : 'its ' + (w.label || w.id) + ' window');
+  // The window a subscription's line speaks of, the one that binds: of its windows longer than five hours (all of them
+  // when none is), the one furthest used now; equally used, the longer.
+  function meterWindow(windows) {
+    const read = (windows || []).filter(w => finite(w.used)), long = read.filter(w => (w.seconds || 0) > 18000);
+    return (long.length ? long : read).reduce((best, w) => (!best || w.used > best.used || (w.used === best.used && (w.seconds || 0) > (best.seconds || 0)) ? w : best), null);
+  }
+  // The meter a pill's line reads: pill.now ({windows} or {balance} as read in the day before the edge; else {since}: when
+  // a meter of it was last read; or {split}: the pills it is read under now). From a server that does not send it yet, the
+  // same made here from the pill's own newest readings when the view ends at the ledger's edge (`edge`: the answer's asOf),
+  // where they are the same thing; in an earlier view, null: not known.
+  function pillNow(burn, pill, edge) {
+    if (pill.now) return pill.now;
+    if (finite(edge) && burn.asOf < edge) return null;
+    const at = finite(edge) ? edge : burn.asOf, read = r => at - r.at <= BURN_DAY, out = {};
+    const windows = (pill.windows || []).map(w => ({id: w.id, label: w.label, seconds: w.seconds, unit: w.unit, limit: w.limit, model: w.model, estimated: w.estimated, ...w.reading}));
+    const balance = pill.balance ? {id: pill.balance.id, label: pill.balance.label, kind: pill.balance.kind, ...pill.balance.reading} : null;
+    if (windows.some(read)) out.windows = windows.filter(read);
+    if (balance && read(balance)) out.balance = balance;
+    if (!out.windows && !out.balance) out.since = [...windows, ...(balance ? [balance] : [])].reduce((newest, r) => Math.max(newest ?? r.at, r.at), null) ?? pill.noMeter?.since ?? null;
+    return out;
+  }
+  const fmtUsed = percent => (!(percent > 0) ? '0%' : percent < 0.5 ? '<1%' : Math.round(percent) + '%');
+  const METER_MEANING = ['This line is the meter itself, now: what is used of the window that binds (of those longer than five hours, the one furthest used) and when it resets, in Eastern time. It is the same in every view and under the pointer.',
+    'The pill’s own number is another thing: → N% is where that window would land if the pace of this view, or of the bar you point at, kept up to its reset.'];
+  // The ribbon's key, beside the timeline's heading: the two numbers a subscription shows, each said once.
+  const BURN_KEY = '→ N%: where a subscription’s window lands at this pace · under each pill: what is used now, and when it resets (ET)';
+  // The line under a pill at the moment `now`: {state, parts: [[class, words], …], text, title}. Compact, since seventeen
+  // of them share a ribbon: "29% of the week · 11-29 16:00 ET" is what is used now and when the window resets (the year
+  // only when the date is most of a year away; the reset to the nearest minute). state 'ok': read in the quarter-hour
+  // before the ledger's edge (a cash balance: what is left, and that it has no reset); 'old': not read then, or its reset
+  // has passed since, so the line says how old the reading is; 'none': no meter reading, said so, never a percent;
+  // 'unknown': a server that does not send it for this view. The title says it all in words, with every window.
+  function meterWords(burn, pill, now, edge) {
+    edge = finite(burn.edge) ? burn.edge : edge;
+    const meter = pillNow(burn, pill, edge), ago = at => fmtDuration(Math.max(0, now - at)) + ' ago', read = at => 'read ' + fmtET(at, {date: now - at > 72000});
+    const when = at => fmtET(Math.round(at / 60) * 60, {year: Math.abs(at - now) > 300 * 86400}), whole = at => fmtET(Math.round(at / 60) * 60);
+    const out = (state, parts, title) => ({state, parts, text: parts.map(p => p[1]).join(''), title: title.join('\n')});
+    if (!meter) return out('unknown', [['tk-pdim', 'needs a pane-server restart']],
+      [pill.name + ': this view ends before the ledger’s edge, and the pane server does not send the meter’s reading at the edge yet. Restart it once.']);
+    const head = pill.name + ' now · the meter at the ledger’s edge (' + fmtET(edge, {date: false}) + ')' + (pill.plan ? ' · ' + pill.plan : '');
+    const w = meterWindow(meter.windows), b = meter.balance;
+    if (w) {
+      const passed = finite(w.resetsAt) && w.resetsAt <= now, old = !!w.stale || passed, used = fmtUsed(w.used) + ' of ' + windowWords(w), est = w.estimated ? ' (est.)' : '';
+      const reset = !finite(w.resetsAt) ? 'no reset time' : passed ? 'has reset since' : when(w.resetsAt);
+      const lines = meter.windows.map(x => (x.label || x.id) + ': ' + (finite(x.used) ? fmtPoints2(x.used) + '% used' : 'not read') + (x.estimated ? ' (an estimate: our own calls at list prices)' : '') + ' · ' + read(x.at)
+        + (x.stale ? ', ' + ago(x.at) : '') + ' · ' + (!finite(x.resetsAt) ? 'no reset time' : x.resetsAt <= now ? 'its reset (' + whole(x.resetsAt) + ') has passed since' : 'resets ' + whole(x.resetsAt) + ', in ' + fmtDuration(x.resetsAt - now))
+        + (meter.windows.length > 1 && x === w ? ' · the one on the line' : ''));
+      return out(old ? 'old' : 'ok', [['tk-pnow', used], ['tk-pdim', est + (old ? ' ' + ago(w.at) : '') + ' · ' + reset]], [head, ...lines, ...METER_MEANING]);
+    }
+    if (b) {
+      const old = !!b.stale, left = fmtUsd(b.remaining) + ' left';
+      return out(old ? 'old' : 'ok', [['tk-pnow', left], ['tk-pdim', (old ? ' ' + ago(b.at) : '') + ' · no reset']],
+        [head, (b.label || 'balance') + ': ' + fmtUsd(b.remaining) + ' left · ' + read(b.at) + (old ? ', ' + ago(b.at) : '') + ' · a cash balance has no window and no reset, so no percent',
+          'This line is the balance itself, now. It is the same in every view and under the pointer.', 'The pill’s own number is another thing: the dollars an hour of this view, or of the bar you point at, and the days the balance lasts at that pace.']);
+    }
+    if (Array.isArray(meter.split)) return out('none', [['tk-pdim', 'now metered as ' + meter.split.length + ' pill' + (meter.split.length === 1 ? '' : 's')]],
+      [pill.name + ' had no meter reading in this view’s stretch, so it is one pill here. Now it is read as ' + meter.split.join(', ') + ': a view that ends now shows ' + (meter.split.length === 1 ? 'it' : 'them') + '.']);
+    const since = meter.since;
+    return out('none', [['tk-pdim', finite(since) ? 'no meter since ' + when(since) : 'no meter reading']],
+      [pill.name + ' now: no meter reading' + (finite(since) ? ' since ' + whole(since) + ' (' + ago(since) + ')' : '') + '. Its calls show as list-price dollars only, never a percent.']);
   }
   // What the ribbon's ⓘ and "About this view" say of the burn: the measure, the two lines, and what was merged, left out,
   // unmatched or has no meter.
   function burnAbout(burn) {
     const out = ['Subscription burn: one pill per account (a model’s own weekly meter, Fable’s, is a pill of its own). The meter says how much (readings every five minutes), the ledger’s calls say when: between two readings the meter’s own movement is shared over that subscription’s calls by their value; a movement with none of our calls is “outside the ledger”; calls since the meter last moved are provisional (~). It counts every call on the subscription, whatever programs are selected.',
-      '→ N% is where a window lands if a stretch’s pace keeps up to the window’s recorded reset: over ' + burn.over + ' it runs out early (the shade behind the bars); under ' + burn.cold + ' on the last day’s pace it is being left unused (the strip under the axis). These are the allocator’s own line and formula. The “points per subscription” cards above are another estimate (by family, on the last six hours’ rate): never read the two as one figure.'];
+      '→ N% is where a window lands if a stretch’s pace keeps up to the window’s recorded reset: over ' + burn.over + ' it runs out early (the shade behind the bars); under ' + burn.cold + ' on the last day’s pace it is being left unused (the strip under the axis). These are the allocator’s own line and formula. The “points per subscription” cards above are another estimate (by family, on the last six hours’ rate): never read the two as one figure.',
+      'Under each pill: the meter itself, now. What is used of the subscription’s window (the week, or the month; of several, the one furthest used, never the five-hour one) and when it resets, in Eastern time (ET: the month, the day and the time); a cash balance says what is left; a subscription without a meter reading says so; a reading that is old says how old. It is the reading at the ledger’s edge, the same whatever window, stretch or bar is in view. The pill’s → N% is where that window lands at a pace, and does change with them.'];
     const none = burn.pills.filter(p => p.noMeter).map(p => p.name), stale = burn.pills.filter(p => !p.noMeter && p.windows?.length && p.windows.every(w => w.reading.stale)).map(p => p.name);
     if (none.length) out.push('No meter reading in this span: ' + none.join(', ') + ' (list-price dollars only).');
     if (stale.length) out.push('Meter not read near the view’s edge: ' + stale.join(', ') + '.');
@@ -574,6 +661,7 @@ const opcTokensCore = (() => {
     colorMap, CODE_LIMIT, columnCodes,
     BURN, BURN_SIZES, BURN_BANDS, BURN_COLORS, burnChoice, fmtBurn, burnAuto, burnPlan, burnStart, burnBuckets, burnIndex, burnJudge, burnCold, pillJudge,
     burnOver, burnAlpha, burnColdAlpha, burnColor, fmtLands, pillWords, pillTitle, burnAbout,
+    fmtET, windowWords, meterWindow, pillNow, meterWords, BURN_KEY,
     niceTicks, timeTicks,
     selectionText, modeText, caption, honesty, csvTimeline, csvBreakdown, fileStem};
 })();

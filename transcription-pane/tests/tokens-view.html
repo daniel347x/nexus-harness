@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, following the ledger on a clock moved by hand, the subscription-burn overlay, and the desktop page's docked band, inert transport</title>
+<!doctype html><meta charset="utf-8"><title>📊 Tokens: actual tokens.js on a desktop-wide and a phone-wide host, following the ledger on a clock moved by hand, the subscription-burn overlay with the line of its meter under each pill, and the desktop page's docked band, inert transport</title>
 <link rel="stylesheet" href="../static/tokens.css">
 <style>body{margin:0;background:#11151c}pre{white-space:pre-wrap;color:#ccc}#desk{width:1300px}iframe#phone{border:0;display:block;width:390px;height:760px}</style>
 <div id="desk"></div><iframe id="phone" title="A phone-wide page"></iframe>
@@ -515,17 +515,20 @@
     // meter moving with none of our calls (Kimi), a merged pair of labels with a five-hour window (GLM), a stale meter
     // (Grok), a cash balance with a top-up (OpenRouter) and a subscription with no reading (Go). Twelve 15-minute bars.
     {const BU=await (await fetch('fixtures/tokens/burn.json')).json(),burn=BU.day.burn,keys=burn.pills.map(p=>p.key);
-      function burner(host,{old=false,store=new Map(),component=opcTokens,initial}={}){
-        const h={asked:[],files:[],host,store};
+      // bare: a server from before the line (no `now`, no `edge` in its burn); early: with it, a burn that ends an hour before the ledger's edge
+      function burner(host,{old=false,bare=false,early=false,store=new Map(),component=opcTokens,initial}={}){
+        const h={asked:[],files:[],host,store,now:NOW};
         h.transport=body=>{h.asked.push(body);
           if(body.burn&&old)return Promise.resolve({status:400,data:{schemaVersion:1,status:'error',error:'Tokens does not take burn'}});
           if(body.last===7776000||body.last===60)return Promise.resolve(good(pick(body)));          // the overview strip, the follower's check
-          const data={...(body.from!==undefined&&body.to-body.from>4*86400?BU.wide:BU.day),servedAt:NOW*1000,cacheHit:false,readSeconds:0.03};
+          const data={...(body.from!==undefined&&body.to-body.from>4*86400?BU.wide:BU.day),servedAt:h.now*1000,cacheHit:false,readSeconds:0.03};
           if(!body.burn)delete data.burn;
+          else if(bare){const {edge,...rest}=data.burn;data.burn={...rest,asOf:rest.asOf-(early?3600:0),pills:rest.pills.map(({now,...pill})=>pill)};}
           return Promise.resolve({status:200,data});};
-        h.api=component.mount(host,{transport:h.transport,clock:()=>NOW,storage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)},download:(name,blob)=>h.files.push({name,blob}),initial});
+        h.api=component.mount(host,{transport:h.transport,clock:()=>h.now,storage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)},download:(name,blob)=>h.files.push({name,blob}),initial});
         h.q=sel=>host.querySelector(sel);h.all=sel=>[...host.querySelectorAll(sel)];h.last=()=>h.asked[h.asked.length-1];h.text=sel=>h.q(sel)?.textContent||'';
         h.pill=key=>h.q('.tk-pill[data-pill="'+key+'"]');h.num=key=>h.pill(key).children[2].textContent+h.pill(key).children[3].textContent;
+        h.stat=key=>h.q('.tk-pstat[data-pill="'+key+'"]');h.says=()=>Object.fromEntries(h.all('.tk-pstat').map(n=>[n.dataset.pill,n.textContent]));
         h.canvas=()=>h.q('canvas[data-chart="timeline-main"]');h.geo=()=>h.api.ui.geometry.main;
         return h;}
       const px=(canvas,x,y)=>{const r=canvas.width/canvas.clientWidth;return [...canvas.getContext('2d').getImageData(Math.floor(x*r),Math.floor(y*r),1,1).data];};
@@ -536,7 +539,7 @@
       const tl2=u.q('.tk-timeline'),rib=u.q('.tk-burn'),cv=u.canvas(),g=u.geo(),col=k=>g.m.l+(k+0.5)*g.bw,top=g.m.t+4,mid=g.m.t+g.ph/2+5;
       check('the view\'s own request asks for its subscription burn; the overview strip does not',u.asked[0].burn===true&&u.asked[1].last===7776000&&u.asked[1].burn===undefined&&u.asked.length===2&&!!u.api.slots.over.answer);
       check('the ribbon sits between the timeline\'s title and its canvas ['+[...tl2.children].map(n=>n.className).join(' | ')+']',tl2.children[0].matches('h2')&&tl2.children[1]===rib&&tl2.children[2].contains(cv)&&rib.dataset.state==='on'&&
-        rib.getBoundingClientRect().bottom<=cv.getBoundingClientRect().top+1&&rib.getBoundingClientRect().height<=56);   // two rows of pills at most at this width
+        rib.getBoundingClientRect().bottom<=cv.getBoundingClientRect().top+1&&rib.getBoundingClientRect().height<=76);   // two rows of pills, each with its line under it, at most at this width
       check('one pill per subscription account, in order, Fable right after its login ['+u.all('.tk-pill').map(b=>b.dataset.pill).join(' ')+']',same(u.all('.tk-pill').map(b=>b.dataset.pill),keys)&&
         same(keys,['claude:personal','claude:personal/fable','claude:work','chatgpt:work','kimi','glm','grok','openrouter','go'])&&u.text('.tk-pill[data-pill="claude:personal/fable"] .tk-pname')==='Fable personal');
       check('at rest a pill shows where its window lands at the view\'s own pace: ▲ over 100, ▼ cold on the last day ['+keys.map(k=>k+' '+u.num(k)).join(' | ')+']',u.num('claude:personal')==='→ 250%▲'&&u.pill('claude:personal').dataset.state==='over'&&
@@ -545,6 +548,29 @@
         /No meter reading since Jan 12/.test(u.pill('go').title)&&u.num('openrouter')==='$0.50/h · 33.5 d left'&&!/%/.test(u.num('openrouter'))&&/no window, so no percent and no shade/.test(u.pill('openrouter').title));
       check('a meter not read for two hours is dim and gives no number; a pill\'s own tooltip says each window in words',u.num('grok')===''&&u.pill('grok').classList.contains('tk-stale')&&u.pill('grok').classList.contains('tk-quiet')&&/meter last read 2\.0 h before/.test(u.pill('grok').title)&&
         /weekly: 27\.0% used · resets in 3\.9 d · this view burned 7\.19 points \(3\.00 outside the ledger, 0\.39 provisional\), → 250%/.test(u.pill('claude:personal').title)&&/read as default and main/.test(u.pill('glm').title));
+      // ---- the line under each pill: the meter itself, now (what is used of its window, and when it resets, in Eastern time)
+      const box=n=>n.getBoundingClientRect(),ink=n=>{const r=document.createRange();r.selectNodeContents(n);return r.getBoundingClientRect();},cellOf=(h,key)=>h.pill(key).parentElement,rest=u.says();
+      const natural=b=>box(b.lastElementChild.getClientRects().length?b.lastElementChild:b.children[2].getClientRects().length?b.children[2]:b.children[1]).right-box(b.firstElementChild).left;   // a pill's own words, end to end
+      check('under every pill, the line of its meter now: what is used of its window and when it resets, on New York\'s clock ['+keys.map(k=>k+': '+rest[k]).join(' | ')+']',same(Object.keys(rest),keys)&&
+        rest['claude:personal']==='27% of the week · 01-19 03:00 ET'&&rest['claude:personal/fable']==='5% of the week · 01-19 03:00 ET'&&rest['claude:work']==='5% of the week · 01-17 03:00 ET'&&rest['chatgpt:work']==='43% of the week · 01-15 09:00 ET'&&
+        rest.kimi==='53% of the month · 01-28 03:00 ET'&&rest.glm==='26% of the week · 01-18 21:00 ET'&&keys.every(k=>u.stat(k).previousElementSibling===u.pill(k)&&cellOf(u,k).matches('.tk-pcell')&&u.stat(k).dataset.state)&&
+        u.text('.tk-pstat[data-pill="claude:personal"] .tk-pnow')==='27% of the week'&&getComputedStyle(u.q('.tk-pstat .tk-pnow')).fontWeight==='600');
+      check('a cash balance says what is left, a subscription with no meter reading says so and never a percent, a reading that is old says how old ['+[rest.openrouter,rest.go,rest.grok].join(' | ')+']',rest.openrouter==='$400 left · no reset'&&
+        rest.go==='no meter since 01-12 03:00 ET'&&u.stat('go').dataset.state==='none'&&!/%/.test(rest.go+rest.openrouter)&&rest.grok==='13% of the week 2.1 h ago · 01-18 11:00 ET'&&u.stat('grok').dataset.state==='old'&&
+        u.stat('claude:personal').dataset.state==='ok'&&u.stat('openrouter').dataset.state==='ok'&&getComputedStyle(u.stat('grok')).fontStyle==='italic'&&getComputedStyle(u.stat('kimi')).fontStyle==='normal');
+      const cells=u.all('.tk-pcell'),rowsOf=list=>[...new Set(list.map(c=>Math.round(box(c).top)))];
+      check('a line starts where its pill starts, and a pill narrower than its line is widened to it ['+keys.map(k=>Math.round(natural(u.pill(k)))+'→'+Math.round(box(u.pill(k)).width)+'/'+Math.round(ink(u.stat(k)).width)).join(' ')+']',
+        keys.every(k=>{const c=box(cellOf(u,k)),b=box(u.pill(k)),l=box(u.stat(k)),t=ink(u.stat(k));return Math.abs(b.left-c.left)<0.6&&Math.abs(b.width-c.width)<0.6&&Math.abs(l.left-c.left)<0.6&&l.top>=b.bottom-0.6&&t.left-b.left>=4&&t.left-b.left<=10&&t.right<=c.right+0.6;})&&
+        ['claude:work','glm','go'].every(k=>box(u.pill(k)).width>=ink(u.stat(k)).width&&box(u.pill(k)).width>natural(u.pill(k))+20)&&   // short pills, widened to their lines
+        box(u.pill('openrouter')).width>ink(u.stat('openrouter')).width+40);                                                                             // a pill longer than its line keeps its own width
+      check('no line runs under the next pill: the cells of a row stand side by side, and the ribbon is '+rowsOf(cells).length+' rows of them ['+cells.map(c=>Math.round(box(c).left)+'–'+Math.round(box(c).right)).join(' ')+']',rowsOf(cells).length===2&&
+        cells.every((c,i)=>i===0||Math.round(box(cells[i-1]).top)!==Math.round(box(c).top)||box(cells[i-1]).right<=box(c).left)&&cells.every(c=>ink(c.lastElementChild).right<=box(c).right+0.6&&box(c).right<=box(rib).right+0.6)&&
+        Math.round(box(u.q('.tk-burnpick')).top)===Math.round(box(cells[0]).top));                                                                      // the list sits on the pills' own line
+      check('beside the timeline\'s heading, the key to the two numbers: where a window lands, and under each pill what is used now ['+u.text('.tk-burnkey')+']',u.text('.tk-burnkey')===opcTokensCore.BURN_KEY&&u.q('.tk-burnkey').parentElement===tl2.children[0]&&
+        /^→ N%: where a subscription’s window lands at this pace · under each pill: what is used now, and when it resets \(ET\)$/.test(u.text('.tk-burnkey'))&&box(tl2.children[0]).height<30);
+      check('the line\'s own tooltip says the meter in words, then the two meanings side by side; the pill\'s and the ribbon\'s ⓘ point to it',/^Claude personal now · the meter at the ledger’s edge \(06:00 ET\) · Max\nweekly: 27\.0% used · read 06:00 ET · resets 2027-01-19 03:00 ET, in 3\.9 d\nThis line is the meter itself, now/.test(u.stat('claude:personal').title)&&
+        /The pill’s own number is another thing: → N% is where that window would land/.test(u.stat('claude:personal').title)&&/5h: 0\.00% used .*\nweekly: 26\.4% used .* · the one on the line/.test(u.stat('glm').title)&&/no meter reading since 2027-01-12 03:00 ET/.test(u.stat('go').title)&&
+        /The line under the pill is another thing: the meter itself, now\.$/.test(u.pill('claude:personal').title)&&/Under each pill: the meter itself, now\./.test(u.q('.tk-burninfo').title));
       const list=u.q('.tk-burnpick');
       check('the granularity is one list, auto first with what it gives ['+[...list.options].map(o=>o.textContent).join(' · ')+']',same([...list.options].map(o=>o.textContent),['burn: auto (15 min)','15 min','1 h','6 h','day','week','burn: off'])&&list.value==='auto'&&
         [...list.options].every(o=>!o.disabled)&&u.api.ui.burn.model.buckets.length===12);
@@ -566,6 +592,9 @@
       check('pointing at a bucket fills exactly the pills over the line there, with that bucket\'s numbers ['+lit()+' | '+u.num('claude:personal')+' '+u.num('claude:personal/fable')+']',same(lit(),['claude:personal','claude:personal/fable'])&&u.num('claude:personal')==='→ 328%▲'&&
         u.num('claude:personal/fable')==='→ 387%▲'&&rib.dataset.bucket==='0'&&getComputedStyle(u.pill('claude:personal')).backgroundColor==='rgb(255, 138, 61)');
       check('there, a cold one is dotted with its slow number and one that does nothing is dimmer ['+JSON.stringify(states())+']',states()['claude:work']==='cold'&&u.num('claude:work')==='→ 5%▼'&&states().go==='off'&&u.pill('go').classList.contains('tk-off')&&states().grok==='cold');
+      check('pointing at a bucket changes the pills\' numbers and nothing of the lines under them: the same words, not dimmed or lit with their pills ['+u.says()['claude:personal']+']',same(u.says(),rest)&&u.num('claude:personal')!=='→ 250%▲'&&
+        u.pill('go').classList.contains('tk-off')&&getComputedStyle(u.pill('go')).opacity==='0.34'&&getComputedStyle(u.stat('go')).opacity==='1'&&getComputedStyle(cellOf(u,'go')).opacity==='1'&&
+        getComputedStyle(u.stat('claude:personal')).backgroundColor==='rgba(0, 0, 0, 0)'&&keys.every(k=>u.stat(k).dataset.state===(k==='go'?'none':k==='grok'?'old':'ok')));
       const tipTop=()=>u.q('.tk-tip').getBoundingClientRect().top;
       check('the bar\'s own pop-up still opens, under the ribbon, with no burn rows in it ['+Math.round(tipTop())+' ≥ '+Math.round(rib.getBoundingClientRect().bottom)+']',!u.q('.tk-tip').hidden&&tipTop()>=rib.getBoundingClientRect().bottom&&/Most tokens in this bucket/.test(u.text('.tk-tip'))&&!/→/.test(u.text('.tk-tip')));
       point(cv,'pointermove',col(2),g.m.t+g.ph+8);                 // in the strip, under bucket 2
@@ -573,12 +602,13 @@
       point(cv,'pointermove',col(3),g.m.t+30);
       check('a bucket where only Go spends shows its dollars an hour ['+u.num('go')+']',u.num('go')==='$2.56/h'&&states().go==='on'&&u.num('claude:personal')==='→ 634%▲');
       point(cv,'pointerleave',0,0);
-      check('leaving the chart returns every pill to rest',lit().length===0&&rib.dataset.bucket===''&&u.num('claude:personal')==='→ 250%▲'&&u.num('go')==='$0.66/h'&&u.q('.tk-tip').hidden);
+      check('leaving the chart returns every pill to rest',lit().length===0&&rib.dataset.bucket===''&&u.num('claude:personal')==='→ 250%▲'&&u.num('go')==='$0.66/h'&&u.q('.tk-tip').hidden&&same(u.says(),rest));
       // ---- a click mutes a pill: out of the shade and the strip, still answering, remembered
       const before=u.asked.length;u.pill('kimi').click();await sleep(10);
       const g2=u.geo(),cv2=u.canvas();
       check('a click mutes a pill: hollow, out of the shade and the strip, and nothing is asked ['+px(cv2,col(5),mid)+']',u.pill('kimi').classList.contains('tk-muted')&&u.pill('kimi').getAttribute('aria-pressed')==='false'&&px(cv2,col(5),mid)[3]===0&&
         tint(px(cv2,col(2),mid),CP)&&!u.api.ui.burn.model.lanes.map(p=>keys[p]).includes('kimi')&&g2.strip===18&&u.asked.length===before&&same(JSON.parse(u.store.get('opc_tokens_v1')).burnMuted,['kimi']));
+      check('a muted pill keeps the line of its meter as it was: the meter is not muted ['+u.says().kimi+']',same(u.says(),rest)&&getComputedStyle(u.pill('kimi')).opacity==='0.6'&&getComputedStyle(u.stat('kimi')).opacity==='1'&&u.stat('kimi').dataset.state==='ok');
       const hatch=[10,14,18,22,26,30,34,38].map(dx=>px(cv2,g2.m.l+11*g2.bw+dx,top)[3]);
       check('the shade is hatched where over half of the burn is provisional ['+hatch+']',new Set(hatch).size>1&&u.api.ui.burn.model.judged[11][0].approx===true&&u.api.ui.burn.model.hot[11].length===2);
       point(cv2,'pointermove',col(5),g2.m.t+30);
@@ -593,21 +623,31 @@
       check('another granularity asks the server nothing: three one-hour buckets, judged again ['+u.num('claude:personal')+']',u.asked.length===asked&&u.api.ui.burn.model.buckets.length===3&&sel().value==='3600'&&JSON.parse(u.store.get('opc_tokens_v1')).burn==='3600'&&
         u.num('claude:personal')==='→ 250%▲'&&tint(px(u.canvas(),col(0),top),CP));
       point(u.canvas(),'pointermove',col(1),u.geo().m.t+30);
+      check('at another granularity, and under the pointer there, the lines under the pills say what they said',same(u.says(),rest));
       check('at one hour the pointer\'s bucket is the hour ['+rib.dataset.bucket+' '+u.num('claude:personal')+']',u.q('.tk-burn').dataset.bucket==='0'&&/^→ \d+%▲$/.test(u.num('claude:personal'))&&u.num('claude:personal')!=='→ 250%▲');
       point(u.canvas(),'pointerleave',0,0);
       // ---- off: no flag, nothing drawn
       await choose('off');
-      check('off draws nothing: no pills, no shade, no strip, and the canvas is as tall as before the overlay',u.q('.tk-burn').dataset.state==='off'&&!u.q('.tk-pill')&&px(u.canvas(),col(1),top)[3]===0&&u.geo().strip===0&&u.geo().height===250&&u.asked.length===asked);
+      check('off draws nothing: no pills and no lines, no key, no shade, no strip, and the canvas is as tall as before the overlay',u.q('.tk-burn').dataset.state==='off'&&!u.q('.tk-pill')&&!u.q('.tk-pstat')&&!u.q('.tk-pcell')&&!u.q('.tk-burnkey')&&
+        px(u.canvas(),col(1),top)[3]===0&&u.geo().strip===0&&u.geo().height===250&&u.asked.length===asked);
       u.q('.tk-refresh').click();await sleep(20);
       check('off sends no flag ['+u.asked.slice(asked).map(b=>b.last+':'+b.burn).join(' ')+']',u.asked.length===asked+1&&u.last().burn===undefined&&u.last().last===86400&&!u.api.slots.main.answer.burn);
       await choose('auto');await sleep(20);
-      check('back on, the burn is asked for again and drawn',u.last().burn===true&&u.all('.tk-pill').length===9&&tint(px(u.canvas(),col(1),top),CP)&&u.geo().strip===21);
+      check('back on, the burn is asked for again and drawn, each pill with its line',u.last().burn===true&&u.all('.tk-pill').length===9&&tint(px(u.canvas(),col(1),top),CP)&&u.geo().strip===21&&same(u.says(),rest)&&!!u.q('.tk-burnkey'));
       // ---- a view of nine days: one-hour cells, so 15 minutes is not offered
       await u.api.set({preset:'custom',custom:{from:T0+3*H-9*86400,to:T0+3*H}});await sleep(20);
       const o15=[...sel().options].find(o=>o.value==='900');
       check('a view too long for 15-minute cells greys that choice and says why; auto is six hours ['+o15.title+' | '+sel().options[0].textContent+']',o15.disabled&&o15.title==='15 min needs a view of 8 days or less'&&sel().options[0].textContent==='burn: auto (6 h)'&&
         u.api.ui.burn.model.plan.size===21600&&u.api.slots.main.answer.burn.cell===3600&&u.last().burn===true);
+      check('in a view of nine days the pills\' numbers are others and the lines under them are the same: the meter now, whatever the view ['+u.num('claude:personal')+' | '+u.says()['claude:personal']+' | '+u.says().go+']',same(u.says(),rest)&&
+        u.api.slots.main.answer.window.to-u.api.slots.main.answer.window.from===9*86400&&u.api.slots.main.answer.burn.pills.find(p=>p.key==='go').now.since===T0-72*H);
       await u.api.set({preset:'24h',custom:null});await sleep(20);
+      // ---- the clock: only an old reading's age moves, and it moves without a repaint of the pane
+      {const asked0=u.asked.length,node=u.stat('grok'),first=node.firstChild;u.now=NOW+3600;await u.api.shown();await sleep(20);          // shown again an hour later: read, the same build
+        check('an hour later on the same build, an old reading is an hour older and every other line is as it was; the ribbon is not rebuilt ['+u.says().grok+']',u.says().grok==='13% of the week 3.1 h ago · 01-18 11:00 ET'&&
+          keys.every(k=>k==='grok'||u.says()[k]===rest[k])&&u.stat('grok')===node&&u.stat('claude:personal').isConnected&&u.asked.length===asked0+1&&/read 04:00 ET, 3\.1 h ago/.test(u.stat('grok').title)&&/in 3\.8 d/.test(u.stat('claude:personal').title));
+        u.now=NOW;await u.api.shown();await sleep(20);
+        check('back at the first moment the lines are the first ones',same(u.says(),rest)&&first!==undefined);}
       // ---- snapshots and About
       const pic=u.api.picture();u.api.files('json');const keptB=JSON.parse(readNow(u.files[u.files.length-1].blob));
       check('the PNG\'s caption names the burn and each pill\'s number; the JSON carries the burn ['+pic.lines[pic.lines.length-1].slice(0,90)+']',/^burn: 15 min · where each subscription’s window lands at this view’s pace: Claude personal → 250% ▲ · /.test(pic.lines[pic.lines.length-1])&&
@@ -621,11 +661,19 @@
       o.q('.tk-refresh').click();await sleep(20);
       check('and it is not asked for burn again on that page',o.last().burn===undefined&&o.asked.filter(b=>b.burn).length===1);
       oldHost.remove();
+      // ---- a server from before the line: a view that ends at the ledger's edge says the same from the pills' own readings
+      const bareHost=document.createElement('div');bareHost.style.width='1300px';document.body.append(bareHost);const bb=burner(bareHost,{bare:true});await sleep(30);
+      check('a server that does not send the meter at the edge yet: the lines are the same, read from the pills\' own readings ['+bb.says().grok+' | '+bb.says().go+']',!('now' in bb.api.slots.main.answer.burn.pills[0])&&bb.api.slots.main.answer.burn.edge===undefined&&same(bb.says(),rest));
+      bareHost.remove();
+      const earlyHost=document.createElement('div');earlyHost.style.width='1300px';document.body.append(earlyHost);const eb=burner(earlyHost,{bare:true,early:true});await sleep(30);
+      check('there, a view that ends before the edge cannot know the meter now and says what it needs, never a number ['+eb.says()['claude:personal']+']',Object.values(eb.says()).every(t=>t==='needs a pane-server restart')&&
+        eb.all('.tk-pstat').every(n=>n.dataset.state==='unknown'&&/does not send the meter’s reading at the edge yet/.test(n.title))&&eb.all('.tk-pill').length===9&&painted(eb.canvas()));
+      earlyHost.remove();
       // ---- 390 px: the ribbon wraps
       const narrow=document.createElement('div');narrow.style.width='390px';document.body.append(narrow);const nb=burner(narrow);await sleep(20);
       const nr=nb.q('.tk-burn').getBoundingClientRect();
-      check('at 390 px the ribbon wraps onto several rows and nothing runs off the side ['+Math.round(nr.width)+' × '+Math.round(nr.height)+']',nr.height>40&&nr.width<=390&&nb.all('.tk-pill').every(b=>b.getBoundingClientRect().right<=nr.right+1)&&
-        narrow.scrollWidth<=narrow.clientWidth&&nb.geo().width<=390&&painted(nb.canvas()));
+      check('at 390 px the ribbon wraps onto several rows and nothing runs off the side, the lines under the pills included ['+Math.round(nr.width)+' × '+Math.round(nr.height)+']',nr.height>40&&nr.width<=390&&nb.all('.tk-pill').every(b=>b.getBoundingClientRect().right<=nr.right+1)&&
+        nb.all('.tk-pstat').every(n=>ink(n).right<=nr.right+1&&ink(n).left>=nr.left-1)&&same(nb.says(),rest)&&narrow.scrollWidth<=narrow.clientWidth&&nb.geo().width<=390&&painted(nb.canvas()));
       narrow.remove();
       // ---- a band-sized frame: the pop-up never covers the ribbon
       const bandB=document.createElement('iframe');bandB.title='A band-sized page with the overlay';bandB.style.cssText='display:block;border:0;width:900px;height:392px';document.body.append(bandB);

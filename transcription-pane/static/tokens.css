@@ -104,10 +104,19 @@ th.tk-special abbr.tk-code { color: #e9c9c4; }
 .tk-tip[hidden] { display: none; }
 /* Subscription burn: the ribbon of pills above the timeline (static/tokens.js paintRibbon, lightPills). A pill's colour is --pill. */
 .tk-tip { overflow: hidden; }
-.tk-burn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; min-height: 26px; margin: 2px 0 5px; }
+.tk-burn { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 6px; min-height: 26px; margin: 2px 0 5px; }
 .tk-burn[data-state="off"] { min-height: 0; }
 .tk-burnpick { padding: 1px 6px; font-size: 12px; }
 .tk-pills { display: contents; }
+/* A pill and, under it, the line of its meter now (tokens.js paintMeters), left-aligned with the pill's own words. The two
+   are one cell, as wide as the wider of them, and the pill is stretched to it: a short pill widens to its line, so no line
+   ever runs under the next pill. The line is the meter itself: it is not dimmed, lit or muted with its pill. */
+.tk-pcell { display: inline-flex; flex-direction: column; align-items: stretch; min-width: 0; max-width: 100%; }
+.tk-pstat { padding: 0 4px 0 7px; font-size: 11px; line-height: 14px; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; cursor: default; }
+.tk-pstat .tk-pnow { color: var(--ink); font-weight: 600; }
+.tk-pstat[data-state="old"], .tk-pstat[data-state="none"], .tk-pstat[data-state="unknown"] { font-style: italic; }
+.tk-pstat[data-state="old"] .tk-pnow { font-weight: normal; }
+.tk-burnkey { margin-left: 8px; font-size: 11px; font-weight: normal; color: var(--dim); opacity: .85; }   /* the ribbon's key, beside the timeline's heading */
 .tk-pill { display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: 12px; line-height: 18px; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 999px; padding: 0 8px 0 6px; cursor: pointer; white-space: nowrap; }
 .tk-pill .tk-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--pill); }
 .tk-pill .tk-pnum { font-variant-numeric: tabular-nums; color: #eef3fa; }
@@ -145,4 +154,5 @@ th.tk-special abbr.tk-code { color: #e9c9c4; }
   .tk-cvalue { font-size: 15px; }
   .tk-prow { grid-template-columns: minmax(10ch, 1fr) auto 7ch; }
   .tk-prow > :nth-child(4) { display: none; }
+  .tk-pstat { white-space: normal; }      /* a line longer than a phone is wide wraps inside its own cell */
 }

@@ -321,3 +321,87 @@ test('a pill\'s words on the fixture: the worse window, provisional, a balance, 
   assert.match(about,/Merged: zai default \+ main as main/);assert.match(about,/Left out: kimi main monthly:code \(the same meter as monthly\)/);
   assert.ok(!C.honesty(A.all).some(line=>/Subscription burn/.test(line)));
 });
+
+// ---- the meter now: the line under each pill
+test('a moment on New York\'s clock is written compactly as ET, EST or EDT as the date falls, on both sides of a clock change',()=>{
+  const at=(...ymdhm)=>Date.UTC(...ymdhm)/1000;                          // month from 0
+  assert.equal(C.fmtET(at(2026,10,28,8,14)),'2026-11-28 03:14 ET');      // Dan's own example: winter, five hours behind UTC
+  assert.equal(C.fmtET(at(2026,6,4,16,30)),'2026-07-04 12:30 ET');       // summer, four hours behind
+  assert.equal(C.fmtET(at(2027,2,14,6,59)),'2027-03-14 01:59 ET');assert.equal(C.fmtET(at(2027,2,14,7,0)),'2027-03-14 03:00 ET');     // clocks go forward: 01:59 EST, then 03:00 EDT
+  assert.equal(C.fmtET(at(2026,10,1,5,59)),'2026-11-01 01:59 ET');assert.equal(C.fmtET(at(2026,10,1,6,0)),'2026-11-01 01:00 ET');     // and back: 01:59 EDT, then 01:00 EST
+  assert.equal(C.fmtET(at(2026,10,1,6,0)+86400*7),'2026-11-08 01:00 ET');                                                             // a week of seconds across no change is the same hour
+  assert.equal(C.fmtET(at(2027,2,13,7,0)+86400),'2027-03-14 03:00 ET');                                                               // a day of seconds across the change is an hour later on the clock
+  assert.equal(C.fmtET(at(2026,11,31,5,0)),'2026-12-31 00:00 ET');assert.equal(C.fmtET(at(2027,0,1,4,59)),'2026-12-31 23:59 ET');     // midnight is 00:00; the year turns on New York's clock
+  assert.equal(C.fmtET(at(2026,10,28,8,14),{year:false}),'11-28 03:14 ET');                                                           // the line's own compact form
+  assert.equal(C.fmtET(T0+3*H,{date:false}),'06:00 ET');assert.equal(C.fmtET(null),'—');assert.equal(C.fmtET(NaN),'—');
+});
+
+test('the window a line speaks of is the one that binds: of those longer than five hours, the furthest used',()=>{
+  const w=(id,seconds,used)=>({id,label:id,seconds,used});
+  assert.equal(C.meterWindow([w('5h',18000,99),w('weekly',WEEK,26.4)]).id,'weekly');                                // never the five-hour one beside a longer one
+  assert.equal(C.meterWindow([w('5h',18000,0),w('weekly',WEEK,84.59),w('monthly',2592000,61.14)]).id,'weekly');     // a week nearer its end than its month
+  assert.equal(C.meterWindow([w('5h',18000,0),w('weekly',WEEK,12),w('monthly',2592000,61.14)]).id,'monthly');
+  assert.equal(C.meterWindow([w('5h',18000,0),w('weekly',WEEK,0),w('monthly',2592000,0)]).id,'monthly');            // equally used: the longer
+  assert.equal(C.meterWindow([w('5h',18000,12)]).id,'5h');                                                          // alone, the five-hour one is all there is
+  assert.equal(C.meterWindow([]),null);assert.equal(C.meterWindow(undefined),null);assert.equal(C.meterWindow([{id:'x',seconds:WEEK,used:null}]),null);
+  assert.deepEqual([18000,86400,WEEK,2592000,2678400].map(seconds=>C.windowWords({seconds})),['the five hours','the day','the week','the month','the month']);
+  assert.equal(C.windowWords({seconds:null,label:'pool',id:'p'}),'its pool window');
+});
+
+test('the line under a pill is the meter itself, now: what is used of its window and when it resets, in Eastern time; an old reading, a balance and no meter say so',()=>{
+  const burn=B.day.burn,by=Object.fromEntries(burn.pills.map(p=>[p.key,p])),NOW=T0+3*H+240,say=(pill,now=NOW,b=burn)=>C.meterWords(b,pill,now,B.day.asOf),line=(key,now)=>say(by[key],now);
+  assert.equal(burn.edge,T0+3*H);
+  assert.deepEqual(line('claude:personal').parts,[['tk-pnow','27% of the week'],['tk-pdim',' · 01-19 03:00 ET']]);
+  assert.deepEqual([line('claude:personal').text,line('claude:personal').state],['27% of the week · 01-19 03:00 ET','ok']);
+  assert.equal(line('claude:personal/fable').text,'5% of the week · 01-19 03:00 ET');             // Fable's own weekly meter
+  assert.equal(line('claude:work').text,'5% of the week · 01-17 03:00 ET');
+  assert.equal(line('chatgpt:work').text,'43% of the week · 01-15 09:00 ET');
+  assert.equal(line('kimi').text,'53% of the month · 01-28 03:00 ET');                             // 52.8 on the meter: a whole percent on the line
+  assert.equal(line('glm').text,'26% of the week · 01-18 21:00 ET');                               // its week, never its five hours
+  assert.deepEqual([line('grok').text,line('grok').state],['13% of the week 2.1 h ago · 01-18 11:00 ET','old']);   // not read for two hours: it says how old
+  assert.equal(line('grok',NOW+3600).text,'13% of the week 3.1 h ago · 01-18 11:00 ET');           // only an old reading's age moves, with the clock
+  assert.equal(line('claude:personal',NOW+3600).text,line('claude:personal').text);
+  assert.deepEqual([line('openrouter').text,line('openrouter').state],['$400 left · no reset','ok']);   // a cash balance: what is left, never a percent
+  assert.deepEqual([line('go').text,line('go').state],['no meter since 01-12 03:00 ET','none']);   // no meter reading: said, never a percent
+  assert.ok(!/%/.test(line('go').text+line('openrouter').text));
+  // its own explanation says it all in words: every window of the meter, whole dates, then the two meanings side by side
+  const title=line('claude:personal').title;
+  assert.match(title,/^Claude personal now · the meter at the ledger’s edge \(06:00 ET\) · Max\nweekly: 27\.0% used · read 06:00 ET · resets 2027-01-19 03:00 ET, in 3\.9 d\n/);
+  assert.match(title,/This line is the meter itself, now: .* It is the same in every view and under the pointer\.\nThe pill’s own number is another thing: → N% is where that window would land if the pace of this view, or of the bar you point at, kept up to its reset\.$/);
+  assert.match(line('glm').title,/\n5h: 0\.00% used · read 06:00 ET · resets 2027-01-15 10:00 ET, in 3\.9 h\nweekly: 26\.4% used · read 06:00 ET · resets 2027-01-18 21:00 ET, in 3\.6 d · the one on the line\n/);
+  assert.match(line('grok').title,/weekly: 13\.0% used · read 04:00 ET, 2\.1 h ago · resets/);assert.match(line('go').title,/^Go now: no meter reading since 2027-01-12 03:00 ET \(3\.1 d ago\)\. Its calls show as list-price dollars only, never a percent\.$/);
+  assert.match(line('openrouter').title,/prepaid credit: \$400 left · read 06:00 ET · a cash balance has no window and no reset, so no percent\nThis line is the balance itself, now\./);
+  // every case the fixture does not hold
+  const pill=(now,extra={})=>({key:'x',name:'X',plan:null,windows:[],now,...extra}),win=(over={})=>({id:'weekly',label:'weekly',seconds:WEEK,unit:'percent',limit:100,model:null,estimated:false,at:NOW-120,used:30,resetsAt:NOW+3*86400,stale:false,...over});
+  assert.equal(say(pill({windows:[win({estimated:true,used:84.59})]})).text,'85% of the week (est.) · 01-18 06:04 ET');                      // a ledger estimate says it is one
+  assert.match(say(pill({windows:[win({estimated:true})]})).title,/weekly: 30\.0% used \(an estimate: our own calls at list prices\) · read/);
+  assert.equal(say(pill({windows:[win({used:0.01})]})).text,'<1% of the week · 01-18 06:04 ET');assert.equal(say(pill({windows:[win({used:0})]})).text,'0% of the week · 01-18 06:04 ET');
+  assert.equal(say(pill({windows:[win({used:104.2})]})).text,'104% of the week · 01-18 06:04 ET');
+  assert.equal(say(pill({windows:[win({resetsAt:NOW+3*86400-31})]})).text,'30% of the week · 01-18 06:03 ET');      // a reset is written to the nearest minute:
+  assert.equal(say(pill({windows:[win({resetsAt:NOW+3*86400-29})]})).text,'30% of the week · 01-18 06:04 ET');      // a meter's 10:59:59 is 11:00
+  assert.equal(say(pill({windows:[win({resetsAt:NOW+320*86400})]})).text,'30% of the week · 2027-12-01 06:04 ET'); // most of a year away: with its year
+  assert.equal(say(pill({windows:[win({resetsAt:null})]})).text,'30% of the week · no reset time');                 // a window nobody has opened
+  assert.equal(say(pill({windows:[win({id:'5h',seconds:18000,used:90}),win({used:84.59,estimated:true}),win({id:'monthly',seconds:2592000,used:61.14,estimated:true})]})).text,'85% of the week (est.) · 01-18 06:04 ET');
+  const passed=say(pill({windows:[win({at:NOW-300,resetsAt:NOW-60})]}));                                           // its reset has passed since the reading: old, whatever its age
+  assert.deepEqual([passed.text,passed.state],['30% of the week 5 min ago · has reset since','old']);assert.match(passed.title,/its reset \(2027-01-15 06:03 ET\) has passed since/);
+  assert.equal(say(pill({windows:[win({at:NOW-5*H,stale:true,used:51.25,seconds:2592000,id:'monthly'})]})).text,'51% of the month 5.0 h ago · 01-18 06:04 ET');
+  const cash=say(pill({balance:{id:'credits',label:'prepaid credit',kind:'prepaid',at:NOW-7200,remaining:216.11,stale:true}}));
+  assert.deepEqual([cash.text,cash.state],['$216 left 2.0 h ago · no reset','old']);assert.equal(say(pill({balance:{id:'credits',at:NOW-60,remaining:42.5,stale:false}})).text,'$42.50 left · no reset');
+  assert.deepEqual([say(pill({since:null})).text,say(pill({since:null})).state],['no meter reading','none']);
+  assert.equal(say(pill({since:NOW-400*86400})).text,'no meter since 2025-12-11 06:04 ET');
+  const split=say(pill({split:['Claude personal','Fable personal','Claude work']},{name:'Claude'}));               // a family with no meter in an earlier view, read per login now
+  assert.deepEqual([split.text,split.state],['now metered as 3 pills','none']);assert.match(split.title,/Now it is read as Claude personal, Fable personal, Claude work: a view that ends now shows them\./);
+  // a server that does not send `now` yet: a view ending at the edge reads the same from the pills' own readings; an earlier view cannot know
+  const bare={...burn,edge:undefined,pills:burn.pills.map(({now,...rest})=>rest)};
+  assert.deepEqual(bare.pills.map(p=>C.meterWords(bare,p,NOW,B.day.asOf).text),burn.pills.map(p=>say(p).text));
+  assert.deepEqual(C.pillNow(bare,bare.pills[0],B.day.asOf),burn.pills[0].now);assert.deepEqual(C.pillNow(bare,bare.pills.find(p=>p.key==='go'),B.day.asOf),{since:T0-72*H});
+  const dayOld={...bare.pills.find(p=>p.key==='grok')};dayOld.windows=dayOld.windows.map(w=>({...w,reading:{...w.reading,at:T0+3*H-86401}}));
+  assert.deepEqual(C.pillNow(bare,dayOld,B.day.asOf),{since:T0+3*H-86401});                                        // read over a day before the edge: since when, never that percent
+  const earlier={...bare,asOf:B.day.asOf-3600},unknown=C.meterWords(earlier,earlier.pills[0],NOW,B.day.asOf);
+  assert.deepEqual([unknown.text,unknown.state],['needs a pane-server restart','unknown']);assert.equal(C.pillNow(earlier,earlier.pills[0],B.day.asOf),null);
+  assert.equal(C.meterWords({...burn,asOf:B.day.asOf-3600},burn.pills[0],NOW,B.day.asOf).text,line('claude:personal').text);   // with `now`, an earlier view says the same
+  // the two meanings are said where the ribbon explains itself: its key, its ⓘ and About, and the pill's own tooltip
+  assert.equal(C.BURN_KEY,'→ N%: where a subscription’s window lands at this pace · under each pill: what is used now, and when it resets (ET)');
+  assert.match(C.burnAbout(burn).join('\n'),/Under each pill: the meter itself, now\. .* It is the reading at the ledger’s edge, the same whatever window, stretch or bar is in view\. The pill’s → N% is where that window lands at a pace, and does change with them\./);
+  const ix=C.burnIndex(burn);assert.match(C.pillTitle(ix,ix.pills[0],T0,B.day.window.to),/\nThe line under the pill is another thing: the meter itself, now\.$/);
+});

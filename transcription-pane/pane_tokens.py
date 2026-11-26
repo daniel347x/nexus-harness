@@ -25,7 +25,8 @@ pace (`buildSeconds`), so the page knows when the next one is due.
 
 Asked with `burn`, a view's answer also carries the subscription burn of its grid (`_burn`): the meter readings the
 5-minute sampler stored in `quota_readings` say how much each subscription's window moved, the ledger's calls say when.
-It reads those two tables and nothing else: no provider, no registry file, no write.
+It reads those two tables and nothing else: no provider, no registry file, no write. Each pill also carries `now`, its
+subscription's meter at the ledger's edge whatever the view's window (`_burn_now`): the line under the pill.
 """
 from __future__ import annotations
 
@@ -822,7 +823,7 @@ BURN_CELLS = ((8 * 86400, 900), (45 * 86400, 3600), (None, 21600))   # a grid sp
 BURN_STEP = 60               # calls and readings meet at one-minute steps (five-minute steps would save a month's read 8% and
                              # call a fast meter's movement "outside" when both of its readings fall in one step)
 BURN_OVER = 100.0            # a window that lands over this runs out before its reset
-BURN_KEPT = 8                # burns kept while a build stands (one per grid)
+BURN_KEPT = 8                # burns kept while a build stands (one per grid; an earlier view also keeps the edge's, for `now`)
 BURN_GONE = 86400            # a window read this much less recently than its account's freshest one is no longer reported
 READINGS_OK = ('ok', 'manual')            # a reading that was read; stale, auth_needed, refresh_triggered … were not
 NORMALIZED = 'oc.sh usage --json'         # the source whose stored reading carries a window's whole description
@@ -1054,11 +1055,83 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
     return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves}
 
 
+def _burn_newest(conn, provider, labels, window, edge):
+    """One window's (or balance's) newest reading that was read at or before `edge`, under any of its account's labels,
+    however old: (moment, percent used or dollars left, reset time) or None. One step back on the window's own index."""
+    marks, column = ', '.join('?' * len(READINGS_OK)), 'remaining' if window.startswith('balance:') else 'used_percent'
+    best = None
+    for label in sorted(labels):
+        row = conn.execute(
+            f'SELECT observed_at, {column}, resets_at FROM quota_readings WHERE provider = ? AND account = ? AND window = ? '
+            f'AND observed_at <= ? AND {column} IS NOT NULL AND status IN ({marks}) ORDER BY observed_at DESC LIMIT 1',
+            (provider, label, window, edge) + READINGS_OK).fetchone()
+        if row is not None and (best is None or row[0] > best[0]):
+            best = row
+    return best
+
+
+def _now_of(pill, edge, stale_after, found=None):
+    """A pill's `now`, its meter at the ledger's edge, from its own windows: each with its newest reading (`found`: window
+    id → (moment, value, reset time), an earlier view's look-ups; without them the pill's own, a view that ends at the
+    edge), a cash balance likewise. Only what was read in the day before the edge is a reading now, whatever the view's
+    length: with none, `since` says when a meter of this subscription was last read (None: never)."""
+    def newest(key, mine, value):
+        row = (found or {}).get(key) or (mine['at'], mine[value], mine.get('resetsAt'))
+        return {'at': row[0], value: row[1], **({} if value == 'remaining' else {'resetsAt': row[2]}), 'stale': edge - row[0] > stale_after}
+    windows = [{'id': w['id'], 'label': w['label'], 'seconds': w['seconds'], 'unit': w['unit'], 'limit': w['limit'], 'model': w['model'],
+                'estimated': w['estimated'], **newest(w['id'], w['reading'], 'used')} for w in pill['windows']]
+    balance = pill.get('balance')
+    left = balance and {'id': balance['id'], 'label': balance['label'], 'kind': balance['kind'],
+                        **newest('balance:' + balance['id'], balance['reading'], 'remaining')}
+    out, read = {}, [w for w in windows if edge - w['at'] <= BURN_LEAD]
+    if read:
+        out['windows'] = read
+    if left and edge - left['at'] <= BURN_LEAD:
+        out['balance'] = left
+    if not out:
+        out['since'] = max([w['at'] for w in windows] + ([left['at']] if left else []), default=(pill.get('noMeter') or {}).get('since'))
+    return out
+
+
+def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
+    """Gives every pill its `now`: its subscription's meter at the ledger's edge (asof), the same whatever window the view
+    shows, for the line under the pill: its windows (or cash balance) as read in the day before the edge, else `since`,
+    when a meter of it was last read. A view that ends at the edge has it in its own newest readings. An earlier view
+    takes it from the pills of a view ending at the edge (the last quarter-hour's grid, kept in Cache.burns like any other:
+    one read per build), matched by key, else by family, account and model; where that view holds no reading of it, from
+    its own windows' newest readings that were read, looked up to the edge (`sources`: (pill key, window id) → (provider,
+    labels, window)). A family with no meter in the view that is read at the edge under pills this view does not have
+    (each login its own) gets `split`, their names. Never a reading after the edge, never a write."""
+    stale_after, metered = lib.posture.STALE_AFTER, 'quota_readings' in tables
+    if asof is None or hi >= asof:
+        for pill in pills:
+            pill['now'] = _now_of(pill, hi, stale_after)
+        return
+    cell = BURN_CELLS[0][1]
+    edge = _burn(conn, lib, cache, tables, (asof - cell, cell, 1), asof, asof)['pills']
+    by_key, read = {p['key']: p for p in edge}, lambda p: 'windows' in p['now'] or 'balance' in p['now']  # noqa: E731
+    for pill in pills:
+        who = (pill['family'], pill['account'], (pill['model'] or '').lower())
+        twin = by_key.get(pill['key']) or next((p for p in edge if (p['family'], p['account'], (p['model'] or '').lower()) == who), None)
+        if twin is not None and read(twin):
+            pill['now'] = twin['now']
+        elif pill['windows'] or pill.get('balance'):             # not read in the edge's day: when it last was
+            found = {name: _burn_newest(conn, provider, labels, window, asof)
+                     for (key, name), (provider, labels, window) in sources.items() if key == pill['key']} if metered else {}
+            pill['now'] = _now_of(pill, asof, stale_after, found)
+        elif twin is not None:                                   # calls and no meter, then and now
+            pill['now'] = twin['now']
+        else:
+            others = [p['name'] for p in edge if p['family'] == pill['family'] and read(p)]
+            pill['now'] = {'split': others} if others else {
+                'since': _burn_since(conn, lib, {pill['family']}, asof).get(pill['family']) if metered else None}
+
+
 # @beacon[
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf) and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Never a reading after asOf, never a write. Kept in Cache.burns while the build stands.,
+#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf) and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
 # ]
 def _burn(conn, lib, cache, tables, grid, t, asof):
     """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
@@ -1140,7 +1213,10 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
 
     def cells(usd):
         return [[index, round(value, 4)] for index, value in sorted(usd.items())]
-    pills = []
+
+    def source(acct, w):                                             # where a window's readings are stored: _burn_now's look-up
+        return w['provider'], (acct['labels'] if w['provider'] == acct['provider'] else {w['account']}), w['window']
+    pills, sources = [], {}
     for acct in accounts:
         family, named = acct['family'], several[acct['family']] > 1 or acct['origin'] == ENROLLED
         title = BURN_NAMES.get(family) or families.get(family) or family.removeprefix('provider:')
@@ -1159,6 +1235,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
                                            'name': w['model'] + ' ' + acct['account'] if named else title + ' ' + w['model'],
                                            'trips': int(sum(v[3] for at, v in acct['series'][word].items() if at >= view_step)), 'unpriced': None}
             newest, body = window(acct, w, 1 if family == 'glm' else 0)
+            sources[pill['key'], name] = source(acct, w)
             pill['windows'].append({
                 'id': name, 'label': w['label'], 'seconds': w['seconds'], 'unit': w['unit'] or 'percent', 'limit': w['limit'],
                 'scope': w['scope'], 'model': w['model'], 'estimated': w['estimated'],
@@ -1166,6 +1243,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         if acct['balance'] is not None:
             w = acct['balance']
             newest, body = window(acct, w, 2)
+            sources[base['key'], w['window']] = source(acct, w)
             base['balance'] = {'id': w['window'].split(':', 1)[1], 'label': w['label'], 'kind': w['kind'], 'unit': 'usd',
                                'reading': {'at': newest[0], 'remaining': -newest[1], 'stale': hi - newest[0] > stale_after}, **body}
         for pill in groups.values():
@@ -1186,7 +1264,8 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         return (FAMILY_ORDER.index(family) if family in FAMILY_ORDER else len(FAMILY_ORDER), family,
                 ACCOUNT_ORDER.index(account) if account in ACCOUNT_ORDER else len(ACCOUNT_ORDER), account, pill['model'] or '')
     pills.sort(key=place)
-    burn = {'asOf': hi, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
+    _burn_now(conn, lib, cache, tables, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
+    burn = {'asOf': hi, 'edge': hi if asof is None else asof, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
             'over': BURN_OVER, 'cold': lib.quota.STATE_COLD_BELOW, 'staleAfter': stale_after, 'pills': pills,
             'unmatched': [{'provider': provider, 'account': label, 'trips': trips, 'usd': round(usd, 4)}
                           for (provider, label), (trips, usd) in sorted(unmatched.items(), key=lambda kv: (-kv[1][0], kv[0]))],
@@ -1201,7 +1280,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). With two dimensions the pivot also carries its split bucket by bucket (_split: each timeline series in each bucket by every column it has there, sparse, the columns the pivot table folds away named beside it), which the timeline's pop-up reads. Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Asked with burn it adds the grid's subscription burn (_burn: pills, windows, periods and their cells), kept by build in Cache.burns; without it the answer is as it was. Reads only.,
+#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). With two dimensions the pivot also carries its split bucket by bucket (_split: each timeline series in each bucket by every column it has there, sparse, the columns the pivot table folds away named beside it), which the timeline's pop-up reads. Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Asked with burn it adds the grid's subscription burn (_burn: pills, windows, periods and their cells, and each pill's meter at the ledger's edge, now), kept by build in Cache.burns; without it the answer is as it was. Reads only.,
 # ]
 def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     """The answer for one normalized request (plan) on one read-only connection; `cache` carries what a build keeps."""
