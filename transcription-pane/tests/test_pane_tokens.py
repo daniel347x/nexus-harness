@@ -1109,3 +1109,191 @@ def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger, monkeypatc
     if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
         BURN_FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
     assert json.loads(BURN_FIXTURE.read_text(encoding='utf-8')) == answers
+
+
+# ------------------------------------------------------------------------------------------------ the Running list's gauges
+
+GAUGES_FIXTURE = FIXTURE.with_name('gauges.json')
+D = 86400.0
+INBOX19, INBOX18, ALLOC, HELPJOB, QUIET, ANCIENT = 'ses_inbox19', 'ses_inbox18', 'cc-alloc13', 'ses_helpjob', 'cc-quiet', 'cc-ancient'
+OLD_PROGRAM, ANCIENT_PROGRAM = '[ap:OLDPRG]', '[ap:ANCNTP]'
+# (id, root, program kind, seat role, stamp row, title): what a Running list holds beside programs
+RUNNING_SESSIONS = [
+    (INBOX19, 'job:manager-label:255:[ap:INBX19]', 'job', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-019'),
+    (INBOX18, 'job:manager-label:255:[ap:INBX18]', 'job', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-018'),
+    (ALLOC, 'job:manager-label:255:[ap:ALLC13]', 'job', 'allocator', 'MGR_TOOL.allocator', '▸ ⚡ quick worker · Allocator-013'),
+    (HELPJOB, 'job:manager-label:255:[ap:HLPJOB]', 'job', 'helper', 'HELPER.Implementer', '▸ ⚡ quick helper · [ap:HLPJOB] · helper · a sweep'),
+    (QUIET, 'job:manager-label:255:[ap:QUIETJ]', 'job', 'quick worker', None, '▸ ⚡ quick worker · a job gone quiet'),
+    (ANCIENT, 'job:manager-label:200:[ap:ANCNTJ]', 'job', 'quick worker', None, '▸ ⚡ quick worker · long ago'),
+    ('oldcond', OLD_PROGRAM, 'program', 'Conductor', 'CONDUCTOR', f'{OLD_PROGRAM}-001 · PROGRAM · two days ago'),
+    ('ancientcond', ANCIENT_PROGRAM, 'program', 'Conductor', 'CONDUCTOR', f'{ANCIENT_PROGRAM}-001 · PROGRAM · twenty days ago'),
+]
+# (id, session, timestamp): each a Claude round trip, numbered after CALLS for its tokens
+RUNNING_CALLS = [
+    ('k1', INBOX19, T0 + 1800), ('k2', INBOX19, T0 + 2 * H + 1800), ('k3', INBOX18, T0 - 2 * H), ('k4', INBOX18, T0 + 700),
+    ('k5', ALLOC, T0 + H + 1900), ('k6', HELPJOB, T0 + H + 400), ('k7', HELPJOB, T0 + 2 * H + 2500),
+    ('k8', QUIET, T0 - 30 * H), ('k9', ANCIENT, T0 - 10 * D), ('k10', 'oldcond', T0 - 2 * D), ('k11', 'ancientcond', T0 - 20 * D),
+]
+RUNNING_AT = {cid: (len(CALLS) + n, sid, at) for n, (cid, sid, at) in enumerate(RUNNING_CALLS)}
+
+
+def add_running(path):
+    """What a Running list shows beside the two programs: two inbox agents and an allocator (standing agents, each its own
+    quick worker), a quick job's helper, a job with no round trip since 30 hours before the window, another ten days
+    ago, and two programs last heard two and twenty days ago. Labelled and bounded again, as a build does."""
+    db = connect(path)
+    for sid, root, kind, role, row, title in RUNNING_SESSIONS:
+        db.execute('INSERT OR IGNORE INTO programs(id, name, kind) VALUES (?,?,?)', (root, title, kind))
+        db.execute('INSERT INTO sessions(id, backend, program_root, conductor_number, seat_role, stamp_row, parent_session, title, '
+                   'metadata, model) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                   (sid, 'opencode' if sid.startswith('ses_') else 'claude', root, 1 if role == 'Conductor' else None, role, row, None,
+                    title, '{}', 'claude-opus-5-5'))
+    for cid, (index, sid, at) in RUNNING_AT.items():
+        fresh, read, write, output = tokens_of(index)
+        db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, thinking_level, billing_account, input_uncached, '
+                   'cache_read, cache_write, output, reasoning, context_tokens, tool_count, usage_known, api_proxy_usd, model_start, '
+                   'model_end) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (cid, sid, at, 'anthropic', 'claude-opus-5-5', 'max', 'personal', fresh, read, write, output, None,
+                    fresh + read + write, 1, 1, 0.25, at - 5, at + 2))
+    update_session_bounds(db)
+    usage_db_lines.label_lines(db)
+    db.commit()
+    db.close()
+    return path
+
+
+def running_tokens(*cids):
+    return sum(sum(tokens_of(RUNNING_AT[cid][0])) for cid in cids)
+
+
+def gauges(path, last=3 * H, bucket=3600, **body):
+    return pane_tokens.read({'schemaVersion': 1, 'last': last, 'bucket': bucket, 'gauges': True, **body}, path)
+
+
+def test_gauges_are_the_views_own_fold_by_program_and_seat_role_given_whole(ledger):
+    """One answer for every gauge: each program's and lane's tokens, by seat role and by bucket, are the Tokens view's own
+    for the same window (its rows, its pivot's cells and its timeline's series)."""
+    add_running(ledger)
+    answer = gauges(ledger)
+    view = pane_tokens.read({'schemaVersion': 1, 'last': 3 * H, 'bucket': 3600, 'groupBy': ['program', 'role'], 'top': 40}, ledger)
+    g, count = answer['gauges'], answer['bucket']['count']
+    assert answer['window'] == view['window'] and answer['bucket'] == view['bucket'] and answer['asOf'] == view['asOf'] == T0 + 3 * H
+    assert answer['builtAt'] == view['builtAt'] and answer['buildSeconds'] == view['buildSeconds'] and g['measure'] == 'tokens'
+    rows = {row['key']: row for row in view['rows']}
+    assert set(g['programs']) == set(rows) and FULL in rows and 'lane:inbox' in rows
+    for key, program in g['programs'].items():
+        assert (program['tokens'], program['trips']) == (rows[key]['tokens'], rows[key]['trips']), key
+        assert sum(cell[2] for cell in program['cells']) == program['tokens'] and program['cells'] == sorted(program['cells'])
+        assert all(0 <= cell[0] < count and cell[2] > 0 for cell in program['cells'])
+        assert program['lane'] is key.startswith('lane:') and (program['label'] is None) is not program['lane']
+    assert g['total'] == {'tokens': view['totals']['tokens'], 'trips': view['totals']['trips'], 'sessions': view['totals']['sessions']}
+    names = [role['key'] for role in g['roles']]
+    assert names == [column['key'] for column in view['pivot']['columns']]          # largest first, as the view orders them
+    assert [role['tokens'] for role in g['roles']] == [column['tokens'] for column in view['pivot']['columns']]
+    assert {role['key']: role['tag'] for role in g['roles']}['unknown'] == 'missing' and {'Conductor', 'implementer', 'helper', 'inbox agent', 'allocator'} <= set(names)
+    by_role, by_bucket = {}, {key: [0] * count for key in g['programs']}
+    for key, program in g['programs'].items():
+        for bucket, role, tokens in program['cells']:
+            by_role[key, names[role]] = by_role.get((key, names[role]), 0) + tokens
+            by_bucket[key][bucket] += tokens
+    assert by_role == {(cell['row'], cell['column']): cell['tokens'] for cell in view['pivot']['cells'] if cell['tokens']}
+    for series in view['series']:
+        values = series['values']
+        assert by_bucket[series['key']] == [sum(values[name][i] for name in ('fresh', 'cacheRead', 'cacheWrite', 'output', 'reasoning'))
+                                            for i in range(count)], series['key']
+    assert g['programs'][FULL]['usageUnknown'] == 1                      # the round trip of unknown usage is counted, never a token
+
+
+def test_gauges_give_the_sessions_outside_a_program_one_by_one_with_the_ledgers_own_key(ledger):
+    """A Running entry that is a session tree (a quick worker with its helpers, a fork) is matched by its sessions: the
+    answer lists every session outside a program of its own, and only those; a standing agent's lane is named."""
+    add_running(ledger)
+    g = gauges(ledger)['gauges']
+    names = [role['key'] for role in g['roles']]
+    assert set(g['sessions']) == {'mgr', 'cc-fork1', 'job', 'boom', 'tap', 'ghost', INBOX19, INBOX18, ALLOC, HELPJOB}
+    assert not {'cond', 'impl21', 'qcond', 'qw', QUIET, ANCIENT} & set(g['sessions'])     # a program's own sessions are its program's
+    for sid, session in g['sessions'].items():
+        assert sum(cell[1] for cell in session['cells']) == session['tokens'] > 0 and session['cells'] == sorted(session['cells'])
+    by = {sid: (session['program'], session['via'], names[session['role']]) for sid, session in g['sessions'].items()}
+    assert by[INBOX19] == by[INBOX18] == ('lane:inbox', None, 'inbox agent') and by[ALLOC] == ('lane:allocator', None, 'allocator')
+    assert by[HELPJOB] == ('lane:unattributed', None, 'helper') and by['job'] == ('lane:unattributed', None, 'quick worker')
+    assert by['cc-fork1'] == (QUICK, 'forklift', 'fork / forklift') and by['mgr'] == ('lane:managers', None, 'Manager')
+    assert by['ghost'] == ('lane:unattributed', None, 'unknown')                         # round trips with no session row at all
+    assert g['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+    assert g['sessions'][INBOX19]['tokens'] == running_tokens('k1', 'k2') and g['sessions'][INBOX19]['cells'] == [
+        [0, running_tokens('k1')], [2, running_tokens('k2')]]
+    assert g['programs']['lane:inbox']['tokens'] == running_tokens('k1', 'k2', 'k4') and g['programs']['lane:inbox']['label'] == 'Inbox agent'
+    fork = expected_tokens(members(ALL, lambda sid: sid == 'cc-fork1'))
+    assert g['sessions']['cc-fork1']['tokens'] == fork                                   # the forklift's own tokens, session by session
+    assert g['programs'][QUICK]['tokens'] == expected_tokens(members(ALL, lambda sid: sid in ('qcond', 'qw', 'cc-fork1')))   # and in the program it launched
+
+
+def test_gauges_tell_no_tokens_in_the_range_from_what_the_ledger_does_not_hold(ledger):
+    """known: the recent keys without a round trip in this window, each with its newest one. A key in neither place has
+    no round trip in the ledger since the cut (seven days for a program or lane, three for an outside session)."""
+    add_running(ledger)
+    g = gauges(ledger)['gauges']
+    known = g['known']
+    assert (known['programDays'], known['sessionDays'], known['olderPrograms']) == (7, 3, 0)
+    assert known['programs'] == {OLD_PROGRAM: int(T0 - 2 * D)} and ANCIENT_PROGRAM not in g['programs']
+    assert known['sessions'] == {QUIET: [int(T0 - 30 * H), 'lane:unattributed']} and ANCIENT not in g['sessions']
+    hour = gauges(ledger, last=H, bucket=300)['gauges']                                  # the window's last hour only
+    assert set(hour['programs']) == {FULL, QUICK, 'lane:managers', 'lane:unattributed', 'lane:inbox'}
+    assert hour['known']['programs'] == {OLD_PROGRAM: int(T0 - 2 * D), 'lane:boom': int(T0 + H + 200), 'lane:allocator': int(T0 + H + 1900)}
+    assert hour['known']['sessions'][ALLOC] == [int(T0 + H + 1900), 'lane:allocator'] and hour['known']['sessions']['cc-fork1'] == [int(T0 + 50), QUICK]
+    assert set(hour['sessions']) == {'mgr', 'tap', INBOX19, HELPJOB} and INBOX18 in hour['known']['sessions']
+    month = gauges(ledger, last=30 * D, bucket=86400)                                    # a long range stays a small answer
+    wide = month['gauges']
+    assert month['bucket']['count'] == 31 and wide['known'] == {'programs': {}, 'sessions': {}, 'programDays': 7, 'sessionDays': 3, 'olderPrograms': 1}
+    assert OLD_PROGRAM in wide['programs'] and ANCIENT_PROGRAM not in wide['programs']   # nothing of it in the last seven days: it cannot be running
+    assert QUIET in wide['sessions'] and ANCIENT not in wide['sessions']
+    assert wide['total']['tokens'] > sum(program['tokens'] for program in wide['programs'].values())   # the window's own total stays whole
+
+
+def test_gauges_take_a_window_and_a_bucket_only_and_are_kept_by_build_like_any_answer(ledger, pane):
+    for body in ({'groupBy': ['kind']}, {'programs': 'quick'}, {'burn': True}, {'mode': 'window'}, {'measure': 'tokens'}, {'top': 3}):
+        with pytest.raises(pane_tokens.TokensError) as refused:
+            pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'gauges': True, **body})
+        assert refused.value.code == 400 and 'gauges takes a window and a bucket only' in str(refused.value)
+    for bad in (1, 'yes', None):
+        with pytest.raises(pane_tokens.TokensError):
+            pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'gauges': bad})
+    plain, asked = pane_tokens.plan({'schemaVersion': 1, 'last': 3600}), pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'gauges': True})
+    assert plain['gauges'] is False and asked['gauges'] is True and plain['key'] != asked['key']
+    before = hashlib.sha256(ledger.read_bytes()).hexdigest()
+    body = {'schemaVersion': 1, 'last': 3 * H, 'bucket': 3600, 'gauges': True}
+    tokens = owner(ledger)
+    code, first = tokens.answer(body)
+    assert code == 200 and first['cacheHit'] is False and first['status'] == 'ok' and 'series' not in first and 'rows' not in first
+    assert tokens.answer(dict(body))[1]['cacheHit'] is True and tokens.reads == 1
+    assert tokens.answer({**body, 'bucket': 900})[1]['bucket']['count'] == 12 and tokens.reads == 2
+    assert tokens.answer(BODY)[1]['totals']['trips'] == N_ALL and tokens.reads == 3      # a view beside it is as it always was
+    assert hashlib.sha256(ledger.read_bytes()).hexdigest() == before
+    code, _, payload = request(pane, body)                                              # through the route, behind its guard
+    assert code == 200 and payload['gauges']['programs'][FULL]['tokens'] == first['gauges']['programs'][FULL]['tokens']
+    assert request(pane, body, headers=[('Origin', 'http://foreign.invalid')])[0] == 403
+    code, _, payload = request(pane, {**body, 'filters': {'kind': ['audit']}})
+    assert code == 400 and 'gauges takes a window and a bucket only' in payload['error']
+
+
+def test_the_browser_gauges_fixture_is_this_modules_own_answers(ledger):
+    """tests/running-gauges.html and running-gauges.test.cjs draw from these: pane_tokens' own gauges answers for the
+    synthetic ledger with add_running's sessions, one per range the list offers, and the day's again after another build.
+    OC_WRITE_TOKENS_FIXTURE=1 writes the file again."""
+    add_running(ledger)
+    ranges = {'1h': (H, 300), '6h': (6 * H, 900), '24h': (D, 3600), '7d': (7 * D, 21600), '30d': (30 * D, 86400)}
+    answers = {name: gauges(ledger, last=last, bucket=bucket) for name, (last, bucket) in ranges.items()}
+    assert [answers[name]['bucket']['count'] for name in ranges] == [12, 24, 24, 28, 31]
+    with closing(sqlite3.connect(ledger)) as db:                  # another build lands: one more round trip of the full program's Conductor
+        db.execute("INSERT INTO calls(id, session_id, timestamp, provider, model, input_uncached, cache_read, cache_write, output, usage_known, "
+                   "model_start, model_end) VALUES ('later', 'cond', ?, 'anthropic', 'claude-opus-5-5', 500, 900000, 4000, 700, 1, ?, ?)",
+                   (T0 + 3 * H + 600, T0 + 3 * H + 590, T0 + 3 * H + 602))
+        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (2, ?, ?, ?, ?)',
+                   (T0 + 3 * H + 900, T0 + 3 * H + 930, T0, T0 + 3 * H + 900))
+        db.commit()
+    answers['24h-next'] = gauges(ledger, last=D, bucket=3600)
+    assert answers['24h-next']['asOf'] == T0 + 3 * H + 900 and answers['24h-next']['gauges']['programs'][FULL]['tokens'] == answers['24h']['gauges']['programs'][FULL]['tokens'] + 905200
+    answers = json.loads(json.dumps(answers))
+    if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
+        GAUGES_FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    assert json.loads(GAUGES_FIXTURE.read_text(encoding='utf-8')) == answers

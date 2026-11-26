@@ -27,6 +27,11 @@ Asked with `burn`, a view's answer also carries the subscription burn of its gri
 5-minute sampler stored in `quota_readings` say how much each subscription's window moved, the ledger's calls say when.
 It reads those two tables and nothing else: no provider, no registry file, no write. Each pill also carries `now`, its
 subscription's meter at the ledger's edge whatever the view's window (`_burn_now`): the line under the pill.
+
+Asked with `gauges` (a window and a bucket, nothing else), the answer is another, smaller one (`_gauges`): the same fold
+by program and seat role, given whole for every program and lane, and session by session for the work outside a program
+(the lanes, a forklift's own sessions), so the desktop's Running list can draw one tiny bar chart per entry from one
+kept answer, whatever is running.
 """
 from __future__ import annotations
 
@@ -115,9 +120,14 @@ def plan(body):
     if not isinstance(body, dict) or type(body.get('schemaVersion')) is not int or body['schemaVersion'] != SCHEMA:
         raise TokensError(400, 'Tokens takes schemaVersion 1')
     extra = set(body) - {'schemaVersion', 'last', 'from', 'to', 'bucket', 'mode', 'programs', 'groupBy', 'filters',
-                         'measure', 'top', 'lines', 'hist', 'refresh', 'burn'}
+                         'measure', 'top', 'lines', 'hist', 'refresh', 'burn', 'gauges'}
     if extra:
         raise TokensError(400, 'Tokens does not take ' + ', '.join(sorted(extra)))
+    if type(body.get('gauges', False)) is not bool:
+        raise TokensError(400, 'gauges is true or false')
+    # The Running list's gauges are one fixed fold (every program by seat role): a window and a bucket, nothing to choose.
+    if body.get('gauges') and (chosen := set(body) - {'schemaVersion', 'last', 'from', 'to', 'bucket', 'refresh', 'gauges'}):
+        raise TokensError(400, 'gauges takes a window and a bucket only, not ' + ', '.join(sorted(chosen)))
     out = {'last': None, 'from': None, 'to': None}
     if 'last' in body:
         if 'from' in body or 'to' in body:
@@ -178,6 +188,7 @@ def plan(body):
         if type(body.get(flag, False)) is not bool:
             raise TokensError(400, f'{flag} is true or false')
         out[flag] = body.get(flag, False)
+    out['gauges'] = body.get('gauges', False)
     out['key'] = json.dumps({k: v for k, v in out.items() if k != 'refresh'}, sort_keys=True, separators=(',', ':'))
     return out
 
@@ -1276,11 +1287,107 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
     return burn
 
 
+# ------------------------------------------------------------------------------------------------ the Running list's gauges
+
+GAUGE_PLAN = {'programs': 'all', 'filters': {}, 'group': ['program', 'role'], 'family': None, 'measure': 'tokens'}
+# Only what may be running now is given: a program or lane with a round trip in the last GAUGE_PROGRAM_DAYS before the
+# window's end, a session outside a program with one in the last GAUGE_SESSION_DAYS. A long range stays a small answer.
+GAUGE_PROGRAM_DAYS, GAUGE_SESSION_DAYS = 7, 3
+
+
+def _outside(entry):
+    """A session outside a program of its own: filed in a lane, or a forklift's (counted in the program it launched)."""
+    return entry['via'] == 'forklift' or entry['program'].startswith('lane:')
+
+
+# @beacon[
+#   id=opc-pane@_gauges,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one run of the pane's own Fold by program and seat role over the window, so every figure is the Tokens view's for the same window (tokens with cache reads; a round trip in the window that holds its recorded time, in the bucket of its start; program by _program, forklift_programs, _lane). It gives the fold whole, whatever is running, for the keys that may be running now (recent: a program or lane with a round trip in the last GAUGE_PROGRAM_DAYS before the window's end, a session outside a program in the last GAUGE_SESSION_DAYS): roles (every seat role with tokens in the window, largest first; unknown tagged missing), programs (each recent program handle and lane with tokens in the window: tokens, round trips, those of unknown usage, and sparse cells [bucket, role index, tokens]), sessions (the recent ones outside a program of their own, the lanes' and a forklift's: the ledger's program key, via, role index, tokens and cells [bucket, tokens], for an entry that is a session tree), standing (the lanes that are one standing agent: the inbox agent, the allocator), and known (the recent keys with no round trip in this window: a program's or lane's newest round trip, an outside session's with its program key), so the page can tell an entry with no tokens in the range from one the ledger does not hold. With the frontier (asOf, builtAt, buildSeconds) like every answer; no titles, rates or lifetime totals are read. The page matches rows to keys and draws (static/running-gauges.js). Reads only; kept by build like any answer.,
+# ]
+def _gauges(conn, lib, directory, plan_, window, frontier):
+    """One answer for every gauge of the Running list; see the beacon above."""
+    f, t = window
+    asof, source, built, newest = frontier
+    off = _offset(t)
+    size, adjusted = choose_bucket(t - f, plan_['bucket'])
+    t0 = math.floor((f + off) / size) * size - off
+    count = max(1, math.ceil((t - t0) / size))
+    fold = Fold(conn, lib, directory, GAUGE_PLAN, (f, t), {}).run((t0, size, count, f))
+    tags = fold.infos.get('~ptags', {})
+    order = sorted(fold.columns, key=lambda key: (-fold.columns[key].tokens(), key))
+    index = {key: n for n, key in enumerate(order)}
+    lanes = lib.usage.LANE_NAMES
+    program_cut, session_cut = t - GAUGE_PROGRAM_DAYS * 86400, t - GAUGE_SESSION_DAYS * 86400
+    recent_programs, recent_sessions = {}, {}                # what the ledger holds that may be running now
+    for sid, e in directory.sessions.items():
+        last = e['last']
+        if last is None:
+            continue
+        if last >= program_cut and last > recent_programs.get(e['program'], 0):
+            recent_programs[e['program']] = last
+        if last >= session_cut and _outside(e):
+            recent_sessions[sid] = last
+    programs, older = {}, 0
+    for key, acc in fold.rows.items():
+        if key not in recent_programs and (acc.last or 0) < program_cut:
+            older += 1                                       # in a long window only: nothing of it since the cut
+            continue
+        programs[key] = {'lane': key.startswith('lane:'), 'label': lanes.get(key[5:], key[5:]) if key.startswith('lane:') else None,
+                         'tokens': acc.tokens(), 'trips': int(acc.t[TRIPS]), 'usageUnknown': int(acc.t[USAGE_UNKNOWN]), 'cells': []}
+    for (program, role), cell in fold.cells.items():
+        if program in programs:
+            for bucket, slot in cell.buckets.items():
+                tokens = slot[1] + slot[2] + slot[3] + slot[4] + slot[5]
+                if tokens:
+                    programs[program]['cells'].append([bucket, index[role], tokens])
+    for entry in programs.values():
+        entry['cells'].sort()
+    sessions = {}
+    for bucket, peak in fold.peaks.items():
+        for sid, tokens in peak.items():
+            if sid is None or not tokens:
+                continue
+            e = directory.entry(sid)
+            if not _outside(e) or (sid not in recent_sessions and t0 + (bucket + 1) * size < session_cut):
+                continue
+            mine = sessions.get(sid)
+            if mine is None:
+                mine = sessions[sid] = {'program': e['program'], 'via': e['via'], 'role': index[fold.value('role', e, None, None)[0]],
+                                        'tokens': 0, 'cells': []}
+            mine['tokens'] += tokens
+            mine['cells'].append([bucket, tokens])
+    for entry in sessions.values():
+        entry['cells'].sort()
+    known = {'programs': {key: int(last) for key, last in sorted(recent_programs.items()) if key not in fold.rows},
+             'sessions': {sid: [int(last), directory.sessions[sid]['program']] for sid, last in sorted(recent_sessions.items())
+                          if sid not in sessions},
+             'programDays': GAUGE_PROGRAM_DAYS, 'sessionDays': GAUGE_SESSION_DAYS, 'olderPrograms': older}
+    return {
+        'schemaVersion': SCHEMA, 'status': 'ok',
+        'asOf': asof, 'asOfSource': source, 'builtAt': built, 'newestRoundTrip': newest, 'buildMinutes': 15,
+        'buildSeconds': _pace(conn), 'zone': ZONE,
+        'window': {'from': f, 'to': t, 'fromIso': _iso(f), 'toIso': _iso(t), 'mode': 'window', 'last': plan_['last'], 'pieces': None},
+        'bucket': {'seconds': size, 'count': count, 't0': t0, 'auto': not plan_['bucket'], 'adjusted': adjusted,
+                   'asked': plan_['bucket'] or None},
+        'gauges': {
+            'measure': 'tokens',
+            'roles': [{'key': key, 'label': key, 'tag': tags[key], 'tokens': fold.columns[key].tokens(),
+                       'trips': int(fold.columns[key].t[TRIPS])} for key in order],
+            'programs': programs, 'sessions': sessions,
+            'standing': {'lane:' + lane: lanes[lane] for lane in sorted(set(lib.usage.STANDING_ROOTS.values()))},
+            'known': known,
+            'total': {'tokens': fold.total.tokens(), 'trips': int(fold.total.t[TRIPS]), 'sessions': len(fold.total.sessions)},
+        },
+    }
+
+
 # @beacon[
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). With two dimensions the pivot also carries its split bucket by bucket (_split: each timeline series in each bucket by every column it has there, sparse, the columns the pivot table folds away named beside it), which the timeline's pop-up reads. Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Asked with burn it adds the grid's subscription burn (_burn: pills, windows, periods and their cells, and each pill's meter at the ledger's edge, now), kept by build in Cache.burns; without it the answer is as it was. Reads only.,
+#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). With two dimensions the pivot also carries its split bucket by bucket (_split: each timeline series in each bucket by every column it has there, sparse, the columns the pivot table folds away named beside it), which the timeline's pop-up reads. Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Asked with burn it adds the grid's subscription burn (_burn: pills, windows, periods and their cells, and each pill's meter at the ledger's edge, now), kept by build in Cache.burns; without it the answer is as it was. Asked with gauges (a window and a bucket only) it returns _gauges' answer instead: the same fold by program and seat role given whole, for the Running list's gauges. Reads only.,
 # ]
 def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     """The answer for one normalized request (plan) on one read-only connection; `cache` carries what a build keeps."""
@@ -1296,6 +1403,8 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
         f, t = end - plan_['last'], end
     else:
         f, t = plan_['from'], plan_['to']
+    if plan_.get('gauges'):                              # the Running list's gauges: another, smaller answer
+        return _gauges(conn, lib, directory, plan_, (f, t), (asof, source, built, newest))
     base_key = (f, t)
     base = cache.bases.get(base_key)
     if base is None:
@@ -1596,7 +1705,7 @@ class _Job:
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/tokens's owner: one worker thread reads the usage ledger read-only (mode=ro, one BEGIN per answer; the path from usage_db_quota.default_db, OC_USAGE_DB honoured), never in a request thread. Answers are kept by (newest completed build's until, normalized request) and reused until a new build lands or refresh asks; identical requests in flight share one read; a gone page stops waiting. The body's burn flag is part of that key (a view with its subscription burn is another kept answer; a server that predates it refuses the body with a 400, and the page asks again without it). 200 the answer plus servedAt and cacheHit; 502 a plain error (the page keeps its last good answer); 400 a bad body. No poller here (a shown page checks by asking its small kept question again), no store, no write, no provider read.,
+#   comment=POST /api/tokens's owner: one worker thread reads the usage ledger read-only (mode=ro, one BEGIN per answer; the path from usage_db_quota.default_db, OC_USAGE_DB honoured), never in a request thread. Answers are kept by (newest completed build's until, normalized request) and reused until a new build lands or refresh asks; identical requests in flight share one read; a gone page stops waiting. The body's burn flag is part of that key (a view with its subscription burn is another kept answer; a server that predates it refuses the body with a 400, and the page asks again without it), and so is gauges (the Running list's one answer per range, _gauges; a server that predates it refuses that body with a 400 too). 200 the answer plus servedAt and cacheHit; 502 a plain error (the page keeps its last good answer); 400 a bad body. No poller here (a shown page checks by asking its small kept question again), no store, no write, no provider read.,
 # ]
 class PaneTokens:
     def __init__(self, *, path=None, clock=time.time, start=None, lib=None):
