@@ -453,3 +453,77 @@ test('P4.43 a Programs count reads the whole outline at the marks cadence', depe
     }
   });
 });
+
+test('P4.50 a completed outline cannot certify a ledger counted before that outline', dependent, async t => {
+  const {createConversationReader} = require('../static/conversation-reader.js');
+  const {createConversation} = require('../static/conversation.js');
+  const f = runtime(), data = makeScaleFixture({source: 'history', rows: 50, seed: 'P44-parser-boundary'});
+  const descriptor = {key: [data.sessionKey, 'history', 'main'],
+    projection: {backend: 'claude', history: true}, archive: 'claude', manager: true};
+  const reads = {available: true, gone: () => false, watch() {}, isRead: () => false};
+  const modelReplies = [], outlineReplies = [], requests = [], ledgerPasses = [];
+  const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
+    sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
+  const page = (events, more = false) => ({schemaVersion: 1, ...binding, events,
+    eventUpdates: [], summaryUpdates: [], hasMore: more, rowsAhead: more,
+    nextCursor: more ? 'fixture_next' : null});
+  const reader = createConversationReader({includeEnvelope: true, fetch: async url => {
+    assert.ok(url === '/fixture/model' || url === '/fixture/outline', 'The parser reads a scripted fixture route.');
+    const queue = url === '/fixture/model' ? modelReplies : outlineReplies;
+    assert.ok(queue.length, 'The parser has a scripted response for ' + url);
+    const response = queue.shift();
+    return {status: 200, text: async () => JSON.stringify(response)};
+  }});
+  const model = createConversation({reader: {read: request => reader.read({...request, url: '/fixture/model'})},
+    schedule: async () => {}});
+  const owner = f.api.createConversationRounds({model, descriptor: () => descriptor, marks: () => reads,
+    host: {nodeOf: () => null, tracker: () => f.tracker, tasks: () => [],
+      epoch: () => data.epoch, outlineEnd: () => 40, keepReading: () => true,
+      validPage: (value, epoch) => Array.isArray(value?.events) && value.fileEpoch === epoch &&
+        value.sessionRef === binding.sessionRef && value.scopeRef === binding.scopeRef,
+      async readPage(request) {
+        requests.push({...request});
+        const result = await reader.read({url: '/fixture/outline', range: {fromSeq: request.fromSeq},
+          binding: {...binding, fileEpoch: request.fileEpoch}});
+        return result.envelope;
+      },
+      changed() {}}});
+  // Record caller ledger passes without constraining any recount the owner may perform itself.
+  const ledger = () => {
+    const resident = Array.from(owner.items(), item => item.seq), outline = owner.outlineView();
+    const result = owner.rounds();
+    ledgerPasses.push({resident, outline, total: result.total});
+    return result;
+  };
+  const projected = events => events.map(event => ownerItem(f, event, descriptor.projection));
+  try {
+    modelReplies.push(page(data.events.slice(40)));
+    await model.open({at: 40, binding, viewId: data.viewId});
+    assert.equal(model.snapshot().lastError, null, 'The production C3 model accepted the JSON reader result.');
+    const before = ledger().total;
+    assert.deepEqual(ledgerPasses[0].resident, Array.from({length: 10}, (_, i) => i + 40),
+      'The first caller ledger pass covers only resident positions 40 through 49.');
+    assert.equal(ledgerPasses[0].outline, null, 'The resident ledger was counted before an outline existed.');
+    assert.equal(before, f.context.opcSeenLatest.unread(projected(data.events.slice(40)), {history: 'claude', reads}));
+    assert.equal(before, 6, 'The named resident window contains six unread replies.');
+
+    outlineReplies.push(page(data.events.slice(0, 40), true));
+    await owner.start();
+    const outline = owner.outline();
+    assert.equal(outline.state, 'completeThrough', 'The outline reached its resident-head target.');
+    assert.equal(outline.end, 40);
+    assert.equal(outline.completeThrough, 40);
+    assert.deepEqual(Array.from(owner.outlineView().items, item => item.seq),
+      Array.from({length: 40}, (_, i) => i), 'The completed outline covers every position before the resident window.');
+    assert.deepEqual(requests.map(request => request.fromSeq), [0]);
+    assert.equal(ledgerPasses.length, 1, 'No caller ledger pass occurred between the resident count and outline completion.');
+    const exact = f.context.opcSeenLatest.unread(projected(data.events), {history: 'claude', reads});
+    assert.equal(exact, 30, 'The real engine counts all 50 covered rows, not just the resident window.');
+    const total = plain(owner.total());
+    const afterLedger = ledger().total;
+    t.diagnostic(JSON.stringify({before, exact, total, end: outline.end, afterLedger}));
+    assert.equal(afterLedger, exact, 'The ordinary next ledger pass proves that the joined prefix changes the count.');
+    assert.ok(!total.complete || total.unread === exact,
+      'A count advertised as complete must include the newly joined prefix, or remain incomplete until the next ledger pass.');
+  } finally { owner.dispose(); model.close(); }
+});
