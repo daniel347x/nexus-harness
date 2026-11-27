@@ -46,6 +46,15 @@
   function count(value,field) {if(value==null)return null;if(Number.isSafeInteger(value)&&value>=0)return value;warn(field);return null;}
   function callStatus(value) {if(Object.hasOwn(CALL_STATUS,value))return CALL_STATUS[value];warn('call status');return 'unknown';}
   function element(tag, text, cls) { const node = document.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
+  // Q2 call-view protection (U25 §6/§14): the host's selected(node) rule (sessions.js 5897-5902), scoped to one node; no layout read.
+  function within(node,child){for(let at=child;at;at=at.parentNode)if(at===node)return true;return false;}
+  function holdsSelection(node){
+    const selection=node?.ownerDocument?.getSelection?.();if(!node || !selection || selection.isCollapsed || !selection.rangeCount)return false;
+    if(within(node,selection.anchorNode)||within(node,selection.focusNode))return true;
+    for(let i=0;i<selection.rangeCount;i++)try{if(selection.getRangeAt(i).intersectsNode(node))return true;}catch(_){/* detached range */}
+    return false;
+  }
+  function holdsFocus(node){return !!node && within(node,node.ownerDocument?.activeElement);}
   function speakable(event) {return typeof event?.uuid==='string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid) && !!globalThis.opcReadAloud;}
   function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
     function paintReply(row){if(!row.reply)return;const on=!!row.starData,waiting=String(on && !!replyView()?.waiting(row.starData.key));
@@ -182,6 +191,8 @@
       // Head, rail states, note line, tool bars and facts follow `cur`; body visibility and prose/thinking DOM follow `event`.
       const cur=row.record?.event ?? event,curEpoch=row.record?.deferred?.epoch ?? epoch;
       const f=projectEvent(event,ctx.descriptor),cf=cur===event?f:projectEvent(cur,ctx.descriptor);
+      // A held repaint: adoptFacts paints the model's record.rendered (event) while record.event (cur) is newer; only then do call views Dan is using keep their painted DOM.
+      const held=cur!==event;
       const node=row.node,oc=ctx.backend==='opencode',hist=ctx.archived;
       // A readable time where the UUID used to be; the UUID stays on hover only.
       const when=fullTime(cur.time),odd=cur.status && !['stored','metadata'].includes(cur.status)?cur.status:'';
@@ -298,7 +309,8 @@
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
         const previewSignature=JSON.stringify([c.name,c.previewData]);
-        if(call.previewSignature!==previewSignature){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
+        // A preview whose words hold the selection keeps its painted text node through a held repaint; previewSignature stays painted, so release writes the newest (Q2).
+        if(call.previewSignature!==previewSignature && !(held && holdsSelection(button.children[1]))){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
         // Its stored total time now; markRunning replaces it with a ticking elapsed time while it runs.
         host.tools.time(call);
         for(const [i,name,value] of [[1,'In',c.inputBytes],[2,'Out',c.outputBytes]]) {
@@ -314,14 +326,19 @@
       }
       // Keep existing tools in place. New/removed tools are the only structural edits;
       // host partial/final reconciliation retains block order and call identity.
-      for(const call of row.calls)if(!calls.includes(call)){(call.line || call.node).remove();call.note?.remove();call.child?.remove();}
+      // A retiring call view that holds the focus or the selection stays mounted through a held repaint, and in row.calls so the model's removesFocusedTool hold sees it; the release paint removes it (Q2).
+      const kept=[];
+      for(const call of row.calls)if(!calls.includes(call)){
+        if(held && [call.line || call.node,call.note,call.child].some(part=>holdsFocus(part) || holdsSelection(part))){kept.push(call);continue;}
+        (call.line || call.node).remove();call.note?.remove();call.child?.remove();
+      }
       const callNodes=calls.flatMap(call=>[call.line || call.node,...(call.note?[call.note]:[]),...(call.child?[call.child]:[])]);
       for(let i=0;i<callNodes.length;i++)if(callNodes[i].parentNode!==node) {
         const next=callNodes.slice(i+1).find(n=>n.parentNode===node) || row.orphan || null;
         if(node.insertBefore)node.insertBefore(callNodes[i],next);else node.append(callNodes[i]);
       }
       // An OpenCode shell MESSAGE is tool-styled (and kept by Tools only) but has no call to inspect.
-      row.calls=calls;node.classList.toggle('has-tools',!!calls.length || (oc && event.kind==='shell'));node.classList.toggle('oc-shell',oc && event.kind==='shell');
+      row.calls=kept.length?calls.concat(kept):calls;node.classList.toggle('has-tools',!!row.calls.length || (oc && event.kind==='shell'));node.classList.toggle('oc-shell',oc && event.kind==='shell');
       const orphans=listField(cur.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
       if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
       else if(row.orphan){row.orphan.remove();row.orphan=null;}
