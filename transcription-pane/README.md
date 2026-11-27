@@ -2363,7 +2363,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the list still shows, its 30-second hold included. From `opcSidebar.recent` (`sessions.js` `recentItems` /
   `recentPrograms`: the 40 newest programs by `programFacts.activityAt`, merged with quiet freestanding trees and flat quick
   rows from the same loaded inventory). An unknown last activity is omitted. All kinds share one newest-first order and
-  the same show count: five newer workers can occupy the default five ahead of an older program, without a separate filter.
+  the same show count: with All selected, five newer workers can occupy the default five ahead of an older program.
   Program progress lines are asked with the running programs'; workers need no new read, poll or server source, and the
   existing finished-gauge matching already handles their `ledger.sessions` trees.
   **All / Programs**, immediately left of the count and window, toggles this finished list between everything and programs
