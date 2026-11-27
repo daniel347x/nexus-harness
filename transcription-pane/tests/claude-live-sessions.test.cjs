@@ -3645,16 +3645,21 @@ test('Running strip: openRunning can return phone Read descriptors through a cal
 });
 test('Running strip: entry actions reuse canonical program and session marks, and only the exact session owns its note',async()=>{
   const r=stripRows(),pins={},showcase={},notes={},leadKey='session:claude:cc-'+r.lead.uuid;
+  const oc=ocRow('runningnote',{program:null,kind:'seat',quick:true,title:'OpenCode noted worker',busy:true}),ocKey='session:opencode:'+oc.id;
   notes[leadKey]={note:'The lead note\nIts second line'};
+  notes[ocKey]={note:'The OpenCode session note'};
   const f=fixture(sessionsOf(...r.claude),{
+    opencode:url=>url==='/api/opencode/programs'?ocEnv([oc]):undefined,
     pins:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.pinned)pins[b.key]={pinned_at:1};else delete pins[b.key];}return {schemaVersion:1,pins};},
     showcase:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.pinned)showcase[b.key]={pinned_at:1};else delete showcase[b.key];}return {schemaVersion:1,showcase};},
     notes:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.note)notes[b.key]={note:b.note};else delete notes[b.key];}return {schemaVersion:1,notes};}
   });
-  await f.api.list();await f.api.loadStars();await f.api.loadShowcase();await f.api.loadSessionNotes();
+  await f.api.list();await f.api.ocList();await f.api.loadStars();await f.api.loadShowcase();await f.api.loadSessionNotes();
   const program=f.api.runningEntry('p:FULL01'),lead=f.api.runningEntry('s:'+r.lead.executionId);
   assert.equal(program.markKey,'program:FULL01');assert.equal(program.noteKey,null);assert.equal(program.note,'');
   assert.equal(lead.markKey,leadKey);assert.equal(lead.note,'The lead note\nIts second line');
+  assert.equal(f.api.runningEntry('s:'+oc.id).markKey,ocKey);assert.equal(f.api.runningEntry('s:'+oc.id).note,notes[ocKey].note);
+  await f.api.runningAction('s:'+oc.id,'star');assert.ok(pins[ocKey],'an OpenCode tree node uses its existing canonical key even without backend on its raw row');
   for(const action of ['star','pin']) {
     await f.api.runningAction('p:FULL01',action);assert.equal(action==='star'?!!pins['program:FULL01']:!!showcase['program:FULL01'],true);
     await f.api.runningAction('p:FULL01',action);assert.equal(action==='star'?!!pins['program:FULL01']:!!showcase['program:FULL01'],false);

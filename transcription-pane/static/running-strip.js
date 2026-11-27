@@ -97,7 +97,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The shared Running list: desktop hover/click stay unchanged; both lists show current star/pin markers and a one-line preview only for an existing note. Phone entry taps pin full Programs details; a still 450 ms hold opens Details View session Star/Unstar Pin/Unpin Show in Programs and View note where available through existing owners. Scroll/cancel cancels a hold and its following tap is swallowed; chart/key taps keep their own cards. Close outside press or Escape dismisses them. Recently finished alone has a remembered All/Programs toggle before count/window; filtering precedes count and never hides its toggle when only workers finished. Running remains unfiltered. The existing visible-only tick hold order gauge tracks activity spans progress and separate finished scale remain.,
+   //   comment=The shared Running list: desktop hover and click stay unchanged; both lists show current star and pin markers and a one-line preview only for an existing note. Phone entry taps pin full Programs details; a still 450 ms hold opens Details, View session, Star or Unstar, Pin or Unpin, Show in Programs and View note through existing owners. Menu buttons retain their identity through source repaints. Scroll or cancellation cancels a hold and its following tap is swallowed; chart and key taps keep their own cards. Close, an outside press or Escape dismisses them. Recently finished alone has a remembered All or Programs toggle before count and window; filtering precedes count and never hides the toggle when only workers finished. Running stays unfiltered. The existing visible-only tick, held row order, gauge tracks, activity spans, progress and separate finished scale remain.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -135,7 +135,7 @@
     const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
     const rows = new Map(), parts = new Map();   // parts: a row's own name, state, progress and activity spans, and optional gauge
-    let gaugeTrack = null, cancelPress = null;
+    let gaugeTrack = null, cancelPress = null, renderedMenuKey = null;
     if (touch) { card.setAttribute('role', 'dialog'); card.setAttribute('aria-label', 'Running entry details'); }
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
@@ -382,9 +382,20 @@
       renderCard(parts);
     }
     function renderCard(nodes) {
-      card.replaceChildren(...nodes);
+      const menuKey = touch && hover?.menu ? hover.key : null, sameMenu = menuKey && renderedMenuKey === menuKey;
+      if (sameMenu) nodes = nodes.map(node => {
+        const old = [...card.children].find(child => node.dataset.action ? child.dataset.action === node.dataset.action : child.className === node.className);
+        if (!old) return node;
+        if (old.textContent !== node.textContent) old.textContent = node.textContent;
+        old.onclick = node.onclick; return old;
+      });
+      if (touch) {
+        const close = sameMenu ? card.querySelector('.rs-card-close') : element(doc, 'button', 'Close', 'rs-card-close');
+        close.type = 'button'; close.onclick = hideCard; nodes.push(close);
+      }
+      if (nodes.length !== card.children.length || nodes.some((node, i) => card.children[i] !== node)) card.replaceChildren(...nodes);
+      renderedMenuKey = menuKey;
       if (touch) { card.setAttribute('role', hover?.menu ? 'menu' : 'dialog'); card.setAttribute('aria-label', hover?.menu ? 'Running entry actions' : 'Running entry details'); }
-      if (touch) { const close = element(doc, 'button', 'Close', 'rs-card-close'); close.type = 'button'; close.onclick = hideCard; card.append(close); }
     }
     function showMenu(row) {
       const item = items.get(row.dataset.key) || recentMap.get(row.dataset.key); if (!item || !row.isConnected) return;

@@ -2094,7 +2094,7 @@
       const tree=state.tree;if(state.archive || !tree || typeof key!=='string')return null;
       const p=tree.programs.find(p=>p.key===key),it=!p && key.startsWith('s:')?tree.byId.get(key.slice(2)):null;
       const row=it?.row || (!p && (state.sidebarRoots || []).find(row=>'r:'+identityOf(row)===key));
-      const markKey=p?'program:'+p.core:row && starKey(row);if(!markKey)return null;
+      const markKey=p?'program:'+p.core:row && showcaseKey({key,node:it,row});if(!markKey)return null;
       return {markKey,starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
         canStar:state.starsAvailable===true,canPin:!!marks && !marks.showcase.gone(),
         noteKey:row && state.sessionNotesAvailable===true?markKey:null,note:row?sessionNote(markKey):'',

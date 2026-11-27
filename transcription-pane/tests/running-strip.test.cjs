@@ -254,7 +254,10 @@ test('phone hold uses the existing gesture timing, keeps its menu through the re
   assert.equal(f.card.getAttribute('role'), 'menu'); assert.deepEqual(f.state.mobileOpens, []);
   assert.deepEqual(f.card.children.filter(node => node.dataset.action).map(node => node.textContent),
     ['Details', 'View session', 'Star', 'Pin', 'Show in Programs', 'View note']);
-  f.strip.tick(true); assert.equal(f.card.getAttribute('role'), 'menu', 'a live repaint retains the menu');
+  const starButton = menuAction(f, 'star');
+  f.state.snapshot = live(SNAP.items.map(item => ({...item, busy: 2}))); f.strip.tick(true);
+  assert.equal(f.card.getAttribute('role'), 'menu', 'a live repaint retains the menu');
+  assert.equal(menuAction(f, 'star'), starButton, 'a source update does not replace the button under a finger');
   menuAction(f, 'star').onclick(); await Promise.resolve(); await Promise.resolve();
   assert.deepEqual(f.state.actions, [[key, 'star']]); assert.equal(entry.starred, true);
   hold(); assert.equal(menuAction(f, 'star').textContent, 'Unstar'); menuAction(f, 'star').onclick(); await Promise.resolve();

@@ -1057,6 +1057,10 @@
      check('a still hold opens the small menu and swallows its following tap without opening Chat',
        api.state.view==='running'&&!api.state.viewing&&rsAction('details')&&rsAction('session')&&rsAction('star').textContent==='Unstar'&&rsAction('pin').textContent==='Pin'&&
        rsAction('programs')&&!rsAction('note')&&rsCard.getBoundingClientRect().right<=d.documentElement.clientWidth+1);
+     const rsHeldStar=rsAction('star');
+     phoneFixture.runningHistory.state.cards.progress.set('FULLAA',{text:'~56% · Progress changed while the menu is open',at:rsNow,by:'Conductor -001'});
+     await sleep(1100);
+     check('a live progress repaint keeps the menu button under the finger instead of replacing it',rsAction('star')===rsHeldStar&&rsCard.getAttribute('role')==='menu');
      rsAction('star').click();await runningWait(()=>!phoneFixture.runningHistory.runningEntry('p:FULLAA').starred);
      check('Unstar uses the Programs marks store and removes the strip marker',!rsRows()[0].querySelector('.rs-marks'));
      await rsHold(rsRows()[0]);rsAction('star').click();await runningWait(()=>phoneFixture.runningHistory.runningEntry('p:FULLAA').starred&&rsRows()[0].querySelector('.rs-marks'));
