@@ -55,13 +55,20 @@
     // ================================================================ a gauge at the left of every entry
     const lines=rows();
     check('eight entries, each a line that starts with its gauge: a canvas, then the name, state and progress cell',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress'])&&r.firstElementChild.tagName==='CANVAS'));
-    check('progress sits at the right: a percentage bar and label, or the words, without changing the token gauge',
+    check('progress sits on its own second line: a percentage bar and label, or the words, without changing the token gauge',
       lines[0].querySelector('.rs-progress-fill').style.width==='40%'&&lines[0].querySelector('.rs-progress-pct').textContent==='~40%'&&
       lines[1].querySelector('.rs-progress-text').textContent===ITEMS[1].progress.text&&!lines[1].querySelector('.rs-progress-bar')&&lines[2].querySelector('.rs-progress').hidden);
-    check('the gauge sits at the left of its line, on the line: left of the name, inside the row, 48 by 14 pixels',lines.every(r=>{const g=rect(r.firstElementChild),n=rect(r.children[1]),line=rect(r);
-      return g.width===48&&g.height===14&&g.left>=line.left&&g.right<=n.left&&g.top>=line.top-0.5&&g.bottom<=line.bottom+0.5;}));
-    const heights=lines.map(r=>rect(r).height);
-    check('a line is no taller for its gauge, and every line is the same height ['+heights[0]+' px]',heights.every(h=>Math.abs(h-heights[0])<0.01)&&heights[0]<=16.5&&heights[0]>=14);
+    const withProgress=lines.filter(r=>!r.querySelector('.rs-progress').hidden),plain=lines.filter(r=>r.querySelector('.rs-progress').hidden);
+    check('a program\'s progress fills the line under its name: below the name and its busy or waiting, starting where the name starts, inside the entry',
+      withProgress.length===2&&withProgress.every(r=>{const n=rect(r.children[1]),s=rect(r.children[2]),p=rect(r.children[3]),line=rect(r);
+        return p.top>=n.bottom-0.5&&p.top>=s.bottom-0.5&&Math.abs(p.left-n.left)<0.5&&p.right<=line.right+0.5&&p.bottom<=line.bottom+0.5&&Math.abs(s.top-n.top)<1.5&&s.left>=n.right-0.5;}));
+    check('the gauge sits at the left of its first line: left of the name, inside the row, beside the name, 48 by 14 pixels',lines.every(r=>{const g=rect(r.firstElementChild),n=rect(r.children[1]),line=rect(r);
+      return g.width===48&&g.height===14&&g.left>=line.left&&g.right<=n.left&&g.top>=line.top-0.5&&g.top>=n.top-1.5&&g.bottom<=n.bottom+1.5;}));
+    const heights=plain.map(r=>rect(r).height),names=lines.map(r=>rect(r.children[1]).height),two=withProgress.map(r=>rect(r).height);
+    check('an entry without progress is one line, no taller for its gauge, every one the same height; one with progress is two ['+heights[0]+' / '+two[0]+' px]',
+      plain.length===6&&heights.every(h=>Math.abs(h-heights[0])<0.01)&&names.every(h=>h<=16.5&&h>=14)&&heights[0]<=22&&two.every(h=>h>=heights[0]+12&&h<=heights[0]+20));
+    check('each entry is a small rounded box, apart from the next',lines.every(r=>{const s=w.getComputedStyle(r);return s.borderTopWidth==='1px'&&s.borderTopLeftRadius==='4px';})&&
+      lines.slice(1).every((r,i)=>rect(r).top>=rect(lines[i]).bottom+1.5));
     check('one request serves every gauge: the default range, a window, a bucket and gauges',same(state.asked,[{schemaVersion:1,last:86400,bucket:3600,gauges:true}]));
     check('each gauge says what it found ['+lines.map(r=>r.firstElementChild.dataset.state).join(' ')+']',same(lines.map(r=>r.firstElementChild.dataset.state),['data','data','data','data','data','empty','unmatched','unmatched']));
     const fullMax=gauges.model('p:FULLAA').bars.max,quickBars=gauges.model('p:QUICKA').bars;
@@ -102,8 +109,8 @@
     check('nothing below ever moves: no entry (no key), forty entries (scrolling inside the section), a narrow section (the key still one line: the roles that fit, then +'+(8-seen.length)+'), a wide one (every role named, no +N), eight again',
       keyGone&&scrolls&&fitted&&inside&&roomy&&[none,many,narrow,wide,top()].every(y=>Math.abs(y-at)<0.5)&&Math.abs(rect(pane).height-section)<0.5);
     el('editor-main').style.setProperty('--running-split','8.5%');await sleep(20);
-    const small=rect(pane).height,second=rows()[1];
-    check('in a section five lines tall the key is still one line and the entries keep the rest: the first two lines show whole ['+Math.round(small)+' px]',small<90&&small>60&&Math.abs(rect(key).height-keyLine)<0.5&&rect(second).bottom<=rect(pane).bottom+0.5&&rect(second.firstElementChild).height===14);
+    const small=rect(pane).height,first=rows()[0];
+    check('in a section five lines tall the key is still one line and the entries keep the rest: the first entry, two lines with its progress, shows whole ['+Math.round(small)+' px]',small<90&&small>60&&Math.abs(rect(key).height-keyLine)<0.5&&!first.querySelector('.rs-progress').hidden&&rect(first).bottom<=rect(pane).bottom+0.5&&rect(first.firstElementChild).height===14);
     el('editor-main').style.removeProperty('--running-split');await sleep(20);
     check('no entry and forty of one session asked nothing more: the answer in hand serves whatever is listed',state.asked.length===1&&rows().length===8);
     // ================================================================ hover and click

@@ -1,14 +1,14 @@
-/* The Running strip: a small section at the very top of the desktop dictation pane (Claude mode), one text line per running
+/* The Running strip: a small section at the very top of the desktop dictation pane (Claude mode), one small entry per running
    full program, quick program, quick worker, fork worker and forklift (a fork that launched); Managers are never listed. Its data is the Programs
    pane's own: the sessions frame's opcSidebar.running, the same rows, reads and activity map that fill Running now. This
    module reads nothing from the server and keeps no store; only its own fold (▸/▾) is remembered in this browser. Once live,
    it holds the displayed rows through missing reads; additions append at once, removals wait for 30 seconds of absence
    from live reads, and returning rows keep their place. It sits in
    a section of its own (index.html #running-pane, its height set by the bar under it), so emptying, refilling or hiding the
-   strip never moves the dictation box below; running-strip.css says how. At the left of every line sits its token gauge and
+   strip never moves the dictation box below; running-strip.css says how. At the left of every entry sits its token gauge and
    over the list their key (running-gauges.js, which reads the usage ledger through POST /api/tokens; this module only gives
-   it the rows and its tick). At the right end of a program's line sit its 📇 Card's Conductor-written progress and its age;
-   the hover carries the whole line. */
+   it the rows and its tick). On a second line under a program's name sit its 📇 Card's Conductor-written progress and its
+   age; the hover carries the whole line. */
 (() => {
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
@@ -52,7 +52,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. At the right end of a program's line, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; the hover adds the whole line, its writer and its age. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css); on its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
@@ -85,7 +85,7 @@
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
       const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
-      // Its progress, at the right end: a bar and the number when the card's line starts with a percentage, else its words.
+      // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
       const p = progressParts(item.progress?.text), cell = own.progress, age = ageText(item.progress?.at);
       cell.replaceChildren();
       if (p.percent === null && !p.words) { cell.hidden = true; }
@@ -213,7 +213,7 @@
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
       'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
       'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers. ' +
-      'At the right end of a program\'s line, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line.';
+      'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line.';
     doc.addEventListener?.('visibilitychange', () => tick());
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', hideCard);

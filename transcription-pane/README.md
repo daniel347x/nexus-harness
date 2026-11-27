@@ -2277,13 +2277,14 @@ Checks: `older-manager.test.cjs`, and the `older-manager` and `phone-older-manag
 
 What is running, without opening Programs (Dan, Manager-Session-305): a small section of its own at the very top of the
 dictation column, under its title, apart from the box. Its header, **▾ Running · N**, folds it to that one line (▸, with
-the counts by kind; remembered in this browser). Under it, one small text line per running item, by name: **full
+the counts by kind; remembered in this browser). Under it, one small entry per running item, by name, each a small rounded
+box (a program with a progress line gets a second line for it, below): **full
 programs** (orange), then **quick programs** (yellow), then freestanding **quick workers** and **fork workers** (blue) and
 **forklifts** (violet). Managers are never listed, nor Other rows. **Running** is Programs' own *Running now*: at least one
 session busy or waiting (a background wait on a worker or a shell, an OpenCode Conductor's own shell included), in it or
 under it. New entries append at once; an entry absent from live reads for 30 seconds drops off. Existing entries keep their
-place, including one that returns during the hold, and take their latest data while listed. The right of each line says
-*busy*, *waiting* or the counts. The section has a
+place, including one that returns during the hold, and take their latest data while listed. The right of each entry's first
+line says *busy*, *waiting* or the counts. The section has a
 height of its own (2026-11-26, Manager-Session-331): a draggable bar under it sets it (remembered), the lines scroll inside
 it, and the strip emptying, refilling or hiding never moves the box below; folded, it is its header line and the bar goes.
 
@@ -2316,8 +2317,8 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   read can remove an entry after the hold. While it reads, OpenCode's two-second activity lane keeps running even with Programs
   hidden. Claude mode only; it hides itself on the legacy OpenCode surface, before the first live read, and says *paused*
   while Programs shows 📦 History. No phone or iPad version.
-- **At the right end of a program's line:** its Conductor's rough progress from the program's 📇 Card, written at each
-  worker return: a small bar and the number when the line starts with a percentage, else the line's words, ellipsized, then
+- **On a second line under a program's name:** its Conductor's rough progress from the program's 📇 Card, written at each
+  worker return, as wide as the entry so the name and the progress each have the whole width: a small bar and the number when the line starts with a percentage, else the line's words, ellipsized, then
   how old it is (`· 40m`); hover for the whole line, its writer and its age. It comes from the card's `progress` through
   `GET /api/program-cards/progress?cores=…` (`sessions.js` `loadProgramProgress`), asked on the sidebar's ten-second clock
   only while the strip has read this list within fifteen seconds and only for the active programs; a pane server without
