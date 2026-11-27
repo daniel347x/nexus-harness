@@ -26,7 +26,7 @@ class Node {
   getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
 }
 
-function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, now = 0} = {}) {
+function fixture({snapshot = null, recent = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, now = 0} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -41,9 +41,9 @@ function fixture({snapshot = null, mode = true, opened = key => ({key, role: 'co
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, reveals: [], opens: [], timers: new Map(), id: 0, now};
+  const state = {snapshot, recent, reveals: [], opens: [], timers: new Map(), id: 0, now};
   const sidebar = {running: () => { if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
-    openRunning: key => { state.opens.push(key); return opened(key); }};
+    openRunning: key => { state.opens.push(key); return opened(key); }, recent: () => state.recent};
   const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
   const timers = {setTimeout: (f, ms) => schedule(f, ms), clearTimeout: id => state.timers.delete(id),
     setInterval: (f, ms) => schedule(f, ms, ms), clearInterval: id => state.timers.delete(id)};
@@ -299,4 +299,56 @@ test('the hover carries the progress line whole, with its writer and age; a new 
   const fresh = fixture({now: Date.now(), snapshot: live([{...base, progress: {text: '35%', at: Math.floor(Date.now() / 1000), by: 'Conductor -001'}}])});
   fresh.list.children[0].onpointerenter(); fresh.fire();
   assert.equal(fresh.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · 35% · Conductor -001, just now');
+});
+
+// Recently finished: opcSidebar.recent snapshots as sessions.js recentItems shapes them (endedAt in seconds).
+const finished = (key, kind, name, endedAt, extra = {}) => ({key, kind, name, handle: '[ap:' + key.slice(2) + ']', endedAt, title: name,
+  lines: ['[ap:' + key.slice(2) + '] · ' + kind + ' program · from Manager-Session-333 · 2 sessions'], opens: 'its Conductor', progress: null, ...extra});
+
+test('recentView keeps what finished within the window, newest first, never an entry still listed as running, at most 30', () => {
+  const {api} = fixture({snapshot: SNAP}), now = 100_000_000, s = now / 1000;
+  const items = [finished('p:AAAA01', 'quick', 'Ten minutes', s - 600), finished('p:BBBB01', 'full', 'Two hours', s - 7200), finished('p:FULL01', 'full', 'Still listed', s - 60),
+    finished('p:CCCC01', 'quick', 'Two days', s - 2 * 86400), {key: 'p:DDDD01', kind: 'quick', name: 'No time'}];
+  const one = api.recentView(items, '1h', now, new Set(['p:FULL01']));
+  assert.deepEqual([one.items.map(i => i.name), one.total], [['Ten minutes'], 1]);
+  assert.deepEqual(api.recentView(items, '3d', now, new Set(['p:FULL01'])).items.map(i => i.name), ['Ten minutes', 'Two hours', 'Two days']);
+  assert.deepEqual(api.recentView(items, 'nonsense', now).items.map(i => i.name), ['Still listed', 'Ten minutes', 'Two hours'], 'an unknown window is the default day');
+  const many = Array.from({length: 45}, (_, i) => finished('p:M' + String(i).padStart(5, '0'), 'quick', 'M' + i, s - i));
+  const capped = api.recentView(many, '1h', now);
+  assert.deepEqual([capped.items.length, capped.total, capped.items[0].name, capped.items[29].name], [30, 45, 'M0', 'M29']);
+  assert.deepEqual([api.agoText(s - 30, now), api.agoText(s - 600, now), api.agoText(null, now)], ['just now', '10m ago', 'unknown']);
+});
+
+test('Recently finished: under the entries, past a dotted line, a folding section with its window at the right; hover and click as for a running entry', () => {
+  const now = 100_000_000, s = now / 1000;
+  const recent = live([finished('p:DONE01', 'quick', 'Done one', s - 600, {progress: {text: '100% · waiting on Dan', at: s - 650, by: 'Conductor -001'}}),
+    finished('p:OLDX01', 'full', 'Old one', s - 2 * 86400), finished('p:QUIK01', 'quick', 'Quick one', s - 30)]);
+  const f = fixture({snapshot: SNAP, recent, now});
+  const box = f.list.children.at(-1), toggleR = box.querySelector('.rs-recent-toggle'), summaryR = box.querySelector('.rs-recent-summary'),
+    select = box.querySelector('.rs-recent-range'), listR = box.querySelector('.rs-recent-list');
+  assert.equal(box.className, 'rs-recent'); assert.equal(f.list.children.length, 4, 'the three running entries, then the section');
+  assert.equal(f.summary.textContent, '· 3', 'the header still counts what is running');
+  assert.equal(toggleR.textContent, '▾ Recently finished'); assert.equal(summaryR.textContent, '· 1 in 1d'); assert.equal(select.value, '1d');
+  const rowsR = () => listR.children.map(r => [r.dataset.kind, r.children.find(c => c.className === 'rs-name').textContent, r.children.find(c => c.className === 'rs-state').textContent]);
+  assert.deepEqual(rowsR(), [['quick', 'Done one', '10m ago']], 'Quick one is still running, so it is not repeated here');
+  assert.equal(listR.children[0].className, 'rs-line rs-ended');
+  assert.equal(cell(listR.children[0]).textContent, '100%waiting on Dan· 10m');
+  select.value = '3d'; select.onchange();
+  assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']); assert.equal(summaryR.textContent, '· 2 in 3d');
+  assert.equal(f.storage.getItem('pane_running_recent_range'), '3d');
+  listR.children[0].onpointerenter(); f.fire(); assert.equal(f.card.hidden, false);
+  assert.match(f.card.textContent, /Done one/); assert.match(f.card.textContent, /not running · last active 10m ago/);
+  listR.children[0].onclick(); assert.deepEqual(f.state.opens, ['p:DONE01']);
+  toggleR.onclick(); assert.equal(listR.hidden, true); assert.equal(toggleR.textContent, '▸ Recently finished');
+  assert.equal(f.storage.getItem('pane_running_recent_open'), 'false');
+});
+
+test('Recently finished stays away when nothing finished within three days, or the frame gives no recent list', () => {
+  const now = 100_000_000, s = now / 1000;
+  const f = fixture({snapshot: SNAP, recent: live([finished('p:OLDX01', 'full', 'Old one', s - 5 * 86400)]), now});
+  assert.equal(f.list.children.length, 3); assert.equal(f.list.children.some(c => c.className === 'rs-recent'), false);
+  assert.equal(fixture({snapshot: SNAP, now}).list.children.length, 3);
+  const g = fixture({snapshot: live([]), recent: live([finished('p:DONE01', 'quick', 'Done one', s - 60)]), now});
+  assert.equal(g.list.hidden, false, 'nothing running, but something just finished: the list shows the section');
+  assert.equal(g.summary.textContent, '· nothing running');
 });

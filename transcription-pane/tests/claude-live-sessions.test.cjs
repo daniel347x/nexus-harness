@@ -3613,3 +3613,19 @@ test('Running strip: an older pane server\'s 404 is asked again in five minutes,
   f.setNow(Date.now()+300001);f.api.runningItems();await f.api.poll();await f.flush();await f.flush();
   assert.equal(f.progressRequests.length,2,'asked again after five minutes');
 });
+
+test('Running strip: recentItems lists the programs not running now, newest last activity first, for the Recently finished section; 📦 History pauses it',async()=>{
+  const r=stripRows();r.idle.liveState={...(r.idle.liveState || {}),last_activity_at:4500};   // quiet, last active by the host's stamp
+  const f=stripFixture(r);
+  assert.equal(f.api.recentItems().source,'loading','before the first list read there is no tree');
+  await f.api.list();
+  const snap=JSON.parse(JSON.stringify(f.api.recentItems())),names=snap.items.map(i=>i.name);
+  assert.equal(snap.source,'live');
+  assert.ok(names.includes('Idle one'),names.join(' | '));
+  assert.ok(!names.some(n=>/^(Full one|Quick one)$/.test(n)),'a running program is never listed as finished');
+  const idle=snap.items.find(i=>i.name==='Idle one');
+  assert.deepEqual([idle.kind,idle.handle,idle.opens,typeof idle.endedAt],[idle.kind==='quick'?'quick':'full','[ap:IDLE01]','its Conductor','number']);
+  assert.match(idle.lines[0],/^\[ap:IDLE01\] · (quick|full) program/);
+  for(let i=1;i<snap.items.length;i++)assert.ok(snap.items[i-1].endedAt>=snap.items[i].endedAt,'newest first');
+  f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.recentItems())),{schemaVersion:1,source:'history',items:[]});
+});

@@ -1144,12 +1144,12 @@
     //   id=opc-pane@loadProgramProgress,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The Running strip's progress lines: on the poll clock every ten seconds, only while the strip has read this list within fifteen seconds, it asks GET /api/program-cards/progress for the active programs' cores (local card files, never Workflowy) and keeps the answer for runningItems; a pane server without the route (404) is asked again in five minutes; any other failure keeps the last lines.,
+    //   comment=The Running strip's progress lines: on the poll clock every ten seconds, only while the strip has read this list within fifteen seconds, it asks GET /api/program-cards/progress for the active programs' cores and the recently finished ones' (recentPrograms, for the strip's Recently finished section) (local card files, never Workflowy) and keeps the answer for runningItems; a pane server without the route (404) is asked again in five minutes; any other failure keeps the last lines.,
     // ]
     async function loadProgramProgress() {
       const cards=state.cards,tree=state.tree;
       if(cards.progressBusy || sidebarOnly || state.archive || !tree || !state.stripReadAt || Date.now()-state.stripReadAt>=15000)return;
-      const cores=tree.programs.filter(p=>activityOf(p.key).any).map(p=>p.core).slice(0,64);
+      const cores=[...new Set([...tree.programs.filter(p=>activityOf(p.key).any).map(p=>p.core),...recentPrograms().map(p=>p.core)])].slice(0,64);
       if(!cores.length){cards.progress=new Map();return;}
       cards.progressBusy=true;cards.progressNextPoll=Date.now()+10000;
       try {
@@ -2050,6 +2050,31 @@
       const row=(state.sidebarRoots || []).find(r=>'r:'+identityOf(r)===key);
       if(!row)return null;
       showPane('conversation');void browse(row);return {key,role:realRole(row),name:displayName(row)};
+    }
+    // @beacon[
+    //   id=opc-pane@recentItems,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: the programs, full and quick, with nothing busy or waiting now (recentPrograms: at most 40, newest programFacts.activityAt first, in seconds), each with its name, handle, endedAt (that last activity), its card's progress line when loaded (loadProgramProgress asks for these too) and the hover lines runningItems gives a program. The strip picks the window and leaves out anything it still lists as running. History pauses it as it pauses runningItems; no read, store or timer of its own.,
+    // ]
+    function recentItems() {
+      const tree=state.tree;
+      if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
+      if(state.archive)return {schemaVersion:1,source:'history',items:[]};
+      if(!tree)return {schemaVersion:1,source:'loading',items:[]};
+      return {schemaVersion:1,source:'live',items:recentPrograms().map(p=>{
+        const facts=p.facts;
+        return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
+          progress:state.cards.progress.get(p.core) || null,title:p.title,
+          lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
+            ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
+          opens:'its Conductor'};
+      })};
+    }
+    // The programs with nothing busy or waiting now, newest last activity first (at most 40): recentItems' rows, and the extra cores loadProgramProgress asks for.
+    function recentPrograms() {
+      const tree=state.tree;if(!tree)return [];
+      return tree.programs.filter(p=>typeof p.facts?.activityAt==='number' && !activityOf(p.key).any).sort((a,b)=>b.facts.activityAt-a.facts.activityAt).slice(0,40);
     }
     function childButton(row,parent) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
@@ -7282,7 +7307,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
       selectMode,bulkPlan,bulkRun};
   }
@@ -7298,7 +7323,7 @@
     // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning});
+      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

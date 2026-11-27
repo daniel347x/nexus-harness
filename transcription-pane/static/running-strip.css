@@ -42,6 +42,16 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-progress-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rs-progress-age { flex: none; color: var(--dim); }
 .rs-card-progress { margin-top: 2px; }
+/* ▾ Recently finished (running-strip.js paintRecent): under the running entries, past a dotted line, the programs not
+   running now within the window at its right; each a dashed box like a running entry, how long ago at its right. */
+.rs-recent { flex: none; display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-top: 2px; padding-top: 3px; border-top: 1px dotted var(--line); }
+.rs-recent-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rs-recent-toggle { flex: none; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--dim); font: inherit; font-weight: 600; cursor: pointer; }
+.rs-recent-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
+.rs-recent-range { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
+.rs-recent-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rs-recent-list[hidden] { display: none; }
+.rs-line.rs-ended { border-style: dashed; }
 /* The token gauges (running-gauges.js): at the left of every entry's first line a small canvas, a bar per time bucket stacked
    by seat role, every gauge on one scale; over the list their key, one line whatever the section's width (a swatch per role
    drawn, as many as fit and +N, then the range), so it never takes the list's room nor moves what is below. */

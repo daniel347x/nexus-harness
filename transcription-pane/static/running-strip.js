@@ -8,11 +8,15 @@
    strip never moves the dictation box below; running-strip.css says how. At the left of every entry sits its token gauge and
    over the list their key (running-gauges.js, which reads the usage ledger through POST /api/tokens; this module only gives
    it the rows and its tick). On a second line under a program's name sit its 📇 Card's Conductor-written progress and its
-   age; the hover carries the whole line. */
+   age; the hover carries the whole line. Under the running entries, past a dotted line, a folding Recently finished section
+   (opcSidebar.recent: programs not running now, newest last activity first; recentView picks the window, 1 h to 3 d,
+   remembered) keeps what has just stopped, so an entry that drops off the list is still there to find. */
 (() => {
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
   const REMOVAL_HOLD_MS = 30_000;
+  const RECENT_OPEN_KEY = 'pane_running_recent_open', RECENT_RANGE_KEY = 'pane_running_recent_range', RECENT_CAP = 30, RECENT_DEFAULT = '1d';
+  const RECENT_RANGES = Object.freeze([['1h', 3600], ['3h', 10800], ['6h', 21600], ['1d', 86400], ['3d', 259200]]);
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
@@ -44,6 +48,20 @@
     if (seconds < 172800) return Math.floor(seconds / 3600) + 'h';
     return Math.floor(seconds / 86400) + 'd';
   }
+  // How long ago a finished program was last active: just now, 12m ago, 3h ago, 2d ago.
+  function agoText(at, now = Date.now()) { const age = ageText(at, now); return age === null ? 'unknown' : age === 'now' ? 'just now' : age + ' ago'; }
+  // @beacon[
+  //   id=opc-pane@recentView,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Which recently finished programs the strip shows: those last active (endedAt, seconds) within the chosen window (1h, 3h, 6h, 1d, 3d; anything else is the 1d default), never one the running list holds right now, newest first, at most RECENT_CAP (30); total counts every one in the window.,
+  // ]
+  function recentView(items, range, now = Date.now(), running = new Set()) {
+    const span = (RECENT_RANGES.find(([id]) => id === range) || RECENT_RANGES.find(([id]) => id === RECENT_DEFAULT))[1], from = now / 1000 - span;
+    const within = (Array.isArray(items) ? items : []).filter(item => item && typeof item.endedAt === 'number' && item.endedAt >= from && !running.has(item.key))
+      .sort((a, b) => b.endedAt - a.endedAt);
+    return {items: within.slice(0, RECENT_CAP), total: within.length};
+  }
   function counted(items) {
     const n = new Map(); for (const item of items) n.set(item.kind, (n.get(item.kind) || 0) + 1);
     return [...n].map(([kind, count]) => count + ' ' + (count === 1 ? KIND[kind] || kind : PLURAL[kind] || kind)).join(', ');
@@ -52,7 +70,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css); on its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css); on its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. Under the entries, past a dotted line, the Recently finished section (opcSidebar.recent through recentView): programs not running now, last active within the chosen window (1h, 3h, 6h, 1d default, 3d; remembered), newest first, at most 30, each a dashed box with how long ago and its card's last progress line; it folds on its own (remembered), shows only when one finished within three days, has the same hover and click, and never repeats a running entry. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
@@ -61,6 +79,17 @@
     // The token gauges (running-gauges.js): absent, the strip is exactly as it was without them.
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
+    // The Recently finished section, built here (index.html carries none): its fold and its window are remembered.
+    let recentOpen = true, recentRange = RECENT_DEFAULT;
+    try { recentOpen = storage?.getItem(RECENT_OPEN_KEY) !== 'false'; const saved = storage?.getItem(RECENT_RANGE_KEY); if (RECENT_RANGES.some(([id]) => id === saved)) recentRange = saved; } catch (_) { /* display preference only */ }
+    const recentBox = element(doc, 'div', undefined, 'rs-recent'), recentHead = element(doc, 'div', undefined, 'rs-recent-head');
+    const recentToggle = element(doc, 'button', '', 'rs-recent-toggle'), recentSummary = element(doc, 'span', '', 'rs-recent-summary');
+    const recentSelect = element(doc, 'select', undefined, 'rs-recent-range'), recentList = element(doc, 'div', undefined, 'rs-recent-list');
+    recentToggle.type = 'button'; recentSelect.title = 'How far back the finished programs go (remembered)'; recentSelect.setAttribute('aria-label', 'Recently finished: time window');
+    for (const [id] of RECENT_RANGES) { const option = element(doc, 'option', id); option.value = id; recentSelect.append(option); }
+    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentSelect); recentBox.append(recentHead, recentList);
+    let recentAll = [], recent = {items: [], total: 0}, recentAvail = 0, recentMap = new Map();
+    const recentRows = new Map();
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
     let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null, overGauge = false;
@@ -75,6 +104,12 @@
       try { const snap = api.running(); return snap?.schemaVersion === 1 && Array.isArray(snap.items) ? snap : {source: 'unavailable', items: []}; }
       catch (_) { return {source: 'unavailable', items: []}; }
     }
+    // The finished programs from the same frame; null when it has none to give (an older frame, loading, History).
+    function readRecent() {
+      const api = sidebar(); if (typeof api?.recent !== 'function') return null;
+      try { const snap = api.recent(); return snap?.schemaVersion === 1 && snap.source === 'live' && Array.isArray(snap.items) ? snap.items : null; }
+      catch (_) { return null; }
+    }
     function summaryText(snap) {
       if (note && Date.now() < note.until) return '· ' + note.text;
       if (snap.source !== 'live') return '· ' + (SOURCE[snap.source] || SOURCE.unavailable);
@@ -85,8 +120,13 @@
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
       const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
-      // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
-      const p = progressParts(item.progress?.text), cell = own.progress, age = ageText(item.progress?.at);
+      const cell = progressCell(own.progress, item);
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+        (cell.hidden ? '' : ', progress ' + item.progress.text));
+    }
+    // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
+    function progressCell(cell, item) {
+      const p = progressParts(item.progress?.text), age = ageText(item.progress?.at);
       cell.replaceChildren();
       if (p.percent === null && !p.words) { cell.hidden = true; }
       else {
@@ -98,7 +138,14 @@
         if (p.words) cell.append(element(doc, 'span', p.words, 'rs-progress-text'));
         if (age) cell.append(element(doc, 'span', '· ' + age, 'rs-progress-age'));
       }
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+      return cell;
+    }
+    // A recently finished program: its name, how long ago it was last active, and its card's last progress line under them.
+    function fillRecent(row, item) {
+      const name = item.name || item.handle || '(no name recorded)', ago = agoText(item.endedAt), own = parts.get(row);
+      row.dataset.kind = item.kind; own.name.textContent = name; own.state.textContent = ago;
+      const cell = progressCell(own.progress, item);
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     function line(item) {
@@ -112,13 +159,34 @@
         gauge.onpointerleave = () => { overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key)); place(row); } };
       }
       row.append(own.name, own.state, own.progress);
+      return wire(row);
+    }
+    // The hover and the click every entry shares, running or recently finished.
+    function wire(row) {
       row.onpointerenter = () => { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); };
       row.onpointerleave = () => { overGauge = false; hideCard(); }; row.onfocus = () => showCard(row.dataset.key, row); row.onblur = hideCard;
       row.onclick = () => activate(row.dataset.key);
       return row;
     }
+    function recentLine(item) {
+      const row = element(doc, 'button', undefined, 'rs-line rs-ended'); row.type = 'button'; row.dataset.key = item.key;
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress')}; parts.set(row, own);
+      row.append(own.name, own.state, own.progress);
+      return wire(row);
+    }
+    // The section's header (▾ Recently finished · N in 1d, the window at the right) and its entries, kept by key like the running ones.
+    function paintRecent() {
+      recentToggle.textContent = (recentOpen ? '▾' : '▸') + ' Recently finished'; recentToggle.setAttribute('aria-expanded', String(recentOpen));
+      if (recentSelect.value !== recentRange) recentSelect.value = recentRange;
+      recentSummary.textContent = '· ' + (!recent.total ? 'none' : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
+      recentMap = new Map(recent.items.map(item => [item.key, item]));
+      for (const [key, row] of recentRows) if (!recentMap.has(key)) { row.remove(); recentRows.delete(key); parts.delete(row); }
+      const ordered = recent.items.map(item => { let row = recentRows.get(item.key); if (!row) { row = recentLine(item); recentRows.set(item.key, row); } fillRecent(row, item); return row; });
+      if (ordered.some((row, i) => recentList.children[i] !== row) || recentList.children.length !== ordered.length) recentList.replaceChildren(...ordered);
+      recentList.hidden = !recentOpen || !ordered.length;
+    }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000)]);
+      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -127,9 +195,16 @@
       // Lines are kept by key and moved only when the order changes, so the one under the pointer keeps its hover.
       for (const [key, row] of rows) if (!items.has(key)) { row.remove(); rows.delete(key); parts.delete(row); gauges?.drop(key); }
       const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
-      if (ordered.some((row, i) => list.children[i] !== row) || list.children.length !== ordered.length) list.replaceChildren(...ordered);
-      list.hidden = !open || snap.source === 'history' || !ordered.length;
-      if (hover && hover.key !== KEY) { const row = rows.get(hover.key); if (!row || list.hidden) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key)); place(row); } }
+      // Past a dotted line, the Recently finished section, whenever a program finished within its longest window.
+      const showRecent = snap.source === 'live' && recentAvail > 0;
+      if (showRecent) paintRecent(); else { for (const row of recentRows.values()) parts.delete(row); recentRows.clear(); recentMap = new Map(); recentList.replaceChildren(); }
+      const kids = showRecent ? [...ordered, recentBox] : ordered;
+      if (kids.some((row, i) => list.children[i] !== row) || list.children.length !== kids.length) list.replaceChildren(...kids);
+      list.hidden = !open || snap.source === 'history' || !kids.length;
+      if (hover && hover.key !== KEY) {
+        const row = rows.get(hover.key) || (recentList.hidden ? null : recentRows.get(hover.key));
+        if (!row || list.hidden || !row.isConnected) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(row); }
+      }
     }
     function tick(force = false) {
       const native = !!doc.body?.classList?.contains?.('claude-mode');
@@ -149,6 +224,10 @@
       } else if (snap.source === 'history') absentSince.clear(); // an intentional pause is not evidence of absence
       // Only live reads can remove rows. A missing/loading producer cannot empty or hide a list already shown.
       if (liveItems) snap = {schemaVersion: 1, source: snap.source === 'history' ? 'history' : 'live', items: [...liveItems.values()]};
+      // The finished programs, held through missing reads like the list; never one the list holds right now (its 30-second hold included).
+      const recentRead = readRecent(); if (recentRead) recentAll = recentRead;
+      const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
+      recent = recentView(recentAll, recentRange, nowMs, runningKeys); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       paint(snap, force);
@@ -163,7 +242,7 @@
       if (!item) return;
       const numbers = overGauge && gauges ? gauges.card(item.key) : null;
       if (numbers) { card.replaceChildren(...numbers, element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')); return; }
-      const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + stateText(item), 'rs-card-kind')];
+      const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + (typeof item.endedAt === 'number' ? 'not running · last active ' + agoText(item.endedAt) : stateText(item)), 'rs-card-kind')];
       // Its progress line whole, with its writer and its age ('now' reads just now), right after the kind line.
       const progress = progressParts(item.progress?.text);
       if (progress.percent !== null || progress.words) {
@@ -189,7 +268,7 @@
     }
     function showCard(key, anchor) {
       timers.clearTimeout(hoverTimer);
-      const item = items.get(key); if (!item || !anchor?.isConnected) return;
+      const item = items.get(key) || recentMap.get(key); if (!item || !anchor?.isConnected) return;
       hover = {key, anchor}; fillCard(item); card.hidden = false; place(anchor);
     }
     function hideCard() { timers.clearTimeout(hoverTimer); hover = null; overGauge = false; card.hidden = true; }
@@ -209,18 +288,28 @@
       open = !open; try { storage?.setItem(OPEN_KEY, String(open)); } catch (_) { /* display preference only */ }
       if (!open) hideCard(); tick(true);
     };
+    recentToggle.onclick = () => {
+      recentOpen = !recentOpen; try { storage?.setItem(RECENT_OPEN_KEY, String(recentOpen)); } catch (_) { /* display preference only */ }
+      if (!recentOpen) hideCard(); tick(true);
+    };
+    recentSelect.onchange = () => {
+      const chosen = recentSelect.value; if (RECENT_RANGES.some(([id]) => id === chosen)) { recentRange = chosen; try { storage?.setItem(RECENT_RANGE_KEY, chosen); } catch (_) { /* display preference only */ } }
+      tick(true);
+    };
+    recentToggle.title = 'Show or hide the recently finished programs (remembered): programs not running now, last active within the window at the right, newest first; hover one for its Programs entry, click it to open its Conductor.';
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
       'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
       'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers. ' +
-      'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line.';
+      'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +
+      'Under them, past a dotted line, ▾ Recently finished: programs not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first, with how long ago and their last progress line.';
     doc.addEventListener?.('visibilitychange', () => tick());
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', hideCard);
     const timer = timers.setInterval(() => tick(), TICK_MS);
     tick(true);
-    return {tick, paint, read, activate, gauges, open: () => open, stop: () => timers.clearInterval(timer)};
+    return {tick, paint, read, activate, gauges, open: () => open, recent: () => recent, stop: () => timers.clearInterval(timer)};
   }
   const current = typeof document !== 'undefined' && document.getElementById('running-strip') ? mount() : null;
-  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText, progressParts, ageText});
+  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText, progressParts, ageText, recentView, agoText});
 })();
