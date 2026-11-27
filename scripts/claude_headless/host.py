@@ -18,6 +18,7 @@ import signal
 import socket
 import sqlite3
 import struct
+import sys
 import time
 import threading
 import uuid
@@ -2360,8 +2361,14 @@ class Host:
             'SELECT COUNT(*) FROM stream_ends').fetchone()[0] - stream_ends_before
         self.observations.recover_frozen_retirements()
 
+    # @beacon[
+    #   id=opc@Host.publish_start_receipt,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Publish optional exact start identity and phase, then a flushed timestamped startup/timing line. Detached starts send stderr to service.log; diagnostic failures never fail a usable host.,
+    # ]
     def publish_start_receipt(self, phase):
-        """Optional ownership diagnostics; load's bound time is this receipt's exact observation."""
+        """Optional receipt and flushed startup output; load keeps the receipt's exact bound instant."""
         from .host_start import write_start_receipt
         try:
             self.start_receipt = write_start_receipt(self.root, self.socket_path,
@@ -2372,6 +2379,12 @@ class Host:
             self.start_receipt_error = None
         except Exception as error:
             self.start_receipt_error = type(error).__name__
+        try:
+            print(f'{datetime.now().astimezone().isoformat(timespec="seconds")} Claude host: {phase}; '
+                  f'pid={os.getpid()}; socket={self.socket_path}; startup={json.dumps(self.startup)}',
+                  file=sys.stderr, flush=True)
+        except Exception:
+            pass  # startup diagnostics do not turn a usable service into a failed start
 
     # @beacon[
     #   id=opc@Host.finalize_start_ready,

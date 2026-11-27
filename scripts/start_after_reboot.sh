@@ -8,6 +8,8 @@
 #   wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/start_after_reboot.sh"
 # At Windows sign-in, by itself: the logon task scripts/windows/start_after_reboot_task.ps1 (-Install, -Enable).
 # Judges each server by its port, not its pid file: after a reboot a stale pid can belong to another process.
+# Claude health gets at most 90 s of observation, with progress: an alive startup is not a failed start.
+# This observation never stops/restarts a host or prevents the remaining recovery steps.
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # The proxy and the OpenCode service start without the caller's session identity (an agent's shell may run this).
@@ -63,13 +65,81 @@ else rm -f "$HOME/.local/state/opencode-companion/transcription-pane.pid"; bash 
 
 # The Claude host behind the pane's Claude Manager view (docs/claude-headless-host.md). Never started at boot;
 # a reboot leaves it absent. Its Manager launches default to the manager-sessions folder on their own.
-host_ok() { printf '{}' | bash "$HERE/claude_host.sh" call health 2>/dev/null | grep -q '"host_pid"'; }
+host_ok() { printf '{}' | timeout "${1:-3}" bash "$HERE/claude_host.sh" call health 2>/dev/null | grep -q '"host_pid"'; }
+host_now() { printf '%s\n' "$SECONDS"; }  # monotonic Bash clock; the isolated fixture substitutes its clock
+host_start_state() {
+  # Reuse the host's PID/start/boot witness, never a pid file or an old receipt's failure.
+  python3 - "$HERE" "$HOST_START" <<'PY'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from claude_headless.host import STATE_ROOT, witness
+try:
+    requested = json.loads(sys.argv[2]) if sys.argv[2] else {}
+    try:
+        receipt = json.loads((STATE_ROOT / 'host-start-receipt.json').read_text())
+    except (OSError, ValueError):
+        receipt = {}
+    proof = requested.get('process_witness') or receipt.get('process_witness')
+    if not proof:
+        state = 'unknown'
+    elif witness(proof['pid']) != proof:
+        state = 'failed' if requested.get('process_witness') else 'unknown'
+    elif receipt.get('process_witness') == proof and receipt.get('phase') == 'initialization_failed':
+        state = 'failed'
+    else:
+        state = 'starting'
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    state = 'unknown'
+print(state)
+PY
+}
+wait_for_claude_host() {
+  local started deadline now remaining state next_notice
+  started="$(host_now)"; deadline=$((started + 90)); next_notice=$started
+  while :; do
+    now="$(host_now)"; remaining=$((deadline - now))
+    (( remaining > 0 )) || break
+    (( remaining > 3 )) && remaining=3
+    if host_ok "$remaining"; then echo "  Claude host healthy"; return; fi
+    state="$(host_start_state)"
+    if [ "$state" = failed ]; then
+      echo "  Claude host failed to start (this start's process exited or initialization failed)"
+      break
+    fi
+    if [ "$state" != starting ] && [ "$HOST_REQUEST_FAILED" = 1 ]; then
+      echo "  Claude host: start request failed; health not confirmed (request error above)"
+      break
+    fi
+    now="$(host_now)"
+    if (( now >= next_notice )); then
+      if [ "$state" = starting ]; then echo "  Claude host: still starting ($((now - started)) s observed)"
+      else echo "  Claude host: health not confirmed; startup status unknown ($((now - started)) s observed)"; fi
+      next_notice=$((now + 15))
+    fi
+    remaining=$((deadline - now))
+    (( remaining > 0 )) || break
+    (( remaining > 2 )) && remaining=2
+    sleep "$remaining"
+  done
+  if (( $(host_now) >= deadline )); then
+    state="$(host_start_state)"
+    if [ "$state" = failed ]; then echo "  Claude host failed to start (this start's process exited or initialization failed)"
+    elif [ "$state" = starting ]; then echo "  Claude host: still starting after 90 s of observation; continuing without stopping it"
+    else echo "  Claude host: health not confirmed after 90 s of observation; continuing without stopping anything"; fi
+  fi
+  echo "  Startup output/errors: $HOME/.local/state/opencode-companion/claude-headless/service.log"
+  echo "  Startup phase/identity: $HOME/.local/state/opencode-companion/claude-headless/host-start-receipt.json"
+}
+HOST_START=""; HOST_REQUEST_FAILED=0
 if host_ok; then echo "Claude host: already up"
-else bash "$HERE/claude_host.sh" start >/dev/null && echo "Claude host: start requested"; fi
+elif HOST_START="$(bash "$HERE/claude_host.sh" start)"; then echo "Claude host: start requested; observing health for up to 90 s"
+else HOST_REQUEST_FAILED=1; echo "Claude host: start request did not succeed; checking for an existing startup"; fi
 
 sleep 3
 for p in 4097 4096 9911; do up "$p" && echo "  $p responding" || echo "  $p NOT responding"; done
-host_ok && echo "  Claude host healthy" || echo "  Claude host NOT healthy; see ~/.local/state/opencode-companion/claude-headless/service.log"
+wait_for_claude_host
 
 # Recover only the standing roles, once their runtimes and a real Workflowy tab answer.
 WORKFLOWY_MCP_HTTP_DIAL_HOST="${WORKFLOWY_MCP_HTTP_DIAL_HOST:-$WIN_HOST}" \

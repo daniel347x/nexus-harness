@@ -55,6 +55,15 @@ health/list calls the same factual ready finalizer as the restart coordinator; m
 is not health confirmation. Duplicate hosts cannot compete. For foreground operation use `serve`. Reloading a browser, closing
 a client or restarting the pane does not close CLI stdin. Nothing starts at boot or on history browsing.
 
+Detached `start` appends stdout/errors and flushed, timestamped `initializing` / `bound` phase
+lines to `<state>/service.log`; the bound line includes the retained startup timings. Ordinary
+starts need not publish `ready` (that finalizer belongs to a recorded restart operation).
+`start_after_reboot.sh` observes health for at most 90 seconds, with progress and bounded read-only
+probes. A matching live PID/start/boot witness means **still starting**, not failure; an exited
+requested process or its matching initialization error means **failed to start**. Unknown evidence
+stays unconfirmed. The observation never stops the host or blocks the remaining recovery steps:
+on expiry it continues and points to `service.log` and `host-start-receipt.json`.
+
 Defaults:
 
 * IPC: `/tmp/opencode/cc-<unix-uid>/host.sock` (private 0700 parent/0600 socket; same-UID peer check).

@@ -15,15 +15,41 @@ name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 def record(name, args):
     with (root / 'argv.jsonl').open('a') as out:
         out.write(json.dumps([name, args], ensure_ascii=False) + '\n')
+def clock():
+    path = root / 'clock'
+    return int(path.read_text()) if path.exists() else 0
+def advance(seconds):
+    seconds = int(seconds)
+    if seconds == 2 and (root / 'host-started').exists() and os.environ['SCENARIO'] in (
+            'host-delayed', 'host-ready-at-end', 'host-never-ready', 'host-hung-probe', 'host-unknown'):
+        # Model time passing in startup/probe work as well as sleep. Budget cases take
+        # only a few laps, not 45 Python stub launches per pretend 90-second wait.
+        end = 91 if os.environ['SCENARIO'] == 'host-ready-at-end' else 93
+        seconds = min(20, end - clock())
+    (root / 'clock').write_text(str(clock() + seconds))
 record(name, args)
-while name == 'python3':
-    # Both host placement and identity cleanup re-exec their argv tail. Record each
-    # hop without touching the real cgroup or launching any live boot component.
-    assert pathlib.Path(args[0]).name in ('memory_cap_host.py', 'service_env.py'), args
-    name, args = pathlib.Path(args[1]).name, args[2:]
-    record(name, args)
 scenario = os.environ['SCENARIO']
+while name in ('python3', 'timeout'):
+    if name == 'python3' and args[0] == '-':
+        # The witness reader is tested separately with its real Python body and fake facts.
+        assert len(args) == 3
+        sys.stdin.read()
+        print('failed' if scenario in ('host-exited', 'host-initialization-failed') else
+              'unknown' if scenario in ('host-request-failed', 'host-unknown') else 'starting')
+        sys.exit(0)
+    if name == 'timeout':
+        assert 0 < int(args[0]) <= 3
+        if scenario == 'host-hung-probe' and (root / 'host-started').exists():
+            advance(args[0]); sys.exit(124)
+        name, args = pathlib.Path(args[1]).name, args[2:]
+    else:
+        # Record placement/identity cleanup without touching real cgroups or live services.
+        assert pathlib.Path(args[0]).name in ('memory_cap_host.py', 'service_env.py'), args
+        name, args = pathlib.Path(args[1]).name, args[2:]
+    record(name, args)
 if name == 'dirname': print(os.path.dirname(args[-1]))
+elif name == 'host-clock': print(clock())
+elif name == 'sleep': advance(args[0])
 elif name == 'ip': print('default via 192.0.2.77 dev inert')
 elif name == 'awk':
     fields = sys.stdin.read().split()
@@ -53,12 +79,24 @@ elif name == 'bash':
     if script in ports: (root / ('port-' + ports[script])).touch()
     elif script == 'claude_host.sh':
         if args[1:] == ['call', 'health']:
-            print('{"host_pid":123}' if (root / 'host-started').exists() else '{}')
-        elif args[1:] == ['start']: (root / 'host-started').touch()
+            if scenario == 'host-already-up': (root / 'host-started').touch()
+            healthy = (root / 'host-started').exists()
+            if scenario in ('host-exited', 'host-initialization-failed', 'host-never-ready', 'host-unknown'):
+                healthy = False
+            if scenario == 'host-delayed': healthy = healthy and clock() >= 68
+            if scenario == 'host-ready-at-end': healthy = healthy and clock() >= 91
+            print('{"host_pid":123}' if healthy else '{}')
+        elif args[1:] == ['start']:
+            if scenario == 'host-request-failed':
+                print('Synthetic start request error', file=sys.stderr); sys.exit(17)
+            (root / 'host-started').touch()
+            print(json.dumps({'host_pid': 123, 'status': 'start_requested',
+                              'process_witness': {'pid': 123, 'start_ticks': '7', 'boot_id': 'fake-boot'}}))
         else: sys.exit(74)
     elif script == 'oc.sh':
-        assert (root / 'host-started').exists()
+        assert (root / 'host-started').exists() or scenario == 'host-request-failed'
         assert args[1:] == ['standing', 'ensure', '--wait-ready']
+        (root / 'standing-seen').touch()
     else: sys.exit(75)
 elif name == 'grep':
     sys.exit(0 if '"host_pid"' in sys.stdin.read() else 1)
@@ -68,7 +106,7 @@ elif name == 'install':
     assert args[:2] == ['-m', '600'], args
     src, dst = pathlib.Path(args[2]), pathlib.Path(args[3])
     dst.write_bytes(src.read_bytes()); dst.chmod(0o600)
-elif name not in ('sleep', 'rm'): sys.exit(76)
+elif name != 'rm': sys.exit(76)
 '''
 
 
@@ -79,7 +117,10 @@ def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None, pane_remot
     scripts.mkdir(parents=True)
     script = scripts / 'start_after_reboot.sh'
     source = Path(os.environ.get('U05_BOOT_SCRIPT', Path(__file__).with_name('start_after_reboot.sh')))
-    script.write_bytes(source.read_bytes())
+    text = source.read_text()
+    clock_line = 'host_now() { printf \'%s\\n\' "$SECONDS"; }'
+    assert clock_line in text
+    script.write_text(text.replace(clock_line, 'host_now() { host-clock; }'))
     start = root / 'workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1'
     start.parent.mkdir(parents=True)
     start.write_text('INERT NOT POWERSHELL; MUST NEVER BE EXECUTED')
@@ -95,10 +136,11 @@ def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None, pane_remot
     if live_remote is not None:  # an existing live file, possibly edited
         (leaf.parent / 'pane-remote.json').write_text(live_remote)
     stub = bin_dir / 'stub'
-    stub.write_text(STUB.replace('PYTHON', sys.executable, 1))
+    stub.write_text(STUB.replace('PYTHON', sys.executable + ' -S', 1))
     stub.chmod(0o700)
     for name in ('dirname', 'ip', 'awk', 'curl', 'seq', 'sleep', 'rm', 'bash', 'grep', 'wslpath',
-                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head', 'python3', 'mkdir', 'install'):
+                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head', 'python3', 'mkdir', 'install',
+                 'timeout', 'host-clock'):
         if name != unavailable:
             (bin_dir / name).symlink_to(stub)
     unrelated = tmp_path / 'unrelated'
@@ -174,4 +216,45 @@ def test_launch_failure_or_unavailability_continues_services_without_cancelling_
         assert sum(name == 'sleep' and args == ['2'] for name, args in wire) == 45
         assert 'failed' in run.stderr if scenario == 'fail' else 'still NOT reachable' in run.stdout
     assert [args for name, args in wire if name == 'sleep'][-1] == ['3']
-    assert not any(name in ('kill', 'timeout') for name, args in wire)
+    assert not any(name == 'kill' for name, args in wire)
+    assert all(args[1].endswith('bash') for name, args in wire if name == 'timeout')
+
+
+@pytest.mark.parametrize('scenario', ['host-delayed', 'host-ready-at-end'])
+def test_host_waits_for_delayed_health_without_a_false_failure(tmp_path, scenario):
+    run, wire, _ = boot_fixture(tmp_path, None, scenario)
+    assert 'still starting' in run.stdout and 'Claude host healthy' in run.stdout
+    assert 'failed to start' not in run.stdout and 'NOT healthy' not in run.stdout
+    assert sum(name == 'bash' and args[1:] == ['start'] for name, args in wire) == 1
+    assert (tmp_path / 'standing-seen').exists()
+    assert int((tmp_path / 'clock').read_text()) <= 93  # initial 3 s plus at most 90 s of observation
+
+
+@pytest.mark.parametrize('scenario', ['host-never-ready', 'host-hung-probe', 'host-unknown'])
+def test_host_budget_expires_without_stopping_start_or_remaining_recovery(tmp_path, scenario):
+    run, wire, _ = boot_fixture(tmp_path, None, scenario)
+    assert 'after 90 s of observation' in run.stdout and 'continuing without stopping' in run.stdout
+    assert ('still starting' in run.stdout) == (scenario != 'host-unknown')
+    assert 'failed to start' not in run.stdout and 'Claude host healthy' not in run.stdout
+    assert 'service.log' in run.stdout and 'host-start-receipt.json' in run.stdout
+    assert int((tmp_path / 'clock').read_text()) == 93
+    assert (tmp_path / 'standing-seen').exists()
+    assert not any(name == 'kill' for name, args in wire)
+    assert sum(name == 'bash' and args[1:] == ['start'] for name, args in wire) == 1
+
+
+@pytest.mark.parametrize('scenario', ['host-exited', 'host-initialization-failed', 'host-request-failed'])
+def test_known_host_start_failure_is_not_reported_as_a_slow_start(tmp_path, scenario):
+    run, wire, _ = boot_fixture(tmp_path, None, scenario)
+    expected = 'start request failed; health not confirmed' if scenario == 'host-request-failed' else 'failed to start'
+    assert expected in run.stdout and 'still starting' not in run.stdout
+    assert 'service.log' in run.stdout and 'host-start-receipt.json' in run.stdout
+    assert int((tmp_path / 'clock').read_text()) == 3
+    assert (tmp_path / 'standing-seen').exists()
+
+
+def test_healthy_host_is_not_started_again(tmp_path):
+    run, wire, _ = boot_fixture(tmp_path, None, 'host-already-up')
+    assert 'Claude host: already up' in run.stdout and 'Claude host healthy' in run.stdout
+    assert not any(name == 'bash' and args[1:] == ['start'] for name, args in wire)
+    assert not any(name == 'python3' and args[0] == '-' for name, args in wire)
