@@ -205,7 +205,8 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    series' state file names (`~/.local/state/opencode-companion/relay/`, since a
    BACK resumes that seat); a session whose socket holds a `## PARTIAL`; a live
    wait's target or holder (R3); a current Manager (R5); a session ★ (R4). A
-   program ★ (R4) or `#oc-persist` (R6) holds the whole program, and so does
+   program ★ does not hold a program that is not sealed (every program is
+   starred at birth). `#oc-persist` (R6) holds the whole program, and so does
    anything unreadable: the host listing, OpenCode's status, the relay files,
    `freestanding_keeps`, the root note, its `program_interface` or `quick_state`,
    its ConductorState (by the `program_interface.state` pointer, else the one
@@ -218,11 +219,11 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    existing busy and owner-proved-gone predicates; OpenCode uses its
    active-session API.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
-   otherwise every program is held. With that standing, only a program ★ holds
-   the program. A session ★ means "find this again": it does not hold a sealed
-   program's trimming and stays set, with the History copy and full original
-   kept; it does keep a conversation of no program, or of a program not sealed,
-   live.
+   otherwise every program is held. With that standing, a program ★ holds a
+   sealed program whole, and nothing in a program not sealed. A session ★ means
+   "find this again": it does not hold a sealed program's trimming and stays
+   set, with the History copy and full original kept; it does keep a
+   conversation of no program, or of a program not sealed, live.
 5. **R5:** a Manager conversation (either backend's role spelling) stays while it
    is current (`freestanding_keeps`), or when that directory cannot be read.
 6. **R6:** a program carrying `#oc-persist` stays.

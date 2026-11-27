@@ -19,9 +19,10 @@ index line's sealed_at (last session activity, marked ≈, when the line carries
 --prune is a front end on oc_history.trim_plan/prune, not the snapshot's seal-age rule. It reports and trims
 both backends, archive first, by History's one rule (docs/session-history.md § Trimming): a still-sealed program
 whole after trim_sealed_days (or --older-than); in a program not sealed, an ended session idle trim_program_idle_days
-before the program's own newest activity that the program no longer names or needs; a session of no program ended
-and idle trim_freestanding_days; never anything live, waiting or starred, a current Manager or an #oc-persist
-program, and every removed descendant verified and backed up. --keep-unattributed remains accepted and changes nothing.
+before the program's own newest activity that the program no longer names or needs (a program ★ does not hold it);
+a session of no program ended and idle trim_freestanding_days; never anything live or waiting, a session ★, a starred
+sealed program, a current Manager or an #oc-persist program, and every removed descendant verified and backed up.
+--keep-unattributed remains accepted and changes nothing.
 The dry run writes its complete plan JSON beside the archive. The Manager executes trimming on Dan's word.
 
 Persist (never pruned): --persist "[ap:X]" or --persist ses_f4c14768 (any session id of the program, prefix ok;
@@ -1580,10 +1581,11 @@ def main() -> int:
     ap.add_argument("--recent-sealed", type=int, default=3, metavar="N",
                     help="show the N most recently sealed programs in full; older ones collapse into one table node (default 3)")
     ap.add_argument("--prune", action="store_true",
-                    help="the shared archive-first history trim plan/executor (OpenCode and Claude); never unattributed history")
+                    help="the shared archive-first history trim plan/executor (OpenCode and Claude), by History's one rule "
+                         "(docs/session-history.md § Trimming)")
     ap.add_argument("--older-than", type=parse_age, default=None, metavar="AGE",
                     help="with --prune: override trim_sealed_days for this run, e.g. 7d, 36h, 2w")
-    ap.add_argument("--keep-unattributed", action="store_true", help="accepted for compatibility; unattributed sessions always stay")
+    ap.add_argument("--keep-unattributed", action="store_true", help="accepted for compatibility; changes nothing")
     ap.add_argument("--delete", action="append", metavar="SID",
                     help="delete exactly these sessions (their child sessions first): id or prefix ≥ 8 chars, e.g. "
                          "ses_f4c14768; comma-separated or repeated. Refuses busy ones, a live program's conductor and "

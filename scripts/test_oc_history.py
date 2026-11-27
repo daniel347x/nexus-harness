@@ -1704,6 +1704,7 @@ def test_trim_report_names_only_program_star_hold(trim_env, capsys):
     h.print_trim_plan(e.plan())
     output = capsys.readouterr().out
     assert 'no program ★' in output and 'session stars do not hold a program' in output
+    assert 'waited on or session-starred (a program ★ does not hold it)' in output   # a program not sealed
     assert 'nothing live, waiting or starred' not in output
 
 
@@ -2791,9 +2792,10 @@ def active_root(conductor, *, quick_state='  state: running', state=None):
     return note + (f'\n\n```yaml\nquick_state:\n{quick_state}\n```' if quick_state is not None else '')
 
 
-def active_program(e, monkeypatch, woke=False):
+def active_program(e, monkeypatch, woke=False, program_star=False):
     """Dan's holiday, as a fixture: a quick program busy until T0, then quiet; woke: its Conductor answered a question on
-    day 8. Every session but four finished ones is still needed."""
+    day 8; program_star: the program ★ every quick program gets at launch. Every session but four finished ones is
+    still needed."""
     s = {name: f'{n:08x}-1111-4222-8333-444444444444' for n, name in enumerate(
         ('conductor', 'old_conductor', 'worker', 'old_worker', 'prepass', 'author', 'partial', 'finished', 'relay',
          'starred'), start=0xA0000001)}
@@ -2814,6 +2816,8 @@ def active_program(e, monkeypatch, woke=False):
     if woke:   # day 8: Dan asks the Conductor a question; it answers and ends its turn
         next(r for r in e.sources.records if r['execution_id'] == ids['conductor'])['last_activity_at'] = (T0 + 8 * DAY) / 1000
     e.pins.set('session:claude:' + ids['starred'])
+    if program_star:
+        e.pins.set('program:ACTIVE')
     monkeypatch.setattr(h, 'relay_named', lambda: {ids['relay']})
     quick = f'  state: halted\n  active_socket: "[ap:LEG2]"\n  worker_sessions: ["{ids["worker"]}"]\n  support: []'
     e.wf.notes.update({'ACTIVE': ('[ap:ACTIVE] ⚡ QUICK PROGRAM · Holiday fixture', active_root(ids['conductor'], quick_state=quick)),
@@ -2839,12 +2843,14 @@ def test_program_newest_measures_a_woken_program_from_before_its_quiet_spell():
     assert h.program_newest([], 7, T0) == (None, None) and h.program_newest([None], 7, T0) == (None, None)
 
 
-def test_holiday_a_question_after_eight_quiet_days_trims_nothing_the_program_still_needs(trim_env, monkeypatch):
+@pytest.mark.parametrize('program_star', [False, True], ids=['unstarred', 'program-starred'])
+def test_holiday_a_question_after_eight_quiet_days_trims_nothing_the_program_still_needs(trim_env, monkeypatch,
+                                                                                         program_star):
     """Dan, 11-27: 'if I go away for vacation for eight days and nothing happens in the program' and then ask its
     Conductor a question, nothing still needed is trimmed: the wake changes nothing for a week, and every guard is
-    structural, so it holds at any age."""
+    structural, so it holds at any age, with or without the program ★ (which is not one of them)."""
     e = trim_env
-    ids = active_program(e, monkeypatch)
+    ids = active_program(e, monkeypatch, program_star=program_star)
     needed = {'conductor': "the program's newest Conductor", 'worker': "named by its program's state (root note or ConductorState)",
               'prepass': 'a pre-pass or fork base the program can fork again', 'partial': 'its socket holds a ## PARTIAL',
               'relay': 'a relay series leg (a BACK resumes it)', 'starred': 'conversation is starred'}
@@ -2874,9 +2880,10 @@ def test_holiday_a_question_after_eight_quiet_days_trims_nothing_the_program_sti
     assert active_rows(plan_at(T0 + 16 * DAY))[ids['conductor']]['rule'] == 'R3'
 
 
-def test_holiday_prune_trims_only_the_finished_and_records_each_under_its_program(trim_env, monkeypatch):
+@pytest.mark.parametrize('program_star', [False, True], ids=['unstarred', 'program-starred'])
+def test_holiday_prune_trims_only_the_finished_and_records_each_under_its_program(trim_env, monkeypatch, program_star):
     e = trim_env
-    ids = active_program(e, monkeypatch, woke=True)
+    ids = active_program(e, monkeypatch, woke=True, program_star=program_star)
     monkeypatch.setattr(h, 'now_ms', lambda: T0 + 16 * DAY)
     e.host.implemented = ['forget']
     fake_oc_delete(e, monkeypatch)
@@ -2892,7 +2899,7 @@ def test_holiday_prune_trims_only_the_finished_and_records_each_under_its_progra
 
 
 @pytest.mark.parametrize('fault', ['root', 'no-interface', 'quick_state', 'state-pointer', 'state-parse', 'two-states',
-                                   'seal', 'relay', 'keeps', 'persist', 'program-star'])
+                                   'seal', 'relay', 'keeps', 'persist'])
 def test_in_program_anything_unreadable_holds_the_whole_program(trim_env, monkeypatch, fault):
     e = trim_env
     ids = active_program(e, monkeypatch, woke=True)
@@ -2917,15 +2924,39 @@ def test_in_program_anything_unreadable_holds_the_whole_program(trim_env, monkey
         monkeypatch.setattr(h, 'relay_named', lambda: (_ for _ in ()).throw(PermissionError('relay state')))
     elif fault == 'keeps':
         e.keeps['error'] = 'fixture: directory unreadable'
-    elif fault == 'persist':
-        e.wf.notes['ACTIVE'] = (name + ' #oc-persist', note)
     else:
-        e.pins.set('program:ACTIVE')
+        e.wf.notes['ACTIVE'] = (name + ' #oc-persist', note)
     rows = active_rows(h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
                                    workflowy_factory=lambda: e.wf, pins=e.pins))
     assert rows and not any(r['eligible'] for r in rows.values()), {k: r['reason'] for k, r in rows.items()}
     held = {r['rule'] for r in rows.values() if r['id'] in (ids['old_worker'], ids['finished'])}
-    assert held == ({'R6'} if fault == 'persist' else {'R4'} if fault == 'program-star' else {'R2'})
+    assert held == ({'R6'} if fault == 'persist' else {'R2'})
+
+
+def test_in_program_a_program_star_holds_nothing_but_a_sealed_program_star_holds_it_whole(trim_env, monkeypatch):
+    """Every program is starred at birth, so inside a program not sealed a program ★ is not a hold: its finished, idle
+    sessions go and a session ★ still holds its own. Once the program is sealed, its ★ holds it whole again."""
+    e = trim_env
+    ids = active_program(e, monkeypatch, woke=True, program_star=True)
+    plan_at = lambda: h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
+                                  workflowy_factory=lambda: e.wf, pins=e.pins)
+    plan = plan_at()
+    rows, group = active_rows(plan), next(g for g in plan['programs'] if g['core'] == 'ACTIVE')
+    assert group['unsealed'] and group['exclusion'] is None
+    assert {k for k, r in rows.items() if r['eligible']} == {ids[n] for n in ('old_worker', 'old_conductor', 'author', 'finished')}
+    assert (rows[ids['starred']]['rule'], rows[ids['starred']]['reason']) == ('R4', 'conversation is starred')
+    assert not any(r['reason'] == 'program is starred' for r in rows.values())
+    # Sealed (a seal-ledger line and its seal note), the same starred program is held whole; unstarred, all of it goes.
+    h.oc_seal_ledger.append('ACTIVE', T0 + 8 * DAY + 2 * 3600000, '[ap:SEALA1]', 'oc_seal')
+    name, note = e.wf.notes['ACTIVE']
+    e.wf.notes.update({'ACTIVE': (name, note.replace('  seal: null', '  seal: "[ap:SEALA1]"')),
+                       'SEALA1': '```yaml\nprogram_seal:\n  state: sealed\n```'})
+    plan = plan_at()
+    group = next(g for g in plan['programs'] if g['core'] == 'ACTIVE')
+    assert group['exclusion'] == {'rule': 'R4', 'reason': 'program is starred', 'blocked_by': 'program:ACTIVE'}
+    assert not any(r['eligible'] for r in active_rows(plan).values())
+    e.pins.set('program:ACTIVE', False)
+    assert all(r['eligible'] for r in active_rows(plan_at()).values())
 
 
 def test_in_program_state_names_a_session_by_id_prefix_socket_or_in_a_conductor_state(trim_env, monkeypatch):

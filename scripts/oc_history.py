@@ -2390,7 +2390,7 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a PARTIAL socket, a wait, a star; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal/state/keep observations, never verified results.,
+#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a relay leg, a PARTIAL socket, a wait, a session star; a program star never holds a program not sealed; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal/state/keep observations, never verified results.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -2404,8 +2404,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2), each
     measured against the program's own newest activity (program_newest), never the clock alone. Every
     keep is structural and ignores age: the program's state names it (program_trim_state: the root note,
-    quick_state, ConductorState), it is the newest Conductor, a pre-pass or fork base, its socket holds a
-    PARTIAL, a live wait or star holds it. Workflowy is read only for programs with a candidate, and
+    quick_state, ConductorState), it is the newest Conductor, a pre-pass or fork base, a relay leg, its
+    socket holds a PARTIAL, a live wait or a session star holds it. A program star does not hold it (every
+    program is starred at birth). Workflowy is read only for programs with a candidate, and
     ``program_states`` reuses that observation in the executor's recheck.
 
     Cheap excluded programs use the archive/OC census: their Claude members are
@@ -2416,9 +2417,11 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     Host observations explicitly opt out of a supplied connection's required wait.
     The default star store and WSL lock come together from this plan's settings.
     Automatic sweeps keep restored_at rows; explicit prune ignores that fact.
-    R4 trusts stars only with a fresh ok standing (including lineage); only a
-    program star holds trimming, not a session star. Its place after R2/R3 and
-    the other rules is unchanged.
+    R4 trusts stars only with a fresh ok standing (including lineage); without
+    it every program is held. A program star holds a sealed program whole and
+    nothing in a program not sealed; a session star holds its conversation in a
+    program not sealed or of no program, never a sealed program's. Its place
+    after R2/R3 and the other rules is unchanged.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
     from oc_socket_wait import canonical
@@ -2595,7 +2598,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 failures.append({'source': 'relay', 'reason': relay_error})
 
         def judge_unsealed(core, group, members):
-            """R2 for a program that is not sealed: whole-program holds, then each conversation on its own (pass 1)."""
+            """R2 for a program that is not sealed: whole-program holds (unreadable sources), then each conversation on
+            its own (pass 1). A program ★ is not a hold here (every program is starred at birth); a session ★ is."""
             group.update(sealed=False, unsealed=True, newest_activity=None, woke=None)
             mains = [r for r in members if not r.get('delete_with')]
             opencode = any(r['backend'] == 'opencode' and r['evidence'] == 'live' for r in members)
@@ -2606,11 +2610,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
             elif relay_error:
                 problem = ('R2', 'relay series state unreadable: ' + relay_error, 'relay')
-            elif standing['state'] != 'ok':
+            elif standing['state'] != 'ok':   # session stars cannot be told: the whole program stays
                 problem = ('R4', f"★ store {standing['state']}: {standing['path']}"
                            + (f" ({standing['detail']})" if standing['detail'] else ''), 'star-store')
-            elif 'program:' + core in pinned:
-                problem = ('R4', 'program is starred', 'program:' + core)
             if problem:
                 group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
                 for row in members:
@@ -2907,7 +2909,7 @@ def print_trim_plan(plan, *, dry_run=True):
     print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
           + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
     print(f"A sealed program's conversations go together once it is still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★ or #oc-persist (session stars do not hold a program). "
-          f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or starred; anything unreadable holds the program. "
+          f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or session-starred (a program ★ does not hold it); anything unreadable holds the program. "
           f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
     if plan['stars']['state'] != 'ok':
