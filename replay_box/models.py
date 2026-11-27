@@ -104,6 +104,9 @@ MODEL_ARMS = {
     "opus-max": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "max"},
     "opus-high": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "high"},
     "opus-medium": {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "medium"},
+    # DECISION [ap:CGEI56] Addendum 2 (Dan, 2026-11-27): GPT-6 Astra at high on the box's ChatGPT grant, standard tier,
+    # as round 2's astra62-high with only the model changed (round 2's astra6-medium stays as it is)
+    "astra6-high": {"providerID": "openai", "id": "gpt-6-astra", "variant": "high"},
 }
 _TOP = "the highest level OpenCode's catalog offers it on OpenRouter"
 ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model",       # carried on every run label

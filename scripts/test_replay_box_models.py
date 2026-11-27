@@ -191,6 +191,7 @@ def test_round_three_arms_go_through_openrouter_at_a_named_level():
     assert models.ROUNDS["r3-"].endswith("[ap:MU0691]")
     for level in ("max", "high", "medium"):                                # round 1's Opus route, its level only
         assert models.MODEL_ARMS[f"opus-{level}"] == {**models.MODEL_ARMS["opus-xhigh"], "variant": level}
+    assert models.MODEL_ARMS["astra6-high"] == {**models.MODEL_ARMS["astra6-medium"], "variant": "high"}   # Addendum 2
 
 
 def _sse(*events):
