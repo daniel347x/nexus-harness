@@ -4979,8 +4979,9 @@ tap it again (▴) to shrink it. Changes to the text never change the height of 
 
 **Running** fills the screen below that view bar with the desktop Dictation strip's same running and Recently finished
 entries, chart key and range, tinted fixed-width time spans, names and progress. The composer and setup are hidden only
-in this view, with their drafts and Manager selection kept. Tap an entry to read the desktop's chosen session in Chat;
-tap a chart or the color key for its existing details, then Close, tap it again or tap outside. The shared strip and its
+in this view, with their drafts and Manager selection kept. Tap an entry for the desktop hover's full Programs details:
+its uncropped name, status, progress, times and active sessions. **View session** there reads the same chosen session in Chat.
+Chart and color-key taps still open their own details. Close, a second tap, an outside press or Escape dismisses a pop-up. The shared strip and its
 lazy desktop-inventory frame stop new reads while hidden; the phone Programs frame is unchanged. Reload `/m` to activate;
 no server restart is needed.
 

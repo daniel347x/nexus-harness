@@ -95,7 +95,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The shared Running list: desktop Dictation defaults are unchanged; the phone supplies rootId enabled visible openEntry and touch. One existing second tick reads opcSidebar.running/recent only while enabled and visible. Live rows keep their position through missing reads; new keys append and removal requires 30 seconds of live absence. History pauses. Rows keep the far-left token gauge, fixed 9ch right-aligned unit-tinted span and name/state; progress stays under the name. The span remains last in DOM order, with its plain text and accessible label unchanged. alignGauges shares the widest canvas track across both lists. Recently finished uses the existing remembered window/count and newest-first rule, never repeating held running keys; finished gauges end at each endedAt and have their own scale. Desktop hover/click remain unchanged. Touch pins the same gauge or key card on tap, with Close and outside-tap dismissal; row taps use the injected openEntry to read the chosen session in phone Chat. Hidden phone views read no source or gauges. The remembered fold is marked before the first reading.,
+   //   comment=The shared Running list: desktop hover and click stay unchanged. The phone pins the same full Programs details on an entry tap instead of opening Chat; View session uses the existing injected Read path. Chart and key taps keep their own pinned cards, dismissed by Close outside press or Escape. The existing second tick reads running/recent only while enabled and visible; held rows retain position through missing reads and require 30 seconds of live absence for removal. Both lists share the far-left gauge track and fixed unit-tinted activity span; progress stays under the name. Recently finished keeps its remembered window/count and separate gauge scale. Hidden phone views read no source or gauges.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -157,7 +157,7 @@
       const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
       paintSpan(doc, own.span, span);
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + (touch ? ' in Chat' : ' in the Conversation pane') +
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + (touch ? '. Tap for details' : '. Opens ' + (item.opens || 'it') + ' in the Conversation pane') +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
@@ -182,7 +182,7 @@
       row.dataset.kind = item.kind; own.name.textContent = name; own.state.textContent = ago;
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
       paintSpan(doc, own.span, span);
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + (touch ? ' in Chat' : ' in the Conversation pane') +
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + (touch ? '. Tap for details' : '. Opens ' + (item.opens || 'it') + ' in the Conversation pane') +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     function line(item) {
@@ -218,7 +218,8 @@
       row.onpointerenter = () => { if (!touch) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
       row.onpointerleave = () => { if (!hover?.pinned) { overGauge = false; hideCard(); } };
       row.onfocus = () => { if (!touch) showCard(row.dataset.key, row); }; row.onblur = () => { if (!hover?.pinned) hideCard(); };
-      row.onclick = () => activate(row.dataset.key);
+      row.onclick = () => touch ? pinCard(row.dataset.key, row) : activate(row.dataset.key);
+      if (touch) row.setAttribute('aria-haspopup', 'dialog');
       return row;
     }
     function recentLine(item) {
@@ -297,7 +298,7 @@
     function fillCard(item) {
       if (!item) return;
       const numbers = overGauge && gauges ? gauges.card(item.key) : null;
-      if (numbers) { renderCard([...numbers, element(doc, 'div', touch ? 'Tap the entry to open ' + (item.opens || 'it') + ' in Chat' : 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')]); return; }
+      if (numbers) { renderCard([...numbers, element(doc, 'div', touch ? 'Tap the entry for its Programs details' : 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')]); return; }
       const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + (typeof item.endedAt === 'number' ? 'not running · last active ' + agoText(item.endedAt) : stateText(item)), 'rs-card-kind')];
       // Its progress line whole, with its writer and its age ('now' reads just now), right after the kind line.
       const progress = progressParts(item.progress?.text);
@@ -313,7 +314,10 @@
           for (const wait of session.waits || []) parts.push(element(doc, 'div', wait, 'rs-card-wait'));
         }
       }
-      parts.push(element(doc, 'div', touch ? 'Tap the entry to open ' + (item.opens || 'it') + ' in Chat' : 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
+      if (touch) {
+        const view = element(doc, 'button', 'View session', 'rs-card-open'); view.type = 'button';
+        view.onclick = () => activate(item.key); parts.push(view);
+      } else parts.push(element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
       renderCard(parts);
     }
     function renderCard(nodes) {

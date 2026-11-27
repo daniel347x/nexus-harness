@@ -995,8 +995,22 @@
     phoneFixture.runningHistory.state.cards.progressNextPoll=0;await phoneFixture.runningHistory.poll();
     await runningWait(()=>rsBox.querySelector('.rs-progress-fill').style.width==='55%');
     check('the shown phone list follows the same existing progress poll',rsBox.textContent.includes('Phone progress updated'));
-    rsRows()[0].click();await runningWait(()=>api.state.view==='chat'&&api.state.viewing&&el('messages').textContent.includes('Running entry conversation'));
-    check('an entry tap reads the same chosen session in Chat, without changing the Manager or draft',
+     rsRows()[0].click();
+     const rsItem=phoneFixture.runningHistory.runningItems().items[0];
+     check('an entry tap pins every desktop Programs detail and does not open Chat',
+       api.state.view==='running'&&!api.state.viewing&&!rsCard.hidden&&rsCard.querySelector('.rs-card-title').textContent===rsItem.title&&
+       rsItem.lines.every(line=>rsCard.textContent.includes(line))&&rsCard.textContent.includes('~55% · Phone progress updated')&&
+       rsCard.textContent.includes('Active now')&&rsCard.querySelector('.rs-card-open'));
+     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape'}));
+     check('Escape dismisses entry details',rsCard.hidden);
+     const rsEnded=rsBox.querySelector('.rs-ended');rsEnded.click();
+     check('Recently finished entry taps also show full details, not Chat',api.state.view==='running'&&!rsCard.hidden&&
+       rsCard.textContent.includes(rsEnded.querySelector('.rs-name').textContent)&&rsCard.textContent.includes('not running'));
+     d.body.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+     check('an outside press dismisses entry details',rsCard.hidden);
+     rsRows()[0].click();rsCard.querySelector('.rs-card-open').click();
+     await runningWait(()=>api.state.view==='chat'&&api.state.viewing&&el('messages').textContent.includes('Running entry conversation'));
+     check('View session reads the same chosen session in Chat, without changing the Manager or draft',
       api.state.viewing.backend==='claude'&&api.state.selected===rsSelected&&box.value===rsDraft&&w.getComputedStyle(el('composer')).display!=='none');
     api.leaveViewer();await until(()=>!api.state.pollBusy);
     await sleep(50);const pausedReads=phoneFixture.runningRequests.length,pausedTokens=phoneFixture.tokenReads.length;

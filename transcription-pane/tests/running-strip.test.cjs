@@ -205,7 +205,7 @@ test('phone mounting can run outside Claude mode and reads no source or tokens w
   assert.ok(f.state.reads > reads); assert.deepEqual(f.list.children, rows);
 });
 
-test('phone chart and key taps pin the existing details until Close, another tap or an outside press; entry taps open Chat', () => {
+test('phone chart and key taps keep their own cards; an entry tap pins its full details without opening Chat', () => {
   const f = fixture({snapshot: SNAP, phone: true, mode: false, withGauges: true}), row = f.list.children[0], gauge = row.firstChild;
   let stopped = false;
   gauge.onclick({stopPropagation() { stopped = true; }});
@@ -215,8 +215,29 @@ test('phone chart and key taps pin the existing details until Close, another tap
   gauge.onclick({stopPropagation() {}}); gauge.onclick({stopPropagation() {}}); assert.equal(f.card.hidden, true, 'a second chart tap closes it');
   f.gauges.roles.onclick(); assert.equal(f.card.hidden, false); assert.match(f.card.textContent, /Token gauges: the key/);
   f.doc.listeners.get('pointerdown')({target: f.doc.root}); assert.equal(f.card.hidden, true);
-  row.onclick(); assert.deepEqual(f.state.mobileOpens, ['p:FULL01']); assert.deepEqual(f.state.reveals, []);
-  assert.match(row.getAttribute('aria-label'), /in Chat/);
+  row.onclick(); assert.deepEqual(f.state.mobileOpens, []); assert.deepEqual(f.state.reveals, []);
+  assert.equal(f.card.hidden, false); assert.equal(f.card.firstChild.textContent, 'Full one');
+  assert.match(f.card.textContent, /from Manager-Session-305/); assert.match(f.card.textContent, /Active now/);
+  assert.match(row.getAttribute('aria-label'), /Tap for details/);
+  f.doc.listeners.get('keydown')({key: 'Escape'}); assert.equal(f.card.hidden, true);
+  row.onclick(); f.card.querySelector('.rs-card-open').onclick();
+  assert.deepEqual(f.state.mobileOpens, ['p:FULL01']); assert.equal(f.card.hidden, true);
+});
+
+test('phone running and Recently finished details carry complete names, progress and Programs lines, with every dismissal path', () => {
+  const now = 100_000_000, name = 'The full program name that must never be cropped in its details';
+  const progress = {text: '~45% · The complete progress line, including its long final clause', at: now / 1000 - 60, by: 'Conductor -001'};
+  const f = fixture({snapshot: live([program('p:FULL01', 'full', name, {progress})]),
+    recent: live([finished('p:DONE01', 'quick', 'The complete finished program name', now / 1000 - 60, {progress})]), now, phone: true});
+  const row = f.list.children[0], ended = f.list.querySelector('.rs-recent-list').children[0];
+  row.onclick(); assert.equal(f.card.firstChild.textContent, name); assert.ok(f.card.textContent.includes(progress.text));
+  assert.ok(f.card.textContent.includes('First: Wed Nov 18, 4:20 PM ET'));
+  row.onpointerleave(); f.strip.tick(true); assert.equal(f.card.hidden, false);
+  f.card.lastChild.onclick(); assert.equal(f.card.hidden, true);
+  row.onclick(); row.onclick(); assert.equal(f.card.hidden, true);
+  ended.onclick(); assert.match(f.card.textContent, /The complete finished program name/); assert.match(f.card.textContent, /not running/);
+  assert.ok(f.card.textContent.includes(progress.text)); assert.deepEqual(f.state.mobileOpens, []);
+  f.doc.listeners.get('pointerdown')({target: f.doc.root}); assert.equal(f.card.hidden, true);
 });
 
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {
