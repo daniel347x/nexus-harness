@@ -180,11 +180,14 @@ class Proof:
         write_json(self.root / 'history-config.json', {**paths, 'trim_enabled': False})
 
     def select_originals(self):
+        self.oc_keys = []
+        self.cc_key = self.args.claude_key or min((r for r in self.catalog.values() if r['backend'] == 'claude'), key=lambda r: r['bytes'])['key']
+        if self.args.claude_only:   # the Claude path alone: no OpenCode round trip or bulk import
+            return
         oc = {k: r for k, r in self.catalog.items() if r['backend'] == 'opencode'}
         preferred = self.args.opencode_key
         if preferred not in oc:
             preferred = next(k for k, r in oc.items() if not r['parent'] and any(c['parent'] == k.split(':')[1] for c in oc.values()))
-        self.oc_keys = []
 
         def visit(key):
             self.oc_keys.append(key)
@@ -192,7 +195,6 @@ class Proof:
                 visit(child)
         visit(preferred)
         assert len(self.oc_keys) >= 2 and not oc[preferred]['parent']
-        self.cc_key = self.args.claude_key or min((r for r in self.catalog.values() if r['backend'] == 'claude'), key=lambda r: r['bytes'])['key']
 
     def setup_imports(self):
         # Both the driver and each CLI see scratch values BEFORE importing oc_client.
@@ -569,8 +571,8 @@ print(json.dumps(paths))
 
     def two_terminal_runs(self):
         evidence = {}
-        for key, keys, claude in ((self.oc_keys[0], self.oc_keys, False),
-                                  (self.cc_key, list(self.originals[self.cc_key]['manifest']['witnesses']), True)):
+        pairs = [] if self.args.claude_only else [(self.oc_keys[0], self.oc_keys, False)]
+        for key, keys, claude in pairs + [(self.cc_key, list(self.originals[self.cc_key]['manifest']['witnesses']), True)]:
             before = self.snapshot(keys, claude=claude)
             runs = []
             for index in range(2):
@@ -662,10 +664,12 @@ print(json.dumps(paths))
         self.start_host()
         rebuilt = self.cli(['rebuild', '--from-exports', str(LIBRARY), '--to', str(self.archive_path)], 'rebuild')
         assert rebuilt['exit'] == 0
-        self.prove_opencode()
+        if not self.args.claude_only:
+            self.prove_opencode()
         self.prove_claude()
         self.two_terminal_runs()
-        self.bulk_import()
+        if not self.args.claude_only:
+            self.bulk_import()
 
     def finish(self, error=None):
         teardown_errors = []
@@ -776,7 +780,7 @@ print(json.dumps(paths))
 #   id=opc-history-proof@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One clean-commit real-original proof: isolated OpenCode and host, rebuilt scratch History, independent O1-O9/C1-C9 checks and live read-only L1-L3, then authorized parent-first bulk import; records hashes/processes/settings, never copies credentials and deletes scratch while retaining receipts.,
+#   comment=One clean-commit real-original proof: isolated OpenCode and host, rebuilt scratch History, independent O1-O9/C1-C9 checks and live read-only L1-L3, then authorized parent-first bulk import (--claude-only proves the Claude path alone; a Claude original without its run folder has its own C3/C8 expectations); records hashes/processes/settings, never copies credentials and deletes scratch while retaining receipts.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -784,6 +788,8 @@ def main(argv=None):
     parser.add_argument('--receipts', default=str(RECEIPTS / ('u6-' + datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S'))))
     parser.add_argument('--opencode-key', default='opencode:ses_f0218c205ffejgwiPsKMzoNZfa')
     parser.add_argument('--claude-key')
+    parser.add_argument('--claude-only', action='store_true',
+                        help='prove the Claude path alone: no OpenCode round trip, OpenCode two-terminal run or bulk import')
     args = parser.parse_args(argv)
     proof = Proof.__new__(Proof)
     error = None
