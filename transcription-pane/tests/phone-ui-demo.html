@@ -10,7 +10,7 @@
 (async()=>{
   const fullShot=new URLSearchParams(location.search).get('shot')||'chat',glare=fullShot.startsWith('glare-'),shot=glare?fullShot.slice(6):fullShot;
   const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
-  const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text();
+  const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text()+(name==='conversation.js'?await fetch(new URL('conversation-rounds.js',from)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'');
   const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView,glareCss,glareJs,seenLatest,highlighter,diffView,diffCss]=await Promise.all([
     read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
     read('refine-core.js'),read('refine-settings.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),

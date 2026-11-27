@@ -12,7 +12,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   window.fixtures={};
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+(name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'');
     const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','conversation-reader.js','conversation.js','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','tool-reading.js','seen-latest.js','marks.js',
       'item-stars.js','edit-records.js','note-editor.js','note-editor.css','vendor/highlight.min.js','diff-view.js',

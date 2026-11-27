@@ -12,7 +12,7 @@
   const section=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+' · stopped: '+(e.message||e),passed:false});}};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text();
+    const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text()+(p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'');
     const [html, conversationReader, app, defaults, core, refineSettings, refineView, ocJournal, toast, drafts, records, order, older, viewer, model, sessionSource, css, olderCss, preview, noteEditor, reply]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'status-toast.js', 'drafts.js', 'edit-records.js', 'manager-order.js', 'older-manager.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'older-manager.css', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', 'note-editor.js', 'reply.js'].map(read));
     const js=model+'\n'+sessionSource;
     const uuid=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;

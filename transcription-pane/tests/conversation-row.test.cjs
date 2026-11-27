@@ -265,11 +265,17 @@ test('U24: desktop patch and every facts feed use the one projection', async t =
     assert.ok(!/\b(?:previousTools|function\s+(?:rowFacts|ocRowFacts))\b|record\.deferred\s*\?\s*rowFacts\b/.test(sessions),
       'structural red: old desktop semantic bodies or held Rounds fallback remain');
   });
-  await t.test('the four actual desktop call edges', () => {
+  await t.test('the actual desktop call edges and the Rounds owner use the one projection', () => {
     const definitions = [...sessions.matchAll(/^\s*(?:async\s+)?function\s+(\w+)\(/gm)];
     const callers = [...sessions.matchAll(/\bprojectEvent\s*\(/g)].map(call => definitions.findLast(def => def.index < call.index)?.[1]);
-    assert.deepEqual(callers.sort(), ['adoptFacts','historyOutline','unreadOutline','updateRow'],
-      'structural red: projection must feed the active row, held update and both outlines');
+    const ownerPath = path.join(root, 'conversation-rounds.js');
+    assert.ok(fs.existsSync(ownerPath),
+      'interface absent: conversation-rounds.js; owner projection proof is unexecuted; current desktop callers: ' + callers.sort().join(', '));
+    assert.deepEqual(callers.sort(), ['adoptFacts','updateRow'],
+      'structural red: the active and held row use the projection; historyOutline and unreadOutline must delegate or leave');
+    const owner = fs.readFileSync(ownerPath, 'utf8');
+    assert.match(owner, /opcConversationRow\?\.projectEvent[\s\S]*?require\(['"]\.\/conversation-row\.js['"]\)\.projectEvent/,
+      "the Rounds owner's lazy projection is conversation-row.js projectEvent, not a second semantic body");
   });
   await t.test('facts are adopted before painting the accepted patch', () => {
     assert.match(sessions, /\badoptFacts\(patch\);\s*presentRun\(patch\)/, 'structural red: accepted patch is painted without adopting facts first');

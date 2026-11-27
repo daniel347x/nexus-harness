@@ -15,7 +15,7 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text();
+    const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text()+(p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'');
     const [desktop, css, conversationReader, model, viewer, order]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js'].map(read));
     const js=model+'\n'+viewer;
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
