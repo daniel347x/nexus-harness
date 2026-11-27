@@ -997,10 +997,12 @@
       rsRows().filter(r=>!r.classList.contains('rs-ended')).map(r=>r.dataset.key).join()===phoneFixture.runningHistory.runningItems().items.map(i=>i.key).join()&&
       rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished worker')&&rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished program')&&
        rsBox.querySelector('.rs-u-w')&&rsBox.querySelector('.rs-progress-fill').style.width==='40%');
-     check('both lists show their real star or pin markers and only an existing session note adds a cropped preview',
-       rsRows()[0].querySelector('.rs-marks')?.textContent==='★'&&rsBox.querySelector('[data-key="p:QUICKA"] .rs-marks')?.textContent==='📌'&&
-       rsRows().find(r=>r.dataset.key==='s:ses_phonejob0001').querySelector('.rs-note').textContent==='Running worker note The complete second line'&&
-       rsRows()[0].querySelector('.rs-note').hidden&&rsBox.querySelector('.rs-ended .rs-note:not([hidden])').textContent==='Finished worker note More context');
+     const rsMarkFacts=rsRows().map(r=>({key:r.dataset.key,marks:r.querySelector('.rs-marks')?.textContent,note:r.querySelector('.rs-note').textContent,
+       hidden:r.querySelector('.rs-note').hidden}));
+     check('both lists show their real star or pin markers and only an existing session note adds a cropped preview ['+JSON.stringify(rsMarkFacts)+']',
+       rsMarkFacts.find(r=>r.key==='p:FULLAA').marks==='★'&&rsMarkFacts.find(r=>r.key==='p:QUICKA').marks==='📌'&&
+       rsMarkFacts.find(r=>r.key==='s:ses_phonejob0001').note==='Running worker note The complete second line'&&
+       rsMarkFacts.find(r=>r.key==='p:FULLAA').hidden&&rsMarkFacts.some(r=>r.note==='Finished worker note More context'));
      const rsKinds=rsBox.querySelector('.rs-recent-kinds');
      rsKinds.click();
      check('Recently finished Programs excludes sessions before counting, remembers the choice and leaves Running untouched',

@@ -298,12 +298,12 @@
     sourceAPI.runningEntry=key=>key===liveKey?{starred:true,pinned:true,note:'A real session note with a long first line that must stay cropped at the width of its entry\nThe full second line'}:
       key==='s:ended-worker'?{starred:true,note:'Finished session note'}:null;
     strip.tick(true);
-    const markedRow=rows().find(r=>r.dataset.key===liveKey),note=markedRow.querySelector('.rs-note');
+    const markedRow=rows().find(r=>r.dataset.key===liveKey),notePreview=markedRow.querySelector('.rs-note');
     check('desktop entries expose current star/pin markers and a one-line note below the name without widening the strip',
       markedRow.querySelector('.rs-marks').textContent==='★ 📌'&&workerRow.querySelector('.rs-marks').textContent==='★'&&
-      !note.hidden&&note.textContent.includes('entry The full second line')&&w.getComputedStyle(note).whiteSpace==='nowrap'&&
-      w.getComputedStyle(note).textOverflow==='ellipsis'&&rect(note).height<=parseFloat(w.getComputedStyle(note).lineHeight)+1&&
-      rect(note).left>=rect(markedRow.querySelector('.rs-name')).left-1&&rect(note).right<=rect(markedRow).right+1);
+      !notePreview.hidden&&notePreview.textContent.includes('entry The full second line')&&w.getComputedStyle(notePreview).whiteSpace==='nowrap'&&
+      w.getComputedStyle(notePreview).textOverflow==='ellipsis'&&rect(notePreview).height<=parseFloat(w.getComputedStyle(notePreview).lineHeight)+1&&
+      rect(notePreview).left>=rect(markedRow.querySelector('.rs-name')).left-1&&rect(notePreview).right<=rect(markedRow).right+1);
     const kinds=recent.querySelector('.rs-recent-kinds');kinds.click();
     check('desktop Programs-only keeps the toggle available with no matching finished programs and remembers it',
       kinds.textContent==='Programs'&&recentList.hidden&&shown(kinds)&&w.localStorage.getItem('pane_running_recent_programs_only')==='true'&&

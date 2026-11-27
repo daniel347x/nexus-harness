@@ -469,11 +469,12 @@
       try { storage?.setItem(RECENT_PROGRAMS_KEY, String(recentProgramsOnly)); } catch (_) { /* display preference only */ }
       tick(true);
     };
-    recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; hover one for its Programs entry, click to open its Conductor or the worker.';
+    recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; ' +
+      (touch ? 'tap one for its full Programs details; press and hold for its actions.' : 'hover one for its Programs entry, click to open its Conductor or the worker.');
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
-      'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
-      'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers. ' +
+      (touch ? 'Tap a line for its full Programs details; press and hold for its actions. ' : 'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ') +
+      'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; ' + (touch ? 'tap' : 'hover') + ' a gauge for its numbers. ' +
       'Between the gauge and the name, a small gray span from first to latest activity: weeks and days, days and hours, hours and minutes (1h 0m), else whole minutes or <1m. Its fixed-width box right-aligns the time and stays empty when unknown; names line up, including entries without a gauge. The same span appears on Recently finished entries. ' +
       'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +
       'Under them, past a dotted line, ▾ Recently finished: programs and freestanding workers not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first together, with how long ago and a program’s last progress line. Their gauges use the key’s range ending at their last activity, on a separate shared scale; hover for their numbers.';
