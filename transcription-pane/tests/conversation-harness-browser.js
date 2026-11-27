@@ -1104,7 +1104,12 @@
             {beforeWidth:width,afterWidth:w.innerWidth});
         });
         const fixture=next('A fixed plain line for the head.'),row=publish(fixture);
-        d.documentElement.classList.add('hide-sidebar','hide-stars','hide-view');
+        actor.editor.w.eval("paneToggles('sidebar', false)");
+        d.documentElement.classList.add('hide-stars','hide-view');
+        const programs=actor.editor.d.querySelector('[data-pane-toggle="sidebar"]');
+        report('setup','Programs toggle is off and its child pane is hidden before the head matrix',
+          programs.getAttribute('aria-pressed')==='false'&&d.documentElement.classList.contains('hide-sidebar'),
+          {programsPressed:programs.getAttribute('aria-pressed'),childHidden:d.documentElement.classList.contains('hide-sidebar')},'fixture failure');
         const glare=d.createElement('style');glare.textContent=await asset('glare.css');d.head.append(glare);
         const rectOf=node=>{const r=node.getBoundingClientRect();return [r.left,r.top,r.width,r.height];};
         const geometry=()=>({head:rectOf(row.label),rail:row.node.querySelector('.opc-rail')?[...row.node.querySelector('.opc-rail').children].map(rectOf):[],
