@@ -285,7 +285,7 @@
     .filter(t => typeof t === 'string' && t.trim()).map(t => t.trim());
   function followed(versions, i) {
     const mine = versions[i], next = versions[i + 1];
-    if (!mine || !next) return true;  // the newest version, the one this page holds
+    if (!mine || !next) return true;  // the newest version (the one this page holds), or one that does not parse: as before
     const later = wordsOf(next);
     if (later === wordsOf(mine) || !versions.slice(0, i).some(v => v && wordsOf(v) === later)) return true;
     const held = versions.slice(i + 1).flatMap(textsOf).join('\n');
