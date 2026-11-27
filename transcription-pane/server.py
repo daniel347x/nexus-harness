@@ -3468,9 +3468,10 @@ class Handler(BaseHTTPRequestHandler):
     def _command_read(self, reader, method, *args, **kwargs):
         """Run one item read as a command, not an observation (CV-150).
 
-        Binds start_check to stay, so a departed viewer does not skip a star, a note-context
-        read or a Show locate. Does not take reader.lock: History's lock is non-reentrant and
-        is taken inside the read. Ordinary viewer routes still use _observation.
+        Binds start_check to stay, so a departed viewer does not skip a star (its pages and a
+        Claude call's snapshot), a note-context read or a Show locate. Does not take reader.lock:
+        History's lock is non-reentrant and is taken inside the read. Ordinary viewer routes
+        still use _observation.
         """
         operation = getattr(reader, '_operation', None)
         previous = getattr(operation, 'start_check', None) if operation is not None else None
@@ -3504,7 +3505,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_capture,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Reads one newly starred item through item_reader (capture_item adapts the Library body). The ref is a hint: an expired handle is relocated through the live reader, then History, before any failure. A call starred from a History row still takes the live snapshot while one exists, else the labelled preview.,
+    #   comment=Reads one newly starred item through item_reader (capture_item adapts the Library body). The ref is a hint: an expired handle is relocated through the live reader, then History, before any failure. A call starred from a History row still takes the live snapshot while one exists, else the labelled preview. Its pages and a live Claude call's snapshot are command reads (_command_read), so a star that reached the server survives its page leaving.,
     # ]
     def _item_capture(self, key, ref, label):
         """Read one starred item by its key. The ref only says where to look first."""
@@ -3521,7 +3522,8 @@ class Handler(BaseHTTPRequestHandler):
                     return None
             try:
                 if backend == 'claude':
-                    return self._claude_history_read(claude, claude.snapshot, call['callRef'], page['fileEpoch'])
+                    # A command like the item page read (CV-150): a departed page does not skip a delivered star's snapshot.
+                    return self._command_read(claude, claude.snapshot, call['callRef'], page['fileEpoch'])
                 return opencode.snapshot(id=address[0], callRef=call['callRef'], fileEpoch=page['fileEpoch'])
             except ReaderError as error:
                 if error.code == 413:

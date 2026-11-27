@@ -507,6 +507,52 @@ class DepartedItemCommandTests(unittest.TestCase):
                 self.assertTrue(self.reads, 'a departed capture made no read')
                 httpd.shutdown()
 
+    def test_departed_first_time_live_claude_call_star_saves_the_whole_call(self):
+        """U14-A1 (the CV-150 residual): a call's snapshot is part of the command, so a live Claude call History has not
+        captured keeps its delivered first-time star, input and output whole, after its page has gone."""
+        import item_keys
+        from claude_live import HistoryRequestGone
+        key = 'item:claude:cc-11111111-2222-4333-8444-555555555555@msg_one/toolu_one'
+        reads = self.reads
+
+        class LiveClaude:
+            def __init__(self):
+                self._operation = threading.local()
+
+            def _start(self):
+                # What reader_operation does at a read's start: a bound viewer check skips a departed viewer's read.
+                check = getattr(self._operation, 'start_check', None)
+                if check is not None and not check():
+                    raise HistoryRequestGone()
+
+            def events(self, **params):
+                self._start()
+                reads.append(('events', params))
+                return {'events': [{'seq': 0, 'kind': 'assistant', 'text': '', 'calls': [{
+                    'id': 'toolu_one', 'callRef': 'call-one', 'name': 'shell', 'status': 'stored', 'inputFinal': True,
+                    'star': {'key': key}}]}], 'hasMore': False, 'rowsAhead': False, 'fileEpoch': 'e', 'status': 'complete'}
+
+            def snapshot(self, callRef, fileEpoch):
+                self._start()
+                reads.append(('snapshot', callRef, fileEpoch))
+                return {'input': 'Exact input', 'output': 'Exact output', 'status': 'stored', 'inputFinal': True}
+
+            def live_address(self, *args):
+                return ['sess', 'main']
+
+        class NotArchived:
+            def route(self, path, query):
+                reads.append(('history', path))
+                raise ReaderError(404, 'missing', 'History has not captured this call yet')
+
+        httpd = self.serve(claude_reader=LiveClaude(), history_archive=NotArchived())
+        code, data = self.post_star(httpd, key, item_keys.make_ref('claude', ['sess', 'main'], 0))
+        self.assertEqual(code, 200, data)
+        self.assertIn(key, self.store.all(), 'the delivered first-time star was dropped')
+        self.assertIn(('snapshot', 'call-one', 'e'), reads, 'the departed command skipped the call snapshot')
+        body = self.store.body(key)
+        self.assertEqual((body['input'], body['output'], body['completeness']), ('Exact input', 'Exact output', 'full'))
+
     def test_departed_locate_answers_without_a_traceback(self):
         import item_keys
         from claude_live import HistoryRequestGone

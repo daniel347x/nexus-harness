@@ -1229,7 +1229,8 @@ per logical traversal (same reader, session, epoch and revision), reused for tha
 continuation pages until the traversal ends, the binding changes, the epoch or revision changes,
 the cache evicts the index or the pane restarts. A queued viewer whose client has disconnected
 is skipped before its Claude history, OpenCode or History-archive work starts; no native
-Send or control is ever cancelled to retire a viewer.
+Send or control is ever cancelled to retire a viewer. A star, a note-context read or a Show locate is a command,
+not a viewer: its item pages and a Claude call's snapshot still run after its page has gone.
 The sidebar has no inventory page or row cap; its existing 12-program/30-entry DOM pages bound what is drawn.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
