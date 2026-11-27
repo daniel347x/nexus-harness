@@ -31,6 +31,7 @@ DEFAULTS = {
     'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
     'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     'trim_sealed_days': 7,
+    'trim_freestanding_days': 7,  # a conversation of no program: ended and idle this long (Dan, 11-27)
     'trim_enabled': False,
     'measure_dir': '~/.local/state/opencode-companion/archive/measure',
     'measure_keep': 30,
@@ -86,6 +87,7 @@ class Settings:
     library_dir: str
     lock_dir: str
     trim_sealed_days: int | float
+    trim_freestanding_days: int | float
     trim_enabled: bool
     measure_dir: str
     measure_keep: int | float

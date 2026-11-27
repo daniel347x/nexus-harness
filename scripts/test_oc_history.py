@@ -13,6 +13,7 @@ import zlib
 import pytest
 
 import oc_history as h
+REAL_FREESTANDING_KEEPS = h.freestanding_keeps
 from oc_pins import SessionPins
 
 
@@ -119,6 +120,8 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setenv('OC_TELEMETRY_DIR', str(tmp_path / 'telemetry'))
     monkeypatch.setenv('OPENCODE_BASE', 'http://127.0.0.1:1')
     monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(tmp_path / 'host.sock'))
+    # The trim's keep directory reads the live Managers, standing agents and doorbells: never from a test.
+    monkeypatch.setattr(h, 'freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
 
 
 def record(kind, content=None, **extra):
@@ -154,7 +157,7 @@ class FakeSources(h.Sources):
         self.metrics.host_calls.append(selector)
         if self.host_error:
             raise OSError(self.host_error)
-        if 'programs' in selector:
+        if 'programs' in selector or selector.get('all'):
             return self.records  # deliberately an old host ignoring programs: archiver must re-filter
         return [r for r in self.records if r['execution_id'] in selector['execution_ids']]
 
@@ -1427,8 +1430,10 @@ class FakeHost:
 
 
 @pytest.fixture
-def trim_env(archive_env):
+def trim_env(archive_env, monkeypatch):
     e = archive_env
+    e.keeps = {'conversations': {}, 'targets': [], 'error': None}
+    monkeypatch.setattr(h, 'freestanding_keeps', lambda: e.keeps)
     e.sources.records[0].update(owner='gone', native_transcript_path_expected=str(e.path))
     archive_and_export(e)
     h.oc_seal_ledger.append('ABC123', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
@@ -1578,6 +1583,7 @@ def test_trim_each_rule_is_the_first_exclusion(trim_env, rule):
         e.pins.set('program:ABC123')
     elif rule == 'R5':
         e.sources.records[0]['role'] = 'Manager'
+        e.keeps['conversations']['cc-' + UUID] = ('R5', 'Manager-Session-333 (primary, current) is current')
         key = CC
     elif rule == 'R6':
         e.wf.notes['ABC123'] = ('[ap:ABC123] PROGRAM: Fixture #oc-persist', root_note('[ap:SEALED]'))
@@ -1691,7 +1697,7 @@ def test_trim_report_names_only_program_star_hold(trim_env, capsys):
     e.pins.set('session:' + CC)
     h.print_trim_plan(e.plan())
     output = capsys.readouterr().out
-    assert 'no program ★' in output and 'Session stars do not hold trimming.' in output
+    assert 'no program ★' in output and 'session stars do not hold a program' in output
     assert 'nothing live, waiting or starred' not in output
 
 
@@ -1728,15 +1734,24 @@ def test_trim_one_live_or_not_ended_member_keeps_program_whole(trim_env, state):
 
 
 @pytest.mark.parametrize('role', ['Manager', 'manager'])
-def test_trim_manager_spellings_in_program_are_never_eligible(trim_env, role):
+@pytest.mark.parametrize('current', [True, False])
+def test_trim_manager_spellings_in_program_stay_only_while_current(trim_env, role, current):
     e = trim_env
     key = CC if role == 'Manager' else OC
     e.con.execute('UPDATE sessions SET role=? WHERE key=?', (role, key))
     if role == 'Manager':
         e.sources.records[0]['role'] = role
+    if current:
+        e.keeps['conversations'][key.split(':', 1)[1]] = ('R5', 'Manager-Session-333 (primary, current) is current')
     plan = e.plan()
-    assert key not in plan['eligible'] and trim_rows(plan)[key]['rule'] == 'R5'
-    assert plan['summary']['checks']['managers'] == 0
+    if current:
+        assert key not in plan['eligible'] and trim_rows(plan)[key]['rule'] == 'R5'
+        assert plan['summary']['checks']['managers'] == 0
+    else:
+        assert key in plan['eligible'] and plan['summary']['checks']['managers'] == 1
+    e.keeps['error'] = 'fixture: directory unreadable'
+    row = trim_rows(e.plan())[key]
+    assert not row['eligible'] and row['rule'] == 'R5' and 'unreadable' in row['reason']
 
 
 def test_trim_reopened_old_seal_and_missing_ledger_do_no_host_or_verify_work(trim_env):
@@ -2143,18 +2158,112 @@ def test_sessions_prune_uses_same_fixtures_plan_and_executor(trim_env, monkeypat
     assert failed == 0 and count == (0 if dry_run else 1) and calls == ([] if dry_run else [SID])
 
 
-def test_sessions_prune_never_deletes_unattributed_sessions(trim_env, monkeypatch):
+def test_sessions_prune_trims_an_idle_unattributed_session_and_keeps_a_recent_one(trim_env, monkeypatch):
     import oc_sessions
     e = trim_env
-    plain = 'ses_plain123456'
+    monkeypatch.setattr(h, 'now_ms', lambda: MS)
+    plain, recent = 'ses_plain123456', 'ses_recent12345'
     e.sources.infos.append(oc_info(plain, metadata={}, time={'created': 1, 'updated': 1}))
-    e.sources.messages[plain] = []
+    e.sources.infos.append(oc_info(recent, metadata={}, time={'created': 1, 'updated': MS - 86400000}))
+    e.sources.messages[plain] = e.sources.messages[recent] = []
     archive_and_export(e)
     calls = fake_oc_delete(e, monkeypatch)
     assert oc_sessions.run_prune(1, False, con=e.con, sources=e.sources, host=e.host,
-        workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False) == (1, 0)
-    assert calls == [SID] and any(info['id'] == plain for info in e.sources.infos)
-    assert e.con.execute('SELECT pruned_at FROM sessions WHERE id=?', (plain,)).fetchone()[0] is None
+        workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False) == (2, 0)
+    assert sorted(calls) == sorted([SID, plain]) and any(info['id'] == recent for info in e.sources.infos)
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE id=?', (plain,)).fetchone()[0] is not None
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE id=?', (recent,)).fetchone()[0] is None
+
+
+def loose_claude(e, sid, days_idle=10, **extra):
+    """A Claude conversation of no program, ended days_idle days before MS, with its transcript."""
+    path = e.tmp / 'projects' / 'project' / (sid + '.jsonl')
+    jsonl(path, [record('user', 'prompt ' + sid[:4]), assistant('answer-' + sid[:4], [{'type': 'text', 'text': 'answer'}])])
+    at = MS / 1000 - days_idle * 86400
+    e.sources.records.append({'execution_id': 'cc-' + sid, 'native_uuid': sid, 'labels': {'title': 'loose ' + sid[:4]},
+                              'role': 'worker', 'first_launched_at': at, 'last_activity_at': at, 'generation': 1,
+                              'state': 'exited', 'owner': 'gone', 'native_transcript_path_expected': str(path), **extra})
+    return 'claude:cc-' + sid
+
+
+def test_freestanding_rule_trims_ended_idle_conversations_and_keeps_every_named_case(trim_env, monkeypatch):
+    """Dan, 11-27: forks, Manager-direct workers, old standing agents and old Managers go after 7 idle days."""
+    e = trim_env
+    monkeypatch.setattr(h, 'now_ms', lambda: MS)
+    old, ids = MS - 10 * 86400000, {}
+    for name in ('idle', 'recent', 'busy', 'warm', 'standing', 'manager', 'starred', 'waited', 'parent', 'child'):
+        sid = 'ses_loose' + name
+        info = oc_info(sid, metadata={}, time={'created': 1, 'updated': MS - 86400000 if name == 'recent' else old})
+        if name == 'warm':
+            info['metadata'] = {'kind': 'warm'}
+        if name == 'waited':
+            info['metadata'] = {'socket': '[ap:waited]'}
+        if name == 'child':
+            info['parentID'] = 'ses_looseparent'
+        e.sources.infos.append(info)
+        e.sources.messages[sid] = []
+        ids[name] = 'opencode:' + sid
+    e.sources.status['ses_loosebusy'] = 'busy'
+    e.sources.status['ses_loosechild'] = 'busy'  # a busy child keeps its whole tree
+    e.keeps['conversations'].update({'ses_loosestanding': ('R1', 'the current inbox agent'),
+                                     'ses_loosemanager': ('R5', 'Manager-Session-333 (primary, current) is current')})
+    e.keeps['targets'].append('[ap:WAITED]')
+    idle_claude = loose_claude(e, '22222222-3333-4444-8555-666666666666')
+    old_manager = loose_claude(e, '44444444-3333-4444-8555-666666666666', role='Manager')
+    live_claude = loose_claude(e, '55555555-3333-4444-8555-666666666666', owner='host', state='ready')
+    recent_claude = loose_claude(e, '66666666-3333-4444-8555-666666666666', days_idle=2)
+    e.sources._transcripts = None  # the new transcripts, past the fixture's cached census
+    archive_and_export(e)
+    e.pins.set('session:' + ids['starred'])
+    rows = trim_rows(e.plan())
+    expected = {ids['idle']: None, ids['recent']: 'R1', ids['busy']: 'R3', ids['warm']: 'R1', ids['standing']: 'R1',
+                ids['manager']: 'R5', ids['starred']: 'R4', ids['waited']: 'R3', ids['parent']: 'R7', ids['child']: 'R3',
+                idle_claude: None, old_manager: None, live_claude: 'R3', recent_claude: 'R1'}
+    for key, rule in expected.items():
+        row = rows[key]
+        assert (row['eligible'], row['rule']) == ((True, None) if rule is None else (False, rule)), (key, row['reason'])
+    assert rows[ids['warm']]['reason'] == 'a parked seat base'
+    e.host.implemented = ['forget']
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert sorted(calls) == sorted([SID, 'ses_looseidle'])
+    forgotten = sorted(eid for method, params in e.host.calls if method == 'forget' for eid in params['execution_ids'])
+    assert forgotten == sorted(['cc-' + UUID, idle_claude.removeprefix('claude:'), old_manager.removeprefix('claude:')])
+    assert {o['key'] for o in result['originals']} >= {ids['idle'], idle_claude, old_manager}
+    pruned = {k for (k,) in e.con.execute('SELECT key FROM sessions WHERE pruned_at IS NOT NULL')}
+    assert pruned >= {ids['idle'], idle_claude, old_manager} and not pruned & {ids['recent'], live_claude, ids['starred']}
+    e.keeps['error'] = 'fixture: Workflowy unreachable'
+    held = [r for r in e.plan()['freestanding'] if r['evidence'] == 'live' and not r.get('already_archived')]
+    assert held and all(not r['eligible'] and r['rule'] in ('R1', 'R3', 'R5') for r in held)
+    assert all('unreadable' in r['reason'] for r in held if r['rule'] != 'R3')
+
+
+def test_freestanding_keeps_reads_managers_standing_agents_seat_bases_and_waits(monkeypatch):
+    import oc_doorbells, oc_managers, oc_seat
+    async def state(session=None):
+        return {'current': 333, 'sessions': [{'id': 333, 'kind': 'primary', 'state': 'current',
+                                              'conversation': {'id': 'cc-primary'}, 'others': [{'id': 'cc-twin'}]},
+                                             {'id': '333-a', 'kind': 'sub-session', 'state': 'open',
+                                              'conversation': {'id': 'ses_sub'}, 'others': []}],
+                'watch': {'conversation': {'id': 'ses_inbox'}}, 'programs_ask': {'conversation': {'id': 'ses_inbox'}},
+                'inbox_agent': {'status': 'covering', 'session': 'ses_inbox'},
+                'allocator': {'status': 'stopped', 'session': 'cc-allocator'}}
+    monkeypatch.setattr(oc_managers, 'manager_state', state)
+    monkeypatch.setattr(oc_seat, 'read_map', lambda: {'sb-fixture': 'ses_base'})
+    monkeypatch.setattr(oc_doorbells, 'registered_waiters',
+                        lambda: [{'target': '[ap:sock]', 'conversation': 'cc-waiter'}])
+    found = REAL_FREESTANDING_KEEPS()
+    assert found['error'] is None and found['targets'] == ['[ap:SOCK]']
+    assert {k: v[0] for k, v in found['conversations'].items()} == {
+        'cc-primary': 'R5', 'cc-twin': 'R5', 'ses_sub': 'R5', 'ses_inbox': 'R1', 'cc-allocator': 'R1',
+        'ses_base': 'R1', 'cc-waiter': 'R3'}
+    monkeypatch.setattr(oc_seat, 'read_map', lambda: (_ for _ in ()).throw(SystemExit('bad seat map')))
+    broken = REAL_FREESTANDING_KEEPS()
+    assert broken['conversations'] == {} and 'bad seat map' in broken['error']
+    async def no_current(session=None):
+        return {'current': None, 'sessions': []}
+    monkeypatch.setattr(oc_managers, 'manager_state', no_current)
+    assert 'no current primary Manager' in REAL_FREESTANDING_KEEPS()['error']
 
 
 def test_sessions_prune_default_uses_setting_and_explicit_override_wins(trim_env, monkeypatch):

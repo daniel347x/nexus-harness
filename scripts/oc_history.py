@@ -2192,15 +2192,71 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
 
 
 # @beacon[
+#   id=opc-history@freestanding_keeps,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=What trimming keeps whatever its age: the current primary Manager and every listed sub-session, the watch, the inbox and allocator agents (oc.sh managers' own state), every parked seat base, and every live doorbell waiter's target and holder. Any unreadable source returns an error that holds every freestanding conversation and every Manager.,
+# ]
+def freestanding_keeps():
+    """``{'conversations': {id: (rule, reason)}, 'targets': [wait targets], 'error': str | None}``, read once per plan."""
+    keeps, targets = {}, []
+    try:
+        import oc_managers
+        state = asyncio.run(oc_managers.manager_state())
+        if not state.get('current'):
+            raise ValueError('no current primary Manager found')
+        for entry in state.get('sessions') or []:
+            for conv in [entry.get('conversation') or {}] + list(entry.get('others') or []):
+                if conv.get('id'):
+                    keeps[conv['id']] = ('R5', f"Manager-Session-{entry.get('id')} ({entry.get('kind')}, {entry.get('state')}) is current")
+        for name, conv in (('the watch', (state.get('watch') or {}).get('conversation')),
+                           ("programs' ask target", (state.get('programs_ask') or {}).get('conversation'))):
+            if isinstance(conv, dict) and conv.get('id'):
+                keeps.setdefault(conv['id'], ('R1', f'{name} runs here'))
+        for name in ('inbox_agent', 'allocator'):
+            agent = state.get(name) or {}
+            if agent.get('status') == 'unknown':
+                raise ValueError(f"{name} unreadable: {agent.get('reason')}")
+            if agent.get('session'):
+                keeps.setdefault(agent['session'], ('R1', f"the current {name.replace('_', ' ')}"))
+        import oc_seat
+        for handle, sid in oc_seat.read_map().items():
+            keeps.setdefault(sid, ('R1', f'parked seat base {handle}'))
+        import oc_doorbells
+        from oc_socket_wait import canonical
+        for waiter in oc_doorbells.registered_waiters():
+            if waiter.get('target'):
+                targets.append(canonical(waiter['target']))
+            if waiter.get('conversation'):
+                keeps.setdefault(waiter['conversation'], ('R3', 'holds a live wait'))
+    except BaseException as error:  # noqa: BLE001 — SystemExit from a bad seat map included: nothing is judged
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        return {'conversations': {}, 'targets': [], 'error': f'{type(error).__name__}: {error}'[:300]}
+    return {'conversations': keeps, 'targets': targets, 'error': None}
+
+
+def _waited_on(ident, socket, targets):
+    """A live doorbell waiter names this conversation: its exact id, a unique-looking id prefix, or its socket."""
+    from oc_socket_wait import canonical
+    handle = canonical(socket) if isinstance(socket, str) and socket else None
+    return any(t == ident or t == handle or (len(t) >= 11 and ident.startswith(t)) for t in targets if t)
+
+
+# @beacon[
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: seal/state/liveness and fresh lineaged program stars gate trimming; automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal observations, never verified results.,
+#   comment=The ONE R1-R7 trim rule: a program's conversations go after its seal (seal/state/liveness and fresh lineaged program stars gate them); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps: current Managers, standing agents, seat bases, live waits; session stars). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal/keep observations, never verified results.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
-              programs=None, automatic=False):
+              programs=None, automatic=False, keeps=None):
     """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
+
+    A freestanding conversation (no program) is judged here too: ended on its backend, idle at least
+    trim_freestanding_days, not starred, and not one freestanding_keeps names (``keeps`` reuses the
+    plan's own observation in the executor's recheck, as program_facts does).
 
     Cheap excluded programs use the archive/OC census: their Claude members are
     labelled archive-only, not claimed to be a live enumeration. recheck_key is
@@ -2255,15 +2311,30 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         all_cores = set(ledger) | {r['program_core'] for r in rows.values() if r.get('program_core')}
         if programs is not None:
             all_cores &= {_core(handle) or handle for handle in programs}
+        target = (rows.get(recheck_key) or archived.get(recheck_key) or {}) if recheck_key else {}
         if recheck_key:
-            target = rows.get(recheck_key) or archived.get(recheck_key) or {}
             all_cores = {target.get('program_core')} - {None}
+        # Conversations of no program are judged in this plan unless it is scoped to programs or rechecks a member.
+        loose = programs is None and not target.get('program_core')
+        free_days = settings.trim_freestanding_days
         old = sorted(core for core in all_cores if core in ledger and ledger[core]['sealed_at'] <= now - days * 86400000)
         facts = (program_facts if program_facts is not None else _trim_program_notes(old, ledger, workflowy_factory)) if old else {}
         viable = [core for core in old if facts.get(core, {}).get('sealed')]
         records, host_errors, health = {}, {}, {}
         status_ok, status = True, {}
-        if viable:
+        loose_error = None
+        if loose and (not recheck_key or recheck_key.startswith('claude:')):
+            # Every host record of no program (or the one rechecked), before any program's enumeration.
+            selector = {'execution_ids': [recheck_key.removeprefix('claude:')]} if recheck_key else {'all': True}
+            try:
+                for record in sources.host_list(**selector):
+                    if isinstance(record, dict) and record.get('execution_id') and list_program(record) is None:
+                        records[record['execution_id']] = record
+            except Exception as error:
+                loose_error = str(error)
+                failures.append({'source': 'claude', 'core': None, 'reason': str(error)})
+        loose_live = loose and (records or any(r['evidence'] == 'live' and not r.get('program_core') for r in rows.values()))
+        if viable or loose_live:
             status_ok, status = sources.opencode_status() if oc_error is None else (False, {})
             for core in viable:
                 try:
@@ -2280,12 +2351,13 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 failures.append({'source': 'host-health', 'reason': str(error)})
         for eid, record in records.items():
             core, key = list_program(record), 'claude:' + eid
+            unit = 'program:' + core if core else archived.get(key, {}).get('unit_key') or 'session:' + key
             path = record.get('native_transcript_path_expected')
             if not path:
                 transcript = sources.transcripts().get(key)
                 path = str(transcript.path) if transcript else None
             rows[key] = {**archived.get(key, {}), 'key': key, 'id': eid, 'backend': 'claude',
-                         'unit_key': 'program:' + core, 'program_core': core, 'parent_key': None,
+                         'unit_key': unit, 'program_core': core, 'parent_key': None,
                          'kind': 'session', 'role': record.get('role'),
                          'title': (record.get('labels') or {}).get('title') or eid, 'evidence': 'live',
                          'transcript_path': path, 'already_archived': bool(record.get('archived'))}
@@ -2293,7 +2365,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 for child in sorted((Path(path).with_suffix('') / 'subagents').glob('agent-*.jsonl')):
                     child_key = key + '/' + child.stem
                     rows[child_key] = {**archived.get(child_key, {}), 'key': child_key,
-                        'id': child_key.removeprefix('claude:'), 'backend': 'claude', 'unit_key': 'program:' + core,
+                        'id': child_key.removeprefix('claude:'), 'backend': 'claude', 'unit_key': unit,
                         'program_core': core, 'parent_key': key, 'kind': 'subagent', 'role': 'subagent',
                         'title': child.stem, 'evidence': 'live', 'delete_with': key, 'transcript_path': str(child)}
         live = {key: r for key, r in rows.items() if r['evidence'] == 'live'}
@@ -2303,6 +2375,19 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
 
         def exclude(row, rule, reason, blocked_by=None):
             row.update(eligible=False, rule=rule, reason=reason, blocked_by=blocked_by)
+
+        def is_manager(row):
+            return (row.get('manager') or str(row.get('role') or '').lower() == 'manager'
+                    or str(archived.get(row['key'], {}).get('role') or '').lower() == 'manager')
+
+        def kept(ident):
+            """(rule, reason) when freestanding_keeps names this conversation or could not be read; else None."""
+            nonlocal keeps
+            if keeps is None:
+                keeps = freestanding_keeps()
+            if keeps.get('error'):
+                return 'R1', 'current Managers, standing agents and live waits unreadable: ' + keeps['error']
+            return keeps['conversations'].get(ident)
 
         for core in sorted(all_cores):
             members = [r for r in rows.values() if r.get('program_core') == core]
@@ -2346,8 +2431,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             for row in members:
                 if problem:
                     exclude(row, *problem)
-                elif row.get('manager') or str(row.get('role') or '').lower() == 'manager' or str(archived.get(row['key'], {}).get('role') or '').lower() == 'manager':
-                    exclude(row, 'R5', 'Manager conversations are never trimmed')
+                elif is_manager(row) and (current := kept(row['id'])):
+                    exclude(row, 'R5', current[1])  # only a current Manager (or an unreadable directory) stays
                 elif fact.get('persisted') or fact.get('root_error'):
                     exclude(row, 'R6', '#oc-persist program' if fact.get('persisted') else 'program root unavailable: ' + fact['root_error'])
                 elif row['evidence'] != 'live' or row.get('already_archived'):
@@ -2363,9 +2448,64 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                         exclude(row, 'R7', reason)
             if recheck_key:
                 group['sessions'] = [r for r in members if r['key'] in selected]
-        freestanding = [r for r in rows.values() if not r.get('program_core')] if not recheck_key and programs is None else []
+        freestanding = [r for r in rows.values() if not r.get('program_core') and r['key'] in selected] if loose else []
+
+        def tree_root(key):
+            seen = set()
+            while rows.get(key, {}).get('parent_key') in rows and key not in seen:
+                seen.add(key)
+                key = rows[key]['parent_key']
+            return key
+
         for row in freestanding:
-            exclude(row, 'R1', 'not part of a program; freestanding history stays live')
+            # A tree (a Claude conversation with its subagents, an OpenCode root with its children) is judged by its
+            # root conversation; each OpenCode child is also checked for its own live work.
+            root = rows[tree_root(row['key'])]
+            claude = root['backend'] == 'claude'
+            ident = root['id']
+            record = records.get(ident) if claude else None
+            info = None if claude else by_id.get(ident)
+            meta = (info or {}).get('metadata') if isinstance((info or {}).get('metadata'), dict) else {}
+            hold = None
+            if claude and loose_error:
+                hold = ('R3', 'Claude live membership is unavailable: ' + loose_error, 'claude:*')
+            elif not claude and (oc_error or not status_ok):
+                hold = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
+            elif row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
+                hold = ('R7', 'source-gone', None)
+            elif current := kept(ident):
+                hold = ('R5' if is_manager(root) else current[0], current[1], None)
+            elif _waited_on(ident, (record or {}).get('socket') or meta.get('socket'), keeps['targets']):
+                hold = ('R3', 'watched by a live wait', None)
+            elif meta.get('kind') == 'warm':
+                hold = ('R1', 'a parked seat base', None)
+            elif claude and (seat_busy(record) or not owner_proved_gone(record)):
+                hold = ('R3', 'live or waiting work' if seat_busy(record) else 'not ended on the host', root['key'])
+            elif not claude and any(status.get(r['id'], 'idle') != 'idle' for r in (root, row)):
+                hold = ('R3', 'live or waiting work', root['key'])
+            elif standing['state'] != 'ok':
+                hold = ('R4', f"★ store {standing['state']}: {standing['path']}"
+                        + (f" ({standing['detail']})" if standing['detail'] else ''), 'star-store')
+            elif 'session:' + root['key'] in pinned:
+                hold = ('R4', 'conversation is starred', 'session:' + root['key'])
+            else:
+                recency = list_recency(record) if claude else None
+                last = (recency * 1000 if recency is not None else None) if claude else ((info or {}).get('time') or {}).get('updated')
+                if type(last) not in (int, float):
+                    hold = ('R1', 'no activity time', None)
+                elif last > now - free_days * 86400000:
+                    hold = ('R1', f'active within the last {free_days:g} days', None)
+                elif automatic and row.get('restored_at') is not None:
+                    hold = ('R7', 'restored by hand; automatic trimming keeps it live', None)
+            if hold:
+                exclude(row, *hold)
+                continue
+            ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
+            row['verification'] = reason
+            if ok:
+                row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
+            else:
+                exclude(row, 'R7', reason)
         for row in live.values():
             if row['key'] not in selected or not row.get('eligible'):
                 continue
@@ -2403,11 +2543,12 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         forget = 'forget' in (health.get('implemented') or [])
         originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
+                'trim_freestanding_days': free_days, 'keeps': keeps,
                 'stars': {'state': standing['state'], 'path': standing['path']},
                 'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
                 'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
                     'sessions': len(eligible), 'backends': dict(Counter(r['backend'] for r in eligible)), 'bytes': totals,
-                    'checks': {'managers': sum(str(r.get('role') or '').lower() == 'manager' or r.get('manager', False) for r in eligible),
+                    'checks': {'managers': sum(bool(is_manager(r)) for r in eligible),
                                'unsealed_programs': sum(any(r.get('eligible') for r in g['sessions']) and not g['sealed'] for g in groups),
                                'pinned_units': sum(('program:' + g['core'] in pinned or any('session:' + r['key'] in pinned for r in g['sessions']))
                                                    and any(r.get('eligible') for r in g['sessions']) for g in groups),
@@ -2426,8 +2567,11 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
 def print_trim_plan(plan, *, dry_run=True):
     """One grouped account, with one standalone star-store line while R4 holds all programs."""
     summary, sizes = plan['summary'], plan['summary']['bytes']
-    print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs would leave the live stores.")
-    print(f"Only programs still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★; never Managers or #oc-persist work. Session stars do not hold trimming. Every removed conversation must be archived, unchanged and backed up.")
+    loose = sum(bool(r.get('eligible')) for r in plan['freestanding'])
+    print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
+          + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
+    print(f"A program's conversations go once it is still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★ or #oc-persist (session stars do not hold a program). "
+          f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
     if plan['stars']['state'] != 'ok':
         print(f"★ store {plan['stars']['state']}: {plan['stars']['path']}")
@@ -2440,6 +2584,9 @@ def print_trim_plan(plan, *, dry_run=True):
         counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
         if counts:
             print(f"  Would trim {group['name']} [ap:{group['core']}]: " + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
+    counts = Counter(r['backend'] for r in plan['freestanding'] if r.get('eligible'))
+    if counts:
+        print('  Would trim conversations of no program: ' + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
     gone = Counter()
     for rule in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'):
         grouped = {}
@@ -2461,7 +2608,7 @@ def print_trim_plan(plan, *, dry_run=True):
     print('Cheap exclusions use known archive/OpenCode members; Claude is enumerated only after the ledger-age and seal-state checks.')
     print('OpenCode legacy copies: ' + plan['legacy_copies'] + '.')
     if not plan['host']['forget']:
-        waiting = [r['key'] for g in plan['programs'] for r in g['sessions'] if r.get('eligible') and r['backend'] == 'claude']
+        waiting = [r['key'] for r in _trim_rows(plan).values() if r.get('eligible') and r['backend'] == 'claude']
         print(f"Claude: {len(waiting)} eligible conversations waiting for the host's `forget` verb.")
     for failure in plan['source_failures']:
         print(f"  Source unavailable — {failure['source']}: {failure['reason']}; affected conversations stay.")
@@ -3070,7 +3217,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 continue
             fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
                               older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports,
-                              automatic=automatic)
+                              automatic=automatic, keeps=plan.get('keeps'))
             current = _trim_rows(fresh)
             rows.update(current)
             decision = current.get(key, {})
