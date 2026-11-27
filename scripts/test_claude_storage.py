@@ -618,7 +618,9 @@ def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_
                 else:
                     assert 'MAX(seq)' in sql and 'SEARCH events' in plan, (sql, plan)  # rowid MAX is a PK seek
             stream_reads = [sql for sql in trace if sql.startswith('SELECT end FROM stream_ends')]
-            assert len(stream_reads) == 3
+            # The first start walks the ownerless record; proved gone, it is finished and skipped from then on.
+            assert len(stream_reads) == (3 if start == 1 else 0)
+            assert host.startup['finished_skipped'] == start - 1
             for sql in stream_reads:
                 plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
                 assert 'sqlite_autoindex_stream_ends_1 (sid=? AND generation=? AND stream=?)' in plan, plan

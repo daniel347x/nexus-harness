@@ -260,17 +260,19 @@ def test_startup_names_first_stream_end_seed_and_ordinary_second_start(tmp_path)
     from test_claude_forget import ended
     host = host_at(tmp_path)
     try:
-        record = ended(host)
+        record = ended(host, owner='unknown', state='ownership_unknown')  # unproved: startup walks it
         host.store.event(record['native_uuid'], 1, 'ignored')
         close(host)
         host = host_at(tmp_path)
         first = host.load_health()['startup']
         assert first['stream_ends_seeded'] == 3  # stdout/stderr/stdin, each in the reconstruct transaction.
+        assert (first['reconstructed'], first['finished_skipped']) == (1, 0)
         assert first['bound_at'] is None
         close(host)
         host = host_at(tmp_path)
         second = host.load_health()['startup']
         assert second['stream_ends_seeded'] == 0
+        assert (second['reconstructed'], second['finished_skipped']) == (0, 1)  # proved gone by its walk: finished
         assert all(second[key] >= 0 for key in ('store_open_ms', 'migrate_ms', 'reconstruct_ms'))
         assert_counters(host)
     finally:

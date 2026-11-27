@@ -26,7 +26,7 @@ import uuid
 from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
-from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
+from .supervision import Supervisor, clear_stale_native_markers, quota_halt_active, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
@@ -2254,7 +2254,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership, skipping tombstones and finished records (finished_at_start) and counting both in startup. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2282,7 +2282,7 @@ class Host:
         self.start_receipt = None
         self.start_receipt_error = None
         self.startup = {'store_open_ms': None, 'migrate_ms': None, 'reconstruct_ms': None,
-                        'bound_at': None, 'stream_ends_seeded': 0}
+                        'bound_at': None, 'stream_ends_seeded': 0, 'reconstructed': 0, 'finished_skipped': 0}
         self.loop_lag_samples = deque()
         self.loop_lag_task = None
         self.publish_start_receipt('initializing')  # BEFORE Store open/reconstruction, never an early endpoint
@@ -2343,6 +2343,8 @@ class Host:
         # plus PID/start witness survives host death. Uncertain claims NEVER replay.
         # reconstruct owns one batch per record. Its failure has already rolled back before the
         # separate reconstruction_failed marker; the next record never shares that transaction.
+        # Tombstones and finished records are skipped from the cache's own objects (read, never changed):
+        # reconstruction would leave them exactly as they are, so startup stops growing with history.
         stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
         for sid, error in self.store.unreadable_sessions.items():
@@ -2350,8 +2352,19 @@ class Host:
             self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
                 key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
                     'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
+        unsettled = self.unsettled_at_start()
         for _, stored, text in self.store.cached_sessions():
+            if stored.get('archived'):
+                continue
+            try:
+                finished = unsettled is not None and self.finished_at_start(stored, *unsettled)
+            except Exception:
+                finished = False  # a record shape the rule cannot read is reconstruction's to judge and mark
+            if finished:
+                self.startup['finished_skipped'] += 1
+                continue
             record = self.store.fresh(stored, text)  # never mutate the committed record cache before commit
+            self.startup['reconstructed'] += 1
             try:
                 self.reconstruct(record)
             except Exception as error:
@@ -2886,6 +2899,58 @@ class Host:
         result.update(diagnostics=[json.loads(r[0]) for r in found[:limit]], has_more=len(found) > limit,
                       next_offset=offset + limit if len(found) > limit else None)
         return result
+
+    def unsettled_at_start(self):
+        """``(sids, watched)``: the conversations startup walks whatever their records say, or None (walk every one).
+
+        ``sids`` holds each conversation with a recovery not yet completed, blocked or cancelled, or an input with no
+        result and no release (the receipts' own authority, exactly as ``incomplete_inputs`` judges it: SQL passes
+        every receipt whose ``completed`` is not true, Python decides). ``watched`` holds the (execution id,
+        generation) pairs an armed, checking or starting watch names. Anything unreadable returns None, and so does a
+        start after an older writer (Store.older_writer: its stream-end cache was dropped, so every record is checked)."""
+        if getattr(self.store, 'older_writer', False):
+            return None
+        try:
+            sids = {sid for sid, body in self.store.db.execute('SELECT sid, body FROM recoveries')
+                    if json.loads(body).get('status') not in ('completed', 'blocked', 'cancelled')}
+            for sid, body in self.store.db.execute(
+                    "SELECT sid, body FROM receipts WHERE json_extract(body, '$.completed') IS NOT 1"):
+                receipt = json.loads(body)
+                if not receipt.get('completed') and not released_receipt(receipt):
+                    sids.add(sid)
+            watched = {(r.get('conversation'), r.get('generation')) for r in self.store.records('watch_coverage')
+                       if r.get('phase') in ('armed', 'checking', 'starting')}
+        except Exception:
+            return None
+        return sids, watched
+
+    # @beacon[
+    #   id=opc@Host.finished_at_start,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Startup's skip rule for a finished record: owner proved gone with no input, recovery or watch owed, no stale native marker or uncertain evidence, and a missing directory already recorded. Reconstruction would leave such a record exactly as it is; anything uncertain is walked. No probe but one directory stat for an unmarked record; never a write.,
+    # ]
+    def finished_at_start(self, record, sids, watched):
+        """True when reconstruction would leave this record (the record cache's own object: read, never changed)
+        exactly as it is, so startup skips it as it skips a tombstone. Each clause is something ``reconstruct``
+        would act on: a live or unproved owner, a ``launch_failed`` it would restate as exited, pending input or
+        recovery, a watch to mark lost, retry/background/wake markers to clear, an open turn or usage-limit halt,
+        unindexed or unparseable evidence, a failed earlier reconstruction, an unconfirmed sign-in hint, or a
+        directory gone since it was last walked."""
+        sid = record.get('native_uuid')
+        if (not owner_proved_gone(record) or sid in sids
+                or (record.get('execution_id'), record.get('generation')) in watched
+                or (record['state'] == 'launch_failed' and record.get('process_witness'))
+                or any(record.get(field) for field in (
+                    'pending_message_uuids', 'pending_recovery', 'native_retry_active', 'background_unsettled',
+                    'background_tasks', 'native_wake_pending', 'protocol_attention', 'reconstruction_error',
+                    'infrastructure_error', 'observation_transition', 'annual_auth_candidate'))
+                or record.get('primary_turn_open') is True):
+            return False
+        halt = quota_halt_active(record)
+        if halt and halt.get('status') != 'closed':
+            return False
+        return bool(record.get('session_directory_missing')) or (self.root / sid).is_dir()
 
     # @beacon[
     #   id=opc@Host.reconstruct,

@@ -238,6 +238,7 @@ class Store:
         # filled yet, or dropped by a failed write or a rollback (the next read decodes the table again).
         self.session_cache = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
+        self.older_writer = False  # set by migrate_rows when it distrusts the stream-end cache: startup walks every record
         migrate_at = time.monotonic()
         self.migrate(indexing)
         migrate_ms = (time.monotonic() - migrate_at) * 1000
@@ -296,7 +297,7 @@ class Store:
     #   id=opc@Store.migrate_rows,
     #   slice_labels=opc-rows,opc-basic,
     #   kind=ast,
-    #   comment=Startup metadata only: one indexed head per known sid requeues rows and isolates unusable sets; a primary-key event watermark detects older writers and invalidates only the derived stream-end cache before its lazy per-stream seed.,
+    #   comment=Startup metadata only: one indexed head per known sid requeues rows and isolates unusable sets; a primary-key event watermark detects older writers and invalidates only the derived stream-end cache before its lazy per-stream seed, and marks older_writer so that start walks every record (no finished skip).,
     # ]
     def migrate_rows(self):
         """Requeue known logs without a history scan; distrust stream ends after an older writer.
@@ -313,6 +314,7 @@ class Store:
             newest = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
             through = self.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone()
             if through is None or not str(through[0]).isdigit() or int(through[0]) < newest:
+                self.older_writer = True
                 self.db.execute('DELETE FROM stream_ends')
                 self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('stream_ends_through', str(newest)))
             queued = SqliteRows.requeue(self)

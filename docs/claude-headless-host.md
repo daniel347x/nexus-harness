@@ -84,9 +84,16 @@ Defaults:
   Startup and the recheck take one record at a time: a pruned `<uuid>/` directory marks that record
   `session_directory_missing` (owner gone once its witness is; never resumed, its scheduled recovery
   cancelled, an unfinished input escalated for `release_input`), and a record that cannot be
-   reconstructed is marked `reconstruction_error`. Each non-archived record's gaps, receipts, incidents,
+   reconstructed is marked `reconstruction_error`. Each walked record's gaps, receipts, incidents,
    schedules and final record commit once in one `Store.batch`; a failure rolls back only that record,
    then its failure mark is recorded outside the rolled-back batch. Neither stops the host from starting.
+   Startup walks only what can still change: it skips a finished record as it skips a tombstone
+   (`Host.finished_at_start`): owner proved gone; no pending input or recovery (the receipts and recoveries
+   tables read once, `Host.unsettled_at_start`); no armed watch on it; no retry/background/wake marker, open
+   turn, open usage-limit halt, unconfirmed sign-in hint, unindexed or unparseable evidence or earlier
+   reconstruction failure; a missing directory already marked. Reconstruction would leave such a record
+   unchanged. If those tables cannot be read, or the start follows an older writer (its stream-end cache was
+   dropped), every record is walked.
 
 Operator-only test overrides: `--socket-path /short/private/host.sock --state-root /private/state`
 go **before** `start`, `serve` or `call`. Use one canonical state root in normal operation. These
@@ -406,8 +413,9 @@ Health advertises `forget` in `implemented` and reports exactly
 `queued` and `done` are job counts, `current` is an execution ID, `""` for junk, or null,
 `rows_deleted` is the committed row count, and `failed` is a list of `{id, error}`
 (exception type). Status is `idle`, `running`, `complete`, `failed` or `interrupted`.
-Further calls join the worker, never wait for it. Reconstruction skips tombstones
-without probes, incidents or record writes; after the socket binds it resumes
+Further calls join the worker, never wait for it. Reconstruction skips tombstones and finished
+records without probes (an unmarked finished record gets one directory stat), incidents or record
+writes; after the socket binds it resumes
 any `forget_pending` work. Shutdown cancels the worker, never waits for deletion
 or refuses a restart. Host-code activation uses `--warm`; guarded
 mode is needed when the native processes themselves must be replaced.
@@ -1437,8 +1445,9 @@ once at open, then updates over newly appended or projected ranges and bounded f
 subtracting global sequence numbers or recounting history on each health call/backfill page.
 The serve-owned 1-second ticker measures how late each wake fires; the lag field is the maximum over
 the last 60 seconds (zero before a sample). It observes only, never kills, restarts or gates work.
-`startup` carries this process's exclusive `store_open_ms`, `migrate_ms`, `reconstruct_ms`, and
-`stream_ends_seeded` (committed new stream-end entries in reconstruction: zero on an ordinary start).
+`startup` carries this process's exclusive `store_open_ms`, `migrate_ms`, `reconstruct_ms`,
+`stream_ends_seeded` (committed new stream-end entries in reconstruction: zero on an ordinary start),
+`reconstructed` (records walked) and `finished_skipped` (finished records skipped; tombstones are not counted).
 `bound_at` is exactly the existing bound start receipt's `observed_at`, in epoch seconds; a later ready
 receipt does not replace that instant. These are phase timings, not a claim that they sum to all launch
 overhead. The first start after the stream-end schema/older writer may seed it once; later starts do not.
