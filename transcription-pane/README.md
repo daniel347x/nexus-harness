@@ -274,12 +274,16 @@ takes, never ⚠. It keeps retrying by itself and clears on success. "Load earli
 position once the old checkpoints are gone.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view
-silently behind a lit Following). While a selection holds a row, that row's facts still update at once: its kind, receipt and availability, its turn label, and the item and call stars the inspector and the rounds list read. The row's own painting (its words, ☆ and tool bars) waits, and the latest version paints when the selection is released. Opening a different conversation lands Following. Hovering
-a chat block shows a small **⧉** left of its date that copies only that message's own
-Markdown source (no thinking or tools); rendered code blocks have their own ⧉. A recorded metadata row is shown as labelled plain text, without Markdown and without the message ⧉ Copy. **☆ item stars
-(desktop):** after the date, at the far right of every settled user and assistant message (both
-backends, Managers and viewed sessions), and beside every tool bar whose input is final (a sibling of
-the bar, never inside its Inspect target), so the stars stand in one column at the right. One click
+silently behind a lit Following). While a selection holds a row, that row's facts still update at once: its kind, receipt and availability, its turn label, and the item and call stars the inspector and the rounds list read. Its head (time, model caption, ☆, 📝, ●, 🔊), note line and tool bars also repaint at once from the newest version; only its words and thinking wait, as do a tool preview whose words are selected and a focused tool that is leaving, and the latest version paints when the selection is released. Copy text, 🔊 and Read & next read the message's current words through `rowSource` (`sessions.js`), and the whole-message reader reads the row's current version, never the held words on screen. Opening a different conversation lands Following.
+Every message head is its role, model and time, then one fixed rail of six equal slots, **↩ · 🔊 · ● · 📝 · ☆ · ⋯**
+(`conversation-presenter.js`): the role, model and time shorten with an ellipsis rather than push the rail, and a control that
+does not apply keeps its empty slot, so the head never grows or shifts when a message settles, gains its ● or ☆, or opens its
+menu. The controls show on hover or focus (a lit ★, an unread ● and a waiting ↩ always). **Copy text** in a message's **⋯**
+copies only that message's own Markdown source (no thinking or tools); the head has no ⧉, and rendered code blocks keep their
+own ⧉. A recorded metadata row is shown as labelled plain text, without Markdown and without Copy text. **☆ item stars
+(desktop):** in the ☆ slot of every settled user and assistant message's rail (both backends, Managers and viewed
+sessions), and in the ☆ slot of the rail beside every tool bar whose input is final (a sibling of the bar, never inside its
+Inspect target), so the stars stand in one column at the right. One click
 saves that exact item whole in the ★ Starred store (`/api/item-stars`, `static/item-stars.js`), with no
 confirmation and nothing else moving; the ☆ shows on hover, a lit ★ always. A row still streaming has
 none until its id settles; a failed save puts the ☆ back and says why on the page's status line (no toast: Dan, 2026-11-21 — success is silent, the ★ itself is the feedback). A star made here
@@ -330,10 +334,11 @@ no new polling, store or frame message. It is only in the editor's desktop sessi
 standalone sessions page. 📦 History uses the same host and its ordinary archived pages, read-only as before.
 The Paused label carries the same
 counts (*Paused · ↑1 ↓2*). In a Manager conversation every finished text reply, including one beside tool calls,
-also carries its round's **●** just before its
-📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
-far right never moves; the same ● sits again at the reply's bottom right, in the free space at the end of its last line
-(`placeReadEnd`, as on the phone, below), toggling the same round.
+also carries its round's **●** in its rail's read slot, between 🔊 and 📝/☆ (`paintReadSlot` in `conversation-presenter.js`,
+reached through `sessions.js` `paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it). The slot
+is kept from the moment the row is drawn and stays empty until the row's round is known, so a ● that arrives late never makes
+the head taller or moves the words, and the ★ column at the far right never moves; the same ● sits again at the reply's
+bottom right, in the free space at the end of its last line (`placeReadEnd`, as on the phone, below), toggling the same round.
 **Assistant message colors (desktop and `/m`):** unread, unstarred replies keep the existing red.
 Read replies use a lesser saturated red, never faded text or a disabled look. A starred reply mixes
 red with indigo, with a violet left bar when read and a redder rose bar and background when unread.
@@ -2974,7 +2979,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   (with a dated time, 📝 ☆ ● ↩ 🔊 ⧉ already about fill 390 px), so `/m`'s conversation has none yet. It opens the ★ list's own menu (`entryMenu`, `menuControls`,
   the same handlers) for that item: **Edit note** (**Add note** where a note can be saved: starred, or keeping its note),
   **Remove star** or **☆ Star** (the ☆'s own toggle, never asked: one conversation's view), **↩ Reply** (the row's own ↩),
-  **Copy** (the ★ list's block; an item never starred is a plain *Message* or *Tool call*) and, with a note, **Delete note**
+  **Copy text** (a message's own Markdown source, no thinking or tools; not on a tool line), **Copy for Manager** (the ★ list's block; an item never starred is a plain *Message* or *Tool call*) and, with a note, **Delete note**
   (always asked). No ⤢ Large view: the entry is on screen whole. Nothing moves (no head, bar or label grows); its tap never
   opens a bar, Inspects or selects text; Escape closes only it. The same ⋯ is on every rounds-list row (below).
 - **A note where the item is.** A starred or unstarred (retained) item's note also shows on its own row in the
@@ -3078,7 +3083,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   focus to ⤢ Expand when that button is present. The choices and reader scroll stay with the entry. Updates patch only
   affected rows and wait under a held press, a text selection or a hidden pane. Below, one compact row on the iPhone (375 px and up): **Show ↗** (in conversation),
   **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below); **⋯** also holds a message's or a tool call's **↩ Reply**.
-  **⋯ → Copy** (formerly **⧉ Manager**) copies a Markdown block for pasting into a Manager conversation: what,
+  **⋯ → Copy for Manager** (formerly **⧉ Manager**) copies a Markdown block for pasting into a Manager conversation: what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key and the
   excerpt; nothing is sent. Success is silent (Dan, 2026-11-21: no toast — the clipboard holds it); a failed copy says why on the status line. **Delete note**, in that same
   menu only when a note exists, asks **Delete this note?**, then saves empty text through the same note route. Declining changes nothing; a failed
@@ -3313,9 +3318,10 @@ keyboard comes first; past 1 MiB its exact text; `contain: content` keeps its la
 
 ### ↩ Reply to an earlier turn (`static/reply.js`, `reply.css`)
 
-A **↩** on the head of every settled message that has an identity (`m.js` `makeRow`, `sessions.js` `makeRow`; desktop on hover; shown where
-the row has a stamped star, starred or not), and on every tool call whose input is final (desktop: on its bar's line, after the bar and before
-its 📝 and ☆, on hover; phone: in the opened bar's top row beside its ☆, so the closed bar keeps its one line; `paintCallReply`), opens one dedicated view in the page that holds the text box
+A **↩** on the head of every settled message that has an identity (`m.js` `makeRow` on the phone; on the desktop the first slot of
+its rail, built by `conversation-presenter.js` `mountRow`, which `sessions.js` `makeRow` calls; desktop on hover; shown where
+the row has a stamped star, starred or not), and on every tool call whose input is final (desktop: in the first slot of the rail on
+its bar's line, after the bar and before its 📝, ☆ and ⋯, on hover; phone: in the opened bar's top row beside its ☆, so the closed bar keeps its one line; `paintCallReply`), opens one dedicated view in the page that holds the text box
 (`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
 identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. A starred message's or tool call's ↩ **Reply** is in its ★ entry's **⋯**
 (the saved copy in hand, no ref needed; gold while a reply waits). It uses the Edit Note window's layer:
@@ -3331,7 +3337,7 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
 
 Every assistant message with that head-row ↩ also has **↩ at its bottom right**, just left of its read/unread circle where
 there is one, and alone where there is none (including non-Manager conversations). It opens the same turn through the
-head's own reply path and turns gold with it while a reply waits. `placeReadEnd` gives both controls the existing last-line
+head's own reply path and turns gold with it while a reply waits. `placeReadEnd` (`conversation-presenter.js` on the desktop, `m.js` on the phone) gives both controls the existing last-line
 room: they share the free space at the end of the final paragraph, heading, list item or quote; only when it will not fit
 do they take a new line, as they do below code, tables, boards or rules. No earlier line is rewrapped.
 
@@ -3531,7 +3537,7 @@ and the row's own text stands in, without its conversation. Activation: the guar
 The TypingMind widget's Read Aloud, rebuilt for the conversation viewer: a turn is **rewritten for listening**, saved,
 and read by ElevenLabs in a pop-over player.
 
-- **Where:** 🔊 just before the ⧉ copy button on every user and assistant message (shown on hover, like the copy; not on
+- **Where:** 🔊 in the second slot of the head's fixed rail (↩ · 🔊 · ● · 📝 · ☆ · ⋯) on every user and assistant message (shown on hover or keyboard focus; not on
   tool rows or a message still streaming), on the desktop viewer for both backends, and on each thinking block's header
   there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
@@ -5779,6 +5785,30 @@ reopened, a divider drag at every step, the window resized, the top row wrapping
 repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
 a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width,
 Show with the column hidden, and First in the same frame as a pending width change, keeping its first prompt and loaded rows.
+`conversation-presenter.test.cjs` (`node --test`, no page) checks the common row painter (`static/conversation-presenter.js`)
+through the actual viewer factory: its frozen public surface and six-slot rail vocabulary; the desktop `makeRow`, `updateRow`,
+`flag`, `paintRead`, `placeReadEnd` and `readEndHost` either gone or thin delegates, with no independent head or end room;
+both production viewer pages loading it once, in order, with its stylesheet; an inert host's keyed mount,
+upsert, reuse of mounted nodes and disposal; rail controls bound once to live row and call witnesses; call rails with six
+slots and never a round dot; a transitional direct Copy in the trailing slot; host disclosure and tool preferences kept; and
+`presentRun`'s registration order (write, attach, anchor, then sample, with the same bounded alternation for one new row or a
+hundred). `read-dot-boundaries` (real CDP frames, the actual desktop page over inert transport) checks that a round's ● learned
+after its row was drawn lands in the kept read slot, with the exact reading place and every head box unchanged (`U25 P5.71`
+History before its Rounds list opens, `P5.72` a live outline still reading, `P5.73` one that failed). Each other suite's U25
+rows check only their own part. `message-markdown`: its inherited Markdown and FEN oracles (`P5.62`) and, through the shared
+harness's `u25-acceptance` arms, Copy text reading the current source beside a distinct Copy for Manager (`P5.25`–`P5.27`)
+and the held-row rule (`P5.41`–`P5.46`: facts, the unselected head and tool bars current while selected words and thinking
+keep their painted nodes until release, with the whole reader, 🔊 and Read & next reading the current words).
+`conversation-width`, through the harness's `u25-geometry` arms: fixed head boxes in every control state, the end room's
+last line, the reading place and Following, and a width observer that reads and marks nothing (`P2.10`, `P2.11`, `P5.11`,
+`P5.13`, `P5.16`–`P5.20`, `P5.33`–`P5.35`, `P5.47`). `conversation-notes`: the message and call menus' distinct actions,
+notes, stars, Delete note, Escape and background RA&S (`P5.21`–`P5.24`, `P5.31`, `P5.54`). `desktop-item-stars`: keyboard
+focus and a menu reveal keep the row's geometry, a tool-adjacent action neither Inspects nor Sends, and the exact star
+callbacks (`P5.14`, `P5.31`, `P5.63`). `phone-glare`: the touch host's six slots at its declared token (44 px,
+`.history-event.opc-touch` in `conversation-presenter.css`), fixed head boxes through settling, marks, the menu, a waiting
+Reply and Read Aloud, and the transitional direct Copy in the trailing slot, at 375 and 390 px, normal and glare (`P5.13t`,
+`P5.15`, `P5.16t`–`P5.20t`, `P5.32`). The `claude-live-sessions` browser suite keeps a selected tool preview's words
+through a held update.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every
@@ -6068,8 +6098,9 @@ load while the circles arrive, nor for ten seconds after a scroll up, the very b
 sheet; no quiet poll hides a head it shows again (`classify` keeps a head carrying its circle; `paintReads` holds the line
 across a first reveal); and a batch read in above lands with its circles, the line unmoved.
 `desktop-item-stars` loads the actual editor page with the actual conversation frame inside it (inert transport,
-headless): the ☆ after the date on settled messages and beside each tool bar with final input (a sibling, one column at
-the right; none while a row streams or a call's input is not final; transparent until hover, a lit ★ always), one click
+headless): the ☆ in its rail slot after the date on settled messages and in the rail beside each tool bar with final input (a
+sibling of the bar, one column at the right; the slot kept but empty while a row streams or a call's input is not final;
+transparent until hover, a lit ★ always), one click
 posting exactly `{schemaVersion:1,key,ref,starred:true}` with the conversation's labels, never moving the conversation,
 never Inspecting or sending; the tool column's head-row ☆ for the held call, one state with its bar in both directions,
 gone on ✕ clear and for a call with no star; a failed save rolled back with the reason on the status line (no toast); a row that settles gains its ☆ in

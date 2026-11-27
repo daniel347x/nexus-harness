@@ -5758,14 +5758,14 @@
     }
     // @beacon[
     //   id=opc-pane@desktopPaintRead,
-    //   slice_labels=opc-pane,opc-rounds,
+    //   slice_labels=opc-pane,opc-rounds,opc-conversation,
     //   kind=ast,
     //   comment=This name delegates to the common presenter's read-slot paint through the row's own presenter handle; it repaints only that row's read slot, never held prose.,
     // ]
     function paintRead(row){return row && row.presenter.paintReadSlot();}
     // @beacon[
     //   id=opc-pane@desktopPlaceReadEnd,
-    //   slice_labels=opc-pane,opc-rounds,
+    //   slice_labels=opc-pane,opc-rounds,opc-conversation,
     //   kind=ast,
     //   comment=The reply's end room now comes from the common presenter: this name delegates to its placeReadEnd, and the presenter's own read-slot and reply paint place the room.,
     // ]
@@ -6009,7 +6009,7 @@
     function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,archived:archived(state.session),who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
     // @beacon[
     //   id=opc-pane@desktopMakeRow,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
     //   comment=Builds one conversation row through the common presenter: this name only delegates to its mountRow, which builds the row shell, note line and prose and paints it.,
     // ]

@@ -140,6 +140,12 @@
         host=last;
       }
     }
+  // @beacon[
+  //   id=opc-conversation@conversationPresenter,
+  //   slice_labels=opc-conversation,opc-pane,
+  //   kind=ast,
+  //   comment=The one keyed conversation-row painter for the desktop viewer and phone Programs (phone Chat joins at U30): createConversationPresenter takes host, itemActions, replyOpener and rounds and returns mountRow, upsertRow, paintRow and disposeView. Every head carries the fixed six-slot rail ↩ 🔊 ● 📝 ☆ ⋯ whose boxes never change (only the read slot swaps its node). While a selection holds a row, its head, rail states, note line and tool bars follow current facts, and its words, thinking, a selected call preview and a focused leaving call stay painted until release; Copy text and 🔊 read host.reader.rowSource. It reads no geometry, moves no focus and keeps no per-device action table.,
+  // ]
   function createConversationPresenter({host, itemActions, replyOpener, rounds}) {
     const views = new Map();
     const disposed = new WeakSet();
