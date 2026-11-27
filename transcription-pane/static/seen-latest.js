@@ -684,15 +684,16 @@
   // The jump's content width is the measure (a pinned line must not be read as the natural width). A paint while the
   // scrollbar is already gone keeps the classic width in the pin, so the scrollbar's return does not rewrap either.
   // An overlay scrollbar is 0 and, never having been seen, pins nothing: a real iPhone is unchanged. Desktop lists are
-  // not this id, and are not touched.
-  function pinPhoneRoundLines(list, nodes) {
+  // not this id, and are not touched. A pass whose scrollbar width is what the last pin used pins only the entries it
+  // rewrote or created (changed); any other pass pins every entry it was given.
+  function pinPhoneRoundLines(list, nodes, changed) {
     if (list.id !== 'm-rounds-list') return;
     const view = list.ownerDocument.defaultView, root = list.ownerDocument.documentElement;
     const bar = view && root ? Math.max(0, Math.round(view.innerWidth - root.clientWidth)) : 0;
     const classic = Math.max(bar, list._roundBar || 0);
     if (!classic) return;
     const lines = [], ends = [];
-    for (const li of nodes) {
+    for (const li of (classic === list._roundBar ? changed : nodes)) {
       const text = li.jumpButton?.querySelector('.round-text');
       if (!text) continue;
       const line = text.querySelector('.round-line'), end = text.querySelector('.round-end');
@@ -709,19 +710,39 @@
     for (const el of ends) { el.style.width = 'calc(100% + ' + barPx + ')'; el.style.maxWidth = cap; }
     list._roundBar = classic;
   }
+  // Two paint keys equal element for element: the rule the Rounds pass keys compare by (sessions.js samePass).
+  function samePaint(a, b) { return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]); }
+  // Everything one Rounds-list entry is drawn from: the row and its round, the message or reply text and place, the wake
+  // label, the tools and times, the opened round, its ☆, and the store, marks, menus, hold, width and note the body reads.
+  // ROW_PAINT_WIDTH is where the list's width sits in the result (the note text stays last: step 7 compares it there).
+  const ROW_PAINT_WIDTH = 39;
+  function rowPaintKey(row, ctx) {
+    const {round: {id, info, state, read}, message, key, item, whole} = row;
+    return [key, id, state, read,
+      message?.seq, message?.uuid, message?.time, message?.head, message?.tail,
+      info.wake?.icon, info.wake?.label, info.wake?.kind, info.you?.length || 0,
+      info.whole, !!info.final, info.outcome,
+      info.reply?.head, info.reply?.tail, info.reply?.seq, info.reply?.uuid, info.reply?.time,
+      info.tools, info.start, info.end, info.readKey, info.epoch, info.seq,
+      item?.key, whole?.seq, whole?.uuid, whole?.role,
+      ctx.opened != null && ctx.opened === id,
+      !!ctx.store && !!item && ctx.store.isStarred(item.key),
+      !!ctx.store, ctx.notes, ctx.menus, !!ctx.marks, !!ctx.press.open, ctx.you, ctx.width,
+      ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null];
+  }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. On the phone list, a classic document scrollbar's width is pinned into each preview line so hiding that scrollbar does not rewrap the row; an overlay scrollbar pins nothing.,
+  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created, and the list's geometry is read before its first write, with one read batch after the writes and a second only when a clip written above the reading position moved it. On the phone list, a classic document scrollbar's width is pinned into each preview line so hiding that scrollbar does not rewrap the row; an overlay scrollbar pins nothing.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
-    const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
+    const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
     const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
     const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function', menus = !!store && typeof store.itemMenu === 'function';
     const folds = notes ? roundNoteFolds(list) : list.roundNoteFolds;
-    if (folds) { folds.actions.hidden = !notes; folds.onLayout = onNoteLayout; }
+    if (folds) { folds.actions.hidden = !notes; folds.onLayout = (...args) => { list._roundSpansStale = true; return onNoteLayout?.(...args); }; }
     const press = wireHold(list); press.open = typeof hold === 'function' ? li => hold({round: li.dataset.round, message: li.message, item: li.whole, what: li.what, li}) : null;
     const listed = s.rounds.map(entry => ({id: entry.id, info: entry.info, read: entry.read,
       state: entry.id === s.first ? 'first' : entry.read === false ? 'unread' : 'read'}));
@@ -738,12 +759,36 @@
     // unread round is always listed whole: the ★ view must never hide what the Rounds pill counts (open threads).
     const fresh = state => state === 'first' || state === 'unread';
     for (const row of rows) if (!only || row.item && store.isStarred(row.item.key) || fresh(row.round.state)) shown.add(row.key);
-    // The first row in the list's view and where it sits, so rows placed above it leave the list's reading position.
-    const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
-    const at = anchor?.getBoundingClientRect().top, width = list.clientWidth, measure = [];
+    // The pass's plan, from the paint keys alone: an entry whose key is unchanged is reused with no DOM call of any kind.
+    const view = list.getBoundingClientRect?.(), width = list.clientWidth, measure = [];
     const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-    const nodes = rows.filter(row => shown.has(row.key)).map(({round: {id, info, state, read}, message, key, item, whole}) => {
-      let li = keep.get(key);
+    const ctx = {store, notes, menus, marks, press, opened, you, width};
+    const plan = rows.filter(row => shown.has(row.key)).map(row => {
+      const li = keep.get(row.key) || null, sig = rowPaintKey(row, ctx);
+      return {row, li, sig, reuse: !!li && samePaint(li.paintKey, sig)};
+    });
+    const planned = new Set(); for (const step of plan) if (step.li) planned.add(step.li);
+    const removed = [...keep.values()].filter(li => !planned.has(li));
+    const retained = plan.filter(step => step.li);
+    let moved = false;
+    for (let i = 0, at = 0; i < had.length && !moved; i++) if (planned.has(had[i]) && had[i] !== retained[at++].li) moved = true;
+    const structural = plan.some(step => !step.li) || removed.length > 0 || moved;
+    // The pass's geometry, read before its first write: on a structural pass the first entry crossing the list's view
+    // (and where it sat), and every entry about to be rewritten, its box in content coordinates to keep the reading place.
+    const anchor = structural && view ? had.find(li => li.getBoundingClientRect().bottom > view.top) : null;
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    let noteChanged = false, shift = 0;
+    const above = [];
+    for (const step of plan) if (step.li && !step.reuse && view) {
+      const box = step.li.getBoundingClientRect();
+      step.before = {top: box.top - view.top + list.scrollTop, bottom: box.bottom - view.top + list.scrollTop};
+      if (!anchor && step.before.bottom <= list.scrollTop) above.push(step);
+    }
+    const starts = [], rewritten = [];
+    const nodes = plan.map(({row: {round: {id, info, state, read}, message, key, item, whole}, li: kept, sig, reuse, before}, i) => {
+      if (reuse) return kept;
+      starts.push([measure.length, i]);
+      let li = kept;
       if (!li) {
         li = doc.createElement('li'); li.dataset.key = key;
         const button = doc.createElement('button'); button.type = 'button'; button.className = 'round-jump';
@@ -847,17 +892,49 @@
         if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', large: press.open ? () => press.open?.(li) : null}); li.append(li.more); }
         else store.paint?.(li.more, li.noteItem);
       } else if (li.more) { li.more.remove(); li.more = null; }
+      if (li.paintKey && li.paintKey[li.paintKey.length - 1] !== sig[sig.length - 1]) noteChanged = true;
+      li.paintKey = sig;
+      rewritten.push({li, before: before || null});
       return li;
     });
     const used = new Set(nodes);
     for (const li of keep.values()) if (!used.has(li)) li.remove();
-    nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
-    pinPhoneRoundLines(list, nodes);
+    // Placement by cursor: a retained entry is moved only when its order actually changed, never to seat a new one.
+    let cursor = list.firstChild;
+    for (const li of nodes) { if (li === cursor) cursor = cursor.nextSibling; else list.insertBefore(li, cursor); }
+    pinPhoneRoundLines(list, nodes, rewritten.map(entry => entry.li));
     // A short message takes its start-and-end form only when more than six lines of it would show here (one layout read).
     // The phone pin, when it applies, is already on the line, so this reads the stable width rather than the scrollbar-narrow one.
     const over = measure.map(box => box.firstChild.scrollHeight > box.firstChild.clientHeight + 1);
+    // The width the entries are actually laid out at: an empty list gains its scrollbar as this pass fills it, so the
+    // width read before the writes is not the one the clips below are measured in. That settled width is what the keys
+    // remember, so the next pass reuses these entries instead of repainting the whole list for a bar it drew itself.
+    const settled = list.clientWidth;
+    // A clip written above the reading position moves it: only then is the shift read again, after that write.
+    const owner = k => { let j = -1; for (const [at, index] of starts) { if (at > k) break; j = index; } return j; };
+    const anchorAt = anchor ? nodes.indexOf(anchor) : -1;
+    const late = over.some((yes, k) => yes && (anchor ? owner(k) < anchorAt : above.some(step => step.li === nodes[owner(k)])));
+    const measureShift = () => {
+      if (anchor) return anchor.isConnected ? anchor.getBoundingClientRect().top - anchorTop : 0;
+      let sum = 0;
+      for (const step of above) if (step.li.isConnected) {
+        const box = step.li.getBoundingClientRect();
+        sum += (box.bottom - box.top) - (step.before.bottom - step.before.top);
+      }
+      return sum;
+    };
+    if (!late) shift = measureShift();
     measure.forEach((box, i) => { if (over[i]) box.dataset.clip = 'split'; });
-    if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
+    if (late) shift = measureShift();
+    if (Math.abs(shift) >= 1) list.scrollTop += Math.round(shift);
+    // For the list's head: the entries this pass rewrote (with where each sat before) and whether its spans are stale.
+    list._roundsRewritten = rewritten;
+    list._roundSpansStale = structural || noteChanged || !!list._roundSpansStale;
+    if (settled !== width) for (const {li} of rewritten) li.paintKey[ROW_PAINT_WIDTH] = settled;
+    // A pass that added or moved entries ends by running handle-links' debounced scan of them now, so the decoration of
+    // these entries lands in the pass that made them, never as visits during a later, unrelated one. The microtask runs
+    // after the page's own mutation records are delivered, which is what fills the scanner's pending set.
+    if (structural) queueMicrotask(() => globalThis.opcHandleLinks?.flush?.());
     return nodes.length;
   }
   // A row's ☆ tapped: its own item (Dan's message, or the round's final reply) is starred, or unstarred if it is. The store
