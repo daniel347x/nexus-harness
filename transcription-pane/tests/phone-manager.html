@@ -589,6 +589,7 @@
     const runEvent=event(900,'assistant','A tool is running now.',{calls:[{...call('tick-tool','TICK_INPUT'),time:runStart}]});
     phoneFixture.eventQueue.push({events:[runEvent]});await api.readChat();await sleep(60);
     const runArticle=el('messages').lastElementChild,runTool=runArticle.querySelector('.m-tool'),runTook=runTool.querySelector('.m-took');
+    await until(()=>runTool.classList.contains('running')&&runTook.textContent==='5s so far');
     check('a pending call in a working Manager is yellow on the phone too, with its elapsed time so far',
       runTool.classList.contains('running')&&!runTook.hidden&&runTook.textContent==='5s so far'&&
       w.getComputedStyle(runTool).backgroundColor==='rgba(233, 196, 121, 0.16)');

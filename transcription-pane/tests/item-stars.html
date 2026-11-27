@@ -1065,6 +1065,7 @@
     PS.stars[bKey].note='# Flaky tests\n- ask about [retries](https://example.com/r)\n- and timeouts';PS.rev++;await w.opcItemStars.refresh();await sleep(30);
     const opened=[],realOpen=w.open;w.open=(...args)=>{opened.push(args);return null;};
     const bNote=()=>item(bKey)?.querySelector('.opc-stars-note .opc-stars-note-text'),wasOpen=item(bKey)?.dataset.open==='true';
+    item(bKey)?.scrollIntoView({block:'nearest'});await until(()=>bNote()?.querySelector('h1'),'visible Markdown note');
     check('phone: the ★ list renders the note: a heading at the note\'s own size, a list, a link marked for a new tab',!!bNote()?.querySelector('h1')&&
       parseFloat(w.getComputedStyle(bNote().querySelector('h1')).fontSize)<=parseFloat(w.getComputedStyle(bNote()).fontSize)*1.2&&
       bNote().querySelectorAll('ul > li').length===2&&bNote().querySelector('a')?.getAttribute('target')==='_blank');
