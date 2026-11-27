@@ -2204,7 +2204,15 @@
     }
 
     await arm('P3.21 one star change touches only that item row and its list entries',async()=>{
-      const data=p3Data(44),registered=new Set(),r=H.makeReader({fixtures:[data],origin:location.origin});
+      const data=p3Data(44),registered=new Set(),library={schemaVersion:1,entries:{},bodies:{}};
+      // Seed every represented message so any picked target can save, without adding initial stars or notes.
+      for(const event of data.events.filter(event=>event.star?.key)){
+        const body={schemaVersion:1,kind:'message',text:event.text,availability:'full'},hash=await H.hashFixture(body);
+        library.entries[event.star.key]={kind:'message',role:event.kind,session:data.sessionKey,time:event.time,
+          starred:false,availability:'full',hash};
+        library.bodies[hash]=body;
+      }
+      const r=H.makeReader({fixtures:[data],origin:location.origin,library});
       const capture=(w,src)=>{
         onAsset(w,src);
         if(!/(?:^|\/)item-stars\.js$/.test(src))return;
@@ -2228,7 +2236,7 @@
         report('P3.21 one star change touches only that item row and its list entries',
           a.w.opcItemStars.isStarred(key)===value&&listIds.size>0&&peers.length===0&&
           kept.every((li,i)=>entries(a)[i]===li)&&list(a).scrollTop===top&&a.d.activeElement===focus&&
-          writes.length===1&&writes[0].path==='/api/marks/item-favorites'&&Object.keys(writes[0].body.set).join()===key,
+          writes.length===1&&writes[0].path==='/api/marks/item-favorites'&&writes[0].body.key===key,
           {key,affectedRows:[...rowIds],affectedEntries:[...listIds],peerOperations:peers.length,example:peers.slice(0,12),
             facadePaint:{count:trace.facade.length,journalOperations:trace.ops.filter(op=>op.facade).length,example:trace.facade.slice(0,12)}});
       }finally{a.dispose();}
