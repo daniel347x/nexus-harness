@@ -2334,8 +2334,9 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the route answers 404 and is asked again in five minutes. Nothing computes or interpolates it.
 - **▾ Recently finished, under the entries past a dotted line (2026-11-27, Manager-Session-333):** the programs, full and
   quick, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
-  default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, at most 30 (*12 of 41 in 3d* when more
-  fall in the window), so an entry that drops off the list is still there to find. Each is a dashed box: the name, how long
+  default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30; remembered,
+  `pane_running_recent_count`; *5 of 41 in 3d* when more fall in the window), so an entry that drops off the list is still
+  there to find, while the running count stays plain. The section sits well apart from the entries on a very mild red. Each is a dashed box: the name, how long
   ago it was last active, and on a second line its card's last progress line (often a final *100% · waiting on Dan*); hover
   and click as for a running entry (a click opens its newest Conductor). It folds on its own (remembered,
   `pane_running_recent_open`), appears only when a program was last active within three days, and never repeats an entry

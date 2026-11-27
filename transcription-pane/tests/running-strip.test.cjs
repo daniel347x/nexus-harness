@@ -316,6 +316,7 @@ test('recentView keeps what finished within the window, newest first, never an e
   const many = Array.from({length: 45}, (_, i) => finished('p:M' + String(i).padStart(5, '0'), 'quick', 'M' + i, s - i));
   const capped = api.recentView(many, '1h', now);
   assert.deepEqual([capped.items.length, capped.total, capped.items[0].name, capped.items[29].name], [30, 45, 'M0', 'M29']);
+  assert.deepEqual([api.recentView(many, '1h', now, new Set(), 5).items.length, api.recentView(many, '1h', now, new Set(), 5).total], [5, 45]);
   assert.deepEqual([api.agoText(s - 30, now), api.agoText(s - 600, now), api.agoText(null, now)], ['just now', '10m ago', 'unknown']);
 });
 
@@ -336,6 +337,11 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   select.value = '3d'; select.onchange();
   assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']); assert.equal(summaryR.textContent, '· 2 in 3d');
   assert.equal(f.storage.getItem('pane_running_recent_range'), '3d');
+  const count = box.querySelector('.rs-recent-count'); assert.equal(count.value, '5', 'show 5 by default');
+  assert.deepEqual(box.querySelector('.rs-recent-head').children.map(c => c.className), ['rs-recent-toggle', 'rs-recent-summary', 'rs-recent-count', 'rs-recent-range'], 'how many, left of the window');
+  count.value = '1'; count.onchange();
+  assert.deepEqual(rowsR().map(r => r[1]), ['Done one']); assert.equal(summaryR.textContent, '· 1 of 2 in 3d'); assert.equal(f.storage.getItem('pane_running_recent_count'), '1');
+  count.value = '30'; count.onchange(); assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']);
   listR.children[0].onpointerenter(); f.fire(); assert.equal(f.card.hidden, false);
   assert.match(f.card.textContent, /Done one/); assert.match(f.card.textContent, /not running · last active 10m ago/);
   listR.children[0].onclick(); assert.deepEqual(f.state.opens, ['p:DONE01']);

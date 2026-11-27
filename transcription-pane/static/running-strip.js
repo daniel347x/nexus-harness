@@ -17,6 +17,7 @@
   const REMOVAL_HOLD_MS = 30_000;
   const RECENT_OPEN_KEY = 'pane_running_recent_open', RECENT_RANGE_KEY = 'pane_running_recent_range', RECENT_CAP = 30, RECENT_DEFAULT = '1d';
   const RECENT_RANGES = Object.freeze([['1h', 3600], ['3h', 10800], ['6h', 21600], ['1d', 86400], ['3d', 259200]]);
+  const RECENT_COUNT_KEY = 'pane_running_recent_count', RECENT_COUNTS = Object.freeze([1, 3, 5, 10, 30]), RECENT_COUNT_DEFAULT = 5;
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
@@ -54,13 +55,13 @@
   //   id=opc-pane@recentView,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Which recently finished programs the strip shows: those last active (endedAt, seconds) within the chosen window (1h, 3h, 6h, 1d, 3d; anything else is the 1d default), never one the running list holds right now, newest first, at most RECENT_CAP (30); total counts every one in the window.,
+  //   comment=Which recently finished programs the strip shows: those last active (endedAt, seconds) within the chosen window (1h, 3h, 6h, 1d, 3d; anything else is the 1d default), never one the running list holds right now, newest first, at most cap (the show-how-many choice: 1, 3, 5 default, 10 or 30; RECENT_CAP, 30, at most); total counts every one in the window.,
   // ]
-  function recentView(items, range, now = Date.now(), running = new Set()) {
+  function recentView(items, range, now = Date.now(), running = new Set(), cap = RECENT_CAP) {
     const span = (RECENT_RANGES.find(([id]) => id === range) || RECENT_RANGES.find(([id]) => id === RECENT_DEFAULT))[1], from = now / 1000 - span;
     const within = (Array.isArray(items) ? items : []).filter(item => item && typeof item.endedAt === 'number' && item.endedAt >= from && !running.has(item.key))
       .sort((a, b) => b.endedAt - a.endedAt);
-    return {items: within.slice(0, RECENT_CAP), total: within.length};
+    return {items: within.slice(0, Math.max(1, Math.min(RECENT_CAP, Number(cap) || RECENT_CAP))), total: within.length};
   }
   function counted(items) {
     const n = new Map(); for (const item of items) n.set(item.kind, (n.get(item.kind) || 0) + 1);
@@ -80,14 +81,20 @@
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
     // The Recently finished section, built here (index.html carries none): its fold and its window are remembered.
-    let recentOpen = true, recentRange = RECENT_DEFAULT;
+    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT;
+    try { const n = Number(storage?.getItem(RECENT_COUNT_KEY)); if (RECENT_COUNTS.includes(n)) recentCount = n; } catch (_) { /* display preference only */ }
     try { recentOpen = storage?.getItem(RECENT_OPEN_KEY) !== 'false'; const saved = storage?.getItem(RECENT_RANGE_KEY); if (RECENT_RANGES.some(([id]) => id === saved)) recentRange = saved; } catch (_) { /* display preference only */ }
     const recentBox = element(doc, 'div', undefined, 'rs-recent'), recentHead = element(doc, 'div', undefined, 'rs-recent-head');
     const recentToggle = element(doc, 'button', '', 'rs-recent-toggle'), recentSummary = element(doc, 'span', '', 'rs-recent-summary');
     const recentSelect = element(doc, 'select', undefined, 'rs-recent-range'), recentList = element(doc, 'div', undefined, 'rs-recent-list');
     recentToggle.type = 'button'; recentSelect.title = 'How far back the finished programs go (remembered)'; recentSelect.setAttribute('aria-label', 'Recently finished: time window');
     for (const [id] of RECENT_RANGES) { const option = element(doc, 'option', id); option.value = id; recentSelect.append(option); }
-    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentSelect); recentBox.append(recentHead, recentList);
+    // Left of the window: how many to show, so a long finished list never drowns the running count.
+    const recentCountSelect = element(doc, 'select', undefined, 'rs-recent-count'); recentCountSelect.title = 'How many finished programs to show (remembered)';
+    recentCountSelect.setAttribute('aria-label', 'Recently finished: how many to show');
+    for (const n of RECENT_COUNTS) { const option = element(doc, 'option', 'show ' + n); option.value = String(n); recentCountSelect.append(option); }
+    recentCountSelect.value = String(recentCount);
+    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentCountSelect, recentSelect); recentBox.append(recentHead, recentList);
     let recentAll = [], recent = {items: [], total: 0}, recentAvail = 0, recentMap = new Map();
     const recentRows = new Map();
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
@@ -178,6 +185,7 @@
     function paintRecent() {
       recentToggle.textContent = (recentOpen ? '▾' : '▸') + ' Recently finished'; recentToggle.setAttribute('aria-expanded', String(recentOpen));
       if (recentSelect.value !== recentRange) recentSelect.value = recentRange;
+      if (recentCountSelect.value !== String(recentCount)) recentCountSelect.value = String(recentCount);
       recentSummary.textContent = '· ' + (!recent.total ? 'none' : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
       recentMap = new Map(recent.items.map(item => [item.key, item]));
       for (const [key, row] of recentRows) if (!recentMap.has(key)) { row.remove(); recentRows.delete(key); parts.delete(row); }
@@ -186,7 +194,7 @@
       recentList.hidden = !recentOpen || !ordered.length;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recent, recentAvail]);
+      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -227,7 +235,7 @@
       // The finished programs, held through missing reads like the list; never one the list holds right now (its 30-second hold included).
       const recentRead = readRecent(); if (recentRead) recentAll = recentRead;
       const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
-      recent = recentView(recentAll, recentRange, nowMs, runningKeys); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
+      recent = recentView(recentAll, recentRange, nowMs, runningKeys, recentCount); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       paint(snap, force);
@@ -294,6 +302,10 @@
     };
     recentSelect.onchange = () => {
       const chosen = recentSelect.value; if (RECENT_RANGES.some(([id]) => id === chosen)) { recentRange = chosen; try { storage?.setItem(RECENT_RANGE_KEY, chosen); } catch (_) { /* display preference only */ } }
+      tick(true);
+    };
+    recentCountSelect.onchange = () => {
+      const n = Number(recentCountSelect.value); if (RECENT_COUNTS.includes(n)) { recentCount = n; try { storage?.setItem(RECENT_COUNT_KEY, String(n)); } catch (_) { /* display preference only */ } }
       tick(true);
     };
     recentToggle.title = 'Show or hide the recently finished programs (remembered): programs not running now, last active within the window at the right, newest first; hover one for its Programs entry, click it to open its Conductor.';

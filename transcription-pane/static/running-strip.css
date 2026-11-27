@@ -44,11 +44,12 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-card-progress { margin-top: 2px; }
 /* ▾ Recently finished (running-strip.js paintRecent): under the running entries, past a dotted line, the programs not
    running now within the window at its right; each a dashed box like a running entry, how long ago at its right. */
-.rs-recent { flex: none; display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-top: 2px; padding-top: 3px; border-top: 1px dotted var(--line); }
+/* Set well apart from the running entries, on a very mild red, so what is running and how many stays plain at a glance. */
+.rs-recent { flex: none; display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-top: 8px; padding: 3px 4px 4px; border: 1px dotted var(--line); border-radius: 5px; background: rgba(255, 90, 90, 0.07); }
 .rs-recent-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .rs-recent-toggle { flex: none; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--dim); font: inherit; font-weight: 600; cursor: pointer; }
 .rs-recent-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
-.rs-recent-range { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
+.rs-recent-range, .rs-recent-count { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
 .rs-recent-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .rs-recent-list[hidden] { display: none; }
 .rs-line.rs-ended { border-style: dashed; }
