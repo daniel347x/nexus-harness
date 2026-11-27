@@ -1,6 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Desktop Rounds pane: one list, two hosts, real-frame jump measurements</title>
 <style>body{margin:0}#pane{width:1400px;height:950px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="pane" title="Actual Manager App, inert transport"></iframe><pre id="results">running…</pre>
+<script src="conversation-harness.cjs"></script>
 <script>
 // The existing pane-toggles suite owns all 128 layouts. This suite owns the second rounds host, its controls and K1–K7.
 // Measurement uses rounds-map's 60 x 11-row conversation (660 rows / 120 prose messages), actual documents and CDP frames.
@@ -573,6 +574,200 @@
          catch(error){result.passed=false;result.cleanupError=String(error.stack||error);}
        }
        record(name,result.passed,result);
+     }
+
+     // T26f: the shared painter in the actual docked host, isolated from the shell's later head recount (P36).
+     {
+       const H=ConversationHarness,handleSource=await read('handle-links.js'),noteCss=await read('note-editor.css'),
+         rowSource=await read('conversation-row.js'),longReply=Array.from({length:9},(_,i)=>'Changed short reply line '+i+'.').join('\n');
+       async function p35Fixture({anchor='auto',long=false}={}){
+         const data=H.makeScaleFixture({source:'host-stored',rows:120,seed:'check-p35-boundary'}),
+           replies=data.events.filter(event=>event.kind==='assistant'&&event.star);
+         for(const event of data.events)if(event.star){
+           event.text=(event.kind==='user'?'Question ':'Answer ')+event.seq+'. Short exact prose.';
+           event.textBytes=H.bytes(event.text);
+         }
+         if(long){replies[0].text=longReply;replies[0].textBytes=H.bytes(longReply);}
+         const library=await H.makeLibraryFixture({count:120,fixture:data});
+         for(const entry of Object.values(library.entries))entry.note='';
+         library.entries[replies[0].star.key].note='Kept note [ap:NOTE01].';
+         const reader=H.makeReader({fixtures:[data],library,origin:location.origin}),probe=document.createElement('iframe');
+         probe.style.cssText='width:800px;height:700px;border:0';probe.title='Isolated real docked Rounds painter';
+         const markup=new DOMParser().parseFromString(hhtml,'text/html'),
+           host=markup.getElementById('rounds-pane'),panel=markup.getElementById('history-rounds');
+         panel.hidden=false;host.append(panel);
+         document.body.append(probe);
+         const loaded=new Promise(resolve=>probe.addEventListener('load',resolve,{once:true}));
+         probe.srcdoc='<!doctype html><html><head><base href="'+base.href+'"><style>'+hcss+'\n'+noteCss+
+           '\nbody{display:block!important;margin:0!important;height:auto!important}'+
+           '#rounds-pane{display:flex;width:382px;height:360px;margin:12px}'+
+           (anchor==='none'?'#history-rounds-list{overflow-anchor:none}':'')+
+           '#resident{height:50px;overflow:auto}</style></head><body>'+host.outerHTML+
+           '<div id="resident"></div><button id="reading-focus">Keep reading focus</button></body></html>';
+         await loaded;
+         const win=probe.contentWindow,doc=win.document,errors=[],pending=new Set(),scanner={scheduled:0,fired:0},
+           nativeTimeout=win.setTimeout;
+         Object.defineProperty(win,'localStorage',{value:H.makeStorage()});
+         win.fetch=reader.actor('desktop','p35-acceptance').fetch;
+         win.addEventListener('error',event=>errors.push(event.message));
+         win.addEventListener('unhandledrejection',event=>errors.push(String(event.reason?.stack||event.reason)));
+         // Forward the scanner's own timer unchanged. Drain its callback, not an invented latency threshold.
+         win.setTimeout=function(callback,delay,...args){
+           if(callback!==win.opcHandleLinks?.flush)return nativeTimeout.call(this,callback,delay,...args);
+           scanner.scheduled++;let resolve;
+           const done=new Promise(finish=>resolve=finish);pending.add(done);
+           return nativeTimeout.call(this,function(...values){
+             try{return callback.apply(this,values);}
+             finally{scanner.fired++;pending.delete(done);resolve();}
+           },delay,...args);
+         };
+         for(const source of [marked,purify,markdown,marks,stars,rowSource,seen,handleSource]){
+           const script=doc.createElement('script');script.textContent=source;doc.body.append(script);
+         }
+         await win.opcItemStars.refresh();await win.opcItemStars.ready;
+         const reads=win.opcMarks.kind('round-reads');reads.watch(replies[0].star.key);await reads.refresh();
+         const list=doc.getElementById('history-rounds-list'),tracker=win.opcSeenLatest.create(doc.getElementById('resident')),
+           options={shown:new win.Set(),jump(){},stars:{store:win.opcItemStars},reads};
+         let current;
+         const rounds=(events=data.events)=>{
+           const items=events.map(event=>{
+             const projection=win.opcConversationRow.projectEvent(event,{backend:'claude'});
+             return {...projection.round,seq:event.seq,shown:projection.round.content,node:null};
+           });
+           return current=tracker.rounds('p35-acceptance',items,{epoch:data.epoch,end:true,reads});
+         };
+         const checkpoint=async()=>{await Promise.resolve();await Promise.resolve();},
+           paint=(value=current||rounds())=>win.opcSeenLatest.paintRounds(list,value,options),
+           drainScanner=async()=>{await checkpoint();while(pending.size)await Promise.all([...pending]);},
+           paintFrames=async()=>{for(let i=0;i<2;i++)await new Promise(win.requestAnimationFrame);},
+           posts=()=>reader.requests.filter(request=>request.method==='POST');
+         return {win,doc,list,host:doc.getElementById('rounds-pane'),panel:doc.getElementById('history-rounds'),
+           data,replies,reads,reader,errors,scanner,rounds,paint,checkpoint,drainScanner,frames:paintFrames,posts,
+           async warm(value){paint(value);await paintFrames();await drainScanner();},
+           close(){probe.remove();}};
+       }
+       function p35Journal(f){
+         const {win,list}=f,ops=[],undo=[];
+         const owner=node=>{
+           let at=node?.nodeType===1?node:node?.parentElement;
+           while(at&&at.parentElement!==list)at=at.parentElement;
+           return at?.parentElement===list?at:null;
+         };
+         const take=records=>{for(const mutation of records){
+           const entry=owner(mutation.target);
+           if(entry)ops.push({key:entry.dataset.key,action:'mutation',prop:mutation.attributeName||mutation.type});
+         }};
+         const observer=new win.MutationObserver(take);
+         observer.observe(list,{subtree:true,attributes:true,childList:true,characterData:true});
+         const wrap=(proto,prop,action)=>{
+           const original=proto[prop];if(typeof original!=='function')return;
+           proto[prop]=function(...args){
+             take(observer.takeRecords());const entry=owner(this);
+             if(entry)ops.push({key:entry.dataset.key,action,prop,
+               ...(prop==='closest'?{caller:String(new Error().stack).split('\n').slice(2,6).join('\n')}:{})});
+             return Reflect.apply(original,this,args);
+           };
+           undo.push(()=>proto[prop]=original);
+         };
+         for(const prop of ['getBoundingClientRect','getClientRects'])wrap(win.Element.prototype,prop,'geometry');
+         for(const prop of ['querySelector','querySelectorAll','getAttribute','closest','matches'])wrap(win.Element.prototype,prop,'visit');
+         for(const prop of ['setAttribute','removeAttribute','toggleAttribute','append','prepend','replaceChildren','remove'])
+           wrap(win.Element.prototype,prop,'write');
+         for(const prop of ['insertBefore','appendChild','removeChild','replaceChild'])wrap(win.Node.prototype,prop,'write');
+         for(const prop of ['children','clientWidth','clientHeight','scrollHeight','scrollWidth','offsetHeight','offsetWidth','offsetTop','offsetLeft']){
+           let proto=win.Element.prototype,descriptor;
+           while(proto&&!(descriptor=Object.getOwnPropertyDescriptor(proto,prop)))proto=Object.getPrototypeOf(proto);
+           if(!descriptor?.get)continue;
+           Object.defineProperty(proto,prop,{...descriptor,get(){
+             const entry=owner(this);if(entry)ops.push({key:entry.dataset.key,action:prop==='children'?'visit':'geometry',prop});
+             return descriptor.get.call(this);
+           }});
+           undo.push(()=>Object.defineProperty(proto,prop,descriptor));
+         }
+         return {ops,finish(){take(observer.takeRecords());observer.disconnect();for(const restore of undo.reverse())restore();}};
+       }
+       const decorated=(f,entry,handle)=>[...(f.win.CSS.highlights.get('opc-handle')||[])].some(range=>
+         entry.noteLine?.contains(range.startContainer)&&range.startContainer===range.endContainer&&
+         range.startContainer.data.slice(range.startOffset,range.endOffset)===handle);
+       const name32='P3.32 a nonstructural rewrite above the view keeps the reading place within 1 px',arms32=[];
+       for(const anchor of ['auto','none'])for(const direction of ['grows','shrinks']){
+         let f;
+         try{
+           f=await p35Fixture({anchor,long:direction==='shrinks'});await f.warm(f.rounds());
+           const nodes=[...f.list.children],target=nodes[Math.floor(nodes.length*0.7)],view=f.list.getBoundingClientRect();
+           f.list.scrollTop+=target.getBoundingClientRect().top-view.top-18;await f.frames();
+           const anchorEntry=nodes.find(entry=>entry.getBoundingClientRect().bottom>f.list.getBoundingClientRect().top),
+             changed=nodes.filter(entry=>entry.dataset.round===f.replies[0].star.key),
+             changedKeys=new Set(changed.map(entry=>entry.dataset.key)),focus=f.doc.getElementById('reading-focus');
+           focus.focus();
+           const before={y:anchorEntry?.getBoundingClientRect().top,top:f.list.scrollTop,
+             height:changed.reduce((sum,entry)=>sum+entry.getBoundingClientRect().height,0),posts:f.posts().length},
+             anchoring=f.win.getComputedStyle(f.list).overflowAnchor;
+           if(nodes.length<80||!anchorEntry||!changed.length||f.list.scrollTop===0||anchoring!==anchor||
+             changed.some(entry=>entry.getBoundingClientRect().bottom>f.list.getBoundingClientRect().top)||
+             f.panel.hidden||f.panel.parentElement!==f.host)throw Error('The open docked list must have a later reading place and a changed reply wholly above it.');
+           f.replies[0].text=direction==='grows'?longReply:'Answer '+f.replies[0].seq+'. Short exact prose.';
+           f.replies[0].textBytes=H.bytes(f.replies[0].text);
+           const next=f.rounds(),trace=p35Journal(f);
+           try{f.paint(next);await f.checkpoint();}finally{trace.finish();}
+           await f.frames();
+           const after={y:anchorEntry.getBoundingClientRect().top,top:f.list.scrollTop,
+             height:changed.reduce((sum,entry)=>sum+entry.getBoundingClientRect().height,0)},
+             peerOps=trace.ops.filter(op=>!changedKeys.has(op.key)),unchanged=p35Journal(f);
+           try{f.paint();await f.checkpoint();}finally{unchanged.finish();}
+           const placePassed=near(after.y,before.y),retainedPeersPassed=peerOps.length===0,
+             unchangedPassed=unchanged.ops.length===0,retained=nodes.every((entry,i)=>f.list.children[i]===entry),
+             noWrites=f.posts().length===before.posts,focusKept=f.doc.activeElement===focus,
+             heightChanged=direction==='grows'?after.height>before.height:after.height<before.height;
+           arms32.push({anchor,direction,passed:placePassed&&retainedPeersPassed&&unchangedPassed&&retained&&noWrites&&focusKept&&heightChanged&&!f.errors.length,
+             entries:nodes.length,readingKey:anchorEntry.dataset.key,changedKeys:[...changedKeys],before,after,
+             movement:after.y-before.y,heightDelta:after.height-before.height,placePassed,retainedPeersPassed,unchangedPassed,
+             retained,focusKept,heightChanged,markOrStarWrites:f.posts().length-before.posts,
+             retainedPeerOperations:peerOps.length,retainedPeerExample:peerOps.slice(0,12),
+             unchangedOperations:unchanged.ops.length,unchangedExample:unchanged.ops.slice(0,12),errors:f.errors});
+         }catch(error){arms32.push({anchor,direction,passed:false,failureKind:'fixture failure',reason:String(error.stack||error)});}
+         finally{f?.close();}
+       }
+       record(name32,arms32.length===4&&arms32.every(arm=>arm.passed),{arms:arms32});
+       const name33='P3.33 after a note save the next unchanged pass leaves no scanner work on any entry',arms33=[];
+       for(const structural of [false,true]){
+         let f;
+         try{
+           f=await p35Fixture();
+           const initial=structural?f.data.events.filter(event=>event.seq>f.replies[5].seq+1):f.data.events;
+           await f.warm(f.rounds(initial));
+           const retained=[...f.list.children],posts=f.posts().length,key=f.replies[0].star.key,
+             focus=f.doc.getElementById('reading-focus'),scheduled=f.scanner.scheduled,fired=f.scanner.fired;
+           focus.focus();
+           if(!structural)await f.win.opcItemStars.saveNote(key,'Changed note [ap:SECOND].');
+           f.paint(structural?f.rounds():undefined);
+           // Created, open disclosures have a real queued toggle callback of their own. Finish that change
+           // before observing the unchanged pass; leave the scanner's timer alone for the counted drain.
+           const toggles=structural?[...f.list.children].filter(node=>!retained.includes(node)&&node.noteFold?.open)
+             .map(node=>new Promise(resolve=>node.noteFold.addEventListener('toggle',resolve,{once:true}))):[];
+           await f.checkpoint();await Promise.all(toggles);
+           const changedEntries=f.list.children.length-retained.length,trace=p35Journal(f);
+           try{f.paint();await f.drainScanner();}finally{trace.finish();}
+           const entry=[...f.list.children].find(node=>node.noteItem?.key===key),
+             handle=structural?'[ap:NOTE01]':'[ap:SECOND]',highlighted=!!entry&&decorated(f,entry,handle),
+             writes=f.posts().slice(posts),body=writes[0]?.body,command=body?.set?.[key]||body,
+             saved=structural?writes.length===0:writes.length===1&&writes[0].path==='/api/marks/item-favorites'&&
+               (body.key===key||Object.keys(body.set||{}).length===1&&Object.hasOwn(body.set,key))&&
+               command?.text==='Changed note [ap:SECOND].'&&!Object.hasOwn(command,'starred'),
+             timerDrained=f.scanner.scheduled>scheduled&&f.scanner.fired-fired===f.scanner.scheduled-scheduled,
+             retainedKept=retained.every(node=>node.isConnected&&node.parentElement===f.list),
+             focusKept=f.doc.activeElement===focus,scannerCalls=trace.ops.filter(op=>op.prop==='closest');
+           arms33.push({name:structural?'older entries inserted above':'ordinary note',passed:trace.ops.length===0&&highlighted&&saved&&timerDrained&&
+               retainedKept&&focusKept&&(structural?changedEntries>0:changedEntries===0)&&!f.errors.length,
+             entries:f.list.children.length,changedEntries,handle,highlighted,saved,retainedKept,focusKept,timerDrained,
+             scannerTimers:{scheduled:f.scanner.scheduled-scheduled,fired:f.scanner.fired-fired},
+             operations:trace.ops.length,scannerCalls:scannerCalls.length,example:trace.ops.slice(0,12),
+             writes:writes.map(request=>({path:request.path,body:request.body})),errors:f.errors});
+         }catch(error){arms33.push({name:structural?'older entries inserted above':'ordinary note',passed:false,
+           failureKind:'fixture failure',reason:String(error.stack||error)});}
+         finally{f?.close();}
+       }
+       record(name33,arms33.length===2&&arms33.every(arm=>arm.passed),{arms:arms33});
      }
 
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
