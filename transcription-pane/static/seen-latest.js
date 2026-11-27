@@ -12,7 +12,14 @@
   const inert = Object.freeze({enabled: false, attach() {}, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none, noted: () => null});
   const said = text => typeof text === 'string' && !!text.trim();
-  const assistantText = row => row.kind === 'assistant' && said(row.text) && row.isMeta !== true;
+  // Genuine prose of one role. An item carrying C2 facts (a boolean hasProse: desktop and outline items) is judged by
+  // semanticKind, hasProse and isMeta, never by its preview text. One without them (the phone's own items, until U30)
+  // keeps the old rules exactly: a reply needs text and no isMeta; Dan's message needs text.
+  const typed = row => typeof row?.hasProse === 'boolean';
+  const proseOf = (row, role) => !!row && (typed(row)
+    ? row.isMeta !== true && row.semanticKind === role && row.hasProse === true
+    : row.kind === role && said(row.text) && (role === 'user' || row.isMeta !== true));
+  const assistantText = row => proseOf(row, 'assistant'), userText = row => proseOf(row, 'user');
   const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out. It reads
   // only the text's start (a long reply is recounted at every repaint).
@@ -54,8 +61,14 @@
   // description, a system line) or, on live Claude, the receipt's origin joined to the waking task by its run id.
   // History Claude has the raw task notification at the start instead; null when nothing says.
   function wakeOf(first, rows, end, tasks, history = false) {
-    if (first?.kind === 'user' && said(first.text)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
+    if (userText(first)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
     if (history && first?.kind === 'task') return {icon: '⚙', kind: 'task', label: firstLine(taskLabel(first.text, true)) || 'Background task'};
+    // A native notice (live OpenCode): a shell run names its command, a skill its name (else its id).
+    if (first?.kind === 'shell') return {...commandWake(/^command: (.*)$/m.exec(String(first.text || ''))?.[1] || ''), kind: 'shell'};
+    if (first?.kind === 'skill') {
+      const text = String(first.text || ''), name = /"name":\s*"([^"]*)"/.exec(text)?.[1] || /"skill":\s*"([^"]*)"/.exec(text)?.[1] || '';
+      return {icon: '🧩', kind: 'skill', label: firstLine(name) || 'Skill'};
+    }
     if (first?.kind === 'synthetic' || first?.kind === 'system') {
       const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
       const agent = /<subagent\b[^>]*\bdescription="([^"]*)"/.exec(text), shell = /<shell\b[^>]*\bcommand="([^"]*)"/.exec(text);
@@ -68,7 +81,7 @@
       const task = tasks.get(origin.runId);
       return {...(task ? commandWake(task.command, task.description, task.type) : {icon: '⚙', label: 'Background task'}), kind: 'task'};
     }
-    const user = rows.find(row => row.kind === 'user' && said(row.text));
+    const user = rows.find(userText);
     return user ? {icon: '💬', kind: 'you', label: firstLine(user.text)} : null;
   }
   // A message's start and end as its row in the rounds list previews them (paintRounds): its first and its last CLIP
@@ -83,7 +96,8 @@
   // disqualify its text. A partial message stays under way until it settles or its run ends. A labelled metadata row
   // (isMeta) is not prose: assistantText excludes it, so it never becomes the reply or the read key.
   function judge(rows, end) {
-    const content = rows.filter(row => row.node || row.shown);
+    // Typed items are content by their facts (shown), never by a node; the phone's own items as before.
+    const content = rows.filter(row => typed(row) ? row.shown === true : !!(row.node || row.shown));
     const spoke = [...content].reverse().find(assistantText), final = spoke && !(spoke.partial && !end) ? spoke : null;
     const readKey = typeof spoke?.star?.key === 'string' ? spoke.star.key : null;
     return {content, final, spoke, readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null};
@@ -92,7 +106,7 @@
     const {content, final, spoke, readKey, readTime} = judge(rows, end), times = rows.map(row => row.time).filter(Number.isFinite);
     return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
       readKey, readTime,
-      you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
+      you: content.filter(userText).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
       reply: spoke ? {...clip(spoke), seq: spoke.seq, uuid: spoke.uuid || null, time: spoke.time ?? null, star: spoke.star || null} : null,
       wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
@@ -103,7 +117,7 @@
   //   id=opc-pane@splitRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The one round definition for both devices and unread counts: each visible-text assistant message is its own round, even beside calls, with no length filter. Receipts and stored History markers delimit runs only for wake and settlement facts. Completed messages are keyed by their own row, never replaced by a later reply; only a partial tail remains under way. Tool-only, thinking-only and metadata rows supply no reply. User messages stay in order without repetition.,
+  //   comment=The one round definition for both devices and unread counts: each visible-text assistant message is its own round, even beside calls, with no length filter. Receipts and stored History markers delimit runs only for wake and settlement facts. Completed messages are keyed by their own row, never replaced by a later reply; only a partial tail remains under way. Tool-only, thinking-only and metadata rows supply no reply. User messages stay in order without repetition. C2 facts (semanticKind, hasProse, isMeta) decide what is prose; the phone's untyped items keep the text rule; native shell and skill notices name their wake.,
   // ]
   function split(all, history, exact) {
     const groups = [];
@@ -120,13 +134,13 @@
       if (endRow) {
         // A prompt with no reply still has its own message row, never a fake assistant reply. Trailing tool/thinking
         // rows belong to the last message of this run, not an extra round of their own.
-        if (tail.some(row => row.kind === 'user' && said(row.text))) groups.push({rows: tail, end: endRow, whole});
+        if (tail.some(userText)) groups.push({rows: tail, end: endRow, whole});
         else if (groups.length > first) groups.at(-1).rows.push(...tail);
         rows = []; whole = true;
       } else rows = tail;
     };
     for (const item of all) {
-      if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || item.kind === 'user' && said(item.text))) close(rows.at(-1));
+      if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || userText(item))) close(rows.at(-1));
       if (item.kind === 'result') { close(item); continue; }
       rows.push(item);
       if (history && (exact ? typeof item.turnEnd === 'string' : item.kind === 'assistant' && said(item.text) && !item.calls && !item.partial)) close(item);
@@ -270,7 +284,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store. An exact repeat of the window (the same items array and element references), outline, epoch, end, History mode and task facts regroups nothing: it re-judges read marks over the memoized list, and version moves only when the listed rounds changed (a new or regrouped call, a changed read or first unread round, the round under way beginning or ending).,
+    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store. An exact repeat of the window (the same items array and element references), outline, epoch, end, History mode and task facts regroups nothing: it re-judges read marks over the memoized list, and version moves only when the listed rounds changed (a new or regrouped call, a changed read or first unread round, the round under way beginning or ending). A round's controls follow its represented reply.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -322,7 +336,7 @@
           let entry = ledger.entries.get(id);
           if (!entry) ledger.entries.set(id, entry = {id, read: null, info: null});
           if (!entry.info || group.whole || !entry.info.whole)
-            entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.final?.star || null,
+            entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.reply?.star || null,
               seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
           entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
           // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
