@@ -41,6 +41,7 @@ function fixture(transport,{embedded=true,opencode,family,storage,limits={maxRes
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
       if(url==='/api/showcase')return new Response(JSON.stringify({schemaVersion:1,showcase:{}}));
       if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
+      if(url==='/api/history/trimmed')return new Response(JSON.stringify({error:'older fixture server'}),{status:404}); // loadTrimmed's own lane
       // The list cadence's unwindowed Manager summary read is its own lane, never a conversation page nor a
       // windowed inventory read; its paired OpenCode programs read keeps the test's own rows.
       if(familyClaude(url)){familyPending=true;return familyAnswer(url,options);}
@@ -586,6 +587,28 @@ test('Dan: a collected Manager reads sleeping (reconnects on Send) and stays a s
   const row=f.el('sessions-pinned').children[0].textContent;
   assert.match(row,/sleeping \(reconnects on Send\) · Send reconnects it/);
   assert.doesNotMatch(row,/history \/ context only/);
+});
+test('a trimmed host row (row.trimmed, a History tombstone) reads trimmed into 📦 History, never sleeping or Send reconnects it',async()=>{
+  const live={...session,source:'host',role:'Manager',state:'ready',lifecycle:'live',cwd:'/private',executionId:'cc-new',title:'New live Manager',capabilities:{nativeInput:true,controls:true}};
+  // An older server's stale reconnect capability and a collected close reason must not bring the offer back.
+  const gone={...live,sessionRef:'trimmed-session',title:'Trimmed Manager',uuid:'trimmed-uuid',executionId:'cc-trimmed',generation:1,trimmed:true,
+    state:'exited',lifecycle:'sleeping',close_reason:'collected',capabilities:{nativeInput:false,controls:false,reconnect:true},successor:live};
+  const worker={...session,source:'host',role:'worker',state:'exited',lifecycle:'ended',executionId:'cc-trimmed-worker',uuid:'trimmed-worker-uuid',
+    sessionRef:'trimmed-worker',title:'Trimmed worker',trimmed:true,capabilities:{nativeInput:false,controls:false,reconnect:false}};
+  const ended={...worker,executionId:'cc-ended-worker',uuid:'ended-worker-uuid',sessionRef:'ended-worker',title:'Ended worker',trimmed:undefined};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[gone,worker,ended,live],status:'complete',hasMore:false}):
+    page([],{sessionRef:gone.sessionRef,targetRef:'archived',targetInfo:{...gone},liveState:{state:'exited',close_reason:'collected'}}));
+  await f.api.browse(gone);
+  assert.match(f.el('history-activity').textContent,/^This Manager was trimmed into 📦 History; Send cannot reconnect it\. The live Manager is New live Manager\./);
+  assert.doesNotMatch(f.el('history-capabilities').textContent,/sleeping|Send reconnects/);
+  await f.api.list();openSections(f);
+  const rows=[...f.el('sessions-pinned').children,...f.el('sessions-list').children.flatMap(group=>group.children.slice(1))].map(n=>n.textContent);
+  const of=title=>rows.filter(row=>row.includes(title) && /host · /.test(row));
+  for(const title of ['Trimmed Manager','Trimmed worker']) {
+    assert.ok(of(title).length,title+' is listed');
+    for(const row of of(title)){assert.match(row,/host · trimmed into 📦 History/);assert.doesNotMatch(row,/sleeping|reconnects on Send|Send reconnects it|history \/ context only/);}
+  }
+  assert.ok(of('Ended worker').length && of('Ended worker').every(row=>/host · ended · history \/ context only/.test(row) && !/trimmed/.test(row)),'an ordinary ended row is unchanged');
 });
 test('ownership-unknown, worker and archived history rows gain no reconnect wording or Send capability',async()=>{
   const unknown={...session,source:'host',role:'Manager',state:'ownership_unknown',lifecycle:'pending',executionId:'cc-unknown',uuid:'unknown-uuid',title:'Unknown owner',capabilities:{nativeInput:false,controls:false,reconnect:false}};

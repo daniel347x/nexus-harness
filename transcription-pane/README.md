@@ -1583,7 +1583,8 @@ deliberately if needed. No text-only or provider-message-ID-only deduplication.
 from `oc_history_settings.load().archive_path` at every request; the file is opened read-only (`mode=ro`, one
 connection behind one lock, one read transaction per answer) by the first `/api/history/*` request and never before.
 An absent file is a 200 with `status: "empty"` and empty lists, checked again by the next request; a file that cannot
-be read or lacks §3.3's tables is 503 `unavailable`. No live route ever reads it. Every answer carries
+be read or lacks §3.3's tables is 503 `unavailable`. No live route ever reads it (the live Programs list asks
+`trimmed` below through its own History request). Every answer carries
 `schemaVersion: 1, backend: "history"`; times are epoch seconds (the archive stores milliseconds). Each parameter at
 most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `bad-request`.
 
@@ -1596,6 +1597,13 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
 - **`sessions?unit=` or `?keys=k1,…`** (exactly one; at most 80 distinct keys): `{claude, opencode, missing}`. A key
   read alone keeps the attribution its unit gives it. `missing` lists keys (or the unit) the archive lacks; a parked
   warm fork has no row and is not missing.
+- **`trimmed`** (no parameters): `{trimmed: {core: count}}`, how many of each program core's archived sessions
+  History's trim removed from the live stores (`sessions.pruned_at` set; both backends, any age; a restored session
+  no longer counts). The live Programs list reads it at most once a minute on its list cycle (`loadTrimmed`, never in
+  📦 History; a 404 is asked again after five minutes) and shows `N sessions (M trimmed into 📦 History)` on the
+  program row's meta line, desktop and phone. A host tombstone still listed live carries `trimmed: true` on its
+  `/api/claude/sessions` row: its line reads `host · trimmed into 📦 History`, and it is never sleeping and never
+  offers Send-reconnects (the host refuses an archived record).
 - **`glance?key=`**: `/api/claude/glance`'s shape, `{key, messages, call, lastAt, model, partial: false}`: the newest
   five turns with text (the live glance rule, 1,200 characters each), the last tool of the newest assistant turn that
   made calls (`ok → stored`, `error → error`, `unknown → pending-or-missing`). An unknown key is 404 `missing`.

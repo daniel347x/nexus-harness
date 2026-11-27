@@ -34,7 +34,7 @@ const native=row('claude:cc-'+U(9),{source:'native',uuid:U(9),role:'history',tit
 const PAGE2=page([unit('session:claude:cc-'+U(9),1)],[native],[]);
 
 function fixture({sidebarOnly=false}={}) {
-  const nodes=new Map(),live=[],history=[];
+  const nodes=new Map(),live=[],history=[],trimmed=[];
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -53,6 +53,8 @@ function fixture({sidebarOnly=false}={}) {
   const answers={history:null,glance:null};
   const context={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{
+      // The live list cadence's one History read (loadTrimmed): its own lane, apart from the archive's rows.
+      if(url==='/api/history/trimmed'){trimmed.push(url);return new Response(JSON.stringify({schemaVersion:1,backend:'history',status:'complete',trimmed:{HISTRY:2}}));}
       if(url.startsWith('/api/history/')){history.push(url);const d=url.startsWith('/api/history/glance')?answers.glance(url):answers.history(url);return new Response(JSON.stringify(d));}
       live.push(url);
       if(url.startsWith('/api/claude/sessions'))return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'complete',hasMore:false,sessions:[{sessionRef:'live-row',uuid:U(50),executionId:'cc-'+U(50),generation:1,source:'host',role:'manager',title:'Live Manager',cwd:'/r',state:'ready',lifecycle:'live',capabilities:{},scopes:[{label:'main',scopeRef:'main'}]}]}));
@@ -62,7 +64,7 @@ function fixture({sidebarOnly=false}={}) {
     }};
   vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,el,live,history,answers,flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,el,live,history,trimmed,answers,flush:()=>new Promise(r=>setImmediate(r))};
 }
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const keysOf=api=>[...api.state.inventory,...api.state.oc.rows].map(r=>r.archived?.key || r.sessionRef).sort();
@@ -70,7 +72,8 @@ const keysOf=api=>[...api.state.inventory,...api.state.oc.rows].map(r=>r.archive
 test('📦 History: nothing before it is picked; picking it stops every live read and draws whole units through the existing builders',async()=>{
   const f=fixture();f.answers.history=url=>url.includes('before=')?PAGE2:PAGE1;
   await f.api.list();await f.api.ocList();await f.flush();
-  assert.equal(f.history.length,0,'no /api/history/* request before History is picked');
+  assert.equal(f.history.length,0,'no History rows request before History is picked');
+  assert.deepEqual(f.trimmed,['/api/history/trimmed'],'the live list reads only History\'s trimmed counts, once');
   assert.equal(f.api.setView(),'week','a new page starts on Last 7 days');
   await f.api.setView('history');await f.flush();
   assert.equal(f.api.setView(),'history');assert.equal(f.el('sessions-view').value,'history');
@@ -89,10 +92,13 @@ test('📦 History: nothing before it is picked; picking it stops every live rea
   assert.match(f.el('sessions-freshness').textContent,/📦 History · 3 of 4 units/);
   const ocStatus=find(f.el('sessions-list'),'meta-status').map(n=>n.textContent).join(' ');
   assert.doesNotMatch(ocStatus,/activity unknown/,'an archived row carries no live-evidence wording');
+  assert.equal(program.trimmed,0,'📦 History shows the archived sessions themselves, never the live list\'s trimmed count');
+  assert.doesNotMatch(ocStatus,/trimmed into/);
   const liveAt=f.live.length;
   for(let i=0;i<4;i++){await f.api.poll();await f.flush();}
   await f.api.list();await f.api.ocList();f.api.detailFlush();await f.flush();
   assert.deepEqual(f.live.slice(liveAt),[],'no inventory, live poll, OpenCode list or activity, glance, turns or telemetry read in History');
+  assert.deepEqual(f.trimmed,['/api/history/trimmed'],'no trimmed-count read while History is the source');
 });
 
 test('📦 History: the existing Show more foot loads the next page when the loaded units run out, each unit exactly once',async()=>{

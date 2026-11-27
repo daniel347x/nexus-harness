@@ -988,6 +988,8 @@ class ClaudeFacade:
         last_context = self._row_context(record)
         if last_context:
             summary['lastContext'] = last_context  # the Manager gauges' figure (display only)
+        if record.get('archived'):
+            summary['trimmed'] = True  # a host tombstone: History's trim forgot it; its conversation is in 📦 History
         if record.get('role') == 'Manager' and self._ended(record):
             summary['successor'] = successor
             blocked = self._reconnect_blockers(record)
@@ -1300,7 +1302,7 @@ class ClaudeFacade:
                     'lifecycle': record.get('lifecycle', self._lifecycle(record)),
                     'historySeam': {'policy': 'independent-provenance',
                         'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-                for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account'):
+                for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed'):
                     if key in record:
                         row[key] = record[key]
                 if 'successor' in record:
@@ -1617,8 +1619,9 @@ class ClaudeFacade:
 
         Nothing is lost (resume restores the conversation exactly), so the pane shows
         `sleeping (reconnects on Send)` instead of `ended`. Only the host's durable
-        `collected` close reason distinguishes it from a crash or a manual close."""
-        return (cls._ended(record) and record.get('role') == 'Manager'
+        `collected` close reason distinguishes it from a crash or a manual close. A tombstone
+        (`archived`: History's trim forgot it) never sleeps: its live conversation is gone."""
+        return (cls._ended(record) and record.get('role') == 'Manager' and not record.get('archived')
                 and record.get('state') != 'ownership_unknown'
                 and (record.get('close_reason') or record.get('state')) == 'collected')
 
@@ -1626,7 +1629,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._reconnect_blockers,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The pane offers reconnect exactly when the host that answered would accept it: the host's own reconnect_blockers under that host's stamped policy, plain-words reasons with the way out.,
+    #   comment=The pane offers reconnect exactly when the host that answered would accept it: a tombstone (trimmed into 📦 History) first, as the host's refuse_archived refuses it, then the host's own reconnect_blockers under that host's stamped policy; plain-words reasons with the way out.,
     # ]
     @classmethod
     def _reconnect_blockers(cls, record):
@@ -1636,6 +1639,10 @@ class ClaudeFacade:
         record by the host that produced it, so the pane never offers what that host refuses."""
         if record.get('role') != 'Manager' or not cls._ended(record):
             return ['only an ended registered Manager conversation is reconnected by Send.']
+        if record.get('archived'):
+            # The host's reconnect refuses a tombstone (refuse_archived); never offer it.
+            return ['it was trimmed into 📦 History, where its conversation is kept; start a fresh '
+                    'conversation with ＋ New Manager.']
         if isinstance(record.get('reconnectBlockers'), list):
             return list(record['reconnectBlockers'])  # an inventory summary carries the full record's verdict
         execution, uuid_value = record.get('execution_id'), record.get('native_uuid')
@@ -1837,6 +1844,8 @@ class ClaudeFacade:
         successor = self._successor_for(state)
         replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
                        'No live Manager in this workspace is ready yet; the list refreshes automatically.')
+        if state.get('archived'):
+            return 'This Manager was trimmed into 📦 History; Send cannot reconnect it. ' + replacement
         if self._sleeping(state):
             return 'This Manager is sleeping (reconnects on Send). ' + replacement
         return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'

@@ -17,8 +17,8 @@ const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'
 // The one best-effort waiting tooltip (31fd96d): a known-idle OpenCode ancestor is flagged from busy or waiting
 // work in its launch descendants, never presented as an explicit join.
 const OC_WAITING_TIP='Waiting (best effort): Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[];let selection=null,clock=null,familyPending=false;
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,trimmed,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[],trimmedRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -50,6 +50,10 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     // Cards are another local-only lane. These legacy viewer tests emulate an older pane; the actual-markup
     // program-cards fixtures exercise the supported API, text and action requests independently.
     if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
+    // History's trimmed counts (loadTrimmed) are their own lane on the list cadence: an older pane server answers 404
+    // unless a test answers with its {core: count} map.
+    if(url==='/api/history/trimmed'){trimmedRequests.push(url);const d=await trimmed?.(url);if(d instanceof Response)return d;
+      return d===undefined?new Response(JSON.stringify({error:'older fixture server'}),{status:404}):new Response(JSON.stringify({schemaVersion:1,backend:'history',status:'complete',trimmed:d}));}
     // The Running strip's progress sub-route: an older pane server answers 404, which the page reads as "not yet".
     if(url.startsWith('/api/program-cards/progress')){progressRequests.push([url,opts]);const d=await progress?.(url,opts);if(d instanceof Response)return d;
       return d===undefined?new Response(JSON.stringify({error:'older fixture server'}),{status:404}):new Response(JSON.stringify(d));}
@@ -75,7 +79,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   // without also erasing the already-browsing fold bookkeeping these legacy cases start from.
   if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;if(!ocCold)api.state.oc.status='complete';
     el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
-  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,trimmedRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('U21 Show does not reopen or land on a different host row at the same sequence',async()=>{
   const rows=Array.from({length:100},(_,i)=>({...event(i),rowId:'uuid'+i,seq:i}));
@@ -1450,6 +1454,30 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   assert.match(leadNode.textContent,/Lead seat:\[ap:VRF26N\].*Helper:\[ap:WB93JF\]/s);
   assert.match(f.el('sessions-list').children.find(g=>g.dataset.group==='folder:quick-worker').textContent,/Quick worker:Throwaway/);
   assert.equal(sidebarItems(f).length,4); // Manager, Conductor, lead, the lone quick worker: each Claude row once
+});
+test('a program row says how many of its sessions were trimmed into 📦 History, from History\'s count, on desktop and phone',async()=>{
+  for(const sidebarOnly of [false,true]) {
+    const c=cond(1,'TRIM01',1),lead=seat(2,{program:'TRIM01',kind:'seat',quick:true,conductorN:1,conductorId:cc(1)}),kept=cond(3,'KEPT01',1);
+    let counts={TRIM01:3,GONE01:7,bad:2,KEPT01:0};
+    const f=fixture(sessionsOf(c,lead,kept),{sidebarOnly,trimmed:()=>counts});f.setNow(1000000);
+    await f.api.list();await f.flush();
+    const status=core=>find(f.el('sessions-list'),'program-head').map(h=>find(find(h,'program-meta')[0],'meta-status')[0]).find(n=>n.textContent.startsWith('[ap:'+core+']'));
+    assert.equal(status('TRIM01').textContent,'[ap:TRIM01] · from Manager-Session-184 · 2 sessions (3 trimmed into 📦 History)',sidebarOnly?'phone':'desktop');
+    assert.match(status('TRIM01').title,/^3 of this program’s conversations were trimmed from the live stores/);
+    assert.equal(status('KEPT01').textContent,'[ap:KEPT01] · from Manager-Session-184 · 1 session','no count, no parenthetical');
+    assert.equal(status('KEPT01').title,undefined);
+    assert.deepEqual(f.trimmedRequests,['/api/history/trimmed'],'one History read beside the list cycle');
+    assert.ok(f.requests.every(([url])=>url.startsWith('/api/claude/')),'never inside the live inventory reads');
+    counts={TRIM01:4};f.setNow(1030000);await f.api.list();await f.flush();
+    assert.equal(f.trimmedRequests.length,1,'at most once a minute');
+    f.setNow(1061000);await f.api.list();await f.flush();
+    assert.equal(f.trimmedRequests.length,2);assert.match(status('TRIM01').textContent,/ · 2 sessions \(4 trimmed into 📦 History\)$/);
+  }
+  // An older pane server without the route (404): no parenthetical, asked again only after five minutes.
+  const g=fixture(sessionsOf(cond(1,'TRIM01',1)));g.setNow(1000000);await g.api.list();await g.flush();
+  assert.doesNotMatch(g.el('sessions-list').textContent,/trimmed into/);
+  g.setNow(1120000);await g.api.list();await g.flush();assert.equal(g.trimmedRequests.length,1);
+  g.setNow(1301000);await g.api.list();await g.flush();assert.equal(g.trimmedRequests.length,2);
 });
 test('expanders: a program closes once it has ended, a click persists the choice, selecting a session opens its ancestors',async()=>{
   const c=cond(1,'AAAAAA',1),s=seat(2,{program:'AAAAAA',kind:'seat',quick:true,conductorN:1,title:'[ap:AAAAAA]-001 ▸ ⚡ quick worker · job'});

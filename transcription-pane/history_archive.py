@@ -62,7 +62,8 @@ CORE = re.compile(r'[A-Z0-9]{6}\Z')
 NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
 TOOL_STATUS = {'ok': 'stored', 'error': 'error', 'unknown': 'pending-or-missing'}
 ROUTES = {'/api/history/programs': ('before', 'limit'), '/api/history/sessions': ('unit', 'keys'),
-          '/api/history/glance': ('key',), '/api/history/events': ('key', 'fileEpoch', 'fromSeq', 'cursor')}
+          '/api/history/glance': ('key',), '/api/history/events': ('key', 'fileEpoch', 'fromSeq', 'cursor'),
+          '/api/history/trimmed': ()}
 UNIT_COLUMNS = 'unit_key, kind, program_core, first_at, last_at, sessions, cost_usd, sealed_at'
 SESSION_COLUMNS = ('key, unit_key, backend, id, native_uuid, parent_key, kind, title, chosen_name, cwd, created_at, '
                    'last_at, models_json, turn_facts_json, telemetry_json, source_json, body_sha256, archived_at, pruned_at')
@@ -561,6 +562,8 @@ class HistoryArchive:
             before = args.get('before')
             limit = _integer(args['limit'], 'limit', 1, MAX_UNITS) if 'limit' in args else PAGE_UNITS
             return self.programs(_decode_before(before) if before is not None else None, limit)
+        if path == '/api/history/trimmed':
+            return self.trimmed()
         if path == '/api/history/sessions':
             if ('unit' in args) == ('keys' in args):
                 raise _bad('sessions takes exactly one of unit or keys')
@@ -675,7 +678,7 @@ class HistoryArchive:
             raise ReaderError(503, 'unavailable', 'this archived conversation has no stored body')
         return member, body['codec'], body['body']
 
-    # ---- the four routes
+    # ---- the routes
 
     # @beacon[
     #   id=opc-history@HistoryArchive.programs,
@@ -729,6 +732,21 @@ class HistoryArchive:
         return _answer('complete', units=units, claude=claude, opencode=opencode, hasMore=more,
                        nextBefore=_encode_before(*last) if more else None,
                        total={'units': counts[0], 'sessions': counts[1]}, archive={'lastSweepAt': _seconds(sweep_ms)})
+
+    # @beacon[
+    #   id=opc-history@HistoryArchive.trimmed,
+    #   slice_labels=opc-history,opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/history/trimmed: trimmed = {program core: count} of archived sessions whose live copy History's trim deleted (sessions.pruned_at set; both backends, any age; a restored session clears it), read from the program_core index; the Programs pane's '(N trimmed into 📦 History)' on each program row. No parameters, no body.,
+    # ]
+    def trimmed(self) -> dict:
+        """How many of each program's conversations were trimmed from the live stores into History."""
+        with self._read() as db:
+            if db is None:
+                return _answer('empty', trimmed={})
+            counts = db.execute('SELECT program_core, COUNT(*) FROM sessions WHERE pruned_at IS NOT NULL '
+                                'AND program_core IS NOT NULL GROUP BY program_core').fetchall()
+        return _answer('complete', trimmed={core: n for core, n in counts if CORE.fullmatch(str(core))})
 
     # @beacon[
     #   id=opc-history@HistoryArchive.sessions,

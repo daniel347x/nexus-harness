@@ -243,6 +243,32 @@ class ReconnectFacadeTests(unittest.TestCase):
         self.assertEqual(self.host.launches, 1)
         self.assertEqual(after['generation'], 2)
 
+    def test_a_trimmed_tombstone_reads_trimmed_and_ended_and_never_offers_reconnect(self):
+        """History's trim (the host's forget) leaves a collected Manager as an `archived` tombstone: its row carries
+        trimmed, is ended rather than sleeping, and its reconnect refuses here before the host is asked."""
+        gone = collected_record(UNKNOWN, label='Manager-Session-180')
+        gone['archived'] = {'at': 4_000_000, 'key': 'claude:' + execution(UNKNOWN), 'by': 'forget'}
+        self.host.records[execution(UNKNOWN)] = gone
+        self.host.stores[execution(UNKNOWN)] = {'events': [], 'raw': {}}  # forget deleted its rows: an empty page
+        rows = {r['executionId']: r for r in self.facade.sessions()['sessions']}
+        row = rows[execution(UNKNOWN)]
+        self.assertEqual((row['trimmed'], row['lifecycle'], row['capabilities']['reconnect']), (True, 'ended', False))
+        self.assertIn('trimmed into 📦 History', row['reconnectBlocked'])
+        self.assertNotIn('trimmed', rows[execution(SLEEP)], 'an ordinary collected Manager is unchanged')
+        self.assertEqual(rows[execution(SLEEP)]['lifecycle'], 'sleeping')
+        target = self._target(row)
+        self.assertEqual(self.facade.validate_target(target)['lifecycle'], 'ended')
+        with self.assertRaises(ReaderError) as caught:
+            self.facade.reconnect(target, execution(UNKNOWN), 1)
+        self.assertEqual(caught.exception.status, 'refused')
+        self.assertIn('trimmed into 📦 History', str(caught.exception))
+        with self.assertRaises(ReaderError) as caught:
+            self.facade.manager_operation('send', target, execution(UNKNOWN), 1,
+                                          messageUuid=str(uuidlib.uuid4()), original='wake', submitted='wake')
+        self.assertIn('This Manager was trimmed into 📦 History; Send cannot reconnect it.', str(caught.exception))
+        self.assertEqual([m for m, _ in self.host.calls if m == 'reconnect'], [], 'the host was never asked')
+        self.assertEqual(self.host.mutations(), [])
+
 
 class ReconnectWireTests(unittest.TestCase):
     """The exact HTTP contract the pane reads: identity-only POST, JSON-only, no launch args."""

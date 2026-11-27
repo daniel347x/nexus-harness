@@ -94,7 +94,7 @@
     // history read: every desktop list read starts it, and it must not disturb the real read counts.
     const familyRead=([u])=>/[?&]role=Manager\b/.test(String(u)) || String(u).startsWith('/api/opencode/programs');
     const markRead=u=>['/api/pins','/api/showcase','/api/bookmarks','/api/session-notes'].includes(u)||String(u).startsWith('/api/marks/round-reads');
-    const otherReads=()=>w.fixture.requests.filter(([u])=>!markRead(u)&&u!=='/api/program-cards'&&!familyRead([u]));
+    const otherReads=()=>w.fixture.requests.filter(([u])=>!markRead(u)&&u!=='/api/program-cards'&&u!=='/api/history/trimmed'&&!familyRead([u])); // History's trimmed counts: their own lane (loadTrimmed)
     check('production initializes without errors',w.fixture.errors.length===0);
     // A fresh Programs load starts with its home sections collapsed (3dabcd2), and a section first drawn later is
     // seeded collapsed too: the fixture opens the sections it reads, as a reader does, leaving that default in place.

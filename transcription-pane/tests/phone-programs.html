@@ -643,7 +643,7 @@
     check('back on the phone it is the folded line again',onScreen(pinFold)&&!onScreen(pinBox)&&$('sessions-scroll').clientHeight===listFolded);
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins','/api/showcase','/api/bookmarks','/api/session-notes','/api/program-cards']);
+    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins','/api/showcase','/api/bookmarks','/api/session-notes','/api/program-cards','/api/history/trimmed']);
     check('shared bookmark, session note and card reads join only read-only GETs — no events, context, mailbox, send, rename, control, target or focus work',
       fx.requests.some(([url])=>url==='/api/bookmarks')&&fx.requests.some(([url])=>url==='/api/session-notes')&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&

@@ -114,7 +114,7 @@
     const select=$('sessions-view');
     check('desktop: the view selector has its fourth entry, 📦 History, and a new page starts on Last 7 days',
       [...select.options].map(o=>o.value+':'+o.textContent).join('|')==='week:Last 7 days|month:30 days|all:Everything live|history:📦 History'&&select.value==='week'&&api.setView()==='week');
-    check('desktop: nothing reads the archive before History is picked',!reqs().some(u=>u.startsWith('/api/history/')));
+    check('desktop: nothing reads the archive\'s rows before History is picked (the live list\'s one History read is its trimmed count)',!reqs().some(u=>u.startsWith('/api/history/') && !u.startsWith('/api/history/trimmed')));
     await api.ocList(); // The optional marker claims only identities actually loaded before entering History.
     await until(()=>api.state.starsAvailable===true,'live stars loaded');
     const staleStar=api.starButton('program:HISTRY',true),stalePin=dd.querySelector('.session-showcase');

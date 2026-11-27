@@ -267,6 +267,29 @@ class Lifecycle(Pane):
         os.remove(self.path)
         self.assertEqual(self.ok('/api/history/programs')['status'], 'empty', 'a removed archive is empty again')
 
+    def test_trimmed_counts_each_program_core_s_trimmed_sessions_across_both_backends(self):
+        self.assertEqual(self.ok('/api/history/trimmed'),
+                         {'schemaVersion': 1, 'backend': 'history', 'status': 'empty', 'trimmed': {}}, 'no archive yet')
+        archive = self.build()
+        self.assertEqual(self.ok('/api/history/trimmed')['trimmed'], {}, 'nothing trimmed yet')
+        # This program: a Claude seat and an OpenCode helper trimmed, its other members kept; a second program
+        # with one of its two sessions trimmed; a trimmed freestanding Manager (no program core) counts nowhere.
+        archive.execute('UPDATE sessions SET pruned_at = ? WHERE key IN (?, ?, ?)',
+                        (T0 + 950_000, 'claude:cc-' + LEAD, 'opencode:' + HELPER, 'claude:cc-' + MANAGER))
+        archive.add('claude:cc-' + uid(9), program_core='OTHER1', turns=chat(start=T0 + 600_000), pruned_at=T0 + 960_000)
+        archive.add('claude:cc-' + uid(10), program_core='OTHER1', turns=chat(start=T0 + 610_000))
+        data = self.ok('/api/history/trimmed')
+        self.assertEqual(list(data), ['schemaVersion', 'backend', 'status', 'trimmed'])
+        self.assertEqual((data['status'], data['trimmed']), ('complete', {CORE: 2, 'OTHER1': 1}))
+        # A restored session clears pruned_at (oc_history._mark_restored) and leaves the count.
+        archive.execute('UPDATE sessions SET pruned_at = NULL WHERE key = ?', ('opencode:' + HELPER,))
+        archive.close()
+        self.assertEqual(self.ok('/api/history/trimmed')['trimmed'], {CORE: 1, 'OTHER1': 1})
+        status, data = self.get('/api/history/trimmed?core=' + CORE)
+        self.assertEqual((status, data['status']), (400, 'bad-request'), 'the route takes no parameters')
+        status, _ = self.get('/api/history/trimmed', method='POST')
+        self.assertEqual(status, 405)
+
     def test_unreadable_or_tableless_archive_is_unavailable_and_live_routes_are_untouched(self):
         self.path.parent.mkdir(parents=True)
         self.path.write_bytes(b'not a database, just bytes' * 100)

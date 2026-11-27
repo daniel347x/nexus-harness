@@ -280,10 +280,13 @@
     function ended(row) { return !isOpenCode(row) && (row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped','collected'].includes(state.liveState?.state) && row===state.session); }
     // A collected conversation sleeps, not ended: nothing is lost and the next Send
     // reconnects it. Proved-ended registered Managers keep the same reconnect Send path.
-    function sleeping(row) { return !isOpenCode(row) && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
-    function reconnectable(row) { return !isOpenCode(row) && row?.source==='host' && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
+    // A trimmed one (a host tombstone, row.trimmed: History's trim forgot it) neither sleeps nor reconnects: its
+    // conversation is in 📦 History only.
+    function sleeping(row) { return !isOpenCode(row) && row?.trimmed!==true && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
+    function reconnectable(row) { return !isOpenCode(row) && row?.source==='host' && row.trimmed!==true && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
     function successor(row) { return isOpenCode(row) ? null : row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
     function endedText(row) { const live=successor(row);const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':' No live Manager in this workspace is ready yet; the list refreshes automatically.';
+      if(row?.trimmed===true)return 'This Manager was trimmed into 📦 History; Send cannot reconnect it.'+replacement;
       if(row?.capabilities?.reconnect!==true && typeof row?.reconnectBlocked==='string' && row.reconnectBlocked)
         return 'This Manager has ended and Send cannot reconnect it: '+row.reconnectBlocked+replacement;
       return sleeping(row) ? 'This Manager is sleeping (reconnects on Send).'+replacement : 'This Manager has ended.'+replacement+' Send to it reconnects the conversation.'; }
@@ -456,10 +459,12 @@
       return 'Session '+String(row?.uuid || 'unknown').slice(0,8);
     }
     // The row's second line (line 1 carries the role word). Inside a program the program row
-    // already names its Manager Session.
+    // already names its Manager Session. A trimmed host row (row.trimmed) says so instead of ended: its live
+    // conversation is gone (the page opens empty) and it is kept in 📦 History.
     function sessionStatus(row,inProgram=false) {
       if(isOpenCode(row))return 'opencode · '+(row.busy===true?'busy':row.busy===false?'idle':'activity unknown')+' · view only';
-      return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
+      return (row.source==='host' && row.trimmed===true ? 'host · trimmed into 📦 History' :
+        `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`)+
         (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'')+
         (hostActivityFailure(row)?' · activity unknown ('+hostActivityFailure(row)+')':'');
     }
@@ -1941,6 +1946,28 @@
       if(current()){state.familyRead={key,at:Date.now()};if(!state.topManager)state.topManager=selectedManager();}
       if(state.familyLoad===load)state.familyLoad=null;
     }
+    // @beacon[
+    //   id=opc-pane@loadTrimmed,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=On the live list cycle (at most once a minute; a server without the route, 404, again in five minutes) reads GET /api/history/trimmed, History's {program core: count} of conversations its trim removed from the live stores, into state.trimmed for lineageTree's p.trimmed: the program row's '(N trimmed into 📦 History)'. Never in 📦 History; a failure keeps the last counts.,
+    // ]
+    async function loadTrimmed() {
+      const t=state.trimmed ??= {byCore:new Map(),busy:false,at:0,available:null},now=Date.now();
+      if(state.archive || t.busy || now-t.at<(t.available===false?300000:60000))return;
+      t.busy=true;t.at=now;const source=state.sourceGeneration;
+      try {
+        const data=await json('/api/history/trimmed',{},Infinity);
+        if(data?.schemaVersion!==1 || data.backend!=='history' || !['complete','empty'].includes(data.status) ||
+          !data.trimmed || typeof data.trimmed!=='object' || Array.isArray(data.trimmed))throw Error('invalid trimmed schema');
+        t.available=true;
+        if(state.archive || source!==state.sourceGeneration)return;
+        const byCore=new Map(Object.entries(data.trimmed).filter(([core,n])=>/^[A-Z0-9]{6}$/.test(core) && Number.isSafeInteger(n) && n>0));
+        const changed=byCore.size!==t.byCore.size || [...byCore].some(([core,n])=>t.byCore.get(core)!==n);
+        t.byCore=byCore;if(changed)inventory();
+      } catch(e) {if(e.code===404)t.available=false;/* keep the last counts */}
+      finally {t.busy=false;}
+    }
     function programStarred(entry) { return !state.archive && entry.key.startsWith('p:') && Object.hasOwn(state.stars,'program:'+entry.core); }
     // @beacon[
     //   id=opc-pane@placeOf,
@@ -2312,7 +2339,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
@@ -2368,6 +2395,7 @@
         p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
         p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
+        p.trimmed=state.archive?0:state.trimmed?.byCore.get(p.core) || 0; // History's count (loadTrimmed); never in 📦 History
         p.facts=programFacts(p.members,now,listWindowDays);
       }
       // Ancestors are the expanders above a node: its program row, then its tree parents (a forest node: parents only).
@@ -4499,7 +4527,10 @@
         // The meta line, then the program's first and latest turn as on a session row: the hover's own
         // facts (no read), so it fills in on the refresh that completes them and is absent while neither is known.
         const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.activityAt,facts.why);
-        meta.append(element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status'));
+        const trimmed=p.trimmed?' ('+p.trimmed+' trimmed into 📦 History)':'';
+        const status=element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s')+trimmed,p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status');
+        if(trimmed)status.title=p.trimmed+' of this program’s conversations were trimmed from the live stores; each is kept in 📦 History (Show → 📦 History). A trimmed session still listed here says so on its own row.';
+        meta.append(status);
         const liveMark=alsoLive('program:'+p.core);if(liveMark)meta.append(liveMark);
         const times=rowTimes(facts.firstAt,facts.activityAt,hover,'The earliest first turn and the latest activity across its listed sessions, Eastern time\n'+basis);
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
@@ -4819,12 +4850,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A walk that completes records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement and History's trimmed counts (loadTrimmed) (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A walk that completes records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadProgramCards();void loadManagerFamily();const selectedView=setView();
+      void loadProgramCards();void loadManagerFamily();void loadTrimmed();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
