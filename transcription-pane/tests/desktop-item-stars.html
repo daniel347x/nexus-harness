@@ -149,8 +149,10 @@
     check('tool bar ☆ sits beside the Inspect bar in one line, never inside it',
       line1.classList.contains('tool-line')&&line1.parentNode===a1&&line1.firstElementChild===bar1&&t1&&!t1.hidden&&!bar1.contains(t1)&&t1.tagName==='BUTTON');
     const t2=a2.querySelector('.tool-star'),bar2=a2.querySelector('.tool-bar');
-    check('a call whose input is not final has no ☆ and its bar keeps the whole line',
-      t2&&t2.hidden&&Math.abs(bar2.getBoundingClientRect().right-bar2.parentNode.getBoundingClientRect().right)<=1);
+    check('a call whose input is not final has no ☆, its slot stays reserved, and its bar ends at the rail',
+      t2&&t2.hidden&&bar2.parentNode.querySelector(':scope > .opc-rail > .tool-star')===t2&&
+      bar2.getBoundingClientRect().right<=t2.parentNode.getBoundingClientRect().left+1&&
+      Math.abs(t2.parentNode.getBoundingClientRect().right-bar2.parentNode.getBoundingClientRect().right)<=1);
     check('message ☆ and tool ☆ stand in one column at the right',Math.abs(s1.getBoundingClientRect().right-t1.getBoundingClientRect().right)<=2);
     const tm1=line1.querySelector(':scope > .opc-rail > .tool-more');
     check('each ⋯ follows its ☆, last in its label or line, 24 px wide, message ⋯ and tool ⋯ in one column at the right edge '+

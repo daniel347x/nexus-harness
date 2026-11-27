@@ -825,8 +825,12 @@ test('U25 P5.12i call rails have six slots and never a round dot', async () => {
     assert.ok(rail); assert.equal(rail.children.length, 6);
     assert.ok(rail.children.every(node => node.classList.contains('opc-rail-slot')));
     for (const [index, field, className] of [[0, 'reply', 'tool-reply'], [4, 'starNode', 'tool-star'], [5, 'more', 'tool-more']]) {
-      assert.equal(rail.children[index], call[field], slots[index] + ' holds its own applicable call control');
-      assert.ok(rail.children[index].classList.contains(className));
+      if (field === 'reply' && !call.reply) {
+        assert.ok(rail.children[index].classList.contains('opc-rail-empty'));
+      } else {
+        assert.equal(rail.children[index], call[field], slots[index] + ' holds its own applicable call control');
+        assert.ok(rail.children[index].classList.contains(className));
+      }
     }
     assert.ok(rail.children[3].classList.contains('tool-note-add') ||
       rail.children[3].classList.contains('opc-rail-empty'), 'the note keeps its declared slot even when inapplicable');
