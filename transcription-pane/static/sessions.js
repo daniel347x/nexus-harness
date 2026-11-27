@@ -98,6 +98,7 @@
       listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, held:storedHeld(), callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
+      readsRev:0, starsRev:0, cueRev:0,
       resync:null, resyncBusy:false, resyncWarn:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starRevision:0, starWrites:0, starChain:Promise.resolve(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, observationError:null,
@@ -5569,7 +5570,7 @@
     // The rows' and rounds' seen-ness (seen-latest.js): one tracker for the conversation viewport; nothing becomes seen
     // while the conversation is not on the screen (💬 hidden, the frame hidden, a hidden page). A final reply is turn-final.
     function seen() {
-      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>ribbon(),isFinal:node=>node.classList.contains('turn-final')}) ||
+      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>{state.cueRev=(state.cueRev||0)+1;ribbon()},isFinal:node=>node.classList.contains('turn-final')}) ||
         {enabled:false,track:()=>false,quiet(){},below:()=>0,rounds:()=>NO_ROUNDS});
     }
     // The rounds' read state (marks.js round-reads) for this conversation: only a Manager conversation's main path
@@ -5642,27 +5643,54 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Repaints the one rounds list and reconciles roundsHost; the pill opens the pop-up or places the first unread else readingPlace in the docked pane.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's geometry and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on that or a ☆, the open list on its rounds' version, membership, stars, opened round, staleness or the outline settling — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
     // ]
+    // Two argument lists equal element for element: the rule every stage key above compares by.
+    function samePass(a,b) { return Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((value,i)=>value===b[i]); }
     function latestBadge() {
-      const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
-      state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
-      // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
-      state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
-      paintReads();
-      // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
-      // Only once its outline has settled: until then the pill counts the loaded window alone.
-      const key=state.pillReads && !archived(state.session) && outlineSettled()?conversationKey():null,pill=key?{key,total:rounds.total}:null;
-      if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
+      const keys=state.passKeys || (state.passKeys={});
+      // The geometry every stage shares: the viewport's scroll and size, and whether the view is on the screen at all.
+      const v=$('history-viewport');
+      const visible=!doc.hidden && !!v?.getClientRects?.().length && !(view?.frameElement && !view.frameElement.getClientRects().length);
+      const geo=[v?.scrollTop,v?.clientHeight,v?.clientWidth,visible];
+      let ledgerRan=false,listRan=false;
+      // The ledger: the window, outline, epoch, end, task ids, read/cue revisions and geometry historyRounds() itself reads.
+      const ledgerKey=[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,state.outlines?.get(roundsKey())?.view,
+        state.liveState?.background_tasks,outlineSettled(),state.readsRev,state.cueRev,...geo];
+      if(!samePass(ledgerKey,keys.ledger)) {
+        keys.ledger=ledgerKey;
+        const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
+        state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
+        // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
+        state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
+        // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
+        // Only once its outline has settled: until then the pill counts the loaded window alone.
+        const key=state.pillReads && !archived(state.session) && outlineSettled()?conversationKey():null,pill=key?{key,total:rounds.total}:null;
+        if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
+        ledgerRan=true;
+      }
+      // A ☆ set or removed anywhere moves the rows' dots and the open list without recounting the rounds.
+      const starsMoved=state.starsRev!==keys.stars;
+      if(ledgerRan || starsMoved) { keys.stars=state.starsRev; paintReads(); }
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
-      badge.hidden=!state.session || !state.order.length;
-      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'Rounds');
+      const hidden=!state.session || !state.order.length;
+      if(ledgerRan || hidden!==keys.hidden) {
+        keys.hidden=hidden;
+        badge.hidden=hidden;
+        if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:state.rounds,'Rounds');
+      }
       // The yellow notes badge: the conversation's noted entries by place, over the same window and outline as the rounds.
-      const notes=$('history-notes-badge');
-      if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
-        {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
-      if(state.roundsShown)paintRoundsPanel();
-      roundsHost();
+      if(ledgerRan || starsMoved) {
+        const notes=$('history-notes-badge');
+        if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
+          {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
+      }
+      // The open list is rewritten only when something it shows moved: its rounds' version, membership, stars, the round last
+      // opened, a stale or blocked banner, the outline settling, the conversation itself.
+      const listKey=[state.rounds?.version,state.roundsShown,state.roundsStarred,state.starsRev,state.roundsOpened?.key,state.roundsOpened?.id,
+        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineSettled(),state.session];
+      if(state.roundsShown && !samePass(listKey,keys.list)) { keys.list=listKey; paintRoundsPanel(); listRan=true; }
+      roundsHost(listRan);
     }
     // @beacon[
     //   id=opc-pane@roundsHost,
@@ -5670,7 +5698,7 @@
     //   kind=ast,
     //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor and starts the existing outline when a new conversation's first rows arrive (History and non-Managers included); aims by the pop-up rule as outline/read state arrive until touched. Same-conversation resets and jumps keep nodes and scroll. Uses the existing changed bridge and rounds updates; no phone host or second feeder.,
     // ]
-    function roundsHost() {
+    function roundsHost(aim=true) {
       const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
       const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
       const key=state.session?roundsKey():null,changed=on!==!!state.roundsDocked,switched=on && key!==state.roundsHostKey;
@@ -5683,7 +5711,7 @@
         }
         // A newly selected conversation's read state can arrive after its outline. The existing repaint opportunity
         // completes the opening's aim too; after a touch or jump aimRounds is inert, so neither scroll follows the other.
-        if(on)aimRounds();
+        if(on && aim)aimRounds();
         return;
       }
       state.roundsDocked=on;state.roundsHostKey=key;
@@ -7246,9 +7274,9 @@
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open panel and the dots.
-    globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>latestBadge());
+    globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>{state.readsRev=(state.readsRev||0)+1;latestBadge();});
     // A note saved, changed or deleted anywhere (the ★ store's own reads and writes) recounts the notes badge.
-    globalThis.opcItemStars?.subscribe?.(()=>latestBadge());
+    globalThis.opcItemStars?.subscribe?.(()=>{state.starsRev=(state.starsRev||0)+1;latestBadge();});
     // Note lines (item-stars.js noteLine) change rows from a store change alone: Following stays pinned to the last pixel,
     // and otherwise the line being read stays put (the module anchors on the innermost block at the viewport's top).
     globalThis.opcItemStars?.holdReading?.({scroller:()=>$('history-viewport'),following:()=>state.follow && !!state.session,pin:stickToLatest});
