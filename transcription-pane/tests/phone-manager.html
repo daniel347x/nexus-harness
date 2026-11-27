@@ -932,7 +932,10 @@
     el('view-chat').click();await until(()=>!api.state.pollBusy);el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('returning to Chat restores both panes, reuses the sidebar iframe, and makes no Send/control/reconnect',api.state.view==='chat'&&!el('chat-view').hidden&&el('programs').hidden&&
       phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
-    // Running: the actual shared strip and actual desktop inventory, before any changes to the other views.
+    // Keep the new view's read-only session visit separate from the legacy quota/cache scenarios below.
+    async function checkRunningView() {
+    api.showView('chat');await until(()=>!api.state.pollBusy);
+    const rsSelected=api.state.selected,rsDraft=box.value;
     check('Running is lazy before its first tap',!el('running-source').getAttribute('src')&&phoneFixture.runningLoads.length===0&&phoneFixture.tokenReads.length===0);
     const rsNow=phoneFixture.now/1000,rs=(uuid,title,lineage,first,last,busy)=>({...row(uuid,title,first,busy?'live':'ended'),role:lineage.kind==='conductor'?'conductor':'worker',
       displayRole:lineage.kind==='conductor'?'conductor':'quick-worker',sessionRef:'rs-'+uuid,scopes:[{label:'main',scopeRef:'rs-main'}],state:busy?'ready':'exited',
@@ -949,8 +952,8 @@
     const rsBox=el('running-strip'),rsRows=()=>[...rsBox.querySelectorAll('.rs-line')],rsCard=rsBox.querySelector('.rs-card');
     check('Running fills the area below the view bar, preserving the selected Manager and draft, with the original Programs frame unchanged',
       api.state.view==='running'&&el('view-running').getAttribute('aria-pressed')==='true'&&!el('running').hidden&&el('chat-view').hidden&&el('programs').hidden&&
-      w.getComputedStyle(el('composer')).display==='none'&&w.getComputedStyle(el('extras')).display==='none'&&api.state.selected===A.executionId&&
-      box.value==='Maximize keeps this exact draft 雪'&&phoneFixture.runningLoads.join()==='/sessions?embedded=1'&&phoneFixture.programLoads.length===1&&
+      w.getComputedStyle(el('composer')).display==='none'&&w.getComputedStyle(el('extras')).display==='none'&&api.state.selected===rsSelected&&
+      box.value===rsDraft&&phoneFixture.runningLoads.join()==='/sessions?embedded=1'&&phoneFixture.programLoads.length===1&&
       el('running').getBoundingClientRect().height>w.innerHeight-el('top').getBoundingClientRect().bottom-40);
     check('the phone renders the same source keys, finished program and worker, progress and tinted spans with charts',
       rsRows().every(r=>r.querySelector('.rs-gauge')&&r.lastElementChild.className==='rs-span')&&
@@ -980,7 +983,7 @@
     check('the shown phone list follows the same existing progress poll',rsBox.textContent.includes('Phone progress updated'));
     rsRows()[0].click();await runningWait(()=>api.state.view==='chat'&&api.state.viewing&&el('messages').textContent.includes('Running entry conversation'));
     check('an entry tap reads the same chosen session in Chat, without changing the Manager or draft',
-      api.state.viewing.backend==='claude'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪'&&w.getComputedStyle(el('composer')).display!=='none');
+      api.state.viewing.backend==='claude'&&api.state.selected===rsSelected&&box.value===rsDraft&&w.getComputedStyle(el('composer')).display!=='none');
     api.leaveViewer();await until(()=>!api.state.pollBusy);
     await sleep(50);const pausedReads=phoneFixture.runningRequests.length,pausedTokens=phoneFixture.tokenReads.length;
     await phoneFixture.runningHistory.poll();await sleep(1100);
@@ -988,6 +991,7 @@
     el('view-running').click();await runningWait(()=>!el('running-strip').hidden);
     check('Running returns to its mounted list and inventory without reloading either frame',phoneFixture.runningLoads.length===1&&rsRows().length===4&&phoneFixture.programLoads.length===1);
     el('view-chat').click();await until(()=>!api.state.pollBusy);
+    }
     // View: the whole /glimpse.html page in a lazy, unsandboxed same-origin frame; the Manager, its draft and its chat stay.
     const viewBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
     el('view-glimpse').click();
@@ -2096,7 +2100,8 @@
     ra.holdProvider=false;
     overlay.querySelector('.ra-close').click();await sleep(20);
     check('Read Aloud on the phone: ✕ closes the sheet and stops its audio',!d.querySelector('.ra-overlay')&&ra.audios.every(a=>a.paused));
-    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url==='https://openrouter.ai/api/v1/chat/completions'));
+    await checkRunningView();
+    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url.startsWith('/api/tokens')||url==='https://openrouter.ai/api/v1/chat/completions'));
     // ---- iPad Mini (744×1133): the existing growing editor, unchanged — even with a keyboard-height visual viewport under
     // 500 px, because the rule is the LAYOUT viewport's smaller dimension, not the keyboard's height.
     frame.style.width='744px';frame.style.height='1133px';await mount();
@@ -2111,7 +2116,7 @@
       Math.abs(padKeyboard-padGrown)<=1&&d.body.dataset.thumb==='on'&&w.getComputedStyle(el('page')).position==='fixed');
     box.blur();phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));await sleep(20);
     check('the iPad pass kept its inert transports and no uncaught errors',phoneFixture.errors.length===0&&
-      phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url==='https://openrouter.ai/api/v1/chat/completions'));
+      phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url.startsWith('/api/tokens')||url==='https://openrouter.ai/api/v1/chat/completions'));
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));
