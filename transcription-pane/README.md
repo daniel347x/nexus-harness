@@ -2324,6 +2324,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   has been going, or how long it took: `2w 3d`, `3d 7h`, `7h 30m`. It floors both units and always keeps the second unit at
   or above an hour (`2w 0d`, `3d 0h`, `1h 0m`); under an hour, whole minutes (`30m`), under a minute, `<1m`.
   The time is right-aligned in a fixed `9ch` box, wide enough for practical spans such as `88w 6d` and `23h 59m`.
+  Each number and unit share a slight theme-relative tone: weeks a little stronger, days neutral as before, hours between days and the lighter minutes (including `<1m`).
   Unknown endpoints keep that box empty, so names still line up. The gauge column reserves the widest current canvas
   across running and finished entries, including rows without a gauge; the finished section's rows share the running
   rows' left edge. It uses the listed sessions' existing `programFacts`: first activity

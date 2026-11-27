@@ -31,6 +31,7 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
   doc.createElement = tag => new Node(tag, doc);
+  doc.createTextNode = text => { const node = new Node('#text', doc); node.textContent = text; return node; };
   // The strip's markup exactly as index.html carries it (classes and order).
   const root = new Node('body', doc); doc.root = root;
   const box = new Node('section', doc); box.id = 'running-strip'; box.hidden = true; root.append(box);
@@ -155,6 +156,34 @@ test('one shared gauge track reserves the widest running or finished gauge, incl
   f.gauges.slots.get('s:worker-ended').style.width = '50px'; f.strip.tick();
   assert.equal(f.box.style['--rs-gauge-track'], '56px', 'a changed bucket width is picked up by the existing tick');
   assert.equal(fixture({snapshot: SNAP}).box.style['--rs-gauge-track'], '0px', 'no gauges anywhere need no gauge column');
+});
+
+test('each span unit has its own class on running and finished rows, with the same plain text, title and accessible label', () => {
+  const now = 100_000_000, end = now / 1000 - 600;
+  const cases = [
+    [17 * 86400, '2w 3d', [['rs-u-w', '2w'], ['rs-u-d', '3d']]],
+    [3 * 86400 + 7 * 3600, '3d 7h', [['rs-u-d', '3d'], ['rs-u-h', '7h']]],
+    [7 * 3600 + 30 * 60, '7h 30m', [['rs-u-h', '7h'], ['rs-u-m', '30m']]],
+    [3600, '1h 0m', [['rs-u-h', '1h'], ['rs-u-m', '0m']]],
+    [27 * 60, '27m', [['rs-u-m', '27m']]],
+    [30, '<1m', [['rs-u-m', '<1m']]],
+    [null, null, []],
+  ];
+  const running = cases.map(([seconds], i) => program('p:TONE0' + i, 'full', 'Tone ' + i, {firstAt: seconds === null ? null : end - seconds, lastAt: end}));
+  const recent = cases.map(([seconds], i) => finished('p:ENDU0' + i, 'quick', 'Ended tone ' + i, end, {firstAt: seconds === null ? null : end - seconds, lastAt: end}));
+  const f = fixture({snapshot: live(running), recent: live(recent), now, stored: {pane_running_recent_count: '30'}});
+  const rows = [...f.list.children.filter(row => row.className === 'rs-line'), ...f.list.querySelector('.rs-recent-list').children];
+  for (const [i, row] of rows.entries()) {
+    const [, text, units] = cases[i % cases.length], span = row.lastChild;
+    assert.equal(span.className, 'rs-span'); assert.equal(span.textContent, text || '');
+    assert.deepEqual(span.children.filter(n => n.tag === 'span').map(n => [n.className, n.textContent]), units);
+    assert.deepEqual(span.children.filter(n => n.tag === '#text').map(n => n.textContent), units.length === 2 ? [' '] : [], 'exactly one space between parts');
+    assert.equal(span.hidden, text === null); assert.equal(span.title, text ? text + ' from first to latest activity' : '');
+    if (text) assert.ok(row.getAttribute('aria-label').includes(', ' + text + ' from first to latest activity. Opens'));
+    else { assert.deepEqual(span.children, []); assert.doesNotMatch(row.getAttribute('aria-label'), /from first to latest activity/); }
+  }
+  f.state.snapshot = live([{...running[0], firstAt: null}]); f.strip.tick();
+  assert.deepEqual(f.list.children[0].lastChild.children, [], 'an update to unknown removes the old tinted children');
 });
 
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {

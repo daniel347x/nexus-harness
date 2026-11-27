@@ -62,8 +62,22 @@
     check('the activity span sits between the far-left gauge and the name, smaller and gray, labelled from first to latest activity',
       lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),s=rect(span),g=rect(r.firstElementChild),n=rect(r.querySelector('.rs-name')),style=w.getComputedStyle(span);
         return span.textContent===SPANS[lines.indexOf(r)]&&g.right<=s.left&&s.right<=n.left&&Math.abs(n.left-s.right-6)<0.5&&s.top>=g.top-2&&
-          style.fontSize==='10px'&&style.opacity==='0.85'&&style.color===w.getComputedStyle(r.querySelector('.rs-state')).color&&
+          style.fontSize==='10px'&&style.opacity==='1'&&style.color===w.getComputedStyle(r.querySelector('.rs-state')).color&&
           span.title===span.textContent+' from first to latest activity'&&r.getAttribute('aria-label').includes(span.title);}));
+    const tones={w:'1',d:'0.85',h:'0.75',m:'0.65'},unitParts=lines.flatMap(r=>[...r.querySelector('.rs-span').children]);
+    const toned=span=>[...span.children].map(n=>n.textContent).join(' ')===span.textContent&&[...span.children].every(part=>{
+      const unit=part.textContent.slice(-1),style=w.getComputedStyle(part),base=w.getComputedStyle(span);
+      return part.className==='rs-u-'+unit&&style.opacity===tones[unit]&&style.color===base.color&&style.fontWeight===base.fontWeight&&style.fontSize===base.fontSize;
+    });
+    check('each number and unit share a theme-relative tone: weeks stronger, days unchanged, hours between days and light minutes, with no bold type',
+      new Set(unitParts.map(n=>n.textContent.slice(-1))).size===4&&lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>toned(r.querySelector('.rs-span'))));
+    // The desktop strip has one dark palette. Probe inheritance with another existing App palette's dim ink too.
+    const inlineDim=d.documentElement.style.getPropertyValue('--dim');
+    d.documentElement.style.setProperty('--dim','#b8c2d4');
+    check('all four tones inherit a changed theme ink without losing their opacity steps or visible text',
+      unitParts.every(n=>w.getComputedStyle(n).color==='rgb(184, 194, 212)'&&w.getComputedStyle(n).visibility==='visible')&&
+      lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>toned(r.querySelector('.rs-span'))));
+    if(inlineDim)d.documentElement.style.setProperty('--dim',inlineDim);else d.documentElement.style.removeProperty('--dim');
     const nameLeft=r=>rect(r.querySelector('.rs-name')).left,aligned=rs=>rs.every(r=>Math.abs(nameLeft(r)-nameLeft(rs[0]))<0.5);
     check('different span lengths share one fixed-width box, right-aligned beside names that start at the same pixel',
       aligned(lines)&&lines.every(r=>Math.abs(rect(r.querySelector('.rs-span')).width-rect(lines[0].querySelector('.rs-span')).width)<0.01)&&
@@ -71,8 +85,9 @@
         return w.getComputedStyle(span).textAlign==='right'&&Math.abs(range.getBoundingClientRect().right-rect(span).right)<0.5&&span.scrollWidth<=span.clientWidth;}));
     const probe=d.createElement('span');probe.className='rs-span';lines[0].append(probe);
     const candidates=['88w 6d','888w 6d','23h 59m','6d 23h','59m','<1m'];
-    check('the fixed box fits the widest practical candidates in the actual span font, without clipping',
-      candidates.every(text=>{probe.textContent=text;return probe.scrollWidth<=probe.clientWidth;}));
+    check('the fixed box fits the widest practical candidates with unit children in the actual span font, without clipping',
+      candidates.every(text=>{probe.replaceChildren();for(const part of text.split(' ')){if(probe.firstChild)probe.append(d.createTextNode(' '));const unit=d.createElement('span');unit.className='rs-u-'+part.slice(-1);unit.textContent=part;probe.append(unit);}
+        return probe.textContent===text&&probe.scrollWidth<=probe.clientWidth&&toned(probe);}));
     probe.remove();
     const unknownSpan=lines[6].querySelector('.rs-span'),unknownName=lines[6].querySelector('.rs-name');
     check('an unknown span is invisible but keeps its box and the same name column',
@@ -82,7 +97,7 @@
     const noGaugeBox=d.createElement('section');noGaugeBox.id='span-no-gauge-fixture';noGaugeBox.className='running-strip';
     noGaugeBox.innerHTML='<button class="rs-toggle"></button><span class="rs-summary"></span><div class="rs-list"></div><div class="rs-card" hidden></div>';
     pane.append(noGaugeBox);
-    const noGaugeDoc={getElementById:id=>id==='running-strip'?noGaugeBox:d.getElementById(id),createElement:tag=>d.createElement(tag),body:d.body,defaultView:w,hidden:false,addEventListener(){}};
+    const noGaugeDoc={getElementById:id=>id==='running-strip'?noGaugeBox:d.getElementById(id),createElement:tag=>d.createElement(tag),createTextNode:text=>d.createTextNode(text),body:d.body,defaultView:w,hidden:false,addEventListener(){}};
     const noGauge=w.opcRunningStrip.mount(noGaugeDoc,{frame:()=>({contentWindow:{opcSidebar:{running:()=>({schemaVersion:1,source:'live',items:[ITEMS[0],ITEMS[6]]})}}}),gauges:null,storage:null,timers:{setInterval(){},clearInterval(){}}});
     const bare=[...noGaugeBox.querySelectorAll('.rs-line')],contentLeft=r=>rect(r).left+parseFloat(w.getComputedStyle(r).borderLeftWidth)+parseFloat(w.getComputedStyle(r).paddingLeft);
     check('without gauges, known and unknown spans still reserve one box and align the names, with progress under its name',
@@ -231,6 +246,8 @@
       ended().every(r=>{const s=r.querySelector('.rs-span'),n=r.querySelector('.rs-name');return s===r.lastElementChild&&s.textContent==='3d 7h'&&shown(s)&&
         rect(r.firstElementChild).right<=rect(s).left&&rect(s).right<=rect(n).left&&Math.abs(rect(r.querySelector('.rs-progress')).left-rect(n).left)<0.5&&
         r.getAttribute('aria-label').includes('3d 7h from first to latest activity');}));
+    check('finished entries use the identical unit tones, plain text and title, still within their fixed box',
+      ended().every(r=>{const span=r.querySelector('.rs-span');return toned(span)&&span.title===span.textContent+' from first to latest activity'&&span.scrollWidth<=span.clientWidth;}));
     check('finished names share the running names’ exact left edge despite their section border',
       aligned([...rows().filter(r=>r.matches('.rs-line')), ...ended()]));
     check('each fixed request is the selected duration ending at that program’s own last activity, never now',

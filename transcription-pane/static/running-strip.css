@@ -30,8 +30,13 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
   box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 1px 4px 1px 2px; border: 1px solid var(--line); border-radius: 4px;
   background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
-/* Nine digit widths fit practical spans (88w 6d, 23h 59m, even 888w 6d); unknown text keeps the same box. */
-.rs-span { grid-column: 2; grid-row: 1; width: 9ch; margin-right: 6px; text-align: right; white-space: nowrap; color: var(--dim); opacity: .85; font-size: 10px; font-variant-numeric: tabular-nums; }
+/* Nine digit widths fit practical spans (88w 6d, 23h 59m, even 888w 6d); unknown text keeps the same box.
+   Each number/unit pair uses the theme's dim ink: weeks a little stronger, days unchanged, hours between days and light minutes. */
+.rs-span { grid-column: 2; grid-row: 1; width: 9ch; margin-right: 6px; text-align: right; white-space: nowrap; color: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
+.rs-u-w { opacity: 1; }
+.rs-u-d { opacity: .85; }
+.rs-u-h { opacity: .75; }
+.rs-u-m { opacity: .65; }
 .rs-span[hidden] { display: block; visibility: hidden; }
 .rs-name { grid-column: 3; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-state { grid-column: 4; grid-row: 1; margin-left: 6px; color: var(--dim); white-space: nowrap; }
