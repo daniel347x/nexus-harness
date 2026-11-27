@@ -494,17 +494,43 @@
   //   id=opc-pane@listSummary,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Reads the painted rows' layout only; the pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
+  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Each counted entry's place is remembered in content coordinates (its rectangle less the list's own top plus its scroll), and read afresh only when the list's children, its width or a note fold or a saved note moved; otherwise only the entries the last pass inserted or rewrote are read, and their height change moves every entry below them, so a list scroll or one changed mark reads no other entry. The pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
   // ]
   function listSummary(list, rounds) {
-    const s = rounds || none, spans = new Map(), v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
-    if (v && v.height > 0) for (const li of list.children) {
-      if (!(li.dataset.state === 'first' || li.dataset.state === 'unread' || li.dataset.unread)) continue;
-      const r = li.getBoundingClientRect(), span = spans.get(li.dataset.round);
-      spans.set(li.dataset.round, span ? {top: Math.min(span.top, r.top), bottom: Math.max(span.bottom, r.bottom)} : {top: r.top, bottom: r.bottom});
+    const s = rounds || none, v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
+    const counted = li => li.dataset.state === 'first' || li.dataset.state === 'unread' || li.dataset.unread;
+    const scroll = v ? (list.scrollTop ?? 0) : 0;
+    let spans = new Map();
+    if (v && v.height > 0) {
+      const width = list.clientWidth, children = list.children.length;
+      const place = li => { const r = li.getBoundingClientRect(); return {top: r.top - v.top + scroll, bottom: r.bottom - v.top + scroll}; };
+      if (!(list._roundSpans instanceof Map) || list._roundSpansStale || width !== list._roundSpansWidth || children !== list._roundSpansLength) {
+        // A full measure: no place is known yet, or the list's structure or width moved, or a note fold or saved note did.
+        list._roundSpans = spans; list._roundSpansWidth = width; list._roundSpansLength = children; list._roundSpansStale = false; list._roundsRewritten = [];
+        for (const li of list.children) if (counted(li)) spans.set(li, place(li));
+      } else {
+        // Only the entries the last pass inserted or rewrote are read: a height change moves every entry below them.
+        spans = list._roundSpans;
+        for (const {li, before} of list._roundsRewritten || []) {
+          if (!li.isConnected) continue;
+          const now = place(li);
+          if (before) {
+            const d = (now.bottom - now.top) - (before.bottom - before.top);
+            if (d) for (const span of spans.values()) if (span.top >= before.bottom) { span.top += d; span.bottom += d; }
+          }
+          if (counted(li)) spans.set(li, now); else spans.delete(li);
+        }
+        list._roundsRewritten = [];
+      }
     }
+    const byRound = new Map();
+    for (const [li, r] of spans) {
+      const span = byRound.get(li.dataset.round);
+      byRound.set(li.dataset.round, span ? {top: Math.min(span.top, r.top), bottom: Math.max(span.bottom, r.bottom)} : r);
+    }
+    const viewBottom = scroll + (v ? v.height : 0);
     let above = 0, here = 0, below = 0;
-    for (const r of spans.values()) if (r.bottom <= v.top + 1) above++; else if (r.top >= v.bottom - 1) below++; else here++;
+    for (const r of byRound.values()) if (r.bottom <= scroll + 1) above++; else if (r.top >= viewBottom - 1) below++; else here++;
     const parts = [above && '↑' + above, here && '●' + here, below && '↓' + below].filter(Boolean), say = n => n + (n === 1 ? ' unread round' : ' unread rounds');
     const text = (parts.length ? parts.join(' ') : s.total ? s.total + ' unread' : 'Nothing unread') + (s.streaming ? ' ⋯' : '');
     const where = parts.length ? [above && say(above) + ' above in this list', here && say(here) + ' in view', below && say(below) + ' below in this list'].filter(Boolean) :
