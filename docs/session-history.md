@@ -172,7 +172,14 @@ run folders. Host database and OpenCode legacy-copy sizes are not measured.
 
 The single `trim_plan` rule reports the first failing rule, in this order:
 
-1. **R1:** only a program's conversations may go; freestanding history stays.
+1. **R1:** a conversation of no program (a fork, a Manager-direct quick worker,
+   an old standing agent, an old Manager) goes once ended and idle at least
+   `trim_freestanding_days` (7), judged by its tree's root. `freestanding_keeps`
+   holds, whatever their age, the current primary Manager and every sub-session
+   `oc.sh managers` lists (R5), the watch and the inbox and allocator agents, every
+   parked seat base, and every live doorbell waiter's target (R3) and holder; if
+   any of them cannot be read, every freestanding conversation stays. A live or
+   busy one stays (R3), and so does a session-starred one (R4).
 2. **R2:** the ledger must say the program was sealed at least
    `trim_sealed_days` ago, and its seal note must still say `state: sealed`.
    Reopened or unsealed programs stay; seal-node creation time is not the age.
@@ -184,18 +191,21 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    uses its active-session API.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
    otherwise every program is held. With that standing, only a program ★ holds
-   the program. A session ★ means "find this again": it does not hold trimming
-   and stays set, with the History copy and full original kept.
-5. **R5:** Managers never go, with either backend's role spelling.
+   the program. A session ★ means "find this again": it does not hold a program's
+   trimming and stays set, with the History copy and full original kept; it does
+   keep a conversation of no program live.
+5. **R5:** a Manager conversation (either backend's role spelling) stays while it
+   is current (`freestanding_keeps`), or when that directory cannot be read.
 6. **R6:** a program carrying `#oc-persist` stays.
 7. **R7:** every conversation the deletion removes must be archived, unchanged
-   and backed up, with no Manager descendant. That includes recursive
+   and backed up, with no kept descendant. That includes recursive
    OpenCode children and the Claude subagent folder. A kept child keeps its
    ancestors, and an unarchived live member reports `not-archived`.
 
 The report ends with the explicit Managers / unsealed / pinned / unverified
 check. Cheap exclusions name known archive/OpenCode members; the host is read
-only for programs that pass the ledger-age and current-seal checks.
+for programs that pass the ledger-age and current-seal checks, and once for every
+record of no program.
 Conversations already gone from the live stores (trimmed before, or removed by
 hand) are one count, *Already gone from the live stores (in 📦 History)*, not
 "Kept" lines. The report also says where the full originals go and how many
@@ -428,6 +438,7 @@ types use their defaults and are listed once by `history status`.
 | `library_dir` | `/mnt/e/__daniel347x/__Files/ManagerLibrary`: its `item-favorites/` and `app-marks/` are derived; `export_dir` defaults to its `history/` |
 | `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, the cut-over's `marks-cutover/` and `history-run.lock`; never under `/mnt/` (refused) |
 | `trim_sealed_days` | 7 |
+| `trim_freestanding_days` | 7: a conversation of no program, ended and idle this long (Dan, 2026-11-27) |
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
 | `measure_dir` | `~/.local/state/opencode-companion/archive/measure`: `archive measure` result files only; override this too in measurement tests |
 | `measure_keep` | 30 measurement results, newest by filename (below 1 keeps 1); no source retention effect |
