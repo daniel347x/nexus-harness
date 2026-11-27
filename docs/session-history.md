@@ -724,7 +724,8 @@ drive backup). One gzip tar per conversation, filed by the UTC month of its
   (`projects/<project>/<uuid>.jsonl`), its folder (`projects/<project>/<uuid>/`:
   subagents and their `.meta.json`), the host run folder `forget` also removes
   (`run/<uuid>/gNNNNNN/`: `prompt.md`, `launch.json`, settings, the raw
-  stdout/stderr/stdin streams), and `host-record.json` (the host's `state`
+  stdout/stderr/stdin streams; none when that folder was already gone at the
+  trim), and `host-record.json` (the host's `state`
   record). Transcripts must still match their stored witnesses; a subagent
   transcript the archive lacks keeps the conversation live. The host's derived
   database rows are not copied or rebuilt from those raw streams. After a
@@ -769,6 +770,14 @@ or insert the original record. Only `run_dir` and the expected transcript path
 move to those restored locations; cwd, program, labels and other fields stay as
 stored. Nothing is launched and no login is copied.
 
+A Claude original without its run folder (the folder was already gone when the
+conversation was trimmed) restores too: the transcript and its folder come back
+and the record is reinstated without a run folder, as the host already holds
+such records. Its outcome line says what that leaves: the conversation reads as
+live and is there for a native `claude --resume UUID` from its cwd, but the host
+cannot resume or fork it, since its launch prompt (`prompt.md`) went with the
+run folder; new work goes to a fresh seat.
+
 The command reads and verifies the original without changing it. Existing files
 and sessions are compared, never overwritten (a transcript that has grown from
 the original is accepted). After verifying the live conversation, it clears
@@ -791,5 +800,8 @@ trim it; restoring does not unseal or star the program.
 
 The unattended round trip uses `scripts/history_restore_proof.py`, a real
 scratch OpenCode server, host and rebuilt History, with no credentials or live
-restore. The final native Claude continuation check is Dan's, after the guarded
-host restart: restore a key, then `claude --resume UUID` from its cwd.
+restore (`--claude-only` runs the Claude path alone; a Claude original without
+its run folder is checked for no prompt and, after a host restart,
+`session_directory_missing`). The final native Claude continuation check is
+Dan's, after the guarded host restart: restore a key, then `claude --resume
+UUID` from its cwd.
