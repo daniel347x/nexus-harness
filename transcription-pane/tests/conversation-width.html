@@ -132,8 +132,8 @@
     // The top row wraps in a narrow column, its ＋ and ↳ with it: its height changes too, and the place still holds.
     await squeeze();button('stars').click();await frames();
     const wrapped=await pause(27),oneLine=he('history-topbar').offsetHeight;
-    // The line itself, the page's own memory of it: a row's centre moves when its label wraps.
-    const heldLine=state.reading?.holds?.[0],lineOff=()=>{const r=heldLine.node.getBoundingClientRect();return Math.round(r.top+heldLine.fraction*r.height-middle());};
+    // The visible line's offset before narrowing: a row's centre moves when its label wraps.
+    const heldLine=state.reading?.holds?.[0],lineBefore=heldLine.node.getBoundingClientRect().top-middle(),lineOff=()=>{const r=heldLine.node.getBoundingClientRect();return Math.round(r.top-middle()-lineBefore);};
     button('stars').click();await frames();
     record('the column narrowed until the top row wrapped ('+oneLine+' → '+he('history-topbar').offsetHeight+'px), ＋ and ↳ still in it: the line being read stayed in the middle ('+lineOff()+'px off)',
       !!heldLine&&he('history-topbar').offsetHeight>oneLine&&he('history-new-manager').getClientRects().length>0&&he('history-new-sub').getBoundingClientRect().right<=he('history-topbar').getBoundingClientRect().right+1&&Math.abs(lineOff())<=2&&!state.follow&&state.followPaused);
