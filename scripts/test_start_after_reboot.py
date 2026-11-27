@@ -225,7 +225,8 @@ def test_host_waits_for_delayed_health_without_a_false_failure(tmp_path, scenari
     run, wire, _ = boot_fixture(tmp_path, None, scenario)
     assert 'still starting' in run.stdout and 'Claude host healthy' in run.stdout
     assert 'failed to start' not in run.stdout and 'NOT healthy' not in run.stdout
-    assert sum(name == 'bash' and args[1:] == ['start'] for name, args in wire) == 1
+    assert sum(name == 'bash' and Path(args[0]).name == 'claude_host.sh' and args[1:] == ['start']
+               for name, args in wire) == 1
     assert (tmp_path / 'standing-seen').exists()
     assert int((tmp_path / 'clock').read_text()) <= 93  # initial 3 s plus at most 90 s of observation
 
@@ -240,7 +241,8 @@ def test_host_budget_expires_without_stopping_start_or_remaining_recovery(tmp_pa
     assert int((tmp_path / 'clock').read_text()) == 93
     assert (tmp_path / 'standing-seen').exists()
     assert not any(name == 'kill' for name, args in wire)
-    assert sum(name == 'bash' and args[1:] == ['start'] for name, args in wire) == 1
+    assert sum(name == 'bash' and Path(args[0]).name == 'claude_host.sh' and args[1:] == ['start']
+               for name, args in wire) == 1
 
 
 @pytest.mark.parametrize('scenario', ['host-exited', 'host-initialization-failed', 'host-request-failed'])
@@ -256,5 +258,6 @@ def test_known_host_start_failure_is_not_reported_as_a_slow_start(tmp_path, scen
 def test_healthy_host_is_not_started_again(tmp_path):
     run, wire, _ = boot_fixture(tmp_path, None, 'host-already-up')
     assert 'Claude host: already up' in run.stdout and 'Claude host healthy' in run.stdout
-    assert not any(name == 'bash' and args[1:] == ['start'] for name, args in wire)
+    assert not any(name == 'bash' and Path(args[0]).name == 'claude_host.sh' and args[1:] == ['start']
+                   for name, args in wire)
     assert not any(name == 'python3' and args[0] == '-' for name, args in wire)
