@@ -26,14 +26,18 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): the model's resident rows as round items from facts, the round-reads store it watches, the shared engine's ledger over them; desktop viewer and both Programs shells.,
+  //   comment=The one Rounds owner of a conversation view (C6): the model's resident rows as round items from facts, the round-reads store it watches, the shared engine's ledger over them; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, lean pages with an ordinary fallback, retained on failure and retried, no cap), its totals (complete or not) and a Programs row's count.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
     const facts = new Map();   // rowId → {signature, projection, item}: each resident row projected once per version
     let list = null, dirty = true, cleared = false, watched = null, watchKey = null;
+    const outlines = new Map(), outlineState = new WeakMap();
+    let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null;
+    const count = {value: null, partial: true, refreshing: false, unsupported: false,
+      sig: undefined, revision: null, counted: null, reads: null, peekAt: null, failedAt: null};
     const off = typeof model?.subscribe === 'function' ? model.subscribe(patch => {
-      if (patch.phase === 'rows' || patch.phase === 'repaint' || patch.phase === 'close') { dirty = true; cleared = false; }
+      if (patch.phase === 'rows' || patch.phase === 'repaint' || patch.phase === 'close') { dirty = true; cleared = false; patches++; }
     }) : null;
     function items() {
       const d = descriptor();
@@ -69,15 +73,186 @@
       store.watch(key || null);
       return key && !store.gone?.() && (store.available || store.status?.() === 'unavailable') ? store : null;
     }
-    function outlineView() { return null; }   // P44: the current key's outline view
+    function outline() {
+      const d = descriptor();
+      selectTotalKey(d);
+      return d ? outlines.get(d.key.join('|')) || null : null;
+    }
+    function outlineView() { return outline()?.view || null; }
+    function remember(o) {
+      outlines.delete(o.key); outlines.set(o.key, o);
+      while (outlines.size > 8) outlines.delete(outlines.keys().next().value);
+      return o;
+    }
+    function newOutline(key, epoch) {
+      const o = {key, epoch, end: 0, items: [], view: null, reading: false, ready: false,
+        complete: false, tried: false, failed: false, unsupported: false,
+        state: 'reading', completeThrough: 0, error: null};
+      outlineState.set(o, {patch: -1, pending: false, restart: false});
+      return remember(o);
+    }
+    // Both consumers join the same contiguous rows. Only Programs learns an epoch from its first valid page;
+    // the viewer already knows its epoch and supplies the changing resident-head target.
+    async function walk(o, d, {current, keepGoing, target, learnEpoch = false, notify = false}) {
+      const status = outlineState.get(o);
+      o.reading = true; o.state = 'reading'; o.complete = false; status.pending = true;
+      let grew = false, failed = false;
+      try {
+        while (current() && keepGoing() && o.end < target()) {
+          const lean = !d.archive && !o.unsupported;
+          let page;
+          try {
+            page = await host.readPage({fromSeq: o.end, ...(o.epoch != null ? {fileEpoch: o.epoch} : {}), lean});
+          } catch (error) {
+            if (!current()) return false;
+            if (lean && error?.code === 400) { o.unsupported = true; o.state = 'unsupported'; continue; }
+            throw error;
+          }
+          if (!current()) return false;
+          if (learnEpoch && o.epoch != null && page?.fileEpoch !== o.epoch) {
+            status.restart = true;
+            throw new Error('The conversation was rewritten');
+          }
+          if (!host.validPage?.(page, o.epoch)) throw new Error('Invalid conversation outline page');
+          if (learnEpoch && o.epoch == null) o.epoch = page.fileEpoch;
+          const rows = page.events.filter(e => Number.isSafeInteger(e?.seq) && e.seq >= o.end)
+            .sort((a, b) => a.seq - b.seq);
+          for (const event of rows) {
+            if (event.seq < o.end) continue;  // a repeated position never joins twice
+            if (event.seq !== o.end) throw new Error('Missing conversation outline position ' + o.end);
+            o.items.push(toRoundItem({...project()(event, d.projection), seq: event.seq}, {outline: true}));
+            o.end = event.seq + 1; grew = true;
+          }
+          if (!rows.length || (page.rowsAhead ?? page.hasMore) === false) { o.complete = true; break; }
+        }
+      } catch (error) {
+        if (!current()) return false;
+        failed = true; o.failed = true; o.error = error;
+      } finally {
+        status.pending = false;
+        if (current()) {
+          o.reading = false; o.tried = true; status.patch = patches;
+          if (!failed) { o.failed = false; o.error = null; }
+          o.ready = o.ready || o.complete || o.end >= target();
+          o.state = failed ? 'failed' : o.complete || o.end >= target() ? 'completeThrough' :
+            o.unsupported ? 'unsupported' : 'reading';
+          if (o.state === 'completeThrough') o.completeThrough = o.end;
+          if (grew) o.view = {epoch: o.epoch, end: o.end, items: o.items.slice()};
+          if (notify) host.changed?.(grew);
+        }
+      }
+      return !failed && current();
+    }
+    async function start({background = false} = {}) {
+      const d = descriptor(), currentItems = items(), epoch = host.epoch?.();
+      selectTotalKey(d);
+      if (!model || !d || !currentItems?.length || epoch == null) return;
+      const key = d.key.join('|');
+      let o = outlines.get(key);
+      if (!o || o.epoch !== epoch) o = newOutline(key, epoch);
+      else remember(o);
+      const status = outlineState.get(o);
+      // An abandoned key's held reply cannot touch its public record; a later visit can resume it.
+      if (o.reading && !status.pending) o.reading = false;
+      if (o.reading || o.complete && (d.archive || status.patch === patches) || background && o.failed) return;
+      const target = () => host.outlineEnd?.() ?? Infinity;
+      if (o.end >= target()) {
+        const changed = !o.ready;
+        o.ready = true; o.state = 'completeThrough'; o.completeThrough = o.end;
+        if (changed) host.changed?.(false);
+        return;
+      }
+      const projection = d.projection.backend + ':' + !!d.projection.history;
+      const current = () => {
+        const now = descriptor();
+        return !!now && now.key.join('|') === key && host.epoch?.() === epoch && outlines.get(key) === o &&
+          now.projection.backend + ':' + !!now.projection.history === projection;
+      };
+      await walk(o, d, {current, keepGoing: () => background || !!host.keepReading?.(), target, notify: true});
+    }
+    function selectTotalKey(d) {
+      const key = d ? d.key.join('|') : null;
+      if (key !== totalKey) {
+        totalKey = key; latestTotal = null; latestReads = false; retainedTotal = null;
+      }
+    }
+    function viewerComplete() {
+      const o = outline();
+      return !!o && o.epoch === host.epoch?.() && o.state === 'completeThrough';
+    }
     function rounds() {
       const d = descriptor(), current = items(), tracker = host.tracker?.();
+      selectTotalKey(d);
       if (!d || !current || !tracker) return null;
       const store = reads(), run = model.snapshot();
-      return tracker.rounds(d.key.join('|'), current, {epoch: run.epoch, end: run.coverage.atEnd && !d.archive,
+      if (store && !d.archive) start({background: true});
+      const ledger = tracker.rounds(d.key.join('|'), current, {epoch: run.epoch, end: run.coverage.atEnd && !d.archive,
         history: d.archive, outline: outlineView(), tasks: host.tasks?.() || [], reads: store});
+      latestReads = !!store; latestTotal = ledger.total;
+      if (viewerComplete()) retainedTotal = latestTotal;
+      return ledger;
     }
-    return Object.freeze({items, reads, rounds, reset() { cleared = true; }, dispose() { off?.(); }});
+    function total() {
+      const d = descriptor();
+      selectTotalKey(d);
+      if (!d) return {key: null, complete: false, unread: null, reads: false};
+      if (!model) return {key: d.key, complete: typeof count.value === 'number' && !count.partial,
+        unread: count.value, reads: true};
+      const complete = viewerComplete();
+      if (complete) retainedTotal = latestTotal;
+      return {key: d.key, complete, unread: complete ? latestTotal : retainedTotal, reads: latestReads};
+    }
+    function due({sig, now = Date.now()} = {}) {
+      return !count.refreshing && !count.unsupported && (count.failedAt == null || now - count.failedAt >= 30000) &&
+        (count.sig !== sig || count.partial || count.peekAt == null || now - count.peekAt >= 10000);
+    }
+    async function refresh({sig, activity, epoch = null} = {}) {
+      const d = descriptor();
+      if (model || !d || count.refreshing || count.unsupported) return;
+      const store = marks(), engine = root.opcSeenLatest?.unread;
+      if (typeof store?.peek !== 'function' || typeof engine !== 'function') {
+        const changed = count.value !== null;
+        count.unsupported = true; count.value = null;
+        if (changed) host.changed?.();
+        return;
+      }
+      count.refreshing = true;
+      const before = count.value;
+      try {
+        const peek = await store.peek(d.key[0], count.revision);
+        count.peekAt = Date.now();
+        if (peek?.unsupported) { count.unsupported = true; count.value = null; return; }
+        if (!peek) throw new Error('Round reads peek failed');
+        if (!peek.unchanged) { count.revision = peek.revision; count.reads = peek; }
+        if (!count.reads) throw new Error('Round reads document is unavailable');
+        if (count.sig === sig && count.counted === count.revision && !count.partial) return;
+        if (!count.reads.marked && Number.isFinite(count.reads.since) && Number.isFinite(activity) && activity < count.reads.since) {
+          count.value = 0;
+        } else {
+          const key = d.key.join('|');
+          let o = outlines.get(key);
+          if (!o || outlineState.get(o).restart || epoch != null && o.epoch != null && epoch !== o.epoch)
+            o = newOutline(key, null);
+          else remember(o);
+          // Re-read the round under way and settling rows, keeping only the prefix through the last receipt.
+          const kept = o.items.findLastIndex(item => item.kind === 'result');
+          o.items = o.items.slice(0, kept + 1); o.end = kept >= 0 ? o.items[kept].seq + 1 : 0;
+          const current = () => descriptor()?.key.join('|') === key && outlines.get(key) === o;
+          const success = await walk(o, d, {current, keepGoing: () => true, target: () => Infinity, learnEpoch: true});
+          if (!success) throw o.error || new Error('Conversation outline read failed');
+          count.value = engine(o.items, {reads: count.reads});
+        }
+        count.sig = sig; count.counted = count.revision; count.partial = false; count.failedAt = null;
+      } catch (_) {
+        // A failed read never replaces a complete count, even if it added outline rows before failing.
+        count.failedAt = Date.now();
+      } finally {
+        count.refreshing = false;
+        if (count.value !== before) host.changed?.();
+      }
+    }
+    return Object.freeze({items, reads, rounds, start, outline, outlineView, outlines, total, due, refresh,
+      reset() { cleared = true; }, dispose() { off?.(); }});
   }
 
   const api = Object.freeze({createConversationRounds, toRoundItem});
