@@ -5829,7 +5829,19 @@
         host=last;
       }
     }
-    function paintReads() { for(const row of state.rows.values())paintRead(row); }
+    // Only the rows whose read-dot inputs moved are painted: each row keeps the tuple paintRead reads, and a row whose tuple
+    // is unchanged is skipped with no DOM call. The tuple lists every input paintRead reads today; whoever changes those
+    // inputs (U25 P5 rewrites its body) updates this tuple in the same edit.
+    function paintReads() {
+      const painted=state.readPaint || (state.readPaint=new WeakMap);
+      for(const row of state.rows.values()) {
+        const key=typeof row.starData?.key==='string'?row.starData.key:null,entry=key?state.readKeys?.get(key):null;
+        const tuple=[row.node,row.read,row.readEnd,!!row.readRoom?.isConnected,row.speakEvent,row.copySource,!!entry,
+          typeof entry?.read==='boolean'?entry.read:null,!!key && globalThis.opcItemStars?.isStarred?.(key)===true];
+        if(samePass(tuple,painted.get(row)))continue;
+        painted.set(row,tuple);paintRead(row);
+      }
+    }
     function toggleRead(row) {
       const reads=roundReads(),key=row.starData?.key,entry=key && state.readKeys?.get(key);
       if(reads && entry)void reads.set(key,!entry.read);
