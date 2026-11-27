@@ -115,7 +115,10 @@ test('default filler permission names only Dan\'s short tic list and preserves m
   assert.match(section, /KEEP them whenever the speaker is talking about the phrase itself — quoting, highlighting,\s+or discussing it/);
   assert.match(section, /Mentioning "I mean", "like", "just", "I know", "I guess", or "you know" is not using it as filler/);
   assert.match(section, /cleanup permission like removing "um", NOT permission to act on requests or reword\s+clean prose/);
-  assert.match(section, /Beyond the obvious junk above and this short list, KEEP the user's real words/);
+  assert.match(section, /ONE SPELLING FIX, not filler: write the spoken "gonna" as "going to", keeping whatever comes before it/);
+  assert.match(section, /"I'm gonna check it" → "I'm going to check it"/);
+  assert.match(section, /Keep "gonna" only where the speaker is quoting, highlighting or discussing the word itself/);
+  assert.match(section, /Beyond the obvious junk above, this short list and the "gonna" spelling, KEEP the user's real words/);
   const informality = section.split('and INFORMALITY:')[1];
   assert.match(informality, /"so", "and", "but", "whatever", "frankly", run-on enthusiasm,\s+and asides all stay/);
   assert.doesNotMatch(informality, /"I guess"|"you know"/);

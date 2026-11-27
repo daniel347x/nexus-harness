@@ -2811,6 +2811,9 @@ or is a standalone answer or agreement ("I know."). Keep "I guess" offering a ge
 ("I guess it's about forty files", "my guess is …"), and "you know" referring to actual knowledge
 ("if you know what that is") or deliberately checking shared understanding ("you know what I mean?").
 Quoting, highlighting or discussing a phrase keeps it too.
+**One spelling fix** sits beside the list, not as filler: the spoken "gonna" is written "going to", keeping
+what comes before it ("I'm gonna check it" → "I'm going to check it"), unless the word itself is being quoted
+or discussed. The note writer and the reply writer's drafts of Dan's own words apply it too.
 Other informality stays, including "so", "whatever", "frankly", enthusiasm and asides;
 this is cleanup, never a formalized rewrite or permission to act on requests. Reload desktop and `/m` for the
 new default; no restart. A saved `localStorage.refine_system_prompt` overrides it: in desktop **⚙ → 📜 Prompt →
