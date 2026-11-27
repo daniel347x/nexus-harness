@@ -6,7 +6,9 @@
 // asked with gauges (pane_tokens._gauges: the Tokens view's own fold by program and seat role, given whole), read again
 // only when the ledger has another build. It follows the ledger as the Tokens band does, by tokens-core.js's own rule
 // (PROBE, nextCheck), and has no timer of its own: the strip's tick drives it, so nothing is asked while the list is
-// hidden, folded or empty, or the tab is away. The first half is DOM-free (Node tests it: tests/running-gauges.test.cjs).
+// hidden, folded or empty, or the tab is away. A gauge's hover gives its tokens by seat role, each role split by model beside
+// it (gauges.models; a server from before models names none, and the roles stand alone). The first half is DOM-free
+// (Node tests it: tests/running-gauges.test.cjs).
 const opcRunningGauges = (() => {
   const C = globalThis.opcTokensCore || (typeof require === 'function' ? require('./tokens-core.js') : null);
   const RANGE_KEY = 'pane_running_gauge_range_v1', HEIGHT = 14, MIN_BARS = 12, LINE = '#3a4660', INK = '#8794a8';
@@ -46,6 +48,18 @@ const opcRunningGauges = (() => {
   }
   const byRank = (a, b) => { const x = roleRank(a), y = roleRank(b); return x[0] - y[0] || x[1] - y[1] || (x[2] < y[2] ? -1 : x[2] > y[2] ? 1 : 0); };
 
+  // ---- one colour for every model, in this answer
+  // The answer names its models largest first (gauges.models): the first twelve take these colours in that order, a later
+  // one a colour by its name, and what is missing (model unknown) the pane's own colour. Its own palette, not the roles'.
+  const MODEL_PALETTE = ['#f4a261', '#2a9d8f', '#e9c46a', '#8ab4f8', '#e76f51', '#b39ddb', '#90be6d', '#f28482', '#84a59d', '#ffd6a5', '#cdb4db', '#a0c4ff'];
+  function modelColor(model, index) {
+    if (!model || model.tag === 'missing') return C.TAG_COLORS.missing;
+    if (index >= 0 && index < MODEL_PALETTE.length) return MODEL_PALETTE[index];
+    let hash = 0; for (const ch of String(model.key)) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+    return SPARE[hash % SPARE.length];
+  }
+  const modelName = model => (!model || model.tag === 'missing' ? 'model unknown' : model.label || model.key);
+
   // ---- matching a row of the list to its ledger key
   // item.ledger is what sessions.js runningItems knows of the entry: {program: '[ap:CORE]'} for a program, {sessions: [ids]}
   // for a freestanding tree (a quick worker or fork with everything under it, the lead first). Returns what this answer
@@ -57,11 +71,11 @@ const opcRunningGauges = (() => {
   const STANDING_NAME = /^\s*(?:▸\s*⚡?\s*quick worker\s*·\s*)?(Allocator|Inbox)-\d+\b/;
   function matchEntry(item, answer) {
     const g = answer.gauges, ledger = item?.ledger || {}, known = g.known || {programs: {}, sessions: {}};
-    const base = {state: 'unmatched', why: 'no-key', how: null, key: null, label: null, cells: [], tokens: 0, last: null, own: null, usageUnknown: 0, sessions: 0};
+    const base = {state: 'unmatched', why: 'no-key', how: null, key: null, label: null, cells: [], models: [], tokens: 0, last: null, own: null, usageUnknown: 0, sessions: 0};
     const missing = extra => ({...base, ...extra, why: typeof item?.started === 'number' && typeof answer.asOf === 'number' && item.started > answer.asOf ? 'not-yet' : 'not-held'});
     if (typeof ledger.program === 'string' && ledger.program) {
       const key = ledger.program, program = g.programs[key], extra = {how: 'program', key, label: key};
-      if (program) return {...base, ...extra, state: program.tokens > 0 ? 'data' : 'empty', why: null, cells: program.cells, tokens: program.tokens, usageUnknown: program.usageUnknown || 0, last: null};
+      if (program) return {...base, ...extra, state: program.tokens > 0 ? 'data' : 'empty', why: null, cells: program.cells, models: program.models || [], tokens: program.tokens, usageUnknown: program.usageUnknown || 0, last: null};
       if (key in known.programs) return {...base, ...extra, state: 'empty', why: null, last: known.programs[key]};
       return missing(extra);
     }
@@ -73,18 +87,23 @@ const opcRunningGauges = (() => {
     const lane = [programOf(ids[0]), named ? 'lane:' + named.toLowerCase() : null].find(key => key && g.standing?.[key]) || null;
     const own = found.reduce((sum, id) => sum + g.sessions[id].tokens, 0), newest = quiet.reduce((at, id) => Math.max(at, known.sessions[id][0]), 0) || null;
     const merged = new Map(), add = (bucket, role, tokens) => merged.set(bucket + ':' + role, [bucket, role, (merged.get(bucket + ':' + role)?.[2] || 0) + tokens]);
+    const splits = new Map(), split = (role, model, tokens) => splits.set(role + ':' + model, [role, model, (splits.get(role + ':' + model)?.[2] || 0) + tokens]);
+    const models = () => [...splits.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);       // [role, model, tokens], as the cells merge
     if (lane) {
       const program = g.programs[lane], extra = {how: 'standing', key: lane, label: g.standing[lane], own, sessions: ids.length};
       for (const cell of program?.cells || []) add(cell[0], cell[1], cell[2]);
+      for (const part of program?.models || []) split(part[0], part[1], part[2]);
+      for (const id of found) if (g.sessions[id].program !== lane) for (const part of g.sessions[id].models || []) split(g.sessions[id].role, part[0], part[1]);
       for (const id of found) if (g.sessions[id].program !== lane) for (const cell of g.sessions[id].cells) add(cell[0], g.sessions[id].role, cell[1]);
       const cells = [...merged.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]), tokens = cells.reduce((sum, cell) => sum + cell[2], 0);
-      if (tokens > 0) return {...base, ...extra, state: 'data', why: null, cells, tokens, usageUnknown: program?.usageUnknown || 0};
+      if (tokens > 0) return {...base, ...extra, state: 'data', why: null, cells, models: models(), tokens, usageUnknown: program?.usageUnknown || 0};
       if (program || lane in known.programs || quiet.length) return {...base, ...extra, state: 'empty', why: null, last: known.programs[lane] ?? newest};
       return missing(extra);
     }
     const extra = {how: 'sessions', key: ids[0], label: ids.length === 1 ? 'its session' : 'its ' + ids.length + ' sessions', own, sessions: ids.length};
     for (const id of found) for (const cell of g.sessions[id].cells) add(cell[0], g.sessions[id].role, cell[1]);
-    if (found.length) return {...base, ...extra, state: 'data', why: null, cells: [...merged.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]), tokens: own};
+    for (const id of found) for (const part of g.sessions[id].models || []) split(g.sessions[id].role, part[0], part[1]);
+    if (found.length) return {...base, ...extra, state: 'data', why: null, cells: [...merged.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]), models: models(), tokens: own};
     if (quiet.length) return {...base, ...extra, state: 'empty', why: null, last: newest};
     return missing(extra);
   }
@@ -98,10 +117,12 @@ const opcRunningGauges = (() => {
       if (!(bucket >= 0 && bucket < count) || !(tokens > 0)) continue;
       totals[bucket] += tokens; stacks[bucket].push([role, tokens]); byRole.set(role, (byRole.get(role) || 0) + tokens);
     }
+    const split = new Map();       // role → model → tokens: each role's tokens by the model that spent them (none from an older server)
+    for (const [role, model, tokens] of match.models || []) if (tokens > 0) { const by = split.get(role) || new Map(); by.set(model, (by.get(model) || 0) + tokens); split.set(role, by); }
     for (const stack of stacks) stack.sort((a, b) => byRank(roles[a[0]], roles[b[0]]) || a[0] - b[0]);
     let peak = -1; for (let i = 0; i < count; i++) if (totals[i] > 0 && (peak < 0 || totals[i] > totals[peak])) peak = i;
     return {count, totals, stacks, max: peak < 0 ? 0 : totals[peak], peak, total: totals.reduce((a, b) => a + b, 0),
-      roles: [...byRole].map(([role, tokens]) => ({role, tokens})).sort((a, b) => byRank(roles[a.role], roles[b.role]) || a.role - b.role)};
+      roles: [...byRole].map(([role, tokens]) => ({role, tokens, models: [...(split.get(role) || [])].map(([model, part]) => ({model, tokens: part})).sort((a, b) => b.tokens - a.tokens || a.model - b.model)})).sort((a, b) => byRank(roles[a.role], roles[b.role]) || a.role - b.role)};
   }
   // Every gauge shares one vertical scale, as the Tokens timeline's bars share one axis: a full-height bar is the largest
   // bucket of any entry listed, so a bar a tenth as tall is a tenth of the tokens.
@@ -123,16 +144,24 @@ const opcRunningGauges = (() => {
   // ---- words
   const rangeWords = answer => 'last ' + (RANGES.find(r => r[2] === answer.window.last)?.[1] || C.fmtDuration(answer.window.to - answer.window.from)) + ', a bar per ' + C.fmtBucket(answer.bucket.seconds);
   const scaleWords = (scale, answer) => (scale > 0 ? 'full bar = ' + C.fmtTokens(scale) + ' / ' + C.fmtBucket(answer.bucket.seconds) : 'no tokens in range');
-  // What a gauge's hover says: {lines: [[class, text], …], roles: [{label, color, tokens, share}]}. The entry, the range,
+  // What a gauge's hover says: {lines: [[class, text], …], roles: [{label, color, tokens, share, models: [{label, color, tokens, share}]}],
+  // models: the entry's models, the largest first, each with its share of the entry}. The entry, the range,
   // the largest bucket and the total by seat role; or, plainly, why there is nothing to draw.
   function gaugeWords(item, match, bars, answer, scale, now) {
-    const lines = [['rs-card-title', item.title || item.name || '(no name recorded)']], roles = [];
+    const lines = [['rs-card-title', item.title || item.name || '(no name recorded)']], roles = [], models = [];
     lines.push(['rs-card-kind', 'Tokens · ' + rangeWords(answer) + ' · ledger through ' + C.fmtClock(answer.asOf) + ' (' + C.ageText(answer.asOf, now) + ')']);
     if (match.state === 'data') {
       const what = match.how === 'standing' ? match.label + ': every session of it in the range' + (match.own !== null ? ' (this one’s own: ' + C.fmtTokens(match.own) + ')' : '') : match.label;
       lines.push(['rs-card-line', 'Total ' + C.fmtTokens(match.tokens) + ' tokens (' + C.fmtInt(match.tokens) + ', cache reads included) · ' + what]);
       lines.push(['rs-card-line', 'Largest bar: ' + C.fmtTokens(bars.max) + ' in the ' + C.fmtBucket(answer.bucket.seconds) + ' from ' + C.fmtClock(answer.bucket.t0 + bars.peak * answer.bucket.seconds)]);
-      for (const part of bars.roles) roles.push({label: roleName(answer.gauges.roles[part.role]), color: roleColor(answer.gauges.roles[part.role]), tokens: part.tokens, share: C.fmtShare(part.tokens, bars.total)});
+      const named = answer.gauges.models || [], byModel = new Map();
+      const said = (m, tokens, whole) => ({label: modelName(named[m]), color: modelColor(named[m], m), tokens, share: C.fmtShare(tokens, whole)});
+      for (const part of bars.roles) {
+        roles.push({label: roleName(answer.gauges.roles[part.role]), color: roleColor(answer.gauges.roles[part.role]), tokens: part.tokens, share: C.fmtShare(part.tokens, bars.total),
+          models: (part.models || []).map(m => said(m.model, m.tokens, part.tokens))});
+        for (const m of part.models || []) byModel.set(m.model, (byModel.get(m.model) || 0) + m.tokens);
+      }
+      for (const [m, tokens] of [...byModel].sort((a, b) => b[1] - a[1] || a[0] - b[0])) models.push(said(m, tokens, bars.total));
       if (match.usageUnknown) lines.push(['rs-card-line', C.fmtInt(match.usageUnknown) + ' round trip' + (match.usageUnknown === 1 ? '' : 's') + ' of unknown usage: counted nowhere in these tokens']);
       lines.push(['rs-card-foot', 'One scale for every gauge: a full-height bar is ' + C.fmtTokens(scale) + ' in ' + C.fmtBucket(answer.bucket.seconds) + '.']);
     } else if (match.state === 'empty') {
@@ -148,7 +177,7 @@ const opcRunningGauges = (() => {
       lines.push(['rs-card-line', 'Not matched: the ledger holds no round trip ' + (match.how === 'program' ? 'under ' + match.key + ' in the last ' + (k.programDays || 7) + ' days'
         : match.how === 'standing' ? 'of ' + match.label + ' in the last ' + (k.programDays || 7) + ' days' : 'of ' + match.label + ' in the last ' + (k.sessionDays || 3) + ' days') + '. Nothing is drawn.']);
     } else lines.push(['rs-card-line', 'Not matched: this row carries no program handle or session id the ledger files tokens under. Nothing is drawn.']);
-    return {lines, roles};
+    return {lines, roles, models};
   }
   const summaryWords = (match, answer) => 'Tokens, ' + rangeWords(answer) + ': ' + (match.state === 'data' ? C.fmtTokens(match.tokens) : match.state === 'empty' ? 'none in this range'
     : match.why === 'not-yet' ? 'not in the ledger yet' : 'not matched in the ledger');
@@ -164,7 +193,7 @@ const opcRunningGauges = (() => {
   //   id=opc-pane@mountRunningGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Running list's token gauges, mounted by running-strip.js into its section: slot(key) gives a row its canvas, sync(items, visible) is called on the strip's every tick, drop(key) forgets a row, card(key) is the gauge's hover. While the list shows it keeps one answer of POST /api/tokens asked with gauges for the chosen range (the key's select: 1 h, 6 h, 24 h, 7 d, 30 d, remembered as pane_running_gauge_range_v1; the bucket is automatic, gaugeBucket) and follows the ledger by tokens-core.js's own rule (nextCheck auto on PROBE, the kept small question): a check when one is due, the gauges read again only when the build changed or the range did, one request in flight, a failed one tried again a minute later with the last good answer kept, a server that predates the flag said so. It has no timer: no sync, no request (list hidden, folded or empty, tab away). Each visible sync matches every entry to its ledger key (matchEntry: a program by its handle, a freestanding tree by its sessions, a standing agent by its lane), puts all gauges on one scale (sharedScale: the largest bucket of any entry listed is a full-height bar) and repaints only when the answer, the entries' keys or the screen's pixel ratio changed: a bar per bucket stacked by seat role in whole device pixels (barPixels), a baseline alone for no tokens, a dashed one for an entry the ledger does not hold. The key over the list is one line that never takes the list's room: a swatch for each role that has a pixel in some gauge (roleColor: the Tokens palette pinned per role), the most drawn first, as many as fit and +N for the rest (fit), then the range; keyCard is its hover, every role drawn with its colour and tokens, and the one scale. Reads only.,
+  //   comment=The Running list's token gauges, mounted by running-strip.js into its section: slot(key) gives a row its canvas, sync(items, visible) is called on the strip's every tick, drop(key) forgets a row, card(key) is the gauge's hover (its tokens by seat role; when the answer names models, each role's bar split by model beside it and the models' key under them). While the list shows it keeps one answer of POST /api/tokens asked with gauges for the chosen range (the key's select: 1 h, 6 h, 24 h, 7 d, 30 d, remembered as pane_running_gauge_range_v1; the bucket is automatic, gaugeBucket) and follows the ledger by tokens-core.js's own rule (nextCheck auto on PROBE, the kept small question): a check when one is due, the gauges read again only when the build changed or the range did, one request in flight, a failed one tried again a minute later with the last good answer kept, a server that predates the flag said so. It has no timer: no sync, no request (list hidden, folded or empty, tab away). Each visible sync matches every entry to its ledger key (matchEntry: a program by its handle, a freestanding tree by its sessions, a standing agent by its lane), puts all gauges on one scale (sharedScale: the largest bucket of any entry listed is a full-height bar) and repaints only when the answer, the entries' keys or the screen's pixel ratio changed: a bar per bucket stacked by seat role in whole device pixels (barPixels), a baseline alone for no tokens, a dashed one for an entry the ledger does not hold. The key over the list is one line that never takes the list's room: a swatch for each role that has a pixel in some gauge (roleColor: the Tokens palette pinned per role), the most drawn first, as many as fit and +N for the rest (fit), then the range; keyCard is its hover, every role drawn with its colour and tokens, and the one scale. Reads only.,
   // ]
   function mount(box, {list = box?.querySelector('.rs-list'), storage = globalThis.localStorage, transport = null, clock = () => Date.now() / 1000} = {}) {
     if (!box || !C) return null;
@@ -336,7 +365,23 @@ const opcRunningGauges = (() => {
       if (!a || !model) return [el('div', 'rs-card-line', 'Token gauge: ' + (state.error || 'reading the ledger…'))];
       const words = gaugeWords(model.item, model.match, model.bars, a, state.scale, now()), out = [];
       for (const [cls, text] of words.lines.filter(line => line[0] !== 'rs-card-foot')) out.push(el('div', cls, text));
-      for (const role of words.roles) { const row = el('div', 'rs-card-role'), mark = el('i', 'rs-swatch'); mark.style.background = role.color; row.append(mark, el('span', '', role.label + ' ' + C.fmtTokens(role.tokens) + ' · ' + role.share)); out.push(row); }
+      // By seat role; when the answer names models, each role's bar beside it in the card's free room (as long as its share
+      // of the largest role, split by the models that spent it) and the models' key under them, which never widens the card.
+      const widest = words.roles.reduce((max, role) => Math.max(max, role.tokens), 0), grid = words.models.length ? el('div', 'rs-card-roles') : null;
+      for (const role of words.roles) {
+        const row = el('div', 'rs-card-role'), mark = el('i', 'rs-swatch'); mark.style.background = role.color; row.append(mark, el('span', '', role.label + ' ' + C.fmtTokens(role.tokens) + ' · ' + role.share));
+        if (!grid) { out.push(row); continue; }
+        const bar = el('div', 'rs-card-mbar'), fill = el('div', 'rs-card-mfill');
+        bar.setAttribute('role', 'img'); bar.setAttribute('aria-label', role.label + ' by model: ' + role.models.map(m => m.label + ' ' + C.fmtTokens(m.tokens) + ' (' + m.share + ')').join(', '));
+        fill.style.width = (widest > 0 ? 100 * role.tokens / widest : 0).toFixed(2) + '%';
+        for (const m of role.models) { const part = el('i', 'rs-card-mseg'); part.style.background = m.color; part.style.width = (role.tokens > 0 ? 100 * m.tokens / role.tokens : 0).toFixed(3) + '%'; fill.append(part); }
+        bar.append(fill); grid.append(row, bar);
+      }
+      if (grid) {
+        const legend = el('div', 'rs-card-mkey'); legend.append(el('span', 'rs-card-mkey-head', 'Models'));
+        for (const m of words.models) { const entry = el('span', 'rs-card-mkey-item'), mark = el('i', 'rs-swatch'); mark.style.background = m.color; entry.append(mark, el('span', '', m.label + ' ' + m.share)); legend.append(entry); }
+        out.push(grid, legend);
+      }
       for (const [cls, text] of words.lines.filter(line => line[0] === 'rs-card-foot')) out.push(el('div', cls, text));
       if (state.error) out.push(el('div', 'rs-card-line', '⚠ The last read failed (' + state.error + '): these are the last good numbers.'));
       return out;
@@ -345,7 +390,7 @@ const opcRunningGauges = (() => {
   }
 
   return {RANGES, RANGE_KEY, HEIGHT, ROLE_COLORS, rangeOf, gaugeBucket, gaugeRequest, roleColor, roleName, matchEntry, gaugeBars, sharedScale, barPixels, barPitch,
-    rangeWords, scaleWords, gaugeWords, summaryWords, mount};
+    rangeWords, scaleWords, gaugeWords, summaryWords, MODEL_PALETTE, modelColor, modelName, mount};
 })();
 globalThis.opcRunningGauges = opcRunningGauges;
 if (typeof module !== 'undefined' && module.exports) module.exports = opcRunningGauges;

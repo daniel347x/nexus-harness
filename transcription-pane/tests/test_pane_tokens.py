@@ -1202,6 +1202,18 @@ def test_gauges_are_the_views_own_fold_by_program_and_seat_role_given_whole(ledg
         assert by_bucket[series['key']] == [sum(values[name][i] for name in ('fresh', 'cacheRead', 'cacheWrite', 'output', 'reasoning'))
                                             for i in range(count)], series['key']
     assert g['programs'][FULL]['usageUnknown'] == 1                      # the round trip of unknown usage is counted, never a token
+    by_model = pane_tokens.read({'schemaVersion': 1, 'last': 3 * H, 'bucket': 3600, 'groupBy': ['program', 'model'], 'top': 40}, ledger)
+    models = [model['key'] for model in g['models']]       # every model in the window, largest first, as the view orders them
+    assert models == [column['key'] for column in by_model['pivot']['columns']] and {'claude-opus-5-5', 'gpt-6.2-sol', 'deepseek-v4.1-flash'} <= set(models)
+    split = {}
+    for key, program in g['programs'].items():             # each role's tokens split exactly into the models that spent them
+        assert program['models'] == sorted(program['models']) and all(part[2] > 0 for part in program['models'])
+        assert {part[0] for part in program['models']} == {cell[1] for cell in program['cells']}, key
+        for role in {cell[1] for cell in program['cells']}:
+            assert sum(p[2] for p in program['models'] if p[0] == role) == sum(c[2] for c in program['cells'] if c[1] == role), (key, names[role])
+        for _, model, tokens in program['models']:
+            split[key, models[model]] = split.get((key, models[model]), 0) + tokens
+    assert split == {(cell['row'], cell['column']): cell['tokens'] for cell in by_model['pivot']['cells'] if cell['tokens'] and cell['row'] in g['programs']}
 
 
 def test_gauges_give_the_sessions_outside_a_program_one_by_one_with_the_ledgers_own_key(ledger):
@@ -1214,12 +1226,14 @@ def test_gauges_give_the_sessions_outside_a_program_one_by_one_with_the_ledgers_
     assert not {'cond', 'impl21', 'qcond', 'qw', QUIET, ANCIENT} & set(g['sessions'])     # a program's own sessions are its program's
     for sid, session in g['sessions'].items():
         assert sum(cell[1] for cell in session['cells']) == session['tokens'] > 0 and session['cells'] == sorted(session['cells'])
+        assert sum(part[1] for part in session['models']) == session['tokens'] and session['models'] == sorted(session['models'])
     by = {sid: (session['program'], session['via'], names[session['role']]) for sid, session in g['sessions'].items()}
     assert by[INBOX19] == by[INBOX18] == ('lane:inbox', None, 'inbox agent') and by[ALLOC] == ('lane:allocator', None, 'allocator')
     assert by[HELPJOB] == ('lane:unattributed', None, 'helper') and by['job'] == ('lane:unattributed', None, 'quick worker')
     assert by['cc-fork1'] == (QUICK, 'forklift', 'fork / forklift') and by['mgr'] == ('lane:managers', None, 'Manager')
     assert by['ghost'] == ('lane:unattributed', None, 'unknown')                         # round trips with no session row at all
     assert g['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+    assert 'claude-fable-5-2' in {g['models'][part[0]]['key'] for part in g['sessions']['mgr']['models']}   # the Manager's own model
     assert g['sessions'][INBOX19]['tokens'] == running_tokens('k1', 'k2') and g['sessions'][INBOX19]['cells'] == [
         [0, running_tokens('k1')], [2, running_tokens('k2')]]
     assert g['programs']['lane:inbox']['tokens'] == running_tokens('k1', 'k2', 'k4') and g['programs']['lane:inbox']['label'] == 'Inbox agent'

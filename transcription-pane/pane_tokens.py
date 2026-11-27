@@ -1304,7 +1304,7 @@ def _outside(entry):
 #   id=opc-pane@_gauges,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one run of the pane's own Fold by program and seat role over the window, so every figure is the Tokens view's for the same window (tokens with cache reads; a round trip in the window that holds its recorded time, in the bucket of its start; program by _program, forklift_programs, _lane). It gives the fold whole, whatever is running, for the keys that may be running now (recent: a program or lane with a round trip in the last GAUGE_PROGRAM_DAYS before the window's end, a session outside a program in the last GAUGE_SESSION_DAYS): roles (every seat role with tokens in the window, largest first; unknown tagged missing), programs (each recent program handle and lane with tokens in the window: tokens, round trips, those of unknown usage, and sparse cells [bucket, role index, tokens]), sessions (the recent ones outside a program of their own, the lanes' and a forklift's: the ledger's program key, via, role index, tokens and cells [bucket, tokens], for an entry that is a session tree), standing (the lanes that are one standing agent: the inbox agent, the allocator), and known (the recent keys with no round trip in this window: a program's or lane's newest round trip, an outside session's with its program key), so the page can tell an entry with no tokens in the range from one the ledger does not hold. With the frontier (asOf, builtAt, buildSeconds) like every answer; no titles, rates or lifetime totals are read. The page matches rows to keys and draws (static/running-gauges.js). Reads only; kept by build like any answer.,
+#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one run of the pane's own Fold by program and seat role over the window, so every figure is the Tokens view's for the same window (tokens with cache reads; a round trip in the window that holds its recorded time, in the bucket of its start; program by _program, forklift_programs, _lane). It gives the fold whole, whatever is running, for the keys that may be running now (recent: a program or lane with a round trip in the last GAUGE_PROGRAM_DAYS before the window's end, a session outside a program in the last GAUGE_SESSION_DAYS): roles (every seat role with tokens in the window, largest first; unknown tagged missing), programs (each recent program handle and lane with tokens in the window: tokens, round trips, those of unknown usage, and sparse cells [bucket, role index, tokens]), sessions (the recent ones outside a program of their own, the lanes' and a forklift's: the ledger's program key, via, role index, tokens and cells [bucket, tokens], for an entry that is a session tree), models (every model with tokens in the window, largest first, unknown tagged missing; each program's models [role index, model index, tokens] and each session's [model index, tokens]: the same round trips, bucket clamp and session cut as the fold, split by the model that spent them, from one more grouped read of the window, so the gauge's hover can split each seat role by model), standing (the lanes that are one standing agent: the inbox agent, the allocator), and known (the recent keys with no round trip in this window: a program's or lane's newest round trip, an outside session's with its program key), so the page can tell an entry with no tokens in the range from one the ledger does not hold. With the frontier (asOf, builtAt, buildSeconds) like every answer; no titles, rates or lifetime totals are read. The page matches rows to keys and draws (static/running-gauges.js). Reads only; kept by build like any answer.,
 # ]
 def _gauges(conn, lib, directory, plan_, window, frontier):
     """One answer for every gauge of the Running list; see the beacon above."""
@@ -1360,6 +1360,28 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
             mine['cells'].append([bucket, tokens])
     for entry in sessions.values():
         entry['cells'].sort()
+    # The models: the same round trips (window, bucket clamp, tokens) read once more by session and model, and filed as the
+    # fold files them, so each program's role tokens and each outside session's tokens split exactly into their models.
+    models, by_program, by_session = collections.Counter(), {}, {}
+    query = (f'SELECT CAST((min(max({START}, :lo), :hi) - :t0) / :size AS INTEGER), c.session_id, c.model, sum({TOKENS}) '
+             'FROM calls c WHERE c.timestamp >= :f AND c.timestamp < :t GROUP BY 1, 2, 3')
+    for bucket, sid, model, tokens in conn.execute(query, {'f': f, 't': t, 't0': t0, 'size': size, 'lo': f, 'hi': t - 0.001}):
+        key = model or '~none'
+        models[key] += tokens or 0                     # every model the view names, a round trip of unknown usage's too
+        if not tokens:
+            continue
+        e, bucket = directory.entry(sid), min(max(int(bucket), 0), count - 1)
+        role = index.get(fold.value('role', e, None, None)[0])
+        if e['program'] in programs and role is not None:
+            by_program.setdefault(e['program'], collections.Counter())[role, key] += tokens
+        if sid in sessions and (sid in recent_sessions or t0 + (bucket + 1) * size >= session_cut):
+            by_session.setdefault(sid, collections.Counter())[key] += tokens
+    model_order = sorted(models, key=lambda key: (-models[key], key))
+    model_index = {key: n for n, key in enumerate(model_order)}
+    for key, entry in programs.items():
+        entry['models'] = sorted([role, model_index[model], tokens] for (role, model), tokens in by_program.get(key, {}).items())
+    for sid, entry in sessions.items():
+        entry['models'] = sorted([model_index[model], tokens] for model, tokens in by_session.get(sid, {}).items())
     known = {'programs': {key: int(last) for key, last in sorted(recent_programs.items()) if key not in fold.rows},
              'sessions': {sid: [int(last), directory.sessions[sid]['program']] for sid, last in sorted(recent_sessions.items())
                           if sid not in sessions},
@@ -1376,6 +1398,8 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
             'roles': [{'key': key, 'label': key, 'tag': tags[key], 'tokens': fold.columns[key].tokens(),
                        'trips': int(fold.columns[key].t[TRIPS])} for key in order],
             'programs': programs, 'sessions': sessions,
+            'models': [{'key': key, 'label': 'model unknown' if key == '~none' else key, 'tag': MISSING if key == '~none' else 'value',
+                        'tokens': models[key]} for key in model_order],
             'standing': {'lane:' + lane: lanes[lane] for lane in sorted(set(lib.usage.STANDING_ROOTS.values()))},
             'known': known,
             'total': {'tokens': fold.total.tokens(), 'trips': int(fold.total.t[TRIPS]), 'sessions': len(fold.total.sessions)},

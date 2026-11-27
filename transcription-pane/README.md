@@ -2301,7 +2301,8 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   30 d, remembered (`pane_running_gauge_range_v1`). **Hover the key** for every role drawn with its colour and tokens, and
   the scale (*full bar = 657 K / 1 h*). The bucket is automatic: the widest that still
   gives twelve bars (5 min, 15 min, 1 h, 6 h, a day). **Hover a gauge** for its numbers (the entry, the range, the largest
-  bar, the total by seat role); the rest of the line keeps its Programs hover. A program is matched by its handle and is the
+  bar, the total by seat role and, beside each role in the card's free room, a bar of its tokens split by model, as long as
+  its share of the largest role, with the models' key under them; a pane server from before models shows the roles alone); the rest of the line keeps its Programs hover. A program is matched by its handle and is the
   Tokens pane's own program row; a freestanding entry (a quick worker or fork with everything under it) by its sessions; a
   standing agent (the inbox agent, the allocator) is its whole lane, every session of it in the range. No tokens in the
   range is an empty gauge (its baseline alone), never a bar; an entry the ledger does not hold has a dashed baseline and says
@@ -4227,7 +4228,8 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   thread and keeps each answer until the next ledger build. Programs, lanes, forklift links and points are the CLI's own
   helpers (`oc_view_usage`, `oc_posture`); lines are `usage_db_lines`' stored labels and `coverage`. `GET /api/telemetry`
   (the Programs rows) is another route. Asked with `gauges` (a window and a bucket, nothing else) the route answers
-  `_gauges` instead: the same fold by program and seat role given whole, for the Running list's token gauges (*▾ Running*).
+  `_gauges` instead: the same fold by program and seat role given whole, each program's and outside session's tokens also
+  split by model (`models`), for the Running list's token gauges (*▾ Running*).
   Every answer carries the ledger's frontier (`asOf`, `builtAt`) and `buildSeconds`,
   the median gap between its newest builds (`_pace`). With two dimensions the pivot carries its split bucket by bucket
   (`pivot.split`, `_split`: each timeline series in each bucket by every column it has there, sparse, with the columns the

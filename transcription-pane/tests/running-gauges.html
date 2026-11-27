@@ -123,6 +123,10 @@
     check('and the total by seat role, each with its swatch ['+roleRows.map(n=>n.textContent).join(' | ')+']',roleRows.length===5&&/^Conductor 522 K · 30%$/.test(roleRows[0].textContent)&&
       roleRows.every(n=>rect(n.firstElementChild).width===8)&&w.getComputedStyle(roleRows[1].firstElementChild).backgroundColor===rgb(G.ROLE_COLORS.implementer)&&
       /^One scale for every gauge: a full-height bar is 657 K in 1 h\.$/.test(said.at(-2)[1])&&rect(card).right<=w.innerWidth&&rect(card).bottom<=w.innerHeight);
+    const mbars=[...card.querySelectorAll('.rs-card-mbar')],mkey=card.querySelector('.rs-card-mkey'),mid=n=>(rect(n).top+rect(n).bottom)/2;
+    check('beside every role, on its line, its tokens by model in the card\'s free room, the largest role a full bar, and the models\' key under them ['+(mkey?mkey.textContent.slice(0,70):'no key')+']',mbars.length===5&&
+      mbars.every((b,i)=>rect(b).left>=rect(roleRows[i].lastElementChild).right&&rect(b).right<=rect(card).right&&Math.abs(mid(b)-mid(roleRows[i]))<=3&&b.querySelectorAll('.rs-card-mseg').length>0)&&
+      mbars.some(b=>Math.abs(rect(b.firstElementChild).width-rect(b).width)<=1)&&shown(mkey)&&/^Models/.test(mkey.textContent)&&rect(mkey).top>=rect(mbars.at(-1)).bottom);
     leave(gauge);await sleep(10);
     check('off the gauge, on the line: the entry\'s Programs facts as before',!card.hidden&&card.children[1].textContent==='full program · busy'&&/its Programs facts/.test(card.textContent));
     leave(row);await sleep(10);

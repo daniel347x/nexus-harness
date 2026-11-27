@@ -123,6 +123,16 @@ test('a gauge\'s hover gives the entry, the range, the largest bucket and the to
   assert.deepEqual(words.roles.map(role => role.label), ['Conductor', 'implementer', 'helper', 'RECON', 'test analyst']);
   assert.equal(sum(words.roles.map(role => role.tokens)), match.tokens);
   assert.ok(words.roles.every(role => /^#[0-9a-f]{6}$/.test(role.color) && /%$/.test(role.share)));
+  // beside each role, its tokens by the model that spent them; the entry's models, the largest first, are the card's key
+  assert.ok(words.roles.every(role => role.models.length > 0 && sum(role.models.map(m => m.tokens)) === role.tokens && role.models.every(m => /^#[0-9a-f]{6}$/.test(m.color))));
+  assert.equal(sum(words.models.map(m => m.tokens)), match.tokens);
+  assert.deepEqual(words.models.map(m => m.tokens), words.models.map(m => m.tokens).sort((a, b) => b - a));
+  assert.ok(words.models.some(m => m.label === 'claude-opus-5-5'));
+  const bare = structuredClone(DAY); delete bare.gauges.models; for (const p of Object.values(bare.gauges.programs)) delete p.models;   // a server from before models
+  const plain = G.matchEntry(ITEMS[0], bare), plainWords = G.gaugeWords(ITEMS[0], plain, G.gaugeBars(plain, bare), bare, bars.max, EDGE);
+  assert.ok(plainWords.roles.every(role => role.models.length === 0) && plainWords.models.length === 0);
+  const inboxBars = G.gaugeBars(G.matchEntry(ITEMS[2], DAY), DAY);   // a standing agent's lane with its own tree: the models merge as the cells do
+  assert.ok(inboxBars.roles.length > 0 && inboxBars.roles.every(role => sum(role.models.map(m => m.tokens)) === role.tokens));
   const inbox = G.matchEntry(ITEMS[2], DAY), said = G.gaugeWords(ITEMS[2], inbox, G.gaugeBars(inbox, DAY), DAY, bars.max, EDGE).lines[2][1];
   assert.match(said, /· Inbox agent: every session of it in the range \(this one’s own: /);
   assert.equal(G.scaleWords(bars.max, DAY), 'full bar = ' + C.fmtTokens(bars.max) + ' / 1 h'); assert.equal(G.scaleWords(0, DAY), 'no tokens in range');
@@ -319,7 +329,11 @@ test('the pointer on a gauge shows its numbers in the row\'s own hover card; off
   assert.match(lines[1][1], /^Tokens · last 24 h, a bar per 1 h · ledger through /);
   assert.match(lines[2][1], /^Total 1\.8 M tokens \(1,761,920, cache reads included\) · \[ap:FULLAA\]$/);
   assert.match(lines[3][1], /^Largest bar: /);
-  assert.deepEqual(lines.filter(l => l[0] === 'rs-card-role').map(l => l[1].split(' ')[0]), ['Conductor', 'implementer', 'helper', 'RECON', 'test']);
+  const grid = h.card.children.find(c => c.className === 'rs-card-roles'), roleRows = grid.children.filter(c => c.className === 'rs-card-role'), modelBars = grid.children.filter(c => c.className === 'rs-card-mbar');
+  assert.deepEqual(roleRows.map(c => c.textContent.split(' ')[0]), ['Conductor', 'implementer', 'helper', 'RECON', 'test']);
+  assert.equal(modelBars.length, 5, 'a model bar beside every role'); assert.ok(modelBars.some(bar => bar.children[0].style.width === '100.00%'), 'the largest role is a full bar');
+  assert.ok(modelBars.every(bar => bar.children[0].children.length > 0 && /by model: /.test(bar.getAttribute('aria-label'))));
+  assert.equal(lines.at(-3)[0], 'rs-card-mkey'); assert.match(lines.at(-3)[1], /^Models.*claude-opus-5-5 \d/);
   assert.match(lines.at(-2)[1], /^One scale for every gauge/); assert.deepEqual(lines.at(-1), ['rs-card-foot', 'Click: open it in the Conversation pane']);
   gauge.onpointerleave();
   assert.deepEqual(h.card.children.map(c => c.className).slice(0, 2), ['rs-card-title', 'rs-card-kind']); assert.equal(h.card.children[1].textContent, 'full program · busy', 'the Programs facts again');
