@@ -23,11 +23,11 @@
     let stripClock=0;Object.defineProperty(w.performance,'now',{value:()=>stripClock});
     w.addEventListener('error',e=>errors.push(e.message));w.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
     const FULL='[ap:FULLAA]',QUICK='[ap:QUICKA]';
-    const item=(key,kind,name,ledger,extra={})=>({key,kind,name,title:name,handle:null,busy:1,waiting:0,lines:['its Programs facts'],sessions:[],opens:'it',ledger,started:T0-6*H,...extra});
+    const item=(key,kind,name,ledger,extra={})=>({key,kind,name,title:name,handle:null,busy:1,waiting:0,lines:['its Programs facts'],sessions:[],opens:'it',ledger,started:T0-6*H,firstAt:T0-6*H,lastAt:T0,...extra});
     const ITEMS=[item('p:FULLAA','full','Full one',{program:FULL},{progress:{text:'~40% · Leg 3 of 5: the App rows',at:T0-2400,by:'Conductor -001'}}),item('p:QUICKA','quick','Quick one',{program:QUICK},{progress:{text:'two lines: the parser ~60%, the App rows just started',at:T0-3600,by:'Conductor -001'}}),
       item('s:ses_inbox19','quick-worker','Inbox-019',{sessions:['ses_inbox19','ses_helpjob']}),item('s:job','quick-worker','A small job',{sessions:['job']}),
       item('s:cc-fork1','forklift','🚜 the quick fixture',{sessions:['cc-fork1']}),item('s:cc-quiet','quick-worker','A job gone quiet',{sessions:['cc-quiet']}),
-      item('s:cc-none','quick-worker','A stranger to the ledger',{sessions:['cc-none']}),item('s:cc-new','fork','🍴 just started',{sessions:['cc-new']},{started:EDGE+60})];
+      item('s:cc-none','quick-worker','A stranger to the ledger',{sessions:['cc-none']},{firstAt:null,lastAt:null}),item('s:cc-new','fork','🍴 just started',{sessions:['cc-new']},{started:EDGE+60})];
     const state={snapshot:{schemaVersion:1,source:'live',items:ITEMS},recent:[],asked:[],opens:[],next:false,fail:false,oldFixed:false};
     const RANGE={3600:'1h',21600:'6h',86400:'24h',604800:'7d',2592000:'30d'};
     w.fetch=async(url,options={})=>{
@@ -57,7 +57,26 @@
       return bad;};
     // ================================================================ a gauge at the left of every entry
     const lines=rows();
-    check('eight entries, each a line that starts with its gauge: a canvas, then the name, state and progress cell',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress'])&&r.firstElementChild.tagName==='CANVAS'));
+    check('eight entries, each a line that starts with its gauge: a canvas, then the name, state and progress cell, with the activity span appended last',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress','rs-span'])&&r.firstElementChild.tagName==='CANVAS'));
+    check('the activity span sits between the far-left gauge and the name, smaller and gray, labelled from first to latest activity',
+      lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),s=rect(span),g=rect(r.firstElementChild),n=rect(r.querySelector('.rs-name')),style=w.getComputedStyle(span);
+        return span.textContent==='6h 0m'&&g.right<=s.left&&s.right<=n.left&&Math.abs(n.left-s.right-6)<0.5&&s.top>=g.top-2&&
+          style.fontSize==='10px'&&style.opacity==='0.85'&&style.color===w.getComputedStyle(r.querySelector('.rs-state')).color&&
+          span.title==='6h 0m from first to latest activity'&&r.getAttribute('aria-label').includes(span.title);}));
+    const unknownSpan=lines[6].querySelector('.rs-span'),unknownName=lines[6].querySelector('.rs-name');
+    check('an unknown span is hidden with no extra gap after the gauge',unknownSpan.hidden&&!shown(unknownSpan)&&Math.abs(rect(unknownName).left-rect(lines[6].firstElementChild).right-6)<0.5);
+    // No gauge is a supported mount too: exercise all four gauge/span combinations with the actual stylesheet.
+    const noGaugeBox=d.createElement('section');noGaugeBox.id='span-no-gauge-fixture';noGaugeBox.className='running-strip';
+    noGaugeBox.innerHTML='<button class="rs-toggle"></button><span class="rs-summary"></span><div class="rs-list"></div><div class="rs-card" hidden></div>';
+    pane.append(noGaugeBox);
+    const noGaugeDoc={getElementById:id=>id==='running-strip'?noGaugeBox:d.getElementById(id),createElement:tag=>d.createElement(tag),body:d.body,defaultView:w,hidden:false,addEventListener(){}};
+    const noGauge=w.opcRunningStrip.mount(noGaugeDoc,{frame:()=>({contentWindow:{opcSidebar:{running:()=>({schemaVersion:1,source:'live',items:[ITEMS[0],ITEMS[6]]})}}}),gauges:null,storage:null,timers:{setInterval(){},clearInterval(){}}});
+    const bare=[...noGaugeBox.querySelectorAll('.rs-line')],contentLeft=r=>rect(r).left+parseFloat(w.getComputedStyle(r).borderLeftWidth)+parseFloat(w.getComputedStyle(r).paddingLeft);
+    check('without a gauge, a known span starts at the content edge; without either, the name starts there, with progress still under its name',
+      bare.length===2&&Math.abs(rect(bare[0].querySelector('.rs-span')).left-contentLeft(bare[0]))<0.5&&
+      Math.abs(rect(bare[1].querySelector('.rs-name')).left-contentLeft(bare[1]))<0.5&&
+      Math.abs(rect(bare[0].querySelector('.rs-progress')).left-rect(bare[0].querySelector('.rs-name')).left)<0.5);
+    noGauge.stop();noGaugeBox.remove();
     check('progress sits on its own second line: a percentage bar and label, or the words, without changing the token gauge',
       lines[0].querySelector('.rs-progress-fill').style.width==='40%'&&lines[0].querySelector('.rs-progress-pct').textContent==='~40%'&&
       lines[1].querySelector('.rs-progress-text').textContent===ITEMS[1].progress.text&&!lines[1].querySelector('.rs-progress-bar')&&lines[2].querySelector('.rs-progress').hidden);
@@ -172,13 +191,17 @@
     check('unfolded: the gauges and their key are back as they were',shown(key)&&rows().length===8&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
     // ================================================================ Recently finished: the same gauges at each program's own end
     state.snapshot={schemaVersion:1,source:'live',items:ITEMS.slice(2)};
-    state.recent=Object.entries(F).map(([kind,f])=>item('p:'+f.program.slice(4,-1),kind,'Finished '+kind,{program:f.program},{endedAt:f.end,busy:0,progress:{text:'100% · waiting on Dan',at:f.end,by:'Conductor -001'}}));
+    state.recent=Object.entries(F).map(([kind,f])=>item('p:'+f.program.slice(4,-1),kind,'Finished '+kind,{program:f.program},{endedAt:f.end,firstAt:f.end-3*86400-7*H,lastAt:f.end,busy:0,progress:{text:'100% · waiting on Dan',at:f.end,by:'Conductor -001'}}));
     strip.tick(true);stripClock+=30000;strip.tick(true);await sleep(80);
     const recent=d.querySelector('.rs-recent'),recentList=recent.querySelector('.rs-recent-list'),ended=()=>[...recentList.children],fixedReads=()=>state.asked.filter(body=>body.from!==undefined);
     const liveScale=G.sharedScale(ITEMS.slice(2).map(it=>G.gaugeBars(G.matchEntry(it,gauges.state.answer),gauges.state.answer)));
     check('finished entries have the same canvas at the left, the same bucket rule and colours, and keep the progress under the name',
       ended().length===2&&ended().every(r=>r.matches('.rs-line.rs-ended')&&r.firstElementChild.tagName==='CANVAS'&&rect(r.firstElementChild).height===14&&rect(r.firstElementChild).right<=rect(r.children[1]).left&&
         r.querySelector('.rs-progress-fill').style.width==='100%'&&gauges.model(r.dataset.key).answer.bucket.seconds===3600));
+    check('finished entries show their first-to-latest span before the name, after the gauge, with progress aligned under the name',
+      ended().every(r=>{const s=r.querySelector('.rs-span'),n=r.querySelector('.rs-name');return s===r.lastElementChild&&s.textContent==='3d 7h'&&shown(s)&&
+        rect(r.firstElementChild).right<=rect(s).left&&rect(s).right<=rect(n).left&&Math.abs(rect(r.querySelector('.rs-progress')).left-rect(n).left)<0.5&&
+        r.getAttribute('aria-label').includes('3d 7h from first to latest activity');}));
     check('each fixed request is the selected duration ending at that program’s own last activity, never now',
       same(fixedReads(),state.recent.map(it=>G.finishedRequest('24h',it.endedAt)))&&ended().every(r=>{const m=gauges.model(r.dataset.key);return m.answer.window.to===m.item.endedAt&&m.answer.window.from===m.item.endedAt-86400&&m.answer.window.to!==m.answer.asOf;}));
     check('finished bars use their own shared scale, leave running unchanged, and draw pixel for pixel using each window’s own role indexes',

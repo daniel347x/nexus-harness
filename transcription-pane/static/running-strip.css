@@ -22,19 +22,22 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 /* However many entries there are, they scroll inside the section, never pushing the box further down. */
 .rs-list { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; min-width: 0; min-height: 0; overflow-y: auto; }
 .rs-list[hidden] { display: none; }
-/* One entry is a small rounded box. Its first line is the gauge, the name and, at the right, busy or waiting; a program's
+/* One entry is a small rounded box. Its first line is the gauge, the activity span, the name and, at the right, busy or waiting; a program's
    progress, when its card has one, fills a second line under the name, so the name and the progress each get the whole
    width. An entry without progress stays one line. A grid places them, so the row's children keep their order. */
-.rs-line { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 6px; align-items: baseline;
+.rs-line { flex: none; display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; column-gap: 0; align-items: baseline;
   box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 1px 4px 1px 6px; border: 1px solid var(--line); border-radius: 4px;
   background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
-.rs-name { grid-column: 2; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rs-state { grid-column: 3; grid-row: 1; color: var(--dim); white-space: nowrap; }
+/* Margins belong to present cells: empty gauge/span tracks leave no gap. */
+.rs-span { grid-column: 2; grid-row: 1; margin-right: 6px; white-space: nowrap; color: var(--dim); opacity: .85; font-size: 10px; font-variant-numeric: tabular-nums; }
+.rs-span[hidden] { display: none; }
+.rs-name { grid-column: 3; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-state { grid-column: 4; grid-row: 1; margin-left: 6px; color: var(--dim); white-space: nowrap; }
 /* A program's progress line (its 📇 Card, written by its Conductor) on the entry's second line, starting under the name:
    a small bar and the number when the line starts with a percentage, then any words, ellipsized, then how old it is; the
    hover has it whole. */
-.rs-progress { grid-column: 2 / 4; grid-row: 2; min-width: 0; display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; }
+.rs-progress { grid-column: 3 / 5; grid-row: 2; min-width: 0; display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; }
 .rs-progress[hidden] { display: none; }
 .rs-progress-bar { flex: none; align-self: center; display: inline-block; width: 28px; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .rs-progress-fill { display: block; height: 100%; background: var(--green); }
@@ -56,7 +59,7 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 /* The token gauges (running-gauges.js): at the left of every entry's first line a small canvas, a bar per time bucket stacked
    by seat role, every gauge on one scale; over the list their key, one line whatever the section's width (a swatch per role
    drawn, as many as fit and +N, then the range), so it never takes the list's room nor moves what is below. */
-.rs-gauge { grid-column: 1; grid-row: 1; align-self: center; display: block; }
+.rs-gauge { grid-column: 1; grid-row: 1; margin-right: 6px; align-self: center; display: block; }
 .rs-line:has(.rs-gauge) { padding-left: 2px; }
 .rs-key { flex: none; display: flex; flex-wrap: nowrap; align-items: center; gap: 0 8px; min-width: 0; overflow: hidden; padding: 0 2px 1px 2px; color: var(--dim); }
 .rs-key[hidden], .rs-key-item[hidden], .rs-key-more[hidden], .rs-key-note[hidden] { display: none; }

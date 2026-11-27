@@ -2320,6 +2320,12 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the ledger as the Tokens band does (`tokens-core.js` `nextCheck` on `PROBE`: a small check when one is due, the gauges read
   again only when the build changed). It has no timer of its own (the strip's tick drives it), so folded, empty, hidden or
   with the tab away it asks nothing. A pane server from before the flag: the key says it needs its restart.
+- **First to latest activity:** between the sparkline and the name, a smaller, lighter gray span shows how long the entry
+  has been going, or how long it took: `2w 3d`, `3d 7h`, `7h 30m`. It floors both units and always keeps the second unit at
+  or above an hour (`2w 0d`, `3d 0h`, `1h 0m`); under an hour, whole minutes (`30m`), under a minute, `<1m`.
+  Unknown endpoints leave it hidden, with no empty gap. It uses the listed sessions' existing `programFacts`: first activity
+  (creation when the first is unknown) to latest activity, never a clock ticking to now or a seal time. A freestanding
+  worker includes its subtree. The sparkline stays at the far left, and progress still starts under the name.
 - **Where it reads:** nothing of its own. Once a second it reads the sessions frame's Programs list
   (`opcSidebar.running`, `sessions.js` `runningItems`: the same rows, reads and activity map as Running now) and repaints
   only on a change. After the first live read, missing or loading reads keep the displayed list and its gauges; only a live
@@ -2336,7 +2342,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   quick, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
   default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30; remembered,
   `pane_running_recent_count`; *5 of 41 in 3d* when more fall in the window), so an entry that drops off the list is still
-  there to find, while the running count stays plain. The section sits well apart from the entries on a very mild red. Each is a dashed box: the name, how long
+  there to find, while the running count stays plain. The section sits well apart from the entries on a very mild red. Each is a dashed box: the same first-to-latest activity span before the name, how long
   ago it was last active, and on a second line its card's last progress line (often a final *100% · waiting on Dan*). At its
   left, the same token gauge uses the **range selected in the gauges' key**, ending at **that program's last activity**,
   not now: choosing 1 h shows its final hour. Finished gauges share their **own** vertical scale, separate from running,
@@ -2350,9 +2356,9 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the list still shows, its 30-second hold included. From `opcSidebar.recent` (`sessions.js` `recentItems` /
   `recentPrograms`: the 40 newest by `programFacts.activityAt`); their progress lines are asked with the running programs'.
 
-Code: `static/running-strip.js` (`mount`, `progressParts`, `ageText`, `recentView`), `running-strip.css`,
+Code: `static/running-strip.js` (`mount`, `spanText`, `progressParts`, `ageText`, `recentView`), `running-strip.css`,
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's
-`ledger` and `started` are the gauges' keys, and its `progress` is the card's line), the progress route
+`ledger` and `started` are the gauges' keys, `firstAt` and `lastAt` are the activity span's seconds, and `progress` is the card's line), the progress route
 `GET /api/program-cards/progress` (`pane_program_cards.progress`), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
 (`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `finishedRequest`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: a page reload
 (the gauges' and progress routes: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
@@ -2360,7 +2366,7 @@ progress route's cases in `tests/test_program_cards_routes.py`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
 pixel for pixel, the key, the range, the hover, and that nothing below the section moves).
-The finished-gauge addition uses the existing route unchanged: a page reload only, no new pane-server restart.
+The finished gauges and activity spans use the existing routes unchanged: a page reload only, no new pane-server restart.
 
 ### Claude accounts: new-work default and separate full restart
 

@@ -7,7 +7,9 @@
    a section of its own (index.html #running-pane, its height set by the bar under it), so emptying, refilling or hiding the
    strip never moves the dictation box below; running-strip.css says how. At the left of every entry sits its token gauge and
    over the list their key (running-gauges.js, which reads the usage ledger through POST /api/tokens; this module only gives
-   it the rows and its tick). On a second line under a program's name sit its 📇 Card's Conductor-written progress and its
+   it the rows and its tick). Between the gauge and the name, a small gray span gives first to latest activity, in two
+   units at or above an hour (weeks/days, days/hours, hours/minutes), else whole minutes or <1m; unknown stays hidden.
+   On a second line under a program's name sit its 📇 Card's Conductor-written progress and its
    age; the hover carries the whole line. Under the running entries, past a dotted line, a folding Recently finished section
    (opcSidebar.recent: programs not running now, newest last activity first; recentView picks the window, 1 h to 3 d,
    remembered) keeps what has just stopped, so an entry that drops off the list is still there to find. */
@@ -51,6 +53,17 @@
   }
   // How long ago a finished program was last active: just now, 12m ago, 3h ago, 2d ago.
   function agoText(at, now = Date.now()) { const age = ageText(at, now); return age === null ? 'unknown' : age === 'now' ? 'just now' : age + ' ago'; }
+  // First to latest activity, in seconds: floor both units, keeping a zero second unit at or above an hour.
+  function spanText(firstAt, lastAt) {
+    if (typeof firstAt !== 'number' || typeof lastAt !== 'number' || !Number.isFinite(firstAt) || !Number.isFinite(lastAt)) return null;
+    const seconds = lastAt - firstAt;
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    const minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+    if (days >= 7) return Math.floor(days / 7) + 'w ' + days % 7 + 'd';
+    if (days >= 1) return days + 'd ' + hours % 24 + 'h';
+    if (hours >= 1) return hours + 'h ' + minutes % 60 + 'm';
+    return minutes ? minutes + 'm' : '<1m';
+  }
   // @beacon[
   //   id=opc-pane@recentView,
   //   slice_labels=opc-pane,
@@ -71,7 +84,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css); on its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. Under the entries, past a dotted line, the Recently finished section (opcSidebar.recent through recentView): programs not running now, last active within the chosen window (1h, 3h, 6h, 1d default, 3d; remembered), newest first, at most 30, each a dashed box with how long ago and its card's last progress line; it folds on its own (remembered), shows only when one finished within three days, has the same hover and click, and never repeats a running entry. Finished rows have the same gauge slot and numbers hover; sync receives only the finished rows showing, for the key's range ending at each endedAt, on their own shared scale. Moving between lists keeps slot ownership intact. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
+  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css): gauge at the far left, then a small gray first-to-latest activity span (spanText, hidden when unknown), then its name and state. The span is appended last in the DOM and placed before the name by the grid; its title and the row's accessible label explain it. On its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. Under the entries, past a dotted line, the Recently finished section (opcSidebar.recent through recentView): programs not running now, last active within the chosen window (1h, 3h, 6h, 1d default, 3d; remembered), newest first, at most 30, each a dashed box with the same activity span, how long ago and its card's last progress line; it folds on its own (remembered), shows only when one finished within three days, has the same hover and click, and never repeats a running entry. Finished rows have the same gauge slot and numbers hover; sync receives only the finished rows showing, for the key's range ending at each endedAt, on their own shared scale. Moving between lists keeps slot ownership intact. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
@@ -103,7 +116,7 @@
     let liveItems = null;                         // insertion order is the displayed order, not a partially refilled read's order
     const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
-    const rows = new Map(), parts = new Map();   // parts: a row's own name, state and progress spans
+    const rows = new Map(), parts = new Map();   // parts: a row's own name, state, progress and activity spans
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
       const api = sidebar();
@@ -127,8 +140,9 @@
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
       const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
-      const cell = progressCell(own.progress, item);
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+      const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
+      own.span.textContent = span || ''; own.span.hidden = span === null; own.span.title = span ? span + ' from first to latest activity' : '';
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
@@ -147,20 +161,21 @@
       }
       return cell;
     }
-    // A recently finished program: its name, how long ago it was last active, and its card's last progress line under them.
+    // A recently finished program: its activity span, name, how long ago it was last active, and its card's last progress line under the name.
     function fillRecent(row, item) {
       const name = item.name || item.handle || '(no name recorded)', ago = agoText(item.endedAt), own = parts.get(row);
       row.dataset.kind = item.kind; own.name.textContent = name; own.state.textContent = ago;
-      const cell = progressCell(own.progress, item);
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+      const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
+      own.span.textContent = span || ''; own.span.hidden = span === null; own.span.title = span ? span + ' from first to latest activity' : '';
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     function line(item) {
       const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress')}; parts.set(row, own);
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
       // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
       appendGauge(row, item);
-      row.append(own.name, own.state, own.progress);
+      row.append(own.name, own.state, own.progress, own.span);
       return wire(row);
     }
     function appendGauge(row, item) {
@@ -180,8 +195,8 @@
     }
     function recentLine(item) {
       const row = element(doc, 'button', undefined, 'rs-line rs-ended'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress')}; parts.set(row, own);
-      appendGauge(row, item); row.append(own.name, own.state, own.progress);
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
+      appendGauge(row, item); row.append(own.name, own.state, own.progress, own.span);
       return wire(row);
     }
     // The section's header (▾ Recently finished · N in 1d, the window at the right) and its entries, kept by key like the running ones.
@@ -316,6 +331,7 @@
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
       'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
       'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers. ' +
+      'Between the gauge and the name, a small gray span from first to latest activity: weeks and days, days and hours, hours and minutes (1h 0m), else whole minutes or <1m; unknown is hidden. The same span appears on Recently finished entries. ' +
       'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +
       'Under them, past a dotted line, ▾ Recently finished: programs not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first, with how long ago and their last progress line. Their gauges use the key’s range ending at their last activity, on a separate shared scale; hover for their numbers.';
     doc.addEventListener?.('visibilitychange', () => tick());
@@ -326,5 +342,5 @@
     return {tick, paint, read, activate, gauges, open: () => open, recent: () => recent, stop: () => timers.clearInterval(timer)};
   }
   const current = typeof document !== 'undefined' && document.getElementById('running-strip') ? mount() : null;
-  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText, progressParts, ageText, recentView, agoText});
+  globalThis.opcRunningStrip = Object.freeze({mount, current, stateText, progressParts, ageText, recentView, agoText, spanText});
 })();

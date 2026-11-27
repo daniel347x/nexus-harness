@@ -3568,6 +3568,11 @@ const stripFixture=(r,{oc=[],active=[],progress}={})=>fixture(sessionsOf(...r.cl
   url==='/api/opencode/activity'?{schemaVersion:1,backend:'opencode',status:'complete',observedAt:Date.now()/1000,active,sessions:[]}:undefined});
 test('Running strip: runningItems lists running full then quick programs, then quick workers, fork workers and forklifts (by what each fork launched, not its title); Managers, an OpenCode Manager and quiet programs never',async()=>{
   const r=stripRows(),ocManager=ocRow('ocmgr01',{program:undefined,kind:'manager',title:'Manager-Session-306',busy:true,createdAt:9000});
+  r.full.turnFacts={status:'complete',firstAt:2100,lastAt:2600};r.full.liveState={...r.full.liveState,last_activity_at:2500};
+  r.qc.turnFacts={status:'complete',firstAt:3010,lastAt:3200};r.qc.liveState={...r.qc.liveState,last_activity_at:3500};
+  r.qw.turnFacts={status:'scanning',firstAt:3120};r.qw.liveState={...r.qw.liveState,last_activity_at:3400};
+  r.lead.liveState={...r.lead.liveState,last_activity_at:5500};
+  r.forklift.turnFacts={status:'complete',firstAt:7100,lastAt:7200};
   const f=stripFixture(r,{oc:[ocManager],active:[ocManager.id]});
   assert.equal(f.api.runningItems().source,'loading','before the first list read there is no tree');
   await f.api.list();await f.api.ocList();await f.api.pollOpenCodeActivity();
@@ -3585,7 +3590,33 @@ test('Running strip: runningItems lists running full then quick programs, then q
   // What the usage ledger files each entry under, for its token gauge (running-gauges.js): a program its handle, a freestanding tree its sessions.
   assert.deepEqual(items.map(i=>i.ledger),[{program:'[ap:FULL01]'},{program:'[ap:QUIK01]'},{sessions:[cc(954)]},{sessions:[cc(956)]},{sessions:[cc(955)]}]);
   assert.deepEqual(items.map(i=>i.started),[2000,3000,5000,7000,6000],'and when it started: the earliest of its sessions');
+  assert.deepEqual(items.map(i=>[i.firstAt,i.lastAt]),[[2100,2600],[3010,3500],[5000,5500],[7100,7200],[6000,null]],
+    'the activity span uses the existing first and latest activity, not the clock; unknown latest activity stays null');
   assert.ok(f.api.state.stripReadAt>0,'a read marks the strip as a reader of this list');
+  Object.assign(f.api.state.inventory.find(row=>row.executionId===r.qw.executionId),{createdAt:null,turnFacts:{status:'scanning'}});f.api.inventory(true);
+  const fallback=f.api.runningItems().items.find(i=>i.key==='p:QUIK01');
+  assert.deepEqual([fallback.firstAt,fallback.lastAt],[3000,3500],'one unknown member start falls back to the existing earliest creation');
+});
+test('Running strip: activity spans aggregate the whole freestanding tree across backends and also cover flat rows',async()=>{
+  const lead=seat(960,{kind:'seat',quick:true,title:'Span lead'},{createdAt:5000,turnFacts:{status:'complete',firstAt:5100,lastAt:5200},...busyLive}),
+    child=seat(961,{kind:'helper',quick:true,parentSeat:lead.executionId,title:'Span helper'},{createdAt:5050,turnFacts:{status:'complete',firstAt:5060,lastAt:5400}}),
+    flat=seat(962,{}, {lineage:undefined,title:'Flat worker',createdAt:7000,turnFacts:{status:'complete',firstAt:7010,lastAt:7200},...busyLive}),
+    unknown=seat(963,{}, {lineage:undefined,title:'Unknown worker',createdAt:null,...busyLive}),
+    ocChild=ocRow('spanchild',{program:null,kind:'helper',parentSeat:lead.executionId,createdAt:5300,updatedAt:5900,idleAt:5950,turnFacts:{status:'complete',firstAt:5300,lastAt:6000}}),
+    ocLead=ocRow('spanlead',{program:null,kind:'seat',quick:true,title:'OpenCode span',createdAt:8000,updatedAt:8200,idleAt:8300,busy:true});
+  const f=stripFixture({claude:[lead,child,flat,unknown]},{oc:[ocChild,ocLead],active:[ocLead.id]});
+  await f.api.list();await f.api.ocList();await f.api.pollOpenCodeActivity();
+  const items=JSON.parse(JSON.stringify(f.api.runningItems().items)),tree=items.find(i=>i.key==='s:'+lead.executionId),oc=items.find(i=>i.key==='s:'+ocLead.id);
+  assert.deepEqual([tree.firstAt,tree.lastAt,tree.started],[5060,6000,5000],'the helper supplies the first activity, and its OpenCode sibling the latest');
+  assert.deepEqual(tree.ledger.sessions,[lead.executionId,child.executionId,ocChild.id]);
+  assert.deepEqual([oc.firstAt,oc.lastAt],[8000,8300],'OpenCode creation and latest updated/idle estimates stay in seconds');
+  const flatItem=items.find(i=>i.name==='Flat worker'),unknownItem=items.find(i=>i.name==='Unknown worker');
+  assert.ok(flatItem.key.startsWith('r:'),'the no-lineage row takes the flat path');
+  assert.deepEqual([flatItem.firstAt,flatItem.lastAt],[7010,7200]);
+  assert.deepEqual([unknownItem.firstAt,unknownItem.lastAt],[null,null]);
+  Object.assign(f.api.state.inventory.find(row=>row.executionId===child.executionId),{createdAt:null,turnFacts:undefined});f.api.inventory(true);
+  const fallback=f.api.runningItems().items.find(i=>i.key==='s:'+lead.executionId);
+  assert.deepEqual([fallback.firstAt,fallback.lastAt],[5000,6000],'a missing subtree start falls back to the root creation without losing latest activity');
 });
 test('Running strip: openRunning opens the one active session, else the newest Conductor; a gone entry opens nothing; 📦 History pauses the read',async()=>{
   const r=stripRows(),f=stripFixture(r);await f.api.list();
@@ -3644,6 +3675,7 @@ test('Running strip: an older pane server\'s 404 is asked again in five minutes,
 
 test('Running strip: recentItems lists the programs not running now, newest last activity first, for the Recently finished section; 📦 History pauses it',async()=>{
   const r=stripRows();r.idle.liveState={...(r.idle.liveState || {}),last_activity_at:4500};   // quiet, last active by the host's stamp
+  r.idle.turnFacts={status:'complete',firstAt:4100,lastAt:4400};
   const f=stripFixture(r);
   assert.equal(f.api.recentItems().source,'loading','before the first list read there is no tree');
   await f.api.list();
@@ -3655,7 +3687,11 @@ test('Running strip: recentItems lists the programs not running now, newest last
   assert.deepEqual([idle.kind,idle.handle,idle.opens,typeof idle.endedAt],[idle.kind==='quick'?'quick':'full','[ap:IDLE01]','its Conductor','number']);
   assert.deepEqual(idle.ledger,{program:'[ap:IDLE01]'},'the finished gauge uses the same ledger program key as a running one');
   assert.equal(idle.started,4000,'and the earliest session start, in seconds');
+  assert.deepEqual([idle.firstAt,idle.lastAt,idle.endedAt],[4100,4500,4500],'the span ends at the same existing activity as recency, even when newer than the turn ledger');
   assert.match(idle.lines[0],/^\[ap:IDLE01\] · (quick|full) program/);
   for(let i=1;i<snap.items.length;i++)assert.ok(snap.items[i-1].endedAt>=snap.items[i].endedAt,'newest first');
+  f.api.state.inventory.push(seat(964,{program:'IDLE01',kind:'helper',conductorN:1},{createdAt:null}));f.api.inventory(true);
+  const fallback=f.api.recentItems().items.find(i=>i.key==='p:IDLE01');
+  assert.deepEqual([fallback.firstAt,fallback.lastAt],[4000,4500],'a missing member start falls back to the existing start on finished entries too');
   f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.recentItems())),{schemaVersion:1,source:'history',items:[]});
 });

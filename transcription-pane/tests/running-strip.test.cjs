@@ -99,6 +99,51 @@ test('Claude mode shows one small line per running item, in the order Programs g
   fixture.mode = false; f.strip.tick(true); assert.equal(f.box.hidden, true, 'the legacy OpenCode surface has no Programs list to read');
 });
 
+test('spanText floors the first-to-latest activity span at every unit boundary and keeps two units from an hour up', () => {
+  const {spanText} = fixture({snapshot: SNAP}).api, first = 1700000000;
+  for (const [seconds, expected] of [
+    [0, '<1m'], [0.5, '<1m'], [59.999, '<1m'], [60, '1m'], [119.999, '1m'], [3599.999, '59m'],
+    [3600, '1h 0m'], [3659.999, '1h 0m'], [3660, '1h 1m'], [7 * 3600 + 30 * 60 + 59, '7h 30m'],
+    [86400 - 1, '23h 59m'], [86400, '1d 0h'], [86400 + 3599, '1d 0h'], [3 * 86400 + 7 * 3600 + 3599, '3d 7h'],
+    [7 * 86400 - 1, '6d 23h'], [7 * 86400, '1w 0d'], [8 * 86400 - 1, '1w 0d'],
+    [14 * 86400, '2w 0d'], [17 * 86400 + 86399, '2w 3d'],
+  ]) assert.equal(spanText(first, first + seconds), expected, String(seconds) + ' seconds');
+  assert.equal(spanText(0, 3600), '1h 0m', 'zero is a valid numeric endpoint');
+  for (const invalid of [undefined, null, '', '1700000000', NaN, Infinity, -Infinity]) {
+    assert.equal(spanText(invalid, first), null, 'unknown first: ' + String(invalid));
+    assert.equal(spanText(first, invalid), null, 'unknown last: ' + String(invalid));
+  }
+  assert.equal(spanText(first, first - 0.5), null, 'inverted, even within a minute');
+  assert.equal(spanText(-Number.MAX_VALUE, Number.MAX_VALUE), null, 'a non-finite difference');
+});
+
+for (const withGauges of [false, true]) test('activity spans are appended last, labelled and updated on running and Recently finished rows ' + (withGauges ? 'with gauges' : 'without gauges'), () => {
+  const now = 100_000_000, lastAt = now / 1000 - 600, firstAt = lastAt - 7 * 3600 - 30 * 60;
+  const running = program('p:SPAN01', 'full', 'Span one', {firstAt, lastAt});
+  const recent = live([finished('p:DONE01', 'quick', 'Done one', lastAt, {firstAt: lastAt - 86400, lastAt}),
+    finished('p:NONE01', 'full', 'Unknown span', lastAt - 1)]);
+  const f = fixture({snapshot: live([running, SNAP.items[2]]), recent, now, withGauges});
+  const row = f.list.children[0], span = row.querySelector('.rs-span'), listR = f.list.querySelector('.rs-recent-list'), ended = listR.children[0];
+  assert.equal(span, row.lastChild); assert.equal(span.textContent, '7h 30m'); assert.equal(span.hidden, false);
+  assert.equal(span.title, '7h 30m from first to latest activity');
+  assert.match(row.getAttribute('aria-label'), /, 7h 30m from first to latest activity\. Opens/);
+  assert.deepEqual(row.children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-span']);
+  assert.equal(row.firstChild.tag, withGauges ? 'canvas' : 'span', 'the gauge stays first; without it, the name stays first');
+  assert.equal(f.list.children[1].lastChild.hidden, true, 'an unknown running span is hidden');
+  assert.equal(ended.lastChild.className, 'rs-span'); assert.equal(ended.lastChild.textContent, '1d 0h'); assert.equal(ended.lastChild.hidden, false);
+  assert.match(ended.getAttribute('aria-label'), /, 1d 0h from first to latest activity\. Opens/);
+  assert.equal(ended.lastChild.title, '1d 0h from first to latest activity');
+  assert.equal(listR.children[1].lastChild.hidden, true, 'an unknown finished span is hidden too');
+  f.state.snapshot = live([{...running, lastAt: lastAt + 60}, SNAP.items[2]]); f.strip.tick();
+  assert.equal(f.list.children[0], row); assert.equal(span.textContent, '7h 31m', 'the existing row follows latest activity');
+  f.state.snapshot = live([{...running, lastAt: null}, SNAP.items[2]]); f.strip.tick();
+  assert.equal(span.hidden, true); assert.equal(span.textContent, ''); assert.equal(span.title, '');
+  assert.doesNotMatch(row.getAttribute('aria-label'), /from first to latest activity/);
+  f.state.recent = live([{...recent.items[0], lastAt: null}, recent.items[1]]); f.strip.tick();
+  assert.equal(listR.children[0], ended); assert.equal(ended.lastChild.hidden, true);
+  assert.doesNotMatch(ended.getAttribute('aria-label'), /from first to latest activity/);
+});
+
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {
   const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
   f.strip.tick(); assert.deepEqual(f.list.children, rows);

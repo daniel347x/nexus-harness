@@ -2014,20 +2014,20 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a fork that launched a program: forestSection's rule, never its title; 🍴 a fork that did not; a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. Each also carries what the usage ledger files it under, for the strip's token gauges (running-gauges.js matchEntry): ledger {program: its handle} for a program, {sessions: the ids of its whole tree, the lead first} for a freestanding one (a Claude execution id or an OpenCode session id, the ledger's own session ids), and started, its earliest creation time. A program also carries progress: its card's Conductor-written line ({text, at, by}, or null), from loadProgramProgress. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
+    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a fork that launched a program: forestSection's rule, never its title; 🍴 a fork that did not; a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. Each carries firstAt and lastAt in seconds for the span before its name: programFacts.firstAt (else its existing start) to programFacts.activityAt, across the program, freestanding subtree or flat row. Each also carries what the usage ledger files it under, for the strip's token gauges (running-gauges.js matchEntry): ledger {program: its handle} for a program, {sessions: the ids of its whole tree, the lead first} for a freestanding one (a Claude execution id or an OpenCode session id, the ledger's own session ids), and started, its earliest creation time. A program also carries progress: its card's Conductor-written line ({text, at, by}, or null), from loadProgramProgress. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
-      const tree=state.tree;
+      const tree=state.tree,now=Date.now()/1000;
       if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
       if(state.archive)return {schemaVersion:1,source:'history',items:[]};
       if(!tree)return {schemaVersion:1,source:'loading',items:[]};
       const counts=a=>({busy:Number(a.own==='busy')+a.kids.busy+a.agents,waiting:Number(a.own==='waiting')+a.kids.waiting});
       const programs=tree.programs.filter(p=>activityOf(p.key).any).sort((a,b)=>Number(a.kind==='quick')-Number(b.kind==='quick') || b.newest-a.newest).map(p=>{
-        const facts=p.facts,active=p.members.filter(ownActive).sort((a,b)=>a.created-b.created),starts=p.members.map(m=>m.created).filter(v=>v>0);
+        const facts=p.facts,active=p.members.filter(ownActive).sort((a,b)=>a.created-b.created),starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',...counts(activityOf(p.key)),
           progress:state.cards.progress.get(p.core) || null,
-          ledger:{program:'[ap:'+p.core+']'},started:starts.length?Math.min(...starts):null,
+          ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
           title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.lastAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
           sessions:active.map(stripSession),opens:active.length===1?'its one active session':'its Conductor'};
@@ -2036,10 +2036,11 @@
       for(const it of tree.forest?.top || []) {
         if(!activityOf(it.key).any)continue;
         const section=forestSection(it);if(section===MANAGER_SECTION)continue;
-        const active=subtree(it).filter(ownActive),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
+        const members=subtree(it),active=members.filter(ownActive),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
+        const facts=programFacts(members.map(n=>({backend:n.backend,row:n.row})),now,state.listWindowDays);
         const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
         freestanding.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),created:it.created,...counts(activityOf(it.key)),
-          ledger:{sessions:subtree(it).map(node=>node.id)},started:it.created || null,
+          ledger:{sessions:members.map(node=>node.id)},started:it.created || null,firstAt:facts.firstAt ?? (it.created || null),lastAt:facts.activityAt,
           title:nodeName(it),lines:stripRowLines(it),sessions:active.map(stripSession),opens:active.length===1?'its one active session':'it'});
       }
       // A quick worker or helper the launch tree does not hold (no lineage stamped): its flat row, as Programs lists it.
@@ -2048,8 +2049,9 @@
         if(!a.any || role(row)==='subagent' || groupOf(row)!==QUICK_SECTION)continue;
         const doing=a.own==='quiet'?a.agents+' subagent'+(a.agents===1?'':'s')+' running':a.own;
         const ledgerId=isOpenCode(row)?row.id:typeof row.executionId==='string'?row.executionId:CLAUDE_UUID.test(row.uuid || '')?'cc-'+row.uuid:null;
+        const started=inventoryCreated(row) || null,facts=programFacts([{backend:isOpenCode(row)?'opencode':'claude',row}],now,state.listWindowDays);
         freestanding.push({key,kind:'quick-worker',name:displayName(row),handle:typeof row.socket==='string' && row.socket.trim()?row.socket.trim():null,created:inventoryCreated(row),...counts(a),
-          ledger:{sessions:typeof ledgerId==='string' && ledgerId?[ledgerId]:[]},started:inventoryCreated(row) || null,
+          ledger:{sessions:typeof ledgerId==='string' && ledgerId?[ledgerId]:[]},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
           title:displayName(row),lines:[roleLabel(row),sessionStatus(row,false),...claudeTurnTimes(row).split('\n')],
           sessions:[{key,text:roleLabel(row)+': '+displayName(row)+' · '+doing,waits:a.own==='waiting'?waitsOf(row).filter(w=>w.recogniser).map(waitDescription):[]}],opens:'it'});
       }
@@ -2082,7 +2084,7 @@
     //   id=opc-pane@recentItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: the programs, full and quick, with nothing busy or waiting now (recentPrograms: at most 40, newest programFacts.activityAt first, in seconds), each with its name, handle, endedAt (that last activity), ledger.program and earliest session start for its token gauge, its card's progress line when loaded (loadProgramProgress asks for these too) and the hover lines runningItems gives a program. The strip picks the window and leaves out anything it still lists as running; the gauge uses the running range ending at endedAt. History pauses it as it pauses runningItems; no read, store or timer of its own.,
+    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: the programs, full and quick, with nothing busy or waiting now (recentPrograms: at most 40, newest programFacts.activityAt first, in seconds), each with its name, handle, endedAt (that last activity), firstAt (programFacts.firstAt, else its earliest creation) and lastAt (activityAt) for the span before its name, ledger.program and earliest session start for its token gauge, its card's progress line when loaded (loadProgramProgress asks for these too) and the hover lines runningItems gives a program. The strip picks the window and leaves out anything it still lists as running; the gauge uses the running range ending at endedAt. History pauses it as it pauses runningItems; no read, store or timer of its own.,
     // ]
     function recentItems() {
       const tree=state.tree;
@@ -2090,9 +2092,9 @@
       if(state.archive)return {schemaVersion:1,source:'history',items:[]};
       if(!tree)return {schemaVersion:1,source:'loading',items:[]};
       return {schemaVersion:1,source:'live',items:recentPrograms().map(p=>{
-        const facts=p.facts,starts=p.members.map(m=>m.created).filter(v=>v>0);
+        const facts=p.facts,starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
-          ledger:{program:'[ap:'+p.core+']'},started:starts.length?Math.min(...starts):null,
+          ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
           progress:state.cards.progress.get(p.core) || null,title:p.title,
           lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
