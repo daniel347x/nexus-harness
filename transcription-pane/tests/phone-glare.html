@@ -40,8 +40,7 @@
     const button=()=>$('m-glare'),on=doc=>doc.documentElement.dataset.glare==='on';
     check('off by default: no glare at the first paint, ☀ not pressed, nothing kept',fx.probes.at(-1)?.join()==='pageStorage,off'&&!on(d)&&
       button().getAttribute('aria-pressed')==='false'&&!fx.store.has(KEY)&&fx.pageStorage.every(([op,key])=>op==='get'&&key===KEY));
-    // Layout: the ☀ at the end of the views row; on a phone (≤ 440 px) Chat · Programs · ★ · Context · View shrink to their words, so
-    // all five are in view with none clipped (View is never off the right edge: L8 of [ap:830HMA]), at 390 and 375 px; the page never widens.
+    // Layout: ☀ beside the six views' two rows; all labels remain in view at 390 and 375 px, and the page never widens.
     const fits=()=>{const views=$('m-views'),b=button().getBoundingClientRect(),v=views.getBoundingClientRect();
        return views.scrollWidth<=views.clientWidth+1&&b.width>=44&&b.height>=44&&b.top>=v.top-1&&b.bottom<=v.bottom+1&&b.left>v.right&&
          d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].map(c=>c.textContent).join('|')==='Chat|Programs|Running|★|Context|View'&&

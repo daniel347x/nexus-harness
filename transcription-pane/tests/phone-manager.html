@@ -59,13 +59,15 @@
     })();`;
     phoneFixture.runningDocument=(async()=>{
       let page=await read('sessions.html');
-      for(const match of [...page.matchAll(/<link[^>]+href="([^"]+)"[^>]*>/g)])page=page.replace(match[0],'<style>'+await read(match[1].replace(/^\//,''))+'</style>');
+      for(const match of [...page.matchAll(/<link[^>]+href="([^"]+)"[^>]*>/g)]){
+        const css=await read(match[1].replace(/^\//,''));page=page.replace(match[0],()=>'<style>'+css+'</style>');
+      }
       for(const match of [...page.matchAll(/<script src="([^"]+)"><\/script>/g)]){
         const name=match[1].replace(/^\//,''),source=name==='tool-record-text.js'?records:name==='tool-preview-core.js'?previews:await read(name);
         const observe=name==='sessions.js'?'document.currentScript.conversationDependencies={observe:history=>window.top.phoneFixture.runningHistory=history};':'';
-        page=page.replace(match[0],'<script>'+safe(observe+source)+'<\/script>');
+        page=page.replace(match[0],()=>'<script>'+safe(observe+source)+'<\/script>');
       }
-      return page.replace('<head>','<head><base href="'+base.href+'"><script>'+safe(runningMock)+'<\/script>');
+      return page.replace('<head>',()=>'<head><base href="'+base.href+'"><script>'+safe(runningMock)+'<\/script>');
     })();
     const mock=`
       const fixture=parent.phoneFixture;
@@ -1006,8 +1008,8 @@
     check('no daemon read from the phone page itself, ever',!phoneFixture.requests.some(([u])=>u.startsWith('/api/glimpse/')||u.startsWith('/nexus-md/')));
     const settle=async(name,fn)=>{try{await until(fn);}catch(_){throw new Error(name+' did not settle · '+JSON.stringify({view:api.state.view,ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads,managers:el('context-managers').textContent,claude:el('claude').textContent,chatgpt:el('chatgpt').textContent,errors:phoneFixture.errors,status:el('usage-status').textContent}));}};
     const views=[...el('views').querySelectorAll('button')],meters=id=>[...el(id).querySelectorAll('.m-meter')];
-    // On a phone (≤ 440 px) the five tabs shrink to their words, so View is never off the right edge (L8 of [ap:830HMA]);
-    // wider, each keeps its thumb-sized 96 px and the row may slide sideways. This fixture has no ★ store, so the ★ tab has
+    // On a phone (≤ 440 px) six tabs use two rows with full words and no sideways navigation;
+    // wider, each keeps its thumb-sized 96 px. This fixture has no ★ store, so the ★ tab has
     // left the row (its own check), and is put back here to measure the full row.
     const noStarTab=el('view-starred').hidden;el('view-starred').hidden=false;
     const tabRow=el('views').getBoundingClientRect();
