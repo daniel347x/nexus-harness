@@ -96,8 +96,8 @@
   // disqualify its text. A partial message stays under way until it settles or its run ends. A labelled metadata row
   // (isMeta) is not prose: assistantText excludes it, so it never becomes the reply or the read key.
   function judge(rows, end) {
-    // Typed items are content by their facts (shown), never by a node; the phone's own items as before.
-    const content = rows.filter(row => typed(row) ? row.shown === true : !!(row.node || row.shown));
+    // Typed items are content by their facts (shown, or genuine prose whatever the preview), never by a node; the phone's own items as before.
+    const content = rows.filter(row => typed(row) ? row.shown === true || assistantText(row) || userText(row) : !!(row.node || row.shown));
     const spoke = [...content].reverse().find(assistantText), final = spoke && !(spoke.partial && !end) ? spoke : null;
     const readKey = typeof spoke?.star?.key === 'string' ? spoke.star.key : null;
     return {content, final, spoke, readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null};
