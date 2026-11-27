@@ -601,17 +601,57 @@
     });
     return folds;
   }
-  // One disclosure for both lists. Plain text lets the browser clamp real lines without copying interactive Markdown.
+  // A note's opening summary: its text up to the first section break (a line of three or more -, * or _: ✍️ joins the
+  // blocks it keeps with ---), outside code fences and once some words came before it. A line of dashes right under a
+  // text line underlines that line as a heading in the open note, so it is no break here either. A note with no break
+  // is all summary, cut only at a blank line past SUMMARY_MAX, a length the six-line clamp never shows.
+  const BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/, UNDERLINE = /^ {0,3}-+[ \t]*$/, FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+  const BLOCK_START = /^ {0,3}(?:[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}(?:[ \t]|$)|>)/, SUMMARY_MAX = 2000;
+  function noteSummary(text) {
+    const source = String(text || '').replace(/\r\n?/g, '\n'), lines = source.split('\n');
+    let fence = '', words = false, size = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i], blank = !line.trim(), mark = FENCE.exec(line);
+      if (fence) { if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length && !mark[2].trim()) fence = ''; }
+      else if (mark && !(mark[1][0] === '`' && mark[2].includes('`'))) fence = mark[1];
+      else if (words && BREAK.test(line)) {
+        const above = lines[i - 1];
+        if (!(UNDERLINE.test(line) && above.trim() && !BLOCK_START.test(above))) return lines.slice(0, i).join('\n').trimEnd();
+      } else if (blank && size > SUMMARY_MAX) return lines.slice(0, i).join('\n').trimEnd();
+      if (!blank) words = true;
+      size += line.length + 1;
+    }
+    return source;
+  }
+  // The summary drawn by the open note's own renderer (Markdown, dictated line breaks kept), its links plain text: a press
+  // anywhere on it toggles the note and nothing in it takes focus. Without the renderer, the exact text.
+  function paintSummary(preview, source) {
+    if (preview._noteSummary === source) return;
+    preview._noteSummary = source;
+    const md = globalThis.opcMessageMarkdown;
+    if (!source || !md?.render) { preview.textContent = source; preview.dataset.rendering = 'text'; return; }
+    md.render(preview, source, true, {breaks: true});
+    for (const link of preview.querySelectorAll('a')) link.replaceWith(...link.childNodes);
+    if (!preview.title) preview.removeAttribute('title');
+  }
+  // @beacon[
+  //   id=opc-pane@noteDisclosure,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=One note disclosure for the Rounds and Starred lists. Collapsed it shows the note's opening summary (noteSummary: up to its first section break) as Markdown clamped to six lines with its links plain text so a press toggles the note. paintNoteFold paints synchronously and changes nothing when called again with the same text.,
+  // ]
   function noteDisclosure(folds, node, keyOf, className) {
     const doc = node.ownerDocument, fold = doc.createElement('details'), summary = doc.createElement('summary');
-    const label = doc.createElement('span'), preview = doc.createElement('span');
+    const label = doc.createElement('span'), preview = doc.createElement('div');
     fold.className = 'opc-note-fold ' + className;
     label.className = 'opc-note-fold-label'; label.textContent = 'Note';
     preview.className = 'opc-note-preview';
     preview.setAttribute('data-opc-no-handles', '');
+    let painted = null;
     fold.paintNoteFold = text => {
-      if (preview.textContent !== text) preview.textContent = text;
-      summary.title = fold.open ? 'Collapse note' : 'Expand note';
+      if (text !== painted) { painted = text; paintSummary(preview, noteSummary(text)); }
+      const title = fold.open ? 'Collapse note' : 'Expand note';
+      if (summary.title !== title) summary.title = title;
     };
     fold.toggleNote = () => {
       const key = keyOf(), open = !fold.open;
@@ -989,5 +1029,5 @@
     return () => listeners.abort();
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, firstLine,
-    readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, roundNoteFolds, noteDisclosure, PULSE_MS, UNDO_MS});
+    readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, roundNoteFolds, noteDisclosure, noteSummary, PULSE_MS, UNDO_MS});
 })();

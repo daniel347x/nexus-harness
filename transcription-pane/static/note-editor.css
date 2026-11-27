@@ -29,7 +29,10 @@ body.opc-note-open { overflow: hidden; }
 .opc-item-note[data-versions-only]::before { content: none; }
 
 /* Rounds and Starred share note controls outside their lists, and a disclosure for each note. Collapsed, a note shows its
-   first six lines: about 280 characters on a 390 px phone, room for the note writer's opening summary (about 250). */
+   opening summary (seen-latest.js noteSummary: the note up to its first section break) as Markdown, at most six lines:
+   about 280 characters on a 390 px phone, room for the note writer's opening summary (about 250). Compact: no block
+   margins, headings bold at the preview's own size and one line height throughout, so six lines are six lines; nothing
+   in it scrolls. Without the renderer it is the exact text, line breaks kept. */
 .round-note-actions { flex: none; display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .round-note-actions[hidden] { display: none; }
 .round-note-actions button { flex: 1; white-space: nowrap; color: #ffe3a3; }
@@ -42,6 +45,17 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-fold[open] .opc-note-fold-label::before { content: '▾ '; }
 .opc-note-fold:not([open]) > summary:has(> .opc-note-preview:not(:empty)) > .opc-note-fold-label { display: none; }
 .opc-note-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; overflow-wrap: anywhere; }
+.opc-note-preview[data-rendering="text"] { white-space: pre-wrap; }
+.opc-note-preview :is(p, ul, ol, li, blockquote, pre, table, figure, h1, h2, h3, h4, h5, h6) { margin: 0; }
+.opc-note-preview :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; font-weight: 700; line-height: inherit; letter-spacing: 0; color: inherit; }
+.opc-note-preview :is(ul, ol) { padding-left: 1.3em; }
+.opc-note-preview code { padding: 0 .25em; border-radius: 3px; background: rgba(255, 227, 163, .12); color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; }
+.opc-note-preview pre { overflow: visible; font: inherit; white-space: pre-wrap; }
+.opc-note-preview pre code { padding: 0; background: none; }
+.opc-note-preview blockquote { padding-left: .6em; border-left: 3px solid rgba(255, 227, 163, .45); }
+.opc-note-preview hr { margin: 0; border: 0; border-top: 1px solid rgba(255, 227, 163, .35); }
+.opc-note-preview :is(th, td) { padding: 0 .4em; border: 1px solid rgba(255, 227, 163, .3); }
 .opc-note-fold[open] .opc-note-preview, .opc-note-preview:empty { display: none; }
 .round-note-fold { font-size: var(--fs-small); line-height: 1.35; }
 .opc-stars-note-fold { margin-top: 4px; }

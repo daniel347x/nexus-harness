@@ -108,7 +108,7 @@
   };
   const clamped=(w,fold,text)=>{
     const p=fold.querySelector('.opc-note-preview'),css=w.getComputedStyle(p);
-    return !fold.open&&p.textContent.startsWith(text)&&p.getBoundingClientRect().height>0&&
+    return !fold.open&&p.dataset.rendering==='markdown'&&p.textContent.startsWith(text)&&p.getBoundingClientRect().height>0&&
       Math.abs(p.getBoundingClientRect().height-6*parseFloat(css.lineHeight))<=1&&p.scrollHeight>p.clientHeight;
   };
   const noteTaps=async(w,target,kind,{hold=0}={})=>{
@@ -191,6 +191,20 @@
     click(expand);
     check(prefix+' folds: pinned Expand all restores all notes, not just the current one',
       noteFold(row()).open&&noteFold(other()).open&&rowNote(row()).getBoundingClientRect().height===bodyHeight&&S.posts.length===postCount&&!panel.hidden);
+    // Collapsed, a note shows only its opening summary: the block before its first section break, as Markdown (bold, its
+    // own line break, no block margins), its link plain text that a press on toggles the note; never the block after.
+    await api.note(R[2].reply.star.key,'**Opening** summary, line one\nline two, see [the docs](https://example.com/docs)\n\n---\n\nThe second block, never in the preview.');
+    await until(()=>rowNote(row())?.textContent.includes('The second block'),prefix+' two-block note');
+    click(collapse);show(list,row());await sleep(20);
+    const preview=noteFold(row()).querySelector('.opc-note-preview'),line=parseFloat(w.getComputedStyle(preview).lineHeight),tall=preview.getBoundingClientRect().height;
+    check(prefix+' folds: a collapsed two-block note previews only its first block, bold rendered and its lines kept',
+      !noteFold(row()).open&&preview.dataset.rendering==='markdown'&&preview.querySelector('strong')?.textContent==='Opening'&&
+      !preview.textContent.includes('**')&&preview.innerText.includes('line one\nline two')&&preview.textContent.includes('the docs')&&
+      !preview.textContent.includes('second block')&&!preview.querySelector('a,hr,[tabindex],button,input')&&Math.abs(tall-2*line)<=1);
+    const opens=[],realOpen=w.open;w.open=(...args)=>{opens.push(args);return null;};
+    try{tap(at(w,preview,'the docs'),prefix==='phone'?'touch':'mouse');}finally{w.open=realOpen;}
+    check(prefix+' folds: a press on the summary\'s link text opens the note, never a link',noteFold(row()).open&&!opens.length&&!panel.hidden);
+    click(expand);
     await api.note(R[2].reply.star.key,'early note');
   };
   // Handle ranges the page tinted inside an element (handle-links.js's one Highlight).
