@@ -14,7 +14,7 @@
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html,core,gaugesJS,stripJS]=await Promise.all(['index.html','tokens-core.js','running-gauges.js','running-strip.js'].map(read));
-    const A=await (await fetch('fixtures/tokens/gauges.json')).json(),DAY=A['24h'],EDGE=DAY.asOf,T0=1800000000,H=3600;
+    const A=await (await fetch('fixtures/tokens/gauges.json')).json(),F=await (await fetch('fixtures/tokens/gauges-finished.json')).json(),DAY=A['24h'],EDGE=DAY.asOf,T0=1800000000,H=3600;
     const frame=document.getElementById('pane');
     frame.srcdoc=html.replace(/<script\b[^>]*><\/script>/g,'').replace('<head>','<head><base href="'+base.href+'">').replace('<body>','<body class="claude-mode">');
     await new Promise(r=>{frame.onload=r;});
@@ -28,16 +28,19 @@
       item('s:ses_inbox19','quick-worker','Inbox-019',{sessions:['ses_inbox19','ses_helpjob']}),item('s:job','quick-worker','A small job',{sessions:['job']}),
       item('s:cc-fork1','forklift','🚜 the quick fixture',{sessions:['cc-fork1']}),item('s:cc-quiet','quick-worker','A job gone quiet',{sessions:['cc-quiet']}),
       item('s:cc-none','quick-worker','A stranger to the ledger',{sessions:['cc-none']}),item('s:cc-new','fork','🍴 just started',{sessions:['cc-new']},{started:EDGE+60})];
-    const state={snapshot:{schemaVersion:1,source:'live',items:ITEMS},asked:[],opens:[],next:false,fail:false};
+    const state={snapshot:{schemaVersion:1,source:'live',items:ITEMS},recent:[],asked:[],opens:[],next:false,fail:false,oldFixed:false};
     const RANGE={3600:'1h',21600:'6h',86400:'24h',604800:'7d',2592000:'30d'};
     w.fetch=async(url,options={})=>{
       if(String(url)!=='/api/tokens'||options.method!=='POST')throw new Error('only POST /api/tokens is expected, not '+url);
       const body=JSON.parse(options.body);state.asked.push(body);
       if(state.fail)return new w.Response(JSON.stringify({schemaVersion:1,status:'error',error:'cannot read the usage ledger: database is locked'}),{status:502});
-      const day=state.next?A['24h-next']:DAY,data=body.gauges?(body.last===86400?day:A[RANGE[body.last]]):{schemaVersion:1,status:'ok',asOf:day.asOf,builtAt:day.builtAt,series:[]};
+      if(state.oldFixed&&body.from!==undefined)return new w.Response(JSON.stringify({schemaVersion:1,status:'error',error:'historical gauges are not supported'}),{status:400});
+      const day=state.next?A['24h-next']:DAY,fixed=body.from===undefined?null:Object.values(F).find(row=>row.end===body.to)?.answers[RANGE[body.to-body.from]],
+        data=body.gauges?(fixed?{...fixed,asOf:day.asOf}:body.last===86400?day:A[RANGE[body.last]]):{schemaVersion:1,status:'ok',asOf:day.asOf,builtAt:day.builtAt,series:[]};
       return new w.Response(JSON.stringify({...data,servedAt:(EDGE+240)*1000,cacheHit:false}),{status:200});
     };
-    el('claude-sessions-frame').contentWindow.opcSidebar={running:()=>state.snapshot,openRunning:key=>{state.opens.push(key);return {key};}};
+    w.Date.now=()=>(EDGE+240)*1000;
+    el('claude-sessions-frame').contentWindow.opcSidebar={running:()=>state.snapshot,recent:()=>({schemaVersion:1,source:'live',items:state.recent}),openRunning:key=>{state.opens.push(key);return {key};}};
     for(const source of [core,gaugesJS,stripJS]){const script=d.createElement('script');script.textContent=source;d.body.append(script);}
     await sleep(60);
     const strip=w.opcRunningStrip.current,gauges=strip.gauges,G=w.opcRunningGauges,C=w.opcTokensCore;
@@ -46,8 +49,8 @@
     const rgb=hex=>'rgb('+[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)).join(', ')+')',LINE='rgb(58, 70, 96)';
     // One column of a canvas, bottom first: each device pixel's colour, or null where nothing is painted.
     const column=(canvas,x)=>{const h=canvas.height,data=canvas.getContext('2d').getImageData(x,0,1,h).data,out=[];for(let y=h-1;y>=0;y--)out.push(data[4*y+3]?'rgb('+data[4*y]+', '+data[4*y+1]+', '+data[4*y+2]+')':null);return out;};   // bottom first
-    const drawnAsModel=(row,count)=>{const canvas=row.firstElementChild,model=gauges.model(row.dataset.key),pitch=canvas.width/count,roles=gauges.state.answer.gauges.roles,bad=[];
-      for(let i=0;i<count;i++){const pixels=column(canvas,Math.round(i*pitch)),want=model.bars?G.barPixels(model.bars.stacks[i],gauges.state.scale,canvas.height):[];
+    const drawnAsModel=(row,count)=>{const canvas=row.firstElementChild,model=gauges.model(row.dataset.key),pitch=canvas.width/count,roles=model.answer.gauges.roles,bad=[];
+      for(let i=0;i<count;i++){const pixels=column(canvas,Math.round(i*pitch)),want=model.bars?G.barPixels(model.bars.stacks[i],model.scale,canvas.height):[];
         const colours=want.flatMap(([role,n])=>Array(n).fill(rgb(G.roleColor(roles[role])))),rest=pixels.slice(colours.length);
         const got=pixels.slice(0,colours.length);
         if(!same(got,colours)||rest.some((p,k)=>p!==null&&!(k===0&&!colours.length&&p===LINE)))bad.push(i);}
@@ -167,6 +170,39 @@
     check('folded: the section is its header line, no key, and nothing is asked while it stays so',toggle.getAttribute('aria-expanded')==='false'&&!shown(key)&&!shown(list)&&!shown(el('running-divider'))&&state.asked.length===count);
     toggle.click();await sleep(40);
     check('unfolded: the gauges and their key are back as they were',shown(key)&&rows().length===8&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
+    // ================================================================ Recently finished: the same gauges at each program's own end
+    state.snapshot={schemaVersion:1,source:'live',items:ITEMS.slice(2)};
+    state.recent=Object.entries(F).map(([kind,f])=>item('p:'+f.program.slice(4,-1),kind,'Finished '+kind,{program:f.program},{endedAt:f.end,busy:0,progress:{text:'100% · waiting on Dan',at:f.end,by:'Conductor -001'}}));
+    strip.tick(true);stripClock+=30000;strip.tick(true);await sleep(80);
+    const recent=d.querySelector('.rs-recent'),recentList=recent.querySelector('.rs-recent-list'),ended=()=>[...recentList.children],fixedReads=()=>state.asked.filter(body=>body.from!==undefined);
+    const liveScale=G.sharedScale(ITEMS.slice(2).map(it=>G.gaugeBars(G.matchEntry(it,gauges.state.answer),gauges.state.answer)));
+    check('finished entries have the same canvas at the left, the same bucket rule and colours, and keep the progress under the name',
+      ended().length===2&&ended().every(r=>r.matches('.rs-line.rs-ended')&&r.firstElementChild.tagName==='CANVAS'&&rect(r.firstElementChild).height===14&&rect(r.firstElementChild).right<=rect(r.children[1]).left&&
+        r.querySelector('.rs-progress-fill').style.width==='100%'&&gauges.model(r.dataset.key).answer.bucket.seconds===3600));
+    check('each fixed request is the selected duration ending at that program’s own last activity, never now',
+      same(fixedReads(),state.recent.map(it=>G.finishedRequest('24h',it.endedAt)))&&ended().every(r=>{const m=gauges.model(r.dataset.key);return m.answer.window.to===m.item.endedAt&&m.answer.window.from===m.item.endedAt-86400&&m.answer.window.to!==m.answer.asOf;}));
+    check('finished bars use their own shared scale, leave running unchanged, and draw pixel for pixel using each window’s own role indexes',
+      gauges.state.scale===liveScale&&gauges.state.finished.scale===Math.max(...ended().map(r=>gauges.model(r.dataset.key).bars.max))&&
+      ended().every(r=>{const m=gauges.model(r.dataset.key);return m.scale===gauges.state.finished.scale&&!drawnAsModel(r,m.bars.count).length;})&&Math.abs(top()-at)<0.5);
+    const endRow=ended()[0],endGauge=endRow.firstElementChild;enter(endRow);enter(endGauge);await sleep(10);
+    check('a finished gauge has the same numbers card and per-model bars, says its exact end and its separate scale',
+      !card.hidden&&/Tokens · last 24 h ending /.test(card.textContent)&&card.querySelectorAll('.rs-card-mbar').length>0&&/One scale for recently finished gauges, separate from running/.test(card.textContent));
+    leave(endGauge);await sleep(10);
+    check('leaving a finished gauge restores Programs facts; clicking its gauge opens the same entry',
+      /not running · last active/.test(card.textContent)&&/its Programs facts/.test(card.textContent));
+    endGauge.click();check('finished gauge click still opens its program',state.opens.at(-1)===endRow.dataset.key&&card.hidden);
+    select.value='1h';select.dispatchEvent(new w.Event('change'));await sleep(80);
+    check('the key’s range also changes finished gauges to their own final hour, twelve five-minute bars as for running',
+      ended().every(r=>{const m=gauges.model(r.dataset.key);return m.answer.window.to-m.answer.window.from===3600&&m.bars.count===12&&m.answer.bucket.seconds===300&&rect(r.firstElementChild).width===48&&!drawnAsModel(r,12).length;})&&
+      same(fixedReads().slice(-2),state.recent.map(it=>G.finishedRequest('1h',it.endedAt))));
+    const foldR=recent.querySelector('.rs-recent-toggle'),beforeFold=fixedReads().length;foldR.click();strip.tick(true);await sleep(30);
+    check('folding Recently finished stops its reads without changing the running entries or the strip’s height',recentList.hidden&&fixedReads().length===beforeFold&&gauges.state.scale===G.sharedScale(ITEMS.slice(2).map(it=>G.gaugeBars(G.matchEntry(it,gauges.state.answer),gauges.state.answer)))&&Math.abs(top()-at)<0.5);
+    foldR.click();await sleep(50);
+    state.oldFixed=true;select.value='7d';select.dispatchEvent(new w.Event('change'));await sleep(80);
+    check('a server without historical support leaves finished baselines alone; running and the rest of the strip still work',
+      ended().every(r=>r.firstElementChild.dataset.state==='error'&&!above(r.firstElementChild)&&baseline(r.firstElementChild)===r.firstElementChild.width)&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
+    enter(ended()[0]);enter(ended()[0].firstElementChild);await sleep(10);
+    check('the unsupported finished window says why on its hover instead of showing the current window’s numbers',/historical gauges are not supported/.test(card.textContent));
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);

@@ -1,13 +1,14 @@
 'use strict';
 
 // The Running list's token gauges (desktop dictation pane, running-strip.js): at the left of every entry a tiny bar chart
-// of that entry's tokens over one range, a bar per time bucket, stacked by seat role, every gauge on one vertical scale;
-// over the list a one-line key (a colour per seat role drawn, then the range; its hover names them all, with the scale). One request serves every gauge: POST /api/tokens
+// of that entry's tokens over one range, a bar per time bucket, stacked by seat role, running and finished on separate shared scales;
+// over the list a one-line key (a colour per seat role drawn, then the range; its hover names them all, with the scales). One request serves every running gauge: POST /api/tokens
 // asked with gauges (pane_tokens._gauges: the Tokens view's own fold by program and seat role, given whole), read again
 // only when the ledger has another build. It follows the ledger as the Tokens band does, by tokens-core.js's own rule
 // (PROBE, nextCheck), and has no timer of its own: the strip's tick drives it, so nothing is asked while the list is
 // hidden, folded or empty, or the tab is away. A gauge's hover gives its tokens by seat role, each role split by model beside
-// it (gauges.models; a server from before models names none, and the roles stand alone). The first half is DOM-free
+// it (gauges.models; a server from before models names none, and the roles stand alone). Finished gauges use the existing fixed
+// windows, one per distinct end, with the same range ending at each program's last activity. The first half is DOM-free
 // (Node tests it: tests/running-gauges.test.cjs).
 const opcRunningGauges = (() => {
   const C = globalThis.opcTokensCore || (typeof require === 'function' ? require('./tokens-core.js') : null);
@@ -19,6 +20,8 @@ const opcRunningGauges = (() => {
   // hour, 15 min for six, an hour for a day, six hours for a week, a day for thirty days).
   const gaugeBucket = seconds => [...C.BUCKETS].reverse().find(size => seconds / size >= MIN_BARS) || C.BUCKETS[0];
   const gaugeRequest = id => ({schemaVersion: C.SCHEMA, last: rangeOf(id)[2], bucket: gaugeBucket(rangeOf(id)[2]), gauges: true});
+  // Fixed windows already belong to the gauges route: the same duration and bucket, ending at this program's last activity.
+  const finishedRequest = (id, end) => ({schemaVersion: C.SCHEMA, from: end - rangeOf(id)[2], to: end, bucket: gaugeBucket(rangeOf(id)[2]), gauges: true});
 
   // ---- one colour for every seat role
   // The Tokens pane colours a seat-role split by rank in the view, so it has no colour of a role's own. These are its
@@ -142,7 +145,8 @@ const opcRunningGauges = (() => {
   const barPitch = count => (count <= 14 ? 4 : count <= 20 ? 3 : 2);
 
   // ---- words
-  const rangeWords = answer => 'last ' + (RANGES.find(r => r[2] === answer.window.last)?.[1] || C.fmtDuration(answer.window.to - answer.window.from)) + ', a bar per ' + C.fmtBucket(answer.bucket.seconds);
+  const rangeWords = answer => 'last ' + (RANGES.find(r => r[2] === (answer.window.last ?? answer.window.to - answer.window.from))?.[1] || C.fmtDuration(answer.window.to - answer.window.from))
+    + (answer.window.last === null ? ' ending ' + C.fmtClock(answer.window.to) : '') + ', a bar per ' + C.fmtBucket(answer.bucket.seconds);
   const scaleWords = (scale, answer) => (scale > 0 ? 'full bar = ' + C.fmtTokens(scale) + ' / ' + C.fmtBucket(answer.bucket.seconds) : 'no tokens in range');
   // What a gauge's hover says: {lines: [[class, text], …], roles: [{label, color, tokens, share, models: [{label, color, tokens, share}]}],
   // models: the entry's models, the largest first, each with its share of the entry}. The entry, the range,
@@ -163,7 +167,8 @@ const opcRunningGauges = (() => {
       }
       for (const [m, tokens] of [...byModel].sort((a, b) => b[1] - a[1] || a[0] - b[0])) models.push(said(m, tokens, bars.total));
       if (match.usageUnknown) lines.push(['rs-card-line', C.fmtInt(match.usageUnknown) + ' round trip' + (match.usageUnknown === 1 ? '' : 's') + ' of unknown usage: counted nowhere in these tokens']);
-      lines.push(['rs-card-foot', 'One scale for every gauge: a full-height bar is ' + C.fmtTokens(scale) + ' in ' + C.fmtBucket(answer.bucket.seconds) + '.']);
+      lines.push(['rs-card-foot', (typeof item.endedAt === 'number' ? 'One scale for recently finished gauges, separate from running' : 'One scale for every gauge')
+        + ': a full-height bar is ' + C.fmtTokens(scale) + ' in ' + C.fmtBucket(answer.bucket.seconds) + '.']);
     } else if (match.state === 'empty') {
       lines.push(['rs-card-line', 'No tokens in this range' + (match.how === 'standing' ? ' for ' + match.label : '') + ': an empty gauge.'
         + (match.last ? ' Its newest round trip in the ledger: ' + C.fmtClock(match.last) + '.' : '')
@@ -193,7 +198,7 @@ const opcRunningGauges = (() => {
   //   id=opc-pane@mountRunningGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Running list's token gauges, mounted by running-strip.js into its section: slot(key) gives a row its canvas, sync(items, visible) is called on the strip's every tick, drop(key) forgets a row, card(key) is the gauge's hover (its tokens by seat role; when the answer names models, each role's bar split by model beside it and the models' key under them). While the list shows it keeps one answer of POST /api/tokens asked with gauges for the chosen range (the key's select: 1 h, 6 h, 24 h, 7 d, 30 d, remembered as pane_running_gauge_range_v1; the bucket is automatic, gaugeBucket) and follows the ledger by tokens-core.js's own rule (nextCheck auto on PROBE, the kept small question): a check when one is due, the gauges read again only when the build changed or the range did, one request in flight, a failed one tried again a minute later with the last good answer kept, a server that predates the flag said so. It has no timer: no sync, no request (list hidden, folded or empty, tab away). Each visible sync matches every entry to its ledger key (matchEntry: a program by its handle, a freestanding tree by its sessions, a standing agent by its lane), puts all gauges on one scale (sharedScale: the largest bucket of any entry listed is a full-height bar) and repaints only when the answer, the entries' keys or the screen's pixel ratio changed: a bar per bucket stacked by seat role in whole device pixels (barPixels), a baseline alone for no tokens, a dashed one for an entry the ledger does not hold. The key over the list is one line that never takes the list's room: a swatch for each role that has a pixel in some gauge (roleColor: the Tokens palette pinned per role), the most drawn first, as many as fit and +N for the rest (fit), then the range; keyCard is its hover, every role drawn with its colour and tokens, and the one scale. Reads only.,
+  //   comment=The Running strip's token gauges: slot gives each running or finished row its canvas; sync(items, visible, finished) receives only finished rows showing; drop forgets a row; card gives its tokens by seat role and per-model bars. The running request stays gaugeRequest (last and bucket); finishedRequest uses the route's existing from/to support for the same duration ending at each endedAt. Equal ends share an answer. One request is in flight, including historical reads; the strip tick and tokens-core nextCheck/PROBE follow the ledger, with no extra timer. Fixed answers stay until their window or the ledger build changes; failures retain the last good numbers and retry after the existing minute, unsupported windows leave only a baseline. Hidden or folded lists ask nothing. Repaint matches ledger keys, draws the same seat-role stacks in whole device pixels and fits one shared role key; running gauges retain their own largest-bar scale, finished gauges share a separate largest-bar scale so they never flatten the live charts. Each model carries its own answer so role/model indexes and the hover's exact end time stay local to its window. Reads only.,
   // ]
   function mount(box, {list = box?.querySelector('.rs-list'), storage = globalThis.localStorage, transport = null, clock = () => Date.now() / 1000} = {}) {
     if (!box || !C) return null;
@@ -206,13 +211,17 @@ const opcRunningGauges = (() => {
     let range = '24h'; try { range = rangeOf(storage?.getItem(RANGE_KEY))[0]; } catch (_) { /* display preference only */ }
     // answer: the last good one for the range shown; checked: when it was last known current; tried: the last attempt.
     const state = {range, answer: null, checked: 0, tried: 0, busy: false, error: null, seq: 0, offset: 0, reads: 0, checks: 0, shown: null, models: new Map(), scale: 0, key: [], unseen: {count: 0, tokens: 0}, fitted: 0};
+    const finished = {items: [], kept: new Map(), scale: 0};
+    state.finished = finished;
+    const windowKey = item => JSON.stringify([state.range, item.endedAt]);
+    const finishedEntry = item => finished.kept.get(windowKey(item));
     const slots = new Map();
     const now = () => clock() + state.offset;
     let key = box.querySelector('.rs-key');
     if (!key) { key = el('div', 'rs-key'); key.hidden = true; if (list?.parentNode === box && box.insertBefore) box.insertBefore(key, list); else box.append(key); }
     const swatches = el('span', 'rs-key-roles'), more = el('span', 'rs-key-more'), note = el('span', 'rs-key-note'), select = el('select', 'rs-range');
     more.hidden = true; note.hidden = true; more.title = 'More seat roles are drawn than fit on this line: hover the key for all of them.';
-    const RANGE_TITLE = 'The range every gauge shows, up to the ledger’s newest build. A bar is 5 min for 1 h, 15 min for 6 h, 1 h for 24 h, 6 h for 7 d and a day for 30 d.';
+    const RANGE_TITLE = 'The range every gauge shows: running up to the ledger’s newest build, recently finished up to each program’s last activity. A bar is 5 min for 1 h, 15 min for 6 h, 1 h for 24 h, 6 h for 7 d and a day for 30 d.';
     for (const [id, label] of RANGES) { const option = el('option', '', label); option.value = id; select.append(option); }
     select.value = state.range; select.setAttribute('aria-label', 'Range of the token gauges');
     select.title = RANGE_TITLE;
@@ -233,6 +242,7 @@ const opcRunningGauges = (() => {
         state.answer = reply.data; state.error = null; state.checked = state.tried = now();
       } else state.error = errorText(reply);
       state.shown = null; repaint();
+      pumpFinished();
       return state.answer;
     }
     // The light check: the Tokens band's own small question, kept by the route until the next build.
@@ -248,12 +258,36 @@ const opcRunningGauges = (() => {
         else return read();
       }
       if (was !== state.error) { state.shown = null; repaint(); }
+      pumpFinished();
       return state.answer;
+    }
+    // No second follower or timer: drain the visible fixed windows serially after the running read, and revisit them on a
+    // new build. A collapsed finished section contributes none. Exact window readback also handles an older server that
+    // answers the flag but does not understand historical windows: never draw today's numbers as yesterday's.
+    async function pumpFinished() {
+      if (state.busy || !state.visible || !state.answer) return;
+      const entry = [...finished.kept.values()].find(e => (!e.answer || e.checkedAsOf !== state.answer.asOf)
+        && (!e.tried || now() - e.tried >= C.RETRY || !e.error));
+      if (!entry) return;
+      const mine = state.seq;
+      state.busy = true; entry.tried = now();
+      const reply = await ask(entry.request);
+      state.busy = false;
+      if (mine !== state.seq) { if (state.visible) return read(); return; }
+      if (!finished.kept.has(entry.key)) { pumpFinished(); return; }
+      if (good(reply) && reply.data.gauges && reply.data.bucket && reply.data.window?.from === entry.request.from && reply.data.window?.to === entry.request.to) {
+        entry.answer = reply.data; entry.error = null; entry.checkedAsOf = state.answer.asOf;
+      } else entry.error = good(reply) ? 'the pane server does not answer finished windows yet'
+        : reply?.status === 400 && typeof reply.data?.error === 'string' ? reply.data.error : errorText(reply);
+      state.shown = null; repaint();
+      pumpFinished();
     }
     function setRange(id) {
       state.range = rangeOf(id)[0]; select.value = state.range;
       try { storage?.setItem(RANGE_KEY, state.range); } catch (_) { /* display preference only */ }
       state.answer = null; state.error = null; state.shown = null; state.seq++;
+      finished.kept.clear();
+      keepFinished(finished.items);
       repaint();
       return state.busy ? null : read();
     }
@@ -271,7 +305,7 @@ const opcRunningGauges = (() => {
       return {width, ratio};
     }
     function draw(canvas, model) {
-      const count = model?.bars?.count || state.answer?.bucket.count || 25, {ratio} = size(canvas, count);
+      const count = model?.answer?.bucket.count || state.answer?.bucket.count || 25, {ratio} = size(canvas, count);
       const ctx = typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null, W = canvas.width, H = canvas.height;
       if (!ctx) return;
       ctx.clearRect(0, 0, W, H);
@@ -280,7 +314,7 @@ const opcRunningGauges = (() => {
       if (state_ === 'unmatched') { for (let x = 0; x < W; x += Math.round(4 * ratio)) ctx.fillRect(x, H - 1, Math.round(2 * ratio), 1); }   // a dashed baseline: nothing held to draw
       else ctx.fillRect(0, H - 1, W, 1);
       if (!model?.pixels || state_ !== 'data') return;
-      const pitch = barPitch(count) * ratio, gap = pitch >= 3 ? 1 : 0, roles = state.answer.gauges.roles;
+      const pitch = barPitch(count) * ratio, gap = pitch >= 3 ? 1 : 0, roles = model.answer.gauges.roles;
       for (let i = 0; i < count; i++) {
         const x0 = Math.round(i * pitch), x1 = Math.round((i + 1) * pitch) - gap;
         let y = H;
@@ -300,47 +334,68 @@ const opcRunningGauges = (() => {
     // Match, scale and draw: only when the answer, the entries' keys, the error or the pixel ratio changed.
     function repaint(items = state.items || []) {
       state.items = items;
-      const a = state.answer, signature = JSON.stringify([a ? [a.asOf, a.window.last, a.bucket.seconds] : null, state.error, state.range, ratioOf(), items.map(item => [item.key, item.ledger || null, item.started ?? null, item.name])]);
+      const a = state.answer, identity = item => [item.key, item.ledger || null, item.started ?? null, item.name, item.endedAt ?? null];
+      const signature = JSON.stringify([a ? [a.asOf, a.window.last, a.bucket.seconds] : null, state.error, state.range, ratioOf(), items.map(identity),
+        finished.items.map(item => [...identity(item), finishedEntry(item)?.answer?.asOf, finishedEntry(item)?.error])]);
       if (signature === state.shown) return false;
       state.shown = signature; state.models.clear();
-      if (a) for (const item of items) { const match = matchEntry(item, a); state.models.set(item.key, {item, match, bars: match.state === 'data' ? gaugeBars(match, a) : null, pixels: null}); }
+      const matchModel = (item, answer) => { const match = matchEntry(item, answer); state.models.set(item.key, {item, answer, match, bars: match.state === 'data' ? gaugeBars(match, answer) : null, pixels: null}); };
+      if (a) for (const item of items) matchModel(item, a);
       state.scale = sharedScale([...state.models.values()].map(model => model.bars));
+      for (const item of finished.items) { const answer = finishedEntry(item)?.answer; if (answer) matchModel(item, answer); }
+      finished.scale = sharedScale(finished.items.map(item => state.models.get(item.key)?.bars));
       const full = Math.round(HEIGHT * ratioOf()), drawn = new Map(), held = new Map();     // per role: pixels in all gauges; tokens in all entries
       for (const model of state.models.values()) {
         if (!model.bars) continue;
-        model.pixels = model.bars.stacks.map(stack => barPixels(stack, state.scale, full));
-        for (const bar of model.pixels) for (const [role, pixels] of bar) drawn.set(role, (drawn.get(role) || 0) + pixels);
-        for (const part of model.bars.roles) held.set(part.role, (held.get(part.role) || 0) + part.tokens);
+        model.scale = typeof model.item.endedAt === 'number' ? finished.scale : state.scale;
+        model.pixels = model.bars.stacks.map(stack => barPixels(stack, model.scale, full));
+        const roles = model.answer.gauges.roles;
+        for (const bar of model.pixels) for (const [index, pixels] of bar) { const role = roles[index], own = drawn.get(role.key) || {role, pixels: 0}; own.pixels += pixels; drawn.set(role.key, own); }
+        for (const part of model.bars.roles) { const key = roles[part.role].key; held.set(key, (held.get(key) || 0) + part.tokens); }
       }
-      for (const item of items) {
+      for (const item of [...items, ...finished.items]) {
         const canvas = slots.get(item.key), model = state.models.get(item.key); if (!canvas) continue;
-        canvas.dataset.state = !a ? (state.error ? 'error' : 'wait') : model.match.state;
+        const error = typeof item.endedAt === 'number' ? finishedEntry(item)?.error : state.error;
+        canvas.dataset.state = !model ? (error ? 'error' : 'wait') : model.match.state;
         canvas.dataset.tokens = model ? String(model.match.tokens) : '';
-        canvas.setAttribute('aria-label', !a ? 'Tokens: ' + (state.error || 'reading the ledger') : summaryWords(model.match, a));
+        canvas.setAttribute('aria-label', !model ? 'Tokens: ' + (error || 'reading the ledger') : summaryWords(model.match, model.answer));
         draw(canvas, model);
       }
-      state.key = a ? [...drawn].sort((x, y) => y[1] - x[1] || byRank(a.gauges.roles[x[0]], a.gauges.roles[y[0]])).map(([role, pixels]) => ({role: a.gauges.roles[role], pixels, tokens: held.get(role) || 0})) : [];
+      state.key = [...drawn.values()].sort((x, y) => y.pixels - x.pixels || byRank(x.role, y.role)).map(part => ({...part, tokens: held.get(part.role.key) || 0}));
       const unseen = [...held].filter(([role]) => !drawn.has(role));
       state.unseen = {count: unseen.length, tokens: unseen.reduce((sum, part) => sum + part[1], 0)};
       swatches.replaceChildren(...state.key.map(({role}) => { const item = el('span', 'rs-key-item'), mark = el('i', 'rs-swatch'); mark.style.background = roleColor(role); item.dataset.role = role.key; item.append(mark, el('span', '', roleName(role))); return item; }), more);
       note.textContent = state.error ? (a ? '⚠' : '⚠ ' + state.error) : !a ? 'reading the ledger…' : '';
       note.hidden = !note.textContent; note.dataset.state = state.error ? 'error' : !a ? 'wait' : 'ok';
       note.title = state.error && a ? 'The last read failed: ' + state.error + '. These are the last good numbers, the ledger through ' + C.fmtClock(a.asOf) + '.' : '';
-      select.title = RANGE_TITLE + (a ? ' Every gauge shares one scale: ' + scaleWords(state.scale, a) + '. Ledger through ' + C.fmtClock(a.asOf) + '.' : '');
+      select.title = RANGE_TITLE + (a ? ' Every ' + (finished.items.length ? 'running ' : '') + 'gauge shares one scale: ' + scaleWords(state.scale, a)
+        + (finished.items.length ? '. Recently finished gauges share a separate scale: ' + scaleWords(finished.scale, a) : '') + '. Ledger through ' + C.fmtClock(a.asOf) + '.' : '');
       fit();                                           // last: the note's own width is settled
       return true;
     }
     // Called by the strip on its every tick. visible: the list is laid out with entries. Hidden: nothing asked or drawn.
-    function sync(items, visible) {
-      const on = !!visible && items.length > 0 && (!list?.getClientRects || list.getClientRects().length > 0);
+    function keepFinished(items) {
+      finished.items = items;
+      const keys = new Set();
+      for (const item of items) {
+        const key = windowKey(item); keys.add(key);
+        if (!finished.kept.has(key)) finished.kept.set(key, {key, request: finishedRequest(state.range, item.endedAt), answer: null, tried: 0, error: null, checkedAsOf: null});
+      }
+      for (const key of finished.kept.keys()) if (!keys.has(key)) finished.kept.delete(key);
+    }
+    function sync(items, visible, ended = []) {
+      const on = !!visible && (items.length > 0 || ended.length > 0) && (!list?.getClientRects || list.getClientRects().length > 0);
+      state.visible = on;
       key.hidden = !on;
       if (!on) return false;
+      keepFinished(ended);
       if (!state.busy) {
         const at = now();
         if (!state.answer) { if (!state.tried || at - state.tried >= C.RETRY) read(); }
         else { const next = C.nextCheck('auto', {checked: state.checked, tried: state.tried, due: C.dueAt(state.answer)}); if (next !== null && at >= next) check(); }
       }
       const painted = repaint(items);
+      pumpFinished();
       if (!painted && (swatches.clientWidth || 0) !== state.fitted) fit();
       return painted;
     }
@@ -351,7 +406,9 @@ const opcRunningGauges = (() => {
       if (!a) return [el('div', 'rs-card-line', 'Token gauges: ' + (state.error || 'reading the ledger…'))];
       const out = [el('div', 'rs-card-title', 'Token gauges: the key'),
         el('div', 'rs-card-kind', 'Each entry’s tokens over the ' + rangeWords(a) + ', stacked by seat role · ledger through ' + C.fmtClock(a.asOf) + ' (' + C.ageText(a.asOf, now()) + ')'),
-        el('div', 'rs-card-line', 'One scale for every gauge: ' + scaleWords(state.scale, a) + ', the largest bar of any entry listed, so a bar a tenth as tall is a tenth of the tokens. Cache reads are counted, as in the Tokens pane.')];
+        el('div', 'rs-card-line', 'One scale for every ' + (finished.items.length ? 'running ' : '') + 'gauge: ' + scaleWords(state.scale, a)
+          + ', the largest bar of any ' + (finished.items.length ? 'running ' : '') + 'entry listed, so a bar a tenth as tall is a tenth of the tokens. Cache reads are counted, as in the Tokens pane.')];
+      if (finished.items.length) out.push(el('div', 'rs-card-line', 'Recently finished: the same duration ending at each program’s last activity, on their own shared scale (' + scaleWords(finished.scale, a) + '). Role totals below include both lists.'));
       const total = state.key.reduce((sum, part) => sum + part.tokens, 0) + state.unseen.tokens;
       for (const part of state.key) { const row = el('div', 'rs-card-role'), mark = el('i', 'rs-swatch'); mark.style.background = roleColor(part.role); row.append(mark, el('span', '', roleName(part.role) + ' ' + C.fmtTokens(part.tokens) + ' · ' + C.fmtShare(part.tokens, total))); out.push(row); }
       if (state.unseen.count) out.push(el('div', 'rs-card-line', state.unseen.count + ' more role' + (state.unseen.count === 1 ? ' holds ' : 's hold ') + C.fmtTokens(state.unseen.tokens) + ' without a pixel of their own; a gauge’s hover lists every role of its entry.'));
@@ -361,9 +418,9 @@ const opcRunningGauges = (() => {
     }
     // A gauge's hover, as nodes for the strip's own card; null when there is nothing to say yet.
     function card(entry) {
-      const model = state.models.get(entry), a = state.answer;
-      if (!a || !model) return [el('div', 'rs-card-line', 'Token gauge: ' + (state.error || 'reading the ledger…'))];
-      const words = gaugeWords(model.item, model.match, model.bars, a, state.scale, now()), out = [];
+      const model = state.models.get(entry), item = finished.items.find(item => item.key === entry), error = item ? finishedEntry(item)?.error : state.error;
+      if (!model) return [el('div', 'rs-card-line', 'Token gauge: ' + (error || 'reading the ledger…'))];
+      const words = gaugeWords(model.item, model.match, model.bars, model.answer, model.scale ?? state.scale, now()), out = [];
       for (const [cls, text] of words.lines.filter(line => line[0] !== 'rs-card-foot')) out.push(el('div', cls, text));
       // By seat role; when the answer names models, each role's bar beside it in the card's free room (as long as its share
       // of the largest role, split by the models that spent it) and the models' key under them, which never widens the card.
@@ -383,13 +440,13 @@ const opcRunningGauges = (() => {
         out.push(grid, legend);
       }
       for (const [cls, text] of words.lines.filter(line => line[0] === 'rs-card-foot')) out.push(el('div', cls, text));
-      if (state.error) out.push(el('div', 'rs-card-line', '⚠ The last read failed (' + state.error + '): these are the last good numbers.'));
+      if (error) out.push(el('div', 'rs-card-line', '⚠ The last read failed (' + error + '): these are the last good numbers.'));
       return out;
     }
     return {state, slot, drop, sync, repaint, card, keyCard, read, check, setRange, key, select, roles: swatches, model: entry => state.models.get(entry) || null};
   }
 
-  return {RANGES, RANGE_KEY, HEIGHT, ROLE_COLORS, rangeOf, gaugeBucket, gaugeRequest, roleColor, roleName, matchEntry, gaugeBars, sharedScale, barPixels, barPitch,
+  return {RANGES, RANGE_KEY, HEIGHT, ROLE_COLORS, rangeOf, gaugeBucket, gaugeRequest, finishedRequest, roleColor, roleName, matchEntry, gaugeBars, sharedScale, barPixels, barPitch,
     rangeWords, scaleWords, gaugeWords, summaryWords, MODEL_PALETTE, modelColor, modelName, mount};
 })();
 globalThis.opcRunningGauges = opcRunningGauges;

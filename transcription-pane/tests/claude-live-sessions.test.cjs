@@ -3653,6 +3653,8 @@ test('Running strip: recentItems lists the programs not running now, newest last
   assert.ok(!names.some(n=>/^(Full one|Quick one)$/.test(n)),'a running program is never listed as finished');
   const idle=snap.items.find(i=>i.name==='Idle one');
   assert.deepEqual([idle.kind,idle.handle,idle.opens,typeof idle.endedAt],[idle.kind==='quick'?'quick':'full','[ap:IDLE01]','its Conductor','number']);
+  assert.deepEqual(idle.ledger,{program:'[ap:IDLE01]'},'the finished gauge uses the same ledger program key as a running one');
+  assert.equal(idle.started,4000,'and the earliest session start, in seconds');
   assert.match(idle.lines[0],/^\[ap:IDLE01\] · (quick|full) program/);
   for(let i=1;i<snap.items.length;i++)assert.ok(snap.items[i-1].endedAt>=snap.items[i].endedAt,'newest first');
   f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.recentItems())),{schemaVersion:1,source:'history',items:[]});

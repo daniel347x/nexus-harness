@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const C = require('../static/tokens-core.js'), G = require('../static/running-gauges.js');
 const A = require('./fixtures/tokens/gauges.json');
+const F = require('./fixtures/tokens/gauges-finished.json');
 const strip = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
 const DAY = A['24h'], T0 = 1800000000, H = 3600, EDGE = DAY.asOf;
@@ -161,7 +162,7 @@ class Node {
 }
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve)); };
 const RANGE_OF = {3600: '1h', 21600: '6h', 86400: '24h', 604800: '7d', 2592000: '30d'};
-function fixture({items = ITEMS, stored = {}, now = EDGE + 240, withKey = true, held = false} = {}) {
+function fixture({items = ITEMS, recent = [], stored = {}, now = EDGE + 240, withKey = true, held = false, heldFixed = false, oldFixed = false} = {}) {
   const doc = {hidden: false, body: {classList: {contains: c => c === 'claude-mode'}}, defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener() {}};
   doc.createElement = tag => new Node(tag, doc);
   const root = new Node('body', doc); doc.root = root;
@@ -173,23 +174,27 @@ function fixture({items = ITEMS, stored = {}, now = EDGE + 240, withKey = true, 
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, ...(withKey ? [key] : []), list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const h = {doc, box, list, card, toggle, now, asked: [], next: false, fail: false, old: false, held: held ? [] : null, snapshot: {schemaVersion: 1, source: 'live', items}, opens: [], timers: new Map(), id: 0};
+  const h = {doc, box, list, card, toggle, now, asked: [], next: false, fail: false, old: false, oldFixed, held: held ? [] : null, heldFixed: heldFixed ? [] : null, recent,
+    snapshot: {schemaVersion: 1, source: 'live', items}, opens: [], timers: new Map(), id: 0};
   h.transport = async body => {
     h.asked.push(body);
     if (h.held) await new Promise(resolve => h.held.push(resolve));
+    if (body.from !== undefined && h.heldFixed) await new Promise(resolve => h.heldFixed.push(resolve));
     if (h.fail) return {status: 502, data: {schemaVersion: 1, status: 'error', error: 'cannot read the usage ledger: database is locked'}};
     if (h.old && body.gauges) return {status: 400, data: {schemaVersion: 1, status: 'error', error: 'Tokens does not take gauges'}};
+    if (h.oldFixed && body.from !== undefined) return {status: 400, data: {schemaVersion: 1, status: 'error', error: 'historical gauges are not supported'}};
     const day = h.next ? A['24h-next'] : DAY;
-    const data = body.gauges ? (body.last === 86400 ? day : A[RANGE_OF[body.last]]) : {schemaVersion: 1, status: 'ok', asOf: day.asOf, builtAt: day.builtAt, series: []};
-    return {status: 200, data: {...data, servedAt: h.now * 1000, cacheHit: false}};
+    const fixed = body.from === undefined ? null : Object.values(F).find(row => row.end === body.to)?.answers[RANGE_OF[body.to - body.from]];
+    const data = body.gauges ? (fixed || (body.last === 86400 ? day : A[RANGE_OF[body.last]])) : {schemaVersion: 1, status: 'ok', asOf: day.asOf, builtAt: day.builtAt, series: []};
+    return {status: 200, data: {...data, ...(fixed ? {asOf: day.asOf} : {}), servedAt: h.now * 1000, cacheHit: false}};
   };
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
   h.storage = storage;
   h.gauges = G.mount(box, {list, storage, transport: h.transport, clock: () => h.now});
   const timers = {setTimeout: (f, ms) => { h.timers.set(++h.id, f); return h.id; }, clearTimeout: id => h.timers.delete(id), setInterval: () => 0, clearInterval() {}};
-  const ctx = {JSON, Date, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  const ctx = {JSON, Date: class extends Date { static now() { return h.now * 1000; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
   vm.runInNewContext(strip, ctx);
-  h.strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: {running: () => h.snapshot, openRunning: k => { h.opens.push(k); return {key: k}; }}}}), storage, timers, revealPane() {}, gauges: h.gauges, clock: () => h.now * 1000});
+  h.strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: {running: () => h.snapshot, recent: () => ({schemaVersion: 1, source: 'live', items: h.recent}), openRunning: k => { h.opens.push(k); return {key: k}; }}}}), storage, timers, revealPane() {}, gauges: h.gauges, clock: () => h.now * 1000});
   h.key = box.querySelector('.rs-key');
   h.gaugeRequests = () => h.asked.filter(body => body.gauges); h.checks = () => h.asked.filter(body => !body.gauges);
   h.tick = async (seconds = 1) => { h.now += seconds; h.strip.tick(); await flush(); };
@@ -203,6 +208,82 @@ test('index.html loads the gauges before the strip and carries their key over th
   const section = html.slice(html.indexOf('<section id="running-strip"'), html.indexOf('<section id="target-row"'));
   assert.ok(section.indexOf('class="rs-head"') < section.indexOf('class="rs-key"') && section.indexOf('class="rs-key"') < section.indexOf('class="rs-list"'), 'the key sits under the header, over the list');
   assert.match(section, /<div class="rs-key"[^>]* hidden><\/div>/);
+});
+
+const FINISHED = Object.entries(F).map(([kind, f]) => item('p:' + f.program.slice(4, -1), kind, 'Finished ' + kind, {program: f.program}, {endedAt: f.end, busy: 0}));
+const fixedRequests = h => h.asked.filter(body => body.from !== undefined);
+const finishedRows = h => h.list.querySelector('.rs-recent-list')?.children || [];
+
+test('finished gauges use the same selected duration and bucket ending at each program’s own last activity, without changing the running request or scale', async () => {
+  const h = fixture({items: ITEMS.slice(2), recent: FINISHED}); await flush();
+  assert.deepEqual(h.asked[0], G.gaugeRequest('24h'), 'the existing shared running request is untouched');
+  assert.deepEqual(fixedRequests(h), FINISHED.map(it => G.finishedRequest('24h', it.endedAt)));
+  const runningScale = G.sharedScale(ITEMS.slice(2).map(it => G.gaugeBars(G.matchEntry(it, DAY), DAY)));
+  assert.equal(h.gauges.state.scale, runningScale, 'finished bars never change the running scale');
+  const rows = finishedRows(h);
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    const model = h.gauges.model(row.dataset.key), a = model.answer;
+    assert.equal(row.firstChild.tag, 'canvas'); assert.equal(row.firstChild.style.height, '14px');
+    assert.deepEqual([a.window.from, a.window.to], [model.item.endedAt - 86400, model.item.endedAt]);
+    assert.equal(a.bucket.seconds, DAY.bucket.seconds); assert.equal(model.bars.count, DAY.bucket.count);
+    assert.equal(model.match.tokens, a.gauges.programs[model.item.ledger.program].tokens);
+    assert.equal(row.firstChild.dataset.state, 'data');
+    assert.match(row.firstChild.getAttribute('aria-label'), /last 24 h ending .*a bar per 1 h/);
+    assert.equal(model.scale, h.gauges.state.finished.scale);
+  }
+  assert.equal(h.gauges.state.finished.scale, Math.max(...rows.map(row => h.gauges.model(row.dataset.key).bars.max)));
+  const row = rows[0]; row.onpointerenter(); row.firstChild.onpointerenter();
+  assert.match(h.card.textContent, /last 24 h ending /);
+  assert.ok(h.card.children.some(n => n.className === 'rs-card-roles'), 'the same per-model bars by seat role');
+  assert.match(h.card.textContent, /One scale for recently finished gauges, separate from running/);
+  row.firstChild.onpointerleave(); assert.match(h.card.textContent, /not running · last active/);
+  row.onclick(); assert.deepEqual(h.opens, [row.dataset.key]);
+  await h.tick(65);
+  assert.equal(fixedRequests(h).length, 2, 'the same ledger build does not reread fixed windows');
+  h.next = true; await h.tick(65);
+  assert.equal(fixedRequests(h).length, 4, 'a new build rereads both ends without moving either window');
+  assert.deepEqual(fixedRequests(h).slice(2), fixedRequests(h).slice(0, 2));
+});
+
+test('finished-only lists keep the range key; changing it rereads their fixed windows, folding the section reads none, and equal ends share one answer', async () => {
+  const h = fixture({items: [], recent: FINISHED}); await flush();
+  assert.equal(h.key.hidden, false, 'the range remains available with nothing running');
+  const before = fixedRequests(h).length;
+  h.gauges.select.value = '1h'; h.gauges.select.onchange(); await flush();
+  assert.deepEqual(fixedRequests(h).slice(before), FINISHED.map(it => G.finishedRequest('1h', it.endedAt)));
+  assert.ok(finishedRows(h).every(row => h.gauges.model(row.dataset.key).answer.bucket.seconds === 300));
+  const toggle = h.list.querySelector('.rs-recent-toggle'); toggle.onclick(); await flush();
+  const count = h.asked.length; await h.tick(1000);
+  assert.equal(h.asked.length, count, 'a finished-only folded section is quiet');
+  toggle.onclick(); await flush();
+  const equal = fixture({items: [], recent: [FINISHED[0], {...FINISHED[1], endedAt: FINISHED[0].endedAt}]}); await flush();
+  assert.equal(fixedRequests(equal).length, 1);
+  const folded = fixture({items: [], recent: FINISHED, stored: {pane_running_recent_open: 'false'}}); await flush();
+  assert.equal(folded.asked.length, 0);
+});
+
+test('finished reads stay serial, a range change cannot land old numbers, and unsupported historical windows leave baselines without affecting running', async () => {
+  const h = fixture({items: [ITEMS[2]], recent: FINISHED, heldFixed: true}); await flush();
+  assert.equal(fixedRequests(h).length, 1, 'one historical request in flight');
+  await h.tick(); assert.equal(fixedRequests(h).length, 1);
+  h.gauges.setRange('1h');
+  const pending = h.heldFixed; h.heldFixed = null; pending.forEach(resolve => resolve()); await flush();
+  for (const row of finishedRows(h)) {
+    const model = h.gauges.model(row.dataset.key);
+    assert.equal(model.answer.window.to - model.answer.window.from, 3600, 'the old day did not land after the hour choice');
+  }
+  const old = fixture({items: [ITEMS[2]], recent: FINISHED, oldFixed: true}); await flush();
+  assert.equal(old.list.children[0].firstChild.dataset.state, 'data');
+  assert.ok(finishedRows(old).every(row => row.firstChild.dataset.state === 'error' && row.firstChild.dataset.tokens === ''));
+  const row = finishedRows(old)[0]; row.onpointerenter(); row.firstChild.onpointerenter();
+  assert.match(old.card.textContent, /historical gauges are not supported/);
+  const count = fixedRequests(old).length; await old.tick(10);
+  assert.equal(fixedRequests(old).length, count, 'the existing retry delay applies, never a loop');
+  const good = fixture({items: [ITEMS[2]], recent: FINISHED}); await flush();
+  const tokens = finishedRows(good).map(row => row.firstChild.dataset.tokens);
+  good.next = true; good.oldFixed = true; await good.tick(65);
+  assert.deepEqual(finishedRows(good).map(row => row.firstChild.dataset.tokens), tokens, 'a failed later read keeps each finished window’s last good numbers');
 });
 
 test('every line starts with its gauge, and one request serves them all', async () => {

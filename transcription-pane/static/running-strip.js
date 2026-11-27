@@ -71,7 +71,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css); on its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. Under the entries, past a dotted line, the Recently finished section (opcSidebar.recent through recentView): programs not running now, last active within the chosen window (1h, 3h, 6h, 1d default, 3d; remembered), newest first, at most 30, each a dashed box with how long ago and its card's last progress line; it folds on its own (remembered), shows only when one finished within three days, has the same hover and click, and never repeats a running entry. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
+   //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css); on its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. Under the entries, past a dotted line, the Recently finished section (opcSidebar.recent through recentView): programs not running now, last active within the chosen window (1h, 3h, 6h, 1d default, 3d; remembered), newest first, at most 30, each a dashed box with how long ago and its card's last progress line; it folds on its own (remembered), shows only when one finished within three days, has the same hover and click, and never repeats a running entry. Finished rows have the same gauge slot and numbers hover; sync receives only the finished rows showing, for the key's range ending at each endedAt, on their own shared scale. Moving between lists keeps slot ownership intact. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
@@ -159,14 +159,17 @@
       const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
       const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress')}; parts.set(row, own);
       // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
+      appendGauge(row, item);
+      row.append(own.name, own.state, own.progress);
+      return wire(row);
+    }
+    function appendGauge(row, item) {
       const gauge = gauges ? gauges.slot(item.key) : null;
       if (gauge) {
         row.append(gauge);
         gauge.onpointerenter = () => { overGauge = true; showCard(row.dataset.key, row); };
-        gauge.onpointerleave = () => { overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key)); place(row); } };
+        gauge.onpointerleave = () => { overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(row); } };
       }
-      row.append(own.name, own.state, own.progress);
-      return wire(row);
     }
     // The hover and the click every entry shares, running or recently finished.
     function wire(row) {
@@ -178,7 +181,7 @@
     function recentLine(item) {
       const row = element(doc, 'button', undefined, 'rs-line rs-ended'); row.type = 'button'; row.dataset.key = item.key;
       const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress')}; parts.set(row, own);
-      row.append(own.name, own.state, own.progress);
+      appendGauge(row, item); row.append(own.name, own.state, own.progress);
       return wire(row);
     }
     // The section's header (▾ Recently finished · N in 1d, the window at the right) and its entries, kept by key like the running ones.
@@ -188,7 +191,7 @@
       if (recentCountSelect.value !== String(recentCount)) recentCountSelect.value = String(recentCount);
       recentSummary.textContent = '· ' + (!recent.total ? 'none' : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
       recentMap = new Map(recent.items.map(item => [item.key, item]));
-      for (const [key, row] of recentRows) if (!recentMap.has(key)) { row.remove(); recentRows.delete(key); parts.delete(row); }
+      for (const [key, row] of recentRows) if (!recentMap.has(key)) { row.remove(); recentRows.delete(key); parts.delete(row); if (!items.has(key)) gauges?.drop(key); }
       const ordered = recent.items.map(item => { let row = recentRows.get(item.key); if (!row) { row = recentLine(item); recentRows.set(item.key, row); } fillRecent(row, item); return row; });
       if (ordered.some((row, i) => recentList.children[i] !== row) || recentList.children.length !== ordered.length) recentList.replaceChildren(...ordered);
       recentList.hidden = !recentOpen || !ordered.length;
@@ -205,7 +208,7 @@
       const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
       // Past a dotted line, the Recently finished section, whenever a program finished within its longest window.
       const showRecent = snap.source === 'live' && recentAvail > 0;
-      if (showRecent) paintRecent(); else { for (const row of recentRows.values()) parts.delete(row); recentRows.clear(); recentMap = new Map(); recentList.replaceChildren(); }
+      if (showRecent) paintRecent(); else { for (const [key, row] of recentRows) { parts.delete(row); if (!items.has(key)) gauges?.drop(key); } recentRows.clear(); recentMap = new Map(); recentList.replaceChildren(); }
       const kids = showRecent ? [...ordered, recentBox] : ordered;
       if (kids.some((row, i) => list.children[i] !== row) || list.children.length !== kids.length) list.replaceChildren(...kids);
       list.hidden = !open || snap.source === 'history' || !kids.length;
@@ -240,9 +243,9 @@
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       paint(snap, force);
       // Sync the displayed list, including held rows: their gauges and the shared scale must not vanish early either.
-      if (gauges?.sync(snap.items, !list.hidden && !doc.hidden) && hover) {
+      if (gauges?.sync(snap.items, !list.hidden && !doc.hidden, recentList.hidden || !recentMap.size ? [] : recent.items) && hover) {
         if (hover.key === KEY) { card.replaceChildren(...gauges.keyCard()); place(hover.anchor); }
-        else if (overGauge) { fillCard(items.get(hover.key)); place(hover.anchor); }
+        else if (overGauge) { fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(hover.anchor); }
       } else if (hover?.key === KEY && gauges?.key.hidden) hideCard();
     }
     // The hover: the same facts its Programs entry shows (name, handle, kind, sessions, turn times), then each active session.
@@ -314,7 +317,7 @@
       'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ' +
       'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; hover a gauge for its numbers. ' +
       'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +
-      'Under them, past a dotted line, ▾ Recently finished: programs not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first, with how long ago and their last progress line.';
+      'Under them, past a dotted line, ▾ Recently finished: programs not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first, with how long ago and their last progress line. Their gauges use the key’s range ending at their last activity, on a separate shared scale; hover for their numbers.';
     doc.addEventListener?.('visibilitychange', () => tick());
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', hideCard);

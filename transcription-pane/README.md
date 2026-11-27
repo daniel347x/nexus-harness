@@ -2301,7 +2301,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
 - **Click** a line to open its one active session in the Conversation pane (shown if it was hidden), or the Conductor when
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
 - **Token gauges (2026-11-26, Manager-Session-332):** at the left of every line, a tiny bar chart of that entry's tokens over
-  one range: a bar per time bucket, stacked by seat role, **every gauge on one vertical scale** (the largest bar of any entry
+  one range: a bar per time bucket, stacked by seat role, **every running gauge on one vertical scale** (the largest bar of any running entry
   listed is the full height, so a bar a tenth as tall is a tenth of the tokens; tokens with cache reads, as the Tokens pane
   counts them). Over the list, their **key**, one line that never takes the list's room: a swatch per seat role that has a
   pixel in some gauge, the most drawn first, as many as fit and *+N* for the rest (the Tokens palette, pinned per role so a
@@ -2315,7 +2315,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   standing agent (the inbox agent, the allocator) is its whole lane, every session of it in the range. No tokens in the
   range is an empty gauge (its baseline alone), never a bar; an entry the ledger does not hold has a dashed baseline and says
   why on hover (*not in the ledger yet*: it started after the ledger's edge; or *not matched*). It is not a histogram: it is
-  a bar chart over time. One request serves every gauge (`POST /api/tokens` asked with `gauges`, `pane_tokens._gauges`: the
+  a bar chart over time. One request serves every running gauge (`POST /api/tokens` asked with `gauges`, `pane_tokens._gauges`: the
   view's own fold by program and seat role, given whole, about 20 to 60 KB, kept until the next ledger build) and it follows
   the ledger as the Tokens band does (`tokens-core.js` `nextCheck` on `PROBE`: a small check when one is due, the gauges read
   again only when the build changed). It has no timer of its own (the strip's tick drives it), so folded, empty, hidden or
@@ -2337,7 +2337,14 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30; remembered,
   `pane_running_recent_count`; *5 of 41 in 3d* when more fall in the window), so an entry that drops off the list is still
   there to find, while the running count stays plain. The section sits well apart from the entries on a very mild red. Each is a dashed box: the name, how long
-  ago it was last active, and on a second line its card's last progress line (often a final *100% · waiting on Dan*); hover
+  ago it was last active, and on a second line its card's last progress line (often a final *100% · waiting on Dan*). At its
+  left, the same token gauge uses the **range selected in the gauges' key**, ending at **that program's last activity**,
+  not now: choosing 1 h shows its final hour. Finished gauges share their **own** vertical scale, separate from running,
+  so a large finished program cannot flatten the live charts. The shared role key includes both lists; hover a finished
+  gauge for its exact end time, tokens by seat role and per-model bars, as for a running gauge. The route already accepts
+  fixed windows (`gauges: true`, `from`, `to`, `bucket`): one cached answer per distinct end and range, read serially with
+  the existing running request, revisited on a new ledger build, only while the finished rows show. A failed or unsupported
+  read leaves a baseline (or the last good numbers); it never substitutes the live window or breaks the strip. Hover
   and click as for a running entry (a click opens its newest Conductor). It folds on its own (remembered,
   `pane_running_recent_open`), appears only when a program was last active within three days, and never repeats an entry
   the list still shows, its 30-second hold included. From `opcSidebar.recent` (`sessions.js` `recentItems` /
@@ -2347,12 +2354,13 @@ Code: `static/running-strip.js` (`mount`, `progressParts`, `ageText`, `recentVie
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's
 `ledger` and `started` are the gauges' keys, and its `progress` is the card's line), the progress route
 `GET /api/program-cards/progress` (`pane_program_cards.progress`), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
-(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: a page reload
+(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `finishedRequest`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: a page reload
 (the gauges' and progress routes: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
 progress route's cases in `tests/test_program_cards_routes.py`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
 pixel for pixel, the key, the range, the hover, and that nothing below the section moves).
+The finished-gauge addition uses the existing route unchanged: a page reload only, no new pane-server restart.
 
 ### Claude accounts: new-work default and separate full restart
 

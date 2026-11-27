@@ -59,8 +59,8 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
     state.now = end;
   };
   const gauges = withGauges ? {syncs: [], drops: [], slots: new Map(),
-    slot(key) { const node = new Node('canvas', doc); this.slots.set(key, node); return node; },
-    sync(items, visible) { this.syncs.push({items: Array.from(items), visible}); return false; },
+    slot(key) { if (this.slots.has(key)) return this.slots.get(key); const node = new Node('canvas', doc); this.slots.set(key, node); return node; },
+    sync(items, visible, ended = []) { this.syncs.push({items: Array.from(items), visible, ...(ended.length ? {ended: Array.from(ended)} : {})}); return false; },
     drop(key) { this.drops.push(key); this.slots.delete(key); }} : null;
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
   const ctx = {JSON, Date: class extends Date { static now() { return state.now; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
@@ -357,4 +357,22 @@ test('Recently finished stays away when nothing finished within three days, or t
   const g = fixture({snapshot: live([]), recent: live([finished('p:DONE01', 'quick', 'Done one', s - 60)]), now});
   assert.equal(g.list.hidden, false, 'nothing running, but something just finished: the list shows the section');
   assert.equal(g.summary.textContent, '· nothing running');
+});
+
+test('Recently finished gauges sync only the shown rows, keep their slots through folding, and drop on removal or transfer ownership to running', () => {
+  const now = 100_000_000, s = now / 1000, one = finished('p:DONE01', 'quick', 'Done one', s - 600), two = finished('p:DONE02', 'full', 'Done two', s - 900);
+  const f = fixture({snapshot: live([]), recent: live([one, two]), now, withGauges: true});
+  const box = f.list.children[0], list = box.querySelector('.rs-recent-list'), toggle = box.querySelector('.rs-recent-toggle'), count = box.querySelector('.rs-recent-count');
+  assert.equal(list.children[0].firstChild.tag, 'canvas', 'the same gauge slot at the left of the finished row');
+  assert.deepEqual(f.gauges.syncs.at(-1), {items: [], visible: true, ended: [one, two]});
+  const slot = f.gauges.slots.get(one.key);
+  toggle.onclick();
+  assert.deepEqual(f.gauges.syncs.at(-1), {items: [], visible: true});
+  assert.equal(f.gauges.slots.get(one.key), slot, 'folding keeps the slot but stops the finished reads');
+  toggle.onclick(); count.value = '1'; count.onchange();
+  assert.deepEqual(f.gauges.syncs.at(-1).ended, [one]); assert.deepEqual(f.gauges.drops, [two.key]);
+  f.state.snapshot = live([program(one.key, one.kind, one.name)]); f.strip.tick();
+  assert.equal(f.gauges.slots.get(one.key), slot, 'returning to running transfers its slot without dropping it');
+  assert.equal(f.list.children[0].firstChild, slot);
+  assert.ok(!f.gauges.drops.includes(one.key));
 });

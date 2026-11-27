@@ -1311,3 +1311,147 @@ def test_the_browser_gauges_fixture_is_this_modules_own_answers(ledger):
     if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
         GAUGES_FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
     assert json.loads(GAUGES_FIXTURE.read_text(encoding='utf-8')) == answers
+
+
+# ------------------------------------------------------------------------------------------------ a finished program's ranges
+
+# The Running list's finished entries carry when each program stopped (endedAt), and a gauge for one asks for the fixed
+# window [endedAt - range, endedAt] with the range's bucket, never for a window ending at the build's asOf. FULL stopped
+# at T0 + 2 H and QUICK an hour earlier; both stopped well before the build's edge (T0 + 3 H).
+FINISHED_ENDS = {'full': (FULL, T0 + 2 * H), 'quick': (QUICK, T0 + H)}
+GAUGE_RANGES = {'1h': (H, 300), '6h': (6 * H, 900), '24h': (D, 3600), '7d': (7 * D, 21600), '30d': (30 * D, 86400)}
+PROGRAM_SESSIONS = {FULL: {'cond', 'impl21', 'help21', 'rem', 'impl24', 'ta', 'recon', 'odd'},
+                    QUICK: {'qcond', 'qw', 'cc-fork1'}}
+FINISHED_FIXTURE = FIXTURE.with_name('gauges-finished.json')
+
+
+def gauge_calls(window):
+    """The round trips the gauges fold counts in a window: the fixture's calls and add_running's."""
+    return len(members(window)) + sum(1 for _cid, _sid, at in RUNNING_CALLS if window[0] <= at < window[1])
+
+
+def finished_gauges(path, end, span, bucket):
+    """One gauges answer for a finished program's range: the fixed window ending at its endedAt, never at asOf."""
+    return ask(path, (end - span, end), bucket=bucket, gauges=True)
+
+
+def test_finished_programs_gauges_end_at_their_ended_at_and_leave_later_calls_out(ledger):
+    """A finished program's gauge is the exact window it names: from/to end at its endedAt rather than the build's asOf,
+    the range's own bucket is kept, and round trips at or after that end are out although the ledger holds them."""
+    add_running(ledger)
+    ends = {key: end for key, (_program, end) in FINISHED_ENDS.items()}
+    assert (ends['full'], ends['quick']) == (T0 + 2 * H, T0 + H) and ends['full'] != ends['quick']
+    assert all(end < T0 + 3 * H for end in ends.values())                 # both stopped before the build's edge
+    counts = {}
+    for name, (span, bucket) in GAUGE_RANGES.items():
+        for key, (program, end) in FINISHED_ENDS.items():
+            window = (end - span, end)
+            answer = finished_gauges(ledger, end, span, bucket)
+            g = answer['gauges']
+            assert (answer['window']['from'], answer['window']['to']) == window
+            assert answer['window']['mode'] == 'window' and answer['window']['last'] is None
+            assert answer['window']['to'] == end < answer['asOf'] == T0 + 3 * H       # the window, not the answer, is historical
+            assert (answer['bucket']['seconds'], answer['bucket']['asked'], answer['bucket']['auto']) == (bucket, bucket, False)
+            assert answer['bucket']['count'] > 0
+            counts.setdefault(name, set()).add(answer['bucket']['count'])
+            assert g['total']['trips'] == gauge_calls(window)     # no round trip from after the end, nor from before the start
+            expected = members(window, lambda sid: sid in PROGRAM_SESSIONS[program])
+            program_entry = g['programs'][program]
+            assert (program_entry['tokens'], program_entry['trips']) == (expected_tokens(expected), len(expected))
+            assert program_entry['usageUnknown'] == sum(1 for _index, call in expected if not call[4].get('known', 1))
+            later = members((end, T0 + 3 * H), lambda sid: sid in PROGRAM_SESSIONS[program])
+            assert later and program_entry['trips'] < len(expected) + len(later)   # a window run on to asOf would add them
+            assert sum(role['tokens'] for role in g['roles']) == g['total']['tokens']
+            assert sum(model['tokens'] for model in g['models']) == g['total']['tokens']
+    assert [counts[name] for name in GAUGE_RANGES] == [{12}, {24}, {24}, {29}, {31}]
+
+
+def test_finished_gauges_keep_the_views_role_and_model_totals(ledger):
+    """The role and model totals of a finished program's fixed window are the Tokens view's own for that same window:
+    every program's cells add up to its tokens, and each role's cells split exactly into the models that spent them."""
+    add_running(ledger)
+    for key, (program, end) in FINISHED_ENDS.items():
+        window, span, bucket = (end - D, end), D, 3600
+        answer = finished_gauges(ledger, end, span, bucket)
+        g = answer['gauges']
+        view = ask(ledger, window, bucket=bucket, groupBy=['program', 'role'], top=40)
+        rows = {row['key']: row for row in view['rows']}
+        assert set(g['programs']) == set(rows) and program in rows
+        assert g['total'] == {'tokens': view['totals']['tokens'], 'trips': view['totals']['trips'],
+                              'sessions': view['totals']['sessions']}
+        names = [role['key'] for role in g['roles']]
+        assert names == [column['key'] for column in view['pivot']['columns']]
+        assert [role['tokens'] for role in g['roles']] == [column['tokens'] for column in view['pivot']['columns']]
+        by_role = {}
+        for program_key, block in g['programs'].items():
+            assert (block['tokens'], block['trips']) == (rows[program_key]['tokens'], rows[program_key]['trips'])
+            assert block['cells'] == sorted(block['cells'])
+            for bucket_index, role, tokens in block['cells']:
+                assert 0 <= bucket_index < answer['bucket']['count'] and 0 <= role < len(names) and tokens > 0
+                by_role[program_key, names[role]] = by_role.get((program_key, names[role]), 0) + tokens
+            assert sum(part[2] for part in block['models']) == block['tokens']
+            for role in {cell[1] for cell in block['cells']}:
+                assert (sum(part[2] for part in block['models'] if part[0] == role)
+                        == sum(cell[2] for cell in block['cells'] if cell[1] == role))
+        assert by_role == {(cell['row'], cell['column']): cell['tokens'] for cell in view['pivot']['cells'] if cell['tokens']}
+        models_view = ask(ledger, window, bucket=bucket, groupBy=['program', 'model'], top=40)
+        models = [model['key'] for model in g['models']]
+        assert models == [column['key'] for column in models_view['pivot']['columns']]
+        assert [model['tokens'] for model in g['models']] == [column['tokens'] for column in models_view['pivot']['columns']]
+        split = {}
+        for program_key, block in g['programs'].items():
+            for role, model, tokens in block['models']:
+                split[program_key, models[model]] = split.get((program_key, models[model]), 0) + tokens
+        assert split == {(cell['row'], cell['column']): cell['tokens'] for cell in models_view['pivot']['cells']
+                         if cell['tokens'] and cell['row'] in g['programs']}
+        for sid, session in g['sessions'].items():
+            assert sum(cell[1] for cell in session['cells']) == session['tokens'] == sum(part[1] for part in session['models'])
+
+
+def test_fixed_gauges_windows_are_kept_apart_and_the_running_answer_is_unchanged(ledger):
+    """Each fixed window is its own kept answer: the two programs' ranges are read once and reused by their exact from/to,
+    the running request keeps its own answer, and asking for it again after them returns it unchanged."""
+    add_running(ledger)
+    tokens = owner(ledger)
+    live_body = {'schemaVersion': 1, 'last': 3 * H, 'bucket': 3600, 'gauges': True}
+    code, live = tokens.answer(live_body)
+    assert code == 200 and live['cacheHit'] is False and tokens.reads == 1
+    assert (live['window']['from'], live['window']['to'], live['window']['last']) == (T0, T0 + 3 * H, 3 * H)
+    assert live['window']['to'] == live['asOf'] == T0 + 3 * H
+    full_body = {'schemaVersion': 1, 'from': T0 + H, 'to': T0 + 2 * H, 'bucket': 300, 'gauges': True}
+    quick_body = {'schemaVersion': 1, 'from': T0, 'to': T0 + H, 'bucket': 300, 'gauges': True}
+    code, full = tokens.answer(full_body)
+    assert code == 200 and full['cacheHit'] is False and tokens.reads == 2
+    code, quick = tokens.answer(quick_body)
+    assert code == 200 and quick['cacheHit'] is False and tokens.reads == 3
+    assert full['window']['to'] == T0 + 2 * H and quick['window']['to'] == T0 + H
+    assert full['asOf'] == quick['asOf'] == T0 + 3 * H and full['window'] != quick['window']
+    assert tokens.answer(dict(full_body))[1]['cacheHit'] is True and tokens.reads == 3
+    assert tokens.answer(dict(quick_body))[1]['cacheHit'] is True and tokens.reads == 3
+    code, again = tokens.answer(dict(live_body))
+    assert code == 200 and again['cacheHit'] is True and tokens.reads == 3
+    assert again['window'] == live['window'] and again['gauges'] == live['gauges'] and again['asOf'] == live['asOf']
+    assert again['gauges']['programs'][FULL]['tokens'] == expected_tokens(members(ALL, lambda sid: sid in PROGRAM_SESSIONS[FULL]))
+    assert again['gauges']['total']['trips'] == gauge_calls(ALL)
+    assert full['gauges']['programs'][FULL]['trips'] < again['gauges']['programs'][FULL]['trips']   # c4, c5, i3 and n2 come later
+    assert quick['gauges']['programs'][QUICK]['trips'] < again['gauges']['programs'][QUICK]['trips']   # q2 and w1 come later
+
+
+def test_the_browser_finished_gauges_fixture_is_this_modules_own_answers(ledger):
+    """tests/running-gauges.test.cjs draws a finished program's ranges from this: pane_tokens' own gauges answers for the
+    synthetic ledger with add_running's sessions, one set per program, each window ending at that program's endedAt, not
+    at the build's asOf, and before another build lands. OC_WRITE_TOKENS_FIXTURE=1 writes the file again."""
+    add_running(ledger)
+    fixture = {key: {'program': program, 'end': end,
+                     'answers': {name: finished_gauges(ledger, end, span, bucket)
+                                 for name, (span, bucket) in GAUGE_RANGES.items()}}
+               for key, (program, end) in FINISHED_ENDS.items()}
+    assert (fixture['full']['end'], fixture['quick']['end']) == (T0 + 2 * H, T0 + H)
+    assert all(answer['window']['to'] == entry['end'] < answer['asOf'] == T0 + 3 * H
+               for entry in fixture.values() for answer in entry['answers'].values())
+    assert fixture['full']['answers']['1h']['gauges']['programs'][FULL]['trips'] == 5     # i3, c4, c5 and n2 come later
+    assert fixture['quick']['answers']['1h']['gauges']['programs'][QUICK]['trips'] == 1    # q2 and w1 come later
+    fixture = json.loads(json.dumps(fixture))
+    if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
+        FINISHED_FIXTURE.write_text(json.dumps(fixture, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    assert json.loads(FINISHED_FIXTURE.read_text(encoding='utf-8')) == fixture

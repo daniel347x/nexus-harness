@@ -2082,7 +2082,7 @@
     //   id=opc-pane@recentItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: the programs, full and quick, with nothing busy or waiting now (recentPrograms: at most 40, newest programFacts.activityAt first, in seconds), each with its name, handle, endedAt (that last activity), its card's progress line when loaded (loadProgramProgress asks for these too) and the hover lines runningItems gives a program. The strip picks the window and leaves out anything it still lists as running. History pauses it as it pauses runningItems; no read, store or timer of its own.,
+    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: the programs, full and quick, with nothing busy or waiting now (recentPrograms: at most 40, newest programFacts.activityAt first, in seconds), each with its name, handle, endedAt (that last activity), ledger.program and earliest session start for its token gauge, its card's progress line when loaded (loadProgramProgress asks for these too) and the hover lines runningItems gives a program. The strip picks the window and leaves out anything it still lists as running; the gauge uses the running range ending at endedAt. History pauses it as it pauses runningItems; no read, store or timer of its own.,
     // ]
     function recentItems() {
       const tree=state.tree;
@@ -2090,8 +2090,9 @@
       if(state.archive)return {schemaVersion:1,source:'history',items:[]};
       if(!tree)return {schemaVersion:1,source:'loading',items:[]};
       return {schemaVersion:1,source:'live',items:recentPrograms().map(p=>{
-        const facts=p.facts;
+        const facts=p.facts,starts=p.members.map(m=>m.created).filter(v=>v>0);
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
+          ledger:{program:'[ap:'+p.core+']'},started:starts.length?Math.min(...starts):null,
           progress:state.cards.progress.get(p.core) || null,title:p.title,
           lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
