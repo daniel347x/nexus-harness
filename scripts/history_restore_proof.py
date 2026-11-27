@@ -495,7 +495,9 @@ print(json.dumps(paths))
                     'run_dir': str(expected_run), 'native_transcript_path_expected': main,
                     **{k: record.get(k) for k in ('program', 'labels', 'socket', 'cwd', 'generation')}}
         checks.append(check('C3:state', expected, {k: state.get(k) for k in expected}))
-        checks.append(check('C3:prompt', True, (expected_run / 'prompt.md').is_file()))
+        # An original without its run folder (gone before the trim) restores none: no prompt, so the host can never
+        # resume or fork it, as with every other record whose run folder is gone.
+        checks.append(check('C3:prompt', original.get('run_folder', True), (expected_run / 'prompt.md').is_file()))
         from claude_headless.host import refuse_archived
         try:
             refuse_archived(state)
@@ -538,7 +540,10 @@ print(json.dumps(paths))
         state = self.host.call('state', execution_id=original['record']['execution_id'])
         observations = self.host_observations()
         phase_a['reconstruction'] = {'state': state, **observations}
-        phase_a['checks'].append(check('C8', [False, False], [bool(state.get('protocol_attention')), bool(state.get('session_directory_missing'))]))
+        # A restart marks a restored record without its run folder session_directory_missing, as the host already
+        # marks every record whose run folder is gone (history, never resumed); nothing needs attention either way.
+        folderless = not original.get('run_folder', True)
+        phase_a['checks'].append(check('C8', [False, folderless], [bool(state.get('protocol_attention')), bool(state.get('session_directory_missing'))]))
         for path in (state['run_dir'], state['native_transcript_path_expected']):
             assert Path(path).resolve().is_relative_to(self.root.resolve())
         forgotten = self.host.call('forget', execution_ids=[original['record']['execution_id']])

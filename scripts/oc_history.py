@@ -3066,7 +3066,7 @@ class OriginalUnusable(ValueError):
 #   id=opc-history@read_original,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read a format-1 full original in r:gz only: unique regular members, exact manifest sizes/hashes and backend paths, then the fields/transcripts/prompt needed for native restore; damaged and missing stay distinct HALT reasons.,
+#   comment=Read a format-1 full original in r:gz only: unique regular members, exact manifest sizes/hashes and backend paths, then the fields/transcripts/prompt needed for native restore; the run folder's prompt.md is required only when the original holds its run folder (one lost before the trim is archived without it: run_folder false). Damaged and missing stay distinct HALT reasons.,
 # ]
 def read_original(path):
     """Return manifest, member bytes/mtimes and parsed native data; never extract or write."""
@@ -3154,12 +3154,15 @@ def read_original(path):
             if len(matches) != 1:
                 missing('transcript for ' + witness_key)
             transcripts[matches[0]] = witness
-        if record.get('run_dir'):
+        # A run folder already gone when the conversation was trimmed is archived without one: only an original
+        # that holds the run folder must hold its prompt.
+        run_folder = any(name.startswith('run/' + native + '/') for name in names)
+        if record.get('run_dir') and run_folder:
             prompt = 'run/' + native + '/' + Path(record['run_dir']).name + '/prompt.md'
             if prompt not in members:
                 missing(prompt)
         return {'manifest': manifest, 'members': members, 'mtimes': mtimes, 'record': record,
-                'transcripts': transcripts}
+                'transcripts': transcripts, 'run_folder': run_folder}
     except OriginalUnusable:
         raise
     except (OSError, EOFError, tarfile.TarError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
@@ -3334,7 +3337,11 @@ def _restore_link_file(path, data, mtime_ns, transcript):
 def _restore_claude(original, sources, host, item):
     """Plan all targets before writing; host reactivation precedes History's trim-guard release. A restore is an
     explicit control (§10.3): its host reads and `reinstate` wait out a restart, and an uncertain reinstate reply is
-    reported, never retried or replaced."""
+    reported, never retried or replaced.
+
+    An original without its run folder (gone before the trim) restores the transcript and its subagent folder and
+    reinstates the record without a run folder, as the host already holds such records; the outcome says that the
+    host cannot resume or fork it, because its launch prompt went with the folder."""
     if host is None:
         from oc_backend import HostConnection, host_socket
         host = HostConnection(host_socket())
@@ -3399,6 +3406,11 @@ def _restore_claude(original, sources, host, item):
         item['detail'] = 'files are back; host state did not verify the lifted record and restored paths; run the same command again'
         return []
     item['outcome'] = 'restored' if written or answer and answer.get('reinstated') else 'already-restored'
+    if not original.get('run_folder', True):
+        item.update(run_folder=False, detail=(
+            f"restored without its run folder (gone before it was trimmed): the transcript is back, readable as live, and "
+            f"there for a native claude --resume {record['native_uuid']} from {record['cwd']}; the Claude host cannot "
+            "resume or fork it, since its launch prompt went with the run folder: start a fresh seat for new work"))
     return list(manifest['witnesses'])
 
 

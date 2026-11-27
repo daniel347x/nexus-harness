@@ -100,8 +100,9 @@ def test_read_original_missing_material(tmp_path, field):
             files.pop(f'projects/slug/{UUID}.jsonl')
         elif field == 'agent-transcript':
             manifest['witnesses'][CC + '/agent-x'] = {'kind': 'claude-transcript', 'mtime_ns': 1}
-        elif field == 'prompt':
+        elif field == 'prompt':   # the run folder is there, its prompt is not
             files.pop(f'run/{UUID}/g000001/prompt.md')
+            files[f'run/{UUID}/g000001/launch.json'] = b'{}'
         elif field in ('native_uuid', 'execution_id', 'generation', 'cwd'):
             value = json.loads(files['host-record.json'])
             value.pop(field)
@@ -121,6 +122,16 @@ def test_read_original_missing_material(tmp_path, field):
     with pytest.raises(h.OriginalUnusable) as error:
         h.read_original(path)
     assert error.value.kind == 'missing'
+
+
+def test_read_original_accepts_a_claude_original_whose_run_folder_was_gone_before_the_trim(tmp_path):
+    """Its host record still names a run_dir, but the folder was lost before the trim: the original holds no run
+    member, and only an original that holds its run folder must hold the prompt."""
+    path = original_file(tmp_path, 'claude', mutate=lambda manifest, files: files.pop(f'run/{UUID}/g000001/prompt.md'))
+    original = h.read_original(path)
+    assert original['run_folder'] is False and original['record']['run_dir'].endswith('/g000001')
+    assert list(original['transcripts']) == [f'projects/slug/{UUID}.jsonl']
+    assert h.read_original(original_file(tmp_path / 'with', 'claude'))['run_folder'] is True
 
 
 @pytest.mark.parametrize('backend', ['opencode', 'claude'])
@@ -300,10 +311,9 @@ CHILD = 'ses_restorechild'
 CHILD_KEY = 'opencode:' + CHILD
 
 
-@pytest.fixture
-def trimmed(trim_env, monkeypatch):
-    """Real archive/prune originals, including a native child and a Claude subagent."""
-    e = trim_env
+def _trimmed(e, monkeypatch, *, run_folder=True):
+    """Real archive/prune originals, including a native child and a Claude subagent. run_folder=False: the host record
+    names its run_dir, but the folder was already gone when the conversation was trimmed."""
     e.settings = h.oc_history_settings.load()
     e.sources.infos[0]['location'] = {'directory': '/synthetic'}
     e.sources.infos[0]['time']['updated'] += 10
@@ -313,10 +323,11 @@ def trimmed(trim_env, monkeypatch):
     e.sources.messages[CHILD] = [{'id': 'child-user', 'type': 'user', 'text': 'child', 'time': {'created': MS}}]
     e.sources.records[0].update(cwd='/synthetic')
     run = e.tmp / 'state' / UUID / 'g000001'
-    run.mkdir(parents=True)
-    (run / 'prompt.md').write_text('fixture prompt')
-    (run / 'stdout.bin').write_bytes(b'restored stdout\n')
-    (run / 'stdin.bin').write_bytes(b'restored stdin\n')
+    if run_folder:
+        run.mkdir(parents=True)
+        (run / 'prompt.md').write_text('fixture prompt')
+        (run / 'stdout.bin').write_bytes(b'restored stdout\n')
+        (run / 'stdin.bin').write_bytes(b'restored stdin\n')
     e.sources.records[0]['run_dir'] = str(run)
     agent = e.path.with_suffix('') / 'subagents/agent-child.jsonl'
     jsonl(agent, [record('user', 'child')])
@@ -330,6 +341,16 @@ def trimmed(trim_env, monkeypatch):
     fake_oc_delete(e, monkeypatch)
     assert set(e.run()['deleted']) == {OC, CHILD_KEY, CC, CC + '/agent-child'}
     return e
+
+
+@pytest.fixture
+def trimmed(trim_env, monkeypatch):
+    return _trimmed(trim_env, monkeypatch)
+
+
+@pytest.fixture
+def trimmed_folderless(trim_env, monkeypatch):
+    return _trimmed(trim_env, monkeypatch, run_folder=False)
 
 
 def fake_import(e, monkeypatch, *, conflict_race=False, info_changes=None, message_changes=None, status=200):
@@ -494,13 +515,22 @@ def test_oc_import_session_wire_shape(monkeypatch):
 
 @pytest.fixture
 def claude_restore(trimmed):
-    e = trimmed
+    yield from _claude_restore(trimmed)
+
+
+@pytest.fixture
+def folderless_restore(trimmed_folderless):
+    """The same trimmed Claude conversation, archived after its run folder was already gone."""
+    yield from _claude_restore(trimmed_folderless)
+
+
+def _claude_restore(e):
     # Holding the deleted inode makes the re-capture assertion deterministic even
     # on a filesystem which immediately recycles an unlinked fixture's inode.
     old = e.path.open('rb')
     e.path.unlink()
     shutil.rmtree(e.path.with_suffix(''))
-    shutil.rmtree(e.tmp / 'state' / UUID)
+    shutil.rmtree(e.tmp / 'state' / UUID, ignore_errors=True)   # absent for a folderless original
     with offline_host(e.tmp / 'restore-host') as host:
         e.native_host = host
 
@@ -549,6 +579,37 @@ def test_restore_claude_bytes_modes_mtimes_rebased_paths_and_subagent_key(claude
     assert hashlib.sha256(path.read_bytes()).hexdigest() == original_hash
 
 
+def test_restore_claude_without_its_run_folder_brings_back_transcript_subagents_and_record(folderless_restore):
+    """Its run folder was gone before the trim: peek --original reads the full original, and restore brings back the
+    transcript and subagents and reinstates the record without a run folder. The outcome says what the host cannot do
+    with it (resume or fork: its launch prompt went with the folder)."""
+    import oc_claude_view as C
+    e = folderless_restore
+    path = Path(e.settings.originals_dir) / '2026-10' / (CC.replace(':', '-') + '.tar.gz')
+    original = h.read_original(path)
+    assert original['run_folder'] is False and not any(name.startswith('run/') for name in original['members'])
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+    read = C._history_copy('cc-' + UUID, CC, row, e.settings, [], original=True, _history=e.con)
+    assert read['copy'] == 'full original' and read['messages']
+    result = h.restore(e.con, e.settings, CC + '/agent-child', sources=e.sources, host=e.restore_host)
+    item = result['conversations'][0]
+    assert result['key'] == CC and item['outcome'] == 'restored' and item['run_folder'] is False
+    assert 'cannot resume or fork' in item['detail'] and 'claude --resume ' + UUID in item['detail']
+    assert set(result['history_cleared']) == {CC, CC + '/agent-child'}
+    restored = [name for name in original['members'] if name.startswith('projects/')]
+    assert len(restored) == 3   # the transcript, the subagent transcript and its meta
+    for name in restored:
+        target = e.sources.projects.joinpath(*name.split('/')[1:])
+        assert target.read_bytes() == original['members'][name] and target.stat().st_mode & 0o777 == 0o600
+    state = e.restore_host.call('state', execution_id='cc-' + UUID)
+    assert not state.get('archived') and not state.get('forget_pending')
+    assert state['state'] == 'exited' and state['owner'] == 'gone'
+    assert state['run_dir'] == str(e.native_host.root / UUID / 'g000001') and not (e.native_host.root / UUID).exists()
+    assert state['native_transcript_path_expected'] == str(e.path)
+    again = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]
+    assert again['outcome'] == 'already-restored' and again['run_folder'] is False
+
+
 @pytest.mark.parametrize('backend', ['opencode', 'claude'])
 def test_restore_recapture_equal_body_then_rerun_noop(claude_restore, monkeypatch, backend):
     e = claude_restore
@@ -574,8 +635,9 @@ def test_restore_recapture_equal_body_then_rerun_noop(claude_restore, monkeypatc
     assert e.native_host.store.db.total_changes == host_changes
 
 
-def test_restore_claude_conflict_plans_every_file_before_writing(claude_restore):
-    e = claude_restore
+@pytest.mark.parametrize('fixture', ['claude_restore', 'folderless_restore'])
+def test_restore_claude_conflict_plans_every_file_before_writing(request, fixture):
+    e = request.getfixturevalue(fixture)
     e.path.parent.mkdir(parents=True, exist_ok=True)
     e.path.write_bytes(b'other conversation')
     before = restore_snapshot(e)
@@ -661,9 +723,10 @@ def test_restore_claude_history_waits_for_non_archived_state(claude_restore, mon
     assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
 
 
+@pytest.mark.parametrize('fixture', ['claude_restore', 'folderless_restore'])
 @pytest.mark.parametrize('point', ['first-file', 'all-files', 'reinstate', 'mark-restored'])
-def test_restore_claude_kill_points_complete_on_rerun(claude_restore, monkeypatch, point):
-    e = claude_restore
+def test_restore_claude_kill_points_complete_on_rerun(request, monkeypatch, point, fixture):
+    e = request.getfixturevalue(fixture)
     if point == 'first-file':
         real = h._restore_link_file
 

@@ -86,7 +86,7 @@ def run_search(monkeypatch, *args):
     return search.main()
 
 
-def put_original(e, backend='claude', *, damage=None):
+def put_original(e, backend='claude', *, damage=None, run_folder=True):
     def mutate(manifest, files):
         manifest.update(created_at=MS, written_at=MS)
         if backend == 'claude':
@@ -95,6 +95,8 @@ def put_original(e, backend='claude', *, damage=None):
                            {'type': 'tool_use', 'id': 'full-tool', 'name': 'Bash', 'input': {'command': 'full input'}}),
                 result(9, 'full-tool', 'SECRET OUTPUT')]
             files[f'projects/slug/{UUID}.jsonl'] = b''.join((json.dumps(r) + '\n').encode() for r in rows)
+            if not run_folder:   # its run folder was gone before the trim: the original holds none
+                files.pop(f'run/{UUID}/g000001/prompt.md')
         else:
             files['messages.json'] = json.dumps(e.sources.messages[SID]).encode()
     path = original_file(e.tmp, backend, mutate=mutate)
@@ -218,6 +220,14 @@ def test_f7_damaged_original_falls_back_with_reason(copies, damage):
     put_original(copies, damage=damage)
     read = C.conversation(EID, original=True)
     assert read['copy'] == 'History' and 'full original unavailable: damaged:' in read['label']
+
+
+def test_f7_an_original_without_its_run_folder_reads_whole(copies):
+    """A conversation whose run folder was gone before it was trimmed: --original reads its full original."""
+    put_original(copies, run_folder=False)
+    read = C.conversation(EID, original=True)
+    assert read['copy'] == 'full original' and 'unavailable' not in read['label']
+    assert any('SECRET THINKING' in json.dumps(message) for message in read['messages'])
 
 
 def test_f8_unreadable_and_half_written_claude_lines_are_counted(copies):
