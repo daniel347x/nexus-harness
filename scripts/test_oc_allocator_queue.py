@@ -255,3 +255,18 @@ def test_quiet_drift_skips_waiting_cards_fresh_resumes_and_dormant_done(tmp_path
                                           for k, v in cards.items()})
     assert not report["drift"]
     conn.close()
+
+
+def test_quiet_drift_skips_an_unlined_entry_but_not_an_ordinary_one(tmp_path):
+    conn = f3_ledger(tmp_path / "usage.sqlite")
+    body = QUEUE.replace('  - program: "[ap:6MU3WV]"',
+                         '  - program: "[ap:UNLIN1]"\n    words: on Dan\'s terms\n    unlined: true\n'
+                         '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
+                         '  - program: "[ap:6MU3WV]"')
+    report = posture.build_posture(conn, now=M1 + 25 * HOUR, replay=False, queue=posture.parse_queue(body),
+                                   queue_source="scratch", queue_error=None, view=None, view_error=None, cards={})
+    assert not any("[ap:UNLIN1]" in line for line in report["drift"])
+    assert any("quiet one [ap:QUIET1]: no calls for 24 h and no hold" in line for line in report["drift"])
+    unlined = next(p for p in report["programs"] if p["program"] == "[ap:UNLIN1]")
+    assert unlined["governance"] == "not governed"
+    conn.close()

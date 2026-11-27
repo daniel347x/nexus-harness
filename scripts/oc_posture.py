@@ -826,7 +826,7 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble measured family and program burn with all running programs governed beneath Dan's overlay. Use calls or busy sessions for liveness, dormant done cards and dated hold releases for drift, and name the contributors to measured one-hour runaways. Historical replay excludes today's cards liveness and sign-ins.,
+#   comment=Assemble measured family and program burn with all running programs governed beneath Dan's overlay. Use calls or busy sessions for liveness, dormant done cards, unlined entries and dated hold releases for drift, and name the contributors to measured one-hour runaways. Historical replay excludes today's cards liveness and sign-ins.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
@@ -929,7 +929,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
             elif program["held"] and program["running"] and not met:
                 drift.append(f"{words} is held but running")
             elif not program["held"] and (last is None or last < now - QUIET_DRIFT) and not (
-                    waiting_dan or (live or {}).get("group") == "needs_you" or
+                    program.get("unlined") or waiting_dan or (live or {}).get("group") == "needs_you" or
                     (live or {}).get("group") == "needs-you" or resumed > now - 3 * 3600):
                 drift.append(f"{words}: no calls for 24 h and no hold: finished? hold it or remove it")
             if program["held"] and not program["hold"]:
