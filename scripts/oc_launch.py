@@ -578,7 +578,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with existing registry numbering recovery and verified binding; apply Dan's GPT-6.2 ruling after explicit or predecessor model resolution and before writes, with an explicit replay override. Keep Kimi admission through create/send/bind predecessor exclusion archived rows birth cards seal checks and inbox wake lines unchanged.,
+#   comment=Seat either Conductor backend with registry recovery and verified binding plus the existing model and Kimi admission. After binding, ensure the full program's allocator overlay entry, carry optional queue words and lift resume-released holds unless keep-hold. Keep archived rows birth cards seals and inbox wakes unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -586,7 +586,9 @@ async def run(args: argparse.Namespace) -> int:
     the successor starts reading; the predecessor leaves only after a verified
     bind. Kimi admission excludes the replaced predecessor, stays held through
     binding and never treats unknown count evidence as a refusal. Dan's model ruling checks the resolved successor
-    before any registry write, never modifying its running predecessor."""
+    before any registry write, never modifying its running predecessor.
+    A bound launch ensures the full overlay entry and carries explicit queue words;
+    only an external resume, not a self-resume handoff, lifts a resume-released hold."""
     program = args.program
     handoff_incomplete = False
     core = ap_core(program)
@@ -1141,6 +1143,9 @@ async def run(args: argparse.Namespace) -> int:
         print(f"✅ bound: row -{n:03d}.{bind_field} = {sid}")
         if args.resume:
             resume_card(f'[ap:{core.upper()}]')
+        from oc_allocator_queue import event
+        await event(f'[ap:{core.upper()}]', args, words=short, ensure=not bool(qp),
+                    resume=args.resume and not args.self_resume)
 
         # ---- 5. self-resume: close and move the predecessor, never leave a stopped row growing the root.
         if me is not None and bound:
@@ -1225,6 +1230,8 @@ def main() -> None:
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")
     ap.add_argument("--dry-run", action="store_true", help="print row, edit, title, ignition and model; write nothing")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    from oc_allocator_queue import queue_flags
+    queue_flags(ap, keep=True)
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))
 

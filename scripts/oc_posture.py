@@ -133,7 +133,25 @@ def parse_queue(note: str) -> dict:
     `class: ordinary` (important), and `spikes:` in the same fence or a separate one."""
     from oc_common import extract_yaml_block
     warnings: list[str] = []
-    block = extract_yaml_block(note or "", "allocator_queue") or {}
+    block = {}
+    candidates = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S)
+    for candidate in candidates or [note or ""]:
+        parsed = extract_yaml_block(candidate, "allocator_queue") or {}
+        if not parsed and "allocator_queue:" in candidate:
+            # A fence body is bare YAML, while the shared reader's bare-block
+            # fallback intentionally accepts only indented children.
+            import yaml
+            try:
+                parsed = yaml.safe_load(candidate)
+            except yaml.YAMLError:
+                parsed = None
+        if isinstance(parsed, dict) and "allocator_queue" in parsed:
+            if isinstance(parsed["allocator_queue"], list) or parsed["allocator_queue"] is None:
+                block = parsed
+                break
+            warnings.append("allocator_queue is not a list; reading the next fence")
+    if not block and queue_fence(note or ""):
+        warnings.append("allocator_queue YAML was not readable; continuing without an overlay")
     raw = block.get("allocator_queue") or []
     if not isinstance(raw, list):
         warnings.append("allocator_queue is not a list; read as empty")
@@ -164,11 +182,18 @@ def parse_queue(note: str) -> dict:
             held, reason = True, hold.strip()
         elif hold is True:
             held, reason = True, comments.get(program)
+        elif hold and not isinstance(hold, bool):
+            held, reason = True, str(hold)
+            warnings.append(f"{program}: unexpected hold form, retained as held")
         else:
             held, reason = False, None
-        entries.append({"rank": rank, "program": program, "words": str(item.get("words") or program).strip(),
+        unknown = set(item) - {"program", "words", "class", "care", "hold", "note", "release", "unlined", "held_at"}
+        if unknown:
+            warnings.append(f"{program}: reading past additional fields: {', '.join(sorted(map(str, unknown)))}")
+        entries.append({**item, "rank": rank, "program": program, "words": str(item.get("words") or program).strip(),
                         "class": klass, "care": str(item.get("care") or "flexible").strip().lower(),
-                        "held": held, "hold": reason, "note": item.get("note")})
+                        "held": held, "hold": reason, "note": item.get("note"),
+                        "release": str(item.get("release") or "resume"), "unlined": item.get("unlined") is True})
     return {"entries": entries, "spikes": [s for s in spikes if isinstance(s, dict)], "warnings": warnings}
 
 
@@ -505,19 +530,20 @@ def selected_logins(conn, end: float, replay: bool) -> dict[str, dict]:
 
 
 def read_seals(now: float) -> set[str]:
-    sealed = set()
+    import oc_history_settings
+    latest = {}
     try:
-        lines = (STATE_DIR / "program-seals.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = Path(oc_history_settings.load().mark_path("seals")).read_text(encoding="utf-8").splitlines()
     except OSError:
-        return sealed
+        return set()
     for line in lines:
         try:
             row = json.loads(line)
-            if row.get("core") and float(row.get("sealed_at") or 0) / 1000.0 <= now:
-                sealed.add(f"[ap:{row['core']}]")
+            if row.get("core") and float(row.get("at", row.get("sealed_at")) or 0) / 1000.0 <= now:
+                latest[f"[ap:{row['core']}]"] = row
         except (ValueError, TypeError):
             continue
-    return sealed
+    return {handle for handle, row in latest.items() if row.get("state") != "reopened"}
 
 
 def read_view() -> tuple[dict[str, dict], str | None]:
@@ -532,7 +558,8 @@ def read_view() -> tuple[dict[str, dict], str | None]:
     for entry in data.get("entries") or []:
         if entry.get("kind") == "program" and entry.get("handle"):
             states[entry["handle"]] = {"group": entry.get("group"), "reason": entry.get("reason") or None,
-                                       "in_flight": entry.get("busyCount"), "sealed": entry.get("sealed")}
+                                       "in_flight": entry.get("busyCount"), "sealed": entry.get("sealed"),
+                                       "kind": entry.get("programKind"), "words": entry.get("title")}
     return states, None
 
 
@@ -627,8 +654,10 @@ def aggregate_spend(calls: list[dict], *, now: float, family_points: dict[str, f
         entry = programs.setdefault(program, {"program": program, "name": call["program_name"],
                                               "last_call": None, "families": {}})
         entry["last_call"] = max(entry["last_call"] or 0.0, call["timestamp"])
-        fam = entry["families"].setdefault(family, {"usd": 0.0, "calls": 0, "groups": {}})
+        fam = entry["families"].setdefault(family, {"usd": 0.0, "usd_h1": 0.0, "calls": 0, "groups": {}})
         fam["usd"] += usd
+        if call["timestamp"] >= now - 3600:
+            fam["usd_h1"] += usd
         fam["calls"] += 1
         group = fam["groups"].setdefault(role_group(call["row_code"], call["seat_role"], call["agent"],
                                                     call["title"]),
@@ -797,13 +826,13 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble one read-only ledger snapshot with spike-lowered lines and program spend using the shared primary-window point conversion. Join separately observed Claude sign-in windows to live proposals only; historical replay never reads today's Claude sign-ins.,
+#   comment=Assemble measured family and program burn with all running programs governed beneath Dan's overlay. Use calls or busy sessions for liveness, dormant done cards and dated hold releases for drift, and name the contributors to measured one-hour runaways. Historical replay excludes today's cards liveness and sign-ins.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
-                  db_path: Path | None = None, claude_logins=()) -> dict:
+                  db_path: Path | None = None, claude_logins=(), cards=None) -> dict:
     until = now  # every read stops at the moment: readings at or before it, calls before it
     queue = queue or {"entries": [], "spikes": [], "warnings": []}
     entries = queue["entries"]
@@ -846,57 +875,127 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     listed = {e["program"] for e in entries}
     lasts = last_calls(conn, sorted(listed), until)
     view = view or {}
+    cards = {} if replay else (cards or {})
     programs = []
     for entry in entries:
         programs.append({**entry, "listed": True, "spend": spend["programs"].get(entry["program"]),
                          "last_call": lasts.get(entry["program"])})
-    for key, item in sorted(spend["programs"].items(),
-                            key=lambda kv: -sum(f.get("points") or 0.0 for f in kv[1]["families"].values())):
+    for key in sorted(set(spend["programs"]) | set(view),
+                      key=lambda k: -sum(f.get("points") or 0.0 for f in
+                                         spend["programs"].get(k, {}).get("families", {}).values())):
         if key not in listed:
-            words = re.sub(r"^(PROGRAM\s*·\s*|⚡\s*)", "", str(item["name"] or key))
+            item = spend["programs"].get(key)
+            words = re.sub(r"^(PROGRAM\s*·\s*|⚡\s*)", "",
+                           str((item or {}).get("name") or view.get(key, {}).get("words") or key))
             programs.append({"program": key, "words": words[:70], "listed": False, "spend": item,
-                             "last_call": item["last_call"]})
-    drift = []
+                             "rank": len(entries) + len(programs) + 1, "class": "important", "care": "flexible",
+                             "held": False, "unlined": False, "last_call": (item or {}).get("last_call")})
+    drift, released_holds, holds = [], [], []
     for program in programs:
         handle, live = program["program"], view.get(program["program"])
         last = program["last_call"]
         active = last is not None and last >= now - LANDED_AFTER
-        program["running"] = bool(live and (live.get("group") == "running" or (live.get("in_flight") or 0) > 0)) \
-            if live else active
+        program["running"] = active or bool(live and (live.get("in_flight") or 0) > 0)
         program["view"] = live if live else ("not replayable" if replay else None)
         program["sealed"] = handle in seals or bool(live and live.get("sealed"))
         name = str((program.get("spend") or {}).get("name") or "")
-        program["kind"] = "quick" if name.startswith("⚡") else "full" if name.startswith("PROGRAM") else None
+        card = cards.get(handle) or {}
+        program["kind"] = card.get("kind") or (live or {}).get("kind") or (
+            "quick" if name.startswith("⚡") else "full" if name.startswith("PROGRAM") else None)
+        result, resumed = card.get("result") or {}, card.get("resumed_at") or 0
+        program["dormant"] = (result.get("state") == "done" and resumed <= (result.get("at") or 0)
+                              and not program["running"])
+        waiting_dan = result.get("state") == "halted" and resumed <= (result.get("at") or 0)
+        program["governed"] = bool(program["running"] and not program.get("held") and
+                                   not program.get("unlined") and not program["sealed"])
+        program["governance"] = ("governed at defaults" if program["governed"] and not program["listed"]
+                                 else "governed" if program["governed"] else
+                                 "done, dormant" if program["dormant"] else "not governed")
         words = f"{program['words']} {handle}"
+        met, release_why = hold_release(program, card, seals, now)
+        program["hold_released"], program["release_status"] = met, release_why
+        if program.get("held"):
+            if "unreadable" in release_why or "unknown" in release_why:
+                warnings.append(f"{handle}: {release_why}")
+            holds.append({"program": handle, "release": program.get("release"), "met": met, "why": release_why,
+                          "command": f'oc.sh allocator_queue lift "{handle}"'})
+            if met:
+                released_holds.append(holds[-1])
         if program["listed"]:
             if program["sealed"]:
                 drift.append(f"{words} is sealed: its entry goes (a mechanical removal, said in the next notice)")
-            elif program["held"] and program["running"]:
+            elif program["dormant"]:
+                continue
+            elif program["held"] and program["running"] and not met:
                 drift.append(f"{words} is held but running")
-            elif not program["held"] and (last is None or last < now - QUIET_DRIFT):
+            elif not program["held"] and (last is None or last < now - QUIET_DRIFT) and not (
+                    waiting_dan or (live or {}).get("group") == "needs_you" or
+                    (live or {}).get("group") == "needs-you" or resumed > now - 3 * 3600):
                 drift.append(f"{words}: no calls for 24 h and no hold: finished? hold it or remove it")
             if program["held"] and not program["hold"]:
                 drift.append(f"{words}: a hold with no reason")
             for blocker in re.findall(r"\[ap:[A-Z0-9]+\]", str(program.get("hold") or "")):
                 if blocker in seals and blocker != handle:
                     drift.append(f"{words}: its hold names {blocker}, now sealed: is the hold's reason met?")
-        elif program["running"] and program["kind"] != "quick" and not program["sealed"]:
+        elif program["running"] and program["kind"] == "full" and not program["sealed"]:
             drift.append(f"{words} is running but not on the status page")
     for spike in spikes:
         if spike["state"] == "expired":
             drift.append(f"the spike for {', '.join(map(str, spike['for']))} passed its release_by with no spend: "
                          f"it goes (a mechanical removal, said in the next notice)")
 
+    runaways = []
+    for family in families:
+        for window in family["windows"]:
+            if not window["stale"] and window["burn_h1"] >= 3 and window["burn_h1"] > 3 * window["burn_h6"]:
+                contributors = sorted(
+                    ({"program": p["program"], "words": p["words"], "class": p["class"],
+                      "usd_h1": ((p.get("spend") or {}).get("families", {}).get(family["family"]) or {}).get("usd_h1", 0)}
+                     for p in programs), key=lambda p: -p["usd_h1"])
+                runaways.append({"family": family["family"], "window": window["window"],
+                                 "burn_h1": window["burn_h1"], "burn_h6": window["burn_h6"],
+                                 "contributors": [p for p in contributors if p["usd_h1"] > 0]})
     return {"schema": "oc-posture/1", "at": iso(now), "replay": replay, "aim": aim,
             "buffer_points_a_day": buffer_a_day, "next_wake_minutes": next_wake_minutes,
             "families": families, "balances": balances, "logins": proposals, "selected": selected,
             "claude_logins": claude_logins,
             "spikes": spikes, "programs": programs, "outside_programs": spend["outside"],
-            "usd_by_family_h6": spend["usd"], "drift": drift,
+            "usd_by_family_h6": spend["usd"], "drift": drift, "holds": holds,
+            "released_holds": released_holds, "runaways": runaways,
             "queue": {"source": queue_source, "entries": len(entries), "error": queue_error,
                       "current_page": True},
             "liveness": "oc.sh view and calls" if not replay else "calls before --at (oc.sh view is not replayable)",
             "warnings": warnings}
+
+
+# @beacon[
+#   id=oc-posture@hold_release,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Report only the hold's named release evidence: a card resume strictly after held_at, the named blocker sealed, or the stated clock reached. Missing legacy dates and unknown forms remain visible with the command that clears them; running alone proves no resume.,
+# ]
+def hold_release(entry, card, seals, now):
+    """Only the named event releases a hold; running is never resume evidence."""
+    if not entry.get("held"):
+        return False, None
+    release = entry.get("release") or "resume"
+    try:
+        if release == "resume":
+            held_at = parse_moment(entry.get("held_at"))
+            if held_at is None:
+                return False, "no held_at: lifted by the next resume, or allocator_queue lift"
+            return bool((card.get("resumed_at") or 0) > held_at), "resume must be later than held_at"
+        if release == "dan":
+            return False, "Dan lifts this hold with allocator_queue lift"
+        if release.startswith("sealed "):
+            blocker = release[7:].strip()
+            return blocker in seals, f"waiting for {blocker} to be sealed"
+        if release.startswith("at "):
+            moment = parse_moment(release[3:])
+            return moment is not None and now >= moment, f"release at {release[3:]}"
+    except (ValueError, TypeError):
+        return False, f"unreadable release or held_at: {release}; next resume or allocator_queue lift"
+    return False, f"unknown release {release!r}; allocator_queue lift"
 
 
 # ----------------------------------------------------------------------------- output
@@ -973,7 +1072,13 @@ def render(report: dict) -> str:
             if program.get("held"):
                 tags.append(f"held: {program.get('hold') or 'no reason'}")
         else:
-            tags.append("not listed")
+            tags.append("important/flexible")
+        tags.append(program["governance"])
+        if program.get("unlined"):
+            tags.append("unlined")
+        if program.get("held"):
+            tags.append(f"release {program.get('release')} · {program['release_status']}"
+                        + (" · RELEASE MET" if program["hold_released"] else ""))
         live = program["view"] if isinstance(program["view"], dict) else None
         if live:
             state = str(live.get("group")) + (f" ({live['reason']})" if live.get("reason") else "")
@@ -996,6 +1101,13 @@ def render(report: dict) -> str:
         out.append(f"  outside programs, {family}: {parts}")
     out.append("Drift:" + ("" if report["drift"] else " none"))
     out.extend(f"  - {line}" for line in report["drift"])
+    for hold in report.get("released_holds", []):
+        out.append(f"Released hold: {hold['program']} · {hold['command']}")
+    for runaway in report.get("runaways", []):
+        out.append(f"Measured runaway: {runaway['family']} {runaway['window']} · "
+                   f"1 h {runaway['burn_h1']:.1f}, 6 h {runaway['burn_h6']:.1f} points/h · "
+                   + ", ".join(f"{p['words']} {p['program']} (${p['usd_h1']:.2f} in 1 h)"
+                               for p in runaway["contributors"]))
     for warning in report["warnings"]:
         out.append(f"warning: {warning}")
     return "\n".join(out) + "\n"
@@ -1005,7 +1117,7 @@ def render(report: dict) -> str:
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read the usage ledger and show login proposals with separate monthly health and exact current annual route evidence. Historical replay does not import today's Claude bindings, sign-ins or program liveness.,
+#   comment=Read measured posture with current cards, busy-session evidence, hold releases and runaway contributors. Keep separate monthly and annual login evidence; historical replay imports none of today's cards bindings sign-ins or liveness.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
@@ -1049,12 +1161,14 @@ def main(argv=None) -> int:
                 login = {**login, "credential_binding": binding, "provider_rejected": snap["exhausted"] or
                          (snap["using_overage"] and snap["native_overage"]["state"] == "rejected")}
             claude_logins.append(login)
+    from program_cards import ProgramCards
+    cards = {} if replay else {card["root"]: card for card in ProgramCards().all().values()}
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
         conn.execute("BEGIN")  # one read snapshot while the ledger keeps filling
         report = build_posture(conn, now=now, replay=replay, queue=queue, queue_source=source,
                                queue_error=error, view=view, view_error=view_error, aim=args.aim,
                                buffer_a_day=args.buffer, next_wake_minutes=args.next_wake,
-                               seals=read_seals(now), db_path=path, claude_logins=claude_logins)
+                               seals=read_seals(now), db_path=path, claude_logins=claude_logins, cards=cards)
     if args.json:
         print(json.dumps(_clean(report), ensure_ascii=False, separators=(",", ":"), default=str))
     else:

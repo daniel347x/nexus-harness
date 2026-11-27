@@ -861,6 +861,22 @@ def test_resume_stamp_only_after_confirmed_bind_and_self_resume_also_stamps(env,
     assert stamps == [PROG, PROG]
 
 
+def test_bound_full_launch_ensures_queue_and_carries_resume_flags(env, monkeypatch):
+    import oc_allocator_queue
+    events = []
+    async def event(program, args, **kw):
+        events.append((program, args, kw))
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    assert launch(dry_run=True)[0] == 0 and not events
+    assert launch(queue_note="Dan, 334: speed", keep_hold=True)[0] == 0
+    assert events[0][0] == PROG and events[0][1].keep_hold
+    assert events[0][1].queue_note == "Dan, 334: speed"
+    assert events[0][2]["ensure"] and events[0][2]["resume"]
+    events.clear()
+    assert launch(self_resume=True, model=None, variant=None, authority=None)[0] == 0
+    assert events and not events[0][2]["resume"]
+
+
 def test_failed_bind_does_not_stamp_resume(env, monkeypatch):
     stamps = []
     monkeypatch.setattr(oc_launch, 'resume_card', stamps.append)

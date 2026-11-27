@@ -459,7 +459,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose/runtime checks and 6.1 Sol worker plus Opus-first Conductor fallbacks; check Dan's GPT-6.2 ruling including an inherited fork model before writes and forward explicit replay overrides. Preserve SkyView resolution root/card/job ordering Kimi exit 10 scouted starts posture and the single final wake line; old --continuations remains ignored.,
+#   comment=Launch a quick program with existing row Purpose runtime model and Kimi checks and worker/Conductor fallbacks. Carry explicit queue flags to the one overlay writer before the worker starts; without them leave the queue alone. Preserve SkyView root/card/job order scouted starts posture and the final wake line.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -467,6 +467,7 @@ def main() -> int:
     Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
     Explicit Kimi choices remain allowed when their shared open-seat admission has room.
     Dan's model ruling is checked before writes; an explicit replay override reaches both actual starters.
+    Only explicit queue flags create this quick program's overlay entry, before its worker starts.
     """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
@@ -509,6 +510,8 @@ def main() -> int:
                                       "(default scripts/.oc_config.json)")
     ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    from oc_allocator_queue import queue_flags
+    queue_flags(ap)
     a = ap.parse_args()
 
     # ---- local checks
@@ -618,6 +621,9 @@ def main() -> int:
 
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))
+    if any(getattr(a, f"queue_{field}") is not None for field in ("class", "care", "note", "hold")):
+        from oc_allocator_queue import event
+        asyncio.run(event(root, a, words=a.title))
 
     # ---- 3. the worker, before the Conductor (fork and fresh)
     worker_sid, record, state, worker_limit = None, None, "seeded", False

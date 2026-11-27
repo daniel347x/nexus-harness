@@ -1593,6 +1593,29 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
   `--check` reports without restarting. Probably unnecessary once the stall program's Unit 2 (an observer that
   survives proxy restarts) is installed.
 
+## The allocator overlay
+
+`oc.sh allocator_queue` is the one writer of Dan's YAML status page [ap:153CP4]:
+`show [PROGRAM] [--json]`, `add PROGRAM`, `set PROGRAM`, `hold PROGRAM --why "…" [--release "…"]`,
+`lift PROGRAM [--why "…"]`, `remove PROGRAM`, `move PROGRAM --before PROGRAM2` (or `--after`),
+`spike add --for PROGRAM… --from "UTC time" --pace 0.3 --release-by "UTC time" --why "…"`,
+`spike remove N` (the one-based number from `show`), and read-only `check`.
+`add` and `set` accept `--words`, `--class`, `--care`, `--note`, `--release` and `--unlined true|false`.
+Use `--page HANDLE` before the verb to work on a scratch copy; `normalize` converts old boolean hold comments once.
+The writer preserves other entries and unknown fields, prints before and after, and retries a changed entry once.
+
+Full launches ensure an entry. Quick launches write one only with an optional `--queue-class`, `--queue-care`,
+`--queue-note` or `--queue-hold`; these same flags on `launch` and `steer` carry later words.
+A quick card's transition to done queues removal without delaying the card; a full done entry is dormant until seal.
+Every seal route removes its entry, including the App and daily quick seal. Archiving's disabled timer stays disabled.
+Resumes lift `release: resume` unless `--keep-hold` is passed to `launch`, `steer` or `seal --reopen`.
+A Conductor's `--self-resume` handoff does not lift a hold. A quick Unseal, confirmed halted-card resume,
+actual Claude process resume and the formal `follow-up [ap:F]: …` line do; a word in prose does not.
+New holds default to `resume` and carry factual `held_at`; the other releases are `dan`, `sealed [ap:X]` and `at TIME`.
+Posture reports released holds for the allocator to `lift`, and measured one-hour runaways with their program contributors.
+Every running, non-held program is governed unless `unlined: true`; unlisted programs use `important, flexible`
+below Dan's listed order. `check` prompts when a note's cited Manager Session lags a recorded `Dan rules:` steer; it edits nothing.
+
 ## Quick-run model selection
 
 `oc.sh quick` launches a **GPT-6.1 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max

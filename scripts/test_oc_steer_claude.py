@@ -83,6 +83,20 @@ def conductor(env) -> tuple[str, dict]:
 MESSAGE = f"Dan rules: {STEER_TEXT} (relayed by Manager-Session-183)"
 
 
+def test_confirmed_resume_line_carries_queue_words_and_record_prints_entry(steer_env, monkeypatch):
+    import oc_allocator_queue
+    conductor(steer_env)
+    steer_env.steer_file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    events = []
+    async def event(program, args=None, **kw):
+        events.append((program, args, kw))
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    assert steer(steer_env, queue_note="Dan, 334: resume", record=True)[0] == 0
+    assert any(kw.get("resume") for _, _, kw in events)
+    assert any(kw.get("show_rules") for _, _, kw in events)
+    assert steer_env.resumed[-1][1] == {"halted_only": False}
+
+
 @pytest.mark.parametrize("mid_turn", [False, True])
 @pytest.mark.parametrize("caller_kind", ["unknown", "conductor", "manager"])
 def test_allocator_claude_delivery_keeps_its_label_and_stamp(steer_env, monkeypatch, mid_turn, caller_kind):

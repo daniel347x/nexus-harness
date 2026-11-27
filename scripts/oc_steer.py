@@ -872,12 +872,14 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts, sender labels and existing admission. An automated caller can pin its native message identity before dispatch. A standing page can wake its registered seat between turns. A Conductor relay whose text says Routed here by gains the close line when it omits it. Confirmed Conductor delivery alone resumes a halted card. Automated notices can skip reopening ended recipients.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases; recorded rules show the queue entry. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
     """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery.
-    A Conductor relay that says it was routed here gains the close line when the text omits it."""
+    Apply queue words and witnessed resume events after delivery, never by interpreting prose.
+    A Conductor relay that says it was routed here gains the close line when the text omits it.
+    Confirmed Conductor deliveries carry queue words and formal follow-up or halted-card resumes."""
     host, eid, record = target["host"], target["id"], target["record"]
     live_recipient_only = getattr(args, "live_recipient_only", False)
     if live_recipient_only and record.get("owner") != "host":
@@ -1081,7 +1083,11 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     if (role == 'conductor' and not is_worker
             and any(receipt.get(k) for k in ('delivered', 'acknowledged', 'completed'))):
-        resume_card(args.program, halted_only=True)
+        resume_line = (verdict == "resume" or
+                       bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I)))
+        resumed = resume_card(args.program, halted_only=not bool(resume_line))
+        from oc_allocator_queue import steer_event
+        await steer_event(args.program, args, text, resumed=bool(resumed) or resume_line, fact=f"steer to {eid}")
 
     if args.record:
         return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
@@ -1124,6 +1130,9 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
             print(f"   (capture reply: {reply[:300]})")
         elif line := await freeze_record(handle, by="oc.sh steer"):
             print(f"   {line}")
+        if not manager and not is_worker and args.rules:
+            from oc_allocator_queue import event
+            await event(args.program, show_rules=True)
     except Exception as e:  # noqa: BLE001
         print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
         return 1
@@ -1580,7 +1589,7 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery with its true label and exact message confirmation, optionally pinned by an automated caller before dispatch. Standing-page steers wake an idle seat, and a delivered Conductor steer can stamp a halted card.,
+#   comment=One exact OpenCode delivery with its true label and optional automated message identity. Delivered Conductor steers stamp halted cards and apply explicit queue words or resume releases; recorded rules show the queue entry. Standing-page steers still wake only their registered seat.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
@@ -1692,7 +1701,10 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     print(oc_doorbell.seat_wake_line(sid, STEER_ARMS_NOTHING))
     if not is_worker and state == 'delivered' and (row is not None or session.get('_program_conductor') or session.get('agent') == 'conductor'
                                                 or md.get('kind') == 'conductor'):
-        resume_card(args.program, halted_only=True)
+        resume_line = bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I))
+        resumed = resume_card(args.program, halted_only=not bool(resume_line))
+        from oc_allocator_queue import steer_event
+        await steer_event(args.program, args, text, resumed=bool(resumed) or resume_line, fact=f"steer to {sid}")
 
     if args.record:
         return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=worker_socket,
@@ -1754,7 +1766,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", help="Claude Code targets: switch the same conversation to anthropic/M[#level] first "
                                     "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
-                    help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
+                     help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
+    from oc_allocator_queue import queue_flags
+    queue_flags(ap, keep=True)
     return ap
 
 

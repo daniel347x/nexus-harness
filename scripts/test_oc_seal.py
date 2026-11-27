@@ -222,6 +222,20 @@ def index():
     return oc_seal_ledger.latest().get(CORE)
 
 
+def test_every_seal_finalizer_removes_queue_but_dry_run_does_not(env, monkeypatch):
+    import oc_allocator_queue
+    events = []
+    async def event(program, args=None, **kw):
+        events.append((program, kw))
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    assert env.manager("--dry-run") == 0 and not events
+    assert env.run() == 0
+    assert events == [(env.root, {"remove": True, "fact": "removed on seal"})]
+    assert env.run() == 0 and len(events) == 2  # An already sealed retry heals a stale entry.
+    assert env.run("--reopen", "--keep-hold") == 0
+    assert events[-1] == (env.root, {"resume": True, "fact": "quick program reopened"})
+
+
 # ----------------------------------------------------------------------------- live roots
 
 

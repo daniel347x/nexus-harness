@@ -9,6 +9,13 @@ import json
 
 
 @pytest.fixture(autouse=True)
+def _no_live_card_queue_child(monkeypatch):
+    """A done card must never start the real detached queue writer from an offline test."""
+    import oc_allocator_queue
+    monkeypatch.setattr(oc_allocator_queue, "card_done", lambda program: None)
+
+
+@pytest.fixture(autouse=True)
 def _private_stream_native_root(tmp_path, monkeypatch):
     """Keep native facts private per test, including runs with an explicit native-root override."""
     monkeypatch.setenv("OC_STREAM_NATIVE_ROOT", str(tmp_path / "stream-native"))

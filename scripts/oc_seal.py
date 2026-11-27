@@ -1092,13 +1092,22 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
     return await after_writes(wf, args, reply, core, handle, outcome, parsed, "finished", recheck=False, index=index)
 
 
+# @beacon[
+#   id=oc-seal@after_writes,
+#   slice_labels=opc-basic,opc-allocator-agent,
+#   kind=ast,
+#   comment=Finalize an acknowledged seal across CLI App and daily callers: remove its queue entry best effort before fallible index/registry cleanup, then retain existing archive stars quiescence development cleanup and reply behavior. Dry runs write nothing.,
+# ]
 async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=(), recheck=True,
                        index=True, registry=True) -> int:
-    """Seal writes and live re-check, then the one cleanup hook (repeat/dry-run too) and the reply.
+    """Remove the overlay entry after a real seal, then retain the existing cleanup and reply.
 
     registry=False is a root in no store: there are no rows to read or move."""
     if args.dry_run or result == "already_sealed":
         index, recheck = False, False
+    if not args.dry_run:
+        from oc_allocator_queue import event
+        await event(f"[ap:{core}]", remove=True, fact="removed on seal")
     try:
         if index:
             oc_seal_ledger.append(core, int(time.time() * 1000), handle, "oc_seal", via=args.via, outcome=outcome)
@@ -1197,9 +1206,10 @@ async def seal_root_missing(wf, args, reply: Reply) -> int:
 #   id=oc_seal@run_reopen,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Unseal under the per-program lock: read the seal note the index names (else the root pointer's); an archived or unreadable note refuses with nothing written; otherwise the note goes to state reopened plus a transition first, then the reopen index line keeping the original sealed_at. --dry-run says what it would do and writes nothing.,
+#   comment=Unseal through the existing note transition and index line keeping sealed_at. After a quick program reopens, lift only a resume-released queue hold unless keep-hold; overlay errors never change the Unseal. Existing archive checks and dry-run behavior remain.,
 # ]
 async def run_reopen(args, reply: Reply) -> int:
+    """Unseal the record; a reopened quick program releases its resume hold unless keep-hold."""
     core, program = args.core, f"[ap:{args.core}]"
     line = oc_seal_ledger.latest().get(core)
     async with connected() as wf:
@@ -1249,7 +1259,11 @@ async def run_reopen(args, reply: Reply) -> int:
         except Exception as error:  # noqa: BLE001
             raise Refusal("transient", f"The seal note says reopened, but the index line couldn't be written "
                                        f"({str(error)[:120]}). Press Unseal again to finish.")
-        archived_root = (await read_node(wf, program)).get("archived")
+        root = await read_node(wf, program)
+        archived_root = root.get("archived")
+        if not root.get("error") and oc_seal_status.parse_root(root["note"])["kind"] == "quick":
+            from oc_allocator_queue import event
+            await event(program, args, resume=True, fact="quick program reopened")
         tail = " Its record is archived, so it can't run again; it just won't trim." if archived_root else ""
         return reply.done("reopened", f"Unsealed · {handle}.{tail}")
 
@@ -1374,6 +1388,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--clear-star", action="store_true", help="remove the program ★ after a confirmed seal")
     ap.add_argument("--no-archive", action="store_true", help="do not start the History archive child")
     ap.add_argument("--reopen", action="store_true", help="Unseal")
+    ap.add_argument("--keep-hold", action="store_true", help="keep a quick program's allocator hold when reopening")
     ap.add_argument("--root-missing", action="store_true", help="Manager only: the root is in no store")
     ap.add_argument("--unsealed", action="store_true", help="list unsealed programs (read-only)")
     ap.add_argument("--under", action="append", help="with --unsealed: roots beneath this handle (repeatable)")

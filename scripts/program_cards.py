@@ -491,7 +491,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock strictly read the previous Library card, find-or-create the plain tagged Workflowy card and retain precise untouched clocks, repair supplied stamps/title and move to top; publish acknowledged text with atomic read-back, never retry writes. A progress-only write whose line is unchanged on the live card writes nothing to Workflowy and publishes the Library copy only when it differs.,
+    #   comment=Under the WSL program flock preserve prior card clocks and write/publish the one Workflowy card without retrying writes. Unchanged progress heals only its projection. A quick card's transition to done starts the best-effort queue remover without waiting; full done entries remain dormant until seal.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
@@ -503,6 +503,8 @@ class ProgramCards:
         can be updated alone by the Manager. Unchanged progress-only text skips
         Workflowy writes and heals only a differing local projection.
         Birth may pass kind='quick' before oc_quick has written the root policy.
+        Only a current quick profile's transition to done starts the queue remover;
+        it does not wait on that child or change the acknowledged card on failure.
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
@@ -518,8 +520,15 @@ class ProgramCards:
             previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
             parts = dict.fromkeys(PARTS)
+            prior_result = (previous or {}).get('result') or {}
             if found:
                 _, note = await wf.read_note(found['id'])
+                try:
+                    prior_result = _retain_precision(
+                        parse_note(note, replacing=set(PARTS) - {'result'}), previous,
+                        found.get('modifiedAt', found.get('modified')))['result'] or {}
+                except ValueError:
+                    pass  # A supplied Result can still repair its damaged old stamp.
                 if progress is not None and purpose is None and result is None and owed is None:
                     try:
                         live = parse_note(note)
@@ -573,7 +582,16 @@ class ProgramCards:
                 # not the older text we wrote. No confirmation/gate on showing it.
                 updated = _retain_precision(parse_note(record.get('note') or ''), previous,
                                             record.get('modifiedAt', record.get('modified')))
-            return self._save(self._project(identity, record, updated, previous, 'write', kind))
+            card = self._save(self._project(identity, record, updated, previous, 'write', kind))
+            was_done = prior_result.get('state') == 'done' and (
+                (previous or {}).get('resumed_at') or 0) <= (prior_result.get('at') or 0)
+            if card['kind'] == 'quick' and (card.get('result') or {}).get('state') == 'done' and not was_done:
+                try:
+                    from oc_allocator_queue import card_done
+                    card_done(card['root'])
+                except Exception as error:
+                    self.warn(f"allocator queue removal was not started for {card['root']}: {error}")
+            return card
 
     # @beacon[
     #   id=program-cards@ProgramCards.sync,

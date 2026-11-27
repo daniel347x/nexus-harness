@@ -100,6 +100,39 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.mark.parametrize("quick,state,expected", [(True, "done", 1), (True, "halted", 0), (False, "done", 0)])
+def test_only_quick_transition_to_done_queues_allocator_removal(tmp_path, monkeypatch, quick, state, expected):
+    import oc_allocator_queue
+    calls = []
+    monkeypatch.setattr(oc_allocator_queue, "card_done", calls.append)
+    wf, cards = Workflowy(quick=quick), store(tmp_path)
+    run(cards.write(wf, ROOT, by="M", purpose="Why"))
+    run(cards.write(wf, ROOT, by="C", result="Landed", state=state))
+    run(cards.write(wf, ROOT, by="C", result="Landed again", state=state))
+    assert calls == [ROOT] * expected
+
+
+def test_promoted_quick_program_keeps_its_full_done_entry(tmp_path, monkeypatch):
+    import oc_allocator_queue
+    calls = []
+    monkeypatch.setattr(oc_allocator_queue, "card_done", calls.append)
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by="M", purpose="Why", kind="quick"))
+    wf.root["note"] = "```yaml\npolicy:\n  profile: minimal\nquick_history:\n  state: promoted\n```"
+    card = run(cards.write(wf, ROOT, by="C", result="Landed", state="done"))
+    assert card["kind"] == "full" and not calls
+
+
+def test_queue_hook_failure_never_changes_a_written_card(tmp_path, monkeypatch):
+    import oc_allocator_queue
+    def unavailable(program):
+        raise OSError("scratch queue unavailable")
+    monkeypatch.setattr(oc_allocator_queue, "card_done", unavailable)
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by="M", purpose="Why"))
+    assert run(cards.write(wf, ROOT, by="C", result="Landed", state="done"))["result"]["state"] == "done"
+
+
 def test_grammar_exact_and_round_trip():
     initial = parts()
     assert pc.render_note(initial) == ('**Purpose** · 2026-10-28 19:30 · forklift of Manager-Session-232\n\n'
