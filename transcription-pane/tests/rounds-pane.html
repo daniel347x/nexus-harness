@@ -407,8 +407,8 @@
          if(button('rounds').getAttribute('aria-pressed')==='true'){button('rounds').click();await frames();}
          if(!panel.hidden)he('history-rounds-close').click();
          pill.click();await frames();
-         const resident=captured.find(entry=>entry.star()?.key===C.R[55].reply.star.key),
-           outside=captured.find(entry=>entry.star()?.key===C.R[5].reply.star.key),
+         const resident=captured.find(entry=>entry.options?.className==='round-more'&&entry.star()?.key===C.R[55].reply.star.key),
+           outside=captured.find(entry=>entry.options?.className==='round-more'&&entry.star()?.key===C.R[5].reply.star.key),
            optionsPresent=typeof resident?.options?.copyText==='function'&&typeof outside?.options?.copyText==='function',
            posts=inert.posts.length,stars=inert.starPosts.length,details={captured:captured.length,optionsPresent,
              residentOption:typeof resident?.options?.copyText,nonresidentOption:typeof outside?.options?.copyText};
