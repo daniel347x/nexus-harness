@@ -5489,6 +5489,13 @@
       state.readingWidth=width;
       if(width && !(moved && !state.follow && restoreReading()))rememberReading();
     }
+    // The pop-up Rounds panel ends above the stuck pill strip: a horizontal scrollbar (the fixed rail in a very narrow column) raises it.
+    function roundsPillRoom() {
+      const v=$('history-viewport'),panel=$('history-rounds'),dock=$('history-latest-dock'),pane=$('history');
+      if(!v || !panel || !dock || !pane)return;
+      const room=Math.ceil(pane.getBoundingClientRect().bottom-(v.getBoundingClientRect().top+v.clientTop+v.clientHeight)+dock.offsetHeight)+'px';
+      if(panel.style.getPropertyValue('--rounds-pill-room')!==room)panel.style.setProperty('--rounds-pill-room',room);
+    }
     // Keep the numeric marker's tolerance. A mismatch needs a current write whose resulting top
     // was clipped by a lower maximum, not merely a recent input or a position near the end.
     function readingScrolled() {
@@ -6947,7 +6954,7 @@
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
       // Not following, a new width keeps what was being read (readingPoint); nothing else moves.
-      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();readingResized();});
+      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{roundsPillRoom();if(state.follow && state.session)stickToLatest();readingResized();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).

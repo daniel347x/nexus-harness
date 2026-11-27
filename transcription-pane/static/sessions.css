@@ -886,7 +886,7 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
    conversation pane at full size down to just above the pill, however many rows it has; a press in the margin left round it
    closes it. A reply row's left bar: red unread, dim read, amber under way; each of your messages is its own row above, on
    your messages' green. An unread round is marked below as one unit. */
-#history-rounds { position:absolute; z-index:6; inset:var(--pane-title-room) 14px 60px; container-type:inline-size;
+#history-rounds { position:absolute; z-index:6; inset:var(--pane-title-room) 14px max(60px, var(--rounds-pill-room, 0px)); container-type:inline-size;
   display:flex; flex-direction:column; gap:8px; padding:10px 12px 12px; border:1px solid var(--line-strong); border-radius:10px;
   background:var(--surface); box-shadow:0 8px 28px rgba(0,0,0,.55); }
 #history-rounds[hidden] { display:none; }
