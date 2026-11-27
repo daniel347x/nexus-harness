@@ -590,6 +590,30 @@ function producerPairs() {
   return {full, lean, limited, limitedLean, star, call};
 }
 
+function proseOnlyPages(kinds) {
+  const inputs = makeScaleFixture({source: 'host-stored', rows: 10}).events;
+  const events = [inputs[0], inputs[1], inputs[9]].map((event, seq) => {
+    const text = kinds.includes(event.kind)
+      ? ' '.repeat(2000) + (event.kind === 'user' ? 'Dan asks the actual question here.' : 'The genuine answer is in the middle.') + ' '.repeat(600)
+      : event.text;
+    return {...event, seq, text, textBytes: Buffer.byteLength(text), calls: [], thinking: []};
+  });
+  const script = [
+    'import json, sys',
+    'from conversation_rows import make_row_record',
+    'from lean_rows import lean_page',
+    'page = json.load(sys.stdin)',
+    'for row in page["events"]: row.update(make_row_record(row))',
+    'print(json.dumps({"full": page, "lean": lean_page(page)}))',
+  ].join('\n');
+  const run = require('node:child_process').spawnSync('python3', ['-B', '-c', script], {
+    cwd: path.resolve(__dirname, '..'), input: JSON.stringify({events}), encoding: 'utf8', timeout: 10000,
+    env: {...process.env, PYTHONDONTWRITEBYTECODE: '1'},
+  });
+  assert.equal(run.status, 0, run.stderr || String(run.error || 'The producer process failed.'));
+  return JSON.parse(run.stdout);
+}
+
 test('P4.7 resident outline and Programs inputs yield the same stamped round facts', () => {
   const {toRoundItem} = roundsModule(), {full, lean, star, call} = producerPairs();
   const f = trackerFixture(), node = f.row();
@@ -638,10 +662,17 @@ test('P4.13 C2 role and prose facts decide split you and wake without preview bl
 test('P4.13 a typed outline does not mistake a blank preview for no prose', () => {
   const {toRoundItem} = roundsModule(), {full, lean} = producerPairs();
   const f = trackerFixture();
+  const proseOnly = proseOnlyPages(['user', 'assistant']);
   for (const [row, outline] of [[full, false], [lean, true]]) {
     const item = toRoundItem(projected(row), {outline});
     assert.equal(item.hasProse, true);
     assert.equal(vmLedger(f, [item]).rounds[0].info.readKey, full.star.key);
+    const page = outline ? proseOnly.lean : proseOnly.full;
+    const items = page.events.map(event => toRoundItem(projected(event), {outline}));
+    const info = vmLedger(trackerFixture(), items).rounds[0].info;
+    assert.equal(info.readKey, proseOnly.full.events[1].star.key);
+    assert.equal(info.you.length, 1);
+    assert.deepEqual(info.you[0].star, proseOnly.full.events[0].star);
   }
 });
 
@@ -664,4 +695,43 @@ test('P4.16 MN9 limit rows retain boundary identity and represented key', () => 
 test('P4.22 short pages beyond the old Programs walk ceiling retain every round', () => {
   // Behavioural reach is recorded separately in the actual Programs fixture.
   assert.ok(!/\bUNREAD_PAGES\b/.test(staticSource('sessions.js')), 'the old Programs feeder ceiling is reachable at the base');
+});
+
+test('P4.48 a stamped prose-only reply keeps its read key and star after a blank lean preview', t => {
+  const pair = proseOnlyPages(['assistant']);
+  const [fullRows, leanRows] = [pair.full, pair.lean].map(page => page.events.map(event => roundFacts(projected(event))));
+  assert.equal(leanRows[1].hasProse, true);
+  assert.equal(leanRows[1].shown, false);
+  assert.equal(leanRows[1].text.trim(), '');
+  const runs = [fullRows, leanRows].map(rows => {
+    const f = trackerFixture(), result = vmLedger(f, rows);
+    return {result, readKeys: [...f.lib.readReplies(result).keys()],
+      unread: f.lib.unread(rows, {reads: {available: true, isRead: () => false}})};
+  });
+  t.diagnostic(JSON.stringify(runs.map(({result, readKeys, unread}) => ({
+    total: result.total, readKey: result.rounds[0]?.info.readKey, star: result.rounds[0]?.info.star, readKeys, unread,
+  }))));
+  for (const [form, run] of [['full', runs[0]], ['lean', runs[1]]]) {
+    assert.equal(run.result.total, 1, `${form}: the stamped reply remains unread`);
+    assert.equal(run.result.rounds[0].info.readKey, pair.full.events[1].star.key, `${form}: the reply keeps its read key`);
+    assert.deepEqual(run.result.rounds[0].info.star, pair.full.events[1].star, `${form}: the reply keeps its star`);
+    assert.deepEqual(run.readKeys, [pair.full.events[1].star.key], `${form}: readReplies keeps the same key`);
+    assert.equal(run.unread, 1, `${form}: Programs counts the same unread reply`);
+  }
+});
+
+test('P4.49 a stamped prose-only prompt keeps its own controls after a blank lean preview', t => {
+  const pair = proseOnlyPages(['user']);
+  const [fullRows, leanRows] = [pair.full, pair.lean].map(page => page.events.map(event => roundFacts(projected(event))));
+  assert.equal(leanRows[0].hasProse, true);
+  assert.equal(leanRows[0].shown, false);
+  assert.equal(leanRows[0].text.trim(), '');
+  const results = [fullRows, leanRows].map(rows => vmLedger(trackerFixture(), rows));
+  t.diagnostic(JSON.stringify(results.map(result => ({you: result.rounds[0]?.info.you}))));
+  for (const [form, result] of [['full', results[0]], ['lean', results[1]]]) {
+    const info = result.rounds[0].info;
+    assert.equal(info.you.length, 1, `${form}: the stamped prompt keeps its own item`);
+    assert.equal(info.you[0].uuid, pair.full.events[0].uuid, `${form}: it is the same prompt`);
+    assert.deepEqual(info.you[0].star, pair.full.events[0].star, `${form}: the prompt keeps its star and note target`);
+  }
 });
