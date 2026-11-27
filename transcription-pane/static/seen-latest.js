@@ -734,7 +734,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created, and the list's geometry is read before its first write, with one read batch after the writes and a second only when a clip written above the reading position moved it. On the phone list, a classic document scrollbar's width is pinned into each preview line so hiding that scrollbar does not rewrap the row; an overlay scrollbar pins nothing.,
+  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created. Geometry is read before the writes, then in one batch after them, a second only for a clip above the reading position; a classic phone scrollbar pin has its own reads before its width writes. Reading-place correction adds only what native scroll anchoring left, and every pass that changed an entry flushes handle-links after its mutation records, leaving no scan for an unchanged pass. The phone pin keeps a hidden document scrollbar from rewrapping previews; an overlay scrollbar pins nothing.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
@@ -775,14 +775,15 @@
     const structural = plan.some(step => !step.li) || removed.length > 0 || moved;
     // The pass's geometry, read before its first write: on a structural pass the first entry crossing the list's view
     // (and where it sat), and every entry about to be rewritten, its box in content coordinates to keep the reading place.
+    const scrollBefore = list.scrollTop;
     const anchor = structural && view ? had.find(li => li.getBoundingClientRect().bottom > view.top) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
     let noteChanged = false, shift = 0;
     const above = [];
     for (const step of plan) if (step.li && !step.reuse && view) {
       const box = step.li.getBoundingClientRect();
-      step.before = {top: box.top - view.top + list.scrollTop, bottom: box.bottom - view.top + list.scrollTop};
-      if (!anchor && step.before.bottom <= list.scrollTop) above.push(step);
+      step.before = {top: box.top - view.top + scrollBefore, bottom: box.bottom - view.top + scrollBefore};
+      if (!anchor && step.before.bottom <= scrollBefore) above.push(step);
     }
     const starts = [], rewritten = [];
     const nodes = plan.map(({row: {round: {id, info, state, read}, message, key, item, whole}, li: kept, sig, reuse, before}, i) => {
@@ -916,12 +917,14 @@
     const late = over.some((yes, k) => yes && (anchor ? owner(k) < anchorAt : above.some(step => step.li === nodes[owner(k)])));
     const measureShift = () => {
       if (anchor) return anchor.isConnected ? anchor.getBoundingClientRect().top - anchorTop : 0;
+      if (!rewritten.length) return 0;
       let sum = 0;
       for (const step of above) if (step.li.isConnected) {
         const box = step.li.getBoundingClientRect();
         sum += (box.bottom - box.top) - (step.before.bottom - step.before.top);
       }
-      return sum;
+      // The browser may already have anchored this growth: correct only the scroll it has not supplied.
+      return scrollBefore + sum - list.scrollTop;
     };
     if (!late) shift = measureShift();
     measure.forEach((box, i) => { if (over[i]) box.dataset.clip = 'split'; });
@@ -931,10 +934,10 @@
     list._roundsRewritten = rewritten;
     list._roundSpansStale = structural || noteChanged || !!list._roundSpansStale;
     if (settled !== width) for (const {li} of rewritten) li.paintKey[ROW_PAINT_WIDTH] = settled;
-    // A pass that added or moved entries ends by running handle-links' debounced scan of them now, so the decoration of
+    // A pass that changed entries ends by running handle-links' debounced scan of them now, so the decoration of
     // these entries lands in the pass that made them, never as visits during a later, unrelated one. The microtask runs
     // after the page's own mutation records are delivered, which is what fills the scanner's pending set.
-    if (structural) queueMicrotask(() => globalThis.opcHandleLinks?.flush?.());
+    if (structural || rewritten.length) queueMicrotask(() => globalThis.opcHandleLinks?.flush?.());
     return nodes.length;
   }
   // A row's ☆ tapped: its own item (Dan's message, or the round's final reply) is starred, or unstarred if it is. The store
