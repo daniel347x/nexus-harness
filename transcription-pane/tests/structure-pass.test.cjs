@@ -565,8 +565,8 @@ test('✕ Cancel send in each of its three paths: nothing is sent, the draft sta
 });
 
 // The standard Refine's exact request (built request and HTTP body), hashed; recorded on main c453bfa0 before Leg 5,
-// re-recorded for the deliberate prompt changes since (heading guidance, the emoji grant, the "gonna" spelling fix).
-const GOLDEN = { whole: '93a7736bc5d42c99', chunk: '2feae1ac74238b89', reply: '3233685548768aba', note: '0e0fceb17e8b719b', view: 'f5b3186305dea933' };
+// re-recorded for the deliberate prompt changes since (heading guidance, the emoji grant, the "gonna" and "gotta" spelling fixes).
+const GOLDEN = { whole: '9e56598a8a735f12', chunk: 'c2ba201ce0371dce', reply: '903106788b25ff80', note: '47df9f56f2514ffb', view: '601d4442617f6bf2' };
 test('the standard Refine request is byte for byte what main sent before the structure pass', async () => {
   const fresh = load(), c = fresh.core, p = fresh.parts;
   const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];
@@ -608,8 +608,8 @@ test('the structure request: the normal mode\'s own system prompt (an override t
 });
 
 // The structure request without `between` (the main box, desktop and /m), hashed; recorded on main 0d56626c (Leg 17's
-// STRUCTURE MODE) before Leg 15's `between`; re-recorded for the default system prompt's "gonna" spelling fix.
-const STRUCTURE_GOLDEN = { history: '4d809f1b95ac18f8', bare: '0390e3a52ce4b041' };
+// STRUCTURE MODE) before Leg 15's `between`; re-recorded for the default system prompt's "gonna" and "gotta" spelling fixes.
+const STRUCTURE_GOLDEN = { history: 'b9e1925dcd1d4f06', bare: 'd1dec270f40fa628' };
 test('the structure request with a box\'s own context (Leg 15): the turn or the noted item and the chat after it, then STRUCTURE MODE last, all in the cached prefix; without it, byte for byte what it was', () => {
   const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];
   let end = 0; const historyBoundaries = turns.map((t, i) => ({ id: 'm' + i, end: end += (i ? 7 : 0) + t.length }));
