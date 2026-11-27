@@ -1064,7 +1064,8 @@
      rsAction('star').click();await runningWait(()=>!phoneFixture.runningHistory.runningEntry('p:FULLAA').starred);
      check('Unstar uses the Programs marks store and removes the strip marker',!rsRows()[0].querySelector('.rs-marks'));
      await rsHold(rsRows()[0]);rsAction('star').click();await runningWait(()=>phoneFixture.runningHistory.runningEntry('p:FULLAA').starred&&rsRows()[0].querySelector('.rs-marks'));
-     await rsHold(rsRows()[0]);rsAction('pin').click();await runningWait(()=>phoneFixture.runningHistory.runningEntry('p:FULLAA').pinned);
+     await rsHold(rsRows()[0]);rsAction('pin').click();await runningWait(()=>phoneFixture.runningHistory.runningEntry('p:FULLAA').pinned&&
+       rsRows()[0].querySelector('.rs-marks')?.textContent==='★ 📌');
      check('Star and Pin update the existing stores and both markers',rsRows()[0].querySelector('.rs-marks').textContent==='★ 📌');
      await rsHold(rsRows()[0]);check('a later hold offers Unpin from the current state',rsAction('pin').textContent==='Unpin');
      rsAction('pin').click();await runningWait(()=>!phoneFixture.runningHistory.runningEntry('p:FULLAA').pinned);
