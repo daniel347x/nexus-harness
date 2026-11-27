@@ -5645,7 +5645,7 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on that or a ☆, the open list on its rounds' version, membership, stars, opened round, staleness, the outline settling, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on their own window, epoch, outline, star revision, geometry and hidden key, the open list on its rounds' version, membership, stars, opened round, staleness, the outline settling, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
     // ]
     function latestBadge() {
       const keys=state.passKeys || (state.passKeys={});
@@ -5680,7 +5680,10 @@
         if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:state.rounds,'Rounds');
       }
       // The yellow notes badge: the conversation's noted entries by place, over the same window and outline as the rounds.
-      if(ledgerRan || starsMoved) {
+      // Recounted only when its own inputs move: the window, the outline, the epoch, a ☆, the viewport's geometry or hidden.
+      const notesKey=[state.roundItems,state.outlines?.get(roundsKey())?.view,state.epoch,state.starsRev,...geo,hidden];
+      if(!samePass(notesKey,keys.notes)) {
+        keys.notes=notesKey;
         const notes=$('history-notes-badge');
         if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
           {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
