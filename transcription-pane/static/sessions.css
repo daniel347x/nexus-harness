@@ -999,24 +999,19 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 .event-model { font-size:var(--fs-tiny); font-weight:650; letter-spacing:.03em; color:var(--text-dim); opacity:var(--model-dim); white-space:nowrap; margin-left:-3px; }
 .event-model:empty { display:none; }
 .event-meta { font-size:var(--meta-fs); color:var(--meta-color); margin-left:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
-/* hover copy: the message's own Markdown (beside the date), and each rendered code block */
-.event-copy { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
-.event-copy[hidden] { display:none; }
-.event-copy:not([hidden]) + .event-meta { margin-left:0; }
-.history-event:hover > .event-label > .event-copy,.event-copy:focus-visible,.event-copy.copied { opacity:1; }
-.event-copy:hover,.code-copy:hover { color:var(--text); background:var(--surface-3); }
-.event-copy.copied,.code-copy.copied { color:var(--side-live); }
+/* each rendered code block's copy button */
+.code-copy:hover { color:var(--text); background:var(--surface-3); }
+.code-copy.copied { color:var(--side-live); }
 /* 🔊 Read aloud, just before the copy button (read-aloud.js opens its player); shown on hover like the copy. */
 .event-speak { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
 .event-speak[hidden] { display:none; }
-.event-speak:not([hidden]) + .event-copy { margin-left:0; }
-.history-event:hover > .event-label > .event-speak,.event-speak:focus-visible { opacity:1; }
+.history-event:hover > .event-label > .opc-rail > .event-speak,.event-speak:focus-visible { opacity:1; }
 .event-speak:hover,.thinking-speak:hover { background:var(--surface-3); }
 /* ↩ reply to this turn (reply.js): on hover, a lit one (a reply waiting) always, just before 🔊. */
 .event-reply { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
 .event-reply[hidden] { display:none; }
 .event-reply:not([hidden]) + .event-speak { margin-left:0; }
-.history-event:hover > .event-label > .event-reply,.event-reply:focus-visible,.event-reply[data-waiting=true] { opacity:1; }
+.history-event:hover > .event-label > .opc-rail > .event-reply,.event-reply:focus-visible,.event-reply[data-waiting=true] { opacity:1; }
 .event-reply:hover { background:var(--surface-3); }
 .event-reply[data-waiting=true] { color:#e8bd58; }
 /* ☆ item stars (item-stars.js): after the date on each message and beside (never inside) each tool bar, so they stand
@@ -1025,21 +1020,20 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 :is(.event-star,.tool-star)[hidden] { display:none; }
 :is(.event-star,.tool-star):hover { color:var(--text); background:var(--surface-3); }
 :is(.event-star,.tool-star).opc-starred,:is(.event-star,.tool-star).opc-starred:hover { color:#e8bd58; }
-:is(.event-star,.tool-star):is(.opc-starred,:focus-visible),.history-event:hover > .event-label > .event-star,.tool-line:hover > .tool-star { opacity:1; }
+:is(.event-star,.tool-star):is(.opc-starred,:focus-visible),.history-event:hover > .event-label > .opc-rail > .event-star,.tool-line:hover > .opc-rail > .tool-star { opacity:1; }
 /* ⋯ an entry's actions (item-stars.js itemMenu: the ★ list's own menu), just after its ☆ at the label's or tool line's
    right end, 24 px, transparent until hover as the ☆ is (one column down the conversation), and while its menu is open. */
 :is(.event-more,.tool-more) { flex:none; min-width:24px; margin:0; padding:1px 3px; background:none; border:0; border-radius:3px; cursor:pointer; user-select:none; font:inherit; font-size:calc(var(--copy-fs) + 3px); line-height:1; color:var(--copy-color); opacity:0; }
 :is(.event-more,.tool-more)[hidden] { display:none; }
 :is(.event-more,.tool-more):hover { color:var(--text); background:var(--surface-3); }
-:is(.event-more,.tool-more):is(:focus-visible,[aria-expanded=true]),.history-event:hover > .event-label > .event-more,.tool-line:hover > .tool-more { opacity:1; }
-.event-more { margin-left:-6px; }  /* the label's 8 px gap less 6: the tool line's 2 px, so both ☆ stay in one column */
+:is(.event-more,.tool-more):is(:focus-visible,[aria-expanded=true]),.history-event:hover > .event-label > .opc-rail > .event-more,.tool-line:hover > .opc-rail > .tool-more { opacity:1; }
 .tool-line { display:flex; align-items:flex-start; gap:2px; }
 .tool-line > .tool-bar { flex:1 1 auto; min-width:0; }
 .tool-star,.tool-more { margin-top:6px; }
 /* ↩ reply to this tool call (reply.js): on its bar's line before the 📝 and ☆, on hover as the ☆ is, a lit one (a reply waiting) always. */
 .tool-reply { flex:none; margin-top:6px; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
 .tool-reply[hidden] { display:none; }
-.tool-line:hover > .tool-reply,.tool-reply:focus-visible,.tool-reply[data-waiting=true] { opacity:1; }
+.tool-line:hover > .opc-rail > .tool-reply,.tool-reply:focus-visible,.tool-reply[data-waiting=true] { opacity:1; }
 .tool-reply:hover { background:var(--surface-3); }
 .tool-reply[data-waiting=true] { color:#e8bd58; }
 /* 📝 add a note (item-stars.js noteButton): just before the ★ of a starred message or call with no note yet, so the ★
@@ -1048,13 +1042,13 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 .opc-item-note-add[hidden] { display:none; }
 .opc-item-note-add:hover,.opc-item-note-add:focus-visible { opacity:1; background:var(--surface-3); outline:none; }
 .tool-note-add { margin-top:6px; }
-.tools-only .event-note-add { display:none; }
+.tools-only .opc-rail > .event-note-add { visibility:hidden; }
 /* ● a Manager's finished reply's round read state (sessions.js paintRead), just before 📝/☆ so the ★ column never moves:
    red while unread (always shown), ○ while read (on hover, as the ☆). [hidden] must keep hiding it. */
 .event-read { flex:none; margin:0; padding:1px 3px; background:none; border:0; border-radius:3px; cursor:pointer; user-select:none; font:inherit; font-size:var(--copy-fs); line-height:1; color:var(--copy-color); opacity:0; }
 .event-read[hidden] { display:none; }
 .event-read[data-read=false] { color:var(--final-accent); opacity:1; }
-.event-read:hover,.event-read:focus-visible,.history-event:hover > .event-label > .event-read { opacity:1; }
+.event-read:hover,.event-read:focus-visible,.history-event:hover > .event-label > .opc-rail > .event-read { opacity:1; }
 .event-read:hover { background:var(--surface-3); }
 /* A reply's bottom controls (sessions.js placeReadEnd): the ↩ (paintReply) just left of the ● (paintRead), larger than the
    text so they are easy to see and hit. One room, an empty inline box as wide as the two targets, ends the reply's last line
@@ -1120,7 +1114,7 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 .history-event.turn-user { background:var(--you-bg); border-left:4px solid var(--you-accent); box-shadow:inset 0 0 0 1px var(--you-border); border-radius:0 6px 6px 0; margin-top:14px; }
 .turn-user .event-role { color:var(--you-label); }
 /* 2 · final answers: red */
-.history-event.turn-final { background:var(--message-bg,var(--final-bg)); border-left:4px solid var(--message-accent,var(--final-accent)); box-shadow:inset 0 0 0 1px var(--message-border,var(--final-border)); border-radius:0 6px 6px 0; }
+.history-event.turn-final { background:var(--message-bg,var(--final-bg)); border-left:4px solid var(--message-accent,var(--final-accent)); box-shadow:inset 0 0 0 1px var(--message-border,var(--final-border)); border-radius:0 6px 6px 0; padding-left:9px; }
 .turn-final .event-role,.turn-final .event-model { color:var(--final-label); }
 /* 3 · prose inside a working round: orange bar on a dim red ground, findable while scrolling */
 .history-event.turn-mid { background:var(--message-bg,var(--mid-bg)); border-left-color:var(--message-accent,var(--mid-accent)); }

@@ -4,6 +4,9 @@
 (function (root) {
   'use strict';
   const RAIL_SLOTS = Object.freeze(['reply','speak','read','note','star','more']);
+  function emptySlots(){return Object.freeze(Object.fromEntries(RAIL_SLOTS.map(name=>{const slot=element('span',undefined,'opc-rail-slot opc-rail-empty');slot.setAttribute('aria-hidden','true');return [name,slot];})));}
+  function railOf(controls,empty){const rail=element('span',undefined,'opc-rail');RAIL_SLOTS.forEach((name,i)=>{const control=controls[i];if(control)control.classList.add('opc-rail-slot');rail.append(control || empty[name]);});return rail;}
+  function setSlot(rail,empty,name,control){const have=rail?.children[RAIL_SLOTS.indexOf(name)],want=control || empty?.[name];if(have && want && have!==want)have.replaceWith(want);}
   const projectEvent = (...a) => globalThis.opcConversationRow.projectEvent(...a);
   const CALL_STATUS = Object.freeze({'not-final-fragment':'streaming (not-final fragment)',streaming:'streaming',stored:'stored',error:'error','pending-or-missing':'pending-or-missing',ambiguous:'ambiguous'});
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
@@ -136,7 +139,7 @@
     //   id=opc-pane@messageCopyButtons,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Hover copy buttons: one beside each chat block's date copying that message's own Markdown source only, and one on each rendered code block copying its text; the 🔊 Read aloud button sits just before the message's copy button.,
+    //   comment=Copy buttons on each rendered code block, copying its text; a message's own Markdown source is Copy text in its ⋯, and the head has no ⧉.,
     // ]
     function codeCopies(prose) {
       for(const pre of prose.querySelectorAll?.('pre') || []) {
@@ -164,6 +167,7 @@
         text(each,entry.read?'○':'●');each.dataset.read=String(entry.read);each.setAttribute('aria-pressed',String(entry.read));
         if(each.title!==title){each.title=title;each.setAttribute('aria-label',title);}
       }
+      setSlot(row.railNode,row.empty,'read',on && row.star?dot:null);
       row.readOn=on;
       // The room moves only when this circle's own state changed (or a re-render replaced it), never on every recount.
       if(before!==on || !row.readRoom?.isConnected)placeReadEnd(row);
@@ -201,7 +205,7 @@
       // The block's copy button copies the message alone, as its own Markdown source:
       // never thinking, tool input or output (those live in their own blocks/inspector).
       row.copySource=f.display.copy?event.text:null;
-      row.copy.hidden=row.copySource===null;
+      if(row.direct)row.direct.hidden=row.copySource===null;
       // Read aloud the same message the copy button copies, once it is final.
       row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
       // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
@@ -273,7 +277,7 @@
               made.reply.hidden=true;pressable(made.reply,replyToCall);}
             // ⋯ this call's actions (item-stars.js itemMenu: the ★ list's own menu), after its ☆ at the line's right end, on hover as the ☆.
             made.more=itemActions?.itemMenu?.(()=>made.star,noteHint,{className:'tool-more',reply:made.reply?replyToCall:null}) || null;
-            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.reply?[made.reply]:[]),...(made.addNote?[made.addNote]:[]),starNode,...(made.more?[made.more]:[]));}
+            made.empty=emptySlots();made.rail=railOf([made.reply,null,null,made.addNote,starNode,made.more],made.empty);made.line=element('div',undefined,'tool-line');made.line.append(button,made.rail);}
           // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
           made.note=itemActions?.noteLine?.(()=>made.star,noteHint,'tool-note') || null;
         }
@@ -327,9 +331,8 @@
         record,get speakEvent(){return record.rendered;},get event(){return row.record.event;}};
       for(const key of ['key','seq','time','signature','deferred','size','identity'])
         Object.defineProperty(row,key,{get:()=>record[key]});
+      if(host.geometry?.touch)row.node.classList.add('opc-touch');
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
-      row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
-      pressable(row.copy,()=>{if(row.copySource!==null)host.clipboard.copy(row.copy,row.copySource);});
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
       row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>host.reader.speak(row,'text',row.copySource));
       host.reader.speakWarn(row.speak);
@@ -337,7 +340,7 @@
       row.reply=replyView()?element('span','↩','event-reply'):null;
       if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');
         row.reply.hidden=true;pressable(row.reply,()=>replyOpener(row));}
-      row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
+      row.label.append(row.role,row.model,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
       // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
       const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant',text:row.copySource || '',time:row.speakEvent?.time ?? null});
@@ -360,11 +363,15 @@
       if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
       // ⋯ this message's actions (item-stars.js itemMenu: the ★ list's own menu), after the ☆ at the label's upper right, on
       // hover as the ☆; its ↩ Reply is the label's own (replyOpener).
-      row.more=row.star && itemActions?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>replyOpener(row):null,copyText:()=>row.copySource ?? null}) || null;
-      if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star,...(row.more?[row.more]:[]));
+      row.more=!host.clipboard?.direct && row.star && itemActions?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>replyOpener(row):null,copyText:()=>row.copySource ?? null}) || null;
+      row.direct=null;
+      if(host.clipboard?.direct){row.direct=element('button','⧉','opc-direct-copy');row.direct.type='button';row.direct.title='Copy this message (Markdown source; no thinking or tools)';row.direct.setAttribute('aria-label','Copy message');
+        row.direct.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();if(row.copySource!==null)host.clipboard.copy(row.direct,row.copySource);});}
+      if(row.read)row.read.classList.add('opc-rail-slot');
+      row.empty=emptySlots();row.railNode=railOf([row.reply,row.speak,null,row.addNote,row.star,row.direct || row.more],row.empty);row.label.append(row.railNode);
       // The message's note, under its label (thinking blocks go in before the prose, so after it).
       row.note=itemActions?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;
-      row.rail={get reply(){return row.reply;},get speak(){return row.speak;},get read(){return row.read;},get note(){return row.addNote;},get star(){return row.star;},get more(){return row.more;}};
+      row.rail={get reply(){return row.reply;},get speak(){return row.speak;},get read(){return row.read;},get note(){return row.addNote;},get star(){return row.star;},get more(){return row.direct || row.more;}};
       row.node.append(row.label,...(row.note?[row.note]:[]),row.prose);paintRow(row,record.rendered,epoch);
       row.factsSignature=record.signature;row.presenter=Object.freeze({paintReadSlot:()=>paintReadSlot(row)});
       views.set(record.key,new WeakRef(row));return row;
