@@ -494,7 +494,7 @@
   //   id=opc-pane@listSummary,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Each counted entry's place is remembered in content coordinates (its rectangle less the list's own top plus its scroll), and read afresh only when the list's children, its width or a note fold or a saved note moved; otherwise only the entries the last pass inserted or rewrote are read, and their height change moves every entry below them, so a list scroll or one changed mark reads no other entry. The pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
+  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Each counted entry's place is remembered in content coordinates (its rectangle less the list's own top plus its scroll), and read afresh only when the list's children, its width or a note fold or a saved note moved; otherwise only the entries the last pass inserted or rewrote are read, and their height change moves every entry below them as each sat before the pass, so a list scroll or one changed mark reads no other entry. The pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
   // ]
   function listSummary(list, rounds) {
     const s = rounds || none, v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
@@ -509,17 +509,22 @@
         list._roundSpans = spans; list._roundSpansWidth = width; list._roundSpansLength = children; list._roundSpansStale = false; list._roundsRewritten = [];
         for (const li of list.children) if (counted(li)) spans.set(li, place(li));
       } else {
-        // Only the entries the last pass inserted or rewrote are read: a height change moves every entry below them.
+        // Only the entries the last pass inserted or rewrote are read. Each height change moves the entries that sat
+        // below that entry before the pass, judged by their places as stored, never by a place already moved here.
         spans = list._roundSpans;
+        const moves = [], measured = [];
         for (const {li, before} of list._roundsRewritten || []) {
           if (!li.isConnected) continue;
           const now = place(li);
-          if (before) {
-            const d = (now.bottom - now.top) - (before.bottom - before.top);
-            if (d) for (const span of spans.values()) if (span.top >= before.bottom) { span.top += d; span.bottom += d; }
-          }
-          if (counted(li)) spans.set(li, now); else spans.delete(li);
+          if (before) { const d = (now.bottom - now.top) - (before.bottom - before.top); if (d) moves.push([before.bottom, d]); }
+          measured.push([li, now]);
         }
+        if (moves.length) for (const span of spans.values()) {
+          let d = 0;
+          for (const [at, by] of moves) if (span.top >= at) d += by;
+          if (d) { span.top += d; span.bottom += d; }
+        }
+        for (const [li, now] of measured) if (counted(li)) spans.set(li, now); else spans.delete(li);
         list._roundsRewritten = [];
       }
     }
