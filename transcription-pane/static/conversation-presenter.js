@@ -150,6 +150,8 @@
         pre.replaceWith(wrap);wrap.append(pre,button);
       }
     }
+    // Row Read Aloud reads the CURRENT exact row source (host.reader.rowSource; Q2), never held DOM; no source, no speech.
+    async function speakCurrent(row){let text=null;try{text=await host.reader.rowSource(row);}catch(_){text=null;}if(typeof text==='string' && !disposed.has(row))host.reader.speak(row,'text',text);}
     function paintReadSlot(row) {
       if(!row || disposed.has(row))return;
       const entry=rounds.readOf(row);
@@ -176,13 +178,16 @@
       if(disposed.has(row))return;
       const ctx=host.context();
       warnThinking(event);
-      const f=projectEvent(event,ctx.descriptor);
+      // Q2, the one held-row rule: `event` is the PAINTED payload (record.rendered); `cur` is the CURRENT model event.
+      // Head, rail states, note line, tool bars and facts follow `cur`; body visibility and prose/thinking DOM follow `event`.
+      const cur=row.record?.event ?? event,curEpoch=row.record?.deferred?.epoch ?? epoch;
+      const f=projectEvent(event,ctx.descriptor),cf=cur===event?f:projectEvent(cur,ctx.descriptor);
       const node=row.node,oc=ctx.backend==='opencode',hist=ctx.archived;
       // A readable time where the UUID used to be; the UUID stays on hover only.
-      const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
+      const when=fullTime(cur.time),odd=cur.status && !['stored','metadata'].includes(cur.status)?cur.status:'';
       text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
-      row.meta.title=(when?'Recorded '+new Date(event.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(event.uuid || event.recordRef);
-      row.turnModel=turnModel(event,oc);if(row.model)row.model.title=row.turnModel?.title || ''; // shown by classify on Claude blocks
+      row.meta.title=(when?'Recorded '+new Date(cur.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(cur.uuid || cur.recordRef);
+      row.turnModel=turnModel(cur,oc);if(row.model)row.model.title=row.turnModel?.title || ''; // shown by classify on Claude blocks
       const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
       if(result) {
         // Native result.result repeats the final answer. Keep its raw receipt in
@@ -206,11 +211,12 @@
       // never thinking, tool input or output (those live in their own blocks/inspector).
       row.copySource=f.display.copy?event.text:null;
       if(row.direct)row.direct.hidden=row.copySource===null;
-      // Read aloud the same message the copy button copies, once it is final.
-      row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
+      // Read aloud the current message once it is final (current facts; the click reads host.reader.rowSource).
+      const copyNow=cf.display.copy?cur.text:null;
+      row.speak.hidden=copyNow===null || cur.partial===true || !speakable(cur);
       // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
       // here because a row gains its star, and fresh refs, in place.
-      row.starData=!result && event.star?event.star:null;if(row.star)itemActions?.paint?.(row.star,row.starData);
+      row.starData=!result && cur.star?cur.star:null;if(row.star)itemActions?.paint?.(row.star,row.starData);
       if(row.more)itemActions?.paint?.(row.more,row.starData);
       if(row.note)itemActions?.paintNote?.(row.note);
       if(row.addNote)itemActions?.paintNote?.(row.addNote);
@@ -250,9 +256,9 @@
       }
       row.thinking=thinking;
       const calls=[];
-      for(const c of event.calls || []) {
+      for(const c of cur.calls || []) {
         if(!ref(c.callRef) || !Number.isSafeInteger(c.block))throw new Error('invalid call witness');
-        const key=JSON.stringify([ctx.sessionRef,ctx.scopeRef,epoch,event.recordRef,c.block,c.id,c.callRef]);
+        const key=JSON.stringify([ctx.sessionRef,ctx.scopeRef,curEpoch,cur.recordRef,c.block,c.id,c.callRef]);
         let call=row.calls.find(x=>x.id===c.id && x.block===c.block);
         if(!call){
           const button=element('button',undefined,'tool-bar');button.type='button';
@@ -302,7 +308,7 @@
           // The shared gradient stays; the top of the scale (100 KiB+, 200 KiB+) is lifted further here.
           const tier=known!=null&&known>=200*1024?'huge':known!=null&&known>=100*1024?'large':'';if((caption.dataset.tier||'')!==tier)caption.dataset.tier=tier;
         }
-        host.tools.bind(call,{key,callRef:c.callRef,block:c.block,id:c.id,epoch,recordRef:event.recordRef,
+        host.tools.bind(call,{key,callRef:c.callRef,block:c.block,id:c.id,epoch:curEpoch,recordRef:cur.recordRef,
           name:c.name,status:c.status,messageId:c.messageId,partIndex:c.partIndex,childSessionId:c.childSessionId,childKey:c.childKey});
         calls.push(call);
       }
@@ -316,12 +322,13 @@
       }
       // An OpenCode shell MESSAGE is tool-styled (and kept by Tools only) but has no call to inspect.
       row.calls=calls;node.classList.toggle('has-tools',!!calls.length || (oc && event.kind==='shell'));node.classList.toggle('oc-shell',oc && event.kind==='shell');
-      const orphans=listField(event.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
+      const orphans=listField(cur.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
       if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
       else if(row.orphan){row.orphan.remove();row.orphan=null;}
       // Facts for the turn classifier and the rounds, from the one projection (conversation-row.js); a record with nothing to read becomes a flag.
-      row.facts=f;row.factsSignature=row.signature;
-      if(row.facts.empty)flag(row,event,ctx);else if(row.flag){row.flag.remove();row.flag=null;}
+      row.facts=cf;row.factsSignature=row.signature;
+      // the flag is body visibility: painted facts, so held words never vanish before release (CV-236 F3)
+      if(f.empty)flag(row,event,ctx);else if(row.flag){row.flag.remove();row.flag=null;}
     }
     function mountRow(record,epoch) {
       const live=views.get(record.key)?.deref();
@@ -334,7 +341,7 @@
       if(host.geometry?.touch)row.node.classList.add('opc-touch');
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
-      row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>host.reader.speak(row,'text',row.copySource));
+      row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>void speakCurrent(row));
       host.reader.speakWarn(row.speak);
       // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
       row.reply=replyView()?element('span','↩','event-reply'):null;
@@ -363,7 +370,7 @@
       if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
       // ⋯ this message's actions (item-stars.js itemMenu: the ★ list's own menu), after the ☆ at the label's upper right, on
       // hover as the ☆; its ↩ Reply is the label's own (replyOpener).
-      row.more=!host.clipboard?.direct && row.star && itemActions?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>replyOpener(row):null,copyText:()=>row.copySource ?? null}) || null;
+      row.more=!host.clipboard?.direct && row.star && itemActions?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>replyOpener(row):null,copyText:()=>host.reader.rowSource(row)}) || null;
       row.direct=null;
       if(host.clipboard?.direct){row.direct=element('button','⧉','opc-direct-copy');row.direct.type='button';row.direct.title='Copy this message (Markdown source; no thinking or tools)';row.direct.setAttribute('aria-label','Copy message');
         row.direct.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();if(row.copySource!==null)host.clipboard.copy(row.direct,row.copySource);});}
@@ -378,8 +385,9 @@
     }
     function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const [key,entry] of views){const row=entry.deref();if(!row || disposed.has(row) || !row.node.isConnected){views.delete(key);continue;}paintReply(row);for(const call of row.calls || [])paintCallReply(call);}});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
     function upsertRow(row,record) {
-      if(disposed.has(row) || !record || row.factsSignature===record.signature)return false;
-      row.record=record;
+      if(disposed.has(row) || !record)return false;
+      row.record=record;   // always the model's record for this key (defensive: a re-keyed row may bring another object)
+      if(row.factsSignature===record.signature)return false;
       row.facts=projectEvent(record.event,host.context().descriptor);
       row.factsSignature=record.signature;
       return true;

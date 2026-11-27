@@ -5819,12 +5819,12 @@
     //   id=opc-pane@historyRoundWhole,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text: the row on the page when resident, else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
+    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text: the resident row's current words (row.event, never its held DOM) when resident, else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
     // ]
     function roundWhole(target) {
       const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item;
       if(!state.session || !stars?.readWhole || !host || !item)return;
-      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.speakEvent?.text;
+      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.event?.text;
       stars.readWhole({host,text:typeof resident==='string'?resident:wholeText(item),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
         back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
     }
@@ -5837,6 +5837,12 @@
         data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
       if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
       return event.text;
+    }
+    // The CURRENT exact source of one mounted row (Q2): its current model event's text when it has one, else the existing
+    // position read (wholeText: one ordinary page from its seq, checked by uuid). Copy text, row Read Aloud and Read & next use it.
+    function rowSource(row) {
+      const event=row?.event;if(!event)return Promise.resolve(null);
+      return typeof event.text==='string'?Promise.resolve(event.text):wholeText({uuid:event.uuid,seq:row.seq,time:event.time});
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -5958,15 +5964,15 @@
     //   id=opc-pane@readAloudNext,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, the unread replies after it alone (seen-latest.js unreadBelow) for the spoken lead-in, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
+    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, the unread replies after it alone (seen-latest.js unreadBelow) for the spoken lead-in, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row's current source through rowSource, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
     // ]
     function readAloudNext(event) {
       const key=roundsKey(),uuid=event.uuid,openable=entry=>speakable({uuid:entry.info.reply?.uuid});
       // found's reply as its reading opens: the text whole (its row, else wholeText by position) and its own spec.next.
       const reading=async found=>{
         const reply=found.entry.info.reply,row=[...state.rows.values()].find(r=>rowUuid(r)===reply.uuid);
-        const resident=typeof row?.copySource==='string'?row.copySource:row?.speakEvent?.text;
-        const text=typeof resident==='string'?resident:await wholeText(reply);
+        // The current exact source (Q2): a resident row's current words, never its held DOM; else by position.
+        const text=(row?await rowSource(row):null) ?? await wholeText(reply);
         const next={kind:'assistant',uuid:reply.uuid,seq:reply.seq,time:reply.time,text};
         return {...readAloudSpec(next,'text',text),next:readAloudNext(next)};
       };
@@ -6034,7 +6040,8 @@
         clipboard:{copy:(button,text)=>copyText(button,text),direct:false},
         disclosure:{thinkingOpen:block=>block.streaming===true},
         reader:{speak:(row,part,text)=>readAloud(row.speakEvent,part,text),
-          speakWarn:button=>globalThis.opcReadAloud?.warnRewrite(button,readAloudThinking)},
+          speakWarn:button=>globalThis.opcReadAloud?.warnRewrite(button,readAloudThinking),
+          rowSource},
       };
     }
     // Device activation of one call bar, after the common builder set its identity: today's archived preview,
@@ -6335,14 +6342,14 @@
     //   id=opc-conversation@adoptFacts,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Patch-time fact adoption: before presentRun, re-projects the current model event of each staged row the patch did not paint (held by a selection) when its signature changed, so facts lead paint; touches only the patch's rows.,
+    //   comment=Patch-time fact adoption: before presentRun, adopts the current model record of each rebound row the patch did not paint (held by a selection) and, when its signature changed, repaints that row's head, rail states, note line and tool bars from current facts while its prose and thinking stay painted (the one held-row rule); attaches or samples nothing.,
     // ]
     function adoptFacts(patch) {
       const painted=new Set(patch.paint || []);
       for(const key of patch.rebound || []) {
         if(painted.has(key))continue;
         const row=views.get(key),record=model.lookupRow(key);
-        if(row && record)desktopPresenter().upsertRow(row,record);
+        if(row && record && desktopPresenter().upsertRow(row,record))desktopPresenter().paintRow(row,record.rendered,record.renderedEpoch);
       }
     }
     function presentRun({mode,epoch,head=[],tail=[],paint,rebound=[],remove,anchorAction,navIntent,phase}) {
