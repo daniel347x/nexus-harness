@@ -213,6 +213,8 @@
     reply.pills = [...pills.values()];
     return JSON.stringify(reply);
   }
+  // Each owner's newest version of one reply, oldest first: a page takes every stored version in before it writes, so a
+  // later version was written over the earlier ones.
   function ownerVersions(key) {
     let entries = [];
     try { entries = replyEdits().read({ key, includeResolved: true }); } catch (_) { return []; }
@@ -222,9 +224,11 @@
       const prev = byOwner.get(entry.record.owner);
       if (!prev || entry.record.at > prev.record.at || (entry.record.at === prev.record.at && entry.record.rev > prev.record.rev)) byOwner.set(entry.record.owner, entry);
     }
-    return [...byOwner.values()].map(entry => ({ owner: entry.record.owner, at: entry.record.at, raw: logicalOf(entry, entries) })).filter(item => item.raw);
+    return [...byOwner.values()].sort((a, b) => a.record.at - b.record.at || a.record.rev - b.record.rev)
+      .map(entry => ({ owner: entry.record.owner, at: entry.record.at, raw: logicalOf(entry, entries) })).filter(item => item.raw);
   }
-  // Every other owner's newest instruction and pills, through the existing merge, before this page writes.
+  // Every other owner's newest instruction and pills, through the existing merge, before this page writes. Oldest first, so a
+  // reload ends on the newest words (each later version took the earlier ones in); two pages that both changed a target keep both.
   function absorbOthers(key) {
     for (const item of ownerVersions(key)) {
       if (item.owner === replyOwner()) continue;
@@ -249,7 +253,8 @@
   // all: the reply is finished here (every pill sent, emptied, or deleted). Then every stored version of it this page has taken in
   // goes too, by its exact bytes, whichever page wrote it: an earlier load of this page is another owner, and leaving its version let
   // the next sync bring the reply back, sent pills and all. A version written since this page last took that owner in stays, and comes
-  // in as new words. Without all (garbage collection) only this page's own records go, as before.
+  // in as new words; so does one whose words a later version only reverted (takenOwners). Without all (garbage collection) only this
+  // page's own records go, as before.
   function forget(key, all = false) {
     const seenRaw = seen.get(key) ?? null, taken = all ? takenOwners(key) : new Set();
     replies.delete(key); seen.delete(key);
@@ -263,11 +268,28 @@
     const legacyKey = config.prefix + key;
     try { if (seenRaw != null && store()?.getItem(legacyKey) === seenRaw) store().removeItem(legacyKey); } catch (_) { /* a stale entry goes at the next load */ }
   }
-  // The other owners whose newest version of this reply this page has taken in, exactly as it is stored now.
+  // The other owners whose newest version of this reply this page has taken in, exactly as it is stored now, and whose words the
+  // finished reply may take with it: the next version followed them with words of its own, or later versions still hold every one
+  // of them. A next version that only puts an earlier version's exact words back (what an older page's stale merge republished) is
+  // no successor: that owner's words stay stored, never deleted by the reply's key, and come in again on the next sync.
   function takenOwners(key) {
-    const taken = new Set();
-    for (const item of ownerVersions(key)) if (item.owner !== replyOwner() && ownerSeen.get(item.owner + '\u0000' + key) === item.raw) taken.add(item.owner);
+    const taken = new Set(), versions = ownerVersions(key);
+    const parsed = versions.map(item => { try { return JSON.parse(item.raw); } catch (_) { return null; } });
+    versions.forEach((item, i) => {
+      if (item.owner !== replyOwner() && ownerSeen.get(item.owner + '\u0000' + key) === item.raw && followed(parsed, i)) taken.add(item.owner);
+    });
     return taken;
+  }
+  // Every word a version holds: each target's text and the original or parked words kept beside it.
+  const textsOf = v => !v ? [] : [v.instruction, v.holding, ...(v.pills || [])].flatMap(t => t ? [t.text, t.alt?.text] : [])
+    .filter(t => typeof t === 'string' && t.trim()).map(t => t.trim());
+  function followed(versions, i) {
+    const mine = versions[i], next = versions[i + 1];
+    if (!mine || !next) return true;  // the newest version, the one this page holds
+    const later = wordsOf(next);
+    if (later === wordsOf(mine) || !versions.slice(0, i).some(v => v && wordsOf(v) === later)) return true;
+    const held = versions.slice(i + 1).flatMap(textsOf).join('\n');
+    return textsOf(mine).every(t => held.includes(t));
   }
   function removeExact(witness) {
     try {
@@ -359,7 +381,7 @@
   //   id=opc-pane@replyReconcile,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=How tabs share the reply store: each owner's newest version of one turn (raw) into this page, from a storage event or the look before every write (sync, save). A version already taken in from its owner (ownerSeen) is not re-merged over this page's newer words; merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow. A version that changed no words does not make the copy fresh, while an open view stays as fresh as its own durable claim, so an untouched reply still collects and a read one never does. This page republishes its own claim whenever it lags what the page holds (converged tabs write no key, so no bounce) but never republishes a copy past its age: collection has judged those words and a straggler event must not resurrect them, while his own edits always save. A Send in the same tap stops when an owner that held its pills has no claim left (vanished), so a pill sent elsewhere is not sent again; a page's own claim it has not taken in reaches it in sync too. Words this page holds stay, go back into the store and are said; while a reply is open no path empties the box without a word. A damaged record becomes a reply holding its raw text (mended).,
+  //   comment=How tabs share the reply store: each owner's newest version of one turn (raw) into this page, oldest owner first so a reload ends on the newest words, from a storage event or the look before every write (sync, save). A version already taken in from its owner (ownerSeen) is not re-merged over this page's newer words; merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow. A version that changed no words does not make the copy fresh, while an open view stays as fresh as its own durable claim, so an untouched reply still collects and a read one never does. This page republishes its own claim whenever it lags what the page holds (converged tabs write no key, so no bounce) but never republishes a copy past its age: collection has judged those words and a straggler event must not resurrect them, while his own edits always save. A Send in the same tap stops when an owner that held its pills has no claim left (vanished), so a pill sent elsewhere is not sent again; a page's own claim it has not taken in reaches it in sync too. Words this page holds stay, go back into the store and are said; while a reply is open no path empties the box without a word. A damaged record becomes a reply holding its raw text (mended).,
   // ]
   function reconcile(key, raw) {
     const r = view?.reply.key === key ? view.reply : replies.get(key), before = seen.get(key) ?? null, good = read(raw, key);
@@ -1495,7 +1517,7 @@
   //   id=opc-pane@replyDiscard,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deletes one reply for good: its ↩ pill's ✕, its hold menu's Delete reply, or Delete in the open Reply view; one tap, no question. Its words go first to the draft strip's one Restore deleted draft slot (verified: a slot that does not stick deletes nothing), then its Refines and writer stop, the view closes, and every stored version this page has taken in goes by its exact bytes, whichever page wrote it, so no sync or reload brings it back (forget all). A late ending of its work writes nothing (discarded). restore, the slot's way back, puts it back as it was, merged with anything since started on that turn.,
+  //   comment=Deletes one reply for good: its ↩ pill's ✕, its hold menu's Delete reply, or Delete in the open Reply view; one tap, no question. Its words go first to the draft strip's one Restore deleted draft slot (verified: a slot that does not stick deletes nothing), then its Refines and writer stop, the view closes, and every stored version this page has taken in goes by its exact bytes, whichever page wrote it, so no sync or reload brings it back (forget all); a version whose words a later version only reverted, and nothing else holds, stays stored and comes back (takenOwners). A late ending of its work writes nothing (discarded). restore, the slot's way back, puts it back as it was, merged with anything since started on that turn.,
   // ]
   function discard(key) {
     load(); sync();  // every owner's newest version taken in first: the delete covers exactly what is shown
