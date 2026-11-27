@@ -770,6 +770,207 @@
        record(name33,arms33.length===2&&arms33.every(arm=>arm.passed),{arms:arms33});
      }
 
+      // T26i: WO-1(b), the adjudicator's late read marks and the finder's six growing replies.
+      {
+        const name='P3.35 several entries changing height in one non-structural pass keep every remembered place and the list head exact',
+          H=ConversationHarness,assets=new Map(),arms=[];
+        async function p335Asset(name){
+          name=name.replace(/^\//,'');
+          const root=['tool-record-text.js','tool-preview-core.js'].includes(name)?
+            new URL('../../chrome-extension/codenomad-session-watcher/',base):base;
+          if(!assets.has(name))assets.set(name,fetch(new URL(name,root)).then(async response=>{
+            if(!response.ok)throw Error('P3.35 asset did not load: '+name);
+            return response.text();
+          }));
+          return assets.get(name);
+        }
+        async function p335Load(frame,page,reader,storage,errors,observe){
+          const markup=new DOMParser().parseFromString(await p335Asset(page),'text/html'),
+            scripts=[...markup.querySelectorAll('script')].map(node=>({src:node.getAttribute('src'),text:node.textContent}));
+          markup.querySelectorAll('script').forEach(node=>node.remove());
+          for(const link of markup.querySelectorAll('link')){
+            if(link.rel==='stylesheet'){
+              const style=markup.createElement('style');style.textContent=await p335Asset(link.getAttribute('href'));link.replaceWith(style);
+            }else link.remove();
+          }
+          const root=markup.createElement('base');root.href=base.href;markup.head.prepend(root);
+          const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+          frame.srcdoc='<!doctype html>'+markup.documentElement.outerHTML;await loaded;
+          const win=frame.contentWindow,doc=win.document,intervals=[],summaries=[];
+          const clock={Date:win.Date,performance:win.performance,now:()=>win.Date.now(),
+            setTimeout:win.setTimeout.bind(win),clearTimeout:win.clearTimeout.bind(win),
+            setInterval(callback,delay,...args){const id=win.setInterval(callback,delay,...args);intervals.push(id);return id;},
+            clearInterval:win.clearInterval.bind(win),requestAnimationFrame:win.requestAnimationFrame.bind(win),
+            cancelAnimationFrame:win.cancelAnimationFrame.bind(win)};
+          win.addEventListener('error',event=>errors.push(event.message||'P3.35 resource error'));
+          win.addEventListener('unhandledrejection',event=>errors.push(String(event.reason?.stack||event.reason)));
+          Object.defineProperty(win,'localStorage',{configurable:true,value:storage});
+          Object.defineProperty(win,'sessionStorage',{configurable:true,value:H.makeStorage()});
+          Object.defineProperty(win.navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+          const transport=reader.actor(page,'p335-acceptance');
+          win.fetch=(...args)=>transport.fetch(...args);
+          const lazy=doc.getElementById('claude-sessions-frame');
+          if(lazy)Object.defineProperty(lazy,'src',{configurable:true,get:()=>'',set(){}});
+          let paint,ledger;
+          for(const source of scripts){
+            const script=doc.createElement('script');script.textContent=source.src?await p335Asset(source.src):source.text;
+            if(/(?:sessions|m)\.js$/.test(source.src||''))script.conversationDependencies={reader:transport,clock,observe};
+            doc.body.append(script);
+            if(/seen-latest\.js$/.test(source.src||'')){
+              const real=win.opcSeenLatest;
+              win.opcSeenLatest={...real,
+                create(...args){const tracker=real.create(...args);return {...tracker,
+                  rounds(...values){ledger=values;return tracker.rounds(...values);}};},
+                paintRounds(...args){paint=args;return real.paintRounds(...args);},
+                listSummary(list,...args){
+                  const changed=list?._roundsRewritten||[];
+                  if(changed.length)summaries.push({rewritten:changed.length,created:changed.filter(entry=>!entry.before).length,
+                    stale:!!list._roundSpansStale,widthChanged:list.clientWidth!==list._roundSpansWidth});
+                  return real.listSummary(list,...args);
+                }};
+            }
+          }
+          return {win,doc,summaries,get paint(){return paint;},get ledger(){return ledger;},
+            stop(){intervals.forEach(id=>win.clearInterval(id));}};
+        }
+        async function p335Fixture(cold){
+          const data=H.makeScaleFixture({source:'host-stored',rows:cold?240:140,
+            seed:cold?'adjudicator cold reads':'independent audit native input'}),
+            words='alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu'.split(' '),
+            library={entries:{},bodies:{}},errors=[];
+          for(const event of data.events)if(event.star){
+            const count=9+(event.seq*13)%47;
+            event.text=cold?Array.from({length:count},(_,i)=>words[(event.seq*3+i*7)%words.length]).join(' ')+'.':
+              (event.kind==='user'?'Question ':'Reply ')+event.seq+'.';
+            event.textBytes=H.bytes(event.text);
+            library.entries[event.star.key]={kind:'message',role:event.kind,session:data.sessionKey,
+              time:event.time,excerpt:event.text,starred:false,note:''};
+          }
+          const reader=H.makeReader({fixtures:[data],library,origin:location.origin}),probe=document.createElement('iframe');
+          probe.style.cssText='border:0;display:block;width:1400px;height:950px';probe.title='P3.35 actual docked Manager App';
+          document.body.append(probe);
+          let editor,view,api;
+          try{
+            editor=await p335Load(probe,'index.html',reader,H.makeStorage({pane_backend_v1:'claude',pane_rounds_pane_v1:'shown'}),errors);
+            view=await p335Load(editor.doc.getElementById('claude-sessions-frame'),'sessions.html',reader,H.makeStorage(),errors,value=>{api=value;});
+            await until(()=>api,'P3.35 actual presenter');
+            await api.browse(data.descriptor,null,null,{readOnly:true});
+            await until(()=>api.state.rows.size&&!api.state.loading,'P3.35 resident rows');
+            await view.win.opcItemStars.ready;await frames(3);
+            api.roundsHost();
+            await until(()=>api.state.roundsShown&&[...api.state.outlines.values()].some(outline=>outline.ready&&!outline.reading),'P3.35 docked outline');
+            api.controls();await frames();api.controls();
+            const list=view.doc.getElementById('history-rounds-list'),panel=view.doc.getElementById('history-rounds'),
+              host=view.doc.getElementById('rounds-pane'),focus=editor.doc.getElementById('transcript');
+            if(panel.hidden||panel.parentElement!==host||!view.paint||!list.children.length)
+              throw Error('P3.35 requires the actual visible docked list and its shipped painter');
+            return {data,reader,errors,editor,view,api,list,panel,host,focus,lib:view.win.opcSeenLatest,
+              posts:()=>reader.requests.filter(request=>request.method==='POST'),
+              close(){editor.stop();view.stop();probe.remove();}};
+          }catch(error){probe.remove();throw error;}
+          finally{editor?.stop();view?.stop();}
+        }
+        function p335Rectangle(list,rounds){
+          const view=list.getBoundingClientRect(),groups=new Map();
+          for(const entry of list.children){
+            if(!(entry.dataset.state==='first'||entry.dataset.state==='unread'||entry.dataset.unread))continue;
+            const rect=entry.getBoundingClientRect(),old=groups.get(entry.dataset.round);
+            groups.set(entry.dataset.round,old?{top:Math.min(old.top,rect.top),bottom:Math.max(old.bottom,rect.bottom)}:rect);
+          }
+          let above=0,here=0,below=0;
+          for(const rect of groups.values())if(rect.bottom<=view.top+1)above++;else if(rect.top>=view.bottom-1)below++;else here++;
+          return ([above&&'↑'+above,here&&'●'+here,below&&'↓'+below].filter(Boolean).join(' ')||
+            (rounds.total?rounds.total+' unread':'Nothing unread'))+(rounds.streaming?' ⋯':'');
+        }
+        function p335Audit(f,rounds){
+          const {list,lib}=f,view=list.getBoundingClientRect(),scroll=list.scrollTop,wrongSpans=[],
+            counted=[...list.children].filter(entry=>entry.dataset.state==='first'||entry.dataset.state==='unread'||entry.dataset.unread);
+          for(const [entry,span]of list._roundSpans||[]){
+            const rect=entry.getBoundingClientRect(),expected={top:rect.top-view.top+scroll,bottom:rect.bottom-view.top+scroll};
+            if(Math.abs(span.top-expected.top)>1||Math.abs(span.bottom-expected.bottom)>1)
+              wrongSpans.push({key:entry.dataset.key,expected,remembered:{...span}});
+          }
+          const complete=list._roundSpans?.size===counted.length&&counted.every(entry=>list._roundSpans.has(entry)),
+            maximum=list.scrollHeight-list.clientHeight,step=Math.max(40,Math.round(list.clientHeight/5)),positions=new Set([0,maximum]);
+          // Cover the whole list at regular intervals and the entry edges where a wrong span changes a count.
+          for(let y=0;y<maximum;y+=step)positions.add(y);
+          for(const entry of list.children)positions.add(Math.min(maximum,Math.max(0,entry.getBoundingClientRect().top-view.top+scroll+2)));
+          const differences=[],sampled=new Set();
+          for(const y of [...positions].sort((a,b)=>a-b)){
+            list.scrollTop=y;if(sampled.has(list.scrollTop))continue;sampled.add(list.scrollTop);
+            const got=lib.listSummary(list,rounds).text,want=p335Rectangle(list,rounds);
+            if(got!==want)differences.push({scrollTop:list.scrollTop,got,want});
+          }
+          return {passed:complete&&!wrongSpans.length&&!differences.length,complete,entries:list.children.length,
+            spans:list._roundSpans?.size,wrongSpans:wrongSpans.length,spanDifferences:wrongSpans,
+            worstError:wrongSpans.reduce((error,item)=>Math.max(error,Math.abs(item.remembered.top-item.expected.top),
+              Math.abs(item.remembered.bottom-item.expected.bottom)),0),
+            positions:sampled.size,step,maximum,headWrongAt:differences.length,differences,
+            width:list.clientWidth,height:list.clientHeight};
+        }
+        for(const cold of [true,false]){
+          let f;
+          const arm=cold?'Read marks after the first paint':'Several replies at once';
+          try{
+            f=await p335Fixture(cold);
+            const {list,lib,api,view}=f,reads=view.win.opcMarks.kind('round-reads');
+            if(!reads.available||!list.querySelector('.round-read'))throw Error('P3.35 starts with the real usable reads store');
+            let rounds=api.state.rounds,selected=[];
+            if(cold){
+              reads.available=false;api.state.readsRev=(api.state.readsRev||0)+1;api.controls();await frames();
+              if(list.querySelector('.round-read'))throw Error('P3.35 must draw without dots before the reads answer');
+              rounds=api.state.rounds;
+            }else{
+              const [,native,options]=view.ledger,tracker=lib.create(view.doc.getElementById('history-viewport'));
+              // The first resident reply straddles the window boundary; use six complete represented replies after it.
+              selected=native.filter(item=>item.kind==='assistant'&&item.text&&!item.isMeta&&!item.partial).slice(1,7);
+              if(selected.length!==6)throw Error('P3.35 requires six real one-line reply inputs');
+              rounds=tracker.rounds('p335 multiple changes',native,options);
+              lib.paintRounds(list,rounds,view.paint[2]);
+              f.rewrite=()=>{
+                const uuids=new Set(selected.map(item=>item.uuid)),
+                  next=native.map(item=>uuids.has(item.uuid)?{...item,text:('A reply with enough words to grow over six preview lines. ').repeat(8)}:item);
+                rounds=tracker.rounds('p335 multiple changes',next,options);
+                lib.paintRounds(list,rounds,view.paint[2]);lib.listSummary(list,rounds);
+              };
+            }
+            // A first structural draw measures afresh; do not carry a previous artificial availability change's spans.
+            list._roundSpansStale=true;lib.listSummary(list,rounds);
+            f.panel.dispatchEvent(new view.win.PointerEvent('pointerdown',{bubbles:true}));
+            const retained=[...list.children];
+            if(!cold){
+              const target=retained[Math.floor(retained.length*0.7)];
+              list.scrollTop+=target.getBoundingClientRect().top-list.getBoundingClientRect().top-18;await frames();
+            }
+            f.focus.focus({preventScroll:true});
+            const top=list.getBoundingClientRect().top,anchor=retained.find(entry=>entry.getBoundingClientRect().bottom>top),
+              heights=new Map(retained.map(entry=>[entry,entry.getBoundingClientRect().height])),
+              before={offset:anchor?.getBoundingClientRect().top-top,posts:f.posts().length,summaries:view.summaries.length,
+                width:list.clientWidth,spans:list._roundSpans},changed=retained.filter(entry=>selected.some(item=>item.uuid===entry.whole?.uuid));
+            if(!anchor||(!cold&&(changed.length!==6||changed.some(entry=>entry.getBoundingClientRect().bottom>top))))
+              throw Error('P3.35 requires a remembered reading place below all six replies');
+            if(cold){await reads.refresh();await frames();rounds=api.state.rounds;}
+            else{f.rewrite();await frames();}
+            const movement=anchor.getBoundingClientRect().top-list.getBoundingClientRect().top-before.offset,
+              heightChanged=retained.filter(entry=>Math.abs(entry.getBoundingClientRect().height-heights.get(entry))>=1).length,
+              retainedKept=retained.length===list.children.length&&retained.every((entry,i)=>list.children[i]===entry),
+              focusKept=f.editor.doc.activeElement===f.focus,passes=view.summaries.slice(before.summaries),
+              incremental=passes.some(pass=>pass.rewritten>1&&!pass.created&&!pass.stale&&!pass.widthChanged)&&list._roundSpans===before.spans,
+              dotsReturned=reads.available&&!!list.querySelector('.round-read'),
+              replyChanges=changed.map(entry=>({key:entry.dataset.key,before:heights.get(entry),after:entry.getBoundingClientRect().height})),
+              result=p335Audit(f,rounds),writes=f.posts().slice(before.posts),
+              heightsProved=cold?heightChanged>1:replyChanges.length===6&&replyChanges.every(reply=>reply.after>reply.before);
+            Object.assign(result,{arm,heightChanged,rewrittenReplies:selected.length,retainedKept,focusKept,movement,
+              heightsProved,replyChanges,incremental,passes,dotsReturned,markOrStarWrites:writes.length,errors:f.errors});
+            result.passed=result.passed&&heightsProved&&retainedKept&&focusKept&&Math.abs(movement)<=1&&incremental&&
+              dotsReturned&&list.clientWidth===before.width&&!writes.length&&!f.errors.length;
+            arms.push(result);
+          }catch(error){arms.push({arm,passed:false,failureKind:'fixture failure',reason:String(error.stack||error)});}
+          finally{f?.close();}
+        }
+        record(name,arms.length===2&&arms.every(arm=>arm.passed),{arms});
+      }
+
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
     check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}
