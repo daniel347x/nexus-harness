@@ -20,9 +20,10 @@ from urllib.parse import unquote, urlsplit
 
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
+FIXTURE_ALIASES = {'phone-running': 'phone-manager.html?running=1'}
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
-SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
+SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
           'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'tokens-view', 'running-gauges', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
@@ -42,7 +43,7 @@ MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
-NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
+NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
@@ -141,7 +142,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running selects the existing phone Manager fixture's focused Running path so unrelated account scenarios cannot hide its coverage. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -163,7 +164,7 @@ def main():
     results = []
     try:
         for suite in suites:
-            fixture = MEASUREMENT_SUITES.get(suite, BASELINE_SUITES.get(suite, suite + '.html'))
+            fixture = FIXTURE_ALIASES.get(suite, MEASUREMENT_SUITES.get(suite, BASELINE_SUITES.get(suite, suite + '.html')))
             with chrome_profile('chrome-pane-check-') as profile:
                 if suite in DEVICE_SUITES:
                     windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')

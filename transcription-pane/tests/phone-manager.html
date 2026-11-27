@@ -5,6 +5,8 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const RUNNING_ONLY=new URLSearchParams(location.search).has('running');
+  const report=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);document.body.dataset.testPassed=String(checks.every(x=>x.passed));};
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
@@ -291,6 +293,18 @@
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
     await mount();
+    if(RUNNING_ONLY) {
+      await api.selectManager(A.executionId);edit('Running keeps this exact draft 雪');
+      el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
+      await checkRunningView();
+      for(const view of ['programs','context','glimpse','chat']){
+        api.showView(view);await until(()=>!api.state.pollBusy);
+        check('Running leaves the original '+view+' switch, Manager and draft intact',api.state.view===view&&el('view-'+view).getAttribute('aria-pressed')==='true'&&
+          api.state.selected===A.executionId&&box.value==='Running keeps this exact draft 雪'&&el('running').hidden&&w.getComputedStyle(el('composer')).display!=='none');
+      }
+      check('the focused Running path kept every transport inert and had no page errors',phoneFixture.errors.length===0);
+      report();return;
+    }
     check('actual production script order; three row buttons: Refine… (its closed menu: Refine | Refine, then Send · After --- | After ---, then Send · Structure pass | Structure pass, then Send), ⋯ (Paste, What Refine sends, Re-check settings), Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/refine-view')&&html.indexOf('/refine-view')<html.indexOf('/m.js')&&
       html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/tool-reading')&&html.indexOf('/tool-reading')<html.indexOf('/m.js')&&
       html.indexOf('/vendor/highlight.min.js')>0&&html.indexOf('/vendor/highlight.min.js')<html.indexOf('/diff-view.js')&&html.indexOf('/diff-view.js')<html.indexOf('/m.js')&&
@@ -2100,7 +2114,6 @@
     ra.holdProvider=false;
     overlay.querySelector('.ra-close').click();await sleep(20);
     check('Read Aloud on the phone: ✕ closes the sheet and stops its audio',!d.querySelector('.ra-overlay')&&ra.audios.every(a=>a.paused));
-    await checkRunningView();
     check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url.startsWith('/api/tokens')||url==='https://openrouter.ai/api/v1/chat/completions'));
     // ---- iPad Mini (744×1133): the existing growing editor, unchanged — even with a keyboard-height visual viewport under
     // 500 px, because the rule is the LAYOUT viewport's smaller dimension, not the keyboard's height.
@@ -2118,7 +2131,6 @@
     check('the iPad pass kept its inert transports and no uncaught errors',phoneFixture.errors.length===0&&
       phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url.startsWith('/api/tokens')||url==='https://openrouter.ai/api/v1/chat/completions'));
   } catch(e) { checks.push({name:e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
-  document.body.dataset.testPassed=String(checks.every(x=>x.passed));
+  report();
 })();
 </script>
