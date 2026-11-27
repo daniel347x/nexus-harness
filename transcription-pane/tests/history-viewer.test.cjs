@@ -9,6 +9,7 @@ const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation
 const conversationSource=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');})();
 const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
@@ -97,7 +98,8 @@ function fixture(hist, extra={}) {
       else return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+route}),{status:503});
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
   Object.assign(ctx,extra);
-  vm.runInNewContext(__u13Reader+'\n'+conversationSource+'\n'+shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(__u13Reader+'\n'+conversationSource+'\n'+shared+'\n'+core+'\n'+reading+'\n'+presenterSource+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  ctx.document=doc;
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,el,requests,messages,flush,advance:(ms=3001)=>time+=ms,live:(from=0)=>requests.slice(from).filter(u=>LIVE.test(u))};
