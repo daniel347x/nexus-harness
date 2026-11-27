@@ -950,3 +950,96 @@ test('two windows: the second Cancel does not say not kept locally after the oth
   assert.equal(falseNotice(pageB).length, 0, 'the second Cancel showed a false notice: ' + falseNotice(pageB).join(' | '));
   assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
 });
+
+// U06-A7 (bake-off reconnaissance [ap:607QV9]): Cancel stays enabled while a typed Save reads Saving…. It closes at once but
+// leaves those typed words to that Save: its acknowledgement settles them, and a failure leaves them for the next open's
+// Unsaved text banner, exactly as Escape does. Desktop panel and phone sheet share this one handler.
+async function cancelDuringSave({ sheet, finish, received = false }) {
+  const page = editorPage();
+  page.ctx.addEventListener = () => {}; page.ctx.removeEventListener = () => {};  // the phone text entry's resize listener
+  page.ctx.opcNoteEditor.configure({ sheet });
+  const key = 'item:cancel-during-save', posts = [];
+  let resolve, reject, afterSave = 0;
+  const save = (text, capture) => { posts.push(JSON.parse(JSON.stringify(capture))); return new Promise((yes, no) => { resolve = yes; reject = no; }); };
+  const options = { title: 'Note', text: 'Saved base B', key, save, afterSave: () => { afterSave++; } };
+  assert.equal(page.ctx.opcNoteEditor.open(options), true);
+  const box = page.document.querySelector('textarea');
+  box.value = 'Typed words R'; box.fire('input');
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  const cancel = page.document.querySelector('.opc-note-cancel');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, 'Typed words R');
+  assert.equal(page.document.querySelector('.opc-note-status').textContent, 'Saving…');
+  assert.equal(box.readOnly, true);
+  assert.equal(cancel.disabled, false, 'Cancel stays enabled during Saving…');
+  if (finish === 'escape') page.listeners.find(entry => entry.type === 'keydown').fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  else cancel.click();
+  assert.equal(page.ctx.opcNoteEditor.isOpen(), false, 'it closes at once');
+  const afterClose = noteRecords(page.store, key);
+  if (finish === 'ack') resolve({ outcome: 'applied', current: 'Typed words R' });
+  else reject(Object.assign(new Error(received ? 'Server refused the save' : 'Network failed before delivery'), { received, status: received ? 503 : 0 }));
+  await flush();
+  const afterReply = noteRecords(page.store, key);
+  const reopenPosts = [];
+  assert.equal(page.ctx.opcNoteEditor.open({ ...options, text: finish === 'ack' ? 'Typed words R' : 'Saved base B', afterSave: null,
+    save: async (text, capture) => { reopenPosts.push(JSON.parse(JSON.stringify(capture))); return { outcome: 'applied', current: text }; } }), true);
+  const result = { afterClose, afterReply, afterSave, said: page.said, reopenedText: page.document.querySelector('textarea').value,
+    banner: page.document.querySelector('.opc-note-restored')?.textContent || null };
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  result.reopenPosts = reopenPosts;
+  return result;
+}
+
+for (const sheet of [false, true]) {
+  const layout = sheet ? 'phone sheet' : 'desktop panel';
+  for (const received of [false, true]) {
+    test('U06-A7 Cancel during a typed Save that then fails: the next open offers the typed words, ' + layout + (received ? ', refused' : ', reply lost'), async () => {
+      const r = await cancelDuringSave({ sheet, finish: 'cancel', received });
+      assert.equal(r.afterClose.some(record => record.text === 'Typed words R' && record.base === 'Saved base B'), true, 'Cancel cleared the words its Save still owned');
+      assert.equal(r.afterReply.some(record => record.text === 'Typed words R' && record.base === 'Saved base B'), true, 'the failed Save left no record of the typed words');
+      assert.equal(r.reopenedText, 'Typed words R', 'the next open did not offer the typed words');
+      assert.match(r.banner || '', /Unsaved text/);
+      assert.equal(r.afterSave, 0, 'a failed Save ran the caller\'s after-save');
+      assert.equal(r.reopenPosts.length, 1);
+      assert.equal(r.reopenPosts[0].text, 'Typed words R');
+      assert.equal(r.reopenPosts[0].base, 'Saved base B', 'the offered words keep their own base');
+    });
+  }
+  test('U06-A7 control: Escape during the same failed Save keeps the typed words, ' + layout, async () => {
+    const r = await cancelDuringSave({ sheet, finish: 'escape' });
+    assert.equal(r.reopenedText, 'Typed words R');
+    assert.match(r.banner || '', /Unsaved text/);
+    assert.equal(r.afterSave, 0);
+  });
+  test('U06-A7 control: an acknowledgement after Cancel saves once and leaves no unsaved draft, ' + layout, async () => {
+    const r = await cancelDuringSave({ sheet, finish: 'ack' });
+    assert.equal(r.afterSave, 1, 'after-save runs once, on the acknowledgement');
+    assert.equal(r.afterReply.some(record => record.text !== record.base), false, 'the acknowledged words were left as an unsaved draft');
+    assert.equal(r.reopenedText, 'Typed words R');
+    assert.equal(r.banner, null);
+    assert.equal(r.reopenPosts[0].base, 'Typed words R', 'the next Save stands on the saved words');
+    assert.equal(r.said.some(entry => /not kept locally/.test(entry.text)), false);
+  });
+}
+
+test('U06-A7 control: Cancel during an untyped Save still finishes the take-over set at once (an equal-text copy)', async () => {
+  const { store, key } = await lostReply('item:u06-equal-copy');
+  const page2 = editorPage(store);
+  let reject;
+  assert.equal(page2.ctx.opcNoteEditor.open({ title: 'Note', text: 'submitted S', key,
+    save: () => new Promise((_, no) => { reject = no; }) }), true);
+  assert.equal(page2.document.querySelector('textarea').value, 'submitted S');
+  page2.document.querySelector('.opc-note-save').click();
+  await flush();
+  page2.document.querySelector('.opc-note-cancel').click();
+  assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false,
+    'Cancel of an untyped Save left the taken-over leftover');
+  reject(Object.assign(new Error('refused'), { received: true, status: 503 }));
+  await flush();
+  assert.equal(falseNotice(page2).length, 0);
+  const later = editorPage(store);
+  assert.equal(later.ctx.opcNoteEditor.open({ title: 'Note', text: 'submitted S', key, save: async () => ({ ok: true }) }), true);
+  assert.equal(later.document.querySelector('.opc-note-restored'), null, 'the finished leftover was offered back');
+});

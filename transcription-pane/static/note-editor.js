@@ -1200,12 +1200,12 @@
   //   id=opc-pane@saveNoteEdit,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Save and confirmed Delete post the exact text, the buffer's own base (omitted only for a version choice) and one operation id. The exact edit version is captured before the caller is awaited. Only that acknowledgement runs afterSave and settles that version; a newer version, later words or another owner survive. A lost reply keeps the operation id for retry. Local failure never refuses the server save, and complete recovery stays in memory.,
+  //   comment=Save and confirmed Delete post the exact text, the buffer's own base (omitted only for a version choice) and one operation id. The exact edit version is captured before the caller is awaited and marked as the window's in-flight edit (inFlight), so a Cancel meanwhile leaves typed words to this Save. Only that acknowledgement runs afterSave and settles that version; a newer version, later words or another owner survive, and a failure leaves the words for the next open. A lost reply keeps the operation id for retry. Local failure never refuses the server save, and complete recovery stays in memory.,
   // ]
   async function save(open, text = open.box.value, intent = null) {
     if (open.saving || open.run || open.writing || open.picker) return false;
     const version = writeDraft(open); receipts.add(version);
-    open.saving = true; paintButtons(open); say(open, 'Saving…');
+    open.saving = true; open.inFlight = version; paintButtons(open); say(open, 'Saving…');
     const capture = submission(open, text, intent?.base);
     const owned = { key: open.key, editId: open.editId, afterSave: open.afterSave, presentation: open,
       captured: version, draftAtIssue: version?.record?.text ?? null, loadVersions: open.loadVersions };
@@ -1223,7 +1223,7 @@
       return false;
     } finally {
       receipts.delete(version);
-      open.saving = false;
+      open.saving = false; if (open.inFlight === version) open.inFlight = null;
       if (current === open) paintButtons(open);
     }
   }
@@ -1267,7 +1267,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Refine and writer actions paint their separate pre-click thinking warnings before opening. Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel, Save and Delete end that edit's take-over set, including the lingering equal-text copy, and an untyped Save and Delete reach that finish before the window clears the resolved record. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice. The 🧱 structure bar sits under the box (noteStructure): Save, its keys and the in-window RA&S go through its gate.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Refine and writer actions paint their separate pre-click thinking warnings before opening. Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel, Save and Delete end that edit's take-over set, including the lingering equal-text copy, and an untyped Save and Delete reach that finish before the window clears the resolved record. Cancel during a Save of typed words still closes at once but leaves those words to that Save: its acknowledgement settles them, and a failure keeps them for the next open's Unsaved text, as Escape does. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice. The 🧱 structure bar sits under the box (noteStructure): Save, its keys and the in-window RA&S go through its gate.,
   // ]
   let editSerial = 0;
   function open(args = {}) {
@@ -1431,7 +1431,7 @@
       name, args: { title, subtitle, text: saved, key, context, message, save: saver, versions: loadVersionsForOpen, editId, base, operationId: carriedOperationId },
       layer, work, box, entry, status, count: counter, shown,
       refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, rasChoices: [rasRefine, rasBreak], saveButton, deleteButton,
-      run: null, saving: false,
+      run: null, saving: false, inFlight: null,
       undoState: edit.record.parked != null ? { redo: false, what: 'parked' } : edit.record.original !== null ? { redo: false, what: 'recovery' } : null,
       selection: null,
       write: writeButton, writeFull, writeThen, writerChip, writerPanel, writing: null, picker: null, opener: activeControl(),
@@ -1451,7 +1451,12 @@
     refineButton.addEventListener('click', () => void refine(state, 'whole'));
     afterButton.addEventListener('click', () => void refine(state, 'break'));
     undoButton.addEventListener('click', () => undo(state));
-    cancel.addEventListener('click', () => { settleEdit(state); close(); });
+    // Cancel ends this edit at once, except typed words this window's Save still has in flight: those stay that Save's, settled
+    // by its acknowledgement (finishOwned), and a Save that fails leaves them for the next open, as Escape does.
+    cancel.addEventListener('click', () => {
+      if (!(state.inFlight && state.inFlight === state.edit && state.edit.record.text !== state.edit.record.base)) settleEdit(state);
+      close();
+    });
     // RA&S opens its menu, or, while its Refine runs here, cancels it (no menu).
     rasButton.addEventListener('click', () => { if (state.run?.chained) void refineAndSave(state); else state.menu(rasMenu.hidden); });
     for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void refineAndSave(state, mode); });

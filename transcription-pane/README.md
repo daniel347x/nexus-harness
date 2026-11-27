@@ -3232,7 +3232,8 @@ On the phone every note box (items, calls, sessions, saved views, Recent roots a
 reserved lower-right column while the keyboard is down: the main draft's end-caret, scroll-to-end and synchronous tap-focus
 behaviour, never a blur. Focus alone does not hide it; the measured keyboard does. The reply view uses the same `textEntry`.
 Notes are multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
-why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
+why); **Cancel** closes and drops unsaved text, except typed words a Save still has on its way: those stay that Save's (saved,
+or offered back at the next open if it fails, as Escape keeps them); **Escape** is heard first (before the large reader's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R (and the page's RA&S key, Ctrl+Alt+Shift+R) is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
 button does, then calls the note's own save with empty text: success settles this edit's current recovery version, runs the caller's
