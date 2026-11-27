@@ -266,9 +266,47 @@ test('U24: desktop patch and every facts feed use the one projection', async t =
       'structural red: old desktop semantic bodies or held Rounds fallback remain');
   });
   await t.test('the four actual desktop call edges', () => {
-    const definitions = [...sessions.matchAll(/^\s*(?:async\s+)?function\s+(\w+)\(/gm)];
-    const callers = [...sessions.matchAll(/\bprojectEvent\s*\(/g)].map(call => definitions.findLast(def => def.index < call.index)?.[1]);
-    assert.deepEqual(callers.sort(), ['adoptFacts','historyOutline','unreadOutline','updateRow'],
+    const presenterFile = path.join(root, 'conversation-presenter.js');
+    assert.ok(fs.existsSync(presenterFile), 'interface absent: conversation-presenter.js');
+    const presenter = fs.readFileSync(presenterFile, 'utf8');
+    const owners = (source, expression) => {
+      const definitions = [...source.matchAll(/^[ \t]*(?:async\s+)?function\s+(\w+)\(/gm)];
+      return [...source.matchAll(expression)].map(call => definitions.findLast(def => def.index < call.index)?.[1]).sort();
+    };
+    const body = (source, name) => {
+      const start = new RegExp(`^([ \\t]*)function ${name}\\([^\\n]*`, 'm').exec(source);
+      assert.ok(start, 'interface absent: ' + name);
+      if (/}\s*$/.test(start[0])) return start[0].trim();
+      const rest = source.slice(start.index + start[0].length);
+      const end = new RegExp(`^${start[1]}}`, 'm').exec(rest);
+      assert.ok(end, 'function boundary absent: ' + name);
+      return source.slice(start.index, start.index + start[0].length + end.index + end[0].length).trim();
+    };
+    const compact = source => source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '').replace(/\s+/g, '');
+    const update = compact(body(sessions, 'updateRow')), adopt = compact(body(sessions, 'adoptFacts'));
+    const paint = compact(body(presenter, 'paintRow')), upsert = compact(body(presenter, 'upsertRow'));
+    const actual = {
+      outlines: owners(sessions, /(?<![\w$.])projectEvent\s*\(/g),
+      presenter: owners(presenter, /(?<![\w$.])projectEvent\s*\(/g),
+      updateDelegate: update === compact('function updateRow(row,event,epoch) { return desktopPresenter().paintRow(row,event,epoch); }'),
+      heldDelegates: adopt.includes('if(row&&record&&desktopPresenter().upsertRow(row,record))desktopPresenter().paintRow(row,record.rendered,record.renderedEpoch);'),
+      desktopFactory: compact(body(sessions, 'desktopPresenter')).includes('returncommonPresenter||(commonPresenter=globalThis.opcConversationPresenter.createConversationPresenter('),
+      sharedProjection: compact(presenter).includes('constprojectEvent=(...a)=>globalThis.opcConversationRow.projectEvent(...a);') &&
+        [...presenter.matchAll(/\bopcConversationRow\.projectEvent\s*\(/g)].length === 1,
+      paintFacts: paint.includes('constf=projectEvent(event,ctx.descriptor),cf=cur===event?f:projectEvent(cur,ctx.descriptor);') && paint.includes('row.facts=cf;'),
+      upsertFacts: upsert.includes('row.facts=projectEvent(record.event,host.context().descriptor);'),
+      factsWriters: owners(presenter, /\brow\.facts\s*=(?!=)/g),
+      desktopFactsWriters: owners(sessions, /\brow\.facts\s*=(?!=)/g),
+      factoryMethods: /return\s+Object\.freeze\(\{mountRow,\s*upsertRow,\s*paintRow,\s*disposeView\}\);/.test(presenter),
+      browserFactory: /const api = Object\.freeze\(\{createConversationPresenter,/.test(presenter) && /root\.opcConversationPresenter = api;/.test(presenter),
+      parallelProjection: /\b(?:rowFacts|ocRowFacts)\s*\(/.test(presenter),
+    };
+    assert.deepEqual(actual, {
+      outlines:['historyOutline','unreadOutline'], presenter:['paintRow','paintRow','upsertRow'],
+      updateDelegate:true, heldDelegates:true, desktopFactory:true, sharedProjection:true,
+      paintFacts:true, upsertFacts:true, factsWriters:['paintRow','upsertRow'], desktopFactsWriters:[],
+      factoryMethods:true, browserFactory:true, parallelProjection:false,
+    },
       'structural red: projection must feed the active row, held update and both outlines');
   });
   await t.test('facts are adopted before painting the accepted patch', () => {
