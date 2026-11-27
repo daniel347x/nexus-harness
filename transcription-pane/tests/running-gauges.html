@@ -57,7 +57,7 @@
       return bad;};
     // ================================================================ a gauge at the left of every entry
     const lines=rows();
-    check('eight entries, each a line that starts with its gauge: a canvas, then the name, state and progress cell, with the activity span appended last',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress','rs-span'])&&r.firstElementChild.tagName==='CANVAS'));
+    check('eight entries start with their gauge, name, state and progress; the optional note is hidden and the activity span stays last',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress','rs-note','rs-span'])&&r.firstElementChild.tagName==='CANVAS'&&r.querySelector('.rs-note').hidden));
     const SPANS=['27m','3h 31m','2w 3d','6d 23h','<1m','59m',null,'6h 0m'];
     check('the activity span sits between the far-left gauge and the name, smaller and gray, labelled from first to latest activity',
       lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),s=rect(span),g=rect(r.firstElementChild),n=rect(r.querySelector('.rs-name')),style=w.getComputedStyle(span);
@@ -294,6 +294,24 @@
     check('a finished worker gets its session-tree gauge through the existing fixed-window matcher, with no new transport',
       workerRow?.dataset.key==='s:ended-worker'&&workerModel?.match.how==='sessions'&&workerModel.item.ledger.sessions[0]==='job'&&
       workerModel.answer.window.to===state.recent[0].endedAt&&workerRow.firstElementChild.tagName==='CANVAS'&&aligned([...rows().filter(r=>r.matches('.rs-line')),workerRow]));
+    const liveKey=state.snapshot.items[0].key,sourceAPI=el('claude-sessions-frame').contentWindow.opcSidebar;
+    sourceAPI.runningEntry=key=>key===liveKey?{starred:true,pinned:true,note:'A real session note with a long first line that must stay cropped at the width of its entry\nThe full second line'}:
+      key==='s:ended-worker'?{starred:true,note:'Finished session note'}:null;
+    strip.tick(true);
+    const markedRow=rows().find(r=>r.dataset.key===liveKey),note=markedRow.querySelector('.rs-note');
+    check('desktop entries expose current star/pin markers and a one-line note below the name without widening the strip',
+      markedRow.querySelector('.rs-marks').textContent==='★ 📌'&&workerRow.querySelector('.rs-marks').textContent==='★'&&
+      !note.hidden&&note.textContent.includes('entry The full second line')&&w.getComputedStyle(note).whiteSpace==='nowrap'&&
+      w.getComputedStyle(note).textOverflow==='ellipsis'&&rect(note).height<=parseFloat(w.getComputedStyle(note).lineHeight)+1&&
+      rect(note).left>=rect(markedRow.querySelector('.rs-name')).left-1&&rect(note).right<=rect(markedRow).right+1);
+    const kinds=recent.querySelector('.rs-recent-kinds');kinds.click();
+    check('desktop Programs-only keeps the toggle available with no matching finished programs and remembers it',
+      kinds.textContent==='Programs'&&recentList.hidden&&shown(kinds)&&w.localStorage.getItem('pane_running_recent_programs_only')==='true'&&
+      rows().some(r=>r.dataset.key===liveKey));
+    kinds.click();
+    check('desktop All restores the finished worker without changing its existing click destination',
+      !recentList.hidden&&ended()[0].dataset.key==='s:ended-worker'&&w.localStorage.getItem('pane_running_recent_programs_only')==='false');
+    ended()[0].click();check('the desktop marker and note do not replace the existing conversation click',state.opens.at(-1)==='s:ended-worker');
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);

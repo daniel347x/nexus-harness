@@ -982,10 +982,11 @@
      phoneFixture.runningMarks['session-notes']={[rsNoteKey]:{note:'Running worker note\nThe complete second line'},[rsFinishedNoteKey]:{note:'Finished worker note\nMore context'}};
      phoneFixture.runningMarks.stars={'program:FULLAA':{pinned_at:rsNow}};
      phoneFixture.runningMarks.showcase={'program:QUICKA':{pinned_at:rsNow}};
-    const runningWait=async fn=>{for(let i=0;i<150;i++){if(fn())return;await sleep(30);}throw new Error('Running fixture did not settle: '+JSON.stringify({view:api.state.view,viewing:api.state.viewing,status:el('read-status').textContent,errors:phoneFixture.errors}));};
+     const runningWait=async fn=>{for(let i=0;i<150;i++){if(fn())return;await sleep(30);}throw new Error('Running fixture did not settle: '+JSON.stringify({view:api.state.view,viewing:api.state.viewing,status:el('read-status').textContent,entry:phoneFixture.runningHistory?.runningEntry('p:FULLAA'),errors:phoneFixture.errors}));};
     el('view-running').click();
     await runningWait(()=>el('running-strip').querySelectorAll('.rs-line').length===4&&el('running-strip').querySelector('.rs-progress-fill'));
-    const rsBox=el('running-strip'),rsRows=()=>[...rsBox.querySelectorAll('.rs-line')],rsCard=rsBox.querySelector('.rs-card');
+     const rsBox=el('running-strip'),rsRows=()=>[...rsBox.querySelectorAll('.rs-line')],rsCard=rsBox.querySelector('.rs-card');
+     await runningWait(()=>rsRows()[0].querySelector('.rs-marks')&&rsRows().some(r=>!r.querySelector('.rs-note').hidden));
     check('Running fills the area below the view bar, preserving the selected Manager and draft, with the original Programs frame unchanged',
       api.state.view==='running'&&el('view-running').getAttribute('aria-pressed')==='true'&&!el('running').hidden&&el('chat-view').hidden&&el('programs').hidden&&
       w.getComputedStyle(el('composer')).display==='none'&&w.getComputedStyle(el('extras')).display==='none'&&api.state.selected===rsSelected&&

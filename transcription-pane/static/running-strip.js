@@ -343,7 +343,7 @@
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       // Marks and notes are already loaded by Programs. Enrich held rows too, so a saved note follows immediately.
-      const api = sidebar(), enrich = item => ({...item, entry: api?.runningEntry?.(item.key) || null});
+      const api = sidebar(), enrich = item => { const entry = api?.runningEntry?.(item.key); return entry ? {...item, entry} : item; };
       snap = {...snap, items: snap.items.map(enrich)}; recent.items = recent.items.map(enrich);
       paint(snap, force);
       // Sync the displayed list, including held rows: their gauges and the shared scale must not vanish early either.

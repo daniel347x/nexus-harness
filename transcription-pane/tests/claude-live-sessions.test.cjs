@@ -3644,7 +3644,7 @@ test('Running strip: openRunning can return phone Read descriptors through a cal
   assert.equal(f.api.openRunning('p:GONE00',take),null);assert.equal(opened.length,3);
 });
 test('Running strip: entry actions reuse canonical program and session marks, and only the exact session owns its note',async()=>{
-  const r=stripRows(),pins={},showcase={},notes={},leadKey='session:claude:'+r.lead.executionId;
+  const r=stripRows(),pins={},showcase={},notes={},leadKey='session:claude:cc-'+r.lead.uuid;
   notes[leadKey]={note:'The lead note\nIts second line'};
   const f=fixture(sessionsOf(...r.claude),{
     pins:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.pinned)pins[b.key]={pinned_at:1};else delete pins[b.key];}return {schemaVersion:1,pins};},
