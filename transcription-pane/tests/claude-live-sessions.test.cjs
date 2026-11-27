@@ -3724,7 +3724,7 @@ test('Running strip: recentItems mirrors quiet freestanding trees and flat quick
   assert.ok(flatItem.key.startsWith('r:'));assert.deepEqual([flatItem.firstAt,flatItem.lastAt,flatItem.ledger.sessions],[7010,9700,[flat.executionId]]);
   assert.deepEqual([ocItem.firstAt,ocItem.lastAt,ocItem.ledger.sessions],[8000,9400,[ocLead.id]]);
   assert.ok(!items.some(i=>/No endpoint|Still working|Other history|Manager-Session-305|Ended helper/.test(i.name)),'no unknown end, active tree, Other, Manager or separately repeated child');
-  const row=f.api.state.inventory.find(row=>row.executionId===helper.executionId);row.liveState={primary_turn_open:true};
+  const row=f.api.state.inventory.find(row=>row.executionId===helper.executionId);Object.assign(row,busyLive);
   f.api.inventory(true);
   assert.ok(!f.api.recentItems().items.some(i=>i.key===tree.key),'one active descendant removes the whole freestanding tree');
   assert.equal(f.api.openRunning(flatItem.key).key,flatItem.key,'an ended flat worker remains openable through the existing path');
