@@ -133,7 +133,7 @@
             data.window={...data.window,last:body.last??null,from,to};data.bucket.seconds=body.bucket;data.bucket.t0=Math.floor(from/body.bucket)*body.bucket;
             data.bucket.count=Math.ceil((to-data.bucket.t0)/body.bucket);}
         }else if(u.pathname==='/api/claude/events'&&q.sessionRef?.startsWith('rs-')){
-          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'rs-epoch',leafRef:'rs-leaf',targetRef:null,status:'complete',change:'snapshot',
+          data=env({source:'host',executionId:fixture.runningRows.find(r=>r.sessionRef===q.sessionRef)?.executionId,sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'rs-epoch',leafRef:'rs-leaf',targetRef:null,status:'complete',change:'snapshot',
             events:[{seq:0,uuid:'rs-message',recordRef:'rs-record',kind:'assistant',status:'stored',scope:'main',text:'Running entry conversation',calls:[]}],
             hasMore:false,deltaCursor:'rs-delta',branches:[]});
         }else if(u.pathname==='/api/chatgpt/accounts'){
