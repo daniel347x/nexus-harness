@@ -943,7 +943,7 @@
       rs('55555555-5555-4555-8555-555555555555','Phone finished worker',{kind:'seat',quick:true,title:'Phone finished worker'},rsNow-3600,rsNow-900,false)];
     phoneFixture.runningOC=[{id:'ses_phonejob0001',program:null,kind:'seat',quick:true,role:'worker',title:'Phone OpenCode worker',busy:true,createdAt:rsNow-7200,updatedAt:rsNow-30}];
     phoneFixture.runningProgress={FULLAA:{text:'~40% · Phone progress',at:rsNow-60,by:'Conductor -001'}};
-    const runningWait=async fn=>{for(let i=0;i<150;i++){if(fn())return;await sleep(30);}throw new Error('Running fixture did not settle: '+el('running').textContent+' · '+phoneFixture.errors.join('; '));};
+    const runningWait=async fn=>{for(let i=0;i<150;i++){if(fn())return;await sleep(30);}throw new Error('Running fixture did not settle: '+JSON.stringify({view:api.state.view,viewing:api.state.viewing,status:el('read-status').textContent,errors:phoneFixture.errors}));};
     el('view-running').click();
     await runningWait(()=>el('running-strip').querySelectorAll('.rs-line').length===4&&el('running-strip').querySelector('.rs-progress-fill'));
     const rsBox=el('running-strip'),rsRows=()=>[...rsBox.querySelectorAll('.rs-line')],rsCard=rsBox.querySelector('.rs-card');
@@ -978,9 +978,9 @@
     phoneFixture.runningHistory.state.cards.progressNextPoll=0;await phoneFixture.runningHistory.poll();
     await runningWait(()=>rsBox.querySelector('.rs-progress-fill').style.width==='55%');
     check('the shown phone list follows the same existing progress poll',rsBox.textContent.includes('Phone progress updated'));
-    rsRows()[0].click();await runningWait(()=>api.state.view==='chat'&&api.state.viewer&&el('messages').textContent.includes('Running entry conversation'));
+    rsRows()[0].click();await runningWait(()=>api.state.view==='chat'&&api.state.viewing&&el('messages').textContent.includes('Running entry conversation'));
     check('an entry tap reads the same chosen session in Chat, without changing the Manager or draft',
-      api.state.viewer.backend==='claude'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪'&&w.getComputedStyle(el('composer')).display!=='none');
+      api.state.viewing.backend==='claude'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪'&&w.getComputedStyle(el('composer')).display!=='none');
     api.leaveViewer();await until(()=>!api.state.pollBusy);
     await sleep(50);const pausedReads=phoneFixture.runningRequests.length,pausedTokens=phoneFixture.tokenReads.length;
     await phoneFixture.runningHistory.poll();await sleep(1100);
