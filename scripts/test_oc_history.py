@@ -1790,6 +1790,7 @@ def test_trim_opencode_descendant_keeps_parent_and_grandparent(trim_env, fault):
         e.pins.set('program:ABC123')
     else:
         e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (key,))
+        e.keeps['conversations'][grandchild] = ('R5', 'Manager-Session-333 (primary, current) is current')
     plan = e.plan()
     rows = trim_rows(plan)
     assert not set((OC, 'opencode:' + child, key)) & set(plan['eligible'])
@@ -1937,6 +1938,7 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
                 os.replace(temp, path)
             else:
                 e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (OC,))
+                e.keeps['conversations'][SID] = ('R5', 'Manager-Session-333 (primary, current) is current')
         return actual(*args, **kw)
 
     monkeypatch.setattr(h, 'trim_plan', plan)
