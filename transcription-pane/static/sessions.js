@@ -5434,7 +5434,7 @@
     //   id=opc-pane@readingPoint,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Captures the model's semantic reading point and the desktop's geometry for a width change. The middle's innermost block and row fallback each hold a fraction. An explicit landing replaces the point, model close clears it, and Following stays pinned.,
+    //   comment=Captures the model's semantic reading point and the desktop's geometry for a width change. The middle's innermost block and row fallback each hold a fraction, plus the pixel gap when the middle falls above that block, so a width change puts the same line back. An explicit landing replaces the point, model close clears it, and Following stays pinned.,
     // ]
     function readingPoint() {
       const v=$('history-viewport');
@@ -5448,7 +5448,7 @@
         if(r.top>y){if(block===row)block=n;break;}
         block=n;
       }
-      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height)};};
+      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height),gap:Math.min(0,y-r.top)};};
       const holds=[at(block),at(row)], rowId=rowIdsByNode.get(row) ?? null;
       return {point:{rowId,part:block===row?'row':block.tagName?.toLowerCase() || 'block',offset:holds[0].fraction,edgeAffinity:'middle'},
         geometry:{holds}};
@@ -5475,7 +5475,7 @@
       else {
         const hold=saved.holds.find(h=>h.node.isConnected && h.node.getBoundingClientRect().height);
         if(!hold)return false;
-        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height-viewMiddle(v));
+        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height+(hold.gap||0)-viewMiddle(v));
         requested=v.scrollTop+move;
         if(move)v.scrollTop=requested;
       }
