@@ -530,7 +530,8 @@ test('P4.2 desktop Rounds delegates without an independent feeder', () => {
   const text = staticSource('sessions.js');
   noOldDecision(text, ['historyRounds', 'historyOutline', 'outlineSettled', 'roundItem', 'roundReads']);
   assert.doesNotMatch(namedBody(text, 'classify'), /\bstate\.roundItems\s*=\s*order\.map/, 'classification is not a membership feeder');
-  assert.doesNotMatch(namedBody(text, 'outlineSettled'), /\.tried\s*&&\s*!.*\.reading/, 'failed is not complete coverage');
+  assert.doesNotMatch(namedBody(text, 'latestBadge'), /outlineSettled\(\)\s*\?\s*conversationKey\(\)/, 'a settled outline is not a complete total');
+  assert.match(namedBody(text, 'latestBadge'), /\.complete\b[^;\n]*\?\s*conversationKey\(\)/, 'the pill reaches Programs only from a complete total');
 });
 
 test('P4.3 both Programs shells use the same membership owner', () => {
