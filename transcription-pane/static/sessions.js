@@ -5863,7 +5863,7 @@
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
       const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
-        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead}):0;
+        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource}):0;
       // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
       const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !outlineSettled() || !s.total;}
       $('history-rounds-empty').hidden=shown>0;roundsHead(s);
@@ -5900,6 +5900,13 @@
       const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.speakEvent?.text;
       stars.readWhole({host,text:typeof resident==='string'?resident:wholeText(item),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
         back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
+    }
+    // The rounds list's Copy text source (seen-latest.js paintRounds' rowSource): that row's whole message by roundWhole's
+    // own text rule, the resident row's text or one ordinary page read from its position.
+    async function roundSource(item) {
+      if(!state.session || !item)return null;
+      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq);
+      return typeof row?.speakEvent?.text==='string'?row.speakEvent.text:await wholeText(item);
     }
     // One message's whole text read by its position (one ordinary page from its seq), checked by its uuid (else its seq in
     // the same file epoch): rounds above the loaded window come from the lean outline, which cuts long text.

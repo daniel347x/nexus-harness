@@ -760,9 +760,9 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created. Geometry is read before the writes, then in one batch after them, a second only for a clip above the reading position; a classic phone scrollbar pin has its own reads before its width writes. Reading-place correction adds only what native scroll anchoring left, and every pass that changed an entry flushes handle-links after its mutation records, leaving no scan for an unchanged pass. The phone pin keeps a hidden document scrollbar from rewrapping previews; an overlay scrollbar pins nothing.,
+  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created. Geometry is read before the writes, then in one batch after them, a second only for a clip above the reading position; a classic phone scrollbar pin has its own reads before its width writes. Reading-place correction adds only what native scroll anchoring left, and every pass that changed an entry flushes handle-links after its mutation records, leaving no scan for an unchanged pass. The phone pin keeps a hidden document scrollbar from rewrapping previews; an overlay scrollbar pins nothing. Each entry's ⋯ takes the host's Copy text source (rowSource), a getter for that row's whole message that is not a paint input; the phone passes none.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
     const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
@@ -916,7 +916,7 @@
       // never asked: one conversation's view), ↩ Reply, Copy, ⤢ Large view (this row's own press-and-hold reader) and
       // Delete note. Only with the real store, on a row with a starrable item, as its ☆.
       if (menus && item) {
-        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', large: press.open ? () => press.open?.(li) : null}); li.append(li.more); }
+        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', large: press.open ? () => press.open?.(li) : null, copyText: rowSource ? () => (li.whole ? rowSource(li.whole) : Promise.resolve(null)) : null}); li.append(li.more); }
         else store.paint?.(li.more, li.noteItem);
       } else if (li.more) { li.more.remove(); li.more = null; }
       if (li.paintKey && li.paintKey[li.paintKey.length - 1] !== sig[sig.length - 1]) noteChanged = true;
