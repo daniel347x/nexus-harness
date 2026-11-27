@@ -5639,20 +5639,20 @@
       for(const row of rows)if(rowView(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
       return arrived;
     }
+    // Two argument lists equal element for element: the rule the Rounds pass keys compare by.
+    function samePass(a,b) { return Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((value,i)=>value===b[i]); }
     // @beacon[
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's geometry and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on that or a ☆, the open list on its rounds' version, membership, stars, opened round, staleness or the outline settling — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on that or a ☆, the open list on its rounds' version, membership, stars, opened round, staleness, the outline settling, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
     // ]
-    // Two argument lists equal element for element: the rule every stage key above compares by.
-    function samePass(a,b) { return Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((value,i)=>value===b[i]); }
     function latestBadge() {
       const keys=state.passKeys || (state.passKeys={});
-      // The geometry every stage shares: the viewport's scroll and size, and whether the view is on the screen at all.
+      // The geometry every stage shares: the viewport's scroll, content height and size, and whether the view is on the screen at all.
       const v=$('history-viewport');
       const visible=!doc.hidden && !!v?.getClientRects?.().length && !(view?.frameElement && !view.frameElement.getClientRects().length);
-      const geo=[v?.scrollTop,v?.clientHeight,v?.clientWidth,visible];
+      const geo=[v?.scrollTop,v?.scrollHeight,v?.clientHeight,v?.clientWidth,visible];
       let ledgerRan=false,listRan=false;
       // The ledger: the window, outline, epoch, end, task ids, read/cue revisions and geometry historyRounds() itself reads.
       const ledgerKey=[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,state.outlines?.get(roundsKey())?.view,
@@ -5686,9 +5686,10 @@
           {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
       }
       // The open list is rewritten only when something it shows moved: its rounds' version, membership, stars, the round last
-      // opened, a stale or blocked banner, the outline settling, the conversation itself.
+      // opened, a stale or blocked banner, the outline settling, the conversation itself, its own width or height.
+      const list=state.roundsShown?$('history-rounds-list'):null;
       const listKey=[state.rounds?.version,state.roundsShown,state.roundsStarred,state.starsRev,state.roundsOpened?.key,state.roundsOpened?.id,
-        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineSettled(),state.session];
+        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineSettled(),state.session,list?.clientWidth,list?.clientHeight];
       if(state.roundsShown && !samePass(listKey,keys.list)) { keys.list=listKey; paintRoundsPanel(); listRan=true; }
       roundsHost(listRan);
     }
