@@ -3629,6 +3629,20 @@ test('Running strip: openRunning opens the one active session, else the newest C
   f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.runningItems())),{schemaVersion:1,source:'history',items:[]});
   assert.equal(f.api.openRunning('p:FULL01'),null,'History never opens a live entry from the strip');
 });
+test('Running strip: openRunning can return phone Read descriptors through a callback without opening a desktop conversation',async()=>{
+  const r=stripRows(),oc=ocRow('phonerun01',{program:'PHONR1',kind:'conductor',conductorN:1,title:'[ap:PHONR1]-001 · Phone OpenCode',busy:true,createdAt:8000});
+  const f=stripFixture(r,{oc:[oc],active:[oc.id]});await f.api.list();await f.api.ocList();await f.api.pollOpenCodeActivity();
+  const opened=[],take=session=>opened.push(JSON.parse(JSON.stringify(session)));
+  assert.equal(f.api.openRunning('p:FULL01',take).key,'s:'+r.full.executionId);
+  assert.equal(f.api.openRunning('p:QUIK01',take).key,'s:'+r.qc.executionId,'the same newest Conductor is selected for several active members');
+  assert.equal(f.api.openRunning('p:PHONR1',take).key,'s:'+oc.id);
+  assert.deepEqual(opened.map(s=>s.backend),['claude','claude','opencode']);
+  assert.deepEqual([opened[0].sessionRef,opened[0].scopeRef,opened[0].displayRole],[r.full.sessionRef,r.full.scopes[0].scopeRef,'conductor']);
+  assert.deepEqual([opened[2].id,opened[2].kind,opened[2].ocRole],[oc.id,'conductor','conductor']);
+  assert.equal(f.api.state.session,null,'the hidden desktop viewer stays unselected');
+  assert.ok(!f.requests.some(([url])=>url.startsWith('/api/claude/events'))&&!f.ocRequests.some(url=>url.startsWith('/api/opencode/events')));
+  assert.equal(f.api.openRunning('p:GONE00',take),null);assert.equal(opened.length,3);
+});
 test('Running strip: a strip read keeps OpenCode activity polling while Programs is hidden; without one, the hidden pane keeps its pause',async()=>{
   const r=stripRows(),f=stripFixture(r);await f.api.list();
   const reads=()=>f.ocRequests.filter(url=>url==='/api/opencode/activity').length;

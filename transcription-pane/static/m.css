@@ -15,6 +15,8 @@
   /* phone surfaces */
   --line: #394254; --control: #202837; --control-border: #59667d; --dim: #b8c2d4; --faint: #7d8594; --link: #9ac3ff;
   --live-dot: #4fd98a; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* Theme aliases for the shared desktop Running component; glare.css already replaces --text and --dim. */
+  --text: #e4e8ef; --panel: var(--control); --red: var(--final-accent); --green: var(--live-dot);
   /* The page's right edge, and the wider one the keyboard shell keeps for its thumb strip (#m-draft reserves the
      difference at all times, so the text box's text never rewraps when the shell comes or goes). */
   --m-page-right: max(10px, env(safe-area-inset-right)); --m-shell-right: calc(52px + env(safe-area-inset-right, 0px));
@@ -36,7 +38,7 @@ button:disabled { opacity: .5; cursor: default; }
 #m-page { max-width: 900px; margin: auto; padding: 0 var(--m-page-right) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
-#m-chat-view, #m-programs, #m-context, #m-glimpse, #m-starred { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+#m-chat-view, #m-programs, #m-running, #m-context, #m-glimpse, #m-starred { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
    past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
 #m-top { display: flex; flex-direction: column; gap: 6px; }
@@ -47,9 +49,13 @@ button:disabled { opacity: .5; cursor: default; }
 #m-views button { flex: 1 0 96px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
 #m-views #m-view-starred { flex: 0 0 48px; padding-inline: 0; font-size: 18px; line-height: 1; color: #ffd75e; }
-/* A phone (375–430 px): the five tabs shrink to their words, so View is never off the right edge. */
-@media (max-width: 440px) { #m-views button { flex: 1 1 auto; min-width: 0; padding: 5px 4px; } }
-@media (max-width: 440px) { #m-views #m-view-starred { flex: 0 0 40px; padding-inline: 0; } }
+/* Six phone views use two rows rather than squeezed labels or sideways navigation. Wider screens keep the old row. */
+@media (max-width: 440px) {
+  #m-views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-x: hidden; }
+  #m-views button { min-width: 0; padding: 5px 4px; }
+  #m-views #m-view-starred { padding-inline: 0; }
+  #m-glare, #m-help { align-self: center; min-height: 44px; }
+}
 /* Outdoor glare mode (glare.js, glare.css): one tap, on every view; lit, it is the sun itself. */
 #m-glare { flex: 0 0 46px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
 #m-glare svg { width: 22px; height: 22px; }
@@ -592,6 +598,26 @@ textarea[readonly] { background: #181e2a; }
 
 /* Programs: the desktop sidebar page, read-only, in a frame of its own */
 #m-programs-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151820; }
+/* Running takes the screen below the view bar; the same composer/draft returns untouched in every other view. */
+body[data-view="running"] :is(#m-composer, #m-extras) { display: none; }
+#m-running { position: relative; min-width: 0; overflow: hidden; }
+#m-running-source { position: absolute; width: 0; height: 0; border: 0; visibility: hidden; pointer-events: none; }
+#m-running-strip.running-strip { display: flex; font-size: 13px; line-height: 1.35; }
+#m-running-strip[hidden] { display: none; }
+#m-running-strip .rs-span[hidden] { display: block !important; visibility: hidden; }
+.m-running-hint { flex: none; margin: 0; font-size: 12px; line-height: 1.35; color: var(--dim); }
+#m-running:has(#m-running-strip:not([hidden])) .m-running-loading { display: none; }
+#m-running-strip .rs-list { gap: 4px; }
+#m-running-strip .rs-line { min-height: 44px; }
+#m-running-strip .rs-name { white-space: normal; overflow-wrap: anywhere; }
+#m-running-strip .rs-state { font-size: 11px; }
+/* A 44px chart hit area keeps its content at the existing 14px sparkline height. */
+#m-running-strip .rs-gauge { box-sizing: content-box; padding-block: 15px; cursor: pointer; }
+#m-running-strip :is(.rs-toggle, .rs-recent-toggle, .rs-range, .rs-recent-count, .rs-recent-range, .rs-key-roles) { min-height: 44px; }
+#m-running-strip .rs-key-roles { align-items: center; cursor: pointer; }
+#m-running-strip .rs-recent-head { gap: 4px; }
+#m-running-strip .rs-card { pointer-events: auto; max-width: calc(100% - 8px); max-height: calc(var(--m-viewport-height, 100svh) - 16px); overflow-y: auto; }
+#m-running-strip .rs-card-close { display: block; width: 100%; min-height: 44px; margin-top: 6px; }
 /* Programs' card sheet fills the screen, not merely the space below the Programs heading. */
 body.m-program-cards #m-programs.m-maximized-panel { padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); gap:0; }
 /* In maximized Programs the Show row inside its frame owns Restore; no duplicate caption row. */

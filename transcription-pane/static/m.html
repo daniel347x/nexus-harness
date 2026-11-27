@@ -7,6 +7,7 @@
   <title>Managers</title>
   <link rel="manifest" href="/m.webmanifest" crossorigin="use-credentials">
   <link rel="stylesheet" href="/m.css">
+  <link rel="stylesheet" href="/running-strip.css">
   <link rel="stylesheet" href="/model-picker.css">
   <link rel="stylesheet" href="/account-switch.css">
   <link rel="stylesheet" href="/status-toast.css">
@@ -34,6 +35,7 @@
             <div id="m-views" role="group" aria-label="Phone views">
               <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
               <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
+              <button id="m-view-running" type="button" aria-pressed="false" title="Running and recently finished programs and workers">Running</button>
               <button id="m-view-starred" type="button" aria-pressed="false" aria-label="Starred" title="★ Starred: the messages and tool calls you starred or noted">★</button>
               <button id="m-view-context" type="button" aria-pressed="false">Context</button>
               <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
@@ -136,6 +138,18 @@
           <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
             <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
           <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
+        </section>
+        <!-- The desktop Running strip, mounted only on its first tab visit. Its own lazy desktop inventory frame
+             supplies the existing running/recent API; the phone Programs frame and its sidebar-only mode stay untouched. -->
+        <section id="m-running" aria-label="Running and recently finished programs and workers" hidden>
+          <section id="m-running-strip" class="running-strip" aria-label="Running" hidden>
+            <div class="rs-head"><button type="button" class="rs-toggle" aria-expanded="true">▾ Running</button><span class="rs-summary"></span></div>
+            <p class="m-running-hint">Tap an entry to read it. Tap a chart or the color key for details.</p>
+            <div class="rs-list"></div>
+            <div class="rs-card" hidden></div>
+          </section>
+          <p class="m-running-loading m-running-hint" role="status">Reading the Running list…</p>
+          <iframe id="m-running-source" title="Running list data" aria-hidden="true" tabindex="-1"></iframe>
         </section>
         <!-- ★ Starred: the ★ list (item-stars.js openList, mounted on the first tap and left mounted); its maximize moves into the list's head.
              Show in conversation opens its conversation read-only in Chat (m.js phoneShowItem); coming back finds the list where it was. -->
@@ -404,6 +418,9 @@
   <script src="/drafts.js"></script>
   <script src="/conversation-reader.js"></script>
   <script src="/dictation.js"></script>
+  <script src="/tokens-core.js"></script>
+  <script src="/running-gauges.js"></script>
+  <script src="/running-strip.js"></script>
   <script src="/m.js"></script>
   <script src="/rounds-timing.js"></script>
   <script src="/claude-renewal.js"></script>

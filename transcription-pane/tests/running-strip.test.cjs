@@ -24,9 +24,10 @@ class Node {
   addEventListener(name, f) { this.listeners.set(name, f); }
   querySelector(sel) { const cls = sel.slice(1); const walk = n => { if (String(n.className).split(' ').includes(cls)) return n; for (const c of n.children) { const hit = walk(c); if (hit) return hit; } return null; }; return walk(this); }
   getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
+  contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false; }
 }
 
-function fixture({snapshot = null, recent = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0} = {}) {
+function fixture({snapshot = null, recent = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -42,8 +43,8 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, recent, reveals: [], opens: [], timers: new Map(), id: 0, now};
-  const sidebar = {running: () => { if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
+  const state = {snapshot, recent, reveals: [], opens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
+  const sidebar = {running: () => { state.reads++; if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
     openRunning: key => { state.opens.push(key); return opened(key); }, recent: () => state.recent};
   const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
   const timers = {setTimeout: (f, ms) => schedule(f, ms), clearTimeout: id => state.timers.delete(id),
@@ -63,11 +64,18 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
     slot(key) { if (missingGauges.includes(key)) return null; if (this.slots.has(key)) return this.slots.get(key); const node = new Node('canvas', doc); node.style.width = '48px'; this.slots.set(key, node); return node; },
     sync(items, visible, ended = []) { this.syncs.push({items: Array.from(items), visible, ...(ended.length ? {ended: Array.from(ended)} : {})}); return false; },
     drop(key) { this.drops.push(key); this.slots.delete(key); }} : null;
+  if (phone && gauges) {
+    gauges.roles = new Node('span', doc); gauges.key = new Node('div', doc);
+    gauges.card = key => { const n = new Node('div', doc); n.textContent = 'Tokens for ' + key; return [n]; };
+    gauges.keyCard = () => { const n = new Node('div', doc); n.textContent = 'Token gauges: the key'; return [n]; };
+  }
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
   const ctx = {JSON, Date: class extends Date { static now() { return state.now; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
   vm.runInNewContext(source, ctx);
   const strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: state.snapshot === 'none' ? undefined : sidebar}}), storage, timers,
-    revealPane: pane => state.reveals.push(pane), gauges, clock: () => state.now});
+    revealPane: pane => state.reveals.push(pane), gauges, clock: () => state.now,
+    ...(phone ? {enabled: () => true, visible: () => state.shown && !doc.hidden, touch: true,
+      revealPane: () => {}, openEntry: key => { state.mobileOpens.push(key); return opened(key); }} : {})});
   const fire = () => advance(120);
   return {doc, box, toggle, summary, list, card, strip, state, storage, fire, advance, gauges, api: ctx.opcRunningStrip};
 }
@@ -184,6 +192,31 @@ test('each span unit has its own class on running and finished rows, with the sa
   }
   f.state.snapshot = live([{...running[0], firstAt: null}]); f.strip.tick();
   assert.deepEqual(f.list.children[0].lastChild.children, [], 'an update to unknown removes the old tinted children');
+});
+
+test('phone mounting can run outside Claude mode and reads no source or tokens while its view or tab is hidden', () => {
+  const f = fixture({snapshot: SNAP, phone: true, mode: false, withGauges: true}), rows = [...f.list.children], reads = f.state.reads;
+  assert.equal(f.box.hidden, false); assert.equal(rows.length, 3);
+  f.state.shown = false; f.state.snapshot = live([]); f.advance(60_000); f.strip.tick(true);
+  assert.equal(f.state.reads, reads); assert.deepEqual(f.list.children, rows); assert.equal(f.gauges.syncs.at(-1).visible, false);
+  f.state.shown = true; f.doc.hidden = true; f.advance(60_000); f.strip.tick(true);
+  assert.equal(f.state.reads, reads, 'force does not bypass the phone visibility boundary');
+  f.doc.hidden = false; f.state.snapshot = SNAP; f.strip.tick(true);
+  assert.ok(f.state.reads > reads); assert.deepEqual(f.list.children, rows);
+});
+
+test('phone chart and key taps pin the existing details until Close, another tap or an outside press; entry taps open Chat', () => {
+  const f = fixture({snapshot: SNAP, phone: true, mode: false, withGauges: true}), row = f.list.children[0], gauge = row.firstChild;
+  let stopped = false;
+  gauge.onclick({stopPropagation() { stopped = true; }});
+  assert.equal(stopped, true); assert.equal(f.card.hidden, false); assert.match(f.card.textContent, /Tokens for p:FULL01/);
+  row.onpointerleave(); gauge.onpointerleave(); assert.equal(f.card.hidden, false, 'touch pointerleave does not erase a pinned card');
+  assert.equal(f.card.lastChild.textContent, 'Close'); f.card.lastChild.onclick(); assert.equal(f.card.hidden, true);
+  gauge.onclick({stopPropagation() {}}); gauge.onclick({stopPropagation() {}}); assert.equal(f.card.hidden, true, 'a second chart tap closes it');
+  f.gauges.roles.onclick(); assert.equal(f.card.hidden, false); assert.match(f.card.textContent, /Token gauges: the key/);
+  f.doc.listeners.get('pointerdown')({target: f.doc.root}); assert.equal(f.card.hidden, true);
+  row.onclick(); assert.deepEqual(f.state.mobileOpens, ['p:FULL01']); assert.deepEqual(f.state.reveals, []);
+  assert.match(row.getAttribute('aria-label'), /in Chat/);
 });
 
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {

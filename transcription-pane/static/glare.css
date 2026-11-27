@@ -40,6 +40,10 @@
 :root[data-glare="on"] :is(.m-io-label, #m-extras summary, .m-extra-toggle, .m-extra-head) { color: #f4f6fa; }
 :root[data-glare="on"] :is(.m-section, .rv-cap strong, .m-tune-label) { color: #dde3ec; }
 :root[data-glare="on"] #m-tune-model-name { color: #fff; }
+/* Running reuses the desktop component's small print, lifted here like the other phone views. */
+:root[data-glare="on"] #m-running-strip { font-size: 15px; }
+:root[data-glare="on"] #m-running-strip .rs-span { font-size: 12px; }
+:root[data-glare="on"] #m-running-strip :is(.rs-state, .rs-card), :root[data-glare="on"] .m-running-hint { font-size: 13px; }
 :root[data-glare="on"] .m-tool-preview .m-k { color: #c9d1dc; }
 :root[data-glare="on"] :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote { color: #eef3fb; }
 :root[data-glare="on"] .opc-chess figcaption { opacity: 1; }

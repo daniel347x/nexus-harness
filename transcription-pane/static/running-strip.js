@@ -95,11 +95,13 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop dictation pane's Running strip: once a second (page visible, Claude mode) it reads opcSidebar.running. After the first live read it holds rows through unavailable/loading reads, appends new entries at once and removes a key only on a live read after REMOVAL_HOLD_MS of absence (30 seconds, monotonic clock); a return cancels removal. Existing keys keep their row and position and take their latest data. History still pauses the list. Hover shows Programs facts; a click reveals Conversation and uses openRunning unchanged. The token gauges receive the displayed items on every tick, drop only on real removal and ask nothing while hidden or folded; their numbers and key share the hover card. Each entry is a small rounded box (running-strip.css): gauge at the far left, then a small gray first-to-latest activity span (spanText), then its name and state. The span has a fixed 9ch box, right-aligned text and an invisible but reserved box when unknown; paintSpan gives each number/unit pair its own slight theme-relative tone without changing the plain text, title or accessible label. alignGauges shares the widest mounted gauge plus its gap across both lists, even on rows without a gauge, so names align. The span is appended last in the DOM and placed before the name by the grid; its title and the row's accessible label explain it. On its second line, under a program's name, its 📇 Card's progress (progressParts: a bar and the number only when the line starts with a percentage, else the words, ellipsized) with its age; an entry without progress stays one line. The hover adds the whole line, its writer and its age. Under the entries, past a dotted line, the Recently finished section (opcSidebar.recent through recentView): programs and freestanding workers not running now, last active within the chosen window (1h, 3h, 6h, 1d default, 3d; remembered), newest first together, at most 30, each a dashed box with the same activity span, how long ago and a program's last progress line; it folds on its own (remembered), shows only when one entry finished within three days, has the same hover and click, and never repeats a running entry. Finished rows have the same gauge slot and numbers hover; sync receives only the finished rows showing, for the key's range ending at each endedAt, on their own shared scale. Moving between lists keeps slot ownership intact. The remembered fold is marked at mount so #running-pane takes its own height before the first reading.,
+  //   comment=The shared Running list: desktop Dictation defaults are unchanged; the phone supplies rootId enabled visible openEntry and touch. One existing second tick reads opcSidebar.running/recent only while enabled and visible. Live rows keep their position through missing reads; new keys append and removal requires 30 seconds of live absence. History pauses. Rows keep the far-left token gauge, fixed 9ch right-aligned unit-tinted span and name/state; progress stays under the name. The span remains last in DOM order, with its plain text and accessible label unchanged. alignGauges shares the widest canvas track across both lists. Recently finished uses the existing remembered window/count and newest-first rule, never repeating held running keys; finished gauges end at each endedAt and have their own scale. Desktop hover/click remain unchanged. Touch pins the same gauge or key card on tap, with Close and outside-tap dismissal; row taps use the injected openEntry to read the chosen session in phone Chat. Hidden phone views read no source or gauges. The remembered fold is marked before the first reading.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
-    revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now()} = {}) {
-    const box = doc.getElementById('running-strip'); if (!box) return null;
+    revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
+    rootId = 'running-strip', enabled = () => !!doc.body?.classList?.contains?.('claude-mode'), visible = () => true,
+    openEntry = null, touch = false} = {}) {
+    const box = doc.getElementById(rootId); if (!box) return null;
     const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
     // The token gauges (running-gauges.js): absent, the strip is exactly as it was without them.
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
@@ -129,6 +131,7 @@
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
     const rows = new Map(), parts = new Map();   // parts: a row's own name, state, progress and activity spans, and optional gauge
     let gaugeTrack = null;
+    if (touch) { card.setAttribute('role', 'dialog'); card.setAttribute('aria-label', 'Running entry details'); }
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
       const api = sidebar();
@@ -154,7 +157,7 @@
       const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
       paintSpan(doc, own.span, span);
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + (touch ? ' in Chat' : ' in the Conversation pane') +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
@@ -179,7 +182,7 @@
       row.dataset.kind = item.kind; own.name.textContent = name; own.state.textContent = ago;
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
       paintSpan(doc, own.span, span);
-      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + ' in the Conversation pane' +
+      row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + '. Opens ' + (item.opens || 'it') + (touch ? ' in Chat' : ' in the Conversation pane') +
         (cell.hidden ? '' : ', progress ' + item.progress.text));
     }
     function line(item) {
@@ -195,8 +198,13 @@
       if (gauge) {
         parts.get(row).gauge = gauge;
         row.append(gauge);
-        gauge.onpointerenter = () => { overGauge = true; showCard(row.dataset.key, row); };
-        gauge.onpointerleave = () => { overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(row); } };
+        gauge.onpointerenter = () => { if (!touch) { overGauge = true; showCard(row.dataset.key, row); } };
+        gauge.onpointerleave = () => { if (touch) return; overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(row); } };
+        if (touch) {
+          gauge.setAttribute('role', 'button'); gauge.setAttribute('tabindex', '0'); gauge.setAttribute('aria-haspopup', 'dialog');
+          gauge.onclick = event => { event.stopPropagation(); pinCard(row.dataset.key, row, true); };
+          gauge.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); pinCard(row.dataset.key, row, true); } };
+        }
       }
     }
     // Gauges can be absent or have different bucket counts. Reserve the widest current canvas on every row.
@@ -207,8 +215,9 @@
     }
     // The hover and the click every entry shares, running or recently finished.
     function wire(row) {
-      row.onpointerenter = () => { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); };
-      row.onpointerleave = () => { overGauge = false; hideCard(); }; row.onfocus = () => showCard(row.dataset.key, row); row.onblur = hideCard;
+      row.onpointerenter = () => { if (!touch) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
+      row.onpointerleave = () => { if (!hover?.pinned) { overGauge = false; hideCard(); } };
+      row.onfocus = () => { if (!touch) showCard(row.dataset.key, row); }; row.onblur = () => { if (!hover?.pinned) hideCard(); };
       row.onclick = () => activate(row.dataset.key);
       return row;
     }
@@ -252,8 +261,9 @@
       }
     }
     function tick(force = false) {
-      const native = !!doc.body?.classList?.contains?.('claude-mode');
+      const native = enabled();
       if (!native) { box.hidden = true; hideCard(); gauges?.sync([], false); return; }
+      if (!visible()) { hideCard(); gauges?.sync([], false); return; }
       if (doc.hidden && !force) return;
       let snap = read();
       if (snap.source === 'live') {
@@ -278,7 +288,7 @@
       paint(snap, force);
       // Sync the displayed list, including held rows: their gauges and the shared scale must not vanish early either.
       if (gauges?.sync(snap.items, !list.hidden && !doc.hidden, recentList.hidden || !recentMap.size ? [] : recent.items) && hover) {
-        if (hover.key === KEY) { card.replaceChildren(...gauges.keyCard()); place(hover.anchor); }
+        if (hover.key === KEY) { renderCard(gauges.keyCard()); place(hover.anchor); }
         else if (overGauge) { fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(hover.anchor); }
       } else if (hover?.key === KEY && gauges?.key.hidden) hideCard();
       alignGauges();
@@ -287,7 +297,7 @@
     function fillCard(item) {
       if (!item) return;
       const numbers = overGauge && gauges ? gauges.card(item.key) : null;
-      if (numbers) { card.replaceChildren(...numbers, element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')); return; }
+      if (numbers) { renderCard([...numbers, element(doc, 'div', touch ? 'Tap the entry to open ' + (item.opens || 'it') + ' in Chat' : 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')]); return; }
       const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + (typeof item.endedAt === 'number' ? 'not running · last active ' + agoText(item.endedAt) : stateText(item)), 'rs-card-kind')];
       // Its progress line whole, with its writer and its age ('now' reads just now), right after the kind line.
       const progress = progressParts(item.progress?.text);
@@ -303,12 +313,17 @@
           for (const wait of session.waits || []) parts.push(element(doc, 'div', wait, 'rs-card-wait'));
         }
       }
-      parts.push(element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
-      card.replaceChildren(...parts);
+      parts.push(element(doc, 'div', touch ? 'Tap the entry to open ' + (item.opens || 'it') + ' in Chat' : 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
+      renderCard(parts);
+    }
+    function renderCard(nodes) {
+      card.replaceChildren(...nodes);
+      if (touch) { const close = element(doc, 'button', 'Close', 'rs-card-close'); close.type = 'button'; close.onclick = hideCard; card.append(close); }
     }
     function place(anchor) {
       const view = doc.defaultView, at = anchor.getBoundingClientRect(), width = card.offsetWidth, height = card.offsetHeight;
-      const room = view?.innerHeight || 800, left = Math.max(4, Math.min(at.left, (view?.innerWidth || 1200) - width - 4));
+      const room = view?.innerHeight || 800, screenWidth = touch ? doc.documentElement?.clientWidth || view?.innerWidth || 1200 : view?.innerWidth || 1200;
+      const left = Math.max(4, Math.min(at.left, screenWidth - width - 4));
       card.style.left = left + 'px';
       card.style.top = (at.bottom + 2 + height > room ? Math.max(4, at.top - height - 2) : at.bottom + 2) + 'px';
     }
@@ -318,17 +333,29 @@
       hover = {key, anchor}; fillCard(item); card.hidden = false; place(anchor);
     }
     function hideCard() { timers.clearTimeout(hoverTimer); hover = null; overGauge = false; card.hidden = true; }
+    function pinCard(key, anchor, numbers = false) {
+      if (hover?.pinned && hover.key === key && overGauge === numbers) { hideCard(); return; }
+      overGauge = numbers;
+      if (key === KEY) { hover = {key, anchor}; renderCard(gauges.keyCard()); card.hidden = false; place(anchor); }
+      else showCard(key, anchor);
+      if (hover) hover.pinned = true;
+    }
     function activate(key) {
       hideCard();
       try { revealPane('conversation'); } catch (_) { /* the pane toggles are the editor's own; a missing one changes nothing */ }
-      let opened = null; try { opened = sidebar()?.openRunning?.(key) || null; } catch (_) { opened = null; }
+      let opened = null; try { opened = openEntry ? openEntry(key) : sidebar()?.openRunning?.(key) || null; } catch (_) { opened = null; }
       if (!opened) { note = {text: 'that entry is not listed any more', until: Date.now() + NOTE_MS}; tick(true); timers.setTimeout(() => tick(true), NOTE_MS + 50); }
       return opened;
     }
     // The key's hover: every role drawn, with its colour and tokens, and the one scale (the swatches only, never the range).
     if (gauges?.roles) {
-      gauges.roles.onpointerenter = () => { timers.clearTimeout(hoverTimer); hover = {key: KEY, anchor: gauges.roles}; card.replaceChildren(...gauges.keyCard()); card.hidden = false; place(gauges.roles); };
-      gauges.roles.onpointerleave = hideCard;
+      gauges.roles.onpointerenter = () => { if (touch) return; timers.clearTimeout(hoverTimer); hover = {key: KEY, anchor: gauges.roles}; renderCard(gauges.keyCard()); card.hidden = false; place(gauges.roles); };
+      gauges.roles.onpointerleave = () => { if (!hover?.pinned) hideCard(); };
+      if (touch) {
+        gauges.roles.setAttribute('role', 'button'); gauges.roles.setAttribute('tabindex', '0'); gauges.roles.setAttribute('aria-label', 'Token gauge key: tap for details');
+        gauges.roles.onclick = () => pinCard(KEY, gauges.roles);
+        gauges.roles.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); pinCard(KEY, gauges.roles); } };
+      }
     }
     toggle.onclick = () => {
       open = !open; try { storage?.setItem(OPEN_KEY, String(open)); } catch (_) { /* display preference only */ }
@@ -355,6 +382,10 @@
       'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +
       'Under them, past a dotted line, ▾ Recently finished: programs and freestanding workers not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first together, with how long ago and a program’s last progress line. Their gauges use the key’s range ending at their last activity, on a separate shared scale; hover for their numbers.';
     doc.addEventListener?.('visibilitychange', () => tick());
+    if (touch) {
+      doc.addEventListener?.('pointerdown', event => { if (hover?.pinned && !card.contains(event.target) && !hover.anchor.contains(event.target)) hideCard(); });
+      doc.addEventListener?.('keydown', event => { if (event.key === 'Escape') hideCard(); });
+    }
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', hideCard);
     const timer = timers.setInterval(() => tick(), TICK_MS);

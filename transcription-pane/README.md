@@ -2335,8 +2335,8 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   (`opcSidebar.running`, `sessions.js` `runningItems`: the same rows, reads and activity map as Running now) and repaints
   only on a change. After the first live read, missing or loading reads keep the displayed list and its gauges; only a live
   read can remove an entry after the hold. While it reads, OpenCode's two-second activity lane keeps running even with Programs
-  hidden. Claude mode only; it hides itself on the legacy OpenCode surface, before the first live read, and says *paused*
-  while Programs shows 📦 History. No phone or iPad version.
+  hidden. The desktop strip is Claude mode only; it hides itself on the legacy OpenCode surface, before the first live read,
+  and says *paused* while Programs shows 📦 History. The phone's **Running** view reuses this same component and data below.
 - **On a second line under a program's name:** its Conductor's rough progress from the program's 📇 Card, written at each
   worker return, as wide as the entry so the name and the progress each have the whole width: a small bar and the number when the line starts with a percentage, else the line's words, ellipsized, then
   how old it is (`· 40m`); hover for the whole line, its writer and its age. It comes from the card's `progress` through
@@ -4965,8 +4965,8 @@ The page lists **Claude Code host-registered Managers**, live or sleeping, and g
 number, highest first, each primary followed by its sub-sessions, so the newest primary is always the leftmost chip; *History page
 and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
-*Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
-the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
+*Reading other sessions* below). It is one screen: **Chat · Programs · Running · ★ · Context · View** at
+the top (on a phone the six use two rows, with no squeezed labels or sideways navigation; wider, each keeps a thumb-sized
 minimum width and the row may slide sideways) with the **☀** outdoor glare switch, then **?** (❓ Help, as on the desktop), at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
@@ -4976,6 +4976,13 @@ row of toggles; each opens its panel below the row.
 The Chat status under the Manager chips reserves one line, even when empty, in ordinary and
 maximized Chat. If a notice runs past the available width, tap the row (▾) for the full text;
 tap it again (▴) to shrink it. Changes to the text never change the height of the collapsed row.
+
+**Running** fills the screen below that view bar with the desktop Dictation strip's same running and Recently finished
+entries, chart key and range, tinted fixed-width time spans, names and progress. The composer and setup are hidden only
+in this view, with their drafts and Manager selection kept. Tap an entry to read the desktop's chosen session in Chat;
+tap a chart or the color key for its existing details, then Close, tap it again or tap outside. The shared strip and its
+lazy desktop-inventory frame stop new reads while hidden; the phone Programs frame is unchanged. Reload `/m` to activate;
+no server restart is needed.
 
 **Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,

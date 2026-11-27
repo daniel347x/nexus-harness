@@ -975,7 +975,7 @@
     const scope=name=>sheet.querySelector('[data-scope="'+name+'"]');
     const tabs=[...el('views').children];
     check('phone: ★ is a tab of its own beside Chat and Programs, every tab on the 390px row, and ⋯ still shows ★ Starred once the server has item stars ['+tabs.map(n=>n.textContent).join(' · ')+']',
-      !el('stars-open').hidden&&tabs.map(n=>n.id).join()==='m-view-chat,m-view-programs,m-view-starred,m-view-context,m-view-glimpse'&&!el('view-starred').hidden&&
+       !el('stars-open').hidden&&tabs.map(n=>n.id).join()==='m-view-chat,m-view-programs,m-view-running,m-view-starred,m-view-context,m-view-glimpse'&&!el('view-starred').hidden&&
       el('view-starred').getBoundingClientRect().height>=30&&el('view-starred').getBoundingClientRect().width>=34&&el('views').scrollWidth<=el('views').clientWidth+1);
     el('more').click();await sleep(10);el('stars-open').click();await sleep(40);
     const sb=sheet.getBoundingClientRect(),cb=el('composer').getBoundingClientRect();

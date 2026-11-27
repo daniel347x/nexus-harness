@@ -10,6 +10,7 @@
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS,noteCss]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css','note-editor.css'].map(read));
+    const [runningCSS,tokensCore,runningGauges,runningStrip,gaugeFixture]=await Promise.all(['running-strip.css','tokens-core.js','running-gauges.js','running-strip.js','../tests/fixtures/tokens/gauges.json'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -22,7 +23,8 @@
         jsonCharacters:JSON.stringify(input).length,head:input,tail:input}]]}},outputBytes:null,status:'pending-or-missing'});
     window.phoneFixture={store:new Map(),storage:[],requests:[],posts:[],controls:[],reconnects:[],contexts:[],providers:[],errors:[],
       A,B,toolReads:[],clipboardReads:0,clipboardText:'',programLoads:[],viewLoads:[],rows:[B,{...A,executionId:'worker',role:'worker',title:'Not a Manager'},{...A,executionId:'native',source:'native',title:'Native history'},A],
-      now:Date.now(),mode:'ack',receiptMode:'null',receipts:new Map(),providerMode:'ok',hold:false,live:{native_session_state:'idle',primary_turn_open:false},
+       runningLoads:[],runningRequests:[],tokenReads:[],runningTokens:JSON.parse(gaugeFixture)['24h'],
+       now:Date.now(),mode:'ack',receiptMode:'null',receipts:new Map(),providerMode:'ok',hold:false,live:{native_session_state:'idle',primary_turn_open:false},
       events:[event(10,'user','Please show **the plan**.'),event(11,'assistant','| Work | State |\n| --- | --- |\n| Phone | Ready |\n\n<script>bad()<\/script>'),
         event(12,'assistant','Before the tool, **Manager prose**.',{calls:[call('secret-tool','TOOL_SECRET TOOL_INPUT')],
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
@@ -37,6 +39,34 @@
       effective:{model:'claude-opus-5-5',effort:'high'},controlMode:'applied',controlReceipts:new Map(),controlReceiptReads:[],controlSaved:[],controlRefusal:null,
       // ＋ New Manager: the host lists a fresh launch at once, still starting and with no message yet.
       newRow:(uuid,name)=>({...row(uuid,name,'2026-10-19T04:00:00Z','pending'),state:'initializing',capabilities:{nativeInput:false,controls:false,reconnect:false}})};
+    // The new view runs the actual desktop inventory, not the sidebar-only phone page, under its own inert transport.
+    const runningMock=`(()=>{
+      const fx=window.top.phoneFixture;Date.now=()=>fx.now;
+      addEventListener('error',e=>fx.errors.push('Running source: '+e.message));
+      window.fetch=async(url,options={})=>{
+        const u=new URL(String(url),window.top.location.href),q=Object.fromEntries(u.searchParams);fx.runningRequests.push([u.pathname,options.method||'GET']);
+        let data;
+        if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',status:'complete',hasMore:false,listWindowDays:7,
+          sessions:q.role==='Manager'?[fx.A,fx.B]:q.live==='1'?fx.runningRows.filter(r=>r.liveState.primary_turn_open):fx.runningRows};
+        else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:fx.now/1000,sessions:q.role==='Manager'?[]:fx.runningOC};
+        else if(u.pathname==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:fx.now/1000,active:fx.runningOC.map(r=>r.id),sessions:[]};
+        else if(u.pathname==='/api/program-cards/progress')data={schemaVersion:1,as_of:fx.now/1000,progress:fx.runningProgress};
+        else if(u.pathname==='/api/claude/turns')data={schemaVersion:1,backend:'claude',uuid:q.uuid,turnFacts:fx.runningRows.find(r=>r.uuid===q.uuid)?.turnFacts||null};
+        else if(u.pathname==='/api/opencode/turns')data={schemaVersion:1,backend:'opencode',status:'complete',firstAt:fx.runningOC[0].createdAt,lastAt:fx.runningOC[0].updatedAt};
+        else return new Response(JSON.stringify({error:'Optional fixture route unavailable'}),{status:404});
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    })();`;
+    phoneFixture.runningDocument=(async()=>{
+      let page=await read('sessions.html');
+      for(const match of [...page.matchAll(/<link[^>]+href="([^"]+)"[^>]*>/g)])page=page.replace(match[0],'<style>'+await read(match[1].replace(/^\//,''))+'</style>');
+      for(const match of [...page.matchAll(/<script src="([^"]+)"><\/script>/g)]){
+        const name=match[1].replace(/^\//,''),source=name==='tool-record-text.js'?records:name==='tool-preview-core.js'?previews:await read(name);
+        const observe=name==='sessions.js'?'document.currentScript.conversationDependencies={observe:history=>window.top.phoneFixture.runningHistory=history};':'';
+        page=page.replace(match[0],'<script>'+safe(observe+source)+'<\/script>');
+      }
+      return page.replace('<head>','<head><base href="'+base.href+'"><script>'+safe(runningMock)+'<\/script>');
+    })();
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -68,6 +98,8 @@
       Object.defineProperty(programsFrame,'src',{configurable:true,set(value){fixture.programLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');}});
       const viewFrame=document.getElementById('m-glimpse-frame');
       Object.defineProperty(viewFrame,'src',{configurable:true,set(value){fixture.viewLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');}});
+      const runningFrame=document.getElementById('m-running-source');
+      Object.defineProperty(runningFrame,'src',{configurable:true,set(value){fixture.runningLoads.push(String(value));this.setAttribute('src','about:blank');fixture.runningDocument.then(page=>this.srcdoc=page);}});
       Object.defineProperty(window,'localStorage',{value:{get length(){return fixture.store.size;},key:i=>[...fixture.store.keys()][i]??null,
         getItem:k=>{fixture.storage.push(['get',k]);if(fixture.failStorage?.('get',k))throw new Error('fixture storage read failure');return fixture.store.get(k)??null;},
         setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);if(fixture.failStorage?.('set',k,v))throw new Error('fixture storage write failure');
@@ -92,7 +124,17 @@
         }
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
         let data;
-        if(u.pathname==='/api/chatgpt/accounts'){
+        if(u.pathname==='/api/tokens'){
+          fixture.tokenReads.push(body);
+          data=JSON.parse(JSON.stringify(fixture.runningTokens));data.asOf=fixture.now/1000;data.servedAt=fixture.now;
+          if(body.gauges){const to=body.to??fixture.now/1000,from=body.from??to-body.last;
+            data.window={...data.window,last:body.last??null,from,to};data.bucket.seconds=body.bucket;data.bucket.t0=Math.floor(from/body.bucket)*body.bucket;
+            data.bucket.count=Math.ceil((to-data.bucket.t0)/body.bucket);}
+        }else if(u.pathname==='/api/claude/events'&&q.sessionRef?.startsWith('rs-')){
+          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'rs-epoch',leafRef:'rs-leaf',targetRef:null,status:'complete',change:'snapshot',
+            events:[{seq:0,uuid:'rs-message',recordRef:'rs-record',kind:'assistant',status:'stored',scope:'main',text:'Running entry conversation',calls:[]}],
+            hasMore:false,deltaCursor:'rs-delta',branches:[]});
+        }else if(u.pathname==='/api/chatgpt/accounts'){
           data={schemaVersion:1,backend:'chatgpt-accounts',available:true,active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},
             accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'mapped',label:'fixture-gpt',authPresent:true}}],operation:null};
         }else if(u.pathname==='/api/chatgpt/usage'){
@@ -239,8 +281,8 @@
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+runningCSS+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -887,6 +929,62 @@
     el('view-chat').click();await until(()=>!api.state.pollBusy);el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('returning to Chat restores both panes, reuses the sidebar iframe, and makes no Send/control/reconnect',api.state.view==='chat'&&!el('chat-view').hidden&&el('programs').hidden&&
       phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
+    // Running: the actual shared strip and actual desktop inventory, before any changes to the other views.
+    check('Running is lazy before its first tap',!el('running-source').getAttribute('src')&&phoneFixture.runningLoads.length===0&&phoneFixture.tokenReads.length===0);
+    const rsNow=phoneFixture.now/1000,rs=(uuid,title,lineage,first,last,busy)=>({...row(uuid,title,first,busy?'live':'ended'),role:lineage.kind==='conductor'?'conductor':'worker',
+      displayRole:lineage.kind==='conductor'?'conductor':'quick-worker',sessionRef:'rs-'+uuid,scopes:[{label:'main',scopeRef:'rs-main'}],state:busy?'ready':'exited',
+      createdAt:first,lineage,liveState:{primary_turn_open:busy,background_tasks:{},last_activity_at:last},turnFacts:{status:'complete',firstAt:first,lastAt:last}});
+    phoneFixture.runningRows=[
+      rs('33333333-3333-4333-8333-333333333333','[ap:FULLAA]-001 · Phone full program',{program:'FULLAA',kind:'conductor',conductorN:1,quickProgram:false,title:'[ap:FULLAA]-001 · Phone full program'},rsNow-17*86400,rsNow-60,true),
+      rs('44444444-4444-4444-8444-444444444444','[ap:QUICKA]-001 · ⚡ Phone finished program',{program:'QUICKA',kind:'conductor',conductorN:1,quickProgram:true,title:'[ap:QUICKA]-001 · ⚡ Phone finished program'},rsNow-3*86400,rsNow-600,false),
+      rs('55555555-5555-4555-8555-555555555555','Phone finished worker',{kind:'seat',quick:true,title:'Phone finished worker'},rsNow-3600,rsNow-900,false)];
+    phoneFixture.runningOC=[{id:'ses_phonejob0001',program:null,kind:'seat',quick:true,role:'worker',title:'Phone OpenCode worker',busy:true,createdAt:rsNow-7200,updatedAt:rsNow-30}];
+    phoneFixture.runningProgress={FULLAA:{text:'~40% · Phone progress',at:rsNow-60,by:'Conductor -001'}};
+    const runningWait=async fn=>{for(let i=0;i<150;i++){if(fn())return;await sleep(30);}throw new Error('Running fixture did not settle: '+el('running').textContent+' · '+phoneFixture.errors.join('; '));};
+    el('view-running').click();
+    await runningWait(()=>el('running-strip').querySelectorAll('.rs-line').length===4&&el('running-strip').querySelector('.rs-progress-fill'));
+    const rsBox=el('running-strip'),rsRows=()=>[...rsBox.querySelectorAll('.rs-line')],rsCard=rsBox.querySelector('.rs-card');
+    check('Running fills the area below the view bar, preserving the selected Manager and draft, with the original Programs frame unchanged',
+      api.state.view==='running'&&el('view-running').getAttribute('aria-pressed')==='true'&&!el('running').hidden&&el('chat-view').hidden&&el('programs').hidden&&
+      w.getComputedStyle(el('composer')).display==='none'&&w.getComputedStyle(el('extras')).display==='none'&&api.state.selected===A.executionId&&
+      box.value==='Maximize keeps this exact draft 雪'&&phoneFixture.runningLoads.join()==='/sessions?embedded=1'&&phoneFixture.programLoads.length===1&&
+      el('running').getBoundingClientRect().height>w.innerHeight-el('top').getBoundingClientRect().bottom-40);
+    check('the phone renders the same source keys, finished program and worker, progress and tinted spans with charts',
+      rsRows().every(r=>r.querySelector('.rs-gauge')&&r.lastElementChild.className==='rs-span')&&
+      rsRows().filter(r=>!r.classList.contains('rs-ended')).map(r=>r.dataset.key).join()===phoneFixture.runningHistory.runningItems().items.map(i=>i.key).join()&&
+      rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished worker')&&rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished program')&&
+      rsBox.querySelector('.rs-u-w')&&rsBox.querySelector('.rs-progress-fill').style.width==='40%');
+    const rsScrollbar=w.innerWidth-d.documentElement.clientWidth;
+    for(const width of [375,390,430]){
+      frame.style.width=(width+rsScrollbar)+'px';await sleep(40);
+      check('Running stays inside a '+width+' px phone, with no sideways page or list',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
+        rsBox.querySelector('.rs-list').scrollWidth<=rsBox.querySelector('.rs-list').clientWidth+1&&
+        rsRows().every(r=>r.getBoundingClientRect().right<=d.documentElement.clientWidth+1));
+    }
+    frame.style.width='390px';await sleep(40);
+    await runningWait(()=>rsRows()[0].querySelector('.rs-gauge').dataset.state==='data');
+    const rsGauge=rsRows()[0].querySelector('.rs-gauge');rsGauge.click();
+    rsRows()[0].dispatchEvent(new w.PointerEvent('pointerleave',{pointerType:'touch'}));
+    check('a chart tap pins the desktop numbers card at phone width instead of opening a conversation',
+      !rsCard.hidden&&rsCard.textContent.includes('Tokens ·')&&rsCard.querySelector('.rs-card-close')&&api.state.view==='running'&&
+      rsCard.getBoundingClientRect().left>=0&&rsCard.getBoundingClientRect().right<=d.documentElement.clientWidth+1);
+    rsCard.querySelector('.rs-card-close').click();rsBox.querySelector('.rs-key-roles').click();
+    check('the color key is also reachable by tap, with the existing scale and roles',!rsCard.hidden&&rsCard.textContent.includes('Token gauges: the key')&&rsCard.textContent.includes('One scale'));
+    rsCard.querySelector('.rs-card-close').click();
+    phoneFixture.runningProgress.FULLAA={text:'~55% · Phone progress updated',at:rsNow,by:'Conductor -001'};
+    phoneFixture.runningHistory.state.cards.progressNextPoll=0;await phoneFixture.runningHistory.poll();
+    await runningWait(()=>rsBox.querySelector('.rs-progress-fill').style.width==='55%');
+    check('the shown phone list follows the same existing progress poll',rsBox.textContent.includes('Phone progress updated'));
+    rsRows()[0].click();await runningWait(()=>api.state.view==='chat'&&api.state.viewer&&el('messages').textContent.includes('Running entry conversation'));
+    check('an entry tap reads the same chosen session in Chat, without changing the Manager or draft',
+      api.state.viewer.backend==='claude'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪'&&w.getComputedStyle(el('composer')).display!=='none');
+    api.leaveViewer();await until(()=>!api.state.pollBusy);
+    await sleep(50);const pausedReads=phoneFixture.runningRequests.length,pausedTokens=phoneFixture.tokenReads.length;
+    await phoneFixture.runningHistory.poll();await sleep(1100);
+    check('the hidden Running view performs no new source or token reads',phoneFixture.runningRequests.length===pausedReads&&phoneFixture.tokenReads.length===pausedTokens);
+    el('view-running').click();await runningWait(()=>!el('running-strip').hidden);
+    check('Running returns to its mounted list and inventory without reloading either frame',phoneFixture.runningLoads.length===1&&rsRows().length===4&&phoneFixture.programLoads.length===1);
+    el('view-chat').click();await until(()=>!api.state.pollBusy);
     // View: the whole /glimpse.html page in a lazy, unsandboxed same-origin frame; the Manager, its draft and its chat stay.
     const viewBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
     el('view-glimpse').click();
@@ -913,11 +1011,11 @@
     // left the row (its own check), and is put back here to measure the full row.
     const noStarTab=el('view-starred').hidden;el('view-starred').hidden=false;
     const tabRow=el('views').getBoundingClientRect();
-    const tabFacts=[views.map(n=>n.textContent).join('|')==='Chat|Programs|★|Context|View',w.innerWidth<=440,
+    const tabFacts=[views.map(n=>n.textContent).join('|')==='Chat|Programs|Running|★|Context|View',w.innerWidth<=440,
       views.every(n=>n.getBoundingClientRect().left>=tabRow.left-1&&n.getBoundingClientRect().right<=tabRow.right+1),views.every(n=>n.scrollWidth<=n.clientWidth+1),
       views.every(n=>n.getBoundingClientRect().height>=26),el('glare').getBoundingClientRect().left>=tabRow.right,el('views').scrollWidth<=el('views').clientWidth+1,
-      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1,w.getComputedStyle(el('views')).overflowX==='auto',el('context').hidden];
-    check('five primary views beside the ☀ glare switch; on a 390 px phone all five in view, none squeezed below its word, no sideways page ['+views.map(n=>Math.round(n.getBoundingClientRect().width)).join(',')+' · '+tabFacts.map(Number).join('')+']',
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1,w.getComputedStyle(el('views')).display==='grid',el('context').hidden];
+    check('six primary views in two phone rows beside ☀; every word fits without sideways scrolling ['+views.map(n=>Math.round(n.getBoundingClientRect().width)).join(',')+' · '+tabFacts.map(Number).join('')+']',
       tabFacts.every(Boolean));
     el('view-starred').hidden=noStarTab;
     check('with no ★ store on this page the ★ tab leaves the row',noStarTab);

@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. The chat status row discloses clipped text without changing notice timing. Existing paging/target policy stays; Send witnesses actual transport invocation for local non-sends and exposes the existing checked release immediately beside Send through the shared explanatory popup.,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. The chat status row discloses clipped text without changing notice timing. Existing paging/target policy stays; Send witnesses actual transport invocation for local non-sends and exposes the existing checked release immediately beside Send through the shared explanatory popup. Running is a lazy full-height view of the shared desktop strip, with a separate desktop-inventory frame and a callback into the existing phone read-only Chat path; it never changes the phone Programs frame or the selected Manager/draft merely by opening.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -5431,7 +5431,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try {
       // Programs and View are pages in frames and ★ Starred reads its own store: here only the receipts and controls the
       // Managers need, and the selected Manager's state for the composer under them.
-      if (state.view === 'programs' || state.view === 'glimpse' || state.view === 'starred') { await pollReceipts(); pollControls(); observeAway(); return; }
+      if (state.view === 'programs' || state.view === 'glimpse' || state.view === 'starred' || state.view === 'running') { await pollReceipts(); pollControls(); observeAway(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts(); pollControls(); if (state.tune) void readTune();
@@ -5442,13 +5442,44 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       await Promise.all([phoneReadChat(),observeState()]);
     } finally { state.pollBusy=false; }
   }
-  const PHONE_VIEWS=['chat','programs','starred','context','glimpse'];
+  const PHONE_VIEWS=['chat','programs','running','starred','context','glimpse'];
+  let phoneRunningPane=null;
+  // @beacon[
+  //   id=opc-pane@phoneRunningPane,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Mounts the shared Running strip once in its phone view. The lazy /sessions inventory frame supplies the desktop running/recent facts and progress without changing the phone Programs page. Its hidden ancestor pauses the existing source poll; visible also stops strip and token reads on view/tab hide. An entry uses openRunning's existing one-active/Conductor selection and its optional Read descriptor callback into phoneOpenSession; no hidden desktop conversation is opened. Touch pins the existing chart/key cards. No new server route or data projector.,
+  // ]
+  function mountPhoneRunning() {
+    const source=$('running-source');
+    if(!phoneRunningPane) {
+      phoneRunningPane=globalThis.opcRunningStrip?.mount(document,{
+        rootId:'m-running-strip',frame:()=>source,enabled:()=>true,
+        visible:()=>state.view==='running' && !document.hidden,touch:true,revealPane:()=>{},
+        openEntry:key=>source.contentWindow?.opcSidebar?.openRunning?.(key,session=>{
+          void phoneOpenSession({schemaVersion:1,type:'open-session',session});
+        })
+      });
+      source.addEventListener('load',()=>{
+        try { source.contentWindow?.opcSidebar?.shown?.(false); } catch (_) { /* the next strip tick reads a loaded source */ }
+        phoneRunningPane?.tick(true);
+      });
+    }
+    if(!source.getAttribute('src'))source.src='/sessions?embedded=1';
+    phoneRunningPane?.tick(true);
+  }
   // The scroll positions the ★ view had as it left the screen: a box that stops rendering loses them (WebKit keeps none).
   let starredPlaces=[];
   // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
   // or as the dock (m.css). Switching to another view lowers the keyboard, whichever view it goes to (Wispr keeps listening;
   // ⌨ brings it back); Chat asked for while it is already showing (Read ›, Show in conversation) keeps it, as before.
   // Programs stays mounted: tell its shared fold owner when it leaves/returns, never refold it here.
+  // @beacon[
+  //   id=opc-pane@showPhoneView,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The phone's six view buttons share this switch: preserves the Manager/draft, closes transient controls and lowers the keyboard on a different view. Programs and View stay lazy and mounted; Running mounts the shared desktop list and pauses its reads on exit, taking the area below the view bar while its composer/extras are hidden only by CSS. Returning to any original view restores the same composer and behavior. The existing Programs visibility owner still receives its own shown state.,
+  // ]
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
     setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
@@ -5459,13 +5490,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     state.view=view; document.body.dataset.view=view;
     $('chat-view').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
-    $('glimpse').hidden=view !== 'glimpse'; $('starred').hidden=view !== 'starred';
+    $('glimpse').hidden=view !== 'glimpse'; $('starred').hidden=view !== 'starred'; $('running').hidden=view !== 'running';
     for (const name of PHONE_VIEWS) $('view-'+name).setAttribute('aria-pressed',String(view === name));
     $('view-'+view).scrollIntoView?.({block:'nearest',inline:'nearest'});
     renderTarget(); state.observeNext=0;
     if (view === 'programs') {
       const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
       syncProgramManager();
+    } else if (view === 'running') {
+      mountPhoneRunning();
     } else if (view === 'glimpse') {
       // The View page loads once, on the first tap, and stays mounted (its document, scroll and choices kept); it reads
       // nothing until Dan chooses, and nothing at all while hidden. Shown again, a maximized View takes the screen again.
@@ -5478,6 +5511,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
     try { $('programs-frame').contentWindow?.opcSidebar?.shown?.(view==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
+    phoneRunningPane?.tick(true);
     stripLog?.record('view-shown:'+view);
   }
   // The frame's height as last applied (--m-viewport-height) and when: the strip log shows it, so a paste says whether the
@@ -6224,7 +6258,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the one-line chat status disclosure, the composer, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, navigation and keyboard. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
+  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the one-line chat status disclosure, the composer, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, six-view navigation and keyboard. Browser visibility also pauses/resumes a mounted Running strip. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
   // ]
   async function phoneStart() {
     try {
@@ -6471,7 +6505,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (event.source !== $('programs-frame').contentWindow || event.origin !== window.origin) return;
       phoneOpenSession(event.data);
     });
-    document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
+    document.addEventListener('visibilitychange',()=>{phoneRunningPane?.tick();if (!document.hidden) { state.nextList=0; poll(); }});
     // The clock: the visible tool rows' elapsed times tick once a second in place, then the ordinary
     // poll (its own cadence is unchanged).
     setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); renderOlder(); }},1000);

@@ -43,12 +43,12 @@
     // Layout: the ☀ at the end of the views row; on a phone (≤ 440 px) Chat · Programs · ★ · Context · View shrink to their words, so
     // all five are in view with none clipped (View is never off the right edge: L8 of [ap:830HMA]), at 390 and 375 px; the page never widens.
     const fits=()=>{const views=$('m-views'),b=button().getBoundingClientRect(),v=views.getBoundingClientRect();
-      return views.scrollWidth<=views.clientWidth+1&&b.width>=44&&b.height>=v.height-1&&Math.abs(b.top-v.top)<1&&b.left>v.right&&
-        d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].map(c=>c.textContent).join('|')==='Chat|Programs|★|Context|View'&&
+       return views.scrollWidth<=views.clientWidth+1&&b.width>=44&&b.height>=44&&b.top>=v.top-1&&b.bottom<=v.bottom+1&&b.left>v.right&&
+         d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].map(c=>c.textContent).join('|')==='Chat|Programs|Running|★|Context|View'&&
         [...views.children].every(c=>c.getBoundingClientRect().right<=v.right+1&&c.scrollWidth<=c.clientWidth+1);};
     // The page widths of real phones (desktop Chrome's frame scrollbar taken off; an iPhone's overlays): 390 and 375 (the smallest current iPhone).
     const scrollbar=390-d.documentElement.clientWidth,width=async px=>{frame.style.width=(px+scrollbar)+'px';await sleep(30);return d.documentElement.clientWidth===px;};
-    check('☀ sits at the end of the views row, thumb-sized; all five views in view, none clipped, on a 390 px phone',await width(390)&&fits());
+    check('☀ sits beside the two view rows, thumb-sized; all six views fit without clipping on a 390 px phone',await width(390)&&fits());
     check('… and on a 375 px phone',await width(375)&&fits());
     frame.style.width='390px';await sleep(30);
     // Without glare nothing changes: the phone's own colours and sizes.

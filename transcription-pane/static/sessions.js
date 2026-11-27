@@ -2062,11 +2062,14 @@
     //   id=opc-pane@openRunning,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A click on a Running strip line: opens in the Conversation pane the entry's one active session, else its newest Conductor (a program) or its lead (a freestanding tree), through the same browse/openOpenCode a Programs row's conversation chip uses. Returns what it opened, or null when the entry is gone.,
+    //   comment=A Running entry's one active session, else its newest Conductor or freestanding lead: desktop opens through browse/openOpenCode as before; an optional openSession callback receives the phone Read descriptor instead, without opening a hidden desktop conversation. Selection and returned key/role/name are unchanged; null when gone. The phone reuses this small adapter from its lazy desktop-inventory frame, leaving the phone Programs sidebar and its own mode untouched.,
     // ]
-    function openRunning(key) {
+    function openRunning(key,openSession=null) {
       const tree=state.tree;if(sidebarOnly || state.archive || !tree || typeof key!=='string')return null;
-      const open=it=>{showPane('conversation');if(it.backend==='opencode')void openOpenCode(it.row);else void browse(it.row);
+      const open=it=>{
+        if(openSession)openSession(it.backend==='opencode'?{backend:'opencode',id:it.row.id,title:nodeName(it),label:ROLE_BADGE[nodeRole(it)] || 'OpenCode',program:sessionProgram(it.row),
+          kind:it.row.kind || null,role:typeof it.row.role==='string'?it.row.role:null,ocRole:nodeRole(it)}:claudeOpen(it.row,nodeName(it)));
+        else {showPane('conversation');if(it.backend==='opencode')void openOpenCode(it.row);else void browse(it.row);}
         return {key:it.key,role:nodeRole(it),name:nodeName(it)};};
       const p=tree.programs.find(x=>x.key===key);
       if(p) {
@@ -2078,7 +2081,8 @@
       if(it){const active=subtree(it).filter(ownActive);return open(active.length===1?active[0]:it);}
       const row=(state.sidebarRoots || []).find(r=>'r:'+identityOf(r)===key);
       if(!row)return null;
-      showPane('conversation');void browse(row);return {key,role:realRole(row),name:displayName(row)};
+      if(openSession)openSession(claudeOpen(row,displayName(row)));else {showPane('conversation');void browse(row);}
+      return {key,role:realRole(row),name:displayName(row)};
     }
     // @beacon[
     //   id=opc-pane@recentItems,
