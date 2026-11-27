@@ -677,7 +677,7 @@
     progress('Refining ' + what + '… ' + said);
     const note = !core.noteContext ? {} : session
       ? core.noteContext({ kind: 'session', shown: !!history.trim(), title: open.context.title })
-      : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.item ? 'item' : 'session' });
+      : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.view ? 'view' : open.context?.item ? 'item' : 'session' });
     const request = core.buildRequest({ transcription, parts: refineParts(), history, historyBoundaries: data?.historyBoundaries,
       draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note });
     open.lastRequest = request;  // for checks: exactly what went
@@ -723,7 +723,7 @@
     }
     const session = open.context?.session || null, history = data?.history || '';
     const note = session ? core.noteContext({ kind: 'session', shown: !!history.trim(), title: open.context.title })
-      : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.item ? 'item' : 'session' });
+      : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.view ? 'view' : open.context?.item ? 'item' : 'session' });
     const request = opcStructure.request({ core, parts: refineParts(), history, historyBoundaries: data?.historyBoundaries || [], draft: text, between: note.between });
     open.lastStructureRequest = request;  // for checks: exactly what went
     const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';

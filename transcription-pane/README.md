@@ -3428,7 +3428,8 @@ desktop page and `/m`.
    such line and that box stays empty, which is a correct answer. The mapping is many to many and says so: each block gets a draft of exactly
    the words that answer it (three blocks, words for two: two drafts, one empty box), and words that answer several blocks give each of them its
    own draft, never one for the first alone. `REPLY_WRITER_SYSTEM_ADDITION` carries the rules: best effort; his own wording
-   verbatim where it is good, filled in a little where it reads thin and a little more for a tiny stub; never an invented question or opinion; first
+   verbatim, however long (only the dictation cleanup, formatting, and a joining word where his instruction to the writer is lifted out), and only a
+   tiny stub filled in to a sentence or two; never an invented question or opinion; first
    person to the Manager; never repeating the summary or answering the question. Words that only steer the summary stay blank; a wish for more than
    the turn says (*I'd like more detail*) is something to say, so it is drafted. `splitDraft` runs after `parseBlocks`, which notes share and which is
    unchanged: the text before the first bare marker is the summary and the text after it the draft, so nothing after a marker can reach the quote,

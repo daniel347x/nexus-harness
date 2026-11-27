@@ -136,7 +136,7 @@
   function noteContext({ item = '', after = '', kind = 'item', shown = false, title = '' } = {}) {
     item = String(item || ''); after = String(after || '');
     const name = String(title || '').replace(/\s+/g, ' ').trim();
-    const subject = kind === 'session' ? (shown ? substitute(REFINE_NOTE_SUBJECTS.sessionShown, { '{{session_name}}': name ? ' “' + name + '”' : '' }) : REFINE_NOTE_SUBJECTS.session)
+    const subject = kind === 'view' ? REFINE_NOTE_SUBJECTS.view : kind === 'session' ? (shown ? substitute(REFINE_NOTE_SUBJECTS.sessionShown, { '{{session_name}}': name ? ' “' + name + '”' : '' }) : REFINE_NOTE_SUBJECTS.session)
       : item.trim() ? REFINE_NOTE_SUBJECTS.item : REFINE_NOTE_SUBJECTS.unread;
     const between = [];
     if (item.trim()) between.push({ text: substitute(REFINE_NOTE_ITEM_PREAMBLE, { '{{noted_item}}': item }), stable: true });
