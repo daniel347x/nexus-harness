@@ -578,7 +578,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with registry recovery and verified binding plus the existing model and Kimi admission. After binding, ensure the full program's allocator overlay entry, carry optional queue words and lift resume-released holds unless keep-hold. Keep archived rows birth cards seals and inbox wakes unchanged.,
+#   comment=Seat either Conductor backend with registry recovery and verified binding plus existing admission. After binding, ensure the full overlay entry and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Self-handoffs do neither, so posture cannot release a hold from a handoff. Keep archived rows birth cards seals and inbox wakes unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -588,7 +588,8 @@ async def run(args: argparse.Namespace) -> int:
     binding and never treats unknown count evidence as a refusal. Dan's model ruling checks the resolved successor
     before any registry write, never modifying its running predecessor.
     A bound launch ensures the full overlay entry and carries explicit queue words;
-    only an external resume, not a self-resume handoff, lifts a resume-released hold."""
+    only an external resume advances the card's resumed_at and lifts a resume-released
+    hold. A self-resume handoff does neither, including for a halted or done card."""
     program = args.program
     handoff_incomplete = False
     core = ap_core(program)
@@ -1141,7 +1142,7 @@ async def run(args: argparse.Namespace) -> int:
                       "   (a re-run refuses as OUT OF SYNC: this session already carries the row's title)")
             return 1
         print(f"✅ bound: row -{n:03d}.{bind_field} = {sid}")
-        if args.resume:
+        if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
         from oc_allocator_queue import event
         await event(f'[ap:{core.upper()}]', args, words=short, ensure=not bool(qp),

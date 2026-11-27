@@ -1609,8 +1609,9 @@ Full launches ensure an entry. Quick launches write one only with an optional `-
 A quick card's transition to done queues removal without delaying the card; a full done entry is dormant until seal.
 Every seal route removes its entry, including the App and daily quick seal. Archiving's disabled timer stays disabled.
 Resumes lift `release: resume` unless `--keep-hold` is passed to `launch`, `steer` or `seal --reopen`.
-A Conductor's `--self-resume` handoff does not lift a hold. A quick Unseal, confirmed halted-card resume,
-actual Claude process resume and the formal `follow-up [ap:F]: …` line do; a word in prose does not.
+A Conductor's `--self-resume` handoff neither lifts a hold nor advances the card's `resumed_at`, so it cannot
+satisfy posture's resume-release backstop. A quick Unseal, confirmed halted-card resume, actual Claude process
+resume and the formal `follow-up [ap:F]: …` line do release a resume hold; a word in prose does not.
 New holds default to `resume` and carry factual `held_at`; the other releases are `dan`, `sealed [ap:X]` and `at TIME`.
 Posture reports released holds for the allocator to `lift`, and measured one-hour runaways with their program contributors.
 Every running, non-held program is governed unless `unlined: true`; unlisted programs use `important, flexible`

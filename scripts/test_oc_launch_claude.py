@@ -852,13 +852,45 @@ def test_birth_purpose_admission_precedes_even_quota_recovery(env, monkeypatch, 
     assert not env.wf.edits and not env.cards and not env.pins.path.parent.exists()
 
 
-def test_resume_stamp_only_after_confirmed_bind_and_self_resume_also_stamps(env, monkeypatch):
-    stamps = []
-    monkeypatch.setattr(oc_launch, 'resume_card', stamps.append)
+@pytest.mark.parametrize("self_resume", [True, False])
+def test_self_resume_keeps_hold_and_card_stamp_while_real_resume_releases_both(env, tmp_path, monkeypatch, self_resume):
+    import oc_allocator_queue as queue
+    import oc_card
+    import oc_posture as posture
+    import program_cards as pc
+    from test_oc_allocator_queue import Page
+
     assert launch()[0] == 0
-    assert stamps == [PROG]
-    assert launch(self_resume=True, model=None, variant=None, authority=None)[0] == 0
-    assert stamps == [PROG, PROG]
+    current = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    env.host.records[current].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
+                                     native_state_required=True, native_session_state="idle", primary_turn_open=False)
+    now = 1_800_000_000.0
+    cards = pc.ProgramCards(tmp_path / "cards", tmp_path / "card-locks", clock=lambda: now)
+    parts = pc.replace_parts({}, by="Scratch fixture", at=now - 7200, purpose="Scratch purpose",
+                             result="Completed scratch work", state="done", owed=[])
+    original = cards._save({"schemaVersion": pc.SCHEMA_VERSION, "core": "PROG01", "root": PROG,
+                            "card": "scratch-card", "title": "Scratch program", "kind": "full", **parts,
+                            "resumed_at": now - 86400, "written_at": now - 7200})
+    page = Page('```yaml\nallocator_queue:\n  - program: "[ap:PROG01]"\n    words: Scratch program\n'
+                '    hold: Scratch hold\n    release: resume\n    note: Scratch note\n'
+                f'    held_at: "{posture.iso(now - 3600)}"\n```\n')
+    held = posture.parse_queue(page.note)["entries"][0]
+    monkeypatch.setattr(oc_card, "ProgramCards", lambda: cards)
+
+    async def event(program, args, **kwargs):
+        await queue.lifecycle(page, program, args, page="[ap:SCRTCH]", **kwargs)
+
+    monkeypatch.setattr(queue, "event", event)
+    assert launch(self_resume=self_resume)[0] == 0
+    card = cards.load(PROG)
+    assert posture.parse_queue(page.note)["entries"][0]["held"] is self_resume
+    assert posture.hold_release(held, card, set(), now)[0] is not self_resume
+    if self_resume:
+        assert card == original  # No new quiet-drift grace or Result supersession, even for a done card.
+        assert not page.edits
+    else:
+        assert card["resumed_at"] == now > card["result"]["at"]
+        assert page.edits  # The real lifecycle writer lifted the hold, not just a mocked hook.
 
 
 def test_bound_full_launch_ensures_queue_and_carries_resume_flags(env, monkeypatch):
