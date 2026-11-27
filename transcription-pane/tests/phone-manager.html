@@ -3,7 +3,7 @@
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
 (async()=>{
-  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(RUNNING_ONLY)console.info('Phone Running check',name,!!ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const RUNNING_ONLY=new URLSearchParams(location.search).has('running');
   const report=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);document.body.dataset.testPassed=String(checks.every(x=>x.passed));};
