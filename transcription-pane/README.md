@@ -2323,7 +2323,10 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
 - **First to latest activity:** between the sparkline and the name, a smaller, lighter gray span shows how long the entry
   has been going, or how long it took: `2w 3d`, `3d 7h`, `7h 30m`. It floors both units and always keeps the second unit at
   or above an hour (`2w 0d`, `3d 0h`, `1h 0m`); under an hour, whole minutes (`30m`), under a minute, `<1m`.
-  Unknown endpoints leave it hidden, with no empty gap. It uses the listed sessions' existing `programFacts`: first activity
+  The time is right-aligned in a fixed `9ch` box, wide enough for practical spans such as `88w 6d` and `23h 59m`.
+  Unknown endpoints keep that box empty, so names still line up. The gauge column reserves the widest current canvas
+  across running and finished entries, including rows without a gauge; the finished section's rows share the running
+  rows' left edge. It uses the listed sessions' existing `programFacts`: first activity
   (creation when the first is unknown) to latest activity, never a clock ticking to now or a seal time. A freestanding
   worker includes its subtree. The sparkline stays at the far left, and progress still starts under the name.
 - **Where it reads:** nothing of its own. Once a second it reads the sessions frame's Programs list
@@ -2338,23 +2341,27 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   `GET /api/program-cards/progress?cores=…` (`sessions.js` `loadProgramProgress`), asked on the sidebar's ten-second clock
   only while the strip has read this list within fifteen seconds and only for the active programs; a pane server without
   the route answers 404 and is asked again in five minutes. Nothing computes or interpolates it.
-- **▾ Recently finished, under the entries past a dotted line (2026-11-27, Manager-Session-333):** the programs, full and
-  quick, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
+- **▾ Recently finished, under the entries past a dotted line:** full and quick programs and freestanding quick workers,
+  forks and forklifts, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
   default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30; remembered,
   `pane_running_recent_count`; *5 of 41 in 3d* when more fall in the window), so an entry that drops off the list is still
   there to find, while the running count stays plain. The section sits well apart from the entries on a very mild red. Each is a dashed box: the same first-to-latest activity span before the name, how long
-  ago it was last active, and on a second line its card's last progress line (often a final *100% · waiting on Dan*). At its
-  left, the same token gauge uses the **range selected in the gauges' key**, ending at **that program's last activity**,
+  ago it was last active, and for a program on a second line its card's last progress line (often a final *100% · waiting on Dan*). At its
+  left, the same token gauge uses the **range selected in the gauges' key**, ending at **that entry's last activity**,
   not now: choosing 1 h shows its final hour. Finished gauges share their **own** vertical scale, separate from running,
   so a large finished program cannot flatten the live charts. The shared role key includes both lists; hover a finished
   gauge for its exact end time, tokens by seat role and per-model bars, as for a running gauge. The route already accepts
   fixed windows (`gauges: true`, `from`, `to`, `bucket`): one cached answer per distinct end and range, read serially with
   the existing running request, revisited on a new ledger build, only while the finished rows show. A failed or unsupported
   read leaves a baseline (or the last good numbers); it never substitutes the live window or breaks the strip. Hover
-  and click as for a running entry (a click opens its newest Conductor). It folds on its own (remembered,
-  `pane_running_recent_open`), appears only when a program was last active within three days, and never repeats an entry
+  and click as for a running entry (its newest Conductor, or the freestanding worker). It folds on its own (remembered,
+  `pane_running_recent_open`), appears only when an entry was last active within three days, and never repeats an entry
   the list still shows, its 30-second hold included. From `opcSidebar.recent` (`sessions.js` `recentItems` /
-  `recentPrograms`: the 40 newest by `programFacts.activityAt`); their progress lines are asked with the running programs'.
+  `recentPrograms`: the 40 newest programs by `programFacts.activityAt`, merged with quiet freestanding trees and flat quick
+  rows from the same loaded inventory). An unknown last activity is omitted. All kinds share one newest-first order and
+  the same show count: five newer workers can occupy the default five ahead of an older program, without a separate filter.
+  Program progress lines are asked with the running programs'; workers need no new read, poll or server source, and the
+  existing finished-gauge matching already handles their `ledger.sessions` trees.
 
 Code: `static/running-strip.js` (`mount`, `spanText`, `progressParts`, `ageText`, `recentView`), `running-strip.css`,
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's

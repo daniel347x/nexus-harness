@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'
 const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
 
 class Node {
-  constructor(tag = 'div', doc = null) { this.tag = tag; this.doc = doc; this.children = []; this.parentNode = null; this.dataset = {}; this.attributes = {}; this.style = {}; this.hidden = false; this.content = ''; this.className = ''; this.listeners = new Map(); }
+  constructor(tag = 'div', doc = null) { this.tag = tag; this.doc = doc; this.children = []; this.parentNode = null; this.dataset = {}; this.attributes = {}; this.style = {setProperty(k, v) { this[k] = v; }}; this.hidden = false; this.content = ''; this.className = ''; this.listeners = new Map(); }
   get textContent() { return this.content + this.children.map(c => c.textContent).join(''); }
   set textContent(v) { this.content = String(v); for (const c of this.children) c.parentNode = null; this.children = []; }
   get firstChild() { return this.children[0] || null; }
@@ -26,7 +26,7 @@ class Node {
   getBoundingClientRect() { return {left: 10, top: 40, bottom: 56}; }
 }
 
-function fixture({snapshot = null, recent = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, now = 0} = {}) {
+function fixture({snapshot = null, recent = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -59,7 +59,7 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
     state.now = end;
   };
   const gauges = withGauges ? {syncs: [], drops: [], slots: new Map(),
-    slot(key) { if (this.slots.has(key)) return this.slots.get(key); const node = new Node('canvas', doc); this.slots.set(key, node); return node; },
+    slot(key) { if (missingGauges.includes(key)) return null; if (this.slots.has(key)) return this.slots.get(key); const node = new Node('canvas', doc); node.style.width = '48px'; this.slots.set(key, node); return node; },
     sync(items, visible, ended = []) { this.syncs.push({items: Array.from(items), visible, ...(ended.length ? {ended: Array.from(ended)} : {})}); return false; },
     drop(key) { this.drops.push(key); this.slots.delete(key); }} : null;
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
@@ -142,6 +142,19 @@ for (const withGauges of [false, true]) test('activity spans are appended last, 
   f.state.recent = live([{...recent.items[0], lastAt: null}, recent.items[1]]); f.strip.tick();
   assert.equal(listR.children[0], ended); assert.equal(ended.lastChild.hidden, true);
   assert.doesNotMatch(ended.getAttribute('aria-label'), /from first to latest activity/);
+});
+
+test('one shared gauge track reserves the widest running or finished gauge, including rows with no slot', () => {
+  const now = 100_000_000, last = now / 1000 - 60, running = SNAP.items.slice(0, 2);
+  const recent = live([finished('s:worker-ended', 'quick-worker', 'Ended worker', last, {firstAt: last - 60, lastAt: last})]);
+  const f = fixture({snapshot: live(running), recent, now, withGauges: true, missingGauges: [running[1].key]});
+  assert.equal(f.box.style['--rs-gauge-track'], '54px', '48 pixels plus its existing 6 pixel gap');
+  assert.equal(f.list.children[1].firstChild.className, 'rs-name', 'no placeholder was inserted in the DOM');
+  f.gauges.slots.get('s:worker-ended').style.width = '62px'; f.strip.tick();
+  assert.equal(f.box.style['--rs-gauge-track'], '68px', 'a wider finished canvas owns the same column on every row');
+  f.gauges.slots.get('s:worker-ended').style.width = '50px'; f.strip.tick();
+  assert.equal(f.box.style['--rs-gauge-track'], '56px', 'a changed bucket width is picked up by the existing tick');
+  assert.equal(fixture({snapshot: SNAP}).box.style['--rs-gauge-track'], '0px', 'no gauges anywhere need no gauge column');
 });
 
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {
@@ -363,6 +376,21 @@ test('recentView keeps what finished within the window, newest first, never an e
   assert.deepEqual([capped.items.length, capped.total, capped.items[0].name, capped.items[29].name], [30, 45, 'M0', 'M29']);
   assert.deepEqual([api.recentView(many, '1h', now, new Set(), 5).items.length, api.recentView(many, '1h', now, new Set(), 5).total], [5, 45]);
   assert.deepEqual([api.agoText(s - 30, now), api.agoText(s - 600, now), api.agoText(null, now)], ['just now', '10m ago', 'unknown']);
+});
+
+test('Recently finished mixes workers and programs by latest activity under the same default show count', () => {
+  const now = 100_000_000, s = now / 1000, workers = Array.from({length: 5}, (_, i) => finished('s:worker-' + i, 'quick-worker', 'Worker ' + i, s - i - 1));
+  const program = finished('p:OLDER1', 'full', 'Older program', s - 100);
+  const f = fixture({snapshot: live([]), recent: live([program, ...workers]), now});
+  const list = f.list.querySelector('.rs-recent-list');
+  assert.deepEqual(list.children.map(row => row.dataset.key), workers.map(item => item.key), 'five newer workers occupy all five slots, without a kind preference');
+  assert.equal(f.list.querySelector('.rs-recent-summary').textContent, '· 5 of 6 in 1d');
+  list.children[0].onfocus(); assert.match(f.card.textContent, /quick worker · not running · last active just now/);
+  list.children[0].onclick(); assert.deepEqual(f.state.opens, [workers[0].key]);
+  f.state.snapshot = live([{...workers[0], busy: 1}]); f.strip.tick();
+  assert.ok(!list.children.some(row => row.dataset.key === workers[0].key), 'a worker now held as running is not repeated');
+  assert.equal(list.children.at(-1).dataset.key, program.key);
+  assert.match(f.list.querySelector('.rs-recent-toggle').title, /programs and freestanding workers/);
 });
 
 test('Recently finished: under the entries, past a dotted line, a folding section with its window at the right; hover and click as for a running entry', () => {

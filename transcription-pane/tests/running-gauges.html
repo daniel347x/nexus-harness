@@ -24,9 +24,9 @@
     w.addEventListener('error',e=>errors.push(e.message));w.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
     const FULL='[ap:FULLAA]',QUICK='[ap:QUICKA]';
     const item=(key,kind,name,ledger,extra={})=>({key,kind,name,title:name,handle:null,busy:1,waiting:0,lines:['its Programs facts'],sessions:[],opens:'it',ledger,started:T0-6*H,firstAt:T0-6*H,lastAt:T0,...extra});
-    const ITEMS=[item('p:FULLAA','full','Full one',{program:FULL},{progress:{text:'~40% · Leg 3 of 5: the App rows',at:T0-2400,by:'Conductor -001'}}),item('p:QUICKA','quick','Quick one',{program:QUICK},{progress:{text:'two lines: the parser ~60%, the App rows just started',at:T0-3600,by:'Conductor -001'}}),
-      item('s:ses_inbox19','quick-worker','Inbox-019',{sessions:['ses_inbox19','ses_helpjob']}),item('s:job','quick-worker','A small job',{sessions:['job']}),
-      item('s:cc-fork1','forklift','🚜 the quick fixture',{sessions:['cc-fork1']}),item('s:cc-quiet','quick-worker','A job gone quiet',{sessions:['cc-quiet']}),
+    const ITEMS=[item('p:FULLAA','full','Full one',{program:FULL},{firstAt:T0-27*60,progress:{text:'~40% · Leg 3 of 5: the App rows',at:T0-2400,by:'Conductor -001'}}),item('p:QUICKA','quick','Quick one',{program:QUICK},{firstAt:T0-3*H-31*60,progress:{text:'two lines: the parser ~60%, the App rows just started',at:T0-3600,by:'Conductor -001'}}),
+      item('s:ses_inbox19','quick-worker','Inbox-019',{sessions:['ses_inbox19','ses_helpjob']},{firstAt:T0-17*86400}),item('s:job','quick-worker','A small job',{sessions:['job']},{firstAt:T0-7*86400+H}),
+      item('s:cc-fork1','forklift','🚜 the quick fixture',{sessions:['cc-fork1']},{firstAt:T0-30}),item('s:cc-quiet','quick-worker','A job gone quiet',{sessions:['cc-quiet']},{firstAt:T0-59*60}),
       item('s:cc-none','quick-worker','A stranger to the ledger',{sessions:['cc-none']},{firstAt:null,lastAt:null}),item('s:cc-new','fork','🍴 just started',{sessions:['cc-new']},{started:EDGE+60})];
     const state={snapshot:{schemaVersion:1,source:'live',items:ITEMS},recent:[],asked:[],opens:[],next:false,fail:false,oldFixed:false};
     const RANGE={3600:'1h',21600:'6h',86400:'24h',604800:'7d',2592000:'30d'};
@@ -58,13 +58,26 @@
     // ================================================================ a gauge at the left of every entry
     const lines=rows();
     check('eight entries, each a line that starts with its gauge: a canvas, then the name, state and progress cell, with the activity span appended last',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress','rs-span'])&&r.firstElementChild.tagName==='CANVAS'));
+    const SPANS=['27m','3h 31m','2w 3d','6d 23h','<1m','59m',null,'6h 0m'];
     check('the activity span sits between the far-left gauge and the name, smaller and gray, labelled from first to latest activity',
       lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),s=rect(span),g=rect(r.firstElementChild),n=rect(r.querySelector('.rs-name')),style=w.getComputedStyle(span);
-        return span.textContent==='6h 0m'&&g.right<=s.left&&s.right<=n.left&&Math.abs(n.left-s.right-6)<0.5&&s.top>=g.top-2&&
+        return span.textContent===SPANS[lines.indexOf(r)]&&g.right<=s.left&&s.right<=n.left&&Math.abs(n.left-s.right-6)<0.5&&s.top>=g.top-2&&
           style.fontSize==='10px'&&style.opacity==='0.85'&&style.color===w.getComputedStyle(r.querySelector('.rs-state')).color&&
-          span.title==='6h 0m from first to latest activity'&&r.getAttribute('aria-label').includes(span.title);}));
+          span.title===span.textContent+' from first to latest activity'&&r.getAttribute('aria-label').includes(span.title);}));
+    const nameLeft=r=>rect(r.querySelector('.rs-name')).left,aligned=rs=>rs.every(r=>Math.abs(nameLeft(r)-nameLeft(rs[0]))<0.5);
+    check('different span lengths share one fixed-width box, right-aligned beside names that start at the same pixel',
+      aligned(lines)&&lines.every(r=>Math.abs(rect(r.querySelector('.rs-span')).width-rect(lines[0].querySelector('.rs-span')).width)<0.01)&&
+      lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),range=d.createRange();range.selectNodeContents(span);
+        return w.getComputedStyle(span).textAlign==='right'&&Math.abs(range.getBoundingClientRect().right-rect(span).right)<0.5&&span.scrollWidth<=span.clientWidth;}));
+    const probe=d.createElement('span');probe.className='rs-span';lines[0].append(probe);
+    const candidates=['88w 6d','888w 6d','23h 59m','6d 23h','59m','<1m'];
+    check('the fixed box fits the widest practical candidates in the actual span font, without clipping',
+      candidates.every(text=>{probe.textContent=text;return probe.scrollWidth<=probe.clientWidth;}));
+    probe.remove();
     const unknownSpan=lines[6].querySelector('.rs-span'),unknownName=lines[6].querySelector('.rs-name');
-    check('an unknown span is hidden with no extra gap after the gauge',unknownSpan.hidden&&!shown(unknownSpan)&&Math.abs(rect(unknownName).left-rect(lines[6].firstElementChild).right-6)<0.5);
+    check('an unknown span is invisible but keeps its box and the same name column',
+      unknownSpan.hidden&&w.getComputedStyle(unknownSpan).visibility==='hidden'&&shown(unknownSpan)&&
+      Math.abs(rect(unknownSpan).width-rect(lines[0].querySelector('.rs-span')).width)<0.01&&Math.abs(rect(unknownName).left-nameLeft(lines[0]))<0.5);
     // No gauge is a supported mount too: exercise all four gauge/span combinations with the actual stylesheet.
     const noGaugeBox=d.createElement('section');noGaugeBox.id='span-no-gauge-fixture';noGaugeBox.className='running-strip';
     noGaugeBox.innerHTML='<button class="rs-toggle"></button><span class="rs-summary"></span><div class="rs-list"></div><div class="rs-card" hidden></div>';
@@ -72,11 +85,27 @@
     const noGaugeDoc={getElementById:id=>id==='running-strip'?noGaugeBox:d.getElementById(id),createElement:tag=>d.createElement(tag),body:d.body,defaultView:w,hidden:false,addEventListener(){}};
     const noGauge=w.opcRunningStrip.mount(noGaugeDoc,{frame:()=>({contentWindow:{opcSidebar:{running:()=>({schemaVersion:1,source:'live',items:[ITEMS[0],ITEMS[6]]})}}}),gauges:null,storage:null,timers:{setInterval(){},clearInterval(){}}});
     const bare=[...noGaugeBox.querySelectorAll('.rs-line')],contentLeft=r=>rect(r).left+parseFloat(w.getComputedStyle(r).borderLeftWidth)+parseFloat(w.getComputedStyle(r).paddingLeft);
-    check('without a gauge, a known span starts at the content edge; without either, the name starts there, with progress still under its name',
+    check('without gauges, known and unknown spans still reserve one box and align the names, with progress under its name',
       bare.length===2&&Math.abs(rect(bare[0].querySelector('.rs-span')).left-contentLeft(bare[0]))<0.5&&
-      Math.abs(rect(bare[1].querySelector('.rs-name')).left-contentLeft(bare[1]))<0.5&&
+      aligned(bare)&&w.getComputedStyle(bare[1].querySelector('.rs-span')).visibility==='hidden'&&
       Math.abs(rect(bare[0].querySelector('.rs-progress')).left-rect(bare[0].querySelector('.rs-name')).left)<0.5);
     noGauge.stop();noGaugeBox.remove();
+    // A partial gauge adapter: running and finished rows can have a wide, narrow or absent canvas without moving names.
+    const mixedBox=d.createElement('section');mixedBox.className='running-strip';mixedBox.innerHTML=noGaugeBox.innerHTML;pane.append(mixedBox);
+    const mixedDoc={...noGaugeDoc,getElementById:id=>id==='running-strip'?mixedBox:d.getElementById(id)};
+    mixedBox.querySelector('.rs-list').replaceChildren();
+    const endAt=EDGE-600,mixedRunning=[ITEMS[0],{...ITEMS[6],key:'s:no-gauge'}],mixedFinished=[
+      item('s:ended-wide','quick-worker','Ended wide',{sessions:['job']},{endedAt:endAt,lastAt:endAt,firstAt:endAt-2*H}),
+      item('s:ended-none','fork','Ended without a gauge',{sessions:['cc-none']},{endedAt:endAt-1,lastAt:null,firstAt:null})];
+    const mixedGauges={slot(key){if(key==='s:no-gauge'||key==='s:ended-none')return null;const c=d.createElement('canvas');c.className='rs-gauge';c.style.width=key==='s:ended-wide'?'62px':'48px';c.style.height='14px';return c;},sync(){return false;},drop(){}};
+    const mixed=w.opcRunningStrip.mount(mixedDoc,{frame:()=>({contentWindow:{opcSidebar:{running:()=>({schemaVersion:1,source:'live',items:mixedRunning}),recent:()=>({schemaVersion:1,source:'live',items:mixedFinished})}}}),
+      gauges:mixedGauges,storage:null,timers:{setInterval(){},clearInterval(){}}});
+    const matrix=[...mixedBox.querySelectorAll('.rs-line')];
+    check('one gauge track aligns running and finished names, with different span lengths, an unknown span and missing gauges',
+      matrix.length===4&&aligned(matrix)&&mixedBox.style.getPropertyValue('--rs-gauge-track')==='68px'&&
+      matrix[1].firstElementChild.className==='rs-name'&&matrix[3].firstElementChild.className==='rs-name'&&
+      matrix.every(r=>r.lastElementChild.className==='rs-span'));
+    mixed.stop();mixedBox.remove();
     check('progress sits on its own second line: a percentage bar and label, or the words, without changing the token gauge',
       lines[0].querySelector('.rs-progress-fill').style.width==='40%'&&lines[0].querySelector('.rs-progress-pct').textContent==='~40%'&&
       lines[1].querySelector('.rs-progress-text').textContent===ITEMS[1].progress.text&&!lines[1].querySelector('.rs-progress-bar')&&lines[2].querySelector('.rs-progress').hidden);
@@ -202,6 +231,8 @@
       ended().every(r=>{const s=r.querySelector('.rs-span'),n=r.querySelector('.rs-name');return s===r.lastElementChild&&s.textContent==='3d 7h'&&shown(s)&&
         rect(r.firstElementChild).right<=rect(s).left&&rect(s).right<=rect(n).left&&Math.abs(rect(r.querySelector('.rs-progress')).left-rect(n).left)<0.5&&
         r.getAttribute('aria-label').includes('3d 7h from first to latest activity');}));
+    check('finished names share the running names’ exact left edge despite their section border',
+      aligned([...rows().filter(r=>r.matches('.rs-line')), ...ended()]));
     check('each fixed request is the selected duration ending at that program’s own last activity, never now',
       same(fixedReads(),state.recent.map(it=>G.finishedRequest('24h',it.endedAt)))&&ended().every(r=>{const m=gauges.model(r.dataset.key);return m.answer.window.to===m.item.endedAt&&m.answer.window.from===m.item.endedAt-86400&&m.answer.window.to!==m.answer.asOf;}));
     check('finished bars use their own shared scale, leave running unchanged, and draw pixel for pixel using each window’s own role indexes',
@@ -226,6 +257,14 @@
       ended().every(r=>r.firstElementChild.dataset.state==='error'&&!above(r.firstElementChild)&&baseline(r.firstElementChild)===r.firstElementChild.width)&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
     enter(ended()[0]);enter(ended()[0].firstElementChild);await sleep(10);
     check('the unsupported finished window says why on its hover instead of showing the current window’s numbers',/historical gauges are not supported/.test(card.textContent));
+    // A finished worker tree uses the existing historical matching path; use a window already in this fixture's ledger.
+    state.oldFixed=false;state.recent=[item('s:ended-worker','quick-worker','Finished worker',{sessions:['job']},
+      {endedAt:Object.values(F)[0].end,firstAt:T0-6*H,lastAt:Object.values(F)[0].end,busy:0})];
+    select.value='24h';select.dispatchEvent(new w.Event('change'));strip.tick(true);await sleep(80);
+    const workerRow=ended()[0],workerModel=gauges.model('s:ended-worker');
+    check('a finished worker gets its session-tree gauge through the existing fixed-window matcher, with no new transport',
+      workerRow?.dataset.key==='s:ended-worker'&&workerModel?.match.how==='sessions'&&workerModel.item.ledger.sessions[0]==='job'&&
+      workerModel.answer.window.to===state.recent[0].endedAt&&workerRow.firstElementChild.tagName==='CANVAS'&&aligned([...rows().filter(r=>r.matches('.rs-line')),workerRow]));
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);

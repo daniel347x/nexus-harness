@@ -2084,14 +2084,14 @@
     //   id=opc-pane@recentItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: the programs, full and quick, with nothing busy or waiting now (recentPrograms: at most 40, newest programFacts.activityAt first, in seconds), each with its name, handle, endedAt (that last activity), firstAt (programFacts.firstAt, else its earliest creation) and lastAt (activityAt) for the span before its name, ledger.program and earliest session start for its token gauge, its card's progress line when loaded (loadProgramProgress asks for these too) and the hover lines runningItems gives a program. The strip picks the window and leaves out anything it still lists as running; the gauge uses the running range ending at endedAt. History pauses it as it pauses runningItems; no read, store or timer of its own.,
+    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: programs (recentPrograms: at most 40) and freestanding quick workers, forks and forklifts with nothing busy or waiting now, merged newest programFacts.activityAt first in seconds. Freestanding trees and flat quick rows mirror runningItems with the same kind, name, handle, hover lines, ledger session ids and creation fallback; the whole subtree supplies firstAt and lastAt, with endedAt equal to lastAt and an unknown end omitted. Programs keep their handle, endedAt, firstAt, lastAt, ledger.program, start and card progress. The strip picks the window and show count without a preference by kind, leaving out anything it still holds as running; finished gauges already match programs or session trees over the range ending at endedAt. History pauses it as it pauses runningItems; no new read, store, poll or server source.,
     // ]
     function recentItems() {
       const tree=state.tree;
       if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
       if(state.archive)return {schemaVersion:1,source:'history',items:[]};
       if(!tree)return {schemaVersion:1,source:'loading',items:[]};
-      return {schemaVersion:1,source:'live',items:recentPrograms().map(p=>{
+      const items=recentPrograms().map(p=>{
         const facts=p.facts,starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
           ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
@@ -2099,7 +2099,31 @@
           lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
           opens:'its Conductor'};
-      })};
+      });
+      const now=Date.now()/1000;
+      for(const it of tree.forest?.top || []) {
+        if(activityOf(it.key).any)continue;
+        const section=forestSection(it);if(section===MANAGER_SECTION)continue;
+        const members=subtree(it),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
+        const facts=programFacts(members.map(n=>({backend:n.backend,row:n.row})),now,state.listWindowDays);
+        if(facts.activityAt===null)continue;
+        const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
+        items.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),busy:0,waiting:0,
+          ledger:{sessions:members.map(node=>node.id)},started:it.created || null,firstAt:facts.firstAt ?? (it.created || null),lastAt:facts.activityAt,endedAt:facts.activityAt,
+          title:nodeName(it),lines:stripRowLines(it),sessions:[],opens:'it'});
+      }
+      // The same no-lineage quick rows runningItems lists, using only the already loaded row.
+      for(const row of state.sidebarRoots || []) {
+        const key='r:'+identityOf(row);
+        if(activityOf(key).any || role(row)==='subagent' || groupOf(row)!==QUICK_SECTION)continue;
+        const ledgerId=isOpenCode(row)?row.id:typeof row.executionId==='string'?row.executionId:CLAUDE_UUID.test(row.uuid || '')?'cc-'+row.uuid:null;
+        const started=inventoryCreated(row) || null,facts=programFacts([{backend:isOpenCode(row)?'opencode':'claude',row}],now,state.listWindowDays);
+        if(facts.activityAt===null)continue;
+        items.push({key,kind:'quick-worker',name:displayName(row),handle:typeof row.socket==='string' && row.socket.trim()?row.socket.trim():null,busy:0,waiting:0,
+          ledger:{sessions:typeof ledgerId==='string' && ledgerId?[ledgerId]:[]},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,endedAt:facts.activityAt,
+          title:displayName(row),lines:[roleLabel(row),sessionStatus(row,false),...claudeTurnTimes(row).split('\n')],sessions:[],opens:'it'});
+      }
+      return {schemaVersion:1,source:'live',items:items.sort((a,b)=>b.endedAt-a.endedAt)};
     }
     // The programs with nothing busy or waiting now, newest last activity first (at most 40): recentItems' rows, and the extra cores loadProgramProgress asks for.
     function recentPrograms() {

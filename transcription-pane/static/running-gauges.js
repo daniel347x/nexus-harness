@@ -8,7 +8,8 @@
 // (PROBE, nextCheck), and has no timer of its own: the strip's tick drives it, so nothing is asked while the list is
 // hidden, folded or empty, or the tab is away. A gauge's hover gives its tokens by seat role, each role split by model beside
 // it (gauges.models; a server from before models names none, and the roles stand alone). Finished gauges use the existing fixed
-// windows, one per distinct end, with the same range ending at each program's last activity. The first half is DOM-free
+// windows, one per distinct end, with the same range ending at each entry's last activity. Programs and worker trees use
+// the same matchEntry path. The first half is DOM-free
 // (Node tests it: tests/running-gauges.test.cjs).
 const opcRunningGauges = (() => {
   const C = globalThis.opcTokensCore || (typeof require === 'function' ? require('./tokens-core.js') : null);
@@ -20,7 +21,7 @@ const opcRunningGauges = (() => {
   // hour, 15 min for six, an hour for a day, six hours for a week, a day for thirty days).
   const gaugeBucket = seconds => [...C.BUCKETS].reverse().find(size => seconds / size >= MIN_BARS) || C.BUCKETS[0];
   const gaugeRequest = id => ({schemaVersion: C.SCHEMA, last: rangeOf(id)[2], bucket: gaugeBucket(rangeOf(id)[2]), gauges: true});
-  // Fixed windows already belong to the gauges route: the same duration and bucket, ending at this program's last activity.
+  // Fixed windows already belong to the gauges route: the same duration and bucket, ending at this entry's last activity.
   const finishedRequest = (id, end) => ({schemaVersion: C.SCHEMA, from: end - rangeOf(id)[2], to: end, bucket: gaugeBucket(rangeOf(id)[2]), gauges: true});
 
   // ---- one colour for every seat role
@@ -198,7 +199,7 @@ const opcRunningGauges = (() => {
   //   id=opc-pane@mountRunningGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Running strip's token gauges: slot gives each running or finished row its canvas; sync(items, visible, finished) receives only finished rows showing; drop forgets a row; card gives its tokens by seat role and per-model bars. The running request stays gaugeRequest (last and bucket); finishedRequest uses the route's existing from/to support for the same duration ending at each endedAt. Equal ends share an answer. One request is in flight, including historical reads; the strip tick and tokens-core nextCheck/PROBE follow the ledger, with no extra timer. Fixed answers stay until their window or the ledger build changes; failures retain the last good numbers and retry after the existing minute, unsupported windows leave only a baseline. Hidden or folded lists ask nothing. Repaint matches ledger keys, draws the same seat-role stacks in whole device pixels and fits one shared role key; running gauges retain their own largest-bar scale, finished gauges share a separate largest-bar scale so they never flatten the live charts. Each model carries its own answer so role/model indexes and the hover's exact end time stay local to its window. Reads only.,
+  //   comment=The Running strip's token gauges: slot gives each running or finished row its canvas; sync(items, visible, finished) receives only finished rows showing, programs and worker trees alike through the same matchEntry; drop forgets a row; card gives its tokens by seat role and per-model bars. The running request stays gaugeRequest (last and bucket); finishedRequest uses the route's existing from/to support for the same duration ending at each endedAt. Equal ends share an answer. One request is in flight, including historical reads; the strip tick and tokens-core nextCheck/PROBE follow the ledger, with no extra timer. Fixed answers stay until their window or the ledger build changes; failures retain the last good numbers and retry after the existing minute, unsupported windows leave only a baseline. Hidden or folded lists ask nothing. Repaint matches ledger keys, draws the same seat-role stacks in whole device pixels and fits one shared role key; running gauges retain their own largest-bar scale, finished gauges share a separate largest-bar scale so they never flatten the live charts. Each model carries its own answer so role/model indexes and the hover's exact end time stay local to its window. Reads only.,
   // ]
   function mount(box, {list = box?.querySelector('.rs-list'), storage = globalThis.localStorage, transport = null, clock = () => Date.now() / 1000} = {}) {
     if (!box || !C) return null;
@@ -221,7 +222,7 @@ const opcRunningGauges = (() => {
     if (!key) { key = el('div', 'rs-key'); key.hidden = true; if (list?.parentNode === box && box.insertBefore) box.insertBefore(key, list); else box.append(key); }
     const swatches = el('span', 'rs-key-roles'), more = el('span', 'rs-key-more'), note = el('span', 'rs-key-note'), select = el('select', 'rs-range');
     more.hidden = true; note.hidden = true; more.title = 'More seat roles are drawn than fit on this line: hover the key for all of them.';
-    const RANGE_TITLE = 'The range every gauge shows: running up to the ledger’s newest build, recently finished up to each program’s last activity. A bar is 5 min for 1 h, 15 min for 6 h, 1 h for 24 h, 6 h for 7 d and a day for 30 d.';
+    const RANGE_TITLE = 'The range every gauge shows: running up to the ledger’s newest build, recently finished up to each entry’s last activity. A bar is 5 min for 1 h, 15 min for 6 h, 1 h for 24 h, 6 h for 7 d and a day for 30 d.';
     for (const [id, label] of RANGES) { const option = el('option', '', label); option.value = id; select.append(option); }
     select.value = state.range; select.setAttribute('aria-label', 'Range of the token gauges');
     select.title = RANGE_TITLE;

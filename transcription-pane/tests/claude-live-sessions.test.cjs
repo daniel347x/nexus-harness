@@ -3695,3 +3695,38 @@ test('Running strip: recentItems lists the programs not running now, newest last
   assert.deepEqual([fallback.firstAt,fallback.lastAt],[4000,4500],'a missing member start falls back to the existing start on finished entries too');
   f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.recentItems())),{schemaVersion:1,source:'history',items:[]});
 });
+
+test('Running strip: recentItems mirrors quiet freestanding trees and flat quick rows, with no new reads and no active or unknown-end entries',async()=>{
+  const r=stripRows(),quiet=at=>({primary_turn_open:false,background_tasks:{},last_activity_at:at});
+  r.idle.liveState=quiet(4500);
+  r.lead.liveState=quiet(9100);r.lead.turnFacts={status:'complete',firstAt:5100,lastAt:9000};
+  r.fork.liveState=quiet(9200);r.forklift.liveState=quiet(9300);r.manager.liveState=quiet(9900);
+  const helper=seat(970,{kind:'helper',quick:true,parentSeat:r.lead.executionId,title:'Ended helper'},{createdAt:5050,turnFacts:{status:'complete',firstAt:5060,lastAt:9500}}),
+    flat=seat(971,{}, {lineage:undefined,title:'Flat ended',createdAt:7000,turnFacts:{status:'complete',firstAt:7010,lastAt:9700}}),
+    unknown=seat(972,{kind:'seat',quick:true,title:'No endpoint'}),
+    active=seat(973,{kind:'seat',quick:true,title:'Still working'},{...busyLive,turnFacts:{status:'complete',firstAt:8000,lastAt:9800}}),
+    other=seat(974,{}, {lineage:undefined,role:'history',displayRole:'history',cwd:'/r/elsewhere',title:'Other history',turnFacts:{status:'complete',firstAt:8000,lastAt:9900}}),
+    ocChild=ocRow('endedchild',{program:null,kind:'helper',parentSeat:r.lead.executionId,createdAt:5500,updatedAt:9600}),
+    ocLead=ocRow('endedlead',{program:null,kind:'seat',quick:true,title:'OpenCode ended',createdAt:8000,idleAt:9400});
+  r.claude.push(helper,flat,unknown,active,other);
+  const f=stripFixture(r,{oc:[ocChild,ocLead]});await f.api.list();await f.api.ocList();await f.api.pollOpenCodeActivity();
+  const before=f.requests.length+f.ocRequests.length,snap=JSON.parse(JSON.stringify(f.api.recentItems())),items=snap.items;
+  assert.equal(f.requests.length+f.ocRequests.length,before,'recentItems only projects the already loaded inventory');
+  assert.deepEqual(items.map(i=>[i.kind,i.name,i.endedAt]),[
+    ['quick-worker','Flat ended',9700],['quick-worker','Strip job',9600],['quick-worker','OpenCode ended',9400],
+    ['fork','🍴 launch X',9300],['forklift','🚜 fix Y',9200],['quick','Idle one',4500]]);
+  const tree=items.find(i=>i.key==='s:'+r.lead.executionId);
+  assert.deepEqual([tree.firstAt,tree.lastAt,tree.endedAt,tree.started,tree.handle,tree.opens],[5060,9600,9600,5000,'[ap:SOCKST]','it']);
+  assert.deepEqual(tree.ledger,{sessions:[r.lead.executionId,helper.executionId,ocChild.id]});
+  assert.deepEqual([tree.busy,tree.waiting,tree.sessions],[0,0,[]]);
+  assert.ok(tree.lines.some(line=>line.includes('for Manager-Session-305')),'the same Programs hover facts');
+  const flatItem=items.find(i=>i.name==='Flat ended'),ocItem=items.find(i=>i.name==='OpenCode ended');
+  assert.ok(flatItem.key.startsWith('r:'));assert.deepEqual([flatItem.firstAt,flatItem.lastAt,flatItem.ledger.sessions],[7010,9700,[flat.executionId]]);
+  assert.deepEqual([ocItem.firstAt,ocItem.lastAt,ocItem.ledger.sessions],[8000,9400,[ocLead.id]]);
+  assert.ok(!items.some(i=>/No endpoint|Still working|Other history|Manager-Session-305|Ended helper/.test(i.name)),'no unknown end, active tree, Other, Manager or separately repeated child');
+  const row=f.api.state.inventory.find(row=>row.executionId===helper.executionId);row.liveState={primary_turn_open:true};
+  f.api.inventory(true);
+  assert.ok(!f.api.recentItems().items.some(i=>i.key===tree.key),'one active descendant removes the whole freestanding tree');
+  assert.equal(f.api.openRunning(flatItem.key).key,flatItem.key,'an ended flat worker remains openable through the existing path');
+  f.api.state.archive={};assert.deepEqual(JSON.parse(JSON.stringify(f.api.recentItems())),{schemaVersion:1,source:'history',items:[]});
+});
