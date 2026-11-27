@@ -1355,8 +1355,9 @@
         check(row.facts.display.role==='assistant'&&row.facts.prose.hasProse&&row.node.classList.contains('turn-final')&&/unavailable/i.test(row.node.textContent));
       });
       await arm('P5.25','Copy text reads current exact source while selected DOM stays old',async check=>{
-        const original=HClone(actualData().events[1]),row=rowOf(actor,original),words=row.prose.textContent;
+        const original=HClone(actualData().events[1]),row=rowOf(actor,original);
         const selection=select(actor,row.prose),current={...original,text:'# Current row source\n\nExact **Markdown**, Unicode 🌱 and trailing space. '};
+        const words=selection.toString(),{anchorNode,anchorOffset,focusNode,focusOffset}=selection;
         try{
           publish(current);
           const opened=await menu(row,'Copy text');
@@ -1365,8 +1366,12 @@
           await until(()=>storage.getItem('fixture_copied')!==null,'row-source copy completed');
           const read=reader.requests.slice(before).some(request=>request.method==='GET'&&
             (request.query.fromSeq===String(current.seq)||request.query.ref===current.star.ref));
-          check(storage.getItem('fixture_copied')===current.text&&selection.toString()===words,
-            {copied:storage.getItem('fixture_copied'),rowReadObserved:read});
+          const selectionWitness={words:selection.toString()===words,anchorNode:selection.anchorNode===anchorNode,
+            anchorOffset:selection.anchorOffset===anchorOffset,focusNode:selection.focusNode===focusNode,focusOffset:selection.focusOffset===focusOffset};
+          check(storage.getItem('fixture_copied')===current.text&&Object.values(selectionWitness).every(Boolean),
+            {copied:storage.getItem('fixture_copied'),expected:current.text,rowReadObserved:read,selectionWitness,
+              selectionBefore:words,selectionAfter:selection.toString(),
+              offsetsBefore:[anchorOffset,focusOffset],offsetsAfter:[selection.anchorOffset,selection.focusOffset]});
         }finally{release(actor);}
       });
       await arm('P5.25','an unavailable displayed body still copies by row read, never the placeholder',async check=>{
@@ -1500,10 +1505,17 @@
       });
       await arm('P5.43','unselected head and tools update while selected prose stays held',async check=>{
         const before=heldRow.meta?.textContent;
+        const selection=w.getSelection(),words=selection.toString(),{anchorNode,anchorOffset,focusNode,focusOffset}=selection;
         latest={...latest,time:latest.time+100,model:'latest-model',effort:'xhigh'};
         publish(latest);
-        check(heldRow.prose.textContent===held.text&&heldRow.meta?.textContent!==before&&heldRow.model?.textContent.includes('latest-model'),
-          {caption:heldRow.meta?.textContent,model:heldRow.model?.textContent});
+        const selectionWitness={words:selection.toString()===words,anchorNode:selection.anchorNode===anchorNode,
+          anchorOffset:selection.anchorOffset===anchorOffset,focusNode:selection.focusNode===focusNode,focusOffset:selection.focusOffset===focusOffset};
+        check(proseText(heldRow)===held.text&&heldRow.meta?.textContent!==before&&heldRow.model?.textContent.includes('latest-model')&&
+          Object.values(selectionWitness).every(Boolean),
+          {caption:heldRow.meta?.textContent,model:heldRow.model?.textContent,captionBefore:before,
+            heldWords:held.text,proseWords:proseText(heldRow),selectionWitness,
+            selectionBefore:words,selectionAfter:selection.toString(),
+            offsetsBefore:[anchorOffset,focusOffset],offsetsAfter:[selection.anchorOffset,selection.focusOffset]});
       });
       await arm('P5.45','release paints only the newest selected-row version',async check=>{
         latest={...latest,text:'Newest released words'};publish(latest);release(actor);await frames(actor);
