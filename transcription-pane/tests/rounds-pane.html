@@ -503,6 +503,78 @@
        record(name,result.passed,result);
      }
 
+     // T26e: a size-only pass must reach the real painter and the list's rectangle-rule head.
+     {
+       const name="P3.31 a docked list's width or height change repaints its clips and recounts its head",
+         uuid='66666666-6666-4666-8666-666666666666',
+         session={...A,sessionRef:'p331-session',uuid,executionId:'cc-'+uuid,title:'Resized rounds fixture',
+           scopes:[{scopeRef:'p331-main',label:'main'}]},
+         data=build('W','claude:'+session.executionId),native=inert.transport,lib=hw.opcSeenLatest,
+         originalWidth=list.clientWidth,requests=[];
+       data.R[1].reply.text='A short reply keeps its whole text until a narrower pane wraps it into more lines. '.repeat(3);
+       let release,holdPoll=false,lastPaint,paintCalls=0,result={passed:false};
+       const gate=new Promise(resolve=>release=resolve);
+       const resizeRounds=async wanted=>{
+         const outer=frame.getBoundingClientRect(),inside=inner.getBoundingClientRect(),divider=he('rounds-divider').getBoundingClientRect(),
+           x=outer.left+inside.left+divider.left+4,y=outer.top+inside.top+divider.top+60,delta=list.clientWidth-wanted;
+         await mouse('move',x,y);await mouse('press',x,y);await mouse('drag',x+delta,y);await mouse('release',x+delta,y);await frames();
+       };
+       inert.transport=async(url,init)=>{
+         const address=new URL(String(url),location.href),q=Object.fromEntries(address.searchParams);
+         if(address.pathname!=='/api/claude/events'||q.sessionRef!==session.sessionRef)return native(url,init);
+         inert.requests.push(String(url));requests.push({url:String(url),held:holdPoll&&!!q.cursor?.startsWith('p331-delta-')});
+         if(holdPoll&&q.cursor?.startsWith('p331-delta-'))await gate;
+         const cursor=q.cursor||'',at=cursor?Number(cursor.split('-').at(-1)):q.fromSeq!==undefined?Number(q.fromSeq):data.E.length-100,
+           end=cursor.startsWith('p331-delta-')?data.E.length:Math.min(data.E.length,at+100),more=end<data.E.length;
+         return response(env('claude',{sessionRef:session.sessionRef,scopeRef:session.scopes[0].scopeRef,fileEpoch:'p331-epoch',leafRef:'leaf',
+           events:data.E.slice(at,end).map(event=>({...event,calls:q.lean?event.calls.map(call=>({id:call.id,block:call.block,name:call.name})):event.calls})),
+           status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'p331-forward-'+end:null,
+           deltaCursor:'p331-delta-'+end,branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})}));
+       };
+       hw.opcSeenLatest={...lib,paintRounds(...args){
+         if(args[0]===list){lastPaint=args;paintCalls++;}
+         return lib.paintRounds.apply(this,args);
+       }};
+       try{
+         if(button('rounds').getAttribute('aria-pressed')!=='true'){button('rounds').click();await frames();}
+         await resizeRounds(650);
+         await api.browse(session);
+         await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60&&
+           ![...api.state.outlines.values()].some(outline=>outline.epoch==='p331-epoch'&&outline.reading),'P3.31 complete unchanged rounds');
+         api.setFollow(false,{byScroll:true});holdPoll=true;
+         panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));list.scrollTop=0;await frames();
+         api.controls();await frames();
+         const target=()=>[...list.children].find(entry=>entry.whole?.uuid===data.R[1].reply.uuid)?.querySelector('.round-text'),
+           before={width:list.clientWidth,height:list.clientHeight,head:he('history-rounds-summary').textContent,
+             clip:target()?.dataset.clip,items:api.state.roundItems,version:api.state.rounds.version,
+             entries:[...list.children],posts:inert.posts.length,stars:inert.starPosts.length,calls:paintCalls};
+         if(!lastPaint||before.clip!=='whole'||!p3HeadMatches(p3RectangleHead()))
+           throw Error('The open docked list must start with a whole short preview and a correct head');
+         await resizeRounds(180);api.controls();await frames();
+         const actual={width:list.clientWidth,height:list.clientHeight,text:he('history-rounds-summary').textContent,
+           label:he('history-rounds-summary').getAttribute('aria-label'),clip:target()?.dataset.clip,paintWidth:target()?.width},
+           callsAfterPass=paintCalls-before.calls,version=api.state.rounds.version;
+         // Repaint with the real painter's last actual inputs, outside the measured controls pass.
+         lib.paintRounds.apply(lib,lastPaint);
+         const expected={...p3RectangleHead(),clip:target()?.dataset.clip,paintWidth:target()?.width};
+         if(before.width===actual.width||before.clip===expected.clip)
+           throw Error('The real divider must change the short preview from whole to clipped');
+         result={passed:shown(panel)&&panel.parentElement===he('rounds-pane')&&api.state.roundItems===before.items&&
+           version===before.version&&before.entries.every((entry,i)=>list.children[i]===entry)&&
+           actual.text===expected.text&&actual.label===expected.label&&actual.clip===expected.clip&&
+           inert.posts.length===before.posts&&inert.starPosts.length===before.stars,
+           before:{width:before.width,height:before.height,head:before.head,clip:before.clip,version:before.version},
+           actual,expected,callsAfterPass,version,markWrites:inert.posts.length-before.posts,
+           starWrites:inert.starPosts.length-before.stars,requests};
+       }catch(error){result={passed:false,failureKind:'fixture failure',reason:String(error.stack||error),requests};}
+       finally{
+         release();inert.transport=native;hw.opcSeenLatest=lib;
+         try{await resizeRounds(originalWidth);if(api.state.session?.sessionRef===session.sessionRef)await api.browse(A);}
+         catch(error){result.passed=false;result.cleanupError=String(error.stack||error);}
+       }
+       record(name,result.passed,result);
+     }
+
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
     check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}

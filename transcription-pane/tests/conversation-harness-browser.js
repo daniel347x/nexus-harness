@@ -2385,6 +2385,96 @@
       }
     });
 
+    // T26e adopts the P32 checker's two actual-layout arms, with fixture polling held.
+    await arm("P3.30 a row-layout change with no scroll keeps the pill's counts",async()=>{
+      const arms=[],equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b),
+        counts=s=>({above:s.above,here:Math.max(0,s.total-s.above-s.below),below:s.below,total:s.total}),
+        geometry=v=>({top:v.scrollTop,height:v.clientHeight,width:v.clientWidth});
+      for(const mode of ['saved note','thinking disclosure']){
+        const data=p3Data(40);
+        for(const event of data.events)if(event.text){
+          event.text='Short fixture prose for row '+event.seq+'.';event.textBytes=H.bytes(event.text);
+        }
+        data.events[2].thinking[0].text='Thinking with enough actual text to move reply ends.\n\n'.repeat(80);
+        const library=await H.makeLibraryFixture({count:data.events.length,fixture:data});
+        for(const entry of Object.values(library.entries))delete entry.note;
+        const r=H.makeReader({fixtures:[data],library,origin:location.origin}),
+          probe={ledger:0,list:0,dots:0,intervalsHeld:0},capture=(w,src)=>{
+            onAsset(w,src);
+            if(!/(?:^|\/)seen-latest\.js$/.test(src))return;
+            const lib=w.opcSeenLatest;
+            w.opcSeenLatest={...lib,create(...args){
+              const tracker=lib.create.apply(this,args);
+              return {...tracker,rounds(...input){
+                probe.ledger++;probe.input=input;probe.fresh=()=>tracker.rounds.apply(tracker,input);
+                return tracker.rounds.apply(tracker,input);
+              }};
+            },paintRounds(...args){probe.list++;return lib.paintRounds.apply(this,args);}};
+            // The existing loader owns this clock. Hold only its recurring fixture callbacks,
+            // before the exact sessions asset consumes the dependency; no asset is text-patched.
+            const body=w.document.body,append=body.append;
+            body.append=function(...nodes){
+              for(const node of nodes)if(node.conversationDependencies){
+                const clock=node.conversationDependencies.clock;
+                node.conversationDependencies.clock={...clock,setInterval(){probe.intervalsHeld++;return 0;},clearInterval(){}};
+                body.append=append;
+              }
+              return append.apply(this,nodes);
+            };
+          };
+        const a=await mount('desktop','p3-layout-'+arms.length,r,{onAsset:capture});
+        try{
+          await a.dispatch({type:'open',source:data.source});await a.w.opcItemStars.ready;
+          a.api.setFollow(false,{byScroll:true});
+          const v=a.d.getElementById('history-viewport'),pill=a.d.getElementById('history-latest-badge');
+          for(const row of a.api.state.rows.values()){
+            for(const block of row.thinking||[])block.node.open=false;
+            const toggle=row.node.toggleAttribute;
+            row.node.toggleAttribute=function(...args){if(args[0]==='data-message-starred')probe.dots++;return toggle.apply(this,args);};
+          }
+          v.scrollTop=0;await frames(a);openPanel(a);await frames(a);
+          await until(()=>![...a.api.state.outlines.values()].some(outline=>outline.reading),'P3.30 outline settled');
+          a.api.controls();await frames(a);
+          const event=data.events[mode==='saved note'?1:2],
+            row=[...a.api.state.rows.values()].find(row=>row.seq===event.seq),
+            before={geometry:geometry(v),counts:counts(ledger(a)),pill:pill.textContent,bottom:row.node.getBoundingClientRect().bottom,
+              items:a.api.state.roundItems,key:a.api.state.passKeys?.ledger?.slice(),posts:p3Posts(r).length,
+              readMarks:marksWrites(r).length,reads:r.requests.filter(q=>q.lane==='read').length},
+            view=v.getBoundingClientRect(),target=row.node.getBoundingClientRect();
+          if(!probe.fresh||!probe.intervalsHeld||!before.counts.here||target.bottom<=view.top||target.bottom>=view.bottom)
+            throw Error('The real tracker, held polling and an on-screen unread reply are required');
+          probe.ledger=probe.list=probe.dots=0;
+          const words='A real note paragraph that makes the first reply taller.\n\n'.repeat(50);
+          if(mode==='saved note')await a.w.opcItemStars.saveNote(event.star.key,words);
+          else row.thinking[0].node.open=true;
+          await frames(a);a.api.controls();await frames(a);
+          const displayed=counts(ledger(a)),actualPill=pill.textContent,operations={ledger:probe.ledger,row:probe.dots,list:probe.list},
+            expected=counts(probe.fresh()),expectedPill=[expected.above&&'↑'+expected.above,expected.here&&'●'+expected.here,expected.below&&'↓'+expected.below].filter(Boolean).join(' '),
+            after={geometry:geometry(v),counts:displayed,pill:actualPill,bottom:row.node.getBoundingClientRect().bottom},
+            posts=p3Posts(r).slice(before.posts),kept=entries(a),listTop=list(a).scrollTop,focus=a.d.activeElement;
+          probe.ledger=probe.list=probe.dots=0;
+          const trace=domJournal(a);
+          try{a.api.controls();}finally{trace.finish();}
+          const control={ledger:probe.ledger,row:probe.dots,list:probe.list,
+            entryOperations:trace.ops.filter(op=>op.kind==='row'||op.kind==='list').length};
+          const layoutPassed=equal(before.geometry,after.geometry)&&after.bottom>before.bottom&&
+            !equal(before.counts,expected)&&equal(displayed,expected)&&actualPill===expectedPill&&
+            a.api.state.roundItems===before.items&&r.requests.filter(q=>q.lane==='read').length===before.reads&&
+            marksWrites(r).length===before.readMarks&&
+            (mode==='saved note'?a.w.opcItemStars.noteOf(event.star.key)===words&&posts.length===1&&posts[0].path==='/api/marks/item-favorites':
+              row.thinking[0].node.open&&posts.length===0),
+            controlPassed=Object.values(control).every(value=>value===0)&&kept.every((entry,i)=>entries(a)[i]===entry)&&
+              list(a).scrollTop===listTop&&a.d.activeElement===focus;
+          arms.push({mode,passed:layoutPassed&&controlPassed,layoutPassed,controlPassed,
+            before:{geometry:before.geometry,counts:before.counts,pill:before.pill,bottom:before.bottom},after,expected,expectedPill,
+            sameLedgerKey:before.key?before.key.every((value,i)=>value===a.api.state.passKeys.ledger[i]):null,
+            operations,control,intervalsHeld:probe.intervalsHeld,markWrites:marksWrites(r).length-before.readMarks,
+            posts:posts.map(q=>({path:q.path,body:q.body}))});
+        }finally{a.dispose();}
+      }
+      report("P3.30 a row-layout change with no scroll keeps the pill's counts",arms.length===2&&arms.every(arm=>arm.passed),{arms});
+    });
+
     const evidence=window.conversationFixtureEvidence || {};
     window.conversationFixtureEvidence={...evidence,u26Rounds:results};
   }
