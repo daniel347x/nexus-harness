@@ -26,14 +26,14 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): the model's resident rows as round items from facts, the round-reads store it watches, the shared engine's ledger over them; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, lean pages with an ordinary fallback, retained on failure and retried, no cap), its totals (complete or not) and a Programs row's count.,
+  //   comment=The one Rounds owner of a conversation view (C6): the model's resident rows as round items from facts, the round-reads store it watches, the shared engine's ledger over them; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, lean pages with an ordinary fallback, retained on failure and retried, no cap), its totals (complete only for the counted membership, outline view and epoch) and a Programs row's count.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
     const facts = new Map();   // rowId → {signature, projection, item}: each resident row projected once per version
     let list = null, dirty = true, cleared = false, watched = null, watchKey = null;
     const outlines = new Map(), outlineState = new WeakMap();
-    let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null;
+    let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null, latestCoverage = null;
     const count = {value: null, partial: true, refreshing: false, unsupported: false,
       sig: undefined, revision: null, counted: null, reads: null, peekAt: null, failedAt: null};
     const off = typeof model?.subscribe === 'function' ? model.subscribe(patch => {
@@ -173,12 +173,16 @@
     function selectTotalKey(d) {
       const key = d ? d.key.join('|') : null;
       if (key !== totalKey) {
-        totalKey = key; latestTotal = null; latestReads = false; retainedTotal = null;
+        totalKey = key; latestTotal = null; latestReads = false; retainedTotal = null; latestCoverage = null;
       }
     }
     function viewerComplete() {
       const o = outline();
-      return !!o && o.epoch === host.epoch?.() && o.state === 'completeThrough';
+      // Coverage belongs to the count, not just the outline: an outline can advance between ledger passes.
+      // Reference checks certify the last pass without reading items or forcing another regroup.
+      return !!o && o.epoch === host.epoch?.() && o.state === 'completeThrough' && !!latestCoverage &&
+        !dirty && !cleared && latestCoverage.items === list && latestCoverage.view === o.view &&
+        latestCoverage.epoch === o.epoch && latestCoverage.epoch === model.snapshot().epoch;
     }
     function rounds() {
       const d = descriptor(), current = items(), tracker = host.tracker?.();
@@ -186,9 +190,11 @@
       if (!d || !current || !tracker) return null;
       const store = reads(), run = model.snapshot();
       if (store && !d.archive) start({background: true});
+      const view = outlineView();
       const ledger = tracker.rounds(d.key.join('|'), current, {epoch: run.epoch, end: run.coverage.atEnd && !d.archive,
-        history: d.archive, outline: outlineView(), tasks: host.tasks?.() || [], reads: store});
+        history: d.archive, outline: view, tasks: host.tasks?.() || [], reads: store});
       latestReads = !!store; latestTotal = ledger.total;
+      latestCoverage = {items: current, view, epoch: run.epoch};
       if (viewerComplete()) retainedTotal = latestTotal;
       return ledger;
     }
