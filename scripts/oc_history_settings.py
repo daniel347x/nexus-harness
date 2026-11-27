@@ -32,6 +32,7 @@ DEFAULTS = {
     'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     'trim_sealed_days': 7,
     'trim_freestanding_days': 7,  # a conversation of no program: ended and idle this long (Dan, 11-27)
+    'trim_program_idle_days': 7,  # in a program not sealed: idle this long before the program's own newest activity
     'trim_enabled': False,
     'measure_dir': '~/.local/state/opencode-companion/archive/measure',
     'measure_keep': 30,
@@ -88,6 +89,7 @@ class Settings:
     lock_dir: str
     trim_sealed_days: int | float
     trim_freestanding_days: int | float
+    trim_program_idle_days: int | float
     trim_enabled: bool
     measure_dir: str
     measure_keep: int | float

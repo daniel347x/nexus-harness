@@ -32,7 +32,8 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     assert loaded == {**expanded_defaults(tmp_path), 'trim_enabled': True,
                       'library_dir': repository['library_dir'],
                       'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane')}
-    assert len(loaded) == 27
+    assert len(loaded) == 28
+    assert loaded['trim_program_idle_days'] == 7  # a program not sealed: idle this long before its newest activity
     assert loaded['retention_rules_enabled'] is False and loaded['trim_plans_keep'] == 3
     library = settings.load()
     assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'

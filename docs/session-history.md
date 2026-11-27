@@ -180,20 +180,49 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    parked seat base, and every live doorbell waiter's target (R3) and holder; if
    any of them cannot be read, every freestanding conversation stays. A live or
    busy one stays (R3), and so does a session-starred one (R4).
-2. **R2:** the ledger must say the program was sealed at least
-   `trim_sealed_days` ago, and its seal note must still say `state: sealed`.
-   Reopened or unsealed programs stay; seal-node creation time is not the age.
-   The seal note is the one the index line names (for an archived root, in the
-   seals Dock), else the root pointer's; both notes are HTML-unescaped before
-   parsing, since some are stored with `&quot;`.
-3. **R3:** nothing in the program may be live or waiting on either backend.
-   Claude uses the existing busy and owner-proved-gone predicates; OpenCode
-   uses its active-session API.
+2. **R2:** a sealed program goes whole: the ledger must say it was sealed at
+   least `trim_sealed_days` ago, and its seal note must still say `state: sealed`;
+   seal-node creation time is not the age. The seal note is the one the index
+   line names (for an archived root, in the seals Dock), else the root pointer's;
+   both notes are HTML-unescaped before parsing, since some are stored with
+   `&quot;`. Sealed less than `trim_sealed_days` ago, the program stays whole.
+   **A program that is not sealed** (no ledger line: never sealed, or reopened)
+   is trimmed one conversation at a time: **a conversation goes once it has ended
+   and its last activity is at least `trim_program_idle_days` (7) before the
+   program's own newest activity, unless the program still needs it.** The
+   newest activity is that of any of its sessions, the Conductor's included, not
+   the clock; a program whose activity resumes after a quiet spell longer than 7
+   days is measured as it was before it woke, for its first 7 days
+   (`program_newest`), so a question to its Conductor after a holiday makes
+   nothing trimmable by itself. Kept whatever their age (none of these looks at
+   time): anything live or busy (R3); anything the program's state names, by
+   session id (whole, or `cc-` + 8 hex, `ses_` + 8) or by socket handle, in its
+   root note (registry rows, `policy`, `quick_state`: `worker_sessions`,
+   `active_socket`, `support`, `fork_from`) or its ConductorState (`in_flight`,
+   pre-passes, batons, handoffs, any prose); its newest Conductor (highest
+   registry number, and the most recently active); every pre-pass, and every
+   session another was forked from; every parked seat base; every leg a relay
+   series' state file names (`~/.local/state/opencode-companion/relay/`, since a
+   BACK resumes that seat); a session whose socket holds a `## PARTIAL`; a live
+   wait's target or holder (R3); a current Manager (R5); a session ★ (R4). A
+   program ★ (R4) or `#oc-persist` (R6) holds the whole program, and so does
+   anything unreadable: the host listing, OpenCode's status, the relay files,
+   `freestanding_keeps`, the root note, its `program_interface` or `quick_state`,
+   its ConductorState (by the `program_interface.state` pointer, else the one
+   root child titled `⚙️ ConductorState ·`; it must parse), or a seal note the
+   ledger lacks that is not `reopened` (`program_trim_state`). Workflowy is read
+   only for a program with a candidate, once per plan, and the executor's
+   recheck reuses that read.
+3. **R3:** nothing in a sealed program may be live or waiting on either backend;
+   in a program not sealed, the live conversation itself stays. Claude uses the
+   existing busy and owner-proved-gone predicates; OpenCode uses its
+   active-session API.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
    otherwise every program is held. With that standing, only a program ★ holds
-   the program. A session ★ means "find this again": it does not hold a program's
-   trimming and stays set, with the History copy and full original kept; it does
-   keep a conversation of no program live.
+   the program. A session ★ means "find this again": it does not hold a sealed
+   program's trimming and stays set, with the History copy and full original
+   kept; it does keep a conversation of no program, or of a program not sealed,
+   live.
 5. **R5:** a Manager conversation (either backend's role spelling) stays while it
    is current (`freestanding_keeps`), or when that directory cannot be read.
 6. **R6:** a program carrying `#oc-persist` stays.
@@ -204,8 +233,9 @@ The single `trim_plan` rule reports the first failing rule, in this order:
 
 The report ends with the explicit Managers / unsealed / pinned / unverified
 check. Cheap exclusions name known archive/OpenCode members; the host is read
-for programs that pass the ledger-age and current-seal checks, and once for every
-record of no program.
+once for every record of no program or of a program not sealed, and for a
+sealed program only once it passes the ledger-age and current-seal checks. A
+program not sealed with trims shows the newest activity it was measured from.
 Conversations already gone from the live stores (trimmed before, or removed by
 hand) are one count, *Already gone from the live stores (in 📦 History)*, not
 "Kept" lines. The report also says where the full originals go and how many
@@ -439,6 +469,7 @@ types use their defaults and are listed once by `history status`.
 | `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, the cut-over's `marks-cutover/` and `history-run.lock`; never under `/mnt/` (refused) |
 | `trim_sealed_days` | 7 |
 | `trim_freestanding_days` | 7: a conversation of no program, ended and idle this long (Dan, 2026-11-27) |
+| `trim_program_idle_days` | 7: in a program not sealed, ended and idle this long before the program's own newest activity; also the quiet spell after which a woken program is measured from before it woke, for this long (Dan, 2026-11-27) |
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
 | `measure_dir` | `~/.local/state/opencode-companion/archive/measure`: `archive measure` result files only; override this too in measurement tests |
 | `measure_keep` | 30 measurement results, newest by filename (below 1 keeps 1); no source retention effect |

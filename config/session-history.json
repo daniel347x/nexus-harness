@@ -15,6 +15,7 @@
   "lock_dir": "~/.local/state/opencode-companion/transcription-pane",
   "trim_sealed_days": 7,
   "trim_freestanding_days": 7,
+  "trim_program_idle_days": 7,
   "trim_enabled": true,
   "measure_dir": "~/.local/state/opencode-companion/archive/measure",
   "measure_keep": 30,

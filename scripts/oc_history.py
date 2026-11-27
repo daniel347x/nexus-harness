@@ -2243,20 +2243,170 @@ def _waited_on(ident, socket, targets):
     return any(t == ident or t == handle or (len(t) >= 11 and ident.startswith(t)) for t in targets if t)
 
 
+# Session ids a program's own state may name: a Claude id whole or by its first 8 hex, a bare native UUID, an OpenCode
+# id whole or by a prefix of at least 8 characters after ses_.
+_NAMED_CC = re.compile(r'(?<![0-9A-Za-z])cc-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
+_NAMED_UUID = re.compile(r'(?<![0-9A-Za-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Za-z])')
+_NAMED_SES = re.compile(r'(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{8,}')
+_PARTIAL_HEADING = re.compile(r'^#{1,4}[ \t]*PARTIAL\b', re.M | re.I)
+_FENCE = re.compile(r'```.*?```', re.S)
+
+
+def _state_names(texts):
+    """Every session id the texts name (whole ids and the short prefixes agents write), for _named."""
+    names = set()
+    for text in texts:
+        text = html.unescape(text or '')
+        names.update('cc-' + m.group(1) for m in _NAMED_CC.finditer(text))
+        names.update('cc-' + m.group(0) for m in _NAMED_UUID.finditer(text))
+        names.update(m.group(0) for m in _NAMED_SES.finditer(text))
+    return names
+
+
+def _named(ident, names):
+    """The program's state names this session: its exact id, or a short prefix of it (cc- + 8 hex, ses_ + 8)."""
+    return ident in names or any(len(name) >= 11 and ident.startswith(name) for name in names)
+
+
+def _state_handles(texts):
+    """Every Anchor Point handle the texts name, canonical: a baton may name a session by its socket alone."""
+    from oc_socket_wait import canonical
+    return {canonical(f'[ap:{core}]') for text in texts for core in re.findall(r'\[ap:([0-9A-Z]{6})\]', html.unescape(text or ''))}
+
+
+def relay_named():
+    """Every session id a relay series' state file names (its legs, their own sessions and attempts): a BACK resumes a
+    leg's own seat, and those files are on disk, not in Workflowy. Raises when a file cannot be read."""
+    from oc_relay import state_root
+    folder = state_root()
+    return set() if not folder.is_dir() else _state_names(
+        [path.read_text(encoding='utf-8') for path in sorted(folder.glob('*.json'))])
+
+
+def program_newest(points, days, now):
+    """(newest, woke) for a program that is not sealed: the activity its sessions' idleness is measured against.
+
+    `points` are its sessions' last-activity times (ms). Normally the newest of them (Dan's rule). When the newest run of
+    activity (points at most `days` apart) began less than `days` ago, after a quiet spell longer than `days`, the
+    program is measured as it was before it woke, from the newest activity before that spell: so a question to its
+    Conductor after a holiday never, by itself, makes a session trimmable. `woke` then says when it woke and from what."""
+    points = sorted({p for p in points if type(p) in (int, float)}, reverse=True)
+    if not points:
+        return None, None
+    gap, start = days * 86400000, 0
+    while start + 1 < len(points) and points[start] - points[start + 1] <= gap:
+        start += 1
+    if start + 1 < len(points) and now - points[start] < gap:
+        return points[start + 1], {'woke_at': points[start], 'measured_from': points[start + 1]}
+    return points[0], None
+
+
+# @beacon[
+#   id=opc-history@program_trim_state,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: the root note (name, #oc-persist, program_interface, quick_state) and its ConductorState (state pointer, else the one root child so titled), every session id either names, then the PARTIAL heading of each remaining candidate's socket. A seal in Workflowy that is not reopened, or anything unreadable or unparseable, is an error that holds the program.,
+# ]
+def program_trim_state(wanted, workflowy_factory):
+    """{core: {'name', 'persisted', 'error', 'names', 'handles', 'sockets': {handle: None | 'partial' | 'unreadable: …'}}}.
+
+    `wanted` maps each core to [(session id, socket), …], its candidates; a socket is read only for a candidate the
+    program's state names neither by id nor by socket. Failures are per core (a socket failure only for that socket).
+    `names` and `handles` are sorted lists, so the plan file holds them and the executor's recheck reuses them."""
+    from oc_common import Workflowy, extract_yaml_block, note_json, program_short_name
+    from oc_registry import STATE_TITLE, live_registry
+    from oc_archive_inventory import decode_record, title
+    from oc_sessions import PERSIST_RE
+    from oc_socket_wait import canonical
+    out = {core: {'name': core, 'persisted': False, 'error': None, 'names': [], 'handles': [], 'sockets': {}}
+           for core in wanted}
+
+    async def read_state(wf, core):
+        fact = out[core]
+        name, note = await wf.read_note(f'[ap:{core}]')
+        note = html.unescape(note or '')
+        fact['name'], fact['persisted'] = program_short_name(name, core), bool(PERSIST_RE.search(name or ''))
+        interface, _ = live_registry(note)
+        if not isinstance(interface, dict):
+            raise ValueError('the root note has no readable program_interface')
+        if interface.get('seal'):
+            _, seal = await wf.read_note(str(interface['seal']))
+            block = extract_yaml_block(html.unescape(seal or ''), 'program_seal') or {}
+            state = (block.get('program_seal') or {}).get('state')
+            if state != 'reopened':
+                raise ValueError(f"its seal note says state {state or 'unreadable'} and the seal ledger has no line")
+        texts = [note]
+        if re.search(r'^\s*quick_state:', note, re.M):
+            if not isinstance((extract_yaml_block(note, 'quick_state') or {}).get('quick_state'), dict):
+                raise ValueError('quick_state does not parse')
+        else:
+            pointer = interface.get('state')
+            if not pointer:
+                reply = note_json(await wf.call('node', 'scry', {'root_handle': f'[ap:{core}]', 'depth': 1,
+                                                                'allow_anchor_dock': True, 'size_limit': 0}))
+                if not isinstance(reply, dict) or reply.get('success') is False or not isinstance(reply.get('root'), dict):
+                    raise ValueError('its children could not be listed: ' + str(reply)[:200])
+                titled = [child for child in reply.get('children') or []
+                          if isinstance(child, dict) and STATE_TITLE.match(title({'name': child.get('name')}))]
+                if len(titled) > 1:
+                    raise ValueError('two root children are titled ⚙️ ConductorState ·')
+                pointer = titled[0].get('id') if titled else None
+            if pointer:
+                _, state_note = await wf.read_note(str(pointer))
+                if decode_record(html.unescape(state_note or ''), 'conductor_state') is None:
+                    raise ValueError(f'its ConductorState {pointer} does not parse')
+                texts.append(state_note)
+        fact['names'], fact['handles'] = sorted(_state_names(texts)), sorted(_state_handles(texts))
+
+    async def read():
+        async with (workflowy_factory or Workflowy)() as wf:
+            for core, candidates in wanted.items():
+                try:
+                    await read_state(wf, core)
+                except Exception as error:
+                    out[core]['error'] = f'{type(error).__name__}: {error}'[:300]
+                    continue
+                for ident, socket in candidates:
+                    sockets = out[core]['sockets']
+                    if (not socket or socket in sockets or _named(ident, out[core]['names'])
+                            or canonical(socket) in out[core]['handles']):
+                        continue
+                    try:
+                        _, body = await wf.read_note(socket)
+                        text = _FENCE.sub('', html.unescape(body or ''))
+                        sockets[socket] = 'partial' if _PARTIAL_HEADING.search(text) else None
+                    except Exception as error:
+                        sockets[socket] = f'unreadable: {error}'[:200]
+
+    try:
+        asyncio.run(read())
+    except Exception as error:
+        for fact in out.values():
+            fact['error'] = fact['error'] or f'Workflowy unavailable: {error}'[:300]
+    return out
+
+
 # @beacon[
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: a program's conversations go after its seal (seal/state/liveness and fresh lineaged program stars gate them); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps: current Managers, standing agents, seat bases, live waits; session stars). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal/keep observations, never verified results.,
+#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a PARTIAL socket, a wait, a star; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal/state/keep observations, never verified results.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
-              programs=None, automatic=False, keeps=None):
+              programs=None, automatic=False, keeps=None, program_states=None):
     """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
 
     A freestanding conversation (no program) is judged here too: ended on its backend, idle at least
     trim_freestanding_days, not starred, and not one freestanding_keeps names (``keeps`` reuses the
     plan's own observation in the executor's recheck, as program_facts does).
+
+    A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2), each
+    measured against the program's own newest activity (program_newest), never the clock alone. Every
+    keep is structural and ignores age: the program's state names it (program_trim_state: the root note,
+    quick_state, ConductorState), it is the newest Conductor, a pre-pass or fork base, its socket holds a
+    PARTIAL, a live wait or star holds it. Workflowy is read only for programs with a candidate, and
+    ``program_states`` reuses that observation in the executor's recheck.
 
     Cheap excluded programs use the archive/OC census: their Claude members are
     labelled archive-only, not claimed to be a live enumeration. recheck_key is
@@ -2271,6 +2421,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     the other rules is unchanged.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
+    from oc_socket_wait import canonical
     start = time.perf_counter()
     now, settings, sources = now if now is not None else now_ms(), settings or oc_history_settings.load(), sources or Sources()
     days = settings.trim_sealed_days if older_than_days is None else older_than_days
@@ -2316,26 +2467,41 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             all_cores = {target.get('program_core')} - {None}
         # Conversations of no program are judged in this plan unless it is scoped to programs or rechecks a member.
         loose = programs is None and not target.get('program_core')
-        free_days = settings.trim_freestanding_days
+        free_days, member_days = settings.trim_freestanding_days, settings.trim_program_idle_days
         old = sorted(core for core in all_cores if core in ledger and ledger[core]['sealed_at'] <= now - days * 86400000)
         facts = (program_facts if program_facts is not None else _trim_program_notes(old, ledger, workflowy_factory)) if old else {}
         viable = [core for core in old if facts.get(core, {}).get('sealed')]
+        # A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2).
+        unsealed = sorted(core for core in all_cores if core not in ledger)
         records, host_errors, health = {}, {}, {}
         status_ok, status = True, {}
-        loose_error = None
+        loose_error, listing = None, None
         if loose and (not recheck_key or recheck_key.startswith('claude:')):
             # Every host record of no program (or the one rechecked), before any program's enumeration.
             selector = {'execution_ids': [recheck_key.removeprefix('claude:')]} if recheck_key else {'all': True}
             try:
-                for record in sources.host_list(**selector):
+                listing = sources.host_list(**selector)
+                for record in listing:
                     if isinstance(record, dict) and record.get('execution_id') and list_program(record) is None:
                         records[record['execution_id']] = record
             except Exception as error:
                 loose_error = str(error)
                 failures.append({'source': 'claude', 'core': None, 'reason': str(error)})
         loose_live = loose and (records or any(r['evidence'] == 'live' and not r.get('program_core') for r in rows.values()))
-        if viable or loose_live:
+        if unsealed:
+            # Every host record of the programs not sealed, tombstones included: the whole listing when it was read.
+            try:
+                for record in listing if listing is not None and not recheck_key else sources.host_list(programs=unsealed):
+                    if isinstance(record, dict) and record.get('execution_id') and list_program(record) in set(unsealed):
+                        records[record['execution_id']] = record
+            except Exception as error:
+                host_errors.update(dict.fromkeys(unsealed, str(error)))
+                failures.append({'source': 'claude', 'core': None, 'reason': 'programs not sealed: ' + str(error)})
+        unsealed_opencode = any(r['evidence'] == 'live' and r['backend'] == 'opencode' and r.get('program_core') in unsealed
+                                for r in rows.values())
+        if viable or loose_live or unsealed_opencode:
             status_ok, status = sources.opencode_status() if oc_error is None else (False, {})
+        if viable or loose_live:
             for core in viable:
                 try:
                     for record in sources.host_list(programs=[core]):
@@ -2389,6 +2555,121 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 return 'R1', 'current Managers, standing agents and live waits unreadable: ' + keeps['error']
             return keeps['conversations'].get(ident)
 
+        def tree_root(key):
+            seen = set()
+            while rows.get(key, {}).get('parent_key') in rows and key not in seen:
+                seen.add(key)
+                key = rows[key]['parent_key']
+            return key
+
+        def activity(row):
+            """A conversation's last activity in ms: the host record's newest moment, or OpenCode's updated time."""
+            if row['backend'] == 'claude':
+                recency = list_recency(records[row['id']]) if row['id'] in records else None
+                return recency * 1000 if recency is not None else None
+            updated = ((by_id.get(row['id']) or {}).get('time') or {}).get('updated')
+            return updated if type(updated) in (int, float) else None
+
+        def socket_of(row):
+            if row['backend'] == 'claude':
+                return (records.get(row['id']) or {}).get('socket') or None
+            meta = (by_id.get(row['id']) or {}).get('metadata')
+            return (meta.get('socket') or None) if isinstance(meta, dict) else None
+
+        # A session some other session was forked from (a pre-pass, a seat or a seat base) can be forked again.
+        fork_bases = set()
+        for record in listing if listing is not None else records.values():
+            labels = record.get('labels') if isinstance(record, dict) and isinstance(record.get('labels'), dict) else {}
+            if labels.get('seat_base'):
+                fork_bases.add(labels['seat_base'])
+        for info in by_id.values():
+            meta = info.get('metadata') if isinstance(info.get('metadata'), dict) else {}
+            fork_bases.update(meta[field] for field in ('seat_base', 'warm_sid') if meta.get(field))
+        pending = {}   # core -> its candidates awaiting the program's own state (R2, not sealed)
+        relay, relay_error = set(), None
+        if unsealed:
+            try:
+                relay = relay_named()
+            except Exception as error:   # a relay series' legs cannot be told apart: no program not sealed is trimmed
+                relay_error = f'{type(error).__name__}: {error}'[:300]
+                failures.append({'source': 'relay', 'reason': relay_error})
+
+        def judge_unsealed(core, group, members):
+            """R2 for a program that is not sealed: whole-program holds, then each conversation on its own (pass 1)."""
+            group.update(sealed=False, unsealed=True, newest_activity=None, woke=None)
+            mains = [r for r in members if not r.get('delete_with')]
+            opencode = any(r['backend'] == 'opencode' and r['evidence'] == 'live' for r in members)
+            problem = None
+            if core in host_errors:
+                problem = ('R3', 'Claude live membership is unavailable: ' + host_errors[core], 'claude:program:' + core)
+            elif oc_error or (opencode and not status_ok):
+                problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
+            elif relay_error:
+                problem = ('R2', 'relay series state unreadable: ' + relay_error, 'relay')
+            elif standing['state'] != 'ok':
+                problem = ('R4', f"★ store {standing['state']}: {standing['path']}"
+                           + (f" ({standing['detail']})" if standing['detail'] else ''), 'star-store')
+            elif 'program:' + core in pinned:
+                problem = ('R4', 'program is starred', 'program:' + core)
+            if problem:
+                group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
+                for row in members:
+                    exclude(row, *problem)
+                return
+            points = [list_recency(record) * 1000 for record in records.values()
+                      if list_program(record) == core and list_recency(record) is not None]
+            points += [activity(r) for r in members if r['backend'] == 'opencode' and r['evidence'] == 'live']
+            newest, woke = program_newest(points, member_days, now)
+            group.update(newest_activity=newest, woke=woke)
+            cutoff = newest - member_days * 86400000 if newest is not None else None
+            conductors = [r for r in mains if r['evidence'] == 'live' and str(r.get('role') or '').lower() == 'conductor']
+
+            def number(row):
+                fields = ((records.get(row['id']) or {}).get('labels') or {}) if row['backend'] == 'claude' else (
+                    (by_id.get(row['id']) or {}).get('metadata') or {})
+                value = fields.get('registry_n') if isinstance(fields, dict) else None
+                return value if type(value) is int else -1
+            newest_conductors = ({max(conductors, key=lambda r: (number(r), activity(r) or 0))['id'],
+                                  max(conductors, key=lambda r: activity(r) or 0)['id']} if conductors else set())
+            for row in mains:
+                root = rows[tree_root(row['key'])]
+                claude, ident = root['backend'] == 'claude', root['id']
+                record = records.get(ident) if claude else None
+                info = None if claude else by_id.get(ident)
+                meta = (info or {}).get('metadata') if isinstance((info or {}).get('metadata'), dict) else {}
+                labels = (record or {}).get('labels') if isinstance((record or {}).get('labels'), dict) else {}
+                hold = None
+                if row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
+                    hold = ('R7', 'source-gone', None)
+                elif claude and (seat_busy(record) or not owner_proved_gone(record)):
+                    hold = ('R3', 'live or waiting work' if seat_busy(record) else 'not ended on the host', root['key'])
+                elif not claude and any(status.get(r['id'], 'idle') != 'idle' for r in (root, row)):
+                    hold = ('R3', 'live or waiting work', root['key'])
+                elif current := kept(ident):
+                    hold = ('R5' if is_manager(root) else 'R3' if current[0] == 'R3' else 'R2', current[1], None)
+                elif _waited_on(ident, socket_of(root), keeps['targets']):
+                    hold = ('R3', 'watched by a live wait', None)
+                elif meta.get('kind') == 'warm':
+                    hold = ('R2', 'a parked seat base', None)
+                elif labels.get('pre_pass') or meta.get('pre_pass') or ident in fork_bases:
+                    hold = ('R2', 'a pre-pass or fork base the program can fork again', None)
+                elif ident in newest_conductors:
+                    hold = ('R2', "the program's newest Conductor", None)
+                elif _named(ident, relay):
+                    hold = ('R2', 'a relay series leg (a BACK resumes it)', None)
+                elif 'session:' + root['key'] in pinned:
+                    hold = ('R4', 'conversation is starred', 'session:' + root['key'])
+                elif (last := activity(root)) is None or cutoff is None:
+                    hold = ('R2', 'no activity time', None)
+                elif last > cutoff:
+                    hold = ('R2', f"active within {member_days:g} days of its program's newest activity", None)
+                elif automatic and row.get('restored_at') is not None:
+                    hold = ('R7', 'restored by hand; automatic trimming keeps it live', None)
+                if hold:
+                    exclude(row, *hold)
+                else:
+                    pending.setdefault(core, []).append(row)
+
         for core in sorted(all_cores):
             members = [r for r in rows.values() if r.get('program_core') == core]
             fact, entry = facts.get(core, {}), ledger.get(core)
@@ -2398,8 +2679,11 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             groups.append(group)
             problem = None
             if not entry:
-                problem = ('R2', 'program has no seal-ledger line', None)
-            elif core not in old:
+                judge_unsealed(core, group, members)
+                if recheck_key:
+                    group['sessions'] = [r for r in members if r['key'] in selected]
+                continue
+            if core not in old:
                 problem = ('R2', f'program was sealed less than {days:g} days ago', None)
             elif not fact.get('sealed'):
                 problem = ('R2', 'seal is not in force (state is not sealed)' + (
@@ -2448,14 +2732,59 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                         exclude(row, 'R7', reason)
             if recheck_key:
                 group['sessions'] = [r for r in members if r['key'] in selected]
+        # R2 pass 2, programs not sealed: only a program with a candidate is read (its state, then candidates' sockets).
+        states = dict(program_states or {})
+        wanted = {core: [(rows[tree_root(r['key'])]['id'], socket_of(rows[tree_root(r['key'])])) for r in candidates]
+                  for core, candidates in pending.items() if core not in states}
+        if wanted:
+            states.update(program_trim_state(wanted, workflowy_factory))
+        for core, candidates in pending.items():
+            state = states.get(core) or {'error': 'program state not read', 'names': [], 'sockets': {}}
+            group = next(g for g in groups if g['core'] == core)
+            group.update(name=state.get('name') or group['name'], persisted=bool(state.get('persisted')))
+            for row in candidates:
+                root = rows[tree_root(row['key'])]
+                socket = socket_of(root)
+                seen = state.get('sockets') or {}
+                if state.get('error'):
+                    exclude(row, 'R2', 'program state unreadable: ' + state['error'], 'program:' + core)
+                elif state.get('persisted'):
+                    exclude(row, 'R6', '#oc-persist program')
+                elif _named(root['id'], state.get('names') or ()):
+                    exclude(row, 'R2', "named by its program's state (root note or ConductorState)")
+                elif socket and canonical(socket) in set(state.get('handles') or ()):
+                    exclude(row, 'R2', "its socket is named by its program's state (root note or ConductorState)", socket)
+                elif socket and socket not in seen:
+                    exclude(row, 'R2', 'its socket was not read', socket)
+                elif socket and seen[socket] == 'partial':
+                    exclude(row, 'R2', 'its socket holds a ## PARTIAL', socket)
+                elif socket and seen[socket]:
+                    exclude(row, 'R2', 'its socket is ' + seen[socket], socket)
+                elif row['key'] in selected:
+                    ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
+                    row['verification'] = reason
+                    if ok:
+                        row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
+                    else:
+                        exclude(row, 'R7', reason)
+        for group in groups:
+            # A Claude subagent goes only with its main conversation: verified when the main goes, else kept with it.
+            for row in group['sessions'] if group.get('unsealed') else ():
+                main = rows.get(row.get('delete_with') or '')
+                if not main or row.get('rule') or row.get('eligible'):
+                    continue
+                if not main.get('eligible'):
+                    exclude(row, main.get('rule') or 'R7', main.get('reason') or 'main Claude conversation is kept', main['key'])
+                elif row['evidence'] != 'live':
+                    exclude(row, 'R7', 'source-gone')
+                elif row['key'] in selected:
+                    ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
+                    row['verification'] = reason
+                    if ok:
+                        row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
+                    else:
+                        exclude(row, 'R7', reason)
         freestanding = [r for r in rows.values() if not r.get('program_core') and r['key'] in selected] if loose else []
-
-        def tree_root(key):
-            seen = set()
-            while rows.get(key, {}).get('parent_key') in rows and key not in seen:
-                seen.add(key)
-                key = rows[key]['parent_key']
-            return key
 
         for row in freestanding:
             # A tree (a Claude conversation with its subagents, an OpenCode root with its children) is judged by its
@@ -2520,6 +2849,12 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         for row in live.values():
             if row.get('eligible') and row.get('delete_with') and not rows[row['delete_with']].get('eligible'):
                 exclude(row, 'R7', 'main Claude conversation is kept', row['delete_with'])
+        if not health and any(r.get('eligible') for g in groups if g.get('unsealed') for r in g['sessions']):
+            try:  # the forget verb and the run-folder root, asked only once something not sealed can go
+                host = host or HostConnection(host_socket())
+                health = host.call('health', wait=False)
+            except Exception as error:
+                failures.append({'source': 'host-health', 'reason': str(error)})
         offered = [r for group in groups for r in group['sessions']] + freestanding
         totals = dict.fromkeys(('opencode', 'claude_transcripts', 'claude_subagents', 'claude_runs'), 0)
         for row in offered:
@@ -2543,7 +2878,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         forget = 'forget' in (health.get('implemented') or [])
         originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
-                'trim_freestanding_days': free_days, 'keeps': keeps,
+                'trim_freestanding_days': free_days, 'trim_program_idle_days': member_days, 'keeps': keeps,
+                'program_states': states,
                 'stars': {'state': standing['state'], 'path': standing['path']},
                 'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
                 'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
@@ -2570,7 +2906,8 @@ def print_trim_plan(plan, *, dry_run=True):
     loose = sum(bool(r.get('eligible')) for r in plan['freestanding'])
     print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
           + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
-    print(f"A program's conversations go once it is still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★ or #oc-persist (session stars do not hold a program). "
+    print(f"A sealed program's conversations go together once it is still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★ or #oc-persist (session stars do not hold a program). "
+          f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or starred; anything unreadable holds the program. "
           f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
     if plan['stars']['state'] != 'ok':
@@ -2583,7 +2920,15 @@ def print_trim_plan(plan, *, dry_run=True):
     for group in plan['programs']:
         counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
         if counts:
-            print(f"  Would trim {group['name']} [ap:{group['core']}]: " + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
+            measured = ''
+            if group.get('unsealed') and group.get('newest_activity'):
+                day = datetime.fromtimestamp(group['newest_activity'] / 1000, timezone.utc).strftime('%Y-%m-%d')
+                woke = group.get('woke')
+                measured = (f" (not sealed; measured from its newest activity, {day}" + (
+                    f", from before it woke on {datetime.fromtimestamp(woke['woke_at'] / 1000, timezone.utc):%Y-%m-%d}"
+                    if woke else '') + ')')
+            print(f"  Would trim {group['name']} [ap:{group['core']}]{measured}: "
+                  + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
     counts = Counter(r['backend'] for r in plan['freestanding'] if r.get('eligible'))
     if counts:
         print('  Would trim conversations of no program: ' + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
@@ -2605,7 +2950,7 @@ def print_trim_plan(plan, *, dry_run=True):
     if gone:
         print(f"  Already gone from the live stores (in 📦 History): {sum(gone.values())} conversations "
               f"({len(gone)} program{'' if len(gone) == 1 else 's'}).")
-    print('Cheap exclusions use known archive/OpenCode members; Claude is enumerated only after the ledger-age and seal-state checks.')
+    print('Cheap exclusions use known archive/OpenCode members; a sealed program\'s Claude members are enumerated only after the ledger-age and seal-state checks; Workflowy is read for a program not sealed only when it has a candidate.')
     print('OpenCode legacy copies: ' + plan['legacy_copies'] + '.')
     if not plan['host']['forget']:
         waiting = [r['key'] for r in _trim_rows(plan).values() if r.get('eligible') and r['backend'] == 'claude']
@@ -3217,7 +3562,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 continue
             fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
                               older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports,
-                              automatic=automatic, keeps=plan.get('keeps'))
+                              automatic=automatic, keeps=plan.get('keeps'), program_states=plan.get('program_states'))
             current = _trim_rows(fresh)
             rows.update(current)
             decision = current.get(key, {})

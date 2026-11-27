@@ -927,6 +927,41 @@ def claude_parent(handle: str) -> tuple[str, dict]:
     return status["execution_id"], status
 
 
+# @beacon[
+#   id=oc-seat@trimmed_refusal,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=The one refusal for resuming or forking a session History has trimmed (its live copy deleted, its text kept in 📦 History): a host tombstone's archived mark, else History's own trimmed mark for an id no live store still has. resume (--check-only too) and fork print it and exit 3, the documented "start a fresh seat" signal; None for any other session.,
+# ]
+def trimmed_refusal(sid: str, record: dict | None = None) -> str | None:
+    """The refusal line for a trimmed session, or None. `record` is its host record when there is one."""
+    archived = (record or {}).get("archived")
+    if isinstance(archived, dict):
+        at, key = archived.get("at"), archived.get("key") or f"claude:{sid}"
+    else:
+        try:
+            import oc_history
+            con = oc_history.open_archive(oc_history.oc_history_settings.load().archive_path, readonly=True)
+        except Exception:
+            return None
+        if con is None:
+            return None
+        try:
+            row = con.execute("SELECT key, pruned_at FROM sessions WHERE key IN (?, ?) AND pruned_at IS NOT NULL",
+                              ("claude:" + sid, "opencode:" + sid)).fetchone()
+        except Exception:
+            row = None
+        finally:
+            con.close()
+        if not row:
+            return None
+        key, at = row[0], row[1]
+    day = datetime.fromtimestamp(at / 1000).strftime("%Y-%m-%d") if isinstance(at, (int, float)) else None
+    return (f"⛔ {sid} was trimmed into 📦 History{' on ' + day if day else ''} ({key}): its live conversation is gone, "
+            "so it cannot be resumed or forked. Start a fresh seat with the continuation as its task (a new pre-pass "
+            f"for a pre-pass); its text stays readable: oc.sh peek --sid {key}")
+
+
 # ------------------------------------------------------------------------------------ the launch stamp
 
 ROW_HELP = ("the codebook row this session fills (FAMILY or FAMILY.sub, e.g. IMPL.primary, RESEARCH.measure; every "
@@ -1434,7 +1469,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes retain their model and reading. Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
+#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes retain their model and reading; a base History trimmed exits 3 (trimmed_refusal). Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1463,7 +1498,13 @@ def cmd_fork(a) -> int:
                          f"(`oc_seat wait {busy[0]['id']}`), or abort it first; `--force` only if you are certain.")
     if not known:
         print("⚠️  could not read /api/session/active, so the one-seat-per-socket check was skipped")
-    s = base_session(a.base)
+    try:
+        s = base_session(a.base)
+    except SystemExit:
+        if refusal := trimmed_refusal(str(a.base).strip()):   # a pre-pass History trimmed: start a new one
+            print(refusal)
+            return 3
+        raise
     md = s["metadata"]
     conversation = a.base.startswith("ses_")
     base = s["id"] if conversation else a.base
@@ -1574,7 +1615,7 @@ def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: 
 #   id=oc-seat@fork_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base + its own launch stamp (oc_seat.fork; --row, else the socket's role), the first message naming its own id, its job socket and that the base's socket is not its own; oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…,
+#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): a trimmed base exits 3 (trimmed_refusal); socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base + its own launch stamp (oc_seat.fork; --row, else the socket's role), the first message naming its own id, its job socket and that the base's socket is not its own; oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…,
 # ]
 def fork_claude(a) -> int:
     """Fork a Claude seat natively: a new top-level Claude Code session holding the base's whole conversation (Claude
@@ -1585,6 +1626,9 @@ def fork_claude(a) -> int:
     with claude_hints():
         base, status = claude_parent(a.base)
     record = status["record"]
+    if refusal := trimmed_refusal(base, record):    # a trimmed base: nothing to copy, before any guard or launch
+        print(refusal)
+        return 3
     if record.get("role") not in ("worker", "helper", "base"):
         raise SystemExit(f"❌ {base} is a {record.get('role')} session: `fork --base` forks a seat (a worker, lead seat, "
                          "helper or base), never a Conductor or a Manager (a Claude Manager forks itself: "
@@ -3790,7 +3834,7 @@ def cmd_socket(a) -> int:
 
 
 def socket_rows(socket: str, sessions: list[dict], ok: bool, status: dict) -> list[tuple]:
-    """Every session ever started on one socket, both backends, newest first: (created ms, id, BUSY · idle · ?, kind,
+    """Every session ever started on one socket, both backends, newest first: (created ms, id, BUSY · idle · ? · trimmed into 📦 History, kind,
     title). `sessions`/`ok`/`status` are OpenCode's list and /api/session/active (oc_status)."""
     core = ap_core(socket) or socket
     rows = []
@@ -3808,7 +3852,7 @@ def socket_rows(socket: str, sessions: list[dict], ok: bool, status: dict) -> li
         lab = c.get("labels") or {}
         flavour = " · quick" if c.get("quick") else (f" · fresh {lab.get('seat_role') or ''}".rstrip() if lab.get("fresh")
                                                     else "")
-        rows.append((created, c["id"], "BUSY" if c.get("busy") else "idle",
+        rows.append((created, c["id"], "BUSY" if c.get("busy") else "trimmed into 📦 History" if c.get("archived") else "idle",
                      f"{c.get('kind') or '?'}{flavour} · Claude Code", c.get("title") or ""))
     rows.sort(key=lambda r: r[0], reverse=True)
     return rows
@@ -4870,7 +4914,7 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resume through the existing follow-up owner with role-aware context native/pre-pass guards and BACK inputs; gate an idle Kimi Code seat before any level switch or send, without predecessor exclusion. Preserve resume_scope exact waits and sender stamps.,
+#   comment=Resume through the existing follow-up owner with role-aware context native/pre-pass guards and BACK inputs; a session History trimmed exits 3 with trimmed_refusal (--check-only too), never a lookup error; gate an idle Kimi Code seat before any level switch or send, without predecessor exclusion. Preserve resume_scope exact waits and sender stamps.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,
@@ -4885,9 +4929,19 @@ def cmd_resume(a) -> int:
     if getattr(a, "model", None):
         raise SystemExit(f"❌ resume --model is not implemented yet for OpenCode sessions ({a.sid}); nothing sent. "
                          "(--variant still switches an OpenCode seat's thinking level.)")
-    a.sid = resolve_sid(a.sid)
+    typed = str(a.sid or "").strip()
+    try:
+        a.sid = resolve_sid(a.sid)
+    except SystemExit:
+        if refusal := trimmed_refusal(typed):    # gone from OpenCode because History trimmed it: a fresh seat
+            print(refusal)
+            return 3
+        raise
     code, session = oc_request("GET", f"/api/session/{a.sid}")
     if code != 200 or not isinstance(session, dict):
+        if refusal := trimmed_refusal(a.sid):
+            print(refusal)
+            return 3
         raise SystemExit(f"❌ no session {a.sid} on the server (GET → {code})")
     if (session.get("metadata") or {}).get("pre_pass") and not getattr(a, "extend", False) and not a.check_only:
         raise SystemExit(f"❌ {a.sid} is a pre-pass: author jobs fork it (`{SEAT_HINT} fork --base {a.sid} --socket "
@@ -4943,13 +4997,14 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…` retains native guards and its acknowledged follow-up wait with optional in-process message and sender inputs for BACK; exports the exact eid and prior input in resume_scope before sending without adding CLI flags.,
+#   comment=`oc_seat resume cc-…` retains native guards and its acknowledged follow-up wait with optional in-process message and sender inputs for BACK; a tombstone (trimmed into 📦 History) exits 3 with trimmed_refusal before any context read or send, --check-only included; exports the exact eid and prior input in resume_scope before sending without adding CLI flags.,
 # ]
 def cmd_resume_claude(a) -> int:
     """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
     refuse instead of being ignored. --model anthropic/M and/or --variant V switch the same conversation's model and
     thinking level before the follow-up is sent (oc_claude.switch_choice / plan_switch / apply_switch). --check-only
     prints the context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0).
+    A session History has trimmed exits 3 on both forms, whatever --force says: it can never be resumed.
     A pre-pass (label `pre_pass`, `dispatch --pre-pass`) is resumed only with --extend, to extend its reading on
     purpose. Optional in-process message and sender inputs affect only the sent text and identity;
     output-only resume_scope exposes the exact eid and prior input before the send."""
@@ -4962,15 +5017,24 @@ def cmd_resume_claude(a) -> int:
     except oc_backend.SeatError as e:
         raise SystemExit(str(e)) from None
     with claude_hints():
+        try:
+            eid, status = claude_parent(a.sid)          # the exact id: the follow-up message names it
+        except oc_backend.SeatError:
+            if refusal := trimmed_refusal(str(a.sid).strip()):   # the host no longer holds it; History trimmed it
+                print(refusal)
+                return 3
+            raise
+        if refusal := trimmed_refusal(eid, status.get("record")):
+            print(refusal)
+            return 3
         if a.check_only:
-            ctx = oc_claude.context_of(a.sid)
-            print(f"🧮 {a.sid} · {ctx['line']}")
+            ctx = oc_claude.context_of(eid)
+            print(f"🧮 {eid} · {ctx['line']}")
             if ctx.get("ok") and (ctx.get("target") or {}).get("crossed") and not a.force:
                 print("⛔ at or past its target: do NOT resume this seat. Start a fresh seat with the continuation as "
                       "its task.")
                 return 3
             return 0
-        eid, status = claude_parent(a.sid)              # the exact id: the follow-up message names it
         if (status.get("labels") or {}).get("pre_pass") and not getattr(a, "extend", False):
             raise SystemExit(f"❌ {eid} is a pre-pass: each author job forks it "
                              f"(`{SEAT_HINT} fork --base {eid} --socket \"[ap:JOB]\"`). "

@@ -17,9 +17,11 @@ sealed when the Library's seal index says so (oc_seal_ledger.read(): a reopened 
 index line's sealed_at (last session activity, marked ≈, when the line carries none).
 
 --prune is a front end on oc_history.trim_plan/prune, not the snapshot's seal-age rule. It reports and trims
-both backends, archive first: still-sealed programs older than trim_sealed_days (or --older-than), nothing live,
-waiting or starred, no Managers or #oc-persist programs, every removed descendant verified and backed up.
-Unattributed sessions are never trimmed; --keep-unattributed remains accepted and changes nothing.
+both backends, archive first, by History's one rule (docs/session-history.md § Trimming): a still-sealed program
+whole after trim_sealed_days (or --older-than); in a program not sealed, an ended session idle trim_program_idle_days
+before the program's own newest activity that the program no longer names or needs; a session of no program ended
+and idle trim_freestanding_days; never anything live, waiting or starred, a current Manager or an #oc-persist
+program, and every removed descendant verified and backed up. --keep-unattributed remains accepted and changes nothing.
 The dry run writes its complete plan JSON beside the archive. The Manager executes trimming on Dan's word.
 
 Persist (never pruned): --persist "[ap:X]" or --persist ses_f4c14768 (any session id of the program, prefix ok;

@@ -1485,7 +1485,8 @@ def session_row(record: dict) -> dict:
             "socket": record.get("socket"), "parent": record.get("parent"),
             "model": record.get("requested_model"), "effort": record.get("requested_effort"),
             "created": record.get("first_launched_at") or record.get("context_generation_started_at"),
-            "busy": seat_busy(record), "state": record.get("state"), "owner": record.get("owner"), "labels": labels}
+            "busy": seat_busy(record), "state": record.get("state"), "owner": record.get("owner"), "labels": labels,
+            "archived": bool(record.get("archived"))}   # a tombstone: trimmed into 📦 History, never resumable
 
 
 # @beacon[

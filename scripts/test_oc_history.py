@@ -122,6 +122,8 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(tmp_path / 'host.sock'))
     # The trim's keep directory reads the live Managers, standing agents and doorbells: never from a test.
     monkeypatch.setattr(h, 'freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
+    # Nor the live relay series' state files (their legs are kept inside programs not sealed).
+    monkeypatch.setattr(h, 'relay_named', lambda: set())
 
 
 def record(kind, content=None, **extra):
@@ -1151,6 +1153,10 @@ class FakeWorkflowy:
         return value if isinstance(value, tuple) else ('synthetic program', value)
 
     async def call(self, family, verb, params):
+        if (family, verb) == ('node', 'scry'):   # a root's direct children, by name (a ConductorState found by title)
+            await self.visit(('scry', params['root_handle']))
+            children = self.notes.get('children:' + params['root_handle'][4:-1], [])
+            return json.dumps({'root': {'id': params['root_handle']}, 'children': children})
         assert (family, verb) == ('anchor', 'dock.peek')  # no write verb
         core = params['dock_handle'][4:-1]
         await self.visit((verb, core))
@@ -2759,3 +2765,183 @@ def test_facts_backfill_reads_the_full_original_when_the_live_source_changed(arc
     assert (report['original'], report['no_source'], report.get('live', 0)) == (1, 1, 0)
     assert facts_of(e.con, CC) == copy and facts_of(e.con, OC) is None
     assert reads == ['claude-cc-' + UUID + '.tar.gz']
+
+
+# ------------------------------------------------------------------------------ trimming inside programs not sealed
+
+DAY = 86400000
+T0 = MS - 40 * DAY   # the program's last activity before Dan's holiday
+
+
+def member_claude(e, sid, at_ms, *, role='helper', socket=None, labels=None, **extra):
+    """A Claude conversation of program [ap:ACTIVE] (not sealed), ended, last active at at_ms, with its transcript."""
+    path = e.tmp / 'projects' / 'project' / (sid + '.jsonl')
+    jsonl(path, [record('user', 'prompt ' + sid[:4]), assistant('answer-' + sid[:4], [{'type': 'text', 'text': 'answer'}])])
+    e.sources.records.append({'execution_id': 'cc-' + sid, 'native_uuid': sid, 'program': '[ap:ACTIVE]',
+                              'labels': {'title': f'{role} {sid[:4]}', **(labels or {})}, 'role': role, 'socket': socket,
+                              'first_launched_at': at_ms / 1000 - 600, 'last_activity_at': at_ms / 1000, 'generation': 1,
+                              'state': 'exited', 'owner': 'gone', 'native_transcript_path_expected': str(path), **extra})
+    return 'cc-' + sid
+
+
+def active_root(conductor, *, quick_state='  state: running', state=None):
+    """[ap:ACTIVE]'s root note: its registry row for the live Conductor, and quick_state or a ConductorState pointer."""
+    note = ('```yaml\nprogram_interface:\n  seal: null\n' + (f'  state: "{state}"\n' if state else '')
+            + f'  sessions:\n    - number: 2\n      execution: {{backend: claude, id: "{conductor}"}}\n      state: running\n```')
+    return note + (f'\n\n```yaml\nquick_state:\n{quick_state}\n```' if quick_state is not None else '')
+
+
+def active_program(e, monkeypatch, woke=False):
+    """Dan's holiday, as a fixture: a quick program busy until T0, then quiet; woke: its Conductor answered a question on
+    day 8. Every session but four finished ones is still needed."""
+    s = {name: f'{n:08x}-1111-4222-8333-444444444444' for n, name in enumerate(
+        ('conductor', 'old_conductor', 'worker', 'old_worker', 'prepass', 'author', 'partial', 'finished', 'relay',
+         'starred'), start=0xA0000001)}
+    ids = {'conductor': member_claude(e, s['conductor'], T0, role='conductor', labels={'registry_n': 2}),
+           'old_conductor': member_claude(e, s['old_conductor'], T0 - 9 * DAY, role='conductor', labels={'registry_n': 1}),
+           'worker': member_claude(e, s['worker'], T0 - 3600000, role='worker', socket='[ap:LEG2]'),
+           'old_worker': member_claude(e, s['old_worker'], T0 - 9 * DAY, role='worker', socket='[ap:LEG1]'),
+           'prepass': member_claude(e, s['prepass'], T0 - 12 * DAY, role='worker', socket='[ap:PRE001]',
+                                    labels={'pre_pass': True}),
+           'partial': member_claude(e, s['partial'], T0 - 3 * 3600000, socket='[ap:HELP01]'),
+           'finished': member_claude(e, s['finished'], T0 - 3 * DAY, socket='[ap:HELP02]'),
+           'relay': member_claude(e, s['relay'], T0 - 4 * 3600000, role='worker', socket='[ap:LEGR01]'),
+           'starred': member_claude(e, s['starred'], T0 - 5 * 3600000, socket='[ap:HELP03]')}
+    ids['author'] = member_claude(e, s['author'], T0 - 2 * DAY, role='worker', socket='[ap:AUTH01]',
+                                  labels={'kind': 'fork', 'seat_base': ids['prepass']})
+    e.sources._transcripts = None
+    archive_and_export(e)
+    if woke:   # day 8: Dan asks the Conductor a question; it answers and ends its turn
+        next(r for r in e.sources.records if r['execution_id'] == ids['conductor'])['last_activity_at'] = (T0 + 8 * DAY) / 1000
+    e.pins.set('session:claude:' + ids['starred'])
+    monkeypatch.setattr(h, 'relay_named', lambda: {ids['relay']})
+    quick = f'  state: halted\n  active_socket: "[ap:LEG2]"\n  worker_sessions: ["{ids["worker"]}"]\n  support: []'
+    e.wf.notes.update({'ACTIVE': ('[ap:ACTIVE] ⚡ QUICK PROGRAM · Holiday fixture', active_root(ids['conductor'], quick_state=quick)),
+                       'LEG1': '## Task\nleg 1\n\n## Result\ndone', 'LEG2': '## Task\nleg 2\n\n## Result\ndone',
+                       'PRE001': '## Result\nread', 'AUTH01': '## Report\nprompt written',
+                       'HELP01': '## Task\nsweep\n\n## PARTIAL\nhalf done', 'HELP02': '## Result\nswept',
+                       'HELP03': '## Result\nstarred', 'LEGR01': '## Result\nleg'})
+    return ids
+
+
+def active_rows(plan):
+    return {r['id']: r for g in plan['programs'] if g['core'] == 'ACTIVE' for r in g['sessions'] if r['kind'] == 'session'}
+
+
+def test_program_newest_measures_a_woken_program_from_before_its_quiet_spell():
+    busy = [T0 - n * DAY for n in range(30)]
+    assert h.program_newest(busy, 7, T0 + DAY) == (T0, None)                       # Dan's rule: the newest activity
+    woke = busy + [T0 + 8 * DAY]                                                    # a question after 8 quiet days
+    assert h.program_newest(woke, 7, T0 + 8 * DAY + 3600000) == (T0, {'woke_at': T0 + 8 * DAY, 'measured_from': T0})
+    awake = woke + [T0 + 8 * DAY + n * DAY for n in range(1, 8)]                  # 7 days awake again
+    assert h.program_newest(awake, 7, T0 + 15 * DAY + 3600000) == (T0 + 15 * DAY, None)
+    assert h.program_newest(woke, 7, T0 + 16 * DAY) == (T0 + 8 * DAY, None)       # a week after the wake, quiet again
+    assert h.program_newest([], 7, T0) == (None, None) and h.program_newest([None], 7, T0) == (None, None)
+
+
+def test_holiday_a_question_after_eight_quiet_days_trims_nothing_the_program_still_needs(trim_env, monkeypatch):
+    """Dan, 11-27: 'if I go away for vacation for eight days and nothing happens in the program' and then ask its
+    Conductor a question, nothing still needed is trimmed: the wake changes nothing for a week, and every guard is
+    structural, so it holds at any age."""
+    e = trim_env
+    ids = active_program(e, monkeypatch)
+    needed = {'conductor': "the program's newest Conductor", 'worker': "named by its program's state (root note or ConductorState)",
+              'prepass': 'a pre-pass or fork base the program can fork again', 'partial': 'its socket holds a ## PARTIAL',
+              'relay': 'a relay series leg (a BACK resumes it)', 'starred': 'conversation is starred'}
+    plan_at = lambda now: h.trim_plan(now, con=e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf,
+                                      pins=e.pins)
+    quiet = plan_at(T0 + DAY)                                                       # on holiday: Dan's rule as written
+    before = {k for k, r in active_rows(quiet).items() if r['eligible']}
+    assert before == {ids['old_worker'], ids['old_conductor']}
+    group = next(g for g in quiet['programs'] if g['core'] == 'ACTIVE')
+    assert group['unsealed'] and group['newest_activity'] == T0 and group['woke'] is None
+    # Day 8: Dan asks the Conductor a question; it answers and ends its turn. Everything else is now 8 days old.
+    conductor = next(r for r in e.sources.records if r['execution_id'] == ids['conductor'])
+    conductor['last_activity_at'] = (T0 + 8 * DAY) / 1000
+    woken = plan_at(T0 + 8 * DAY + 3600000)
+    assert {k for k, r in active_rows(woken).items() if r['eligible']} == before   # the wake made nothing trimmable
+    group = next(g for g in woken['programs'] if g['core'] == 'ACTIVE')
+    assert group['woke'] == {'woke_at': T0 + 8 * DAY, 'measured_from': T0 - 3600000}
+    # Still quiet a week after the wake: the plain rule applies, and only the structural guards stand between.
+    later = active_rows(plan_at(T0 + 16 * DAY))
+    assert {k for k, r in later.items() if r['eligible']} == {ids['old_worker'], ids['old_conductor'], ids['author'],
+                                                               ids['finished']}
+    for name, reason in needed.items():
+        row = later[ids[name]]
+        assert not row['eligible'] and row['reason'] == reason, (name, row['reason'])
+    # A busy Conductor answering the question is live work, at any age.
+    conductor.update(owner='host', state='ready')
+    assert active_rows(plan_at(T0 + 16 * DAY))[ids['conductor']]['rule'] == 'R3'
+
+
+def test_holiday_prune_trims_only_the_finished_and_records_each_under_its_program(trim_env, monkeypatch):
+    e = trim_env
+    ids = active_program(e, monkeypatch, woke=True)
+    monkeypatch.setattr(h, 'now_ms', lambda: T0 + 16 * DAY)
+    e.host.implemented = ['forget']
+    fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    forgotten = {eid for method, params in e.host.calls if method == 'forget' for eid in params['execution_ids']}
+    assert {ids['old_worker'], ids['old_conductor'], ids['author'], ids['finished']} <= forgotten
+    assert not forgotten & {ids[n] for n in ('conductor', 'worker', 'prepass', 'partial', 'relay', 'starred')}
+    reads = [c for c in e.wf.calls if c == ('read_note', '[ap:ACTIVE]')]
+    assert len(reads) == 1                                                          # the recheck reuses the plan's read
+    pruned = dict(e.con.execute("SELECT key, program_core FROM sessions WHERE pruned_at IS NOT NULL AND program_core='ACTIVE'"))
+    assert set(pruned) == {'claude:' + ids[n] for n in ('old_worker', 'old_conductor', 'author', 'finished')}
+    assert not result['failures']
+
+
+@pytest.mark.parametrize('fault', ['root', 'no-interface', 'quick_state', 'state-pointer', 'state-parse', 'two-states',
+                                   'seal', 'relay', 'keeps', 'persist', 'program-star'])
+def test_in_program_anything_unreadable_holds_the_whole_program(trim_env, monkeypatch, fault):
+    e = trim_env
+    ids = active_program(e, monkeypatch, woke=True)
+    name, note = e.wf.notes['ACTIVE']
+    if fault == 'root':
+        e.wf.notes['ACTIVE'] = OSError('Workflowy down')
+    elif fault == 'no-interface':
+        e.wf.notes['ACTIVE'] = (name, 'a root note with no program_interface')
+    elif fault == 'quick_state':
+        e.wf.notes['ACTIVE'] = (name, note.replace('  state: halted', '  state: [halted'))
+    elif fault in ('state-pointer', 'state-parse'):
+        e.wf.notes['ACTIVE'] = (name, active_root(ids['conductor'], quick_state=None, state='[ap:STATE1]'))
+        e.wf.notes['STATE1'] = OSError('gone') if fault == 'state-pointer' else 'conductor_state: [broken'
+    elif fault == 'two-states':
+        e.wf.notes['ACTIVE'] = (name, active_root(ids['conductor'], quick_state=None))
+        e.wf.notes['children:ACTIVE'] = [{'id': 'aaaa', 'name': '⚙️ ConductorState · v1'},
+                                        {'id': 'bbbb', 'name': '⚙️ ConductorState · v2'}]
+    elif fault == 'seal':
+        e.wf.notes['ACTIVE'] = (name, note.replace('  seal: null', '  seal: "[ap:SEAL02]"'))
+        e.wf.notes['SEAL02'] = '```yaml\nprogram_seal:\n  state: sealed\n```'
+    elif fault == 'relay':
+        monkeypatch.setattr(h, 'relay_named', lambda: (_ for _ in ()).throw(PermissionError('relay state')))
+    elif fault == 'keeps':
+        e.keeps['error'] = 'fixture: directory unreadable'
+    elif fault == 'persist':
+        e.wf.notes['ACTIVE'] = (name + ' #oc-persist', note)
+    else:
+        e.pins.set('program:ACTIVE')
+    rows = active_rows(h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
+                                   workflowy_factory=lambda: e.wf, pins=e.pins))
+    assert rows and not any(r['eligible'] for r in rows.values()), {k: r['reason'] for k, r in rows.items()}
+    held = {r['rule'] for r in rows.values() if r['id'] in (ids['old_worker'], ids['finished'])}
+    assert held == ({'R6'} if fault == 'persist' else {'R4'} if fault == 'program-star' else {'R2'})
+
+
+def test_in_program_state_names_a_session_by_id_prefix_socket_or_in_a_conductor_state(trim_env, monkeypatch):
+    e = trim_env
+    ids = active_program(e, monkeypatch, woke=True)
+    name, _ = e.wf.notes['ACTIVE']
+    state = ('```yaml\nconductor_state:\n  version: 3\n  in_flight:\n'
+             f'    - {{socket: "[ap:HELP02]", session_id: "described in prose", status: partial}}\n'
+             f'  next_step: "resume {ids["old_worker"][:11]}… on its socket"\n```')
+    for where in ('pointer', 'title'):
+        e.wf.notes['ACTIVE'] = (name, active_root(ids['conductor'], quick_state=None,
+                                                  state='[ap:STATE1]' if where == 'pointer' else None))
+        e.wf.notes['STATE1'] = state
+        e.wf.notes['children:ACTIVE'] = [] if where == 'pointer' else [{'id': 'STATE1', 'name': '[ap:STATE1] ⚙️ ConductorState · v3'}]
+        rows = active_rows(h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
+                                       workflowy_factory=lambda: e.wf, pins=e.pins))
+        assert rows[ids['old_worker']]['reason'] == "named by its program's state (root note or ConductorState)"
+        assert rows[ids['finished']]['reason'] == "its socket is named by its program's state (root note or ConductorState)"
+        assert rows[ids['old_conductor']]['eligible'] and rows[ids['author']]['eligible']
