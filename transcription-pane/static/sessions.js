@@ -1037,10 +1037,10 @@
     //   id=opc-pane@openSessionNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=⋯ → 📝 Note and the note's ✎, on every row with a permanent session: key (all three builders, live and 📦 History): opens the Edit Note window on the session's note (empty for a new one), its context the session (key and row name) so the window's Refine reads that session's whole conversation; its Save is saveSessionNote. On the phone the window opens in /m over the whole screen, outside this frame, so a background redraw of the tree never touches it.,
+    //   comment=⋯ → 📝 Note and the note's ✎ open the shared Edit Note window on a permanent session key, live or History. Its context is that session and Save stays saveSessionNote. The optional editor lets the phone Running list use /m's whole-screen window rather than its hidden inventory frame's editor; ordinary Programs callers keep their existing editor. Versions and captured-base saves use the same marks client.,
     // ]
-    function openSessionNote(key,title) {
-      const editor=noteEditor();if(!editor || !key)return false;
+    function openSessionNote(key,title,editor=noteEditor()) {
+      if(!editor || !key)return false;
       const versions=()=>marks.notes.lookup({key,versions:'1'}).then(reply=>reply?.ok?reply.data:Promise.reject(Error(reply?.error || 'versions unavailable')));
       editor.registerVersions?.(key,versions);
       return editor.open({title:'📝 Note · '+(title || 'session'),subtitle:'Shown on this session in Programs, desktop and phone, live and in 📦 History; an empty note removes it.',
@@ -2083,6 +2083,31 @@
       if(!row)return null;
       if(openSession)openSession(claudeOpen(row,displayName(row)));else {showPane('conversation');void browse(row);}
       return {key,role:realRole(row),name:displayName(row)};
+    }
+    // @beacon[
+    //   id=opc-pane@runningEntry,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Additive Running-entry actions adapter over the already loaded Programs tree and marks. Returns the program or freestanding lead's canonical star/pin key and current marks; session notes belong to that exact lead, never an active child or a program's Conductor. Programs currently have no separate note store. runningAction delegates to toggleStar toggleShowcase or openSessionNote with the phone's editor, leaving runningItems recentItems and the Programs menus unchanged. No server reads poll or store.,
+    // ]
+    function runningEntry(key) {
+      const tree=state.tree;if(state.archive || !tree || typeof key!=='string')return null;
+      const p=tree.programs.find(p=>p.key===key),it=!p && key.startsWith('s:')?tree.byId.get(key.slice(2)):null;
+      const row=it?.row || (!p && (state.sidebarRoots || []).find(row=>'r:'+identityOf(row)===key));
+      const markKey=p?'program:'+p.core:starKey(row);if(!markKey)return null;
+      return {markKey,starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
+        canStar:state.starsAvailable===true,canPin:!!marks && !marks.showcase.gone(),
+        noteKey:row && state.sessionNotesAvailable===true?markKey:null,note:row?sessionNote(markKey):'',
+        title:p?.title || (it?nodeName(it):displayName(row)),revealKey:key.startsWith('r:')?null:key};
+    }
+    async function runningAction(key,action,editor=null) {
+      const entry=runningEntry(key);if(!entry)throw Error('That entry is not listed any more');
+      if(action==='note')return entry.noteKey?openSessionNote(entry.noteKey,entry.title,editor || noteEditor()):false;
+      const star=action==='star',before=star?entry.starred:entry.pinned;
+      if(star)await toggleStar(entry.markKey);else if(action==='pin')await toggleShowcase(entry.markKey);else return false;
+      const after=runningEntry(key);
+      if(after && (star?after.starred:after.pinned)===before)throw Error((star?marks?.stars:marks?.showcase)?.error() || 'The change was not saved');
+      return true;
     }
     // @beacon[
     //   id=opc-pane@recentItems,
@@ -7369,7 +7394,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
       selectMode,bulkPlan,bulkRun};
   }
@@ -7385,7 +7410,7 @@
     // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems});
+      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

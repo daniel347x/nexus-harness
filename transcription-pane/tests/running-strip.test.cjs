@@ -27,7 +27,7 @@ class Node {
   contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false; }
 }
 
-function fixture({snapshot = null, recent = null, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false} = {}) {
+function fixture({snapshot = null, recent = null, entries = {}, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -43,9 +43,11 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, recent, reveals: [], opens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
+  const state = {snapshot, recent, entries, actions: [], programs: [], reveals: [], opens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
   const sidebar = {running: () => { state.reads++; if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
-    openRunning: key => { state.opens.push(key); return opened(key); }, recent: () => state.recent};
+    openRunning: key => { state.opens.push(key); return opened(key); }, recent: () => state.recent,
+    runningEntry: key => state.entries[key] || null,
+    runningAction: async (key, action) => { state.actions.push([key, action]); if (action === 'star') state.entries[key].starred = !state.entries[key].starred; if (action === 'pin') state.entries[key].pinned = !state.entries[key].pinned; }};
   const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
   const timers = {setTimeout: (f, ms) => schedule(f, ms), clearTimeout: id => state.timers.delete(id),
     setInterval: (f, ms) => schedule(f, ms, ms), clearInterval: id => state.timers.delete(id)};
@@ -75,7 +77,7 @@ function fixture({snapshot = null, recent = null, mode = true, opened = key => (
   const strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: state.snapshot === 'none' ? undefined : sidebar}}), storage, timers,
     revealPane: pane => state.reveals.push(pane), gauges, clock: () => state.now,
     ...(phone ? {enabled: () => true, visible: () => state.shown && !doc.hidden, touch: true,
-      revealPane: () => {}, openEntry: key => { state.mobileOpens.push(key); return opened(key); }} : {})});
+      revealPane: () => {}, showEntry: key => state.programs.push(key), openEntry: key => { state.mobileOpens.push(key); return opened(key); }} : {})});
   const fire = () => advance(120);
   return {doc, box, toggle, summary, list, card, strip, state, storage, fire, advance, gauges, api: ctx.opcRunningStrip};
 }
@@ -136,7 +138,7 @@ for (const withGauges of [false, true]) test('activity spans are appended last, 
   assert.equal(span, row.lastChild); assert.equal(span.textContent, '7h 30m'); assert.equal(span.hidden, false);
   assert.equal(span.title, '7h 30m from first to latest activity');
   assert.match(row.getAttribute('aria-label'), /, 7h 30m from first to latest activity\. Opens/);
-  assert.deepEqual(row.children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-span']);
+  assert.deepEqual(row.children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-note', 'rs-span']);
   assert.equal(row.firstChild.tag, withGauges ? 'canvas' : 'span', 'the gauge stays first; without it, the name stays first');
   assert.equal(f.list.children[1].lastChild.hidden, true, 'an unknown running span is hidden');
   assert.equal(ended.lastChild.className, 'rs-span'); assert.equal(ended.lastChild.textContent, '1d 0h'); assert.equal(ended.lastChild.hidden, false);
@@ -238,6 +240,56 @@ test('phone running and Recently finished details carry complete names, progress
   ended.onclick(); assert.match(f.card.textContent, /The complete finished program name/); assert.match(f.card.textContent, /not running/);
   assert.ok(f.card.textContent.includes(progress.text)); assert.deepEqual(f.state.mobileOpens, []);
   f.doc.listeners.get('pointerdown')({target: f.doc.root}); assert.equal(f.card.hidden, true);
+});
+
+const finger = (row, extra = {}) => ({target: row, isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 30, ...extra});
+const menuAction = (f, name) => f.card.children.find(node => node.dataset.action === name);
+test('phone hold uses the existing gesture timing, keeps its menu through the release tap and delegates every entry action', async () => {
+  const key = SNAP.items[2].key, entry = {markKey: 'session:claude:cc-worker', canStar: true, canPin: true, starred: false, pinned: false, noteKey: 'session:claude:cc-worker', note: 'One note\nSecond line', revealKey: key};
+  const f = fixture({snapshot: SNAP, phone: true, entries: {[key]: entry}}), row = f.list.children[2];
+  const hold = () => { row.listeners.get('pointerdown')(finger(row)); f.advance(450); row.listeners.get('pointerup')(finger(row)); row.onclick(); };
+  row.listeners.get('pointerdown')(finger(row)); f.advance(449); assert.equal(f.card.hidden, true);
+  f.advance(1); assert.equal(f.card.getAttribute('role'), 'menu');
+  row.listeners.get('pointerup')(finger(row)); row.onclick();
+  assert.equal(f.card.getAttribute('role'), 'menu'); assert.deepEqual(f.state.mobileOpens, []);
+  assert.deepEqual(f.card.children.filter(node => node.dataset.action).map(node => node.textContent),
+    ['Details', 'View session', 'Star', 'Pin', 'Show in Programs', 'View note']);
+  f.strip.tick(true); assert.equal(f.card.getAttribute('role'), 'menu', 'a live repaint retains the menu');
+  menuAction(f, 'star').onclick(); await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(f.state.actions, [[key, 'star']]); assert.equal(entry.starred, true);
+  hold(); assert.equal(menuAction(f, 'star').textContent, 'Unstar'); menuAction(f, 'star').onclick(); await Promise.resolve();
+  assert.equal(entry.starred, false);
+  hold(); menuAction(f, 'pin').onclick(); await Promise.resolve();
+  hold(); assert.equal(menuAction(f, 'pin').textContent, 'Unpin'); menuAction(f, 'pin').onclick(); await Promise.resolve(); assert.equal(entry.pinned, false);
+  hold(); menuAction(f, 'note').onclick(); assert.deepEqual(f.state.actions.at(-1), [key, 'note']);
+  hold(); menuAction(f, 'programs').onclick(); assert.deepEqual(f.state.programs, [key]);
+  hold(); menuAction(f, 'details').onclick(); assert.equal(f.card.getAttribute('role'), 'dialog'); assert.match(f.card.textContent, /One note\nSecond line/);
+  hold(); menuAction(f, 'session').onclick(); assert.deepEqual(f.state.mobileOpens, [key]);
+});
+
+test('phone hold cancels on finger slop, scroll, lift or pointer cancellation; the chart never starts an entry hold', () => {
+  const f = fixture({snapshot: SNAP, phone: true, withGauges: true}), row = f.list.children[0];
+  const down = extra => row.listeners.get('pointerdown')(finger(row, extra));
+  down(); row.listeners.get('pointermove')(finger(row, {clientX: 31})); f.advance(500); assert.equal(f.card.hidden, true);
+  down(); row.listeners.get('pointerup')(finger(row)); f.advance(500); assert.equal(f.card.hidden, true);
+  down(); row.listeners.get('pointercancel')(finger(row)); f.advance(500); assert.equal(f.card.hidden, true);
+  down(); f.list.listeners.get('scroll')(); f.advance(500); assert.equal(f.card.hidden, true);
+  down({target: row.firstChild}); f.advance(500); assert.equal(f.card.hidden, true);
+  row.firstChild.onclick({stopPropagation() {}}); assert.match(f.card.textContent, /Tokens for/);
+  row.listeners.get('contextmenu')({target: row, preventDefault() {}}); assert.equal(f.card.getAttribute('role'), 'menu');
+  f.doc.listeners.get('keydown')({key: 'Escape'}); assert.equal(f.card.hidden, true);
+});
+
+for (const phone of [false, true]) test('only existing notes get a one-line preview on running and finished entries ' + (phone ? 'on phone' : 'on desktop'), () => {
+  const now = 100_000_000, key = SNAP.items[2].key, endedKey = 's:ended-worker', entry = note => ({note});
+  const f = fixture({snapshot: SNAP, recent: live([finished(endedKey, 'quick-worker', 'Finished worker', now / 1000 - 60)]),
+    entries: {[key]: entry('First line\n\nSecond line'), [endedKey]: entry('Finished note')}, now, phone});
+  const row = f.list.children[2], note = row.querySelector('.rs-note'), ended = f.list.querySelector('.rs-recent-list').children[0];
+  assert.equal(note.textContent, 'First line Second line'); assert.equal(note.hidden, false); assert.equal(ended.querySelector('.rs-note').textContent, 'Finished note');
+  assert.equal(f.list.children[0].querySelector('.rs-note').hidden, true, 'no program-level note is invented from a Conductor');
+  f.state.entries[key].note = 'Edited note'; f.strip.tick(); assert.equal(row.querySelector('.rs-note').textContent, 'Edited note');
+  f.state.entries[key].note = ''; f.strip.tick(); assert.equal(note.hidden, true);
+  assert.equal(row.lastChild.className, 'rs-span', 'the span stays last in DOM order');
 });
 
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {
@@ -494,7 +546,7 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']); assert.equal(summaryR.textContent, '· 2 in 3d');
   assert.equal(f.storage.getItem('pane_running_recent_range'), '3d');
   const count = box.querySelector('.rs-recent-count'); assert.equal(count.value, '5', 'show 5 by default');
-  assert.deepEqual(box.querySelector('.rs-recent-head').children.map(c => c.className), ['rs-recent-toggle', 'rs-recent-summary', 'rs-recent-count', 'rs-recent-range'], 'how many, left of the window');
+  assert.deepEqual(box.querySelector('.rs-recent-head').children.map(c => c.className), ['rs-recent-toggle', 'rs-recent-summary', 'rs-recent-kinds', 'rs-recent-count', 'rs-recent-range'], 'kind toggle, then how many, left of the window');
   count.value = '1'; count.onchange();
   assert.deepEqual(rowsR().map(r => r[1]), ['Done one']); assert.equal(summaryR.textContent, '· 1 of 2 in 3d'); assert.equal(f.storage.getItem('pane_running_recent_count'), '1');
   count.value = '30'; count.onchange(); assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']);
@@ -513,6 +565,37 @@ test('Recently finished stays away when nothing finished within three days, or t
   const g = fixture({snapshot: live([]), recent: live([finished('p:DONE01', 'quick', 'Done one', s - 60)]), now});
   assert.equal(g.list.hidden, false, 'nothing running, but something just finished: the list shows the section');
   assert.equal(g.summary.textContent, '· nothing running');
+});
+
+test('Recently finished All / Programs filters before the count, remembers both choices and never filters Running', () => {
+  const now = 100_000_000, s = now / 1000;
+  const recent = live([finished('s:newest', 'fork', 'Newest fork', s - 10), finished('p:OLDER1', 'full', 'Older full', s - 60),
+    finished('s:worker', 'quick-worker', 'Worker', s - 70), finished('p:QUICK1', 'quick', 'Quick program', s - 80)]);
+  const f = fixture({snapshot: SNAP, recent, now, stored: {pane_running_recent_count: '1'}});
+  const toggle = f.list.querySelector('.rs-recent-kinds'), list = f.list.querySelector('.rs-recent-list'), rows = [...f.list.children.slice(0, 3)];
+  assert.equal(toggle.textContent, 'All'); assert.equal(list.firstChild.dataset.key, 's:newest');
+  toggle.onclick(); assert.equal(toggle.textContent, 'Programs'); assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(list.firstChild.dataset.key, 'p:OLDER1'); assert.equal(f.list.querySelector('.rs-recent-summary').textContent, '· 1 of 2 in 1d');
+  assert.deepEqual(f.list.children.slice(0, 3), rows); assert.equal(f.storage.getItem('pane_running_recent_programs_only'), 'true');
+  const again = fixture({snapshot: SNAP, recent, now, stored: Object.fromEntries(f.storage.data)});
+  assert.equal(again.list.querySelector('.rs-recent-kinds').textContent, 'Programs'); assert.equal(again.list.querySelector('.rs-recent-list').firstChild.dataset.key, 'p:OLDER1');
+  toggle.onclick(); assert.equal(toggle.textContent, 'All'); assert.equal(list.firstChild.dataset.key, 's:newest'); assert.equal(f.storage.getItem('pane_running_recent_programs_only'), 'false');
+  const workers = fixture({snapshot: SNAP, recent: live([recent.items[0]]), now, stored: {pane_running_recent_programs_only: 'true'}});
+  assert.equal(workers.list.querySelector('.rs-recent-list').hidden, true);
+  const back = workers.list.querySelector('.rs-recent-kinds'); assert.equal(back.isConnected, true, 'the empty result keeps its toggle');
+  back.onclick(); assert.equal(workers.list.querySelector('.rs-recent-list').hidden, false);
+});
+
+test('star and pin indicators reflect current marks on running and finished entries without changing their click behavior', () => {
+  const now = 100_000_000, key = SNAP.items[0].key, endedKey = 's:finished';
+  const f = fixture({snapshot: SNAP, recent: live([finished(endedKey, 'quick-worker', 'Ended worker', now / 1000 - 60)]),
+    entries: {[key]: {starred: true, pinned: true}, [endedKey]: {pinned: true}}, now});
+  const row = f.list.children[0], ended = f.list.querySelector('.rs-recent-list').firstChild;
+  assert.equal(row.querySelector('.rs-marks').textContent, '★ 📌'); assert.equal(row.querySelector('.rs-marks').getAttribute('aria-label'), 'Starred · Pinned');
+  assert.equal(ended.querySelector('.rs-marks').textContent, '📌'); assert.equal(f.list.children[1].querySelector('.rs-marks'), null);
+  row.onclick(); assert.deepEqual(f.state.opens, [key]);
+  f.state.entries[key] = {}; f.state.entries[endedKey] = {starred: true}; f.strip.tick();
+  assert.equal(row.querySelector('.rs-marks'), null); assert.equal(ended.querySelector('.rs-marks').textContent, '★');
 });
 
 test('Recently finished gauges sync only the shown rows, keep their slots through folding, and drop on removal or transfer ownership to running', () => {

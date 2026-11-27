@@ -18,9 +18,11 @@
   'use strict';
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
   const REMOVAL_HOLD_MS = 30_000;
+  const HOLD_MS = 450, HOLD_SLOP = 10, SWALLOW_MS = 500; // handle-links.js's iOS hold timing and finger slop
   const RECENT_OPEN_KEY = 'pane_running_recent_open', RECENT_RANGE_KEY = 'pane_running_recent_range', RECENT_CAP = 30, RECENT_DEFAULT = '1d';
   const RECENT_RANGES = Object.freeze([['1h', 3600], ['3h', 10800], ['6h', 21600], ['1d', 86400], ['3d', 259200]]);
   const RECENT_COUNT_KEY = 'pane_running_recent_count', RECENT_COUNTS = Object.freeze([1, 3, 5, 10, 30]), RECENT_COUNT_DEFAULT = 5;
+  const RECENT_PROGRAMS_KEY = 'pane_running_recent_programs_only';
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
@@ -95,19 +97,20 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The shared Running list: desktop hover and click stay unchanged. The phone pins the same full Programs details on an entry tap instead of opening Chat; View session uses the existing injected Read path. Chart and key taps keep their own pinned cards, dismissed by Close outside press or Escape. The existing second tick reads running/recent only while enabled and visible; held rows retain position through missing reads and require 30 seconds of live absence for removal. Both lists share the far-left gauge track and fixed unit-tinted activity span; progress stays under the name. Recently finished keeps its remembered window/count and separate gauge scale. Hidden phone views read no source or gauges.,
+   //   comment=The shared Running list: desktop hover/click stay unchanged; both lists show current star/pin markers and a one-line preview only for an existing note. Phone entry taps pin full Programs details; a still 450 ms hold opens Details View session Star/Unstar Pin/Unpin Show in Programs and View note where available through existing owners. Scroll/cancel cancels a hold and its following tap is swallowed; chart/key taps keep their own cards. Close outside press or Escape dismisses them. Recently finished alone has a remembered All/Programs toggle before count/window; filtering precedes count and never hides its toggle when only workers finished. Running remains unfiltered. The existing visible-only tick hold order gauge tracks activity spans progress and separate finished scale remain.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
     rootId = 'running-strip', enabled = () => !!doc.body?.classList?.contains?.('claude-mode'), visible = () => true,
-    openEntry = null, touch = false} = {}) {
+    openEntry = null, showEntry = null, entryAction = null, touch = false} = {}) {
     const box = doc.getElementById(rootId); if (!box) return null;
     const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
     // The token gauges (running-gauges.js): absent, the strip is exactly as it was without them.
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
     // The Recently finished section, built here (index.html carries none): its fold and its window are remembered.
-    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT;
+    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentProgramsOnly = false;
+    try { recentProgramsOnly = storage?.getItem(RECENT_PROGRAMS_KEY) === 'true'; } catch (_) { /* display preference only */ }
     try { const n = Number(storage?.getItem(RECENT_COUNT_KEY)); if (RECENT_COUNTS.includes(n)) recentCount = n; } catch (_) { /* display preference only */ }
     try { recentOpen = storage?.getItem(RECENT_OPEN_KEY) !== 'false'; const saved = storage?.getItem(RECENT_RANGE_KEY); if (RECENT_RANGES.some(([id]) => id === saved)) recentRange = saved; } catch (_) { /* display preference only */ }
     const recentBox = element(doc, 'div', undefined, 'rs-recent'), recentHead = element(doc, 'div', undefined, 'rs-recent-head');
@@ -117,10 +120,12 @@
     for (const [id] of RECENT_RANGES) { const option = element(doc, 'option', id); option.value = id; recentSelect.append(option); }
     // Left of the window: how many to show, so a long finished list never drowns the running count.
     const recentCountSelect = element(doc, 'select', undefined, 'rs-recent-count'); recentCountSelect.title = 'How many finished entries to show (remembered)';
+    const recentKinds = element(doc, 'button', '', 'rs-recent-kinds'); recentKinds.type = 'button';
+    recentKinds.setAttribute('aria-label', 'Recently finished: programs only');
     recentCountSelect.setAttribute('aria-label', 'Recently finished: how many to show');
     for (const n of RECENT_COUNTS) { const option = element(doc, 'option', 'show ' + n); option.value = String(n); recentCountSelect.append(option); }
     recentCountSelect.value = String(recentCount);
-    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentCountSelect, recentSelect); recentBox.append(recentHead, recentList);
+    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentKinds, recentCountSelect, recentSelect); recentBox.append(recentHead, recentList);
     let recentAll = [], recent = {items: [], total: 0}, recentAvail = 0, recentMap = new Map();
     const recentRows = new Map();
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
@@ -130,7 +135,7 @@
     const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
     const rows = new Map(), parts = new Map();   // parts: a row's own name, state, progress and activity spans, and optional gauge
-    let gaugeTrack = null;
+    let gaugeTrack = null, cancelPress = null;
     if (touch) { card.setAttribute('role', 'dialog'); card.setAttribute('aria-label', 'Running entry details'); }
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
@@ -154,11 +159,12 @@
     function fill(row, item) {
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
-      const own = parts.get(row); own.name.textContent = name; own.state.textContent = state;
+      const own = parts.get(row); own.name.textContent = name; stateCell(own.state, item, state);
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
+      noteCell(own.note, item);
       paintSpan(doc, own.span, span);
       row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + (touch ? '. Tap for details' : '. Opens ' + (item.opens || 'it') + ' in the Conversation pane') +
-        (cell.hidden ? '' : ', progress ' + item.progress.text));
+        (cell.hidden ? '' : ', progress ' + item.progress.text) + entryLabel(item));
     }
     // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
     function progressCell(cell, item) {
@@ -176,21 +182,40 @@
       }
       return cell;
     }
+    function noteCell(cell, item) {
+      cell.textContent = String(item.entry?.note || '').replace(/\s+/g, ' ').trim();
+      cell.hidden = !cell.textContent;
+    }
+    function entryLabel(item) {
+      return (item.entry?.starred ? ', starred' : '') + (item.entry?.pinned ? ', pinned' : '') +
+        (item.entry?.note ? ', note ' + item.entry.note.replace(/\s+/g, ' ').trim() : '');
+    }
+    function stateCell(cell, item, text) {
+      cell.replaceChildren();
+      const entry = item.entry, marks = [entry?.starred ? '★' : null, entry?.pinned ? '📌' : null].filter(Boolean);
+      if (marks.length) {
+        const mark = element(doc, 'span', marks.join(' '), 'rs-marks');
+        mark.title = [entry.starred ? 'Starred' : null, entry.pinned ? 'Pinned' : null].filter(Boolean).join(' · ');
+        mark.setAttribute('aria-label', mark.title); cell.append(mark);
+      }
+      cell.append(doc.createTextNode(text));
+    }
     // A recently finished entry: its activity span, name, how long ago it was last active, and a program's progress under its name.
     function fillRecent(row, item) {
       const name = item.name || item.handle || '(no name recorded)', ago = agoText(item.endedAt), own = parts.get(row);
-      row.dataset.kind = item.kind; own.name.textContent = name; own.state.textContent = ago;
+      row.dataset.kind = item.kind; own.name.textContent = name; stateCell(own.state, item, ago);
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
+      noteCell(own.note, item);
       paintSpan(doc, own.span, span);
       row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + (touch ? '. Tap for details' : '. Opens ' + (item.opens || 'it') + ' in the Conversation pane') +
-        (cell.hidden ? '' : ', progress ' + item.progress.text));
+        (cell.hidden ? '' : ', progress ' + item.progress.text) + entryLabel(item));
     }
     function line(item) {
       const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), note: element(doc, 'span', '', 'rs-note'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
       // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
       appendGauge(row, item);
-      row.append(own.name, own.state, own.progress, own.span);
+      row.append(own.name, own.state, own.progress, own.note, own.span);
       return wire(row);
     }
     function appendGauge(row, item) {
@@ -218,19 +243,49 @@
       row.onpointerenter = () => { if (!touch) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
       row.onpointerleave = () => { if (!hover?.pinned) { overGauge = false; hideCard(); } };
       row.onfocus = () => { if (!touch) showCard(row.dataset.key, row); }; row.onblur = () => { if (!hover?.pinned) hideCard(); };
-      row.onclick = () => touch ? pinCard(row.dataset.key, row) : activate(row.dataset.key);
-      if (touch) row.setAttribute('aria-haspopup', 'dialog');
+      let holdTimer = null, start = null, fired = false, swallowUntil = 0;
+      const cancel = () => { timers.clearTimeout(holdTimer); holdTimer = null; start = null; };
+      row.onclick = event => {
+        if (touch && clock() < swallowUntil) { swallowUntil = 0; event?.preventDefault(); event?.stopPropagation(); return; }
+        return touch ? pinCard(row.dataset.key, row) : activate(row.dataset.key);
+      };
+      if (touch) {
+        row.setAttribute('aria-haspopup', 'dialog'); row.setAttribute('data-opc-no-handles', '');
+        // The existing Manager-chip/handle hold: keep native scrolling, cancel on slop or lift, and swallow its tap.
+        row.addEventListener('pointerdown', event => {
+          cancel(); fired = false;
+          if (!event.isPrimary || event.button !== 0 || parts.get(row)?.gauge?.contains(event.target)) return;
+          cancelPress?.(); cancelPress = cancel;
+          start = {id: event.pointerId, x: event.clientX, y: event.clientY};
+          holdTimer = timers.setTimeout(() => { holdTimer = null; fired = true; swallowUntil = clock() + SWALLOW_MS; showMenu(row); }, HOLD_MS);
+        });
+        row.addEventListener('pointermove', event => {
+          if (holdTimer && start?.id === event.pointerId && Math.hypot(event.clientX - start.x, event.clientY - start.y) > HOLD_SLOP) cancel();
+        });
+        for (const kind of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(kind, () => {
+          if (fired) swallowUntil = clock() + SWALLOW_MS;
+          cancel();
+        });
+        row.addEventListener('contextmenu', event => {
+          if (parts.get(row)?.gauge?.contains(event.target)) return;
+          event.preventDefault(); cancel();
+          if (!fired) showMenu(row);
+          fired = true; swallowUntil = clock() + SWALLOW_MS;
+        });
+      }
       return row;
     }
     function recentLine(item) {
       const row = element(doc, 'button', undefined, 'rs-line rs-ended'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
-      appendGauge(row, item); row.append(own.name, own.state, own.progress, own.span);
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), note: element(doc, 'span', '', 'rs-note'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
+      appendGauge(row, item); row.append(own.name, own.state, own.progress, own.note, own.span);
       return wire(row);
     }
     // The section's header (▾ Recently finished · N in 1d, the window at the right) and its entries, kept by key like the running ones.
     function paintRecent() {
       recentToggle.textContent = (recentOpen ? '▾' : '▸') + ' Recently finished'; recentToggle.setAttribute('aria-expanded', String(recentOpen));
+      recentKinds.textContent = recentProgramsOnly ? 'Programs' : 'All'; recentKinds.setAttribute('aria-pressed', String(recentProgramsOnly));
+      recentKinds.title = (recentProgramsOnly ? 'Showing only finished programs; tap to include sessions' : 'Showing all finished entries; tap for programs only') + ' (remembered)';
       if (recentSelect.value !== recentRange) recentSelect.value = recentRange;
       if (recentCountSelect.value !== String(recentCount)) recentCountSelect.value = String(recentCount);
       recentSummary.textContent = '· ' + (!recent.total ? 'none' : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
@@ -241,7 +296,7 @@
       recentList.hidden = !recentOpen || !ordered.length;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recent, recentAvail]);
+      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentProgramsOnly, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -283,9 +338,13 @@
       // The finished entries, held through missing reads like the list; never one the list holds right now (its 30-second hold included).
       const recentRead = readRecent(); if (recentRead) recentAll = recentRead;
       const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
-      recent = recentView(recentAll, recentRange, nowMs, runningKeys, recentCount); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
+      const candidates = recentProgramsOnly ? recentAll.filter(item => item.kind === 'full' || item.kind === 'quick') : recentAll;
+      recent = recentView(candidates, recentRange, nowMs, runningKeys, recentCount); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
+      // Marks and notes are already loaded by Programs. Enrich held rows too, so a saved note follows immediately.
+      const api = sidebar(), enrich = item => ({...item, entry: api?.runningEntry?.(item.key) || null});
+      snap = {...snap, items: snap.items.map(enrich)}; recent.items = recent.items.map(enrich);
       paint(snap, force);
       // Sync the displayed list, including held rows: their gauges and the shared scale must not vanish early either.
       if (gauges?.sync(snap.items, !list.hidden && !doc.hidden, recentList.hidden || !recentMap.size ? [] : recent.items) && hover) {
@@ -297,6 +356,7 @@
     // The hover: the same facts its Programs entry shows (name, handle, kind, sessions, turn times), then each active session.
     function fillCard(item) {
       if (!item) return;
+      if (hover?.menu) { fillMenu(item); return; }
       const numbers = overGauge && gauges ? gauges.card(item.key) : null;
       if (numbers) { renderCard([...numbers, element(doc, 'div', touch ? 'Tap the entry for its Programs details' : 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot')]); return; }
       const parts = [element(doc, 'div', item.title || item.name, 'rs-card-title'), element(doc, 'div', (KIND[item.kind] || item.kind) + ' · ' + (typeof item.endedAt === 'number' ? 'not running · last active ' + agoText(item.endedAt) : stateText(item)), 'rs-card-kind')];
@@ -307,6 +367,7 @@
         parts.push(element(doc, 'div', 'Progress · ' + item.progress.text + (tail ? ' · ' + tail : ''), 'rs-card-progress'));
       }
       for (const text of item.lines || []) parts.push(element(doc, 'div', text, 'rs-card-line'));
+      if (item.entry?.note) parts.push(element(doc, 'div', item.entry.note, 'rs-card-note'));
       if (item.sessions?.length) {
         parts.push(element(doc, 'div', 'Active now', 'rs-card-head'));
         for (const session of item.sessions) {
@@ -322,7 +383,33 @@
     }
     function renderCard(nodes) {
       card.replaceChildren(...nodes);
+      if (touch) { card.setAttribute('role', hover?.menu ? 'menu' : 'dialog'); card.setAttribute('aria-label', hover?.menu ? 'Running entry actions' : 'Running entry details'); }
       if (touch) { const close = element(doc, 'button', 'Close', 'rs-card-close'); close.type = 'button'; close.onclick = hideCard; card.append(close); }
+    }
+    function showMenu(row) {
+      const item = items.get(row.dataset.key) || recentMap.get(row.dataset.key); if (!item || !row.isConnected) return;
+      timers.clearTimeout(hoverTimer); overGauge = false;
+      hover = {key: item.key, anchor: row, pinned: true, menu: true}; fillMenu(item); card.hidden = false; place(row);
+    }
+    function fillMenu(item) {
+      const nodes = [element(doc, 'div', item.name || item.title, 'rs-card-title')], entry = item.entry;
+      const action = (label, name, run) => {
+        const button = element(doc, 'button', label, 'rs-card-action'); button.type = 'button'; button.dataset.action = name; button.setAttribute('role', 'menuitem');
+        button.onclick = () => {
+          hideCard();
+          try { Promise.resolve(run()).then(() => tick(true), failure); } catch (error) { failure(error); }
+        };
+        nodes.push(button);
+      };
+      const failure = error => { note = {text: error?.message || 'The change was not saved', until: Date.now() + NOTE_MS}; tick(true); };
+      action('Details', 'details', () => pinCard(item.key, rows.get(item.key) || recentRows.get(item.key)));
+      action('View session', 'session', () => activate(item.key));
+      const change = name => entryAction ? entryAction(item.key, name) : sidebar()?.runningAction?.(item.key, name);
+      if (entry?.canStar) action(entry.starred ? 'Unstar' : 'Star', 'star', () => change('star'));
+      if (entry?.canPin) action(entry.pinned ? 'Unpin' : 'Pin', 'pin', () => change('pin'));
+      if (showEntry && entry?.revealKey) action('Show in Programs', 'programs', () => showEntry(entry.revealKey));
+      if (entry?.noteKey && entry.note) action('View note', 'note', () => change('note'));
+      renderCard(nodes);
     }
     function place(anchor) {
       const view = doc.defaultView, at = anchor.getBoundingClientRect(), width = card.offsetWidth, height = card.offsetHeight;
@@ -338,7 +425,7 @@
     }
     function hideCard() { timers.clearTimeout(hoverTimer); hover = null; overGauge = false; card.hidden = true; }
     function pinCard(key, anchor, numbers = false) {
-      if (hover?.pinned && hover.key === key && overGauge === numbers) { hideCard(); return; }
+      if (hover?.pinned && !hover.menu && hover.key === key && overGauge === numbers) { hideCard(); return; }
       overGauge = numbers;
       if (key === KEY) { hover = {key, anchor}; renderCard(gauges.keyCard()); card.hidden = false; place(anchor); }
       else showCard(key, anchor);
@@ -377,6 +464,11 @@
       const n = Number(recentCountSelect.value); if (RECENT_COUNTS.includes(n)) { recentCount = n; try { storage?.setItem(RECENT_COUNT_KEY, String(n)); } catch (_) { /* display preference only */ } }
       tick(true);
     };
+    recentKinds.onclick = () => {
+      recentProgramsOnly = !recentProgramsOnly;
+      try { storage?.setItem(RECENT_PROGRAMS_KEY, String(recentProgramsOnly)); } catch (_) { /* display preference only */ }
+      tick(true);
+    };
     recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; hover one for its Programs entry, click to open its Conductor or the worker.';
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
@@ -391,7 +483,7 @@
       doc.addEventListener?.('keydown', event => { if (event.key === 'Escape') hideCard(); });
     }
     doc.defaultView?.addEventListener?.('resize', hideCard);
-    list.addEventListener?.('scroll', hideCard);
+    list.addEventListener?.('scroll', () => { cancelPress?.(); hideCard(); });
     const timer = timers.setInterval(() => tick(), TICK_MS);
     tick(true);
     return {tick, paint, read, activate, gauges, open: () => open, recent: () => recent, stop: () => timers.clearInterval(timer)};

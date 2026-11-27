@@ -609,15 +609,16 @@ body[data-view="running"] :is(#m-composer, #m-extras) { display: none; }
 #m-running:has(#m-running-strip:not([hidden])) .m-running-loading { display: none; }
 #m-running-strip .rs-list { gap: 4px; }
 #m-running-strip .rs-line { min-height: 44px; }
+#m-running-strip .rs-line { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: pan-y pinch-zoom; }
 #m-running-strip .rs-name { white-space: normal; overflow-wrap: anywhere; }
 #m-running-strip .rs-state { font-size: 11px; }
 /* A 44px chart hit area keeps its content at the existing 14px sparkline height. */
 #m-running-strip .rs-gauge { box-sizing: content-box; padding-block: 15px; cursor: pointer; }
-#m-running-strip :is(.rs-toggle, .rs-recent-toggle, .rs-range, .rs-recent-count, .rs-recent-range, .rs-key-roles) { min-height: 44px; }
+#m-running-strip :is(.rs-toggle, .rs-recent-toggle, .rs-range, .rs-recent-count, .rs-recent-range, .rs-recent-kinds, .rs-key-roles) { min-height: 44px; }
 #m-running-strip .rs-key-roles { align-items: center; cursor: pointer; }
 #m-running-strip .rs-recent-head { gap: 4px; }
 #m-running-strip .rs-card { pointer-events: auto; max-width: calc(100% - 8px); max-height: calc(var(--m-viewport-height, 100svh) - 16px); overflow-y: auto; }
-#m-running-strip :is(.rs-card-close, .rs-card-open) { display: block; width: 100%; min-height: 44px; margin-top: 6px; }
+#m-running-strip :is(.rs-card-close, .rs-card-open, .rs-card-action) { display: block; width: 100%; min-height: 44px; margin-top: 6px; }
 /* Programs' card sheet fills the screen, not merely the space below the Programs heading. */
 body.m-program-cards #m-programs.m-maximized-panel { padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); gap:0; }
 /* In maximized Programs the Show row inside its frame owns Restore; no duplicate caption row. */

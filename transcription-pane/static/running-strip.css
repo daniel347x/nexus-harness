@@ -40,11 +40,15 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-span[hidden] { display: block; visibility: hidden; }
 .rs-name { grid-column: 3; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-state { grid-column: 4; grid-row: 1; margin-left: 6px; color: var(--dim); white-space: nowrap; }
+.rs-marks { margin-right: 4px; color: var(--yellow, #ffd84d); }
 /* A program's progress line (its 📇 Card, written by its Conductor) on the entry's second line, starting under the name:
    a small bar and the number when the line starts with a percentage, then any words, ellipsized, then how old it is; the
    hover has it whole. */
 .rs-progress { grid-column: 3 / 5; grid-row: 2; min-width: 0; display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; }
 .rs-progress[hidden] { display: none; }
+.rs-note { grid-column: 3 / 5; grid-row: 3; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--yellow, #ffd84d); }
+.rs-note[hidden] { display: none; }
+.rs-card-note { margin-top: 4px; white-space: pre-wrap; color: var(--yellow, #ffd84d); }
 .rs-progress-bar { flex: none; align-self: center; display: inline-block; width: 28px; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .rs-progress-fill { display: block; height: 100%; background: var(--green); }
 .rs-progress-pct { flex: none; font-variant-numeric: tabular-nums; }
@@ -58,7 +62,9 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-recent-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding: 0 4px; }
 .rs-recent-toggle { flex: none; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--dim); font: inherit; font-weight: 600; cursor: pointer; }
 .rs-recent-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
-.rs-recent-range, .rs-recent-count { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
+.rs-recent-range, .rs-recent-count, .rs-recent-kinds { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
+.rs-recent-kinds { cursor: pointer; }
+.rs-recent-kinds[aria-pressed="true"] { color: var(--yellow, #ffd84d); }
 /* Cancel the section border's inset so finished names share the running names' exact left edge. */
 .rs-recent-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin: 0 -1px; }
 .rs-recent-list[hidden] { display: none; }

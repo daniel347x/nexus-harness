@@ -2301,6 +2301,8 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   turn, then each active session with its role and what it waits on.
 - **Click** a line to open its one active session in the Conversation pane (shown if it was hidden), or the Conductor when
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
+- **★ / 📌**, beside an entry's activity status, show its current program or freestanding-session star and pin, in both
+  lists. An existing session note has one yellow, ellipsized preview line below progress; no note means no extra line.
 - **Token gauges (2026-11-26, Manager-Session-332):** at the left of every line, a tiny bar chart of that entry's tokens over
   one range: a bar per time bucket, stacked by seat role, **every running gauge on one vertical scale** (the largest bar of any running entry
   listed is the full height, so a bar a tenth as tall is a tenth of the tokens; tokens with cache reads, as the Tokens pane
@@ -2364,6 +2366,9 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the same show count: five newer workers can occupy the default five ahead of an older program, without a separate filter.
   Program progress lines are asked with the running programs'; workers need no new read, poll or server source, and the
   existing finished-gauge matching already handles their `ledger.sessions` trees.
+  **All / Programs**, immediately left of the count and window, toggles this finished list between everything and programs
+  only, remembered in this browser (`pane_running_recent_programs_only`). It filters before the show count, and stays
+  available when no program matches. Running itself always keeps every running entry.
 
 Code: `static/running-strip.js` (`mount`, `spanText`, `progressParts`, `ageText`, `recentView`), `running-strip.css`,
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's
@@ -4981,9 +4986,15 @@ tap it again (▴) to shrink it. Changes to the text never change the height of 
 entries, chart key and range, tinted fixed-width time spans, names and progress. The composer and setup are hidden only
 in this view, with their drafts and Manager selection kept. Tap an entry for the desktop hover's full Programs details:
 its uncropped name, status, progress, times and active sessions. **View session** there reads the same chosen session in Chat.
-Chart and color-key taps still open their own details. Close, a second tap, an outside press or Escape dismisses a pop-up. The shared strip and its
+Press and hold an entry for **Details · View session · Star / Unstar · Pin / Unpin · Show in Programs** and,
+when it has a session note, **View note** in the shared Edit Note window. Show in Programs reveals the same entry without
+opening its conversation. A scroll or lift before the hold cancels it; the hold's following tap does not replace the menu.
+Chart and color-key taps still open their own details. Close, a second tap, an outside press or Escape dismisses a pop-up.
+An existing freestanding session note adds one yellow, ellipsized line under its progress, in both Running and Recently
+finished, desktop and phone; empty notes take no line. Programs currently have no separate program-level note store:
+their sessions' notes remain on those sessions, never substituted for the program's note. The shared strip and its
 lazy desktop-inventory frame stop new reads while hidden; the phone Programs frame is unchanged. Reload `/m` to activate;
-no server restart is needed.
+no server restart is needed. Reload the desktop too for the note previews.
 
 **Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,

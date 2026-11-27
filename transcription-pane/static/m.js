@@ -5448,7 +5448,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRunningPane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the shared Running strip once in its phone view. The lazy /sessions inventory frame supplies the desktop running/recent facts and progress without changing the phone Programs page. Its hidden ancestor pauses the existing source poll; visible also stops strip and token reads on view/tab hide. An entry uses openRunning's existing one-active/Conductor selection and its optional Read descriptor callback into phoneOpenSession; no hidden desktop conversation is opened. Touch pins the existing chart/key cards. No new server route or data projector.,
+  //   comment=Mounts the shared phone Running list once from the lazy desktop inventory frame, without changing phone Programs. Entry taps pin full details; hold-menu View session retains openRunning's exact selection and phoneOpenSession Read path. Show in Programs reuses phoneRevealSession, while star/pin/note use the source's existing Programs actions and /m's shared note editor. View/tab hide pauses source strip and gauge reads. No new route projector or store.,
   // ]
   function mountPhoneRunning() {
     const source=$('running-source');
@@ -5456,6 +5456,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       phoneRunningPane=globalThis.opcRunningStrip?.mount(document,{
         rootId:'m-running-strip',frame:()=>source,enabled:()=>true,
         visible:()=>state.view==='running' && !document.hidden,touch:true,revealPane:()=>{},
+        showEntry:phoneRevealSession,
+        entryAction:(key,action)=>source.contentWindow?.opcSidebar?.runningAction?.(key,action,globalThis.opcNoteEditor),
         openEntry:key=>source.contentWindow?.opcSidebar?.openRunning?.(key,session=>{
           void phoneOpenSession({schemaVersion:1,type:'open-session',session});
         })

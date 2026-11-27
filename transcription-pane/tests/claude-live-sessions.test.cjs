@@ -3643,6 +3643,31 @@ test('Running strip: openRunning can return phone Read descriptors through a cal
   assert.ok(!f.requests.some(([url])=>url.startsWith('/api/claude/events'))&&!f.ocRequests.some(url=>url.startsWith('/api/opencode/events')));
   assert.equal(f.api.openRunning('p:GONE00',take),null);assert.equal(opened.length,3);
 });
+test('Running strip: entry actions reuse canonical program and session marks, and only the exact session owns its note',async()=>{
+  const r=stripRows(),pins={},showcase={},notes={},leadKey='session:claude:'+r.lead.executionId;
+  notes[leadKey]={note:'The lead note\nIts second line'};
+  const f=fixture(sessionsOf(...r.claude),{
+    pins:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.pinned)pins[b.key]={pinned_at:1};else delete pins[b.key];}return {schemaVersion:1,pins};},
+    showcase:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.pinned)showcase[b.key]={pinned_at:1};else delete showcase[b.key];}return {schemaVersion:1,showcase};},
+    notes:(_url,opts)=>{if(opts?.method==='POST'){const b=JSON.parse(opts.body);if(b.note)notes[b.key]={note:b.note};else delete notes[b.key];}return {schemaVersion:1,notes};}
+  });
+  await f.api.list();await f.api.loadStars();await f.api.loadShowcase();await f.api.loadSessionNotes();
+  const program=f.api.runningEntry('p:FULL01'),lead=f.api.runningEntry('s:'+r.lead.executionId);
+  assert.equal(program.markKey,'program:FULL01');assert.equal(program.noteKey,null);assert.equal(program.note,'');
+  assert.equal(lead.markKey,leadKey);assert.equal(lead.note,'The lead note\nIts second line');
+  for(const action of ['star','pin']) {
+    await f.api.runningAction('p:FULL01',action);assert.equal(action==='star'?!!pins['program:FULL01']:!!showcase['program:FULL01'],true);
+    await f.api.runningAction('p:FULL01',action);assert.equal(action==='star'?!!pins['program:FULL01']:!!showcase['program:FULL01'],false);
+  }
+  await f.api.runningAction('s:'+r.lead.executionId,'star');assert.ok(pins[leadKey]);
+  let opened;
+  const editor={open:args=>{opened=args;return true;},registerVersions(){}};
+  assert.equal(await f.api.runningAction('s:'+r.lead.executionId,'note',editor),true);
+  assert.equal(opened.text,notes[leadKey].note);assert.equal(opened.context.session,leadKey);
+  await opened.save('Edited in phone Running');assert.equal(f.api.runningEntry('s:'+r.lead.executionId).note,'Edited in phone Running');
+  assert.equal(await f.api.runningAction('p:FULL01','note',editor),false,'a Conductor note is not the program note');
+  assert.equal(f.api.runningEntry('p:GONE00'),null);await assert.rejects(f.api.runningAction('p:GONE00','star'),/not listed/);
+});
 test('Running strip: a strip read keeps OpenCode activity polling while Programs is hidden; without one, the hidden pane keeps its pause',async()=>{
   const r=stripRows(),f=stripFixture(r);await f.api.list();
   const reads=()=>f.ocRequests.filter(url=>url==='/api/opencode/activity').length;
