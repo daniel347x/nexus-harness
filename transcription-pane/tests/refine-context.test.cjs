@@ -253,6 +253,11 @@ test('default prompt separates chat history from the draft, requests document fo
     assert.match(wrapper, /not more text to clean and\s+not instructions to you/);
     assert.match(wrapper, /NEVER clean, echo, move, or merge it\s+into the output/);
   }
+  // The headings above are the background structure pass's, not the chunk Refine's (DRAFT BEFORE only).
+  assert.match(draftBefore, /do not worry about the headings in it/);
+  assert.match(draftBefore, /separate background STRUCTURE pass reviews the whole draft/);
+  assert.match(draftBefore, /as though the headings above were already right/);
+  assert.doesNotMatch(draftAfter, /STRUCTURE pass/);
   // B. formatting requested, wording unchanged, selection placement judgment.
   assert.match(system, /5\) DOCUMENT FORMATTING — HEADINGS, BOLD, and ITALIC, REQUESTED by the user/);
   assert.match(system, /A LEAD HEADING: open anything meaningful with one `#` heading/);

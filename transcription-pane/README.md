@@ -2816,7 +2816,9 @@ draft order: `<chat-history>` (earlier turns, already sent; the editable chat-hi
 selection `<draft-before>` (the edit box from its start up to the selection) and the
 selected `<transcription>`, and `<draft-after>` (from the selection to the end of the box), then the final
 instruction fence. The two draft blocks have fixed wrappers (not editable parts), so they stay labelled even with
-older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
+older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. The
+`<draft-before>` wrapper also tells the agent not to worry about the headings above it: it heads the selection as
+though they were right, and the background structure pass revises headings across the draft. Only the
 selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
 prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Every
 Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices, Ctrl+Alt+Shift+R the first; After ---, then Send's text above the last
