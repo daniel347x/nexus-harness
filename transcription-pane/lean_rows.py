@@ -5,7 +5,8 @@ The rounds list (``static/seen-latest.js``) maps a whole conversation, not only 
 the conversation's outline in a few small pages and runs the same round code over them. This module projects one
 events page AFTER its reader built it; the readers and their row builders are untouched. Every row keeps its position
 and the fields the round code reads, including ``textBytes`` (a cut or unavailable body stays distinguishable from no
-prose) and ``turnEnd`` (an exact round boundary survives the projection); tool inputs, outputs and previews go, thinking keeps only that it is there, long
+prose) and ``turnEnd`` (an exact round boundary survives the projection), and the server's ``semanticKind`` and
+``prose``, exactly as stamped; tool inputs, outputs and previews go, thinking keeps only that it is there, long
 text is cut (its end kept beside it: the list previews a message's start and its end), and the row's and each kept
 call's ``star`` is copied unchanged (never computed here). The page keeps its identity and paging fields, so the
 browser checks it like any page; a host page's extras (activity, context readout, source progress, diagnostics, live
@@ -16,7 +17,7 @@ TEXT_CUT = 2000      # the round items' own bound: m.js marks and sessions.js ro
 TEXT_END = 600       # a cut text's end, as textEnd: the list's preview of a message's end (seen-latest.js CLIP)
 THINKING_CUT = 120   # a thinking block's text only has to say that the block is there
 ROW_FIELDS = ('seq', 'uuid', 'recordRef', 'kind', 'scope', 'status', 'time', 'partial', 'isMeta', 'receipt',
-              'runId', 'star', 'turnEnd', 'textBytes')
+              'runId', 'star', 'turnEnd', 'textBytes', 'semanticKind', 'prose')
 CALL_FIELDS = ('id', 'block', 'name', 'star')
 THINKING_FIELDS = ('blockIndex', 'availability', 'streaming', 'textBytes')
 PAGE_FIELDS = ('schemaVersion', 'backend', 'source', 'role', 'executionId', 'generation', 'sessionRef', 'scopeRef',
@@ -48,7 +49,7 @@ def lean_event(row):
 #   id=opc-pane@lean_page,
 #   slice_labels=opc-pane,opc-rounds,
 #   kind=ast,
-#   comment=The lean outline of one events page (lean=1 on the Claude and OpenCode events routes), applied after the reader returns: identity and paging fields kept, every row projected to what the rounds code reads (lean_event: position, kind, times, receipt, run id, byte count and turnEnd, text cut to 2000 with its last 600 characters as textEnd when cut, calls by name, thinking presence) with row and call star copied unchanged, host extras left out; marked lean: true.,
+#   comment=The lean outline of one events page (lean=1 on the Claude and OpenCode events routes), applied after the reader returns: identity and paging fields kept, every row projected to what the rounds code reads (lean_event: position, kind, times, receipt, run id, byte count and turnEnd, the stamped semanticKind and prose, text cut to 2000 with its last 600 characters as textEnd when cut, calls by name, thinking presence) with row and call star copied unchanged, host extras left out; marked lean: true.,
 # ]
 def lean_page(page):
     """An events page as its lean outline: the identity and paging fields, every row projected (``lean_event``)."""
