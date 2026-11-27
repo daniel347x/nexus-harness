@@ -64,18 +64,30 @@
         return span.textContent===SPANS[lines.indexOf(r)]&&g.right<=s.left&&s.right<=n.left&&Math.abs(n.left-s.right-6)<0.5&&s.top>=g.top-2&&
           style.fontSize==='10px'&&style.opacity==='1'&&style.color===w.getComputedStyle(r.querySelector('.rs-state')).color&&
           span.title===span.textContent+' from first to latest activity'&&r.getAttribute('aria-label').includes(span.title);}));
-    const tones={w:'1',d:'0.85',h:'0.75',m:'0.65'},unitParts=lines.flatMap(r=>[...r.querySelector('.rs-span').children]);
+    const tones={w:'1',d:'1',h:'0.75',m:'0.5'},unitParts=lines.flatMap(r=>[...r.querySelector('.rs-span').children]);
+    // Normalize computed color-mix() as well as rgb() through the browser's own sRGB canvas.
+    const toneCanvas=d.createElement('canvas');toneCanvas.width=toneCanvas.height=1;const toneCtx=toneCanvas.getContext('2d');
+    const channels=color=>{toneCtx.clearRect(0,0,1,1);toneCtx.fillStyle=color;toneCtx.fillRect(0,0,1,1);return [...toneCtx.getImageData(0,0,1,1).data].slice(0,3);};
+    const warmInk=()=>{const theme=w.getComputedStyle(d.documentElement),red=channels(theme.getPropertyValue('--red')),text=channels(theme.getPropertyValue('--text'));return red.map((n,i)=>.7*n+.3*text[i]);};
     const toned=span=>[...span.children].map(n=>n.textContent).join(' ')===span.textContent&&[...span.children].every(part=>{
       const unit=part.textContent.slice(-1),style=w.getComputedStyle(part),base=w.getComputedStyle(span);
-      return part.className==='rs-u-'+unit&&style.opacity===tones[unit]&&style.color===base.color&&style.fontWeight===base.fontWeight&&style.fontSize===base.fontSize;
+      const ink=channels(style.color),colorMatches=unit==='w'?ink.every((n,i)=>Math.abs(n-warmInk()[i])<=1):style.color===base.color;
+      return part.className==='rs-u-'+unit&&style.opacity===tones[unit]&&colorMatches&&style.fontWeight===base.fontWeight&&style.fontSize===base.fontSize;
     });
-    check('each number and unit share a theme-relative tone: weeks stronger, days unchanged, hours between days and light minutes, with no bold type',
+    check('each number and unit share a theme-relative tone: weeks soft red, days neutral at full opacity, hours softer and minutes faint, with no bold type',
       new Set(unitParts.map(n=>n.textContent.slice(-1))).size===4&&lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>toned(r.querySelector('.rs-span'))));
+    const background=channels(w.getComputedStyle(d.body).backgroundColor),visibleInk=unit=>{
+      const style=w.getComputedStyle(unitParts.find(n=>n.className==='rs-u-'+unit)),alpha=Number(style.opacity);
+      return channels(style.color).map((n,i)=>alpha*n+(1-alpha)*background[i]);
+    },visible=Object.fromEntries(['w','d','h','m'].map(unit=>[unit,visibleInk(unit)])),lightness=rgb=>.2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+    check('the actual dark-palette tones have a clear visible margin: warm weeks brighter than days, then two distinct neutral steps ['+JSON.stringify(visible)+']',
+      visible.w[0]-Math.max(visible.w[1],visible.w[2])>=60&&lightness(visible.w)-lightness(visible.d)>=15&&
+      lightness(visible.d)-lightness(visible.h)>=20&&lightness(visible.h)-lightness(visible.m)>=20&&lightness(visible.d)-lightness(visible.m)>=50);
     // The desktop strip has one dark palette. Probe inheritance with another existing App palette's dim ink too.
     const inlineDim=d.documentElement.style.getPropertyValue('--dim');
     d.documentElement.style.setProperty('--dim','#b8c2d4');
-    check('all four tones inherit a changed theme ink without losing their opacity steps or visible text',
-      unitParts.every(n=>w.getComputedStyle(n).color==='rgb(184, 194, 212)'&&w.getComputedStyle(n).visibility==='visible')&&
+    check('neutral units inherit changed dim ink while weeks keep their theme red/text mix, without losing opacity steps or visible text',
+      unitParts.every(n=>(n.className==='rs-u-w'||w.getComputedStyle(n).color==='rgb(184, 194, 212)')&&w.getComputedStyle(n).visibility==='visible')&&
       lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>toned(r.querySelector('.rs-span'))));
     if(inlineDim)d.documentElement.style.setProperty('--dim',inlineDim);else d.documentElement.style.removeProperty('--dim');
     const nameLeft=r=>rect(r.querySelector('.rs-name')).left,aligned=rs=>rs.every(r=>Math.abs(nameLeft(r)-nameLeft(rs[0]))<0.5);
