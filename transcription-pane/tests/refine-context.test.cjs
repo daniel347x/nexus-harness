@@ -186,7 +186,8 @@ test('Claude main-path context still validates its frozen identity; the draft bl
   assert.equal(block(request(f), 'draft-before'), 'Native widget prefix.');
   assert.equal(block(request(f), 'draft-after'), 'Native widget suffix.');
   assert.equal(reads.filter(url => url.startsWith('/api/claude/context?')).length, 1);
-  assert.equal(reads.filter(url => url.startsWith('/api/claude/events?')).length, 3);
+  assert.equal(reads.filter(url => url.startsWith('/api/claude/events?')).length, 2,
+    'the frozen pin is checked before the provider and after the result clipboard await, immediately before apply');
   assert.equal(f.api.state.ctx.text, text);
   assert.match(f.el('ctx-info').textContent, /conversation context read/);
 });
