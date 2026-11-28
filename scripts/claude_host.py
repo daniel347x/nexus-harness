@@ -32,9 +32,11 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. serve forks the Reader's fork parent before Host(...) (single-threaded; the child closes the inherited lock FD), so the Reader runs this start's code. Retains operation and start identity before reconstruction and returns start_requested only; reader on|off|status is the operator's Reader switch. The client retains exact read and control admission.,
+#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. serve, run as the program, forks the Reader's fork parent before Host(...) (single-threaded; the child closes the inherited lock FD), so the Reader runs this start's code; an in-process main() forks nothing. Retains operation and start identity before reconstruction and returns start_requested only; reader on|off|status is the operator's Reader switch. The client retains exact read and control admission.,
 # ]
-def main():
+def main(*, fork_parent=False):
+    """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;
+    a caller running ``main()`` inside its own process (the tests) gets exactly the host it got before."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--socket-path', type=Path, default=SOCKET_PATH)
     parser.add_argument('--state-root', type=Path, default=STATE_ROOT)
@@ -63,11 +65,12 @@ def main():
         if args.command == 'serve':
             # Before Host(...): still single-threaded, no store, session lock or FIFO open; the fork parent keeps this
             # start's modules for every Reader and closes the inherited host-lock FD (close, never unlock).
-            try:
-                reader.fork_parent(host_lock_fd=args._host_lock_fd, mode=args._reader)
-            except OSError as error:
-                print(f'Claude host: no Reader this run (fork parent not started: {type(error).__name__}: {error})',
-                      file=sys.stderr, flush=True)
+            if fork_parent:
+                try:
+                    reader.fork_parent(host_lock_fd=args._host_lock_fd, mode=args._reader)
+                except OSError as error:
+                    print(f'Claude host: no Reader this run (fork parent not started: {type(error).__name__}: '
+                          f'{error})', file=sys.stderr, flush=True)
             asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold,
                 collection_threshold=args.collection_threshold, collection_cadence=args.collection_cadence,
                 host_lock_fd=args._host_lock_fd, operation_id=args.operation_id, start_token=args.start_token).serve())
@@ -135,4 +138,4 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(fork_parent=True))
