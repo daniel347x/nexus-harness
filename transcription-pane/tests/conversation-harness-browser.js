@@ -1736,20 +1736,55 @@
         const oldEpoch=view.epoch;
         r.renew(view.source,{generation:view.descriptor.generation+1});
         view.descriptor.title='The same Manager renamed';
+        const gapEpoch=view.epoch;
         r.plan({id:'u26-gap',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,0),reply:page(view,
           view.events.slice(0,32).filter(e=>e.seq!==3),{lean:true})});
+        r.plan({id:'u26-gap-retry',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,3)&&q.query.fileEpoch===gapEpoch,hold:true});
         await open();
         await until(()=>response(r,'u26-gap'),'gapped outline delivered');
-        await frames(a);
-        const gapComplete=current().total().complete;
+        await until(()=>pending(r,'u26-gap-retry')||current().outline().state==='completeThrough',
+          'gapped outline retry held or invalid completion');
+        const gap=current().outline(),gapHeld=pending(r,'u26-gap-retry');
+        // A foreground retry is reading, but retains the failed flag and prefix until its held page arrives.
+        const gapBefore={failed:gap.failed,end:gap.end,seqs:gap.items.map(item=>item.seq),complete:current().total().complete,
+          pillPublished:a.api.state.pillUnread?.key===wide.sessionKey,marks:marksWrites(r).length};
+        release('u26-gap-retry');
+        if(gapHeld)await until(()=>current().total().complete,'gapped outline retry complete');
+        const gapAfter={state:gap.state,end:gap.end,completeThrough:gap.completeThrough,seqs:gap.items.map(item=>item.seq),
+          complete:current().total().complete,fromSeq:active().filter(q=>q.query.fileEpoch===gap.epoch).map(q=>Number(q.query.fromSeq))};
+        const gapOK=gapHeld&&gapBefore.failed===true&&gapBefore.end===3&&JSON.stringify(gapBefore.seqs)==='[0,1,2]'&&
+          gapBefore.complete===false&&!gapBefore.pillPublished&&gapBefore.marks===writes&&
+          gapAfter.fromSeq[1]===3&&!gapAfter.fromSeq.includes(4)&&gapAfter.state==='completeThrough'&&gapAfter.complete===true&&
+          gapAfter.end===gapAfter.completeThrough&&gapAfter.end>=Math.min(...a.snapshot().rows.map(e=>e.seq))&&
+          gapAfter.seqs.length===gapAfter.end&&gapAfter.seqs.every((seq,index)=>seq===index);
+
         r.renew(view.source);
+        const foreignEpoch=view.epoch,foreignScope='fixture-foreign-scope',
+          foreignEvents=view.events.slice(0,32).map(e=>({...e,uuid:foreignScope+':'+e.uuid}));
         r.plan({id:'u26-foreign-outline',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,0),reply:page(view,
-          view.events.slice(0,32),{scopeRef:'fixture-foreign-scope',lean:true})});
+          foreignEvents,{scopeRef:foreignScope,lean:true})});
+        r.plan({id:'u26-foreign-retry',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,0)&&q.query.fileEpoch===foreignEpoch,hold:true});
         await open();
         await until(()=>response(r,'u26-foreign-outline'),'foreign outline delivered');
-        await frames(a);
-        report(names.gap,!gapComplete&&!current().total().complete&&marksWrites(r).length===writes,
-          {gapComplete,foreignComplete:current().total().complete});
+        await until(()=>pending(r,'u26-foreign-retry')||current().outline().state==='completeThrough',
+          'foreign outline retry held or invalid completion');
+        const foreign=current().outline(),foreignHeld=pending(r,'u26-foreign-retry');
+        const foreignBefore={failed:foreign.failed,end:foreign.end,seqs:foreign.items.map(item=>item.seq),
+          complete:current().total().complete,pillPublished:a.api.state.pillUnread?.key===wide.sessionKey,marks:marksWrites(r).length};
+        release('u26-foreign-retry');
+        if(foreignHeld)await until(()=>current().total().complete,'own projection retry complete');
+        const foreignAfter={state:foreign.state,end:foreign.end,completeThrough:foreign.completeThrough,
+          seqs:foreign.items.map(item=>item.seq),complete:current().total().complete,
+          fromSeq:active().filter(q=>q.query.fileEpoch===foreign.epoch).map(q=>Number(q.query.fromSeq)),
+          foreignItems:foreign.items.filter(item=>item.uuid?.startsWith(foreignScope+':')).map(item=>item.uuid)};
+        const foreignOK=foreignHeld&&foreignBefore.failed===true&&foreignBefore.end===0&&foreignBefore.seqs.length===0&&
+          foreignBefore.complete===false&&!foreignBefore.pillPublished&&foreignBefore.marks===writes&&
+          foreignAfter.fromSeq[1]===foreignBefore.end&&foreignAfter.state==='completeThrough'&&foreignAfter.complete===true&&
+          foreignAfter.end===foreignAfter.completeThrough&&foreignAfter.end>=Math.min(...a.snapshot().rows.map(e=>e.seq))&&
+          foreignAfter.seqs.length===foreignAfter.end&&foreignAfter.seqs.every((seq,index)=>seq===index)&&
+          foreignAfter.foreignItems.length===0&&foreign.items.every((item,index)=>item.uuid===view.events[index].uuid);
+        report(names.gap,gapOK&&foreignOK&&marksWrites(r).length===writes,
+          {gap:{held:gapHeld,before:gapBefore,after:gapAfter},foreign:{held:foreignHeld,scopeRef:foreignScope,before:foreignBefore,after:foreignAfter}});
 
         r.renew(view.source);
         r.plan({id:'u26-old-epoch',tab:id,lane:'read',lean:true,match:q=>outlineAt(q,100),hold:true});
