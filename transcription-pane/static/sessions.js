@@ -101,6 +101,7 @@
       listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, held:storedHeld(), callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
+      readsRev:0, starsRev:0, cueRev:0,
       resync:null, resyncBusy:false, resyncWarn:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starRevision:0, starWrites:0, starChain:Promise.resolve(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, observationError:null,
@@ -121,7 +122,7 @@
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
       ocManagerBusy:false, ocManagerNextPoll:0,
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
-      detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0, unread:new Map(), pillUnread:null, pillReads:false,
+      detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0, pillUnread:null,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, foldRoots:new Map(), auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
       treeCycle:'collapsed', collapseSeeded:new Set(), programsVisible:null, programsAwayAt:null, programsPageHidden:false,
@@ -130,6 +131,7 @@
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     const views=new Map(), rowIdsByNode=new WeakMap(), readingGeometry=new WeakMap();
     let pendingReadingWrite=null;
+    let anchorResidual=0; // restoreAnchor's current sub-pixel margin-top on #history-events, in CSS px (|value| < 1)
     const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
     const model=createConversation({reader:pageReader,limits,clock:{now:()=>Date.now()},
       schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
@@ -137,6 +139,12 @@
         protected:key=>views.has(key) && protectedRow(views.get(key)),
         defer:(key,event)=>views.has(key) && (selected(views.get(key).node)||removesFocusedTool(views.get(key),event)),
         warn,callStatus}});
+    // The one Rounds owner of this viewer (conversation-rounds.js, C6): membership from the model's rows, the outline,
+    // read state and totals; this shell supplies only its transport, geometry and repaint.
+    const roundsOwner=globalThis.opcConversationRounds?.createConversationRounds({model,descriptor:roundsDescriptor,
+      marks:()=>globalThis.opcMarks?.kind?.('round-reads') || null,host:roundsHostFacts()}) || null;
+    Object.defineProperty(state,'roundItems',{enumerable:true,configurable:true,get:()=>roundsOwner?.items() ?? null});
+    state.outlines=roundsOwner?.outlines || new Map();
     const snapshot=model.snapshot, rowView=key=>views.get(model.lookupRow(key)?.key);
     // Compatibility queries, not a separately synchronized run. The view map stores painter state.
     for(const key of ['order','identities','pages','pageAt','delta','next','rowsAhead','indexingContinuation','epoch','loading','loadingMode','dropped','tailEvicted'])
@@ -557,22 +565,6 @@
       const levels=facts.levelsComplete===true && Array.isArray(facts.levels) ? [...new Set(facts.levels.filter(l=>typeof l==='string' && l))].sort((a,b)=>rank(a)-rank(b)) : [];
       return {models:names.length>3?'multiple models':names.join(', '),levels:levels.length<=3?levels:[],
         title:'Recorded by its own turns: '+facts.models.join(', ')+(levels.length?' · thinking '+levels.join(', '):' · thinking level not recorded for every turn')};
-    }
-    // A block's own label: the model and thinking level recorded on that message, or nothing. An
-    // OpenCode block shows its own recorded model and variant (OpenCode's thinking level), never the
-    // session's current settings; a missing one says it was not recorded.
-    function turnModel(event) {
-      if(isOpenCode(state.session)) {
-        if(event?.kind!=='assistant')return null;
-        const model=typeof event.model==='string' && event.model?event.model:null,variant=typeof event.effort==='string' && event.effort?event.effort:null;
-        if(!model && !variant)return null;
-        return {text:'('+(model?shortModel(model):'model not recorded')+(variant?' · '+variant:'')+')',
-          title:'Recorded on this OpenCode block: '+(model || 'model not recorded')+(variant?' · variant '+variant:' · no variant recorded')+(typeof event.agent==='string' && event.agent?' · agent '+event.agent:'')};
-      }
-      const name=event?.kind==='assistant'?modelName(event.model):null;if(!name)return null;
-      const level=typeof event.effort==='string' && event.effort?event.effort:null;
-      return {text:'('+name+(level?' · '+level:'')+')',
-        title:'Recorded on this message: '+event.model+(level?' · thinking '+level:' · no thinking level recorded for it')};
     }
     // Eastern time for the sidebar hover, DST-correct: "Thu Oct 15, 7:02 PM ET" (a past year is named).
     function easternTime(seconds) {
@@ -3716,8 +3708,7 @@
     // ------------------------------------------------------------- unread counts on Manager rows
     // How many finished rounds of each visible Manager conversation are unread, by the Rounds pill's own rule and engine
     // (seen-latest.js unread over the conversation's lean outline, marks.js's peek of its round-reads shard). Display only:
-    // nothing here changes a read state. Kept per conversation by its session key (state.unread); see unreadOf.
-    const UNREAD_PEEK_MS=10000,UNREAD_RETRY_MS=30000,UNREAD_PAGES=25;
+    // nothing here changes a read state. Kept per conversation by its permanent key in a Rounds owner (rowRounds); see unreadOf.
     // D1: a live Manager conversation's row only (isManagerRow: never a worker, Conductor, seat, helper or subagent; an
     // OpenCode row as the program tree lists it, by its root Manager claim), named by its permanent session key.
     function unreadKey(row,oc=isOpenCode(row)) {
@@ -3743,75 +3734,53 @@
     function outerPill() {
       try{return sidebarOnly && view.parent!==view?view.parent?.opcPillUnread?.() || null:null;}catch(_){return null;}
     }
+    // One Rounds owner in Programs mode per Manager row's count (conversation-rounds.js), by its permanent key; the
+    // row object is refreshed on every count so a re-issued handle is read.
+    const rowsRounds=new Map();
+    function rowRounds(row,key,oc) {
+      let entry=rowsRounds.get(key);
+      if(!entry) {
+        const make=globalThis.opcConversationRounds?.createConversationRounds;if(!make)return null;  // without the module a row counts nothing, as the viewer's owner is then null
+        entry={row};
+        const scopeOf=()=>oc?null:(entry.row.scopes || []).find(s=>s.label==='main');
+        entry.owner=make({
+          descriptor:()=>({key:[key,'live','main'],projection:descriptorOf(oc?{...entry.row,backend:'opencode'}:entry.row),archive:null,manager:true}),
+          marks:()=>globalThis.opcMarks?.kind?.('round-reads') || null,
+          host:{readPage:async({fromSeq,fileEpoch,lean})=>{
+            const r=entry.row,scope=scopeOf();
+            if(!oc && (!ref(r.sessionRef) || !ref(scope?.scopeRef)))throw new Error('no conversation handle');
+            const q=oc?new URLSearchParams({id:r.id}):new URLSearchParams({sessionRef:r.sessionRef,scopeRef:scope.scopeRef});
+            if(fileEpoch)q.set('fileEpoch',fileEpoch);q.set('fromSeq',String(fromSeq));if(lean)q.set('lean','1');
+            const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':'claude');return data;},
+            validPage:(data,epoch)=>Array.isArray(data?.events) && (!epoch || data.fileEpoch===epoch) && (oc || data.sessionRef===entry.row.sessionRef && data.scopeRef===scopeOf()?.scopeRef),
+            changed:()=>inventory()}});
+        rowsRounds.set(key,entry);
+      }
+      entry.row=row;return entry.owner;
+    }
     // @beacon[
     //   id=opc-pane@unreadOf,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own Rounds pill's total (desktop state.pillUnread; the phone's Chat through opcPillUnread); any other one its cached count, recomputed through the sidebar's detail slots (detailWant: visible rows only, two reads at a time) when its activity signature moved, its outline is still being read, or the marks cadence (10 s) is due for its round-reads peek; 30 s after a failure; never for a server without session= peeks. Display only.,
+    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own Rounds pill's total once that is complete (desktop state.pillUnread; the phone's Chat through opcPillUnread only while this row's own count is not complete); any other one its Rounds owner's total in Programs mode (rowRounds), recounted through the sidebar's detail slots when the owner says a count is due. Display only.,
     // ]
     function unreadOf(row,key,oc,nodes,active) {
       if(!key)return null;
       if(!sidebarOnly && state.pillUnread?.key===key && isSelected(row))return state.pillUnread.total;
-      const outer=outerPill();if(outer?.key===key && Number.isSafeInteger(outer.total))return outer.total;
-      let u=state.unread.get(key);if(!u)state.unread.set(key,u={count:null});
-      const now=Date.now(),sig=unreadSig(row,oc);
-      if(!u.loading && !u.unsupported && now-(u.failedAt || 0)>=UNREAD_RETRY_MS && (u.sig!==sig || u.partial || now-(u.peekAt || 0)>=UNREAD_PEEK_MS))
-        detailWant('unread:'+key,nodes,active,unreadActivity(row,oc) ?? row.createdAt ?? 0,()=>unreadRead(row,key,oc,sig));
-      return u.count;
+      const owner=rowRounds(row,key,oc);if(!owner)return null;
+      const total=owner.total(),sig=unreadSig(row,oc);
+      // The phone Chat's pill is taken only while this row's own count is not complete: it carries no completeness.
+      if(!total.complete){const outer=outerPill();if(outer?.key===key && Number.isSafeInteger(outer.total))return outer.total;}
+      if(owner.due({sig}))detailWant('unread:'+key,nodes,active,unreadActivity(row,oc) ?? row.createdAt ?? 0,()=>unreadRead(row,key,oc,sig));
+      return total.unread;
     }
     // @beacon[
     //   id=opc-pane@unreadRead,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=One Manager row's unread-count read: the round-reads peek (marks.js peek by session key, with its last revision, so an unchanged shard costs a stat); then, only when the shard or the conversation's activity moved since the last count, 0 without any outline when the conversation has no activity after since and no explicit read:false mark (nothing can be unread), else the conversation's whole lean outline (unreadOutline, read on incrementally) through seen-latest.js unread, the pill's own engine. A count is shown only once its outline is complete; failures keep the last count and wait UNREAD_RETRY_MS; a changed count repaints the list.,
+    //   comment=One Manager row's count: its Rounds owner's refresh (conversation-rounds.js: the round-reads peek, the zero shortcut, the whole outline with no page cap, the shared engine's unread).,
     // ]
-    async function unreadRead(row,key,oc,sig) {
-      const u=state.unread.get(key),store=globalThis.opcMarks?.kind?.('round-reads'),engine=globalThis.opcSeenLatest?.unread;
-      if(!u || u.loading)return;
-      if(typeof store?.peek!=='function' || typeof engine!=='function'){u.unsupported=true;return;}
-      u.loading=true;const before=u.count;
-      try {
-        const peek=await store.peek(key,u.rev || null);u.peekAt=Date.now();
-        if(peek?.unsupported){u.unsupported=true;u.count=null;return;}
-        if(!peek){u.failedAt=Date.now();return;}
-        if(!peek.unchanged){u.rev=peek.revision;u.reads=peek;}
-        if(!u.reads || u.sig===sig && u.counted===u.rev && !u.partial)return;  // nothing moved since the last count
-        const last=unreadActivity(row,oc);
-        if(!u.reads.marked && Number.isFinite(u.reads.since) && Number.isFinite(last) && last<u.reads.since){u.count=0;u.sig=sig;u.counted=u.rev;u.partial=false;return;}
-        const items=await unreadOutline(row,u,oc);
-        if(!items){u.partial=true;return;}  // read on at the next flush
-        u.count=engine(items,{reads:u.reads});u.sig=sig;u.counted=u.rev;u.partial=false;
-      } catch(e) {u.failedAt=Date.now();u.outline=null;u.partial=false;}
-      finally {u.loading=false;if(u.count!==before)inventory();}
-    }
-    // @beacon[
-    //   id=opc-pane@unreadOutline,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=A Programs row's whole-conversation outline for its unread count: lean pages (lean=1 on /api/claude/events by the row's sessionRef and main scopeRef, /api/opencode/events by its ses_ id) from the first row, projected exactly as historyOutline projects them (the one projection with that row's descriptor, roundItem node-less). Kept per conversation and read on from just after its last result receipt, so the round under way and rows still settling are read again each time; a changed file epoch starts over. At most UNREAD_PAGES pages per call: answers the items once the conversation's newest row is read, else null (progress kept; the next flush reads on).,
-    // ]
-    async function unreadOutline(row,u,oc) {
-      const scope=oc?null:(row.scopes || []).find(s=>s.label==='main');
-      if(!oc && (!ref(row.sessionRef) || !ref(scope?.scopeRef)))throw new Error('no conversation handle');
-      let o=u.outline;
-      if(!o || !oc && row.fileEpoch && o.epoch && o.epoch!==row.fileEpoch)o={epoch:null,end:0,items:[]};
-      if(!o.reading){const kept=o.items.findLastIndex(item=>item.kind==='result');o={...o,items:o.items.slice(0,kept+1),end:kept>=0?o.items[kept].seq+1:0,reading:true};}
-      u.outline=o;
-      const session=oc?{...row,backend:'opencode'}:row;
-      for(let page=0;page<UNREAD_PAGES;page++) {
-        const q=oc?new URLSearchParams({id:row.id}):new URLSearchParams({sessionRef:row.sessionRef,scopeRef:scope.scopeRef});
-        if(o.epoch)q.set('fileEpoch',o.epoch);q.set('fromSeq',String(o.end));q.set('lean','1');
-        const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':'claude');
-        if(!Array.isArray(data.events))throw new Error('invalid lean page');
-        if(o.epoch && data.fileEpoch!==o.epoch)throw new Error('the conversation was rewritten');  // starts over after the retry wait
-        o.epoch=data.fileEpoch;
-        const rows=data.events.filter(e=>Number.isSafeInteger(e?.seq) && e.seq>=o.end);
-        for(const e of rows)o.items.push(roundItem(projectEvent(e,descriptorOf(session)),e.seq,null));
-        if(rows.length)o.end=rows.at(-1).seq+1;
-        if(!rows.length || (data.rowsAhead ?? data.hasMore)===false){o.reading=false;return o.items;}
-      }
-      return null;
-    }
+    async function unreadRead(row,key,oc,sig) { return rowRounds(row,key,oc)?.refresh({sig,activity:unreadActivity(row,oc),epoch:oc?null:row.fileEpoch || null}); }
     // A Manager row's count beside its name: red, hidden at 0 and while not known yet.
     function unreadBadge(count) {
       if(!Number.isSafeInteger(count) || count<=0)return null;
@@ -5095,7 +5064,7 @@
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
       state.generation++;model.close();state.blocked=false;
       state.leaf=null;state.target=null;
-      state.warnings.clear();state.roundItems=null;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
+      state.warnings.clear();roundsOwner?.reset();state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.indexLimit=null;state.blockedReason=null;
@@ -5103,6 +5072,7 @@
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
       state.readingWidth=0;state.readingOwnTop=null;pendingReadingWrite=null; // model.close already discarded the old reading point
+      if(anchorResidual){anchorResidual=0;$('history-events').style.marginTop='';}
       state.scrollIntent=0;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -5576,20 +5546,36 @@
       state.readingOwnTop=top;
       pendingReadingWrite={viewId,modelId,bindingRevision,epoch,intent,requested,top,maximum};
     }
+    // @beacon[
+    //   id=opc-conversation@restoreAnchor,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Keeps the saved anchor row on its exact client pixel when a paused page arrives: requests the scroll with the current sub-pixel residual folded out, reads the realized scroll, then moves the run by the remaining residual through an inline margin-top on #history-events (under 1 CSS px). No added read in the common case and at most one style write per call; rows, marks and Following untouched.,
+    // ]
     function restoreAnchor(saved,intent) {
       const row=saved&&rowView(saved.key);
       if(!row)return;
       const viewport=$('history-viewport'), before=viewport.scrollTop;
-      const requested=before+(row.node.getBoundingClientRect().top-saved.y);
+      // Requested as if no residual were applied, so each call replaces the residual and never accumulates it.
+      const requested=before+(row.node.getBoundingClientRect().top-anchorResidual-saved.y);
       viewport.scrollTop=requested;
+      const placed=viewport.scrollTop;
       // Keeping a row in place is our scroll, not a request to resume Following.
-      if(viewport.scrollTop!==before)recordReadingWrite(viewport,requested,intent);
+      if(placed!==before)recordReadingWrite(viewport,requested,intent);
+      // A browser realizes a scroll only on its own grid (whole CSS px in Chrome at scale 1), leaving the row off by
+      // placed-requested; shift the run by exactly that. A clamped request keeps the residual it has, and so does a
+      // shrink within 1 px of the end, where the shorter run would clamp the scroll again.
+      const residual=placed-requested;
+      if(Math.abs(residual)>=1 || residual===anchorResidual)return;
+      if(residual<anchorResidual && placed>viewport.scrollHeight-viewport.clientHeight-1)return;
+      anchorResidual=residual;
+      $('history-events').style.marginTop=residual?residual+'px':'';
     }
     // @beacon[
     //   id=opc-pane@readingPoint,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Captures the model's semantic reading point and the desktop's geometry for a width change. The middle's innermost block and row fallback each hold a fraction. An explicit landing replaces the point, model close clears it, and Following stays pinned.,
+    //   comment=Captures the model's semantic reading point and the desktop's geometry for a width change. The middle's innermost block and row fallback each hold a fraction, plus the pixel gap when the middle falls above that block, so a width change puts the same line back. An explicit landing replaces the point, model close clears it, and Following stays pinned.,
     // ]
     function readingPoint() {
       const v=$('history-viewport');
@@ -5603,7 +5589,7 @@
         if(r.top>y){if(block===row)block=n;break;}
         block=n;
       }
-      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height)};};
+      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height),gap:Math.min(0,y-r.top)};};
       const holds=[at(block),at(row)], rowId=rowIdsByNode.get(row) ?? null;
       return {point:{rowId,part:block===row?'row':block.tagName?.toLowerCase() || 'block',offset:holds[0].fraction,edgeAffinity:'middle'},
         geometry:{holds}};
@@ -5630,7 +5616,7 @@
       else {
         const hold=saved.holds.find(h=>h.node.isConnected && h.node.getBoundingClientRect().height);
         if(!hold)return false;
-        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height-viewMiddle(v));
+        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height+(hold.gap||0)-viewMiddle(v));
         requested=v.scrollTop+move;
         if(move)v.scrollTop=requested;
       }
@@ -5643,6 +5629,13 @@
       const v=$('history-viewport'),width=v.clientHeight?v.clientWidth:0,moved=width!==state.readingWidth;
       state.readingWidth=width;
       if(width && !(moved && !state.follow && restoreReading()))rememberReading();
+    }
+    // The pop-up Rounds panel ends above the stuck pill strip: a horizontal scrollbar (the fixed rail in a very narrow column) raises it.
+    function roundsPillRoom() {
+      const v=$('history-viewport'),panel=$('history-rounds'),dock=$('history-latest-dock'),pane=$('history');
+      if(!v || !panel || !dock || !pane)return;
+      const room=Math.ceil(pane.getBoundingClientRect().bottom-(v.getBoundingClientRect().top+v.clientTop+v.clientHeight)+dock.offsetHeight)+'px';
+      if(panel.style.getPropertyValue('--rounds-pill-room')!==room)panel.style.setProperty('--rounds-pill-room',room);
     }
     // Keep the numeric marker's tolerance. A mismatch needs a current write whose resulting top
     // was clipped by a lower maximum, not merely a recent input or a position near the end.
@@ -5726,68 +5719,51 @@
     // The rows' and rounds' seen-ness (seen-latest.js): one tracker for the conversation viewport; nothing becomes seen
     // while the conversation is not on the screen (💬 hidden, the frame hidden, a hidden page). A final reply is turn-final.
     function seen() {
-      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>ribbon(),isFinal:node=>node.classList.contains('turn-final')}) ||
+      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>{state.cueRev=(state.cueRev||0)+1;ribbon()},isFinal:node=>node.classList.contains('turn-final')}) ||
         {enabled:false,track:()=>false,quiet(){},below:()=>0,rounds:()=>NO_ROUNDS});
+    }
+    // The Rounds owner's view of the conversation on screen: its coverage key (permanent conversation key, live or
+    // History projection, scope), the row projection, the archived backend and D1 Manager main-path eligibility.
+    function roundsDescriptor() {
+      const s=state.session;if(!s)return null;
+      return {key:[conversationKey(s),archived(s)?'history':'live',state.scope?.label || ''],projection:descriptorOf(s),
+        archive:archived(s)?(s.key.startsWith('opencode:')?'opencode':'claude'):null,
+        manager:managerConversation(s) && (!state.scope || state.scope.label==='main')};
+    }
+    // What the owner asks of this shell: nodes, the tracker, tasks, the outline's epoch and target, its pages and repaint.
+    function roundsHostFacts() {
+      return {nodeOf:key=>views.get(key)?.node || null,tracker:seen,
+        tasks:()=>{const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;return tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[];},
+        epoch:()=>state.session && state.scope?state.epoch || null:null,
+        outlineEnd:()=>archived(state.session) || state.next?Infinity:(roundsOwner?.bounds()?.lowest ?? Infinity),
+        readPage:async({fromSeq,lean})=>{const s=state.session,data=await json(address({fromSeq})+(lean?'&lean=1':''));envelope(data,archived(s)?'history':isOpenCode(s)?'opencode':'claude');return data;},
+        validPage:(data,epoch)=>!!state.session && data.sessionRef===state.session.sessionRef && data.scopeRef===state.scope?.scopeRef && data.fileEpoch===epoch && Array.isArray(data.events),
+        keepReading:()=>!!state.roundsShown,
+        changed:grew=>{latestBadge();if(grew)aimRounds();else if(state.roundsShown)paintRoundsPanel();}};
     }
     // The rounds' read state (marks.js round-reads) for this conversation: only a Manager conversation's main path
     // (managerConversation; D1), watched by the first stamped item key on the page; null anywhere else, so nothing there
     // is unread and no dot shows.
     function roundReads() {
-      const store=globalThis.opcMarks?.kind?.('round-reads');if(!store)return null;
-      const manager=!!state.session && managerConversation(state.session) && (!state.scope || state.scope.label==='main');
-      const key=manager?(state.roundItems || []).find(item=>typeof item.star?.key==='string')?.star.key:null;
-      store.watch(key || null);
-      return key && store && !store.gone?.() && (store.available || store.status?.()==='unavailable')?store:null;
+      return roundsOwner?.reads() || null;
     }
-    // This conversation's rounds (seen-latest.js rounds), kept per conversation identity and scope, with a Claude host
-    // Manager's pending background tasks, so a wake-up names its task by run id even from a server without task run ids.
-    // History uses the same engine with its archived backend's stored/inferred ends; all its rounds are seen, none under way.
+    // This conversation's rounds: the Rounds owner's ledger (conversation-rounds.js, seen-latest.js rounds) over its
+    // membership, keyed by the conversation's projection and scope, with a Claude host Manager's pending background tasks
+    // so a wake-up names its task by run id, and the archived backend's stored/inferred ends; all History rounds are seen.
     function historyRounds() {
-      if(!state.session || !state.roundItems){state.pillReads=false;return NO_ROUNDS;}
-      const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null,reads=roundReads();
-      state.pillReads=!!reads;  // the pill counts this conversation's unread rounds (its Programs row takes the total: unreadOf)
-      // A live Manager conversation reads its outline in the background as it opens, so unread rounds older than the
-      // resident window count on the pill too (History reads its outline when the list opens).
-      if(reads && !archived(state.session))void historyOutline(true);
-      const run=snapshot();
-      return seen().rounds(roundsKey(),state.roundItems,{epoch:run.epoch,end:run.coverage.atEnd && !archived(state.session),history:archived(state.session)?(state.session.key.startsWith('opencode:')?'opencode':'claude'):null,outline:state.outlines?.get(roundsKey())?.view,
-        tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[],reads});
+      return roundsOwner?.rounds() || NO_ROUNDS;
     }
     // @beacon[
     //   id=opc-pane@historyOutline,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The rounds panel's whole-conversation outline through the one projection (conversation-row.js) and roundItem: live readers use lean pages up to the resident window (on past it when newer pages are not loaded), read in the background as a Manager conversation opens (historyRounds) so unread rounds older than the window count on the pill, and again when the panel opens; History reads ordinary fromSeq pages through the archive's end when the panel opens, never lean=1. Node-less items retain stored turnEnd and existing item stars, and historyRounds feeds the shared rounds engine. Retained only in the existing per-conversation outline for this page; changes no conversation row, scroll or read state. Settled (arrived, or its read ended) it lets Mark all read act (outlineSettled). A live old server's 400 quietly leaves its loaded rounds; a failed background read waits for the next opening,
+    //   comment=The rounds panel's whole-conversation outline is the Rounds owner's (conversation-rounds.js start): contiguous coverage of one projection and epoch, lean pages up to the resident window with an ordinary fallback, History through its end on list opening; retained on failure and retried at the next opening; changes no row, scroll or read state.,
     // ]
     async function historyOutline(background=false) {
-      const session=state.session,scope=state.scope,items=state.roundItems || [];
-      if(!session || !scope || !state.epoch || !items.length)return;
-      const hist=archived(session),key=roundsKey(),outlines=state.outlines || (state.outlines=new Map());
-      let o=outlines.get(key);
-      if(!o || o.epoch!==state.epoch)o={epoch:state.epoch,end:0,items:[],view:null,reading:false,unsupported:false};
-      outlines.delete(key);outlines.set(key,o);while(outlines.size>8)outlines.delete(outlines.keys().next().value);
-      if(o.reading || o.unsupported || hist && o.complete || background && o.failed)return;  // a failed background read waits for the list
-      const stop=()=>hist || state.next?Infinity:Math.min(...(state.roundItems || []).map(item=>item.seq).filter(Number.isSafeInteger));
-      if(o.end>=stop()){if(!o.ready){o.ready=true;if(state.roundsShown)paintRoundsPanel();}return;}  // nothing older than the window
-      o.reading=true;let grew=false;
-      try {
-        while((state.roundsShown || background) && state.session===session && o.end<stop()) {
-          const data=await json(address({fromSeq:o.end})+(hist?'':'&lean=1'));envelope(data,hist?'history':isOpenCode(session)?'opencode':'claude');
-          if(state.session!==session || data.sessionRef!==session.sessionRef || data.scopeRef!==scope.scopeRef || data.fileEpoch!==o.epoch || !Array.isArray(data.events))break;
-          const rows=data.events.filter(e=>Number.isSafeInteger(e?.seq) && e.seq>=o.end);
-          for(const e of rows)o.items.push(roundItem(projectEvent(e,descriptorOf(session)),e.seq,null));
-          if(rows.length){o.end=rows.at(-1).seq+1;grew=true;}
-          if(!rows.length || (data.rowsAhead ?? data.hasMore)===false){o.complete=true;break;}  // the conversation's newest row
-        }
-      } catch(e) {if(e.code===400)o.unsupported=true;else o.failed=true;}  // an old pane server has no lean pages: the loaded rounds stay
-      finally {
-        o.reading=false;o.ready=o.ready || o.complete || o.unsupported || o.end>=stop() || state.session!==session;o.tried=true;
-        if(grew){o.view={epoch:o.epoch,end:o.end,items:o.items.slice()};latestBadge();aimRounds();}  // a new object: rounds() takes each once
-        else if(state.roundsShown)paintRoundsPanel();
-      }
+      return roundsOwner?.start({background});
     }
-    // Mark all read waits for the whole conversation's rounds: the outline arrived, or its read ended (failed included).
-    const outlineSettled=()=>{const o=state.outlines?.get(roundsKey());return !!o && (o.ready || o.tried && !o.reading);};
+    // Mark all read's existing gate, which U27 removes: the outline reached the window once, or its last read ended (failed included). Whether a count is complete is roundsOwner.total().complete, never this.
+    const outlineSettled=()=>{const o=roundsOwner?.outline();return !!o && (o.ready || o.tried && !o.reading);};
     const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
     // live: the rows came from the live tail (Following or not); answers whether new material arrived.
     function trackRows(rows,live) {
@@ -5795,31 +5771,70 @@
       for(const row of rows)if(rowView(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
       return arrived;
     }
+    // Registration write phase (U25 P2): after every DOM write of a patch, put each current changed row's end
+    // sentinel last, so the page's one geometry step sees final layout and trackRows only reads. A tracker without
+    // attach (the desktop fallback in seen()) keeps trackRows' single call.
+    function attachRows(rows) {
+      const tracker=seen();if(typeof tracker.attach!=='function')return;
+      for(const row of rows)if(rowView(row.key)===row)tracker.attach(row.node);
+    }
+    // Two argument lists equal element for element: the rule the Rounds pass keys compare by.
+    function samePass(a,b) { return Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((value,i)=>value===b[i]); }
     // @beacon[
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Repaints the one rounds list and reconciles roundsHost; the pill opens the pop-up or places the first unread else readingPlace in the docked pane.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. The pill's total reaches its Programs row only when the owner says it is complete; the owner's outline notification recounts it at once, with new rows or none. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on their own window, epoch, outline, star revision, geometry and hidden key, the open list on its rounds' version, membership, stars, opened round, staleness, the outline settling, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
     // ]
     function latestBadge() {
-      const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
-      state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
-      // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
-      state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
-      paintReads();
-      // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
-      // Only once its outline has settled: until then the pill counts the loaded window alone.
-      const key=state.pillReads && !archived(state.session) && outlineSettled()?conversationKey():null,pill=key?{key,total:rounds.total}:null;
-      if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
+      const keys=state.passKeys || (state.passKeys={});
+      // The geometry every stage shares: the viewport's scroll, content height and size, and whether the view is on the screen at all.
+      const v=$('history-viewport');
+      const visible=!doc.hidden && !!v?.getClientRects?.().length && !(view?.frameElement && !view.frameElement.getClientRects().length);
+      const geo=[v?.scrollTop,v?.scrollHeight,v?.clientHeight,v?.clientWidth,visible];
+      let ledgerRan=false,listRan=false;
+      // The ledger: the window, the outline's view and state, epoch, end, task ids, read/cue revisions and geometry historyRounds() itself reads.
+      const ledgerKey=()=>[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,roundsOwner?.outlineView(),roundsOwner?.outline()?.state,
+        state.liveState?.background_tasks,outlineSettled(),state.readsRev,state.cueRev,...geo];
+      if(!samePass(ledgerKey(),keys.ledger)) {
+        const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
+        state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
+        // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
+        state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
+        // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
+        // Only once the owner's total is complete: until then the pill counts the loaded window alone and its Programs row keeps its own count.
+        const total=roundsOwner?.total(),key=total?.reads && total.complete && !archived(state.session)?conversationKey():null,pill=key?{key,total:rounds.total}:null;
+        if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
+        // Saved as the stage leaves it: historyRounds() may have started an outline read, and the pill above was judged in that state.
+        keys.ledger=ledgerKey();
+        ledgerRan=true;
+      }
+      // A ☆ set or removed anywhere moves the rows' dots and the open list without recounting the rounds.
+      const starsMoved=state.starsRev!==keys.stars;
+      if(ledgerRan || starsMoved) { keys.stars=state.starsRev; paintReads(); }
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
-      badge.hidden=!state.session || !state.order.length;
-      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'Rounds');
+      const hidden=!state.session || !state.order.length;
+      if(ledgerRan || hidden!==keys.hidden) {
+        keys.hidden=hidden;
+        badge.hidden=hidden;
+        if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:state.rounds,'Rounds');
+      }
       // The yellow notes badge: the conversation's noted entries by place, over the same window and outline as the rounds.
-      const notes=$('history-notes-badge');
-      if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
-        {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
-      if(state.roundsShown)paintRoundsPanel();
-      roundsHost();
+      // Recounted only when its own inputs move: the window, the outline, the epoch, a ☆, the viewport's geometry or hidden.
+      const notesKey=[state.roundItems,roundsOwner?.outlineView(),state.epoch,state.starsRev,...geo,hidden];
+      if(!samePass(notesKey,keys.notes)) {
+        keys.notes=notesKey;
+        const notes=$('history-notes-badge');
+        if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
+          {epoch:state.epoch,outline:roundsOwner?.outlineView(),notes:globalThis.opcItemStars}));
+      }
+      // The open list is rewritten only when something it shows moved: its rounds' version, membership, stars, the round last
+      // opened, a stale or blocked banner, the outline settling, the conversation itself, its own width or height.
+      const list=state.roundsShown?$('history-rounds-list'):null;
+      const listKey=[state.rounds?.version,state.roundsShown,state.roundsStarred,state.starsRev,state.roundsOpened?.key,state.roundsOpened?.id,
+        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineSettled(),state.session,list?.clientWidth,list?.clientHeight];
+      if(state.roundsShown && !samePass(listKey,keys.list)) { keys.list=listKey; paintRoundsPanel(); listRan=true; }
+      roundsHost(listRan);
     }
     // @beacon[
     //   id=opc-pane@roundsHost,
@@ -5827,7 +5842,7 @@
     //   kind=ast,
     //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor and starts the existing outline when a new conversation's first rows arrive (History and non-Managers included); aims by the pop-up rule as outline/read state arrive until touched. Same-conversation resets and jumps keep nodes and scroll. Uses the existing changed bridge and rounds updates; no phone host or second feeder.,
     // ]
-    function roundsHost() {
+    function roundsHost(aim=true) {
       const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
       const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
       const key=state.session?roundsKey():null,changed=on!==!!state.roundsDocked,switched=on && key!==state.roundsHostKey;
@@ -5840,7 +5855,7 @@
         }
         // A newly selected conversation's read state can arrive after its outline. The existing repaint opportunity
         // completes the opening's aim too; after a touch or jump aimRounds is inert, so neither scroll follows the other.
-        if(on)aimRounds();
+        if(on && aim)aimRounds();
         return;
       }
       state.roundsDocked=on;state.roundsHostKey=key;
@@ -5897,67 +5912,35 @@
       }
       const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
     }
-    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown when its item key is
-    // in the shared readReplies index (state.readKeys, from the last recount; a Manager conversation only):
-    // ● while unread (always shown), ○ while read (on hover, as the ☆); a click on either toggles the round, and both
-    // repaint here together. The top one never changes the row's height; repainted at every recount and store notice.
     // @beacon[
     //   id=opc-pane@desktopPaintRead,
-    //   slice_labels=opc-pane,opc-rounds,
+    //   slice_labels=opc-pane,opc-rounds,opc-conversation,
     //   kind=ast,
-    //   comment=Projects the existing message read and star marks onto cosmetic row attributes and paints both read circles from readReplies, never the tool/final display class. Notes do not affect the tint; both circles keep their existing toggle and last-line reply/read geometry.,
+    //   comment=This name delegates to the common presenter's read-slot paint through the row's own presenter handle; it repaints only that row's read slot, never held prose.,
     // ]
-    function paintRead(row) {
-      if(!row)return;
-      const entry=typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
-      // Presentation only, from the same marks the controls already use. Never invent a read state for a non-Manager.
-      if(typeof entry?.read==='boolean') {
-        const value=String(entry.read);if(row.node.dataset.messageRead!==value)row.node.dataset.messageRead=value;
-      } else delete row.node.dataset.messageRead;
-      row.node.toggleAttribute('data-message-starred',row.speakEvent?.kind==='assistant' && row.speakEvent.isMeta!==true &&
-        !!row.copySource && !!row.starData && globalThis.opcItemStars?.isStarred?.(row.starData.key)===true);
-      const dot=row.read;if(!dot)return;
-      const on=!!entry,before=row.readOn;
-      const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
-      for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {
-        if(each.hidden===on)each.hidden=!on;if(!on)continue;
-        text(each,entry.read?'○':'●');each.dataset.read=String(entry.read);each.setAttribute('aria-pressed',String(entry.read));
-        if(each.title!==title){each.title=title;each.setAttribute('aria-label',title);}
-      }
-      row.readOn=on;
-      // The room moves only when this circle's own state changed (or a re-render replaced it), never on every recount.
-      if(before!==on || !row.readRoom?.isConnected)placeReadEnd(row);
-    }
+    function paintRead(row){return row && row.presenter.paintReadSlot();}
     // @beacon[
     //   id=opc-pane@desktopPlaceReadEnd,
-    //   slice_labels=opc-pane,opc-rounds,
+    //   slice_labels=opc-pane,opc-rounds,opc-conversation,
     //   kind=ast,
-    //   comment=The reply's end: one room (an empty inline box as wide as its bottom controls, sessions.css .event-read-room) holding the ↩ (just left) and then the ●, goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so they take that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. Both controls sit out of the flow at the right edge of the room's line, the ↩ offset left by the ●'s width only while that circle is shown, so no line above it rewraps. The room is out of the reply while neither is shown, and put back after a re-render replaced the prose; paintRead and paintReply call this with their own state.,
+    //   comment=The reply's end room now comes from the common presenter: this name delegates to its placeReadEnd, and the presenter's own read-slot and reply paint place the room.,
     // ]
-    function placeReadEnd(row) {
-      const room=row.readRoom;if(!room)return;
-      const readOn=!!row.readEnd && !row.readEnd.hidden,replyOn=!!row.replyEnd&&!row.replyEnd.hidden;
-      if(!readOn && !replyOn){if(room.parentNode)room.remove();return;}
-      if(room.dataset.read!==String(readOn))room.dataset.read=String(readOn);
-      if(room.dataset.reply!==String(replyOn))room.dataset.reply=String(replyOn);
-      const host=readEndHost(row.prose),at=host || row.prose,block=!host;
-      if(room.classList.contains('event-read-block')!==block)room.classList.toggle('event-read-block',block);
-      if(at.lastChild!==room)at.append(room);
-    }
-    // Where the reply's last line of text ends: down the last children (blank text and the room itself skipped), the block
-    // whose last content is inline (the prose itself for plain text); null when a code block, table, board or rule ends it.
-    function readEndHost(prose) {
-      for(let host=prose;;) {
-        let last=host.lastChild;
-        while(last && (last.nodeType===3?!last.data.trim():last.nodeType!==1 || last.classList.contains('event-read-room')))last=last.previousSibling;
-        if(!last)return host===prose?null:host;
-        if(last.nodeType===3 || /^(A|B|BR|CODE|DEL|EM|I|S|SPAN|STRONG)$/.test(last.tagName))return host;
-        if(/^(P|H[1-6])$/.test(last.tagName))return last;
-        if(!/^(UL|OL|LI|BLOCKQUOTE)$/.test(last.tagName))return null;
-        host=last;
+    function placeReadEnd(row){return opcConversationPresenter.placeReadEnd(row);}
+    function readEndHost(prose){return opcConversationPresenter.readEndHost(prose);}
+    // Only the rows whose read-dot inputs moved are painted: each row keeps the tuple paintRead reads, and a row whose tuple
+    // is unchanged is skipped with no DOM call. The tuple follows the common presenter's paintReadSlot, including the
+    // fixed read slot and its star applicability; controls, the rail and the empty span keep their mounted identity.
+    function paintReads() {
+      const painted=state.readPaint || (state.readPaint=new WeakMap);
+      for(const row of state.rows.values()) {
+        const key=typeof row.starData?.key==='string'?row.starData.key:null,entry=key?state.readKeys?.get(key):null;
+        const tuple=[row.node,row.read,row.readEnd,!!row.readRoom?.isConnected,row.speakEvent,row.copySource,!!row.starData,
+          row.star,row.railNode,row.empty?.read,!!entry,
+          typeof entry?.read==='boolean'?entry.read:null,!!key && globalThis.opcItemStars?.isStarred?.(key)===true];
+        if(samePass(tuple,painted.get(row)))continue;
+        painted.set(row,tuple);paintRead(row);
       }
     }
-    function paintReads() { for(const row of state.rows.values())paintRead(row); }
     function toggleRead(row) {
       const reads=roundReads(),key=row.starData?.key,entry=key && state.readKeys?.get(key);
       if(reads && entry)void reads.set(key,!entry.read);
@@ -5976,7 +5959,7 @@
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
       const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
-        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead}):0;
+        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource}):0;
       // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
       const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !outlineSettled() || !s.total;}
       $('history-rounds-empty').hidden=shown>0;roundsHead(s);
@@ -6005,14 +5988,20 @@
     //   id=opc-pane@historyRoundWhole,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text: the row on the page when resident, else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
+    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text comes through roundSource, shared with the Rounds menu: the resident row's current words (row.event, never its held DOM), else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
     // ]
     function roundWhole(target) {
       const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item;
       if(!state.session || !stars?.readWhole || !host || !item)return;
-      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.speakEvent?.text;
-      stars.readWhole({host,text:typeof resident==='string'?resident:wholeText(item),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
+      stars.readWhole({host,text:roundSource(item),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
         back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
+    }
+    // The rounds list's Copy text source (seen-latest.js paintRounds' rowSource): that row's whole message by roundWhole's
+    // own text rule, the resident row's current event text (never held paint) or one ordinary page read from its position.
+    async function roundSource(item) {
+      if(!state.session || !item)return null;
+      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq);
+      return typeof row?.event?.text==='string'?row.event.text:await wholeText(item);
     }
     // One message's whole text read by its position (one ordinary page from its seq), checked by its uuid (else its seq in
     // the same file epoch): rounds above the loaded window come from the lean outline, which cuts long text.
@@ -6023,6 +6012,12 @@
         data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
       if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
       return event.text;
+    }
+    // The CURRENT exact source of one mounted row (Q2): its current model event's text when it has one, else the existing
+    // position read (wholeText: one ordinary page from its seq, checked by uuid). Copy text, row Read Aloud and Read & next use it.
+    function rowSource(row) {
+      const event=row?.event;if(!event)return Promise.resolve(null);
+      return typeof event.text==='string'?Promise.resolve(event.text):wholeText({uuid:event.uuid,seq:row.seq,time:event.time});
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -6085,35 +6080,20 @@
       row.thinking.some(block=>contains(block.node,doc.activeElement)&&!listField(event.thinking,'thinking').some(b=>b?.blockIndex===block.blockIndex));}
     function text(node,value) {if(node.textContent!==value)node.textContent=value;}
     function mark() {
-      for(const row of state.rows.values())for(const call of row.calls){
+      // One page's mark work: only the calls of the rows the page names (classify's roleChanges rows, plus its rebound rows, whose OpenCode call keys presentRun rebinds to the page's epoch), unless the page was a full pass or the marked keys changed.
+      const changes=state.markChanges;state.markChanges=null;
+      const keys=[state.accepted?.key ?? null,state.pending?.key ?? null,state.failed ?? null];
+      const all=!changes || changes.full || !state.markKeys || keys.some((key,i)=>key!==state.markKeys[i]);
+      state.markKeys=keys;
+      const paint=call=>{
         const key=call.key,node=call.node;
         node.classList.toggle('accepted',state.accepted?.key===key);node.classList.toggle('pending',state.pending?.key===key);node.classList.toggle('failed',state.failed===key);
         node.setAttribute('aria-pressed',String(state.accepted?.key===key));
-      }
-    }
-    function warnThinking(event) {
-      const blocks=listField(event.thinking,'thinking');
-      for(const b of blocks)if(!['stored','omitted','redacted','body-limit'].includes(b.availability) || typeof b.streaming!=='boolean' ||
-        (b.availability==='stored'&&typeof b.text!=='string'))warn('thinking display metadata');
-    }
-    // The ONE end-of-turn receipt renderer. An OpenCode receipt adds its recorded reasoning tokens (the
-    // turn's last step) and shows an unknown cost or token count as —; a recorded zero stays 0.
-    function resultMarker(event) {
-      const receipt=event.receipt || {},oc=isOpenCode(state.session),parts=[receipt.origin?.kind==='task-notification'?'Background result':'End of turn'];
-      const outcome=typeof receipt.subtype==='string'&&receipt.subtype?receipt.subtype:receipt.is_error===true?'error':receipt.is_error===false?'completed':'outcome unknown';
-      parts.push(outcome);
-      if(receipt.is_error===true && outcome!=='error')parts.push('error receipt');
-      if(typeof receipt.total_cost_usd==='number'&&Number.isFinite(receipt.total_cost_usd)&&receipt.total_cost_usd>=0)
-        parts.push('list-price estimate $'+receipt.total_cost_usd.toFixed(4)+' (not billed spend)');
-      else if(oc)parts.push('cost —');
-      const usage=[];
-      for(const [key,label]of [['input_tokens','input'],['output_tokens','output'],['reasoning_tokens','reasoning'],['cache_read_input_tokens','cache read'],['cache_creation_input_tokens','cache write']]) {
-        const n=receipt.usage?.[key];if(Number.isSafeInteger(n)&&n>=0)usage.push(label+' '+n.toLocaleString('en-US'));else if(oc)usage.push(label+' —');
-      }
-      if(usage.length)parts.push((oc?'tokens (last step): ':'tokens: ')+usage.join(', '));
-      if(Array.isArray(receipt.permission_denials))parts.push('permission denials '+receipt.permission_denials.length);
-      else if(Number.isSafeInteger(receipt.permission_denials_count)&&receipt.permission_denials_count>=0)parts.push('permission denials '+receipt.permission_denials_count);
-      return parts.join(' · ');
+      };
+      if(all){for(const row of state.rows.values())for(const call of row.calls)paint(call);return;}
+      const visit=new Set(changes.rows);
+      for(const key of changes.rebound){const row=state.rows.get(key);if(row)visit.add(row);}
+      for(const row of visit)for(const call of row.calls || [])paint(call);
     }
     // Refresh only an OpenCode button's witness, never its mounted body or disclosure.
     function bindOpenCodeCall(call,epoch) {
@@ -6122,183 +6102,7 @@
       call.key=key;
       call.node.onclick=()=>inspect({key,backend:'opencode',...identity,fileEpoch:epoch});
     }
-    function updateRow(row,event,epoch) {
-      warnThinking(event);
-      const f=projectEvent(event,descriptorOf(state.session));
-      const node=row.node,oc=isOpenCode(state.session),hist=archived(state.session),sessionId=oc?state.session.id:null;
-      // A readable time where the UUID used to be; the UUID stays on hover only.
-      const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
-      text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
-      row.meta.title=(when?'Recorded '+new Date(event.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(event.uuid || event.recordRef);
-      row.turnModel=turnModel(event);if(row.model)row.model.title=row.turnModel?.title || ''; // shown by classify on Claude blocks
-      const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
-      if(result) {
-        // Native result.result repeats the final answer. Keep its raw receipt in
-        // the backend, but never mount it as a second reply in the conversation.
-        text(row.prose,'');row.prose.remove();
-        if(!row.result){row.result=element('div',undefined,'result-marker');node.append(row.result);}
-        text(row.result,resultMarker(event));
-      } else {
-        if(row.result){row.result.remove();row.result=null;}
-        if(row.prose.parentNode!==node)node.append(row.prose);
-        const source=typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`;
-        // Display-only Markdown on final genuine prose. Thinking and tool bodies
-        // retain their separate safe-text/inspector paths; partial replies stay text.
-        // OpenCode's labelled meta rows (an unknown part, a malformed tool) keep their recorded text as plain text.
-        const markdown=f.display.markdown;
-        if(globalThis.opcMessageMarkdown)opcMessageMarkdown.render(row.prose,source,markdown);
-        else text(row.prose,source); // complete safe text if a local asset fails to load
-        codeCopies(row.prose);
-      }
-      // The block's copy button copies the message alone, as its own Markdown source:
-      // never thinking, tool input or output (those live in their own blocks/inspector).
-      row.copySource=f.display.copy?event.text:null;
-      row.copy.hidden=row.copySource===null;
-      // Read aloud the same message the copy button copies, once it is final.
-      row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
-      // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
-      // here because a row gains its star, and fresh refs, in place.
-      row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
-      if(row.more)globalThis.opcItemStars?.paint?.(row.more,row.starData);
-      if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
-      if(row.addNote)globalThis.opcItemStars?.paintNote?.(row.addNote);
-      paintReply(row);
-      const thinking=[];
-      for(const b of result?[]:listField(event.thinking,'thinking')) {
-        let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
-        if(!block) {
-          const details=element('details',undefined,'event-thinking'),summary=element('summary'),body=element('pre',undefined,'thinking-text');
-          // OpenCode stores the reasoning itself, not a generated summary.
-          const note=element('span',undefined,'thinking-note');summary.append(element('span',oc?'Thinking':'Thinking summary','thinking-name'),note);
-          // 🔊 reads this thinking aloud; its press never opens or closes the disclosure.
-          const speak=element('span','🔊','thinking-speak');speak.title='Read this thinking aloud (rewritten for listening)';
-          speak.setAttribute('role','button');speak.setAttribute('tabindex','0');speak.setAttribute('aria-label','Read thinking aloud');summary.append(speak);
-          globalThis.opcReadAloud?.warnRewrite(speak, readAloudThinking);
-          // An empty disclosure has nothing to open: keep it a quiet one-line marker.
-          summary.onclick=e=>{if(details.classList.contains('thinking-empty'))e?.preventDefault?.();};
-          details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,note,body,speak,blockIndex:b.blockIndex};
-          const say=e=>{e?.preventDefault?.();e?.stopPropagation?.();readAloud(block.event,'thinking:'+block.blockIndex,block.text);};
-          speak.onclick=say;speak.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')say(e);};
-        }
-        // Absent or not-yet-arrived thinking is a small dim parenthetical, never an alarm.
-        const stored=b.availability==='stored'&&typeof b.text==='string',hasText=stored&&b.text.length>0;
-        const notes={omitted:'(omitted)',redacted:'(redacted)','body-limit':'(too large to show · body-limit)'};
-        text(block.note,stored?(b.streaming?(hasText?'(streaming)':'(loading)'):(hasText?'':'(empty)')):(notes[b.availability] || '(availability unknown)'));
-        text(block.body,hasText?b.text:stored || notes[b.availability]?'':'Summary availability unknown.');
-        block.event=event;block.text=hasText?b.text:'';block.speak.hidden=!hasText || b.streaming===true || !speakable(event);
-        block.node.classList.toggle('thinking-empty',!hasText && (stored || !!notes[b.availability]));
-        thinking.push(block);
-      }
-      for(const block of row.thinking)if(!thinking.includes(block))block.node.remove();
-      // Insert only new blocks. Mounted disclosures, including their open state and
-      // selected text, survive streamed and final replacements under the same key.
-      for(let i=0;i<thinking.length;i++)if(thinking[i].node.parentNode!==node) {
-        const next=thinking.slice(i+1).find(b=>b.node.parentNode===node)?.node || row.prose;
-        if(node.insertBefore)node.insertBefore(thinking[i].node,next);else node.append(thinking[i].node);
-      }
-      row.thinking=thinking;
-      const calls=[];
-      for(const c of event.calls || []) {
-        if(!ref(c.callRef) || !Number.isSafeInteger(c.block))throw new Error('invalid call witness');
-        const key=JSON.stringify([state.session.sessionRef,state.scope.scopeRef,epoch,event.recordRef,c.block,c.id,c.callRef]);
-        let call=row.calls.find(x=>x.id===c.id && x.block===c.block);
-        if(!call){
-          const button=element('button',undefined,'tool-bar');button.type='button';
-          // How long it took (or its elapsed time while it runs), then its stored input and output sizes.
-          const sizes=element('span',undefined,'tool-sizes');
-          const time=element('span',undefined,'tool-time');
-          sizes.append(time,element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
-          button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
-          const made={node:button,time,star:null};call=made;
-          // ☆ beside the bar, never inside it: the whole bar is the Inspect target, so bar and ☆ share one line
-          // (call.line); without item-stars.js the bar stands alone, as it always did.
-          // 📝 between the bar and its ☆ while the call is starred with no note yet (item-stars.js noteButton); before them ↩, a reply to this
-          // call (reply.js, in the editor page around this frame), on hover as the ☆ is, gold while it has a reply waiting, no star needed (paintCallReply).
-          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star');
-          const noteHint=()=>({kind:'call',tool:made.name,status:made.status,time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,excerpt:button.children[1]?.textContent || ''});
-          if(starNode){made.starNode=starNode;made.addNote=globalThis.opcItemStars?.noteButton?.(()=>made.star,noteHint,'opc-item-note-add tool-note-add') || null;
-            made.reply=replyView()?element('span','↩','tool-reply'):null;
-            // ↩ to this call: the bar line's ↩ and its ⋯'s ↩ Reply, one handler.
-            const replyToCall=()=>{if(made.star)replyView()?.open({star:made.star,archived:archived(state.session),who:'call',tool:made.name || '',speaker:row.role.textContent,
-              time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,title:state.session?.title || '',text:'',excerpt:button.children[1]?.textContent || ''});};
-            if(made.reply){made.reply.title='Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call';made.reply.setAttribute('aria-label','Reply to this tool call');
-              made.reply.hidden=true;pressable(made.reply,replyToCall);}
-            // ⋯ this call's actions (item-stars.js itemMenu: the ★ list's own menu), after its ☆ at the line's right end, on hover as the ☆.
-            made.more=globalThis.opcItemStars?.itemMenu?.(()=>made.star,noteHint,{className:'tool-more',reply:made.reply?replyToCall:null}) || null;
-            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.reply?[made.reply]:[]),...(made.addNote?[made.addNote]:[]),starNode,...(made.more?[made.more]:[]));}
-          // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
-          made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,noteHint,'tool-note') || null;
-        }
-        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
-          startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null,star:c.star || null});
-        if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
-        if(call.more)globalThis.opcItemStars?.paint?.(call.more,call.star);
-        if(call.note)globalThis.opcItemStars?.paintNote?.(call.note);
-        if(call.addNote)globalThis.opcItemStars?.paintNote?.(call.addNote);
-        paintCallReply(call);
-        const status=callStatus(c.status);
-        button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
-        text(button.children[0],`${c.name} · ${status}`);
-        const previewSignature=JSON.stringify([c.name,c.previewData]);
-        if(call.previewSignature!==previewSignature){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
-        // Its stored total time now; markRunning replaces it with a ticking elapsed time while it runs.
-        paintCallTime(call);
-        for(const [i,name,value] of [[1,'In',c.inputBytes],[2,'Out',c.outputBytes]]) {
-          const caption=button.children[2].children[i],known=count(value,name+' bytes');caption.hidden=hist; // the archive keeps a preview, no input or output
-          text(caption,name+' stored: '+opcToolText.size(known));
-          caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,known);
-          // The shared gradient stays; the top of the scale (100 KiB+, 200 KiB+) is lifted further here.
-          const tier=known!=null&&known>=200*1024?'huge':known!=null&&known>=100*1024?'large':'';if((caption.dataset.tier||'')!==tier)caption.dataset.tier=tier;
-        }
-        button.classList.toggle('archived-call',hist);
-        if(hist) {
-          // 📦 An archived call is its one-line preview: nothing to inspect, the bar stays as it reads.
-          button.onclick=null;button.setAttribute('aria-disabled','true');button.setAttribute('aria-label',c.name+' · '+status+' · archived preview (no Inspect)');
-          button.title='Archived: a one-line preview of this call (no Inspect)';
-        } else if(!oc)button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});
-        else if(typeof c.messageId==='string' && c.messageId && Number.isSafeInteger(c.partIndex) && c.partIndex>=0) {
-          // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
-          call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:event.recordRef,
-            sessionId,messageId:c.messageId,partIndex:c.partIndex,partId:c.id,callRef:c.callRef};
-          button.disabled=false;bindOpenCodeCall(call,epoch);
-        } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',c.name+' · '+status+' · not inspectable: no complete part identity');}
-        // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar; an
-        // archived call's childKey opens the archived child the same way, read-only.
-        const child=oc && typeof c.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(c.childSessionId)?c.childSessionId:null;
-        const childKey=hist && typeof c.childKey==='string' && HISTORY_KEY.test(c.childKey)?c.childKey:null,childName=child || childKey?.slice(childKey.indexOf(':')+1);
-        if(childName) {
-          if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
-          text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
-          call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
-          call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
-        } else if(call.child){call.child.remove();call.child=null;}
-        calls.push(call);
-      }
-      // Keep existing tools in place. New/removed tools are the only structural edits;
-      // host partial/final reconciliation retains block order and call identity.
-      for(const call of row.calls)if(!calls.includes(call)){(call.line || call.node).remove();call.note?.remove();call.child?.remove();}
-      const callNodes=calls.flatMap(call=>[call.line || call.node,...(call.note?[call.note]:[]),...(call.child?[call.child]:[])]);
-      for(let i=0;i<callNodes.length;i++)if(callNodes[i].parentNode!==node) {
-        const next=callNodes.slice(i+1).find(n=>n.parentNode===node) || row.orphan || null;
-        if(node.insertBefore)node.insertBefore(callNodes[i],next);else node.append(callNodes[i]);
-      }
-      // An OpenCode shell MESSAGE is tool-styled (and kept by Tools only) but has no call to inspect.
-      row.calls=calls;node.classList.toggle('has-tools',!!calls.length || (oc && event.kind==='shell'));node.classList.toggle('oc-shell',oc && event.kind==='shell');
-      const orphans=listField(event.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
-      if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
-      else if(row.orphan){row.orphan.remove();row.orphan=null;}
-      // Facts for the turn classifier and the rounds, from the one projection (conversation-row.js); a record with nothing to read becomes a flag.
-      row.facts=f;row.factsSignature=row.signature;
-      if(row.facts.empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
-    }
-    // One row as the rounds read it (seen-latest.js rounds), from its projected facts' round (conversation-row.js): a displayed message (yours, the Manager's prose, tools or
-    // thinking) carries its node; a lean outline row has none and says shown instead. A text cut at its start carries its
-    // end; a lean row cut without one (a server without textEnd) has an unknown end (null). isMeta and an existing
-    // originKind ride along so a metadata row cannot take the reply's read key.
-    function roundItem(f,seq,node) {
-      const {content,...r}=f.round;
-      return {seq,...r,...(r.end===undefined && !node && r.text.length>=2000?{end:null}:{}),node:content && node || null,...(node?{}:{shown:content})};
-    }
+    function updateRow(row,event,epoch){return desktopPresenter().paintRow(row,event,epoch);}
     // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
     // shared player loaded (read-aloud.js).
     function speakable(event) {return typeof event?.uuid==='string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid) && !!globalThis.opcReadAloud;}
@@ -6336,15 +6140,15 @@
     //   id=opc-pane@readAloudNext,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, the unread replies after it alone (seen-latest.js unreadBelow) for the spoken lead-in, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
+    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, the unread replies after it alone (seen-latest.js unreadBelow) for the spoken lead-in, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row's current source through rowSource, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
     // ]
     function readAloudNext(event) {
       const key=roundsKey(),uuid=event.uuid,openable=entry=>speakable({uuid:entry.info.reply?.uuid});
       // found's reply as its reading opens: the text whole (its row, else wholeText by position) and its own spec.next.
       const reading=async found=>{
         const reply=found.entry.info.reply,row=[...state.rows.values()].find(r=>rowUuid(r)===reply.uuid);
-        const resident=typeof row?.copySource==='string'?row.copySource:row?.speakEvent?.text;
-        const text=typeof resident==='string'?resident:await wholeText(reply);
+        // The current exact source (Q2): a resident row's current words, never its held DOM; else by position.
+        const text=(row?await rowSource(row):null) ?? await wholeText(reply);
         const next={kind:'assistant',uuid:reply.uuid,seq:reply.seq,time:reply.time,text};
         return {...readAloudSpec(next,'text',text),next:readAloudNext(next)};
       };
@@ -6375,105 +6179,73 @@
           return '';
         }};
     }
-    // @beacon[
-    //   id=opc-pane@messageCopyButtons,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Hover copy buttons: one beside each chat block's date copying that message's own Markdown source only, and one on each rendered code block copying its text; the 🔊 Read aloud button sits just before the message's copy button.,
-    // ]
-    function codeCopies(prose) {
-      for(const pre of prose.querySelectorAll?.('pre') || []) {
-        if(pre.parentNode?.classList?.contains('code-wrap'))continue;
-        const wrap=element('div',undefined,'code-wrap'),button=element('span','⧉','code-copy');
-        button.title='Copy this code block';button.setAttribute('aria-label','Copy code block');
-        pressable(button,()=>copyText(button,pre.textContent));
-        pre.replaceWith(wrap);wrap.append(pre,button);
-      }
-    }
-    // @beacon[
-    //   id=opc-pane@desktopMakeRow,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊 with its rewrite thinking warning, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; after it the entry's ⋯, item-stars.js itemMenu (the ★ list's own menu for the item, shown with the ☆ and on hover as it, its ↩ Reply this label's openRowReply), as each tool bar's line ends in its own ⋯ after its ☆ (↩ Reply the line's replyToCall); just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
-    // ]
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
-    function paintReply(row){if(!row.reply)return;const on=!!row.starData,waiting=String(on && !!replyView()?.waiting(row.starData.key));
-      const end=on && row.speakEvent?.kind==='assistant',was=row.replyEnd?!row.replyEnd.hidden:false;
-      row.reply.hidden=!on;row.reply.dataset.waiting=waiting;
-      if(row.replyEnd){row.replyEnd.hidden=!end;if(row.replyEnd.dataset.waiting!==waiting)row.replyEnd.dataset.waiting=waiting;}
-      // The room moves only when this control's own visibility changed (or a re-render replaced it), never on every poll.
-      if(row.replyEnd && (was!==end || !row.readRoom?.isConnected))placeReadEnd(row);}
     // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
     function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,archived:archived(state.session),who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
-    // A tool bar's ↩ (its line, beside the ☆): shown while the call has a stamped star (its input is final), gold while that call has a reply waiting.
-    function paintCallReply(call){if(!call.reply)return;const on=!!call.star?.key;call.reply.hidden=!on;call.reply.dataset.waiting=String(on && !!replyView()?.waiting(call.star.key));}
-    let replyWatch=null;
-    function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values()){paintReply(row);for(const call of row.calls || [])paintCallReply(call);}});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
-    function makeRow(event,epoch,record) {
-      watchReplies();
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],starData:null,
-        get speakEvent(){return record.rendered;}};
-      for(const key of ['key','seq','time','signature','deferred','size','identity'])
-        Object.defineProperty(row,key,{get:()=>record[key]});
-      row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
-      row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
-      pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
-      row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
-      row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
-      globalThis.opcReadAloud?.warnRewrite(row.speak, readAloudThinking);
-      // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
-      row.reply=replyView()?element('span','↩','event-reply'):null;
-      if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');
-        row.reply.hidden=true;pressable(row.reply,()=>openRowReply(row));}
-      row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
-      // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
-      // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
-      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant',text:row.copySource || '',time:row.speakEvent?.time ?? null});
-      row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;
-      row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.starData,noteHint,'opc-item-note-add event-note-add') || null;
-      // ● read/unread on a Manager's finished reply (paintRead), just before 📝/☆ so the ★ column never moves; its twin at
-      // the reply's bottom right (row.readEnd in its room row.readRoom, placed by placeReadEnd): the same round, state and click.
-      const readDot=className=>{const dot=element('button','',className);dot.type='button';dot.hidden=true;
-        dot.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();toggleRead(row);});return dot;};
-      row.read=globalThis.opcMarks?readDot('opc-read event-read'):null;
-      row.readEnd=row.read && row.star?readDot('opc-read event-read event-read-end'):null;
-      // Its ↩ twin at the end of the reply, just left of the ●: an assistant message is answered where Dan finished reading
-      // it, through the head's own open (openRowReply) and gold waiting state (paintReply), with the ● or alone where that
-      // round has no circle.
-      row.replyEnd=row.reply?element('span','↩','event-reply event-reply-end'):null;
-      if(row.replyEnd){row.replyEnd.title=row.reply.title;row.replyEnd.setAttribute('aria-label','Reply to this message');
-        row.replyEnd.hidden=true;pressable(row.replyEnd,()=>openRowReply(row));}
-      // One room ends the reply's last line of text, holding both bottom controls: ↩ left, ● right.
-      row.readRoom=(row.readEnd || row.replyEnd)?element('span',undefined,'event-read-room'):null;
-      if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
-      // ⋯ this message's actions (item-stars.js itemMenu: the ★ list's own menu), after the ☆ at the label's upper right, on
-      // hover as the ☆; its ↩ Reply is the label's own (openRowReply).
-      row.more=row.star && globalThis.opcItemStars?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>openRowReply(row):null}) || null;
-      if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star,...(row.more?[row.more]:[]));
-      // The message's note, under its label (thinking blocks go in before the prose, so after it).
-      row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;
-      row.node.append(row.label,...(row.note?[row.note]:[]),row.prose);updateRow(row,event,epoch);return row;
+    // @beacon[
+    //   id=opc-pane@desktopMakeRow,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=Builds one conversation row through the common presenter: this name only delegates to its mountRow, which builds the row shell, note line and prose and paints it.,
+    // ]
+    function makeRow(event,epoch,record){return desktopPresenter().mountRow(record,epoch);}
+    // The one common presenter for this viewer, built lazily once every page script has loaded: the item facade is
+    // read then, the host is this page's own state and device seam, and the rounds adapters are today's read index
+    // and toggle. A page without the facade keeps today's no-op actions.
+    let commonPresenter=null;
+    function desktopPresenter(){
+      return commonPresenter || (commonPresenter=globalThis.opcConversationPresenter.createConversationPresenter({host:desktopHost(),
+        itemActions:globalThis.opcItemStars,
+        replyOpener:openRowReply,
+        rounds:{readOf:row=>typeof row.starData?.key==='string'?(state.readKeys?.get(row.starData.key) ?? null):null,toggle:toggleRead}}));
     }
-    // A record with no conversation content: a one-line flag whose disclosure holds its metadata.
-    // An OpenCode task flag (compaction, a switch, an assistant error/retry state) names its original type.
-    function flag(row,event) {
-      if(!row.flag){const summary=element('summary');summary.append(element('span','⚑','flag-mark'),element('span'));row.flag=element('details',undefined,'event-flag');row.flag.append(summary,element('dl'));row.node.append(row.flag);}
-      const oc=isOpenCode(state.session),taskLine=key=>String(event.text || '').split('\n').find(l=>l.startsWith(key+': '))?.slice(key.length+2);
-      const kind=oc && event.kind==='task'?(taskLine('description') || 'OpenCode · '+(event.originKind || 'task')):
-        oc && event.kind==='user'?'user message · no text recorded':
-        event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
-        event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
-        event.toolResults>0?'tool result record':'user record without prose'):String(event.kind)+(event.status&&!['metadata','stored'].includes(event.status)?' · '+event.status:'');
-      text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(fullTime(event.time)?' · '+fullTime(event.time):''));
-      const list=doc.createDocumentFragment();
-      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',fullTime(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',oc?null:event.toolResults],
-        ['detail',event.kind==='task'?event.text:null],['model',oc?event.model:null],['agent',oc?event.agent:null],
-        ['meta',event.isMeta],['origin',event.originKind],['text bytes',event.textBytes],['replays',event.replays],['provenance',event.provenance]]) {
-        if(value===undefined || value===null || value==='' || value===false || (name==='replays'&&value===0))continue;
-        list.append(element('dt',name),element('dd',String(value)));
-      }
-      row.flag.children[1].replaceChildren(list);
+    // This page's host members: a state read for the projection and the call keys, and the device handoffs the
+    // common presenter may not make itself.
+    function desktopHost() {
+      return {
+        context() {
+          const session=state.session;
+          return {descriptor:descriptorOf(session),backend:isOpenCode(session)?'opencode':'claude',archived:archived(session),
+            subagent:role(session || {})==='subagent',sessionRef:session?.sessionRef,scopeRef:state.scope?.scopeRef,
+            sessionId:isOpenCode(session)?session.id:null,title:session?.title || ''};
+        },
+        tools:{bind:bindCall,time:call=>paintCallTime(call)},
+        geometry:{touch:false},
+        focus:null,
+        clipboard:{copy:(button,text)=>copyText(button,text),direct:false},
+        disclosure:{thinkingOpen:block=>block.streaming===true},
+        reader:{speak:(row,part,text)=>readAloud(row.speakEvent,part,text),
+          speakWarn:button=>globalThis.opcReadAloud?.warnRewrite(button,readAloudThinking),
+          rowSource},
+      };
+    }
+    // Device activation of one call bar, after the common builder set its identity: today's archived preview,
+    // Claude Inspect, OpenCode part binding, not-inspectable state and child link.
+    function bindCall(call,witness) {
+      const button=call.node,hist=archived(state.session),oc=isOpenCode(state.session),sessionId=oc?state.session.id:null,status=callStatus(witness.status);
+      button.classList.toggle('archived-call',hist);
+      if(hist) {
+        // 📦 An archived call is its one-line preview: nothing to inspect, the bar stays as it reads.
+        button.onclick=null;button.setAttribute('aria-disabled','true');button.setAttribute('aria-label',witness.name+' · '+status+' · archived preview (no Inspect)');
+        button.title='Archived: a one-line preview of this call (no Inspect)';
+      } else if(!oc)button.onclick=()=>inspect({key:witness.key,callRef:witness.callRef,fileEpoch:witness.epoch});
+      else if(typeof witness.messageId==='string' && witness.messageId && Number.isSafeInteger(witness.partIndex) && witness.partIndex>=0) {
+        // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
+        call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:witness.recordRef,
+          sessionId,messageId:witness.messageId,partIndex:witness.partIndex,partId:witness.id,callRef:witness.callRef};
+        button.disabled=false;bindOpenCodeCall(call,witness.epoch);
+      } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',witness.name+' · '+status+' · not inspectable: no complete part identity');}
+      // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar; an
+      // archived call's childKey opens the archived child the same way, read-only.
+      const child=oc && typeof witness.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(witness.childSessionId)?witness.childSessionId:null;
+      const childKey=hist && typeof witness.childKey==='string' && HISTORY_KEY.test(witness.childKey)?witness.childKey:null,childName=child || childKey?.slice(childKey.indexOf(':')+1);
+      if(childName) {
+        if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
+        text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
+        call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
+        call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
+      } else if(call.child){call.child.remove();call.child=null;}
     }
     const TURNS=['turn-user','turn-final','turn-mid','turn-tools','turn-thinking'];
     // ------------------------------------------------------------- subagent activity
@@ -6561,7 +6333,7 @@
     //   id=opc-pane@renderSubagentActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Renders the conversation-only subagentActivity store between primary turns: tiny colored groups, expanded by default or header-only when hidden, after the turn and folded records; entries Inspect their call and nodes move only when misplaced.,
+    //   comment=Renders the conversation-only subagentActivity store between primary turns: tiny colored groups, expanded by default or header-only when hidden, after the turn and folded records; entries Inspect their call and nodes move only when misplaced. Each run finds its turn by the model position, as roleChanges does, and scans the resident order only when that position does not hold the turn; a run's placement is read from its own siblings.,
     // ]
     function renderActivity() {
       const host=$('history-events');if(!host)return;
@@ -6571,7 +6343,7 @@
       for(const [after,entries] of runs) {
         let refNode=null;
         if(after) {
-          const at=order.indexOf(model.lookupRow(after)?.key);if(at<0)continue;
+          const record=model.lookupRow(after),pos=record?.seq-coverage.lo,at=Number.isSafeInteger(pos) && order[pos]===record.key?pos:order.indexOf(record?.key);if(at<0)continue;
           let j=at+1;while(j<order.length && !turnRow(rowView(order[j])))j++;
           refNode=j<order.length?rowView(order[j]).node:null;
         } else {
@@ -6586,8 +6358,7 @@
         const nodes=[...byAgent].map(([agent,list])=>renderGroup(run,after,agent,list));
         for(const agent of [...run.groups.keys()])if(!byAgent.has(agent))run.groups.delete(agent);
         if(run.node.children.length!==nodes.length || nodes.some((n,i)=>run.node.children[i]!==n))run.node.replaceChildren(...nodes);
-        const kids=host.children,at=Array.prototype.indexOf.call(kids,run.node);
-        const placed=at>=0 && (refNode?kids[at+1]===refNode:at===kids.length-1);
+        const placed=run.node.parentNode===host && run.node.nextElementSibling===(refNode || null);
         if(!placed){if(refNode && host.insertBefore)host.insertBefore(run.node,refNode);else host.append(run.node);}
       }
       for(const [after,run] of state.runs)if(!keep.has(after)){run.node.remove();state.runs.delete(after);}
@@ -6608,44 +6379,84 @@
       return ids;
     }
 
-    // @beacon[
-    //   id=opc-pane@classifyClaudeTurns,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Paints turn roles and flags for mounted rows from each row's projected facts, which stay current while selected words are held in the painter; the Rounds items are those same facts, in the model's order.,
-    // ]
-    function classify() {
+    function roleChanges(patch,order) {
       const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
-      const {order,rowsById}=snapshot();
-      for(const key of order){const row=views.get(key),f=row?.facts;if(!f)continue;row.silent=f.empty && f.display.silent;}
+      let full=!patch || state.roleChild!==child || state.roleWho!==who;
+      const keys=new Set([...(patch?.head || []),...(patch?.tail || []),...(patch?.paint || [])]);
+      for(const key of patch?.rebound || [])
+        if(model.lookupRow(key)?.signature!==views.get(key)?.roleSig)keys.add(key);
+      if((patch?.remove || []).some(item=>item.side==='tail') && order.length)keys.add(order[order.length-1]);
+      const idx=new Set(),rows=[],lo=snapshot().coverage.lo;
+      for(const key of keys) {
+        const record=model.lookupRow(key),row=views.get(key),at=record?.seq-lo;
+        if(row)rows.push(row);
+        if(Number.isSafeInteger(lo) && Number.isSafeInteger(record?.seq) && order[at]===record.key)idx.add(at);
+        else full=true;
+      }
+      return {full,idx:[...idx].sort((a,b)=>b-a),rows};
+    }
+    function roleRegions(changes,order) {
+      const n=order.length;
+      if(changes.full)return n?[[0,n-1]]:[];
+      const boundary=i=>{const f=views.get(order[i])?.facts;return !!f && (f.result || (!f.empty && f.display.role==='user' && f.prose.hasProse));};
+      const regions=[];
+      for(const at of changes.idx) {
+        const next=regions[regions.length-1];
+        if(next && at>=next[0])continue;
+        let lo=at,hi=at;
+        while(lo>0 && !boundary(lo-1))lo--;
+        // A changed boundary can join the region already scanned above it; do not scan that round twice.
+        while(hi+1<n && (!next || hi+1<next[0]) && !boundary(hi+1))hi++;
+        if(next && hi+1===next[0]){next[0]=lo;continue;}
+        regions.push([lo,hi]);
+      }
+      return regions;
+    }
+    function paintRoles(order,lo,hi,child,who) {
       let toolsAhead=false;
-      for(let i=order.length-1;i>=0;i--) {
+      for(let i=hi;i>=lo;i--) {
         const row=views.get(order[i]),f=row?.facts;if(!f)continue;
+        const record=model.lookupRow(order[i]),held=!!record?.deferred;
+        row.roleSig=record?.signature;
+        if(!held)row.silent=f.empty && f.display.silent;
         let turn=null,label=String(f.kind);
         if(f.result)toolsAhead=false;
         else if(f.empty)label='';
-        else if(f.display.role==='user'){if(f.text){turn='turn-user';label=child?'Prompt':'You';toolsAhead=false;}}
+        else if(f.display.role==='user'){if(f.prose.hasProse){turn='turn-user';label=child?'Prompt':'You';toolsAhead=false;}}
         else if(f.display.role==='meta' && f.kind==='user')label='meta message'+(f.originKind?' · '+f.originKind:'');
         else if(f.oc?.quiet)label=f.oc.quiet;
         else if(f.oc?.what){label=who+' · '+f.oc.what;if(f.kind==='shell')turn='turn-tools';}
         else if(f.kind==='assistant') {
           if(f.calls){turn='turn-tools';label=who+' · tools';toolsAhead=true;}
           else if(f.isMeta===true)label=who+' · '+(f.originKind || 'recorded detail');
-          else if(f.text){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
+          else if(f.prose.hasProse){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
           else if(f.thinking){turn='turn-thinking';label=who+' · thinking';}
           else label=who;
         } else if(f.kind==='task')label='Task observation';
-        for(const name of TURNS)row.node.classList.toggle(name,name===turn);
-        row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
-        row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
+        if(!held) {
+          for(const name of TURNS)row.node.classList.toggle(name,name===turn);
+          row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
+          row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
+        }
         if(row.role)text(row.role,label);
         // Claude blocks only (answer, tools, thinking, prose): the model/level recorded on that message.
         if(row.model)text(row.model,f.kind==='assistant' && label && row.turnModel?row.turnModel.text:'');
       }
-      markRunning(child);
-      // The window in conversation order for the rounds (seen-latest.js rounds): every row's facts, and the node of each
-      // displayed message a round can be read and jumped by (roundItem).
-      state.roundItems=order.map(key=>{const row=views.get(key),record=rowsById.get(key);return row?.facts?roundItem(row.facts,record.seq,row.node):null;}).filter(Boolean);
+    }
+    // @beacon[
+    //   id=opc-pane@classifyClaudeTurns,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=Paints turn roles, labels, captions and flags from each row's C2 facts (display.role and prose, never legacy text), only over a page's changed rows and their round: from the nearest boundary before each change (a user message with prose or a result receipt) to the nearest after it, or to the window's edge where no boundary is resident, so the whole window only when one round fills it or the changes span it. A full pass otherwise happens only when no patch was recorded, a change cannot be placed, or the view's subagent or speaker inputs changed. A row whose newer version is held keeps the turn class and the hiding classes (silent, flagged, quiet) its painted version gave it until release, so a settle never moves selected words; its label and caption follow current facts at once. Rounds membership is the Rounds owner's (conversation-rounds.js), from the same facts.,
+    // ]
+    function classify() {
+      const patch=state.rolePatch;state.rolePatch=null;
+      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
+      const {order}=snapshot(),changes=roleChanges(patch,order);
+      state.markChanges={full:changes.full,rows:changes.rows,rebound:patch?.rebound || []};
+      for(const [lo,hi] of roleRegions(changes,order))paintRoles(order,lo,hi,child,who);
+      state.roleChild=child;state.roleWho=who;
+      markRunning(child,Date.now(),changes.rows);
     }
     // @beacon[
     //   id=opc-pane@paintCallTime,
@@ -6679,9 +6490,9 @@
     //   id=opc-pane@markRunningCalls,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Yellow conversation call plus its ticking elapsed time, from evidence only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it; the host must record a working activity state — unknown, idle or an offline read never claims one), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy (a fresh fact, not a failed read) and it is pending or streaming after the last end-of-turn receipt; idle, unknown and stale busy never mark one, and a background subagent's own status is not consulted.,
+    //   comment=Yellow conversation call plus its ticking elapsed time, from evidence only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it; the host must record a working activity state — unknown, idle or an offline read never claims one), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy (a fresh fact, not a failed read) and it is pending or streaming after the last end-of-turn receipt; idle, unknown and stale busy never mark one, and a background subagent's own status is not consulted. Each pass visits only the changed rows' calls, the calls already marked running, the round under way's calls (rows after the last result receipt) and, in a subagent view, the calls still pending; every other call keeps what its last paint gave it.,
     // ]
-    function markRunning(child,now=Date.now()) {
+    function markRunning(child,now=Date.now(),changed=[]) {
       const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
       let busy=false;
       if(isOpenCode(session)) {
@@ -6689,18 +6500,28 @@
         busy=state.ocBusyFact===true && !state.observationError && age<=BUSY_FACT_MS;
       } else if(host) busy=!state.observationError && WORKING_ACTIVITY.has(state.liveState?.activity?.state);
       const childRunning=child && typeof session.agentId==='string' && runningAgents(state.childParent).has(session.agentId);
-      let open=true;
-      const {order}=snapshot();
-      for(let i=order.length-1;i>=0;i--) {
-        const row=views.get(order[i]);if(!row?.facts)continue;
-        if(row.facts.result)open=false;
-        for(const call of row.calls) {
-          const running=RUNNING.includes(call.status) && (child?childRunning:busy && open);
-          call.running=running;call.node.classList.toggle('running',running);
-          const title=call.node.children?.[0];
-          if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
-           paintCallTime(call,now);
+      state.runningCalls ||= new Set();state.pendingCalls ||= new Set();
+      const visit=new Set(state.runningCalls),openCalls=new Set();
+      for(const row of changed)for(const call of row?.calls || [])visit.add(call);
+      if(child)for(const call of state.pendingCalls)visit.add(call);
+      else if(busy) {
+        const {order}=snapshot();let i=order.length-1;
+        while(i>=0) {
+          const row=views.get(order[i--]);if(!row?.facts)continue;
+          if(row.facts.result)break;
+          for(const call of row.calls){openCalls.add(call);visit.add(call);}
         }
+      }
+      for(const call of visit) {
+        if(call.node.isConnected===false){state.runningCalls.delete(call);state.pendingCalls.delete(call);continue;}
+        const pending=RUNNING.includes(call.status),open=openCalls.has(call);
+        if(pending)state.pendingCalls.add(call);else state.pendingCalls.delete(call);
+        const running=pending && (child?childRunning:busy && open);
+        call.running=running;call.node.classList.toggle('running',running);
+        const title=call.node.children?.[0];
+        if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
+        paintCallTime(call,now);
+        if(running)state.runningCalls.add(call);else state.runningCalls.delete(call);
       }
     }
     // @beacon[
@@ -6746,15 +6567,16 @@
     //   id=opc-conversation@adoptFacts,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Patch-time fact adoption: before presentRun, re-projects the current model event of each staged row the patch did not paint (held by a selection) when its signature changed, so facts lead paint; touches only the patch's rows.,
+    //   comment=Patch-time fact adoption: before presentRun, adopts the current model record of each rebound row the patch did not paint (held by a selection) and, when its signature changed, repaints that row's head, rail states, note line and tool bars from current facts while its prose and thinking stay painted (the one held-row rule); attaches or samples nothing. It also records the patch (state.rolePatch) for the classify that presentRun runs next.,
     // ]
     function adoptFacts(patch) {
+      // Records this page's changes for the classify immediately after fact adoption.
+      state.rolePatch=patch;
       const painted=new Set(patch.paint || []);
       for(const key of patch.rebound || []) {
         if(painted.has(key))continue;
         const row=views.get(key),record=model.lookupRow(key);
-        if(!row || !record || row.factsSignature===record.signature)continue;
-        row.facts=projectEvent(record.event,descriptorOf(state.session));row.factsSignature=record.signature;
+        if(row && record && desktopPresenter().upsertRow(row,record))desktopPresenter().paintRow(row,record.rendered,record.renderedEpoch);
       }
     }
     function presentRun({mode,epoch,head=[],tail=[],paint,rebound=[],remove,anchorAction,navIntent,phase}) {
@@ -6773,6 +6595,12 @@
       for(const key of tail){const row=mount(key);host.append(row.node);touched.push(row);}
       classify();if(phase==='rows')renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=tail.length;
+      // Read dots are row layout (U25 P2-C2): paint this patch's own rows from the current shared read index before the
+      // one geometry step, so restoreAnchor/stickToLatest and the samples see their final heads. controls() below walks
+      // no row itself; through ribbon() and U26's keyed latestBadge(), paintReads repaints only rows whose dot inputs
+      // moved, so for these rows it changes nothing unless those inputs changed.
+      for(const row of [...above,...touched])if(rowView(row.key)===row)paintRead(row);
+      attachRows(above);attachRows(touched);  // write phase done: sentinels last before the one geometry step; trackRows then only reads
       if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor,navIntent);
       trackRows(above,false);
       const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
@@ -7362,7 +7190,7 @@
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
       // Not following, a new width keeps what was being read (readingPoint); nothing else moves.
-      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();readingResized();});
+      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{roundsPillRoom();if(state.follow && state.session)stickToLatest();readingResized();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).
@@ -7404,9 +7232,9 @@
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open panel and the dots.
-    globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>latestBadge());
+    globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>{state.readsRev=(state.readsRev||0)+1;latestBadge();});
     // A note saved, changed or deleted anywhere (the ★ store's own reads and writes) recounts the notes badge.
-    globalThis.opcItemStars?.subscribe?.(()=>latestBadge());
+    globalThis.opcItemStars?.subscribe?.(()=>{state.starsRev=(state.starsRev||0)+1;latestBadge();});
     // Note lines (item-stars.js noteLine) change rows from a store change alone: Following stays pinned to the last pixel,
     // and otherwise the line being read stays put (the module anchors on the innermost block at the viewport's top).
     globalThis.opcItemStars?.holdReading?.({scroller:()=>$('history-viewport'),following:()=>state.follow && !!state.session,pin:stickToLatest});

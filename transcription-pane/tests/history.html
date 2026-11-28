@@ -8,7 +8,9 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<800;i++){try{if(fn())return;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
-    const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text();
+    const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text()+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',from)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',from)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [sessionsHtml, sessionsCss, conversationReader, conversation, viewer, reading, quotaHalt, handleLinks, mHtml, mCss, mJs, progHtml, progCss, marked, purify, markdown, defaults, core, refineSettings, refineView, seenLatest, highlighter, diffView, diffCss, marksJs, shim]=
       await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'tool-reading.js', 'quota-halt.js', 'handle-links.js', 'm.html', 'm.css', 'm.js', 'm-programs.html', 'm-programs.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'marks.js', '../tests/marks-legacy-shim.js'].map(n=>read(n)));
     const sessionsJs=conversation+'\n'+viewer;

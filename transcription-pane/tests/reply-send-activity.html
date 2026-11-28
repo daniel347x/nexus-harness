@@ -8,7 +8,9 @@
   const checks=[],scenarios=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),progress=document.getElementById('results');
   const check=(name,ok,details)=>{checks.push({name,passed:!!ok,...(!ok?{details}: {})});progress.textContent='running… '+checks.length+' checks, '+checks.filter(c=>!c.passed).length+' failed; last: '+name;};
   const until=async(fn,what)=>{for(let i=0;i<240;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
-  const base=new URL('../static/',location.href),read=async n=>(n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  const base=new URL('../static/',location.href),read=async n=>(n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(n,base))).text()+
+    (n==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+    (n==='conversation.js'||n==='sessions.css'?await fetch(new URL(n==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''),safe=s=>s.replace(/<\/script/gi,'<\\/script');
   const KEY='item:opencode:ses_replyactivity@msg_1',KEY2='item:opencode:ses_replyactivity@msg_2',M='<<<NOTE-BLOCK>>>',DM='<<<REPLY-DRAFT>>>';
   const manager=n=>({schemaVersion:1,backend:'claude',source:'host',role:'Manager',scope:'main',lifecycle:'live',
     uuid:n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12),

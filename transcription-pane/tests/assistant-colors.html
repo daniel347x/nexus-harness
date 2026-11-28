@@ -12,7 +12,9 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   window.fixtures={};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
@@ -141,7 +143,7 @@
         }
         check(id+': '+label+' both unread circles retain their red and accessible state',messages.filter((_,i)=>i%2).every(e=>
           [...row(e).querySelectorAll(phone?'.m-read':'.event-read')].every(n=>!n.hidden&&n.textContent==='●'&&n.getAttribute('aria-pressed')==='false'&&style(n).color==='rgb(255, 107, 97)')));
-        check(id+': '+label+' stars keep their existing gold on the new tint',[2,3].every(i=>style(row(messages[i]).querySelector(phone?'.m-head > .m-star':'.event-label > .event-star')).color===(phone?'rgb(255, 215, 94)':'rgb(232, 189, 88)')));
+        check(id+': '+label+' stars keep their existing gold on the new tint',[2,3].every(i=>style(row(messages[i]).querySelector(phone?'.m-head > .m-star':'.event-label > .opc-rail > .event-star')).color===(phone?'rgb(255, 215, 94)':'rgb(232, 189, 88)')));
       };
       inspect('on load');
       check(id+': opening and painting never writes a mark',fx.posts.length===0);
@@ -153,7 +155,7 @@
       const stateBefore=look(target(messages[2])),roundBefore=look(round(messages[2]).querySelector('.round-jump'));
       fx.stars[messages[2].star.key].note='A note must not change this color.';fx.revision++;await w.opcItemStars.refresh();
       check(id+': notes do not introduce a fifth color',look(target(messages[2]))===stateBefore&&look(round(messages[2]).querySelector('.round-jump'))===roundBefore&&fx.posts.length===0);
-      row(messages[2]).querySelector(phone?'.m-head > .m-read':'.event-label > .event-read').click();
+      row(messages[2]).querySelector(phone?'.m-head > .m-read':'.event-label > .opc-rail > .event-read').click();
       await until(()=>api.state.rounds.total===3&&row(messages[2]).dataset.messageRead==='false'&&fx.posts.length===1,id+' read toggle');
       check(id+': the header dot changes both views live with one existing read write',fx.posts.length===1&&
         JSON.stringify(fx.posts[0][1].set)===JSON.stringify({[messages[2].star.key]:false})&&
@@ -161,7 +163,7 @@
       round(messages[2]).querySelector('.round-read').click();
       await until(()=>api.state.rounds.total===2&&row(messages[2]).dataset.messageRead==='true'&&fx.posts.length===2,id+' Rounds read toggle');
       check(id+': the Rounds dot restores the message color with one existing read write',fx.posts.length===2&&look(target(messages[2]))===stateBefore);
-      row(messages[0]).querySelector(phone?'.m-head > .m-star':'.event-label > .event-star').click();
+      row(messages[0]).querySelector(phone?'.m-head > .m-star':'.event-label > .opc-rail > .event-star').click();
       await until(()=>row(messages[0]).hasAttribute('data-message-starred')&&round(messages[0]).hasAttribute('data-message-starred')&&fx.posts.length===3,id+' star toggle');
       check(id+': a conversation star changes both views live with one existing star write',fx.posts.length===3&&fx.posts[2][1].key===messages[0].star.key&&
         fx.posts[2][1].starred===true&&look(target(messages[0]))===stateBefore);

@@ -9,12 +9,15 @@
 (async()=>{
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, conversationReader, conversation, viewer, css, md, seenLatest, marks]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'message-markdown.js', 'seen-latest.js', 'marks.js'].map(read));
     const js=conversation+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const [marked,purify]=await Promise.all(['vendor/marked.umd.js','vendor/purify.min.js'].map(read));
+    const [structurePass,toolReading,defaults,refineCore,refineSettings,editRecords,noteEditor,stars]=await Promise.all(['structure-pass.js','tool-reading.js','refine-defaults.js','refine-core.js','refine-settings.js','edit-records.js','note-editor.js','item-stars.js'].map(read));
     const mock=`
       window.fixture={errors:[],events:{},epoch:{},generation:{},context:{},reads:{},readPosts:[],readRevision:0,eventReads:[]};
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -50,7 +53,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(marks)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(structurePass)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(toolReading)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(editRecords)}<\/script><script>${safe(noteEditor)}<\/script><script>${safe(marks)}<\/script><script>${safe(stars)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');
     let w,d,api;
     // A fresh Programs load starts with its home sections collapsed (3dabcd2); the fixture opens the sections it
@@ -246,11 +249,11 @@
 
     // B and C: copy buttons on hover.
     const turn=api.state.rows.get('r'+(n-1)).node,copy=turn.querySelector('.event-label > .event-copy');
-    check('a chat block has a copy button just left of its date, hidden until hover',!!copy&&copy.nextElementSibling===turn.querySelector('.event-meta')&&getComputedStyle(copy).opacity==='0');
+    check('a chat block has no head copy button (Copy text is in its ⋯)',!copy);
     let copied=null;Object.defineProperty(w.navigator,'clipboard',{value:{writeText:async t=>{copied=t;}},configurable:true});
-    w.fixture.append(ref(),{...w.fixture.event(n++,'# Heading\n\nSome **bold** text.\n\n```js\nconst x = 1;\n```\n'),kind:'assistant',
+    w.fixture.append(ref(),{...w.fixture.event(n++,'# Heading\n\nSome **bold** text.\n\n```js\nconst x = 1;\n```\n'),kind:'assistant',star:{key:'item:claude:'+api.state.session.executionId+'@uuid-'+(n-1),ref:'fixture-copy-text'},
       thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'secret thinking'}]});api.state.nextPoll=0;await until(()=>api.state.rows.has('r'+(n-1)));
-    const mdTurn=api.state.rows.get('r'+(n-1)).node;mdTurn.querySelector('.event-copy').click();await sleep(50);
+    const mdTurn=api.state.rows.get('r'+(n-1)).node;mdTurn.querySelector('.event-more').click();await until(()=>mdTurn.ownerDocument.querySelector('.opc-item-menu:popover-open'));mdTurn.ownerDocument.querySelector('.opc-stars-menu-copy-text')?.click();await sleep(50);
     check('the message copy button copies only the message as its Markdown source',copied==='# Heading\n\nSome **bold** text.\n\n```js\nconst x = 1;\n```\n');
     const codeCopy=mdTurn.querySelector('.code-wrap > .code-copy');
     check('a rendered code block carries its own copy button',!!codeCopy&&!!mdTurn.querySelector('.code-wrap > pre'));
