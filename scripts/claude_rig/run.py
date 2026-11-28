@@ -740,7 +740,19 @@ def gc_window(before, after, start):
     return {'collections': [x - y for x, y in zip(a['collections'], b['collections'])],
             'ms': [round(x - y, 1) for x, y in zip(a['ms'], b['ms'])],
             'max_ms': max((entry['ms'] for entry in long), default=0), 'over_50ms': sum(e['ms'] >= 50 for e in long),
-            'long': sorted(long, key=lambda entry: -entry['ms'])[:10], 'long_ms': a.get('long_ms')}
+            'long': sorted(long, key=lambda entry: -entry['ms'])[:10], 'long_ms': a.get('long_ms'),
+            'frozen': a.get('frozen'), 'thresholds': a.get('thresholds')}
+
+
+def gc_total(phases):
+    """Every phase's collections together (``window``'s ``gc``), the frozen count as the last phase saw it."""
+    parts = [phase['window']['gc'] for phase in phases if (phase.get('window') or {}).get('gc')]
+    if not parts:
+        return None
+    return {'collections': [sum(part['collections'][i] for part in parts) for i in range(3)],
+            'ms': [round(sum(part['ms'][i] for part in parts), 1) for i in range(3)],
+            'max_ms': max(part['max_ms'] for part in parts), 'over_50ms': sum(part['over_50ms'] for part in parts),
+            'frozen': parts[-1].get('frozen')}
 
 
 def gc_line(collected):
@@ -748,7 +760,8 @@ def gc_line(collected):
     if not collected:
         return 'not recorded (a host without the rig recorder)'
     return (f"{collected['collections']} collections by generation, {collected['ms']} ms; longest "
-            f"{collected['max_ms']} ms, {collected['over_50ms']} of 50 ms or more")
+            f"{collected['max_ms']} ms, {collected['over_50ms']} of 50 ms or more; {collected.get('frozen')} objects "
+            f"frozen out of the collector's walk (gc.freeze)")
 
 
 def gc_inside(long, began, ended):
@@ -1637,7 +1650,8 @@ def report_b10(result):
              f"all cores busy {load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}",
              f"- B10: {json.dumps(budgets.get('B10'))}",
              f"- write-ahead log: {json.dumps(storm.get('wal'))}",
-             f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}", '',
+             f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}",
+             f"- the core's garbage collections over the phases: {gc_line(gc_total(storm.get('phases') or []))}", '',
              '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
              '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest (its GC) | >50 ms | busy | '
              'GC longest · ≥ 50 ms | B3 session | B3 state | B3 seat_facts · quota | B4 live cards | B4 live walk | '
