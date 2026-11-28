@@ -657,6 +657,10 @@ def test_backfill_freezes_retained_heap_but_new_cycles_collect_and_exit_unfreeze
                 def __getattr__(self, name):
                     return getattr(db, name)
             monkeypatch.setattr(host.store, 'db', FailedInventory())
+        # Line E ([ap:BQKQDF] 115): the start's heap is frozen by its serve part (both rows modes), started before the
+        # backfill task as Host.serve starts it, and unfrozen at the host's stop, whatever ended the task.
+        part = next(p for p in host.serve_parts if type(p).__name__ == 'StartHeapFrozen')
+        await part.start()
         task = asyncio.create_task(host.backfill_rows())
         try:
             await until(lambda: host.rows_backfill_status in ('complete', 'failed'))
@@ -675,6 +679,7 @@ def test_backfill_freezes_retained_heap_but_new_cycles_collect_and_exit_unfreeze
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            await part.stop()
             close(host)
         assert calls == [('freeze', 0, False), ('unfreeze', 0, False)]
         assert gc.get_freeze_count() == 0 and gc.isenabled() == enabled
