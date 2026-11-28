@@ -484,7 +484,7 @@ OBSERVER_PUBLICATION_DUE = ("coalesce(json_type(body, '$.publication_enabled'), 
 #   id=opc@list_view,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=The host list's ONE selection and answer path: window plus live or busy and recent tombstones; all widens and selectors replace the window; summary and socket retain their meanings. Pages freeze the first window clock and walk stable identities inside an initial upper fence with exact wire-byte fitting; unpaged clients keep the original array. Only page candidates are completed; unknown selection parameters remain ignored.,
+#   comment=The host list's ONE selection and answer path: window plus live or busy and recent tombstones; all widens and selectors replace the window; summary and socket retain their meanings, and role narrows to one launch role before any row is completed (the Manager App's Manager list: one page, not every windowed record). Pages freeze the first window clock and walk stable identities inside an initial upper fence with exact wire-byte fitting; unpaged clients keep the original array. Only page candidates are completed; unknown selection parameters remain ignored.,
 # ]
 def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view', ipc_limit=None):
     """``list``'s window and optional modes over the records it would return.
@@ -496,8 +496,9 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
     record any of them names: ``execution_ids`` (list of cc-ids) exactly those; ``programs`` (list of program cores,
     ``CORE`` or ``[ap:CORE]``) every member of those programs (:func:`list_program`); ``live: true`` every record
     that is not ended (:func:`list_live`). ``summary`` (bool) omits LIST_SUMMARY_OMITS and marks the row ``summary:
-    True``; ``socket`` (an AP handle; same AP core, else the same text) narrows the answer. Parameters this host does
-    not know are ignored, and so is a malformed value (the default applies): callers re-filter, and an older host
+    True``; ``socket`` (an AP handle; same AP core, else the same text) narrows the answer, and so does ``role``
+    (a launch role, e.g. ``Manager``: exactly the records of that role), before any row is completed, so the Manager
+    App's Manager list costs its own rows, not every windowed record. Parameters this host does not know are ignored, and so is a malformed value (the default applies): callers re-filter, and an older host
     answered every full record. ``answer`` (the host's) turns each record kept into the row answered, so a narrow
     answer builds only its own rows. ``paged: true`` opts into ``records/cursor/has_more`` instead of the original
     array. Pages walk immutable native UUIDs, not mutable cache/table order or state. Their initial upper UUID
@@ -530,6 +531,9 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
                 raise ValueError('invalid or stale list cursor') from error
         records = [r for r in records if (after is None or r['native_uuid'] > after)
                    and (upper is None or r['native_uuid'] <= upper)]
+    role = params.get('role')
+    if isinstance(role, str) and role:
+        records = [r for r in records if r.get('role') == role]  # a narrowing like socket's, applied first
     wanted = params.get('execution_ids')
     wanted = {w for w in wanted if isinstance(w, str)} if isinstance(wanted, list) else None
     programs = params.get('programs')

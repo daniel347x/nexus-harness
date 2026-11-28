@@ -118,6 +118,30 @@ def test_host_pages_complete_only_the_returned_rows_and_advertise_paging(tmp_pat
         close(host)
 
 
+def test_role_narrows_before_any_row_is_completed_and_binds_the_cursor(tmp_path, monkeypatch):
+    rows = [record(n, role='Manager' if n % 3 == 0 else 'worker') for n in range(1, 10)]
+    managers = [row['execution_id'] for row in sorted(rows, key=lambda r: r['native_uuid']) if row['role'] == 'Manager']
+    assert [row['execution_id'] for row in enumerate_view(rows, role='Manager', limit=1)] == managers
+    assert [row['execution_id'] for row in list_view(rows, {'all': True, 'role': 'Manager'})] == managers
+    for ignored in (None, '', 7, ['Manager']):  # A malformed role is ignored like any malformed value.
+        assert len(list_view(rows, {'all': True, 'role': ignored})) == len(rows)
+    cursor = list_view(rows, {'all': True, 'paged': True, 'limit': 1, 'role': 'Manager'})['cursor']
+    with pytest.raises(ValueError, match='list cursor'):  # The role is part of the cursor's query.
+        list_view(rows, {'all': True, 'paged': True, 'limit': 1, 'cursor': cursor})
+    host = host_at(tmp_path)
+    try:
+        for row in rows:
+            host.store.put('sessions', row['native_uuid'], row)
+        completed, original = [], host.attention_fields
+        monkeypatch.setattr(host, 'attention_fields', lambda sid, row: completed.append(sid) or original(sid, row))
+        page = asyncio.run(host.dispatch({'method': 'list', 'params': {
+            'all': True, 'paged': True, 'summary': True, 'role': 'Manager'}}))
+        assert [row['execution_id'] for row in page['records']] == managers and not page['has_more']
+        assert len(completed) == len(managers)  # Workers are never completed for a Manager list.
+    finally:
+        close(host)
+
+
 def test_new_client_old_host_uses_one_list_and_returns_the_original_array():
     from claude_headless.client import list_all
     rows, calls = [record(4), record(1)], []

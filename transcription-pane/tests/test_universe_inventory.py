@@ -260,6 +260,93 @@ class Inventory(unittest.TestCase):
                                           if k not in ('paged', 'cursor', 'limit')},
                                          {'summary': True, **selection})
 
+    def test_manager_list_asks_the_host_for_managers_and_still_filters_an_older_host(self):
+        records = [record(n, days=1, role='Manager' if n % 2 else 'worker') for n in range(1, 7)]
+        for ignores_role in (False, True):
+            with self.subTest(ignores_role=ignores_role):
+                host = FakeHost(records)
+                if ignores_role:
+                    answer = host.call
+                    host.call = lambda method, **params: answer(method, **{k: v for k, v in params.items() if k != 'role'})
+                rows = self.all_rows(self.facade(host), role='Manager')
+                self.assertEqual({row['executionId'] for row in rows},
+                                 {r['execution_id'] for r in records if r['role'] == 'Manager'})
+                lists = [params for method, params in host.calls if method == 'list']
+                if not ignores_role:
+                    self.assertTrue(lists and all(params.get('role') == 'Manager' for params in lists))
+
+    def test_identical_broad_walks_share_one_host_walk_and_each_caller_owns_its_rows(self):
+        host = FakeHost([record(n, days=1, role='Manager') for n in range(1, 4)])
+        facade = self.facade(host)
+        entered, release, calls = threading.Event(), threading.Event(), []
+        def call(client, method, *, deadline=None, **params):
+            calls.append(params)
+            entered.set()
+            release.wait(5)
+            return client.call(method, **params)
+        facade._client_call = call
+        answers = []
+        def read():
+            answers.append(facade._inventory_call('list', summary=True, role='Manager'))
+        first = threading.Thread(target=read)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        joiners = [threading.Thread(target=read) for _ in range(3)]
+        for thread in joiners:
+            thread.start()
+        threading.Event().wait(0.2)  # The joiners reach the flight's wait.
+        release.set()
+        for thread in [first, *joiners]:
+            thread.join(5)
+        self.assertEqual(len(calls), 1)  # One host walk for four identical requests.
+        self.assertEqual(len(answers), 4)
+        self.assertTrue(all(answer == answers[0] for answer in answers))
+        self.assertEqual(len({id(row) for answer in answers for row in answer}), 4 * len(answers[0]))
+        self.assertEqual(facade.inventory_flights, {})  # A fast walk is never reused after it lands.
+        facade._inventory_call('list', summary=True, role='Manager')
+        self.assertEqual(len(calls), 2)
+
+    def test_a_slow_walk_answers_identical_requests_briefly_and_exact_selectors_never_share(self):
+        host = FakeHost([record(n, days=1) for n in range(1, 4)])
+        facade = self.facade(host)
+        lists = lambda: sum(method == 'list' for method, _ in host.calls)
+        # Walk 0 -> 2 s (slow: kept), a request at 3 s reuses it, one at 10 s walks again.
+        with patch('claude_live._flight_clock', side_effect=[0.0, 2.0, 3.0, 10.0, 10.1]):
+            first = facade._inventory_call('list', summary=True, window_days=14)
+            first[0]['createdAt'] = 'mutated by its caller'
+            again = facade._inventory_call('list', summary=True, window_days=14)
+            self.assertEqual(lists(), 1)
+            self.assertNotIn('createdAt', again[0])
+            facade._inventory_call('list', summary=True, window_days=14)
+            self.assertEqual(lists(), 2)
+        for _ in range(2):
+            facade._inventory_call('list', summary=True, execution_ids=[record(1)['execution_id']])
+        self.assertEqual(lists(), 4)
+
+    def test_joiners_of_a_failed_walk_get_a_reader_error_and_the_failure_is_never_reused(self):
+        facade = self.facade(FakeHost([]))
+        entered, release, outcomes = threading.Event(), threading.Event(), []
+        def call(client, method, *, deadline=None, **params):
+            entered.set()
+            release.wait(5)
+            raise OSError('host gone')
+        facade._client_call = call
+        def read():
+            try:
+                facade._inventory_call('list', summary=True, role='Manager')
+            except ReaderError as error:
+                outcomes.append((error.code, error.status))
+        threads = [threading.Thread(target=read) for _ in range(2)]
+        threads[0].start()
+        self.assertTrue(entered.wait(5))
+        threads[1].start()
+        threading.Event().wait(0.2)
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(outcomes, [(502, 'read-failure')] * 2)
+        self.assertEqual(facade.inventory_flights, {})
+
     def test_idle_fallback_exhausts_window_pages_with_fresh_deadlines(self):
         facade = self.facade(FakeHost([]))
         calls = []
