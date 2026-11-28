@@ -537,13 +537,15 @@ def test_helpers_take_urgent_requests_first_and_a_promoted_request_once(tmp_path
         time.sleep(.05)
         a, b, c = Entry('a'), Entry('b'), Entry('c')
         helpers.submit([(a, 1), (b, 1)])
-        helpers.submit([(c, 1), (b, 1)], True)  # c asked urgent, b promoted while it waited
+        # c asked urgent; b promoted while it waited, then b's next request (ticket 2) urgent too, all before
+        # b's stale normal copy of ticket 1 comes up: that copy never runs after the newer one.
+        helpers.submit([(c, 1), (b, 1), (b, 2)], True)
         gate.set()
         deadline = time.monotonic() + 5
-        while len(order) < 4 and time.monotonic() < deadline:
+        while len(order) < 5 and time.monotonic() < deadline:
             time.sleep(.01)
-        time.sleep(.05)
-        assert order == ['busy', 'c', 'b', 'a']  # urgent first; the promoted b synced once
+        time.sleep(.1)
+        assert order == ['busy', 'c', 'b', 'b', 'a']  # urgent first; each of b's tickets synced once
     finally:
         helpers.close()
     path = tmp_path / 'stdout.bin'

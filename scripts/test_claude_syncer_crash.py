@@ -178,8 +178,20 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
             harness.send(session, text, steer=steer, mid=mid)
         for session in harness.streaming:  # each stream ends with its own result
             harness.wait(lambda: (harness.receipt(session, harness.first(session)) or {}).get('completed'))
-        harness.wait(lambda: all(all(counts(run)[1].get(rid) == 1 for rid in counts(run)[2])
-                                 for _, _, run in harness.streaming))
+        def unanswered():
+            return {run.parent.name[:8]: {rid[:8]: counts(run)[1].get(rid) for rid in counts(run)[2]
+                                          if counts(run)[1].get(rid) != 1} for _, _, run in harness.streaming}
+        deadline = time.monotonic() + 90
+        while any(unanswered().values()):
+            if time.monotonic() > deadline:
+                sync = harness.call('health')['sync']
+                raise AssertionError(json.dumps({'unanswered': unanswered(), 'state': sync['state'],
+                                                 'reason': sync['reason'], 'raw': {
+                    key: value for key, value in sync['raw'].items() if not key.endswith('_ms')},
+                    'waiters': sync['waiters'], 'commit_seq': sync['commit_seq'], 'durable_seq': sync['durable_seq'],
+                    'states': {eid[:8]: harness.call('state', execution_id=eid).get('pending_native_requests')
+                               for eid, _, _ in harness.streaming}}, default=str)[:3000])
+            time.sleep(.1)
         pids = harness.pids()
         for pid in pids:
             if pid:

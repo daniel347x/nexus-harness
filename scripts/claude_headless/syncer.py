@@ -505,7 +505,9 @@ class _Helpers:
                     if self.closed:
                         return
                     entry, ticket = (self.urgent or self.queue).popleft()
-                    if entry.taken != ticket:  # a promoted request sits in both queues: the first pop takes it
+                    # A promoted request sits in both queues: only the first pop takes it, and a stale copy of an
+                    # older request never runs after a newer one (tickets only grow).
+                    if ticket > entry.taken:
                         entry.taken = ticket
                         break
                 self.running += 1
@@ -674,9 +676,11 @@ class Syncer:
 
     def _raw_sync(self, entry):
         """One channel file synced on a helper's thread: its length sampled, then its fsync; held while the Syncer is."""
-        sampled = time.monotonic()
-        size = os.fstat(entry.fd).st_size
-        os.fsync(entry.fd)
+        sampled, fd = time.monotonic(), entry.fd
+        if fd is None:
+            return                          # retired while it waited: no reader is left to wake
+        size = os.fstat(fd).st_size
+        os.fsync(fd)
         with self.lock:
             while self.hold.is_set() and not self.stopping:  # a held Syncer completes nothing (tests, the crash freeze)
                 self.lock.release()
