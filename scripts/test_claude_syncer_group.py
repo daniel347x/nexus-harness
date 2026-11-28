@@ -613,6 +613,48 @@ def test_reads_make_no_sync_and_a_barrier_syncs_what_its_session_read(tmp_path, 
     asyncio.run(scenario())
 
 
+# ------------------------------------- clarification 110(5): the read-coalescing window that a control frame skips
+
+def test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it(tmp_path, mode, monkeypatch):
+    """Clarification 110(5): a waiting reader whose file grew with no control frame in the new bytes is woken when its
+    read-coalescing window ends, so one read (and its fixed cost) takes the window's frames; new bytes that hold a
+    control frame wake it at once, so a callback is never held behind the window."""
+    mode('group')
+    monkeypatch.setattr(syncer, 'COALESCE_SECONDS', .5)  # the fixture's: long enough to tell held from not held
+    reads, real = {}, channels.Reader.read
+
+    async def counted(self, n):
+        data = await real(self, n)
+        if data:
+            reads[id(self)] = reads.get(id(self), 0) + 1
+        return data
+    monkeypatch.setattr(channels.Reader, 'read', counted)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            assert sync.coalesce == .5
+            session = await launch(host, tmp_path)
+            await send(session, 'hello')
+            reader = session.process.stdout
+            before, indexed_before = reads.get(id(reader), 0), indexed(host.store, session.sid)
+            await send(session, 'deltas 120 200')  # 0.6 s of frames, no control frame among them
+            frames, count = indexed(host.store, session.sid) - indexed_before, reads.get(id(reader), 0) - before
+            assert frames >= 120 and frames >= 8 * count, (frames, count)  # a window's frames a read, never one
+            coalescing = sync.health()['channels']['coalescing']
+            assert coalescing['windows'] > 0 and coalescing['woken_by_window'] > 0, coalescing
+            by_control = coalescing['woken_by_control']
+            started = time.monotonic()
+            await send(session, 'script 1')  # a hook and a permission request, each awaited before the turn goes on
+            elapsed = time.monotonic() - started
+            assert all(answers(session).get(f['request_id']) == 1 for f in asked(session))
+            # Held behind windows, the two requests and the turn's end would take three windows (1.5 s); answered at
+            # once, only the turn's end (a result frame, no control) waits for one.
+            assert elapsed < 1.2, elapsed
+            assert sync.health()['channels']['coalescing']['woken_by_control'] >= by_control + 2
+    asyncio.run(scenario())
+
+
 # --------------------------------------------------------------- item 94(c): the collector's commits are deferred
 
 def test_the_collectors_commits_are_deferred(tmp_path, mode, monkeypatch):

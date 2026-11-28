@@ -8,7 +8,9 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
 - **group**: the core's connection runs ``synchronous=NORMAL`` and ``wal_autocheckpoint=0``; its thread makes no sync
   but the small ones named below. A channel file is read as inline reads it, with no sync on the read path
   (clarification 105): the :class:`Syncer`'s thread is the tail (a one-shot watch on each reader that has caught up,
-  and a 50 ms sweep) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
+  and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
+  once when the new bytes hold a control frame, so one read pays its fixed cost for several frames: clarification
+  110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
   so far and the channel files a waiting barrier needs, then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
@@ -67,6 +69,9 @@ ENV_KEY = 'CLAUDE_HOST_SYNC'    # scratch hosts built with a test launch_builder
 SWEEP_SECONDS = .05             # every watched channel file at least this often (inotify finds growth at once)
 POLL_SECONDS = .005             # with no inotify: every file this often
 CYCLE_SECONDS = .001            # the Syncer thread's shortest cycle: a burst of inotify wakes is one cycle
+COALESCE_SECONDS = .05          # clarification 110(5): a waiting reader's new bytes gather this long before its wake ...
+CONTROL_FRAME = b'"control_'    # ... unless they hold a control frame (request, response, cancel): woken at once
+PEEK_BYTES = 1 << 20            # the most new bytes the tail reads to look for one; more than this wakes at once
 FIRST_SYNCS = 16                # owed channel files (adopted of unknown durability, retired unsynced) synced a cycle
 LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at least this often
 BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)
@@ -129,6 +134,20 @@ def _start_mode(host):
     if env in MODES and (getattr(host, 'launch_builder', None) is not None or getattr(host, 'auth_check', None) is not None):
         return env, stored
     return stored, stored
+
+
+def _coalesce_seconds(host):
+    """The read-coalescing window (clarification 110(5)): ``COALESCE_SECONDS``, or for a scratch host where
+    ``CLAUDE_HOST_SYNC`` is honoured, ``CLAUDE_HOST_SYNC_COALESCE_MS`` (a smoke's choice; never on the live root)."""
+    from .host import STATE_ROOT
+    text = os.environ.get(ENV_KEY + '_COALESCE_MS')
+    if text is None or os.path.realpath(host.root) == os.path.realpath(STATE_ROOT) or not (
+            getattr(host, 'launch_builder', None) is not None or getattr(host, 'auth_check', None) is not None):
+        return COALESCE_SECONDS
+    try:
+        return max(0.0, float(text) / 1000)
+    except ValueError:
+        return COALESCE_SECONDS
 
 
 def _boot_id():
@@ -461,14 +480,17 @@ class _Hist:
 class _Entry:
     """One watched channel file for the tail: the reader the loop owns, the Syncer's own duplicate of its descriptor
     and its one-shot watch. ``want``: the reader has caught up and waits for the file to change from ``seen``. What is
-    known durable is the Syncer's ``durable_files[key]``; the reader reads past it."""
-    __slots__ = ('reader', 'fd', 'wd', 'key', 'path', 'seen', 'base', 'born', 'busy', 'dead', 'want')
+    known durable is the Syncer's ``durable_files[key]``; the reader reads past it. ``due``: the file grew with no
+    control frame in it, and the reader is woken then (clarification 110(5)); ``peeked``: how far its new bytes were
+    looked at for one."""
+    __slots__ = ('reader', 'fd', 'wd', 'key', 'path', 'seen', 'base', 'born', 'busy', 'dead', 'want', 'due', 'peeked')
 
     def __init__(self, reader, fd, key):
         self.reader, self.fd, self.wd, self.key, self.path = reader, fd, None, key, reader.path
-        self.seen = reader.offset
+        self.seen = self.peeked = reader.offset
         self.base = self.born = time.monotonic()
         self.busy = self.dead = self.want = False
+        self.due = None
 
 
 class _Inotify:
@@ -551,6 +573,11 @@ class Syncer:
         self.cycles = self.log_syncs = self.raw_syncs = self.file_syncs = self.inline_count = 0
         self.checkpoints = self.checkpoint_frames = self.log_restarts = self.overflows = self.sweeps = 0
         self.wakes_by_watch = self.wakes_by_sweep = self.rederived = 0
+        # Clarification 110(5), the read-coalescing window: waiting readers the next cycle looks at again (a write the
+        # loop found as its watch was armed, or one after a peek), and how the windows ended.
+        self.recheck, self.windowed, self.next_window = [], set(), None
+        self.windows = self.woken_by_control = self.woken_by_window = self.peeked_bytes = 0
+        self.coalesce = _coalesce_seconds(host)
         self.channel_syncs = self.first_syncs = self.stop_syncs = 0  # channel files synced: for barriers, owed, at stop
         self.log_frames_written = self.core_frames = 0  # the log's frames across its restarts, as the core saw them
         self.tail_checkpoints = self.tail_skipped = self.core_sync_count = 0
@@ -626,7 +653,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._caught_up,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=Clarification 105, Reader.read's word on the loop's thread: this reader has read everything in its channel file and waits. A one-shot watch is armed so the Syncer's thread wakes it at the file's next change (the tail; the 50 ms sweep backs it up), and a write before the watch was armed is found here. No sync on the read path: a barrier acting for the session syncs the bytes before anything decided from them is acknowledged.,
+    #   comment=Clarification 105, Reader.read's word on the loop's thread: this reader has read everything in its channel file and waits. A one-shot watch is armed so the Syncer's thread wakes it at the file's next change (the tail; the 50 ms sweep backs it up), after the read-coalescing window unless the new bytes hold a control frame (clarification 110(5)); a write before the watch was armed is found here and handed to the Syncer's next cycle. No sync on the read path: a barrier acting for the session syncs the bytes before anything decided from them is acknowledged.,
     # ]
     def _caught_up(self, reader, size):
         entry = self.entries.get(id(reader))
@@ -636,6 +663,8 @@ class Syncer:
             if entry.dead:
                 return
             entry.want, entry.seen, entry.base = True, size, time.monotonic()
+            entry.due, entry.peeked = None, size
+            self.windowed.discard(entry)    # in the window set exactly while due is set
         self._arm(entry)
         try:
             changed = os.fstat(entry.fd).st_size != size  # a write before the watch was armed
@@ -643,8 +672,31 @@ class Syncer:
             return
         if changed:
             with self.lock:
-                entry.want = False
-            reader.wake.set()
+                self.recheck.append(entry)  # the next cycle applies the window
+            self._kick()
+
+    def _wake_now(self, entry, size, now):
+        """Clarification 110(5), on the Syncer's thread, for a waiting reader whose file grew: wake it now, or hold it
+        in the read-coalescing window so that its next read takes more frames (and the loop pays a read's fixed cost
+        once for them). At once when the window is off, the file is shorter than what was read (its read says why),
+        the window is over, the new bytes hold a control frame (a request, a response or a cancel, so a callback or a
+        control is never held behind the batching), or they are too many to look at."""
+        if self.coalesce <= 0 or size < entry.seen:
+            return True
+        if entry.due is not None and now >= entry.due:
+            self.woken_by_window += 1
+            return True
+        start = max(entry.seen, entry.peeked - len(CONTROL_FRAME) + 1)  # a marker split by two writes is still found
+        if size - start > PEEK_BYTES:
+            self.woken_by_control += 1
+            return True
+        if size > entry.peeked:
+            data = os.pread(entry.fd, size - start, start)
+            self.peeked_bytes += len(data)
+            if CONTROL_FRAME in data:
+                self.woken_by_control += 1
+                return True
+        return False
 
     def _woken(self, entries, seen):
         """The tail's wake, on the loop's thread: each waiting reader whose file the Syncer found changed reads on."""
@@ -894,6 +946,7 @@ class Syncer:
 
     def _retire(self, entry):
         """Its duplicate closed and its watch removed, on the loop's thread, once nothing uses it (lock held)."""
+        self.windowed.discard(entry)
         if entry.wd is not None:
             sharing = [other for other in self.by_wd.get(entry.wd, ()) if other is not entry]
             if sharing:
@@ -1025,6 +1078,8 @@ class Syncer:
                     os.close(entry.fd)
                     entry.fd = None
             self.entries, self.by_wd = {}, {}
+            self.windowed.clear()
+            self.recheck = []
         kick, self.kick_r, self.kick_w = (self.kick_r, self.kick_w), None, None
         for fd in (*kick, self.inotify.fd if self.inotify is not None else None):
             if fd is not None:
@@ -1051,6 +1106,10 @@ class Syncer:
                 'channels': {'synced_for_barriers': self.channel_syncs, 'synced_owed': self.first_syncs,
                              'synced_at_stop': self.stop_syncs, 'sync_ms': self.channel_ms.view(),
                              'wakes': {'by_watch': self.wakes_by_watch, 'by_sweep': self.wakes_by_sweep},
+                             'coalescing': {'seconds': self.coalesce, 'windows': self.windows,
+                                            'woken_by_window': self.woken_by_window,
+                                            'woken_by_control': self.woken_by_control,
+                                            'peeked_bytes': self.peeked_bytes, 'held_now': len(self.windowed)},
                              'read_past_durable': sum(gap > 0 for gap in gaps),
                              'bytes_past_durable': sum(gap for gap in gaps if gap > 0), 'owed': owed},
                 'inline_syncs': {'count': self.inline_count, 'by_site': {site: {'count': n, 'fsyncs': f}
@@ -1126,6 +1185,9 @@ class Syncer:
                 due = self.last_sweep + (SWEEP_SECONDS if self.inotify is not None else POLL_SECONDS) - now
                 if not self.waiters and self.store.commit_seq > self.durable_seq:
                     due = min(due, self.last_log + LOG_IDLE_SECONDS - now)
+                window = self.next_window     # the first read-coalescing window to end (clarification 110(5))
+                if window is not None:
+                    due = min(due, window - now)
                 watched = [self.kick_r] + ([self.inotify.fd] if self.inotify is not None else [])
                 if due > 0:
                     select.select(watched, [], [], due)
@@ -1153,7 +1215,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken; owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced (clarification 105), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced (clarification 105), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
     # ]
     def _cycle(self):
         self.in_cycle = True
@@ -1174,38 +1236,57 @@ class Syncer:
                     entry.wd = None
                     fired.append(entry)
             if sweep:                       # every waiting reader's file
-                due = [entry for entry in self.entries.values() if entry.want and not entry.dead]
-            else:
-                due = list({id(entry): entry for entry in fired if entry.want and not entry.dead}.values())
+                candidates = [entry for entry in self.entries.values() if entry.want and not entry.dead]
+            else:                           # spent watches, writes found as a watch was armed, windows that ended
+                candidates = fired + self.recheck + [entry for entry in self.windowed if entry.due <= now]
+            self.recheck = []
+            due = list({id(entry): entry for entry in candidates if entry.want and not entry.dead}.values())
             for entry in due:
                 entry.busy = True
             owed, self.owed = self.owed[:FIRST_SYNCS], self.owed[FIRST_SYNCS:]
         if sweep:
             self.last_sweep, self.sweeps = now, self.sweeps + 1
-        woken, rearm = [], []
+        woken, held, rearm = [], [], []
         try:
             for entry in due:
-                if os.fstat(entry.fd).st_size != entry.seen:
+                size = os.fstat(entry.fd).st_size
+                if size == entry.seen:
+                    if entry.wd is None:
+                        rearm.append(entry)  # a spent watch whose write changed nothing it waits for
+                elif self._wake_now(entry, size, now):
                     woken.append(entry)     # grown (or shorter than its checkpoint: its read says so)
-                elif entry.wd is None:
-                    rearm.append(entry)     # a spent watch whose write changed nothing it waits for
+                else:
+                    held.append((entry, size))  # in its window: woken when it ends, or at a control frame
+                    if entry.wd is None:
+                        rearm.append(entry)
         finally:
             with self.lock:
                 for entry in due:
                     entry.busy = False
                 for entry in woken:
-                    entry.want = False
+                    entry.want, entry.due = False, None
+                    self.windowed.discard(entry)
+                for entry, size in held:
+                    entry.peeked = max(entry.peeked, size)
+                    if entry.due is None:
+                        entry.due = now + self.coalesce
+                        self.windowed.add(entry)
+                        self.windows += 1
         for entry in rearm:
             self._arm(entry)
             try:
-                changed = entry.fd is not None and os.fstat(entry.fd).st_size != entry.seen
+                size = os.fstat(entry.fd).st_size if entry.fd is not None else None
             except OSError:
                 continue
-            if changed:
+            if size is not None and size != (entry.peeked if entry.due is not None else entry.seen):
                 with self.lock:
                     if entry.want:
-                        entry.want = False
-                        woken.append(entry)
+                        self.recheck.append(entry)  # written as its watch was armed: the next cycle looks at it
+        with self.lock:
+            self.next_window = min((entry.due for entry in self.windowed), default=None)
+            again = bool(self.recheck)
+        if again:
+            self._kick()
         if woken:
             if sweep:
                 self.wakes_by_sweep += len(woken)
