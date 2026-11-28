@@ -576,7 +576,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit marks alone determine unread positions and controls follow the represented reply. Exact repeats regroup nothing. An ascending patch seam reads only its previous-group-to-next-boundary regions; persistent row summaries reuse the rest, with indexed run-close, task-wake and shared-entry refreshes. Cleanup reaches removed carriers and retained entries at newly present positions through the ledger's epoch and position index. Join transitions, live joins, new outlines, changed task or History modes and unusable seams regroup fully. Every nonrepeat advances version; repeats advance it only when the listed read state or live round changes.,
+    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit marks alone determine unread positions and controls follow the represented reply. Exact repeats regroup nothing, and neither does a usable seam with no stretch (a rebuilt membership that changed nothing): it reuses the memo, and version moves by one. An ascending patch seam reads only its previous-group-to-next-boundary regions; persistent row summaries reuse the rest, with indexed run-close, task-wake and shared-entry refreshes. Cleanup reaches removed carriers and retained entries at newly present positions through the ledger's epoch and position index. Join transitions, live joins, new outlines, changed task or History modes and unusable seams regroup fully. Every nonrepeat advances version; repeats advance it only when the listed read state or live round changes.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -598,9 +598,18 @@
         input.end === end && input.history === history && input.outline === outline &&
         input.tasks === ids && input.length === items.length &&
         input.elements.every((element, i) => element === items[i]);
+      // A rebuilt membership that changed nothing (a usable seam with no stretch over the memo call's own membership,
+      // at the same epoch, end, History mode, outline object and task facts, joining as the memo call did) reuses the
+      // memo as a repeat does: it reads no item and records the new array; version moves by one below.
+      const unchanged = !repeat && !!input && !!ledger.memo && !!seam && seam.previous === input.membership &&
+        seam.stretches.length === 0 && items.length === input.length && input.epoch === epoch && input.end === end &&
+        input.history === history && input.outline === outline && input.tasks === ids &&
+        (!!outline && (history || outline !== ledger.outline) && outline.epoch === epoch && outline.end >= ledger.memo.lo) ===
+          ledger.memo.joined && !(ledger.memo.joined && !history);
       let list, lo, hi;
-      if (repeat) ({list, lo, hi} = ledger.memo);
-      else {
+      if (repeat || unchanged) ({list, lo, hi} = ledger.memo);
+      if (unchanged) ledger.input = {...input, items, membership, elements: items.slice(), length: items.length};
+      else if (!repeat) {
         const prior = ledger.memo;
         let incremental = !!input && !!prior && !!seam?.bounds?.ascending && seam.previous === input.membership &&
           seam.stretches.length > 0 && input.epoch === epoch && input.history === history && input.outline === outline &&
