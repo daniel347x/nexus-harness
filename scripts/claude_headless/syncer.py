@@ -535,15 +535,18 @@ class _Split:
     def __init__(self):
         self.parts = {name: _Hist() for name in self.PARTS}
         self.idle_wake = _Hist()
+        self.ready = _Hist(COUNT_BUCKETS)   # callbacks queued on the loop when the release ran (its crossing's cause)
         self.rounds_missed = [0, 0, 0, 0]   # 0, 1, 2, 3 or more cycles began before the covering one
         self.released = self.inline = 0
         self.slow, self.slow_sums, self.slowest = 0, dict.fromkeys(self.PARTS, 0.0), []
 
-    def add(self, registered, context, info, released, ring):
+    def add(self, registered, context, info, released, ring, queued=None):
         self.released += 1
         if info is None or context is None:
             self.inline += 1
             return
+        if queued is not None:
+            self.ready.add(queued)
         cycle, woke, start, log_start, log_end, sched, calls = info
         missed = cycle - context[0]
         self.rounds_missed[min(missed, 3)] += 1
@@ -574,7 +577,7 @@ class _Split:
         return {'released': self.released, 'released_inline': self.inline,
                 'rounds_missed': dict(zip(('0', '1', '2', '3+'), self.rounds_missed)),
                 'parts_ms': {name: hist.view() for name, hist in self.parts.items()},
-                'idle_wake_ms': self.idle_wake.view(),
+                'idle_wake_ms': self.idle_wake.view(), 'ready_at_release': self.ready.view(),
                 'slow': {'over_ms': SPLIT_SLOW_MS, 'count': self.slow,
                          'sums_ms': {name: round(value, 1) for name, value in self.slow_sums.items()},
                          'slowest': [record for _, record in self.slowest]}}
@@ -711,6 +714,7 @@ class Syncer:
         self.calls = [0, 0.0, 0.0, 0, 0.0]  # this cycle's: cheap calls, their ms, the longest; fsyncs, their ms
         self.round_parts = [0, 0.0, 0.0, 0.0]  # log rounds; ms opening the host files, their wave, the log's sync
         self.wave_width, self.pool = _Hist(COUNT_BUCKETS), None
+        self.wake_burst = _Hist(COUNT_BUCKETS)  # readers woken by one cycle (the reads the loop is handed at once)
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -804,22 +808,24 @@ class Syncer:
         once for them). At once when the window is off, the file is shorter than what was read (its read says why),
         the window is over, the new bytes hold a control frame (a request, a response or a cancel, so a callback or a
         control is never held behind the batching) or a turn's result (so the pending inputs it settles, which a
-        caller's next Send waits on, are never held either), or they are too many to look at."""
+        caller's next Send waits on, are never held either), or they are too many to look at. Answers ``'now'``, or
+        ``'window'`` for a wake whose window simply ended (clarification 123(1): the cycle queues those after its
+        barrier wake), or False to hold it."""
         if self.coalesce <= 0 or size < entry.seen:
-            return True
+            return 'now'
         if entry.due is not None and now >= entry.due:
             self.woken_by_window += 1
-            return True
+            return 'window'
         start = max(entry.seen, entry.peeked - len(CONTROL_FRAME) + 1)  # a marker split by two writes is still found
         if size - start > PEEK_BYTES:
             self.woken_by_control += 1
-            return True
+            return 'now'
         if size > entry.peeked:
             data = os.pread(entry.fd, size - start, start)
             self.peeked_bytes += len(data)
             if CONTROL_FRAME in data or TURN_END in data:
                 self.woken_by_control += 1
-                return True
+                return 'now'
         return False
 
     def _woken(self, entries, seen):
@@ -1090,6 +1096,7 @@ class Syncer:
         skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain.
         ``info``, the releasing cycle's times (a log round's wake), splits each waiter's time (clarification 123(1))."""
         now, keep = time.monotonic(), []
+        queued = len(getattr(self.loop, '_ready', ())) if info is not None else None  # the split's: the loop's queue
         for waiter in self.waiters:
             seq, future, started, needs, write = waiter[:5]
             if future.done():
@@ -1106,7 +1113,7 @@ class Syncer:
                 future.set_result(outcome)
                 self.barrier_ms.add((now - started) * 1000)
                 context = waiter[5] if len(waiter) > 5 else None
-                self.split[context[2] if context else 'other'].add(started, context, info, now, self.ring)
+                self.split[context[2] if context else 'other'].add(started, context, info, now, self.ring, queued)
             else:
                 keep.append(waiter)
         self.waiters = keep
@@ -1361,6 +1368,7 @@ class Syncer:
                 'log_round_parts_ms': dict(zip(('rounds', 'opening', 'wave', 'log'),
                                                [self.round_parts[0], *(round(ms, 1) for ms in self.round_parts[1:])])),
                 'wave': {'width': self.wave_width.view(), 'pool': WAVE_WIDTH if self.pool is not None else 0},
+                'wake_burst': self.wake_burst.view(),
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1455,7 +1463,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced as one parallel wave of at most 16 (clarifications 105 and 123(1)), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced as one parallel wave of at most 16 (clarifications 105 and 123(1)), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
     # ]
     def _cycle(self, woke=None):
         self.in_cycle = True
@@ -1499,7 +1507,7 @@ class Syncer:
             owed, self.owed = self.owed[:FIRST_SYNCS], self.owed[FIRST_SYNCS:]
         if sweep:
             self.last_sweep, self.sweeps = now, self.sweeps + 1
-        woken, held, rearm = [], [], []
+        woken, held, rearm, later = [], [], [], []
         try:
             for entry in due:
                 began = time.monotonic()
@@ -1508,8 +1516,10 @@ class Syncer:
                 if size == entry.seen:
                     if entry.wd is None:
                         rearm.append(entry)  # a spent watch whose write changed nothing it waits for
-                elif self._wake_now(entry, size, now):
-                    woken.append(entry)     # grown (or shorter than its checkpoint: its read says so)
+                elif (why := self._wake_now(entry, size, now)):
+                    # grown (or shorter than its checkpoint: its read says so); a window that simply ended is woken
+                    # after this cycle's barrier wake (clarification 123(1)), a control frame or a turn's end at once
+                    (later if why == 'window' else woken).append(entry)
                 else:
                     held.append((entry, size))  # in its window: woken when it ends, or at a control frame
                     if entry.wd is None:
@@ -1518,7 +1528,7 @@ class Syncer:
             with self.lock:
                 for entry in due:
                     entry.busy = False
-                for entry in woken:
+                for entry in (*woken, *later):
                     entry.want, entry.due = False, None
                     self.windowed.discard(entry)
                 for entry, size in held:
@@ -1542,11 +1552,13 @@ class Syncer:
             again = bool(self.recheck)
         if again:
             self._kick()
-        if woken:
+        if woken or later:
             if sweep:
-                self.wakes_by_sweep += len(woken)
+                self.wakes_by_sweep += len(woken) + len(later)
             else:
-                self.wakes_by_watch += len(woken)
+                self.wakes_by_watch += len(woken) + len(later)
+            self.wake_burst.add(len(woken) + len(later))
+        if woken:
             self.loop.call_soon_threadsafe(self._woken, woken, now)
         if owed:
             self.first_syncs += self._sync_paths(owed)
@@ -1570,6 +1582,8 @@ class Syncer:
         if synced and self.waiters:
             info = (cycle, woke, now, *log_times, time.monotonic(), self.calls)  # the split's (clarification 123(1))
             self.loop.call_soon_threadsafe(self._wake, self.durable_seq, info)
+        if later:   # behind the barrier wake: the release (its writes, a Send's resume) runs before this cycle's reads
+            self.loop.call_soon_threadsafe(self._woken, later, now)
 
     def _wave(self, fds, paths):
         """Clarification 123(1): a log round's file syncs, the host files' (open descriptors) and the channel files'
