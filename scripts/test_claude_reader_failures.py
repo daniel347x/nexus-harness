@@ -122,7 +122,8 @@ def test_b10_the_reader_killed_frozen_flooded_and_slow_leaves_the_core_answering
         try:
             time.sleep(2)
             numbers['wal_before'] = wal_state(root)
-            numbers['baseline'] = {'health': _probe(sock, 5).result(), 'loop_lag_ms': loop_lag(sock)}
+            numbers['baseline'] = {'health': _probe(sock, 5).result(), 'loop_lag_ms': loop_lag(sock),
+                                   'slow_steps': health(sock).get('slow_steps')}
             probe = _probe(sock, 4)
             numbers['stopped'] = case_stopped(sock)
             numbers['stopped']['health'] = probe.result()
@@ -137,7 +138,8 @@ def test_b10_the_reader_killed_frozen_flooded_and_slow_leaves_the_core_answering
             probe = _probe(sock, 5)
             slow = case_slow_and_abandoned(sock, {'method': 'replay', 'params': {'limit': 500}}, slow=16,
                                            abandoned=64)
-            numbers['slow_and_abandoned'] = {'health': probe.result(), 'loop_lag_ms': loop_lag(sock)}
+            numbers['slow_and_abandoned'] = {'health': probe.result(), 'loop_lag_ms': loop_lag(sock),
+                                             'slow_steps': health(sock).get('slow_steps')}  # the flood's included
         finally:
             storm.stop()
             writer.stop()
