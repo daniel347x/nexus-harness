@@ -99,10 +99,12 @@ def test_the_rows_readiness_hook_and_its_default(tmp_path):
     db.execute("INSERT INTO rows VALUES ('a', 'main', 5, 9)")
     params = {'execution_id': 'cc-a', 'since_changed': 3}
     assert catalog.hold_ready(db, 'rows_changed', params, 3)       # today's read
-    asked = []
-    catalog.set_rows_ready(lambda db_, params_, since: asked.append((params_, since)) or False)
+    asked, stand_in = [], object()
+    catalog.set_rows_ready(lambda store, params_, since: asked.append((store, params_, since)) or False)
     try:
-        assert not catalog.hold_ready(db, 'rows_changed', params, 3) and asked == [(params, 3)]
+        assert catalog.hold_ready(db, 'rows_changed', params, 3)      # no store given: today's read
+        assert not catalog.hold_ready(db, 'rows_changed', params, 3, store=stand_in)
+        assert asked == [(stand_in, params, 3)]                      # item 72b: the worker's store stand-in
     finally:
         catalog.set_rows_ready(None)
     assert catalog.hold_ready(db, 'rows_changed', params, 3)

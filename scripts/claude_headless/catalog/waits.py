@@ -19,7 +19,8 @@ _rows_ready = None  # item 69, 2: R1's rows-readiness function, else today's rea
 
 
 def set_rows_ready(function):
-    """Item 69, 2: R1 installs ``projector.ready(db, params, since)`` as the readiness of a held ``rows_changed``
+    """Item 69, 2 and 72b: R1 installs ``projector.ready(store, params, since)`` (the Reader worker's Store stand-in)
+    as the readiness of a held ``rows_changed``
     (None restores today's read). Install it when its module is imported: every host module is imported before the
     fork parent is forked, so the fork parent and every Reader inherit it."""
     global _rows_ready
@@ -82,8 +83,9 @@ def hold_terms(method, params):
 #   kind=ast,
 #   comment=From one read-only connection, whether a held request now has something to answer: the session's card version past V; for changes the same indexed question asked with limit 1; for rows_changed R1's installed readiness (set_rows_ready) or else a row past (since_changed, after_seq) in its scope.,
 # ]
-def hold_ready(db, method, params, since):
-    """Whether the held request ``method(params)`` would now answer something past ``since``."""
+def hold_ready(db, method, params, since, *, store=None):
+    """Whether the held request ``method(params)`` would now answer something past ``since``. ``store`` is the Reader
+    worker's read-only Store stand-in (its ``db`` and ``root``): R1's rows readiness reads through it (item 72b)."""
     if method == 'session':
         row = db.execute('SELECT version FROM cards WHERE sid=?', (_sid(params.get('id')),)).fetchone()
         return row is not None and row[0] > since
@@ -91,8 +93,8 @@ def hold_ready(db, method, params, since):
         from . import changes
         return bool(changes(db, **{**params, 'limit': 1})['rows'])
     if method == 'rows_changed':
-        if _rows_ready is not None:
-            return bool(_rows_ready(db, params, since))  # R1's projector.ready (item 69, 2)
+        if _rows_ready is not None and store is not None:
+            return bool(_rows_ready(store, params, since))  # R1's projector.ready(store, params, since): item 72b
         return db.execute('SELECT 1 FROM rows WHERE sid=? AND scope=? AND (changed,seq)>(?,?) LIMIT 1',
                           (_sid(params.get('execution_id')), params.get('scope', 'main'), int(since),
                            int(params.get('after_seq', -1)))).fetchone() is not None

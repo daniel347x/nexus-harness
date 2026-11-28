@@ -898,7 +898,7 @@ def _since(reads, packet, conn):
     if since is None:
         return 'reply', reply_bytes(reads.answer(ordinary))
     try:
-        found = reads.snapshot(lambda: ready(reads.db, method, json.loads(json.dumps(params)), since))
+        found = reads.snapshot(lambda: ready(reads.db, method, json.loads(json.dumps(params)), since, store=reads.store))
     except Exception as error:
         return 'reply', reply_bytes(envelope(error))
     if found:
@@ -957,7 +957,7 @@ class _Wake:
                     same = (method, json.dumps(params, sort_keys=True), since)  # one look per distinct question
                     if same not in asked:
                         try:
-                            asked[same] = waits[1](reads.db, method, json.loads(same[1]), since)
+                            asked[same] = waits[1](reads.db, method, json.loads(same[1]), since, store=reads.store)
                         except Exception:
                             asked[same] = True  # its own run answers its own error
                     if asked[same]:
