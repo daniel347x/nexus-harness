@@ -75,7 +75,26 @@ rig), today's host: `crash` · 318 acknowledged Sends, none without a receipt or
 callback answer delivered twice, 22 callbacks answered after the kill, none left unanswered, frames indexed equal
 frames written (2,829). `powercut` · every stand-in killed too; nothing cut back (no Syncer: today's files are its
 durable state); `quick_check` ok; 310 acknowledged Sends, none lost; one callback unanswered (its stand-in was
-killed, as a power cut kills the CLI). The full-scale runs (150 streaming) wait for a quiet rig.
+killed, as a power cut kills the CLI).
+
+**Full scale, today's host** (leg 4: commit `97da379e`, tree `991ab1f0`: K0, F, A, B; Reader off, rows and sync
+inline; 150 streaming started together, 10 idle taking Sends from four threads, the kill 20 s in, 60 s streams; the
+machine to these runs alone, load average 17–20 of 192 cores):
+
+| | `crash` (09:54 EST) | `powercut` (09:56 EST) |
+|---|---|---|
+| Sends acknowledged before the kill | 16 (the saturated core takes seconds a Send; 23 refused) | 16 (25 refused) |
+| acknowledged without a receipt | **0** | **0** |
+| acknowledged, never delivered | 0 | 4: their stand-ins were killed before reading them (the power cut kills the CLI); their receipts are durable |
+| message UUIDs / callback answers delivered twice | **0 / 0** | **0 / 0** |
+| callbacks answered after the kill · left unanswered | 1,830 · 0 | 0 · 62 (their stand-ins died) |
+| frames | 139,117 written = 139,117 indexed | — |
+| restart | accepting 12.2 s after its start, 160 adopted | 6.5 s, all 160 ended |
+| store | — | `quick_check` ok; nothing cut back (no Syncer: today's files are its durable state) |
+
+So today's host loses nothing acknowledged across a `kill -9` or an imitated power cut, and doubles nothing; the
+Send side of the check is thin at full scale (16 Sends), because the write path saturates the thread (W1). From
+leg 4 on, the verdict also names the receipt state of each acknowledged Send its stand-in never read.
 
 **On R1's branch, the same runs are one command each** (from a checkout holding this rig, after `git fetch
 origin`; `CLAUDE_RIG_ROWS=inline` for the back-to-back comparison, `CLAUDE_RIG_READER=on` if its Projector needs it):
@@ -98,6 +117,14 @@ are metered, so inflated). Journal tables grow with the records in the live stor
 | `ConductorNotices.tick` (5 s) | 180 / 3 | 16,230 / 3 | **filters every observer row** |
 | `Host.channel_storage_tick` (1 s) | 0 / 1 | 0 / 1 | flat |
 | start: `Host(...)` on the store | 16,116 events, 39 ms | 1,603,561 events, 4,012 ms | **grows ×99** |
+
+**Leg 4: the fixture grows line E's four tables too** ([ap:BQKQDF] item 87), counted read-only on the live store at
+09:25 EST (5,478 records) and scaled to the same 5,459: `observations` 11,356 (live: 55% raced_completion, 39% armed,
+6% stopped; armed kept terminal here, so no pass acts on one), `controls` 10,481 (all success: initialize,
+mcp_status, get_settings, get_context_usage and end_session in the live mix), `receipts` 3,852 (completed) and
+`watch_notices` 123 (sent, superseded). At 1,000 and 100,000 records the verdicts above are unchanged: the same six
+passes grow, start grows, the channel storage tick is flat (`cost-leg4.log`: commit `acc9c4da`, tree `755e7a87`;
+machine shared with R1's W1 fault rig and this line's b10 smoke).
 
 ## Reads · the clock-free cost test (`scripts/test_claude_cost_reads.py`, in-process, no socket)
 
@@ -123,6 +150,29 @@ metered, so inflated):
 | large selection, 50,010 of 500,000 (14-day window) | 0 / 9,002,378 / 4.4 s for 100 rows | page 2: 0 / 8,991,262 / 9.5 s | page_a·100+b = 90,000 a later page | **fails: every page sorts and filters every record again** |
 
 Every list read costs what is kept (Python work ×20 from 5,000 to 100,000, ×100 to 500,000), never what it returns.
+
+**After line A: v1 through the host's dispatch, now from the Catalog** (leg 4, [ap:BQKQDF] item 79(1): the stand-in
+core carries the Catalog and every fixture store its cards). Commit `97da379e`, tree `991ab1f0`, 09:38–09:41 EST,
+machine shared with R1's W1 fault rig; steps / events / wall (least of 3):
+
+| Read | 5,000 | 100,000 | 500,000 |
+|---|---|---|---|
+| `state` by id (1 row) | 100 / 17 / 0.13 ms | 100 / 17 / 0.13 ms | 100 / 17 / 0.13 ms |
+| `list` one id, first page (1 row) | 110 / 34 / 0.17 ms | 110 / 34 / 0.16 ms | 110 / 34 / 0.16 ms |
+| `list live`, first page (100 summary rows) | 4,400 / 3,251 / 2.6 ms | 4,400 / 3,251 / 2.6 ms | 4,400 / 3,251 / 2.9 ms |
+| `list role=Manager all`, first page (64 rows) | 2,390 / 2,047 / 1.8 ms | 2,390 / 2,047 / 1.7 ms | 2,390 / 2,047 / 1.9 ms |
+| `program_activity` last hour (programs + members counted) | 2,200 rows: 10,260 / 609 / 1.2 ms | 41,205 rows: 127,400 / 629 / 2.6 ms | 218,218 rows: 658,780 / 682 / 10.6 ms |
+| §8 sparse window, 10 of 500,000 | | | one page: 650 / 345 / 0.45 ms |
+| §8 large selection, 50,010 of 500,000 | | | first page 805,810 / 3,472; each later page 4,440 / 3,356 / 3.4 ms; 501 pages, every row once |
+
+All pass, flat where the answer is (`cost-reads-leg4.log`, `.xml`). `program_activity` costs what it returns (about
+3 steps a row; each program's member count grows with history). The 14-day window's first page is no longer a flat
+case: its selection here is n·14/365 (about 400, 4,000 and 19,400) and its first page costs about 16 steps a
+selected id (10,810 / 69,710 / 317,020), §8's walk shape, judged as such above. **A walk's first-page wall is
+understated here:** the least of three repeats reuses the plan the metered run cached (the stand-in's clock is
+frozen, so the query is the same), so the uncached first page's wall is line A's figure, 70–131 ms at 50,000 rows
+([ap:BQKQDF] item 79(3)); its steps above are the uncached run's. The unindexed key is still not refused (v1 keeps
+its leniency, §8): a strict known failure.
 
 ## The full rig · 100,000 records, 500 live, 200 callers (rig `full`, 2026-11-28 07:16 EST)
 
@@ -156,6 +206,59 @@ all-time summary walk unfinished after 60 s (93 pages). Command: `CLAUDE_RIG=ful
 scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 15 minutes); evidence `full.json`,
 `full.md`.
 
+## B10 · the Reader stopped, frozen, flooded and fed slow callers under the whole load (rig `b10`, leg 4)
+
+Today's branch host with the Reader on (commit `fe9b5b8d`, tree `4aec98d2`: K0, F, A, B; the scratch start override
+`--reader on`; rows and sync inline), 2026-11-28 09:58 EST, the machine to this run alone (load average 17.0, max
+27.2; 4% of 192 cores busy). 100,000 records cloned from the live shape (cold start 33.2 s; the Catalog's first
+build 52.0 s, awaited before anything is measured); 500 stand-ins in the live role mix; 150 streaming for 435 s
+(started together), the 200 callers of `callers.MIX` (today's v1 calls, through the Reader) and one Send a second
+from a probe process. Line B's four cases run in turn, every one under streaming (`streams: all`); then the callers
+alone (`readers_only`: every stream ended, the core 13% busy). p99 ms; B1 at the stand-ins, B2/B3/B4 at the probe,
+B3–B5 at the callers, B6 the host's own slow steps:
+
+| phase | s | B1 hook | B2 Send (host) | B6 longest | busy | B3 session · state | B4 cards · walk | B5 page | callers failed | Reader: handed / refused / busy | CPU core / Reader |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| baseline | 61 | 3,374 | 8,570 (≤ 20) | 152 | 99.9% | 9,472 · 9,892 | 10,951 · 32,775 | 11,411 | 348 of 1,710 | 1,284 / 0 / 0 | 0.61 / 1.78 |
+| stopped (back after 11.1 s) | 50 | 2,966 | 5,935 (≤ 20) | 185 | 99.9% | 8,711 · 8,701 | 8,717 · — | 11,375 | 880 of 1,468 | 675 / 160 / 0 | 0.61 / — |
+| frozen 60 s | 74 | 3,743 | 9,664 (≤ 20) | 183 | 99.9% | none answered | none answered | none | 1,942 of 2,296 | 358 / 695 / 48 | 0.58 / 0.48 |
+| recovered | 26 | 3,758 | 7,494 (≤ 20) | 253 | 99.9% | none | none | none | 626 of 753 | 406 / 0 / 130 | 0.73 / 2.51 |
+| flooded (600 at once) | 51 | 3,680 | **17,511** (≤ 50) | 172 | 99.9% | none | none | none | 1,794 of 1,977 | 1,192 / 44 / 791 | 0.64 / 2.23 |
+| slow and abandoned (16, 64) | 41 | 3,498 | 8,650 (≤ 20) | 68 | 99.9% | none | none | none | 1,062 of 1,259 | 732 / 0 / 301 | 0.65 / 2.20 |
+| readers only | 61 | (stragglers) | **97** (≤ 100) | 156 | 12.6% | none answered | none answered | none | **3,094 of 3,485** | 1,640 / 0 / 1,267 | 0.09 / 1.78 |
+
+- **B1, B2 and B6 fail in every phase, the baseline included:** W1's write path saturates the core (busy 99.9%), as
+  without the Reader (W1, above). Every step over 100 ms is the core's own: `NativeSession.stdout` read batches (up
+  to 253 ms, after the freeze) and `Supervisor.run`'s clock pass (121–172 ms, B8). R1 and R2 address the write path;
+  B10's own bars can be judged only after them.
+- **The Reader's failures leave the core where its baseline is, but for one:** stopped and frozen leave B1, B2 and
+  B6 at the baseline's level (the restart took 11.1 s, because its backoff timer and the fork round trip wait in the
+  saturated loop). **The flood doubles B2** (17.5 s against 8.6 s): the front door accepts and reads each of the 600
+  connections on the core's thread before it hands one off or refuses it, so Sends queue behind them, and 760
+  connects found the listen backlog full (`HostNotSent`).
+- **The Reader at the real mix, with the core idle** (`readers_only`), is item 73's finding measured: 89% of the
+  callers' calls failed (2,460 `ReaderUnavailable`, 1,267 of them its own busy refusals; 626 past their 12 s page
+  deadline), every one of the probe's `session` and `live` questions was refused or timed out, and the Reader ran
+  at 1.78 cores. Under the storm its verbs answered at about 9–11 s p99. Quiet, one call at a time, the same verbs
+  are fast (below), so this is capacity, not cost: small questions are refused behind the mix's heavy pages. **This
+  mix is today's v1 calls**, before line C's conversions to questions; the post-C mix is the next measurement.
+- **The write-ahead log grows while the read storm lasts** (it can never restart): 6.75 MB at the start, 2.8 GB at
+  the end of the freeze (25,405 of 685,602 frames checkpointed: the frozen Reader's snapshot pins it), **7.6 GB** at
+  the end. Item 33's check: 20 s after the run 555 frames were still held while the Reader still ran 11 requests; at
+  30 s every frame was checkpointed and the log still (**passes**). The file keeps its 7.6 GB (shrinking it is line
+  E's store setting, item 33). Run 1 (09:42, the same host but `97da379e`, streams too short for the last two cases)
+  grew it to 3.4 GB and missed by 116 frames at 30 s, with 9 Reader requests still running.
+- Throughput holds: 1,000,788 frames written, all indexed, caught up 0.34 s after. The core's memory 6,898 MB at
+  most (B9, unchanged).
+
+Quiet, the Reader on, each read alone with 500 stand-ins idle (run 1, 09:42 EST; p50 / p99 ms): `state` 0.8 / 1.3,
+`session` 1.3 / 4.1, `live` as cards (500) 10.6 / 12.0, `health` 2.2 / 5.1, `program_activity` 15.9 / 17.0, a
+`list` page 27 / 60 (max 978), the live walk (5 summary pages) 72 / 77, the Managers 119 / 124, the 7-day window
+1.7 s, the 14-day full-record walk 3.2 s, the all-time summary walk 31.4 s (1,000 pages). So quiet B3 and B4 hold,
+and B5's page p99 is 60 ms. Evidence: `oc-scratch/opencode-companion/host-architecture-f/b10-run2/` and `b10/`
+(`b10.json`, `b10.md`). Command: `CLAUDE_RIG=b10 CLAUDE_RIG_OUT=/abs/out bash scripts/run_tests.sh
+scripts/claude_rig/test_rig.py` (background, about 13 minutes).
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |
@@ -169,5 +272,5 @@ scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 15 minut
 | B7 | start to accepting ≤ 10 s with 500 live, independent of history | 39.5 s (warm restart, 500 live, 100,000 records); 0.6 s at 1,000; start work ×99 | rig full; pass meter |
 | B8 | clock pass flat at 1,000 vs 100,000 | six of seven passes grow ×90–×100 | pass meter |
 | B9 | memory < 250 MB, flat | 6,870 MB at 100,000 records (102 MB at 1,000) | rig full |
-| B10 | Reader stopped/frozen | n/a until line B | — |
+| B10 | Reader stopped, frozen 60 s, flooded, slow callers: B1, B2, B6 hold; the log back to its size | B1/B2/B6 fail at the baseline already (W1); stopped and frozen leave them there, the flood doubles B2 (17.5 s); log 7.6 GB, all checkpointed and still 30 s after; at the real mix with the core idle the Reader refuses or times out 89% of calls | rig b10 |
 | W1 | B1, B2, B6 hold at 150 streaming | **fails** (above) | rig W1 |
