@@ -1454,6 +1454,30 @@ async def run(args: argparse.Namespace) -> int:
 #   kind=ast,
 #   comment=One inventory and selector pass. Named programs add kind from the already read root or local evidence and Eastern activity from sessions and History, beside the existing reports and telemetry. Lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
 # ]
+# @beacon[
+#   id=oc-view@classic_claude_selection,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=The Claude sessions the classic view shows, asked not read off every record (contract rev 1 §4): named programs' sessions at any age, their registry sessions and each --sid (exact id, or a cc- prefix's candidates), with every helper beneath them (families, by parent). --title and --recent search every session (Conductor ruling 47: no question answers a substring or the newest entries), so they keep the whole inventory.,
+# ]
+def classic_claude_selection(args, program_infos) -> dict:
+    """oc_claude_view.inventory's selectors for run_selected: {} (the whole inventory) under --title or --recent;
+    otherwise the named programs, the registry rows' and the exact --sid sessions by id, a cc- prefix's candidates, and
+    `families` seeded with every --sid, so each roster finds its helpers by parent."""
+    from oc_claude_view import claude_handle
+    if getattr(args, "title", None) or getattr(args, "recent", None):
+        return {}
+    ids = [row_session_id(r) for info in program_infos for r in info.get("registry") or [] if isinstance(r, dict)]
+    prefixes, seeds = [], []
+    for handle in getattr(args, "sid", None) or []:
+        exact, prefix = claude_handle(handle)
+        ids += [exact] if exact else []
+        prefixes += [prefix] if prefix else []
+        seeds.append(exact or str(handle or "").strip())
+    return {"programs": list(getattr(args, "program", None) or []), "ids": [i for i in ids if i],
+            "prefixes": prefixes, "families": seeds or True}
+
+
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
 
@@ -1498,7 +1522,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         return 2
     status_ok, status = oc_status()
     from oc_claude_view import inventory as claude_inventory
-    claude = claude_inventory()
+    claude = claude_inventory(**classic_claude_selection(args, program_infos))
     sessions = sessions + claude["sessions"]
     status = {**status, **claude["status"]}
 

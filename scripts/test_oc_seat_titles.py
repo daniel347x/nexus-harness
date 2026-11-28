@@ -270,7 +270,7 @@ def test_boom_worker_roster_keeps_the_task_phrase_readable_on_both_backends(monk
     monkeypatch.setattr(oc_view, "oc_sessions", lambda: records if backend == "opencode" else [])
     monkeypatch.setattr(oc_view, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_view, "history", lambda sid: [])
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {
         "ok": True, "sessions": records if backend == "claude" else [], "status": {}, "note": "offline host"})
     args = SimpleNamespace(program=[], title=[], sid=[parent], recent=0, bytes=5000, full=False, detail=False,
                            conductors=3, finished=5, lines=10, lines_explicit=False, tab="BOOM", modal="navigator",

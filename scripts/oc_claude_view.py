@@ -147,7 +147,8 @@ def asked_rows(call, by, values, *, fields="summary") -> list[dict]:
             "parent": lambda row, value: row.get("parent") == value,
             "role": lambda row, value: row.get("role") == value,
             "launched_by": lambda row, value: ((row.get("labels") if isinstance(row.get("labels"), dict) else {})
-                                               .get("launched_by") == value)}.get(by)
+                                               .get("launched_by") == value),
+            "prefix": lambda row, value: str(row.get("native_uuid") or "").replace("-", "").startswith(value)}.get(by)
     found: dict[str, dict] = {}
     batches = ([values[i:i + 500] for i in range(0, len(values), 500)] if by == "ids" else values)
     for value in batches:
@@ -200,11 +201,27 @@ def fault_rows(call) -> list[dict]:
     return []
 
 
-def selected_rows(call, *, live=False, window_days=None, programs=(), ids=(), faults=False) -> list[dict]:
+def claude_handle(handle) -> tuple[str | None, str | None]:
+    """A Claude handle as the observers take it → (exact `cc-<uuid>`, None) for `cc-<uuid>` or a bare canonical UUID;
+    (None, the first 8 hex) for `cc-` plus a prefix of at least 8 hex (the question's key; the caller's resolver then
+    applies the whole prefix); (None, None) for anything else (an OpenCode id, a short or fuzzy handle)."""
+    h = str(handle or "").strip().strip("`'\"")
+    body = (h[3:] if h.startswith("cc-") else h).lower()
+    if _CANONICAL.fullmatch(body):
+        return "cc-" + body, None
+    flat = body.replace("-", "")
+    return (None, flat[:8]) if h.startswith("cc-") and len(flat) >= 8 and re.fullmatch(r"[0-9a-f]+", flat) else (None, None)
+
+
+def selected_rows(call, *, live=False, window_days=None, programs=(), ids=(), faults=False, prefixes=(),
+                  families=()) -> list[dict]:
     """The summary rows the selectors name, their union in id order: `live` v1 `list live` (every record v1 calls live,
     a kept tombstone included: Conductor ruling 39), `window_days` v1's window (recency since then, plus kept records
     and tombstones archived inside it: ruling 46; callers re-filter it to what they show), `programs` every session of
-    those program cores at any age, `ids` exactly those sessions, `faults` every durability failure (fault_rows)."""
+    those program cores at any age, `ids` exactly those sessions, `faults` every durability failure (fault_rows),
+    `prefixes` every session whose id starts with that hex (8 or more), and `families` (True, or seed ids of either
+    backend) the selected sessions' program-mates (a worker linked to its Conductor by owning_conductor carries its
+    program) and every session beneath them and the seeds, by parent until nothing new (a helper's roster)."""
     from claude_headless.client import list_all
     rows: dict[str, dict] = {}
 
@@ -223,6 +240,20 @@ def selected_rows(call, *, live=False, window_days=None, programs=(), ids=(), fa
     add(asked_rows(call, "ids", [i for i in ids or () if is_claude_id(i)]))
     if faults:
         add(fault_rows(call))
+    add(asked_rows(call, "prefix", [p for p in prefixes or () if isinstance(p, str) and len(p) >= 8]))
+    if families:   # a roster's links: the seeds' program-mates (owning_conductor rides with the program), then parents
+        from claude_headless.catalog import rules
+        add(asked_rows(call, "program", [c for c in {rules.program_of(r) for r in rows.values()} if c]))
+        frontier = list(dict.fromkeys([*rows, *(families if not isinstance(families, bool) else ())]))
+        asked: set = set()
+        while frontier:
+            parent = frontier.pop(0)
+            if parent in asked or not isinstance(parent, str):
+                continue
+            asked.add(parent)
+            new = [r for r in asked_rows(call, "parent", [parent]) if r["execution_id"] not in rows]
+            add(new)
+            frontier.extend(r["execution_id"] for r in new)
     return [rows[eid] for eid in sorted(rows)]
 
 
@@ -232,11 +263,13 @@ def selected_rows(call, *, live=False, window_days=None, programs=(), ids=(), fa
 #   kind=ast,
 #   comment=Claude sessions as OpenCode-shaped sessions plus the live-status map of those same records. Bare it keeps today's any-age read (v1 list all) for the callers no line owns; with selectors it asks only what they name (v1 live, v1 window_days, inventory by program, inventory by ids). An unreachable or missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
 # ]
-def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), faults=False) -> dict:
+def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), faults=False, prefixes=(),
+              families=()) -> dict:
     """{"ok", "sessions", "status", "note"} for the Claude sessions asked for.
 
     Called bare: every Claude session the host knows (any age), today's meaning. With selectors, only the sessions they
-    name (selected_rows: `live`, `window_days`, `programs`, `ids`, `faults`, their union). ok False = the host did not answer: its
+    name (selected_rows: `live`, `window_days`, `programs`, `ids`, `faults`, `prefixes`, their union, and with
+    `families` every session beneath them). ok False = the host did not answer: its
     sessions are UNKNOWN, not absent. That holds for a missing socket too — a live generation can outlive its host
     (§10.3). Each session dict also carries `claude: {phase, reasons}`; host_record() keeps each row read."""
     import oc_backend
@@ -244,8 +277,9 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), f
     try:
         host = host or oc_backend.connect(require_seats=False, wait=False)   # a view: one fast attempt, never a wait
         call = observer_call(host)
-        if live or window_days is not None or programs or ids or faults:
-            rows = selected_rows(call, live=live, window_days=window_days, programs=programs, ids=ids, faults=faults)
+        if live or window_days is not None or programs or ids or faults or prefixes or families:
+            rows = selected_rows(call, live=live, window_days=window_days, programs=programs, ids=ids, faults=faults,
+                                 prefixes=prefixes, families=families)
         else:
             rows = list_all(call, all=True, summary=True)
     except (oc_backend.SeatError, HostError) as e:

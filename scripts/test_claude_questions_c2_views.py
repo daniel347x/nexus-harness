@@ -106,6 +106,7 @@ class Questions:
         keep = {"role": lambda r: r.get("role") == value, "program": lambda r: rules.program_of(r) == value,
                 "parent": lambda r: r.get("parent") == value, "ids": lambda r: r["execution_id"] in value,
                 "launched_by": lambda r: (r.get("labels") or {}).get("launched_by") == value,
+                "prefix": lambda r: r["native_uuid"].replace("-", "").startswith(value),
                 "window": lambda r: not r.get("archived") and (rules.recency(r) or 0) >= time.time() - value}[by]
         rows = sorted(({**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, "summary": True}
                        for r in self.rows if keep(r)), key=lambda r: r["execution_id"])
@@ -572,3 +573,80 @@ def test_the_tripwire_stops_asking_at_its_timeout():
         with pytest.raises(RuntimeError, match="ReaderUnavailable"):
             oc_tripwire.host_call(path, "list", timeout=0.35, paged=True, cursor=None)
         assert time.monotonic() - started < 2.0 and 1 <= len(seen) <= 3
+
+
+# ------------------------------------------------------------------------------------ the classic view and peek
+
+def family(rows, seeds):
+    """Every session beneath the seeds by parent, until nothing new (today's links, read off every record)."""
+    found, frontier = set(), list(seeds)
+    while frontier:
+        parent = frontier.pop()
+        for r in rows:
+            if r.get("parent") == parent and r["execution_id"] not in found:
+                found.add(r["execution_id"])
+                frontier.append(r["execution_id"])
+    return found
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_classic_views_rosters_equal_todays(seed, monkeypatch, capsys, asked):
+    """run_selected over the questions prints what it printed over every record: a named program with its helpers,
+    an exact --sid, a cc- prefix (its ambiguity included), and --title, which keeps the whole read (ruling 47)."""
+    import asyncio
+    import oc_view
+    rows = records(seed)
+    conductor = next((r for r in rows if r["role"] == "conductor"), rows[1])
+    for i, r in enumerate(rows[-6:]):           # a family beneath the Conductor: helpers of helpers
+        r["parent"] = conductor["execution_id"] if i < 3 else rows[-6 + i - 3]["execution_id"]
+    monkeypatch.setattr(oc_view, "oc_sessions", lambda: [])
+    monkeypatch.setattr(oc_view, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_view, "history", lambda sid: [])
+    base = dict(program=[], title=[], sid=[], recent=0, bytes=5000, full=False, detail=False, conductors=3, finished=5,
+                lines=10, lines_explicit=False, tab="BOOM", modal="navigator", tags=None, workers="all", no_modal=True,
+                no_workflowy=True, show_tools=False)
+    views = [{"program": ["[ap:PROGAA]"]}, {"sid": [conductor["execution_id"]]}, {"sid": [conductor["execution_id"][:11]]},
+             {"title": ["fixture"]}]
+    printed = {}
+    for everything in (True, False):
+        for n, view in enumerate(views):
+            host = Host(rows, everything=everything)
+            if not everything:
+                asked(rows)
+            monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: host)
+            try:
+                asyncio.run(oc_view.run_selected(SimpleNamespace(**{**base, **view})))
+            except SystemExit as error:
+                print("exit:", error)
+            printed.setdefault(n, []).append(capsys.readouterr().out)
+            assert everything or "title" in view or not whole_reads(host)
+    import re
+    for n, (old, new) in printed.items():   # the seconds of a just-active session's age tick between the two runs
+        assert re.sub(r"\b\d+s ago", "Ns ago", old) == re.sub(r"\b\d+s ago", "Ns ago", new), views[n]
+    assert oc_view.classic_claude_selection(SimpleNamespace(title=["x"], recent=0), []) == {}
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_peeks_prefix_and_program_inputs_equal_todays(seed, asked):
+    rows = records(seed)
+    whole = C.inventory(Host(rows))["sessions"]
+    asked(rows)
+    for target in (rows[3], rows[8]):
+        handle = target["execution_id"][:12]
+        exact, prefix = C.claude_handle(handle)
+        assert exact is None and prefix == target["native_uuid"][:8]
+        got = C.inventory(Host(rows), prefixes=[prefix])["sessions"]
+
+        def resolved(sessions):
+            try:
+                return C.resolve_claude_session(handle, sessions)["id"]
+            except SystemExit as error:
+                return str(error)
+        assert resolved(got) == resolved(whole)
+    assert C.claude_handle(rows[0]["native_uuid"]) == (rows[0]["execution_id"], None)
+    assert C.claude_handle("ses_abc") == (None, None) and C.claude_handle("cc-1234") == (None, None)
+    members = {r["execution_id"] for r in rows if rules.program_of(r) == "PROGBB"}
+    members |= family(rows, members)
+    host = Host(rows)
+    got = C.inventory(host, programs=["[ap:PROGBB]"], families=True)
+    assert {s["id"] for s in got["sessions"]} == members and not whole_reads(host)
