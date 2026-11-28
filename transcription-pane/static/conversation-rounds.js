@@ -26,7 +26,7 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): membership and exact order facts from the model's rows, patch-derived changed stretches consumed by one shared-engine pass, the round-reads store and ledger; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, ordinary fallback, retained on failure and retried, no cap), its certified totals and a Programs row's count.,
+  //   comment=The one Rounds owner of a conversation view (C6): membership and exact order facts from the model's rows, patch-derived changed stretches consumed by one shared-engine pass, the round-reads store and ledger; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, ordinary fallback, retained on failure and retried, no cap), its certified totals and a Programs row's count; empty indexing or validating pages, or empty pages saying rows are ahead, stay partial and resume at the next existing start or refresh.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
@@ -132,7 +132,7 @@
       const o = {key, epoch, end: 0, items: [], view: null, reading: false, ready: false,
         complete: false, tried: false, failed: false, unsupported: false,
         state: 'reading', completeThrough: 0, error: null};
-      outlineState.set(o, {patch: -1, pending: false, restart: false});
+      outlineState.set(o, {patch: -1, pending: false, restart: false, held: false});
       return remember(o);
     }
     // Both consumers join the same contiguous rows. Only Programs learns an epoch from its first valid page;
@@ -140,7 +140,7 @@
     async function walk(o, d, {current, keepGoing, target, learnEpoch = false, notify = false}) {
       const status = outlineState.get(o);
       o.reading = true; o.state = 'reading'; o.complete = false; status.pending = true;
-      let grew = false, failed = false;
+      let grew = false, failed = false, held = false;
       try {
         while (current() && keepGoing() && o.end < target()) {
           const lean = !d.archive && !o.unsupported;
@@ -167,7 +167,12 @@
             o.items.push(toRoundItem({...project()(event, d.projection), seq: event.seq}, {outline: true}));
             o.end = event.seq + 1; grew = true;
           }
-          if (!rows.length || (page.rowsAhead ?? page.hasMore) === false) { o.complete = true; break; }
+          if (!rows.length) {
+            held = page.rowsAhead === true || page.status === 'indexing' || page.status === 'validating';
+            if (!held) o.complete = true;
+            break;
+          }
+          if ((page.rowsAhead ?? page.hasMore) === false) { o.complete = true; break; }
         }
       } catch (error) {
         if (!current()) return false;
@@ -175,7 +180,7 @@
       } finally {
         status.pending = false;
         if (current()) {
-          o.reading = false; o.tried = true; status.patch = patches;
+          o.reading = false; o.tried = true; status.patch = patches; status.held = held;
           if (!failed) { o.failed = false; o.error = null; }
           o.ready = o.ready || o.complete || o.end >= target();
           o.state = failed ? 'failed' : o.complete || o.end >= target() ? 'completeThrough' :
@@ -198,7 +203,8 @@
       const status = outlineState.get(o);
       // An abandoned key's held reply cannot touch its public record; a later visit can resume it.
       if (o.reading && !status.pending) o.reading = false;
-      if (o.reading || o.complete && (d.archive || status.patch === patches) || background && o.failed) return;
+      if (o.reading || o.complete && (d.archive || status.patch === patches) ||
+        background && (o.failed || status.held && status.patch === patches)) return;
       const target = () => host.outlineEnd?.() ?? Infinity;
       if (o.end >= target()) {
         const changed = !o.ready;
@@ -291,6 +297,7 @@
           const current = () => descriptor()?.key.join('|') === key && outlines.get(key) === o;
           const success = await walk(o, d, {current, keepGoing: () => true, target: () => Infinity, learnEpoch: true});
           if (!success) throw o.error || new Error('Conversation outline read failed');
+          if (!o.complete) { count.partial = true; count.failedAt = null; return; }
           count.value = engine(o.items, {reads: count.reads});
         }
         count.sig = sig; count.counted = count.revision; count.partial = false; count.failedAt = null;
