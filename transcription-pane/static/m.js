@@ -1376,7 +1376,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function findClaudeSession(v) {
     const rows=[]; let cursor=null, pages=0;
     do {
-      const data=await request('/api/claude/sessions'+(cursor ? '?'+new URLSearchParams({cursor}) : ''));
+      const data=await request('/api/claude/sessions'+(cursor ? '?'+new URLSearchParams({cursor}) : ''),undefined,{budget:45000});  // a patient inventory read under host load
       if (!Array.isArray(data.sessions)) throw new Error('session list missing');
       rows.push(...data.sessions); cursor=data.hasMore ? data.nextCursor : null;
     } while (cursor && ++pages < 40);

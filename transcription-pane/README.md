@@ -570,8 +570,8 @@ a guarded host restart, then the guarded pane-server restart and a desktop/phone
 Under host load the inventory stays one walk: the Manager lists (desktop and phone) ask the host for `role=Manager`
 only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
 arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
-The Programs and Manager list reads wait up to 45 s in the browser (`INVENTORY_BUDGET_MS`), not 12 s, so a slow
-walk finishes instead of aborting and retrying.
+The Programs and Manager list reads (and the phone's session finder) wait up to 45 s in the browser
+(`INVENTORY_BUDGET_MS`; `m.js` passes `budget:45000`), not 12 s, so a slow walk finishes instead of aborting and retrying.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
 and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
