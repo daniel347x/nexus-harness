@@ -41,8 +41,10 @@ A **sparse window** is a walk whose W is 10 (its first page is its whole walk); 
 ``walk_of(ask, **params)`` turns one page function ``ask(t, params)`` into the walk's ``first(t)`` and
 ``follow(t, page)`` (the next page from ``page['cursor']``, None once ``has_more`` is false); ``v1_walk(**params)`` is
 today's ``list`` through ``t.dispatch``. A page answers ``records`` (v1) or ``rows`` (the questions), with
-``cursor`` and ``has_more``. The baselines go through ``t.dispatch``, so the day line A's ``list`` branch answers from
-the Catalog they measure the new path, pass, and their ``known=`` must go (strict xfail).
+``cursor`` and ``has_more``. The baselines go through ``t.dispatch``, and every fixture store is built with line A's
+cards (``cards``: its ``prepare_cards`` in ``PREPARE`` for that build) on a stand-in core with the Catalog attached,
+so they measure v1 as the host answers it now, from the Catalog ([ap:BQKQDF] item 79(1)); the scanning old path they
+once measured as strict known failures is line A's oracle, not asked here.
 """
 import asyncio
 import json
@@ -206,7 +208,9 @@ def build(root, n, shape='standard'):
 
 
 class Target:
-    """One size's store, opened the way today's host reads it, and a read-only connection for the questions."""
+    """One size's store, opened the way today's host reads it, and a read-only connection for the questions. The
+    stand-in core carries the Catalog attached to it ([ap:BQKQDF] item 79(1)), so on a store with cards (``cards``
+    below) ``t.dispatch`` answers v1 the way the host does today: from the Catalog while it serves."""
 
     def __init__(self, fx):
         self.fx = fx
@@ -215,9 +219,17 @@ class Target:
         self.ro = sqlite3.connect(f'file:{fx.root / "host.sqlite3"}?mode=ro', uri=True)
         self.meter = Meter([self.store.db, self.ro])
         stub = types.SimpleNamespace(store=self.store, sessions={}, stopping=False, list_cursor_scope='cost-test',
-                                     supervisor=types.SimpleNamespace(clock=lambda: fx.now),
-                                     attention_fields=lambda sid, record: {})
+                                     monotonic=time.monotonic, collection_threshold=10800, health_parts=[],
+                                     serve_parts=[], attention_fields=lambda sid, record: {},
+                                     supervisor=types.SimpleNamespace(clock=lambda: fx.now,
+                                                                      attention_for=lambda sid: []))
         stub.state = lambda execution_id: Host.state(stub, execution_id)
+        from claude_headless import catalog
+        previous = catalog._attached  # the process's own attached Catalog is left as it was
+        try:
+            stub.catalog = catalog.attach(stub)
+        finally:
+            catalog._attached = previous
         self.stub = stub
 
     def dispatch(self, method, **params):
@@ -327,18 +339,19 @@ def check_walk(case, selected, pages, complete):
 
 
 CASES = [
+    # Today's v1 through the host's dispatch, which answers from the Catalog while it serves (line A; item 79(1)):
+    # the scanning old path these five once measured is line A's oracle now, never asked here.
     Case('v1 state by id', lambda t: t.dispatch('state', execution_id=t.fx.live_ids[0]), lambda r: 1),
     Case('v1 list one id, first page', lambda t: t.dispatch('list', execution_ids=[t.fx.live_ids[0]], paged=True),
-         page_rows, known='today a list page sorts and filters every record in memory'),
-    Case('v1 list live, first page', lambda t: t.dispatch('list', live=True, paged=True, summary=True), page_rows,
-         known='today live=True walks every record'),
+         page_rows),
+    Case('v1 list live, first page', lambda t: t.dispatch('list', live=True, paged=True, summary=True), page_rows),
     Case('v1 list Managers, first page', lambda t: t.dispatch('list', role='Manager', all=True, paged=True,
-                                                               summary=True),
-         page_rows, known='today role narrows after sorting every record'),
-    Case('v1 list 14-day window, first page', lambda t: t.dispatch('list', paged=True, summary=True), page_rows,
-         known='today a window is a pass over every record per page'),
+                                                               summary=True), page_rows),
+    Case('v1 list 14-day window, first page', lambda t: t.dispatch('list', paged=True, summary=True), page_rows),
+    # Each program it answers carries every member counted, and that count grows with history: it costs what it
+    # returns (line A's activity_rows and bound), never a fixed-size answer.
     Case('v1 program_activity, last hour', lambda t: t.dispatch('program_activity', since=int((t.fx.now - 3600) * 1000)),
-         lambda r: len(r['programs']), known='today program_activity passes over every record'),
+         lambda r: len(r['programs']) + sum(program['sessions'] for program in r['programs']), a=60),
 ]
 REFUSALS = [
     # (name, a read no index can serve, expected refusal type, today's known failure)
@@ -348,15 +361,28 @@ REFUSALS = [
 ]
 WALKS = [
     Walk(f'v1 list sparse window, 10 of {WINDOW_SIZE:,}', *v1_walk(window_days=SPARSE_DAYS, summary=True),
-         selected=lambda t: len(t.fx.sparse_ids), known='today a window page sorts and filters every record'),
+         selected=lambda t: len(t.fx.sparse_ids)),
     Walk(f'v1 list large selection, {SPARSE + LARGE:,} of {WINDOW_SIZE:,}', *v1_walk(window_days=LARGE_DAYS, summary=True),
-         selected=lambda t: len(t.fx.recent_ids), known='today every later page sorts and filters every record again'),
+         selected=lambda t: len(t.fx.recent_ids)),
 ]
+
+
+def cards(build_store):
+    """Build with line A's card builder in ``PREPARE`` for this one build (item 79(1)): the store holds every card, so
+    the Catalog serves from the start. ``PREPARE`` is restored after, since line A's first-build test builds a store
+    with none."""
+    import test_claude_catalog_cost
+    saved = list(PREPARE)
+    PREPARE[:] = saved + [test_claude_catalog_cost.prepare_cards]
+    try:
+        return build_store()
+    finally:
+        PREPARE[:] = saved
 
 
 @pytest.fixture(scope='session')
 def targets(tmp_path_factory):
-    built = {n: Target(build(tmp_path_factory.mktemp(f'cost-{n}'), n)) for n in SIZES}
+    built = {n: Target(cards(lambda: build(tmp_path_factory.mktemp(f'cost-{n}'), n))) for n in SIZES}
     yield built
     for target in built.values():
         target.close()
@@ -364,7 +390,8 @@ def targets(tmp_path_factory):
 
 @pytest.fixture(scope='session')
 def window_target(tmp_path_factory):
-    target = Target(build(tmp_path_factory.mktemp(f'cost-window-{WINDOW_SIZE}'), WINDOW_SIZE, shape='window'))
+    target = Target(cards(lambda: build(tmp_path_factory.mktemp(f'cost-window-{WINDOW_SIZE}'), WINDOW_SIZE,
+                                        shape='window')))
     yield target
     target.close()
 
