@@ -501,7 +501,7 @@ def test_a_record_write_adds_the_same_few_steps_and_no_commit(standard):
 
 def test_the_first_full_build_at_100000_runs_in_bounded_background_steps(tmp_path_factory):
     """A store with no cards: attach plans the build without doing it (B7), then the core's own 12 ms steps build
-    every card, each step well inside B6's 50 ms."""
+    every card, each step's own work well inside B6's 50 ms (its commit's sync reported beside it)."""
     n = 100_000 if 100_000 in SIZES else max(SIZES)
     fx = cost.build(tmp_path_factory.mktemp('catalog-first-build'), n)  # line F's fixture, no PREPARE: no cards
     store = Store(fx.root)
@@ -534,8 +534,9 @@ def test_the_first_full_build_at_100000_runs_in_bounded_background_steps(tmp_pat
         note('the first full build', {n: found})
         assert attached.ready and attached.serving()
         assert attach_ms < 500, found              # never a build on the start-up path (B7)
-        assert found['longest_work_ms'] < 35, found  # the step's own work: its 12 ms budget and one row fetch
-        assert found['longest_step_ms'] < 50, found  # B6, the commit's sync (synchronous=FULL) included
+        # The step's own work: its 12 ms budget and one row fetch. Its commit's sync (the store's synchronous=FULL)
+        # is reported beside it; the whole step's B6 is the rig's and R2's ([ap:BQKQDF] 75).
+        assert found['longest_work_ms'] < 35, found
         reader = Reader(fx)
         try:
             assert rows(catalog.live(asked(reader))) == cost.LIVE  # every record has its card

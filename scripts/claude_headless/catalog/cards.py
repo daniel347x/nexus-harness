@@ -14,7 +14,9 @@ The live fields ``Host.state`` adds ride on the card (§2): ``resident`` (the co
 ``settled_at`` (wall clock, from the monotonic ``settled_since``, anchored once at attach so an age read back equals
 ``monotonic() - settled_since``), ``collecting`` and ``attention``. ``touch(sid)`` writes them when they change with no
 record write: inside an open batch at once, into its transaction; otherwise at the end of the event-loop step, all
-pending touches in one small commit, unless a record write covered the session first.
+pending touches in one small commit, unless a record write covered the session first. They are one core's memory:
+catalog_meta lists the cards carrying one (``LIVELY``, kept in each card write's transaction), and the next core's
+attach clears exactly those before it adopts anything, so a restarted host never answers its predecessor's fields.
 
 A store's first build, a repair after an older writer, and a rules-version restage run in background steps of about
 20 ms (B6), never on the start-up path; until every record has its card the host does not announce ``catalog`` or
@@ -29,8 +31,11 @@ import time
 
 from . import rules, schema
 
-CARD_FORMAT = 1
-"""This module's derivation of the columns and body: bumped with any change, beside ``rules.RULES_VERSION``."""
+CARD_FORMAT = 2
+"""This module's derivation of the columns and body: bumped with any change, beside ``rules.RULES_VERSION`` (2: the
+cards carrying live fields are listed in catalog_meta, so a store built before restages once)."""
+LIVELY = 'lively'
+"""catalog_meta's key for the sids whose card carries a live field: one core's memory, cleared when the next attaches."""
 DERIVATION = f'{rules.RULES_VERSION}.{CARD_FORMAT}'
 COALESCE_SECONDS = 1.0
 STEP_SECONDS = 0.012      # one background step's work budget (its commit adds a sync); B6 allows 50 ms
@@ -190,6 +195,8 @@ class Cards:
         schema.meta_set(self.db, 'collection_threshold', json.dumps(host.collection_threshold))
         schema.meta_set(self.db, 'clock_anchor', json.dumps([self.anchor_wall, self.anchor_mono]))
         self.version = int(schema.meta_get(self.db, 'version'))
+        self.lively = set()
+        self.unlive()
         self.ready = self.plan_start(created)
         self.db.commit()
         self.store.record_hook, self.store.commit_hook = self.record_hook, self.commit_hook
@@ -197,6 +204,32 @@ class Cards:
         host.serve_parts.append(_Runner(self))
 
     # ---------------------------------------------------------------------------------------------- start-up plan
+
+    def unlive(self):
+        """Clear the live fields an earlier core left on its cards. They were that core's memory (whom it held, its
+        settled clocks, its collection checks, its supervisor's attention); this core holds nothing yet, and what it
+        adopts it restages. Bounded by what that core held (catalog_meta's list), never a scan."""
+        stored = schema.meta_get(self.db, LIVELY)
+        for sid in json.loads(stored) if stored else []:
+            self.version += 1
+            self.db.execute('UPDATE cards SET resident=0, settled_at=NULL, collecting=0, attention=NULL, version=? '
+                            'WHERE sid=?', (self.version, sid))
+        self.db.execute("UPDATE catalog_meta SET value=? WHERE key='version'", (str(self.version),))
+        schema.meta_set(self.db, LIVELY, '[]')
+
+    def track(self, sid, live):
+        """Keep catalog_meta's list of cards carrying a live field current, inside the open transaction."""
+        lively = tuple(live) != (0, None, 0, None)
+        if lively == (sid in self.lively):
+            return
+        changed = self.lively | {sid} if lively else self.lively - {sid}
+        schema.meta_set(self.db, LIVELY, json.dumps(sorted(changed)))
+        self.lively = changed  # only once written: a failed write leaves the list as committed
+
+    def reload(self):
+        """After a rolled-back transaction: the change number and the live list as committed."""
+        self.version = int(schema.meta_get(self.db, 'version'))
+        self.lively = set(json.loads(schema.meta_get(self.db, LIVELY) or '[]'))
 
     def migration_stamp(self):
         row = self.db.execute("SELECT value FROM meta WHERE key='migration_unit2'").fetchone()
@@ -284,7 +317,7 @@ class Cards:
         for sid in touched:
             self.memory.pop(sid, None)
         try:
-            self.version = int(schema.meta_get(self.db, 'version'))
+            self.reload()
         except Exception:
             pass  # read again at the next card write's failure; never raise into the store
         if touched:
@@ -339,6 +372,7 @@ class Cards:
         values = {'sid': sid, 'version': self.version, 'record_rowid': rowid, **columns, 'card': dumps(body)}
         self.db.execute(_UPSERT, [values[column] for column in schema.COLUMNS])
         self.db.execute("UPDATE catalog_meta SET value=? WHERE key='version'", (str(self.version),))
+        self.track(sid, [columns[column] for column in LIVE])
 
     def stage(self, sid, record):
         """``catalog.stage``: the card of a record already written, outside the store's hooks (its own commit when no
@@ -405,6 +439,7 @@ class Cards:
             self.db.execute('UPDATE cards SET resident=?, settled_at=?, collecting=?, attention=?, version=? '
                             'WHERE sid=?', (*live, self.version, sid))
             self.db.execute("UPDATE catalog_meta SET value=? WHERE key='version'", (str(self.version),))
+            self.track(sid, live)
         except Exception:
             self.db.execute('ROLLBACK TO catalog_touch')
             raise
@@ -442,7 +477,7 @@ class Cards:
                 self.db.rollback()
             except Exception:
                 pass
-            self.version = int(schema.meta_get(self.db, 'version'))
+            self.reload()
             for sid in sids:
                 self.memory.pop(sid, None)
                 self.failed(sid, error)
@@ -474,7 +509,7 @@ class Cards:
                 self.db.rollback()
             except Exception:
                 pass
-            self.version = int(schema.meta_get(self.db, 'version'))
+            self.reload()
             self.memory.clear()
             self.failures[type(error).__name__] += 1
             return False
@@ -487,6 +522,7 @@ class Cards:
             record = Store.decode_session(raw)
         except (ValueError, TypeError, RecursionError):
             self.db.execute('DELETE FROM cards WHERE sid=?', (sid,))  # undecodable: lists omit it, so has no card
+            self.track(sid, (0, None, 0, None))
             self.memory.pop(sid, None)
             return
         columns, body = derive(record, self.live_of(sid))
@@ -498,6 +534,7 @@ class Cards:
             row = self.db.execute('SELECT rowid, CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
             if row is None:
                 self.db.execute('DELETE FROM cards WHERE sid=?', (sid,))
+                self.track(sid, (0, None, 0, None))
             else:
                 self.restage_row(row[0], sid, row[1])
             del self.stale[sid]

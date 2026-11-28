@@ -202,6 +202,29 @@ def test_writes_releases_attention_and_settlement_keep_cards_current(tmp_path):
         os.close(host.host_lock)
 
 
+def test_a_restarted_host_never_answers_its_predecessors_live_fields(tmp_path):
+    """Residency, settled clocks, collection checks and attention are one core's memory: the next core's attach clears
+    the cards that carried them (listed, never scanned), and what it adopts it restages."""
+    host, rng, records = build(tmp_path, 31, n=40)
+    held = residents(host, rng, records)
+    assert any(json.dumps(ask(host, 'state', {'execution_id': value['execution_id']})).count('settled_age_seconds')
+               for value in held)
+    host.store.db.close()
+    os.close(host.host_lock)
+    again = Host(tmp_path / 'state', tmp_path / 'h2.sock', launch_builder=builder, auth_check=auth, clock=Clock(NOW),
+                 monotonic=Clock(MONO + 50))
+    try:
+        assert again.catalog.run_pending() and again.catalog.serving()
+        for params in ({'all': True}, {'live': True, 'summary': True}):
+            assert json.dumps(ask(again, 'list', params)) == json.dumps(ask(again, 'list', params, old=True))
+        for value in held:
+            params = {'execution_id': value['execution_id']}
+            assert json.dumps(ask(again, 'state', params)) == json.dumps(ask(again, 'state', params, old=True))
+    finally:
+        again.store.db.close()
+        os.close(again.host_lock)
+
+
 def test_a_rolled_back_batch_leaves_the_cards_as_they_were(tmp_path):
     host, rng, records = build(tmp_path, 7, n=20)
     try:
