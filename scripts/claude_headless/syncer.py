@@ -543,71 +543,6 @@ class _Helpers:
             self.cond.notify_all()
 
 
-SYNCFS_ENV = 'CLAUDE_HOST_SYNC_CHANNELS'  # item 105(a)'s smoke only: 'syncfs' off the live root
-
-
-class _Syncfs:
-    """Item 105(a)'s smoke only (``CLAUDE_HOST_SYNC_CHANNELS=syncfs`` on a scratch host): ``_Helpers``' interface,
-    one thread, and every channel-file sync queued when it starts made by ONE ``syncfs`` of the state root's
-    filesystem; requests that come during it are the next call's."""
-
-    def __init__(self, syncer):
-        import ctypes
-        import ctypes.util
-        self.libc = ctypes.CDLL(ctypes.util.find_library('c') or None, use_errno=True)
-        self.ctypes, self.syncer = ctypes, syncer
-        self.cond = threading.Condition()
-        self.queue, self.urgent, self.closed, self.cpu, self.running = deque(), deque(), False, 0.0, 0
-        self.calls, self.files, self.ms = 0, 0, _Hist()
-        self.threads = [threading.Thread(target=self.worker, name='claude-sync-0', daemon=True)]
-        self.threads[0].start()
-
-    def submit(self, requests, urgent=False):
-        with self.cond:
-            (self.urgent if urgent else self.queue).extend(requests)
-            self.cond.notify()
-
-    def worker(self):
-        while True:
-            with self.cond:
-                while not self.urgent and not self.queue and not self.closed:
-                    self.cond.wait()
-                if self.closed:
-                    return
-                batch = {}
-                for entry, ticket in (*self.urgent, *self.queue):
-                    if ticket > entry.taken:   # a stale copy of an older request never runs after a newer one
-                        entry.taken = ticket
-                        batch[id(entry)] = entry
-                self.urgent.clear()
-                self.queue.clear()
-                self.running += 1
-            started = time.thread_time()
-            try:
-                if batch:
-                    self.syncer._raw_syncfs(list(batch.values()), self)
-            except BaseException as error:  # never leaves a request hanging: the loop falls back
-                self.syncer._failed(f'channel syncfs failed: {type(error).__name__}: {error}')
-            finally:
-                with self.cond:
-                    self.running -= 1
-                    self.cpu += time.thread_time() - started
-
-    def syncfs(self, fd):
-        started = time.monotonic()
-        if self.libc.syncfs(fd) != 0:
-            error = self.ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
-        self.ms.add((time.monotonic() - started) * 1000)
-
-    def close(self):
-        with self.cond:
-            self.closed = True
-            self.queue.clear()
-            self.urgent.clear()
-            self.cond.notify_all()
-
-
 def _gate(reader):
     """``Reader.__init__``'s question: does a group-mode host watch this channel file? Then it is read only below its
     mark, which starts at the committed checkpoint. A file no host watches (the stdio probe's) keeps no limit."""
@@ -773,36 +708,6 @@ class Syncer:
             self.raw_syncs += 1
             first = not self.done
             self.done.append((entry, size, sampled))
-        if first and self.loop is not None:
-            try:
-                self.loop.call_soon_threadsafe(self._raw_done)
-            except RuntimeError:
-                pass                        # the loop is gone: the host is stopping
-
-    def _raw_syncfs(self, entries, batch):
-        """Item 105(a)'s smoke: the lengths of every requested channel file sampled, then ONE ``syncfs`` covering
-        them all; each mark moves to its sampled length (as ``_raw_sync`` does for one file)."""
-        sampled = time.monotonic()
-        sizes = [(entry, os.fstat(entry.fd).st_size) for entry in entries if entry.fd is not None]
-        if not sizes:
-            return
-        batch.syncfs(self.log_fd)
-        batch.calls += 1
-        batch.files += len(sizes)
-        with self.lock:
-            while self.hold.is_set() and not self.stopping:  # a held Syncer completes nothing (tests, the crash freeze)
-                self.lock.release()
-                try:
-                    time.sleep(.01)
-                finally:
-                    self.lock.acquire()
-            first = not self.done
-            for entry, size in sizes:
-                if size > entry.mark:
-                    entry.mark = size
-                self.durable_files[entry.key] = max(self.durable_files.get(entry.key, 0), size)
-                self.done.append((entry, size, sampled))
-            self.raw_syncs += 1
         if first and self.loop is not None:
             try:
                 self.loop.call_soon_threadsafe(self._raw_done)
@@ -1096,12 +1001,7 @@ class Syncer:
             return
         self.loop = asyncio.get_running_loop()
         self.state = 'running'
-        from .host import STATE_ROOT
-        if (os.environ.get(SYNCFS_ENV) == 'syncfs'
-                and os.path.realpath(self.host.root) != os.path.realpath(STATE_ROOT)):
-            self.helpers = _Syncfs(self)    # item 105(a)'s smoke, scratch hosts only
-        else:
-            self.helpers = _Helpers(self, HELPERS)
+        self.helpers = _Helpers(self, HELPERS)
         self.last_cycle = time.monotonic()
         self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
         self.checkpointer = threading.Thread(target=self._checkpoints, name='claude-checkpoint', daemon=True)
@@ -1176,8 +1076,6 @@ class Syncer:
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
                 'raw_wait_ms': self.raw_wait_ms.view(),
-                **({'syncfs': {'calls': self.helpers.calls, 'files': self.helpers.files,
-                               'ms': self.helpers.ms.view()}} if isinstance(self.helpers, _Syncfs) else {}),
                 'raw': {'helpers': HELPERS, 'asked_by_reader': self.requests_by_reader,
                         'asked_by_watch': self.requests_by_watch, 'queued': queued, 'urgent_first': URGENT_FIRST,
                         'promoted': self.promoted, 'urgent_wait_ms': self.urgent_wait_ms.view(),
