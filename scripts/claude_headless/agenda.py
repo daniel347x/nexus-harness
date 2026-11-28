@@ -1,10 +1,328 @@
-"""The agenda (contract rev 1 §9; line E): ``schedule(kind, sid, rid, due_at)``, ``cancel(kind, sid, rid)``,
-``due(now, limit)`` over table ``agenda``; every clock pass reads ``due(now)`` and live sessions only. K0: empty.
+"""The agenda (contract rev 1 [ap:HHYXMF] §9; line E): what the clock owes, so no clock pass reads history.
 
-``attach(host)`` answers None or an object; it may register in ``host.serve_parts`` and ``host.health_parts``.
+Table ``agenda(kind, sid, rid, due_at, PRIMARY KEY(kind, sid, rid))`` with ``(due_at)``: one entry per journal row
+that still owes the clock (or a start) something, derived from that row's body by one pure function,
+:func:`derive`, and written where the row is written, in the row's own transaction. An entry never carries evidence:
+``due_at`` is when a clock pass next owes the row a look (``NULL``: open, but no clock pass's: a start walks its
+session). The kinds, each from its journal table:
+
+- ``recovery`` (``recoveries``): every recovery not completed, blocked or cancelled. A scheduled one is due at once
+  and on every tick while scheduled (``Supervisor.consider_recovery`` acts on it whatever its ``due_at``, as
+  today); a claimed or accepted one has ``NULL``: the start walks its session, which settles it.
+- ``quota_episode`` (``quota_checks``): an episode ``QuotaWake.tick`` could act on: not sent, with a deadline (due at
+  the later of ``due_at`` and ``next_attempt_at``); or stopped by the operator after a Send may have been admitted
+  (``submission`` retained) and not yet seen delivered, reconciled every tick as today.
+- ``observer_publish`` (``observer_recoveries``): publication enabled and not confirmed, due 30 s after its last
+  attempt (``Host.publish_observer_reports``' own retry cadence).
+- ``notice`` (``observer_recoveries``): a Conductor notice still due or sending, due at its earliest
+  ``next_attempt_at`` (``ConductorNotices.tick``).
+- ``watch`` (``watch_coverage``): a registration armed, checking or starting: due on every coverage observation, and
+  what a start's walk must reach (``Host.unsettled_at_start``'s ``watched``).
+
+Every pass still reads each row it is handed and applies today's exact checks to it: the agenda only narrows which
+rows a pass reads, never what it decides. A row the agenda names but no longer exists (deleted by a forget, or by an
+older host) is cancelled when a pass meets it.
+
+**Kept current.** :class:`Agenda` installs itself at ``Store.put``, the one write point of these four tables (until
+line E's store slice makes it a guarded hook inside ``Store.put``, beside ``record_hook``): the row and its entry
+commit together, in one ``store.batch()``. A failing agenda write rolls back its savepoint alone and never fails the
+row's own write. Writes that bypass this process's ``put`` (another process's ``Store``, yesterday's host) are found
+by rowid: ``INSERT OR REPLACE`` always takes a new, higher rowid, so the rows past each table's remembered highest
+rowid (``meta.agenda_through``, [ap:BQKQDF] 87(3)) are exactly the rows another writer touched. ``due`` repairs from
+them first (one ``MAX(rowid)`` a table when nothing moved), and so does every start. A new or dropped table, or a
+failed agenda write, is rebuilt in full.
 """
+import json
+import math
+
+KINDS = ('recovery', 'quota_episode', 'notice', 'watch', 'observer_publish')
+TABLES = {'recoveries': ('recovery',), 'quota_checks': ('quota_episode',),
+          'observer_recoveries': ('observer_publish', 'notice'), 'watch_coverage': ('watch',)}
+"""The journal tables the agenda is derived from, and the kinds each one feeds."""
+THROUGH = 'agenda_through'
+"""``meta`` key: ``{table: the highest rowid the agenda has derived}`` ([ap:BQKQDF] 87(3))."""
+SCHEMA = ('CREATE TABLE IF NOT EXISTS agenda(kind TEXT NOT NULL, sid TEXT NOT NULL, rid TEXT NOT NULL, due_at REAL, '
+          'PRIMARY KEY(kind, sid, rid))',
+          'CREATE INDEX IF NOT EXISTS agenda_due ON agenda(due_at)')
+DUE_LIMIT = 1000
+OPERATOR_STATUSES = ('deferred_by_operator', 'cancelled_by_operator')  # quota_wake.OPERATOR_STATUSES
+OPEN_NOTICES = ('due', 'sending')                                       # conductor_notice.OPEN
+OPEN_WATCH = ('armed', 'checking', 'starting')
+CLOSED_RECOVERY = ('completed', 'blocked', 'cancelled')
+PUBLISH_RETRY = 30  # Host.publish_observer_reports: the notice queue's outage retry cadence
 
 
+def _number(value, default=0.0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return float(value)
+
+
+def _recovery(body):
+    status = body.get('status')
+    if status in CLOSED_RECOVERY:
+        return {}
+    return {'recovery': 0.0 if status == 'scheduled' else None}
+
+
+def _quota_episode(body):
+    status = body.get('status')
+    if status in OPERATOR_STATUSES:
+        # QuotaWake.tick reconciles an operator-stopped episode's receipt every tick. A receipt can exist only once a
+        # Send may have been admitted (admit() retains `submission` first), and nothing moves a delivered one.
+        if body.get('submission') and body.get('delivery_status') != 'sent':
+            return {'quota_episode': 0.0}
+        return {}
+    if status == 'sent' or body.get('due_at') is None:
+        return {}
+    return {'quota_episode': max(_number(body.get('due_at')), _number(body.get('next_attempt_at')))}
+
+
+def _observer(body):
+    kinds = {}
+    publication = body.get('publication')
+    status = publication.get('status') if isinstance(publication, dict) else None
+    if body.get('publication_enabled') is not False and status != 'confirmed':
+        last = publication.get('last_attempt_at') if isinstance(publication, dict) else None
+        kinds['observer_publish'] = _number(last) + PUBLISH_RETRY if last else 0.0
+    notices = body.get('conductor_notices')
+    if isinstance(notices, dict):
+        due = [_number(entry.get('next_attempt_at')) for entry in notices.values()
+               if isinstance(entry, dict) and entry.get('status') in OPEN_NOTICES]
+        if due:
+            kinds['notice'] = min(due)
+    return kinds
+
+
+def _watch(body):
+    return {'watch': 0.0} if body.get('phase') in OPEN_WATCH and body.get('session') else {}
+
+
+_DERIVE = {'recoveries': _recovery, 'quota_checks': _quota_episode, 'observer_recoveries': _observer,
+           'watch_coverage': _watch}
+
+
+# @beacon[
+#   id=opc@agenda.derive,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The agenda's one rule: a journal row's body to its entries ({kind: due_at}, NULL for open but no clock pass's) for the five kinds; pure, and a body it cannot read owes nothing.,
+# ]
+def derive(table, body):
+    """``{kind: due_at}``: the entries one journal row owes (none: it owes the clock nothing). Pure. A recovery row that
+    cannot be read stays open (its session is walked at the next start, where reconstruction marks it)."""
+    if not isinstance(body, dict):
+        return {'recovery': None} if table == 'recoveries' else {}
+    try:
+        return _DERIVE[table](body)
+    except Exception:
+        return {}
+
+
+# @beacon[
+#   id=opc@agenda.attach,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=Host.__init__'s seam, before the start walk: create the agenda table, rebuild it when it is new and repair it by rowid from the rows other writers touched since the last start, install it at the journal tables' write point (Store.put) and announce agenda: 1; a stand-in host with no store attaches nothing.,
+# ]
 def attach(host):
-    """K0: nothing attached (line E writes this module)."""
-    return None
+    """Attach the agenda to one core (``host.agenda``); a stand-in with no store answers None."""
+    if getattr(host, 'store', None) is None or not hasattr(host, 'health_parts'):
+        return None
+    return Agenda(host)
+
+
+class Agenda:
+    """The agenda attached to one core: its table, its write-point hook and its repair."""
+
+    def __init__(self, host):
+        self.host, self.store = host, host.store
+        self.db = self.store.db
+        self.own = {table: set() for table in TABLES}  # rowids this process derived at their write point
+        self.failures = 0
+        self.through = None
+        created = self.ensure()
+        put = self.store.put
+
+        def keeping_put(table, sid, body, key=None):
+            if table not in TABLES:
+                return put(table, sid, body, key)
+            with self.store.batch():
+                put(table, sid, body, key)
+                self.keep(table, sid, key, body, self.db.execute('SELECT last_insert_rowid()').fetchone()[0])
+        self.store.put = keeping_put
+        if created or self.through is None:
+            self.rebuild()
+        else:
+            self.catch_up()
+        host.health_parts.append(self.health)
+
+    # ------------------------------------------------------------------------------------------------ the table
+
+    def create(self):
+        for statement in SCHEMA:
+            self.db.execute(statement)
+
+    def ensure(self):
+        """Create the table (as the Catalog makes its own) and load the remembered rowids. Answers whether it is new."""
+        exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agenda'").fetchone()
+        if not exists:
+            with self.store.batch():
+                self.create()
+        row = self.db.execute('SELECT value FROM meta WHERE key=?', (THROUGH,)).fetchone()
+        try:
+            through = json.loads(row[0]) if row else None
+            self.through = ({table: int(through[table]) for table in TABLES}
+                            if isinstance(through, dict) and set(TABLES) <= set(through) else None)
+        except (TypeError, ValueError):
+            self.through = None
+        return not exists
+
+    def heads(self):
+        return {table: self.db.execute(f'SELECT COALESCE(MAX(rowid), 0) FROM {table}').fetchone()[0]
+                for table in TABLES}
+
+    def remember(self, heads):
+        """Inside the open transaction: the rowids derived through, persisted with the entries derived."""
+        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (THROUGH, json.dumps(heads, sort_keys=True)))
+        self.through = dict(heads)
+        for table, seen in self.own.items():
+            seen.difference_update([rowid for rowid in seen if rowid <= heads[table]])
+
+    # ------------------------------------------------------------------------------------------- §9's three calls
+
+    def schedule(self, kind, sid, rid, due_at):
+        """Name one row's entry (inside the open transaction, or its own commit)."""
+        if kind not in KINDS:
+            raise ValueError('unknown agenda kind: ' + str(kind))
+        with self.store.batch():
+            self.db.execute('INSERT OR REPLACE INTO agenda VALUES (?,?,?,?)', (kind, sid or '', rid or '', due_at))
+
+    def cancel(self, kind, sid, rid):
+        with self.store.batch():
+            self.db.execute('DELETE FROM agenda WHERE kind=? AND sid=? AND rid=?', (kind, sid or '', rid or ''))
+
+    # @beacon[
+    #   id=opc@agenda.due,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=What the clock owes now: entries whose due_at has come, by the (due_at) index, after repairing from any journal rows another writer wrote since (one MAX(rowid) a table when none); every clock pass reads this and live sessions only.,
+    # ]
+    def due(self, now, limit=DUE_LIMIT):
+        """``[(kind, sid, rid, due_at)]`` due at ``now``, soonest first: one indexed range over the due entries."""
+        self.catch_up()
+        sql = 'SELECT kind, sid, rid, due_at FROM agenda WHERE due_at <= ? ORDER BY due_at, kind, sid, rid'
+        args = (float(now),)
+        if limit is not None:
+            sql, args = sql + ' LIMIT ?', args + (int(limit),)
+        return [tuple(row) for row in self.db.execute(sql, args)]
+
+    def entries(self, kind):
+        """``[(sid, rid, due_at)]`` of one kind whatever their due time (a start's walk: its open recoveries and
+        watches), by the primary key."""
+        self.catch_up()
+        return [tuple(row) for row in self.db.execute('SELECT sid, rid, due_at FROM agenda WHERE kind=?', (kind,))]
+
+    # ------------------------------------------------------------------------------------------------ upkeep
+
+    def keep(self, table, sid, rid, body, rowid=None):
+        """One journal row written: its entries, inside the row's own transaction. Never raises into the write."""
+        try:
+            self.db.execute('SAVEPOINT agenda_keep')
+        except Exception:
+            self.failures += 1
+            self.through = None
+            return
+        try:
+            self.write(table, sid, rid, derive(table, body))
+            if rowid is not None:
+                self.own[table].add(rowid)
+        except Exception:
+            self.failures += 1
+            self.through = None  # the next due() rebuilds: never a pass on a partial agenda
+            try:
+                self.db.execute('ROLLBACK TO agenda_keep')
+            except Exception:
+                pass
+        finally:
+            try:
+                self.db.execute('RELEASE agenda_keep')
+            except Exception:
+                pass
+
+    def write(self, table, sid, rid, kinds):
+        sid, rid = sid or '', rid or ''
+        for kind in TABLES[table]:
+            if kind in kinds:
+                self.db.execute('INSERT OR REPLACE INTO agenda VALUES (?,?,?,?)', (kind, sid, rid, kinds[kind]))
+            else:
+                self.db.execute('DELETE FROM agenda WHERE kind=? AND sid=? AND rid=?', (kind, sid, rid))
+
+    def rows(self, table, after, through):
+        """``(rowid, sid, rid, body)`` written in ``(after, through]``. An operation row's megabytes of evidence are
+        never decoded: SQLite extracts the few keys the rule reads."""
+        if table == 'observer_recoveries':
+            for rowid, sid, rid, enabled_type, enabled, status, last, notices in self.db.execute(
+                    "SELECT rowid, sid, rid, json_type(body, '$.publication_enabled'), "
+                    "json_extract(body, '$.publication_enabled'), json_extract(body, '$.publication.status'), "
+                    "json_extract(body, '$.publication.last_attempt_at'), json_extract(body, '$.conductor_notices') "
+                    'FROM observer_recoveries WHERE rowid > ? AND rowid <= ? ORDER BY rowid', (after, through)).fetchall():
+                body = {'publication_enabled': (False if enabled_type == 'false' else True if enabled_type == 'true'
+                                                else enabled),
+                        'publication': {'status': status, 'last_attempt_at': last},
+                        'conductor_notices': json.loads(notices) if isinstance(notices, str) else None}
+                yield rowid, sid, rid, body
+            return
+        for rowid, sid, rid, raw in self.db.execute(
+                f'SELECT rowid, sid, rid, body FROM {table} WHERE rowid > ? AND rowid <= ? ORDER BY rowid',
+                (after, through)).fetchall():
+            try:
+                body = json.loads(raw)
+            except (TypeError, ValueError):
+                body = None
+            yield rowid, sid, rid, body
+
+    def catch_up(self):
+        """Derive the rows another writer wrote since (the rows past each remembered highest rowid), skipping those this
+        process derived at their write point; a missing or broken agenda is rebuilt."""
+        if self.through is None:
+            self.rebuild()
+            return
+        heads = self.heads()
+        if all(heads[table] <= self.through[table] for table in TABLES):
+            return
+        with self.store.batch():
+            for table in TABLES:
+                if heads[table] <= self.through[table]:
+                    continue
+                own = self.own[table]
+                for rowid, sid, rid, body in self.rows(table, self.through[table], heads[table]):
+                    if rowid not in own:
+                        self.write(table, sid, rid, derive(table, body))
+            self.remember(heads)
+
+    # @beacon[
+    #   id=opc@agenda.rebuild,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=The agenda from the journal tables, whole: at attach for a new or dropped table (or a lost meta.agenda_through), and after a failed agenda write; every entry re-derived by the one rule and the remembered rowids reset, in one transaction.,
+    # ]
+    def rebuild(self):
+        """Every entry from the journal tables, in one transaction (a new or dropped table, or a failed write)."""
+        exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agenda'").fetchone()
+        with self.store.batch():
+            if not exists:
+                self.create()
+            heads = self.heads()
+            self.db.execute('DELETE FROM agenda')
+            for table in TABLES:
+                for rowid, sid, rid, body in self.rows(table, 0, heads[table]):
+                    kinds = derive(table, body)
+                    if kinds:
+                        self.write(table, sid, rid, kinds)
+            for seen in self.own.values():
+                seen.clear()
+            self.remember(heads)
+
+    def health(self):
+        return {'agenda': 1}

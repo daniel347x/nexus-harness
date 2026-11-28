@@ -145,20 +145,15 @@ class Pass:
 
 
 PASSES = [
-    Pass('Supervisor.tick, every part due', lambda host, now: due(host) or host.supervisor.tick(),
-         known='the tick reads every recovery, every quota episode and the observer rows, and the orphan recheck '
-               'walks every record'),
-    Pass('Host.lifecycle_tick, every part due', lambda host, now: due(host) or host.lifecycle_tick(),
-         known='its observer publication filters every observer row and its orphan recheck walks every record'),
-    Pass('Host.recheck_orphans', lambda host, now: host.recheck_orphans(),
-         known='walks every record in the cache for ownership_unknown'),
-    Pass('Host.publish_observer_reports', lambda host, now: host.publish_observer_reports(),
-         known='a SQL filter over every observer_recoveries row'),
-    Pass('QuotaWake.tick', lambda host, now: host.supervisor.quota_wake.tick(now),
-         known='decodes every quota episode each second'),
-    Pass('ConductorNotices.tick', lambda host, now: due(host) or host.supervisor.conductor_notices.tick(now),
-         known='a SQL filter over every observer_recoveries row'),
+    # Line E: every part reads the agenda's due entries, the live sessions and the cards' ownership_unknown index.
+    Pass('Supervisor.tick, every part due', lambda host, now: due(host) or host.supervisor.tick()),
+    Pass('Host.lifecycle_tick, every part due', lambda host, now: due(host) or host.lifecycle_tick()),
+    Pass('Host.recheck_orphans', lambda host, now: host.recheck_orphans()),
+    Pass('Host.publish_observer_reports', lambda host, now: host.publish_observer_reports()),  # line E: the agenda
+    Pass('QuotaWake.tick', lambda host, now: host.supervisor.quota_wake.tick(now)),  # line E: the agenda
+    Pass('ConductorNotices.tick', lambda host, now: due(host) or host.supervisor.conductor_notices.tick(now)),
     Pass('Host.channel_storage_tick', lambda host, now: host.channel_storage_tick()),
+    Pass('agenda.due', lambda host, now: host.agenda.due(now, 100)),  # line E: what every clock pass reads
 ]
 
 
@@ -185,6 +180,8 @@ def stores(tmp_path_factory):
 @pytest.fixture(scope='session')
 def hosts(stores):
     opened = {n: host_on(root) for n, root in stores.items()}
+    for host in opened.values():
+        host.catalog.run_pending(budget=60)  # line E ([ap:BQKQDF] 90(3)): every card built, the steady state measured
     yield opened
     for host in opened.values():
         close(host)

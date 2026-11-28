@@ -233,8 +233,26 @@ class QuotaWake:
         entry = stored.get(best['native_uuid'])
         return self.store.fresh(*entry) if entry is not None and entry[0] is best else best
 
+    # @beacon[
+    #   id=opc@QuotaWake.tick,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=The one-second notice pass over the episodes the agenda names as due (each read by its key): an operator-stopped one whose Send may have been admitted is reconciled, never rearmed; a due one starts one advance task. Without an agenda (a stand-in host), every episode, as before.,
+    # ]
     def tick(self, now):
-        for episode in self.store.records('quota_checks'):
+        agenda = getattr(self.host, 'agenda', None)
+        if agenda is None:
+            episodes = self.store.records('quota_checks')
+        else:
+            episodes = []
+            for kind, sid, rid, _ in agenda.due(now):
+                if kind == 'quota_episode':
+                    episode = self.store.get('quota_checks', sid, rid)
+                    if episode is None:
+                        agenda.cancel(kind, sid, rid)
+                    else:
+                        episodes.append(episode)
+        for episode in episodes:
             key = episode['episode_id']
             if episode.get('status') in OPERATOR_STATUSES:
                 self.reconcile_receipt(episode)  # late admitted delivery is still visible; never rearm

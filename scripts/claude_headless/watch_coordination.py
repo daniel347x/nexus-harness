@@ -84,6 +84,34 @@ class WatchCoordination:
         self.store.put(table, '', body, key)
         self.host.changed.set()
 
+    def open_registrations(self):
+        """The registrations still armed, checking or starting: the agenda's watch entries, each row read by its key
+        (contract rev 1 §9); without an agenda (a stand-in host), every coverage row, as before."""
+        agenda = getattr(self.host, 'agenda', None)
+        if agenda is None:
+            return self.store.records('watch_coverage')
+        rows = []
+        for sid, rid, _ in agenda.entries('watch'):
+            row = self.store.get('watch_coverage', sid, rid)
+            if row is None:
+                agenda.cancel('watch', sid, rid)
+            else:
+                rows.append(row)
+        return rows
+
+    def notice_floor(self):
+        """The highest notice rowid now: every notice of a revision begun now is written past it."""
+        return self.store.db.execute('SELECT COALESCE(MAX(rowid), 0) FROM watch_notices').fetchone()[0]
+
+    def revision_notices(self, value):
+        """The notices a revision may own: those written since it began (``notice_floor``, kept in the coverage state
+        when its revision moves; ``INSERT OR REPLACE`` always takes a new, higher rowid), oldest first. A state written
+        before the floor existed reads every notice, as before."""
+        floor = value.get('notice_floor')
+        floor = floor if type(floor) is int and floor >= 0 else 0
+        return [json.loads(row[0]) for row in self.store.db.execute(
+            'SELECT body FROM watch_notices WHERE rowid > ? ORDER BY rowid', (floor,))]
+
     async def read_directory(self):
         """Read the shared election/routing directory without a synchronous call back into this host."""
         import oc_managers as managers
@@ -172,11 +200,13 @@ class WatchCoordination:
                 return {**value, 'health': 'unknown', 'covering': False, 'owner': 'primary',
                         'reason': self.error or 'coverage observation is stale or not yet available'}
             health, reason = self.health(value.get('selected'), self.registration(value.get('selected')), self.clock())
-            notices = self.store.records('watch_notices')
+            # The eight newest notices by rowid (the order a whole read returned them in), never every notice.
+            notices = [json.loads(row[0]) for row in self.store.db.execute(
+                'SELECT body FROM watch_notices ORDER BY rowid DESC LIMIT 8')][::-1]
             return {**value, 'health': health, 'reason': reason, 'covering': health == 'covering',
                     'owner': 'watch' if health == 'covering' else 'primary',
                     'notices': [{k: n.get(k) for k in ('notice_id', 'revision', 'recipient', 'message_uuid', 'status',
-                                                      'receipt', 'failure')} for n in notices[-8:]]}
+                                                      'receipt', 'failure')} for n in notices]}
         except Exception:
             return unknown()
 
@@ -313,7 +343,7 @@ class WatchCoordination:
             self.next_observation = 0
 
     def _proved_loss(self, record):
-        for r in self.store.records('watch_coverage'):
+        for r in self.open_registrations():
             if (r.get('conversation') == record['execution_id'] and r.get('generation') == record['generation']
                     and r.get('phase') in ('armed', 'checking', 'starting')):
                 self.save('watch_coverage', 'watch:' + r['session'], {**r, 'phase': 'lost',
@@ -337,7 +367,7 @@ class WatchCoordination:
         self.directory = directory
         now = self.clock()
         chosen = managers.current_watch(directory)['id']
-        for r in self.store.records('watch_coverage'):
+        for r in self.open_registrations():
             if r.get('session') and r['session'] != chosen and r.get('phase') in ('armed', 'checking', 'starting'):
                 self.save('watch_coverage', 'watch:' + r['session'], {**r, 'phase': 'superseded',
                           'reason': 'superseded; re-selection does not restore a retired timer', 'updated_at': now})
@@ -358,6 +388,7 @@ class WatchCoordination:
                      None if inbox else (r or {}).get('generation'), primary, generation]
         changed = signature != previous.get('signature')
         revision = self.store.next_watch_revision() if changed else previous.get('revision', 0)
+        floor = self.notice_floor() if changed else previous.get('notice_floor')
         obligation = previous.get('obligation') if not changed else None
         if obligation and obligation.get('primary') != primary:
             obligation = None
@@ -367,7 +398,7 @@ class WatchCoordination:
                  'owner': 'watch' if health == 'covering' else 'primary', 'revision': revision, 'signature': signature,
                  'last_check_at': (r or {}).get('last_check_at') or previous.get('last_check_at'),
                  'next_wake_at': (r or {}).get('next_wake_at'), 'observed_at': now, 'obligation': obligation,
-                 'had_watch': bool(counted or previous.get('had_watch'))}
+                 'had_watch': bool(counted or previous.get('had_watch')), 'notice_floor': floor}
         self.error = None
         self.save('watch_coverage', 'state', value)
         return self.status()
@@ -388,7 +419,7 @@ class WatchCoordination:
                          'reason': self.error, 'observed_at': self.clock()}
                 if previous.get('covering'):
                     revision = self.store.next_watch_revision()
-                    value.update(revision=revision, signature=None,
+                    value.update(revision=revision, signature=None, notice_floor=self.notice_floor(),
                                  obligation={'revision': revision,
                                              'action': 'check_now_restore_loop', 'primary': None})
                 self.save('watch_coverage', 'state', value)
@@ -397,7 +428,7 @@ class WatchCoordination:
         # Retain old admitted receipts, but create only the current obligation for the current primary.
         try:
             value = self.load()
-            notices = self.store.records('watch_notices')
+            notices = self.revision_notices(value)  # the current revision's are among them; older ones are filtered
             for notice in notices:
                 if notice['revision'] == value['revision'] and notice['status'] not in ('sent', 'uncertain', 'not_delivered'):
                     await self.reconcile(notice)

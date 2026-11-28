@@ -30,9 +30,10 @@ def recount(host):
 def assert_counters(host):
     expected, health = recount(host), host.rows_health()
     counters = host.store.row_counters()
-    assert set(health) == {'status', 'error', 'remaining_sessions', 'built_through', 'unreadable'}
+    # Line E: health carries no per-conversation built_through map; the store's committed counters keep it.
+    assert set(health) == {'status', 'error', 'remaining_sessions', 'unreadable'}
     assert health['remaining_sessions'] == counters.remaining_sessions == expected['remaining_sessions']
-    assert health['built_through'] == counters.built_through == expected['built_through']
+    assert counters.built_through == expected['built_through']
     assert sorted(health['unreadable']) == sorted(counters.unreadable) == expected['unreadable']
     assert counters.behind_sets == expected['behind_sets']
     assert counters.behind_events == expected['behind_events']
@@ -64,7 +65,7 @@ def test_rows_counters_follow_appends_backfill_ranges_rollback_and_restart(tmp_p
             for _ in range(503):
                 host.store.event(other, 1, 'ignored')  # Global sequence gaps are not this sid's debt.
                 host.store.event(sid, 1, 'ignored')
-            assert host.rows_health()['built_through'] == baseline['built_through']
+            assert host.store.row_counters().built_through == baseline['built_through']
             assert host.store.row_counters().behind_sets == 0  # No pre-commit publication.
         assert assert_counters(host)['behind_events'] == 503
         trace = []
@@ -199,13 +200,14 @@ def test_health_preserves_rows_shape_without_per_call_row_set_reads(tmp_path):
         async def calls():
             for _ in range(20):
                 reply = await host.dispatch({'method': 'health', 'params': {}})
-                assert len(reply['rows_backfill']['built_through']) == 30
-                reply['rows_backfill']['built_through'].clear()  # Returned maps are not the cache's objects.
+                # Line E: no per-conversation map, so the reply does not grow with the sets kept.
+                assert set(reply['rows_backfill']) == {'status', 'error', 'remaining_sessions', 'unreadable'}
+                reply['rows_backfill']['unreadable'].clear()  # Returned lists are not the cache's objects.
         asyncio.run(calls())
         host.store.db.set_trace_callback(None)
         assert not any('FROM row_sets' in sql for sql in trace)
         assert not any('COUNT(' in sql for sql in trace)
-        assert len(host.rows_health()['built_through']) == 30
+        assert len(host.store.row_counters().built_through) == 30 and 'built_through' not in host.rows_health()
     finally:
         close(host)
 

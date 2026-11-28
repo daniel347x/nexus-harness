@@ -14,9 +14,10 @@ DEAD = {'pid': 2 ** 30 + 7, 'start_ticks': '1', 'boot_id': 'not-this-boot'}  # n
 
 
 def snapshot(store):
-    """Every table but meta, order-free: what a walk could have written."""
+    """Every table but meta and the Catalog's own attach bookkeeping (catalog_meta: its clock anchor moves at every
+    attach), order-free: what a walk could have written."""
     tables = [r[0] for r in store.db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta','sqlite_sequence')")]
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta','sqlite_sequence','catalog_meta')")]
     return {t: sorted(repr(tuple(row)) for row in store.db.execute(f'SELECT * FROM {t}')) for t in tables}
 
 
@@ -105,7 +106,9 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
             'failed_before': ended(host, reconstruction_error='KeyError'),
         }
         walked = {name: record['native_uuid'] for name, record in walked.items()}
-        walked.update(watched=watched, open_recovery=open_recovery, open_input=open_input, unmarked_missing=unmarked)
+        # Line E ([ap:BQKQDF] 90(1)): a receipt outside its record's pending list gates no input, so it owes no walk.
+        walked.update(watched=watched, open_recovery=open_recovery, unmarked_missing=unmarked)
+        finished['open_input'] = open_input
         close(host)
         calls = []
         original = Host.reconstruct
@@ -135,7 +138,11 @@ def test_an_unreadable_store_fact_walks_every_record_and_a_strange_record_still_
         record = host.store.get('sessions', strange)
         record['generation'] = [1]  # unhashable: the rule cannot judge it, reconstruction marks it
         host.store.put('sessions', strange, record)
-        host.store.db.execute("INSERT INTO receipts VALUES (?,?,?)", (str(uuid.uuid4()), 'bad', 'not json'))
+        # Line E: the start reads no receipt (90(1)); an armed watch row damaged in place is a fact it reads and cannot.
+        host.store.put('watch_coverage', '', {'session': 'w', 'phase': 'armed', 'conversation': 'cc-none',
+                                              'generation': 1}, 'bad')
+        host.agenda.due(0)  # a tick: the agenda remembers the row, so the damage below is not re-derived at start
+        host.store.db.execute("UPDATE watch_coverage SET body='not json' WHERE rid='bad'")
         host.store.db.commit()
         close(host)
         host = host_at(tmp_path)
@@ -143,7 +150,7 @@ def test_an_unreadable_store_fact_walks_every_record_and_a_strange_record_still_
         assert host.startup['finished_skipped'] == 0
         assert host.startup['reconstructed'] == len(sids) + 1
         assert host.store.get('sessions', strange)['reconstruction_error'] == 'TypeError'
-        host.store.db.execute("DELETE FROM receipts WHERE mid='bad'")
+        host.store.db.execute("DELETE FROM watch_coverage WHERE rid='bad'")
         host.store.db.commit()
         close(host)
         host = host_at(tmp_path)

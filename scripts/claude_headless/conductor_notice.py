@@ -155,7 +155,20 @@ class ConductorNotices:
         if now < self.next_scan:
             return
         self.next_scan = now + SCAN
-        for record in self.store.records('observer_recoveries', where=OPEN_NOTICE_ROWS):
+        agenda = getattr(self.host, 'agenda', None)
+        if agenda is None:
+            records = self.store.records('observer_recoveries', where=OPEN_NOTICE_ROWS)
+        else:
+            # Only the operations the agenda names with a notice due now: each row is read by its key.
+            records = []
+            for kind, sid, rid, _ in agenda.due(now):
+                if kind == 'notice':
+                    record = self.store.get('observer_recoveries', sid, rid)
+                    if record is None:
+                        agenda.cancel(kind, sid, rid)
+                    else:
+                        records.append(record)
+        for record in records:
             for program, entry in (record.get('conductor_notices') or {}).items():
                 if entry.get('status') not in OPEN or now < (entry.get('next_attempt_at') or 0):
                     continue

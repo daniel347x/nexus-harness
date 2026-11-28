@@ -871,6 +871,12 @@ class Supervisor:
     def attention_for(self, sid):
         return [dict(entry) for (key, _), entry in self.attention.items() if key == sid]
 
+    # @beacon[
+    #   id=opc@Supervisor.tick,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The one-second supervision pass over what is live and what is due only (contract rev 1 §9): the host's lifecycle tick, the notice, watch and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (a recovery's row read by its key); a recovery whose attention was set and that is no longer due passes. Without an agenda (a stand-in host), every recovery row, as before.,
+    # ]
     async def tick(self):
         """Observe coverage and live-host sign-in deadlines without holding this lifecycle loop."""
         await self.host.lifecycle_tick()
@@ -893,13 +899,33 @@ class Supervisor:
                 self.session_failure(session.sid, 'quota_halt', error)
             else:
                 self.session_passed(session.sid, 'quota_halt')
-        for recovery in self.store.records('recoveries'):
+        agenda = getattr(self.host, 'agenda', None)
+        if agenda is None:
+            recoveries = self.store.records('recoveries')
+        else:
+            # The agenda names every scheduled recovery as due (consider_recovery acts on nothing else); each is read
+            # by its key, and one whose row is gone (a forget) owes nothing.
+            recoveries = []
+            for kind, sid, rid, _ in agenda.due(now):
+                if kind == 'recovery':
+                    recovery = self.store.get('recoveries', sid, rid)
+                    if recovery is None:
+                        agenda.cancel(kind, sid, rid)
+                    else:
+                        recoveries.append(recovery)
+        visited = set()
+        for recovery in recoveries:
             sid = str(recovery.get('execution_id') or '')[3:] or '?'
+            visited.add(sid)
             try:
                 self.consider_recovery(recovery, now)
             except Exception as error:
                 self.session_failure(sid, 'recovery', error)
             else:
+                self.session_passed(sid, 'recovery')
+        if agenda is not None:
+            # A recovery no longer due is passed as every recovery row once was: its failure no longer stands.
+            for sid in [key for key, phase in self.attention if phase == 'recovery' and key not in visited]:
                 self.session_passed(sid, 'recovery')
 
     def observe_silence(self, session, now):

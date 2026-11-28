@@ -422,6 +422,11 @@ def fork_call(record):
 from .catalog.rules import (LIST_ENDED_STATES, LIST_SUMMARY_OMITS, LIST_WINDOW_DAYS, _AP_CORE, _PROGRAM_CORE,  # noqa: E402,F401
                             _PROGRAM_HANDLE, is_kept as list_kept_regardless_of_age, is_live as list_live,
                             program_of as list_program, recency as list_recency)
+from .catalog.rules import start_settled  # noqa: E402  (line E: the card's settled, finished_at_start's record half)
+
+START_BY_INDEX = False
+"""Line E's start by index (``Host.walk_at_start``): off in leg 1, so every start walks every record as before; leg 2
+turns it on once the start tests are reconciled with it (a third start in its own test fell back to the whole walk)."""
 
 
 # Observer publication is background bookkeeping: one pass every OBSERVER_PUBLISH_CADENCE seconds (its own outage retry
@@ -2220,7 +2225,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership, skipping tombstones and finished records (finished_at_start) and counting both in startup; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10: each None until its line lands) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. The walk goes by index while the Catalog serves (walk_at_start: unsettled cards plus what the agenda names), else every record; tombstones and finished records (finished_at_start) are skipped and counted in startup. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2320,8 +2325,9 @@ class Host:
         # plus PID/start witness survives host death. Uncertain claims NEVER replay.
         # reconstruct owns one batch per record. Its failure has already rolled back before the
         # separate reconstruction_failed marker; the next record never shares that transaction.
-        # Tombstones and finished records are skipped from the cache's own objects (read, never changed):
-        # reconstruction would leave them exactly as they are, so startup stops growing with history.
+        # Tombstones and finished records are skipped (read, never changed): reconstruction would leave them exactly as
+        # they are. While the Catalog serves, a settled card is not even read (walk_at_start), so startup stops
+        # growing with history; otherwise every record is judged, from the record cache's own objects.
         stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
         for sid, error in self.store.unreadable_sessions.items():
@@ -2330,7 +2336,11 @@ class Host:
                 key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
                     'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
         unsettled = self.unsettled_at_start()
-        for _, stored, text in self.store.cached_sessions():
+        walk = self.walk_at_start(unsettled)  # by index when the Catalog serves (line E); else every record
+        self.startup['walk'] = 'whole' if walk is None else 'index'
+        if walk is None:
+            walk = [(stored, text) for _, stored, text in self.store.cached_sessions()]
+        for stored, text in walk:
             if stored.get('archived'):
                 continue
             try:
@@ -2550,6 +2560,7 @@ class Host:
             base['run_dir'] = str(self.root / sid / Path(base['run_dir']).name)
         if transcript is not None:
             base['native_transcript_path_expected'] = transcript
+        if not (self.root / sid).is_dir(): base['session_directory_missing'] = True  # line E ([ap:BQKQDF] 90(2)): no start stats a settled record's folder  # noqa: E501,E701
         with self.store.batch():
             self.store.put('sessions', sid, base)
             for stream in ('stdout', 'stderr', 'stdin'):
@@ -2654,9 +2665,14 @@ class Host:
             raise
 
     def resume_forgets(self):
-        """After bind only: pending tombstones and the junk marker resume on the one worker."""
-        for sid, record, _ in self.store.cached_sessions():
-            if record.get('archived') and record.get('forget_pending'):
+        """After bind only: pending tombstones (the cards' forget_pending index while the Catalog serves) and the junk
+        marker resume on the one worker."""
+        for sid in self.cards_where('forget_pending=1'):
+            try:
+                record = self.store.get('sessions', sid)
+            except (ValueError, TypeError):
+                continue  # undecodable: the inventory omits it, as before
+            if record and record.get('archived') and record.get('forget_pending'):
                 self.queue_forget(sid)
         junk = self.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()
         if junk and json.loads(junk[0]).get('status') == 'started':
@@ -2716,15 +2732,20 @@ class Host:
     #   id=opc@Host.rows_health,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=The existing five-key rows-health answer from committed in-memory counters and maps, never decoding row-set bodies per call; unreadable stays in remaining_sessions and its own list, while complete still means no queued worker debt.,
+    #   comment=The rows-health answer, four keys (status, error, remaining_sessions, unreadable; the per-conversation built_through map is gone, line E): inline from the committed in-memory counters, never decoding row-set bodies per call; in file mode from the Projector's own report (projector.health, R1.10). Unreadable stays in remaining_sessions and its own list, while complete still means no queued worker debt.,
     # ]
     def rows_health(self):
         """Report committed progress without row-set reads; unreadable still counts as not complete."""
+        projector_ = getattr(self, 'projector', None)
+        if projector_ is not None:  # file mode (line R1): the legacy tables are frozen; the Projector's sets are the rows
+            facts = projector_.health()
+            return {'status': facts.get('status'), 'error': facts.get('error'),
+                    'remaining_sessions': facts.get('remaining_sessions'),
+                    'unreadable': list(facts.get('unreadable') or [])}
         counters = self.store.row_counters()
         return {'status': self.rows_backfill_status,
                 'error': getattr(self, 'rows_backfill_error', None),
                 'remaining_sessions': counters.remaining_sessions,
-                'built_through': dict(counters.built_through),
                 'unreadable': list(counters.unreadable)}
 
     # @beacon[
@@ -2748,14 +2769,20 @@ class Host:
     #   id=opc@Host.load_health,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Additive cheap load facts: committed queued/running set and exact event debt, 60-second ticker lag maximum, this start's timings/seed count and existing bound-receipt instant, plus WAL stat and available filesystem bytes; unreadable sets are not perpetual catch-up debt.,
+    #   comment=Additive cheap load facts: committed queued/running set and exact event debt (in file mode the Projector's own, projector.health, R1.10), 60-second ticker lag maximum, this start's timings, walk and counts (startup) and existing bound-receipt instant, plus WAL stat and available filesystem bytes; unreadable sets are not perpetual catch-up debt.,
     # ]
     def load_health(self):
         """Small counters and filesystem facts; unknown stat failures stay unknown, never gate health."""
         now = self.monotonic()
         while self.loop_lag_samples and self.loop_lag_samples[0][0] < now - LOOP_LAG_WINDOW_SECONDS:
             self.loop_lag_samples.popleft()
-        counters = self.store.row_counters()
+        projector_ = getattr(self, 'projector', None)
+        if projector_ is not None:  # file mode (line R1): the Projector's own debt, under the same two keys
+            facts = projector_.health()
+            behind_sets, behind_events = facts.get('behind_sets'), facts.get('behind_events')
+        else:
+            counters = self.store.row_counters()
+            behind_sets, behind_events = counters.behind_sets, counters.behind_events
         try:
             wal_bytes = (self.root / 'host.sqlite3-wal').stat().st_size
         except FileNotFoundError:
@@ -2768,7 +2795,7 @@ class Host:
         except OSError:
             free_bytes = None
         return {'loop_lag_ms_max_60s': round(max((lag for _, lag in self.loop_lag_samples), default=0), 3),
-                'rows_behind_sets': counters.behind_sets, 'rows_behind_events': counters.behind_events,
+                'rows_behind_sets': behind_sets, 'rows_behind_events': behind_events,
                 'startup': dict(self.startup), 'wal_bytes': wal_bytes, 'free_bytes': free_bytes}
 
     def row_state(self, execution_id):
@@ -2814,55 +2841,97 @@ class Host:
         return projector.answer(self.store, 'row_diagnostics', {'execution_id': execution_id, 'scope': scope,
             'offset': offset, 'limit': limit})
 
+    # @beacon[
+    #   id=opc@Host.unsettled_at_start,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=What a start owes beyond the records themselves: each conversation with an open recovery and each armed watch, both from the agenda (contract rev 1 §9; the journal tables themselves without one). Every receipt that still gates input is in its record's pending_message_uuids, which the record rule judges ([ap:BQKQDF] 90(1)): no receipt scan. None (walk every record) after an older writer or when anything is unreadable.,
+    # ]
     def unsettled_at_start(self):
         """``(sids, watched)``: the conversations startup walks whatever their records say, or None (walk every one).
 
-        ``sids`` holds each conversation with a recovery not yet completed, blocked or cancelled, or an input with no
-        result and no release (the receipts' own authority, exactly as ``incomplete_inputs`` judges it: SQL passes
-        every receipt whose ``completed`` is not true, Python decides). ``watched`` holds the (execution id,
-        generation) pairs an armed, checking or starting watch names. Anything unreadable returns None, and so does a
-        start after an older writer (Store.older_writer: its stream-end cache was dropped, so every record is checked)."""
+        ``sids`` holds each conversation with a recovery not yet completed, blocked or cancelled (the agenda's
+        ``recovery`` entries). An input with no result and no release needs no scan: every one that still gates input
+        is in its record's ``pending_message_uuids`` (``rules.start_settled``), and a steer the native queue cancelled
+        no longer gates input, so it keeps its status ([ap:BQKQDF] 90(1)). ``watched`` holds the (execution id,
+        generation) pairs an armed, checking or starting watch names (the agenda's ``watch`` entries, each row read by
+        its key). Without an agenda the journal tables are read whole, as before. Anything unreadable returns None, and
+        so does a start after an older writer (Store.older_writer: its stream-end cache was dropped, so every record is
+        checked)."""
         if getattr(self.store, 'older_writer', False):
             return None
         try:
-            sids = {sid for sid, body in self.store.db.execute('SELECT sid, body FROM recoveries')
-                    if json.loads(body).get('status') not in ('completed', 'blocked', 'cancelled')}
-            for sid, body in self.store.db.execute(
-                    "SELECT sid, body FROM receipts WHERE json_extract(body, '$.completed') IS NOT 1"):
-                receipt = json.loads(body)
-                if not receipt.get('completed') and not released_receipt(receipt):
-                    sids.add(sid)
-            watched = {(r.get('conversation'), r.get('generation')) for r in self.store.records('watch_coverage')
+            agenda = getattr(self, 'agenda', None)
+            if agenda is None:
+                sids = {sid for sid, body in self.store.db.execute('SELECT sid, body FROM recoveries')
+                        if json.loads(body).get('status') not in ('completed', 'blocked', 'cancelled')}
+                watches = [r for r in self.store.records('watch_coverage')]
+            else:
+                sids = {sid for sid, _, _ in agenda.entries('recovery')}
+                watches = [r for r in (self.store.get('watch_coverage', sid, rid)
+                                       for sid, rid, _ in agenda.entries('watch')) if r is not None]
+            watched ={(r.get('conversation'), r.get('generation')) for r in watches
                        if r.get('phase') in ('armed', 'checking', 'starting')}
         except Exception:
             return None
         return sids, watched
 
+    def walk_at_start(self, unsettled):
+        """The records this start walks, as ``(stored record, its text)``: by index when the Catalog serves (every card
+        not settled and not a tombstone, plus every conversation ``unsettled`` names), in table order; otherwise None,
+        and the caller walks every record. A start after an older writer, or with ``unsettled`` unknown, is never by
+        index: the cards may not hold what it wrote."""
+        catalog_ = getattr(self, 'catalog', None)
+        if (not START_BY_INDEX or unsettled is None or catalog_ is None or not catalog_.serving()
+                or getattr(self.store, 'older_writer', False)):
+            return None
+        sids, watched = unsettled
+        wanted = {sid for (sid,) in self.store.db.execute(
+            "SELECT sid FROM cards WHERE settled=0 AND phase!='tombstone'")}  # the cards' partial index
+        wanted |= set(sids)
+        wanted |= {execution[3:] for execution, _ in watched if isinstance(execution, str) and execution.startswith('cc-')}
+        found, chosen = sorted(wanted), []
+        for start in range(0, len(found), 500):
+            part = found[start:start + 500]
+            chosen.extend(tuple(row) for row in self.store.db.execute(
+                f"SELECT rowid, sid FROM sessions WHERE sid IN ({','.join('?' * len(part))})", part))
+        walked = []
+        for _, sid in sorted(chosen):
+            row = self.store.db.execute('SELECT CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
+            try:
+                text = row[0].decode('utf-8')
+                walked.append((self.store.decode_session(text), text))
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                continue  # undecodable: named by the inventory's own incident (unreadable_sessions), never walked
+        return walked
+
+    CARD_SELECTIONS = {"state='ownership_unknown'": lambda record: record.get('state') == 'ownership_unknown',
+                       'forget_pending=1': lambda record: bool(record.get('forget_pending'))}
+    """The cards' partial indexes line E reads (contract rev 1 §2, §10), each with the record rule it indexes."""
+
+    def cards_where(self, condition):
+        """The sids one of the cards' partial indexes selects (CARD_SELECTIONS) while the Catalog serves; otherwise the
+        same rule over the record cache, as before the Catalog."""
+        catalog_ = getattr(self, 'catalog', None)
+        if catalog_ is not None and catalog_.serving():
+            return [sid for (sid,) in self.store.db.execute(f'SELECT sid FROM cards WHERE {condition}')]
+        rule = self.CARD_SELECTIONS[condition]
+        return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
+
     # @beacon[
     #   id=opc@Host.finished_at_start,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Startup's skip rule for a finished record: owner proved gone with no input, recovery or watch owed, no stale native marker or uncertain evidence, and a missing directory already recorded. Reconstruction would leave such a record exactly as it is; anything uncertain is walked. No probe but one directory stat for an unmarked record; never a write.,
+    #   comment=Startup's skip rule for a finished record: the card's record-only rule (catalog.rules.start_settled) plus what a record cannot say: no open recovery or receipt (sids), no armed watch, and a missing directory already recorded. Reconstruction would leave such a record exactly as it is; anything uncertain is walked. No probe but one directory stat for an unmarked record; never a write.,
     # ]
     def finished_at_start(self, record, sids, watched):
-        """True when reconstruction would leave this record (the record cache's own object: read, never changed)
-        exactly as it is, so startup skips it as it skips a tombstone. Each clause is something ``reconstruct``
-        would act on: a live or unproved owner, a ``launch_failed`` it would restate as exited, pending input or
-        recovery, a watch to mark lost, retry/background/wake markers to clear, an open turn or usage-limit halt,
-        unindexed or unparseable evidence, a failed earlier reconstruction, an unconfirmed sign-in hint, or a
-        directory gone since it was last walked."""
+        """True when reconstruction would leave this record (read, never changed) exactly as it is, so startup skips
+        it as it skips a tombstone. ``rules.start_settled`` judges the record itself (the card's ``settled``); the
+        clauses here are what a record cannot say: an open recovery or input (``sids``), a watch to mark lost
+        (``watched``), or a directory gone since it was last walked."""
         sid = record.get('native_uuid')
-        if (not owner_proved_gone(record) or sid in sids
-                or (record.get('execution_id'), record.get('generation')) in watched
-                or (record['state'] == 'launch_failed' and record.get('process_witness'))
-                or any(record.get(field) for field in (
-                    'pending_message_uuids', 'pending_recovery', 'native_retry_active', 'background_unsettled',
-                    'background_tasks', 'native_wake_pending', 'protocol_attention', 'reconstruction_error',
-                    'infrastructure_error', 'observation_transition', 'annual_auth_candidate'))
-                or record.get('primary_turn_open') is True):
-            return False
-        halt = quota_halt_active(record)
-        if halt and halt.get('status') != 'closed':
+        if (not start_settled(record) or sid in sids
+                or (record.get('execution_id'), record.get('generation')) in watched):
             return False
         return bool(record.get('session_directory_missing')) or (self.root / sid).is_dir()
 
@@ -3775,12 +3844,19 @@ class Host:
     #   id=opc@Host.recheck_orphans,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); the orphans are found in the record cache and only they are copied; proved absence takes the ended path (a channels generation drains through adoption) and the one proved-loss classifier, never a mark with nothing scheduled; prior evidence is retained.,
+    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); the orphans are found by the cards' ownership_unknown index while the Catalog serves (the record cache otherwise) and only they are read; proved absence takes the ended path (a channels generation drains through adoption) and the one proved-loss classifier, never a mark with nothing scheduled; prior evidence is retained.,
     # ]
     def recheck_orphans(self):
-        # Found in the record cache, and each gets its own copy: recheck_orphan updates the record before writing it.
-        orphans = [self.store.fresh(record, text) for _, record, text in self.store.cached_sessions()
-                   if record.get('state') == 'ownership_unknown' and record.get('native_uuid') not in self.sessions]
+        # Each orphan gets its own copy: recheck_orphan updates the record before writing it.
+        orphans = []
+        for sid in self.cards_where("state='ownership_unknown'"):
+            if sid not in self.sessions:
+                try:
+                    record = self.store.get('sessions', sid)
+                except (ValueError, TypeError):
+                    continue  # undecodable: never rechecked (the inventory omits it), as before
+                if record is not None and record.get('state') == 'ownership_unknown':
+                    orphans.append(record)
         for record in orphans:
             sid = record.get('native_uuid')
             try:
@@ -3844,7 +3920,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only rows still due, filtered in SQLite), every-live-process collection and the 60 s orphan recheck; zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
+    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
@@ -3903,10 +3979,29 @@ class Host:
                     self.disk_full_sessions.discard(sid)
         self.disk_full_sessions.intersection_update(self.sessions)
 
+    # @beacon[
+    #   id=opc@Host.publish_observer_reports,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Background publication of observer recovery reports: only the operations the agenda names as due (enabled, unconfirmed, 30 s past their last attempt), each row read by its key; the per-row checks stay exact and one publish task runs per operation. Without an agenda, a SQL filter over every operation row, as before.,
+    # ]
     def publish_observer_reports(self):
         """Publication is background bookkeeping, never native work or a switch dependency. Only rows still due are
-        read (OBSERVER_PUBLICATION_DUE); the checks below stay exact for each row returned."""
-        for record in self.store.records('observer_recoveries', where=OBSERVER_PUBLICATION_DUE):
+        read (the agenda's observer_publish entries; without one, OBSERVER_PUBLICATION_DUE over every row); the checks
+        below stay exact for each row returned."""
+        agenda = getattr(self, 'agenda', None)
+        if agenda is None:
+            records = self.store.records('observer_recoveries', where=OBSERVER_PUBLICATION_DUE)
+        else:
+            records = []
+            for kind, sid, rid, _ in agenda.due(self.supervisor.clock()):
+                if kind == 'observer_publish':
+                    record = self.store.get('observer_recoveries', sid, rid)
+                    if record is None:
+                        agenda.cancel(kind, sid, rid)
+                    else:
+                        records.append(record)
+        for record in records:
             if record.get('publication_enabled') is False or record.get('publication', {}).get('status') == 'confirmed':
                 continue
             operation_id = record['operation_id']

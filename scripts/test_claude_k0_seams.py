@@ -66,9 +66,9 @@ def test_moved_rules_are_the_old_names():
     # The session's own generation decides, exactly as before the move.
     assert collection.collection_refusal(Session()) == rules.collection_refusal(Session.record, 3)
     assert 'no native effective-settings readback' in collection.collection_refusal(Session())
-    for name in ('start_settled',):  # line E's; line A wrote socket_core, model_key, quota_group, summary_of
-        with pytest.raises(NotImplementedError, match='K0 stub'):
-            getattr(rules, name)({})
+    # Every K0 stub is written (line A socket_core, model_key, quota_group, summary_of; line E start_settled): a
+    # record whose owner is not proved gone is unsettled, a plain exited one settled.
+    assert rules.start_settled({}) is False and rules.start_settled({'owner': 'gone', 'state': 'exited'}) is True
 
 
 def test_catalog_stubs_and_empty_modules():

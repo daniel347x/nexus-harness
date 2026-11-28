@@ -124,7 +124,8 @@ def test_reinstate_insert_strips_only_state_overlay_keys(tmp_path):
                   'run_dir': '/original/' + sid + '/g000004', 'program': '[ap:PROGRAM]',
                   'labels': {'exact': True}, 'socket': '[ap:SOCKET]', **{k: 'overlay' for k in STATE_OVERLAY_KEYS}}
         expected = {k: v for k, v in record.items() if k not in STATE_OVERLAY_KEYS}
-        expected.update(run_dir=str(host.root / sid / 'g000004'), state='exited', owner='gone',
+        # session_directory_missing: line E ([ap:BQKQDF] 90(2)), reinstate marks a folder that is not restored.
+        expected.update(run_dir=str(host.root / sid / 'g000004'), state='exited', owner='gone', session_directory_missing=True,
                         native_transcript_path_expected='/scratch/transcript.jsonl')
         answer = host.reinstate({'execution_id': 'cc-' + sid, 'record': record, 'transcript_path': '/scratch/transcript.jsonl'})
         assert answer['from'] == 'record' and host.store.get('sessions', sid) == expected

@@ -69,14 +69,14 @@ def test_one_bad_record_is_that_sessions_supervision_failure_never_the_fleets(tm
 def test_an_unattributable_tick_failure_is_a_host_marker_that_clears_itself(tmp_path):
     async def scenario():
         host, session, clock = await setup(tmp_path, role='worker')
-        records = host.store.records
+        due = host.agenda.due  # line E: the tick reaches the recovery journal through the agenda
         broken = [True]
 
-        def flaky(table, sid=None):
-            if table == 'recoveries' and broken[0]:
+        def flaky(now, limit=1000):
+            if broken[0]:
                 raise sqlite3.OperationalError('fixture: the journal is unreadable')
-            return records(table, sid)
-        host.store.records = flaky
+            return due(now, limit)
+        host.agenda.due = flaky
         loop = asyncio.create_task(host.supervisor.run())
         try:
             await until(lambda: host.supervision_error == 'OperationalError')
@@ -89,7 +89,7 @@ def test_an_unattributable_tick_failure_is_a_host_marker_that_clears_itself(tmp_
         finally:
             loop.cancel()
             await asyncio.gather(loop, return_exceptions=True)
-            host.store.records = records
+            host.agenda.due = due
             await cleanup(host)
     asyncio.run(scenario())
 

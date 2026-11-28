@@ -9,16 +9,17 @@ anywhere is a bug (``scripts/test_claude_rules_bite.py`` fails on one).
 
 K0 moved the rules that existed as functions; line A moved ``socket_core`` and ``summary_of`` (``host.list_view``
 keeps its inline copies only while it is the frozen oracle, contract clarification [ap:BQKQDF] 8) and wrote
-``model_key``, ``quota_group`` and ``has_fault`` with the cards. ``start_settled`` (the record-only clauses of
-``Host.finished_at_start``) is line E's stub. ``RULES_VERSION`` names this file's card-derived rules: any change to
-one of them bumps it, and the Catalog restages every card once, in bounded batches.
+``model_key``, ``quota_group`` and ``has_fault`` with the cards; line E moved ``start_settled`` (the record-only
+clauses of ``Host.finished_at_start``). ``RULES_VERSION`` names this file's card-derived rules: any change to one of
+them bumps it, and the Catalog restages every card once, in bounded batches.
 """
 import json
 import math
 import re
 
-RULES_VERSION = 1
-"""The version of the rules a card is derived with (catalog_meta's ``rules_version``); bump it with any rule change."""
+RULES_VERSION = 2
+"""The version of the rules a card is derived with (catalog_meta's ``rules_version``); bump it with any rule change
+(2: ``start_settled`` gives every card its real ``settled``, line E)."""
 
 LIST_ENDED_STATES = ('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected')
 """The states the pane's ClaudeFacade._ended calls ended (beside an owner gone or draining, or an exit code)."""
@@ -260,10 +261,36 @@ def summary_of(row):
     return {**{key: value for key, value in row.items() if key not in LIST_SUMMARY_OMITS}, "summary": True}
 
 
-def _owed(name, line):
-    raise NotImplementedError(f'catalog.rules.{name} is a K0 stub: {line} moves today\'s code here (contract rev 1 §3)')
+START_UNSETTLED_FIELDS = ('pending_message_uuids', 'pending_recovery', 'native_retry_active', 'background_unsettled',
+                          'background_tasks', 'native_wake_pending', 'protocol_attention', 'reconstruction_error',
+                          'infrastructure_error', 'observation_transition', 'annual_auth_candidate')
+"""The record fields a start's reconstruction acts on while any is set: pending input or recovery, retry, background,
+wake or protocol markers to clear, a failed earlier reconstruction or durability, a switch in flight, an unconfirmed
+sign-in hint."""
 
 
+# @beacon[
+#   id=opc@rules.start_settled,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=The card's settled: true when a start's reconstruction would leave this record exactly as it is, judged on the record alone (owner proved gone, no launch_failed witness, none of START_UNSETTLED_FIELDS, no open turn, no live usage-limit halt); anything it cannot read is unsettled. Host.finished_at_start adds what a record cannot say.,
+# ]
 def start_settled(record):
-    """The record-only clauses of ``Host.finished_at_start`` (the card's ``settled``)."""
-    _owed('start_settled', 'line A or E')
+    """The record-only clauses of ``Host.finished_at_start`` (the card's ``settled``): True when a start's
+    reconstruction would leave this record exactly as it is, as far as the record itself can say. Each failing clause is
+    something ``reconstruct`` would act on: a live or unproved owner, a ``launch_failed`` it would restate as exited, a
+    field of :data:`START_UNSETTLED_FIELDS`, an open turn, or a usage-limit halt not yet closed. What a record cannot
+    say (an open recovery or watch, the session's folder) stays ``finished_at_start``'s. A record shape this cannot read
+    is unsettled: a start walks it, and reconstruction judges and marks it."""
+    from ..settlement import owner_proved_gone
+    from ..supervision import quota_halt_active
+    try:
+        if (not owner_proved_gone(record)
+                or (record.get('state') == 'launch_failed' and record.get('process_witness'))
+                or any(record.get(field) for field in START_UNSETTLED_FIELDS)
+                or record.get('primary_turn_open') is True):
+            return False
+        halt = quota_halt_active(record)
+        return not (halt and halt.get('status') != 'closed')
+    except Exception:
+        return False
