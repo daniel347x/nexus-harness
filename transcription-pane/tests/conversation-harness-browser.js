@@ -2148,8 +2148,12 @@
           reader24.release(p.request.id,{reply:replyPage(view,[meta,receipt],{eventUpdates:[latest],deltaCursor:ordinary?.reply.deltaCursor || null})});
         };
         release(b);release(phone);release(a);await reads;
+        const proseText=row=>{
+          const copy=row.prose.cloneNode(true);for(const node of copy.querySelectorAll('.event-read-room,.code-copy'))node.remove();
+          return copy.textContent;
+        };
         report('only the held tab keeps its exact selected words and mounted body',words===partial.text&&selection.toString()===words&&
-          selection.anchorNode===anchor&&selection.anchorOffset===offset&&row.prose.textContent===partial.text&&
+          selection.anchorNode===anchor&&selection.anchorOffset===offset&&proseText(row)===partial.text&&
           b.api.state.rows.get(partial.recordRef)?.copySource===latest.text);
         const observe=actor=>{
           const r=actor.api.state.rows.get(partial.recordRef),f=r?.facts,items=actor.api.state.roundItems || [];
