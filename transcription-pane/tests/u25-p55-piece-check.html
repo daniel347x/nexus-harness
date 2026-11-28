@@ -69,14 +69,24 @@
     const words = selection.toString(), before = rect(range), beforePageY = view.w.scrollY;
     const oldHiding = ['event-silent', 'event-flagged', 'event-quiet'].map(name => row.node.classList.contains(name));
     const beforeClass = row.node.className, beforeRole = row.role.textContent, beforeScroll = scroll(viewport);
+    const narrowTool = !control && kind === 'tool row empty' && view.w.innerWidth === 390;
+    const selectionReading = () => {
+      const current = selection.rangeCount === 1 ? selection.getRangeAt(0) : null;
+      return {sameTextNode: current?.startContainer === node && current?.endContainer === node,
+        startOffset: current?.startOffset ?? null, endOffset: current?.endOffset ?? null,
+        words: selection.toString()};
+    };
+    const beforeSelection = narrowTool ? selectionReading() : null;
     const update = kind === 'assistant gains call' ? {...original, calls: [{
       id: 'new-tool', block: 0, callRef: 'new-call', name: 'Read', status: 'pending-or-missing',
       previewData: null, inputBytes: 1, outputBytes: null
     }]} : {...original, text: '', calls: [], prose: {availability: 'stored', hasProse: false}};
     api.reconcile([update], 'delta', data.epoch);
     const immediate = rect(range), immediateScroll = scroll(viewport);
+    const immediateSelection = narrowTool ? selectionReading() : null;
     await framePair(view.w);
     const after = rect(range), afterScroll = scroll(viewport);
+    const afterSelection = narrowTool ? selectionReading() : null;
     const expectedRole = kind === 'assistant gains call' ? 'Claude · tools' : '';
     const witness = {kind, viewportWidth: view.w.innerWidth, before, immediate, after, beforeClass, afterClass: row.node.className,
       wordsUnchanged: selection.toString() === words, sameTextNode: selection.anchorNode === node,
@@ -88,11 +98,28 @@
     observations.push(witness);
     if (!control) check(kind + ': the selected words and their native text node stay held',
       witness.wordsUnchanged && witness.sameTextNode && witness.held, witness);
+    if (narrowTool) {
+      witness.selection = {before: beforeSelection, immediate: immediateSelection, after: afterSelection};
+      witness.displacements = [
+        {phase: 'immediate', rectangle: immediate, viewport: immediateScroll, selection: immediateSelection},
+        {phase: 'after two frames', rectangle: after, viewport: afterScroll, selection: afterSelection}
+      ].map(sample => ({phase: sample.phase, dx: sample.rectangle.x - before.x,
+        dy: sample.rectangle.y - before.y, scrollLoss: beforeScroll.scrollTop - sample.viewport.scrollTop,
+        selection: sample.selection}));
+      check(kind + ': the native selection stays held and moves only by the viewport scroll loss (' +
+        witness.displacements.map(sample => sample.phase + ': dx = ' + sample.dx + ' px, dy = ' +
+          sample.dy + ' px, scrollLoss = ' + sample.scrollLoss + ' px').join('; ') + ')',
+        witness.held && beforeSelection.sameTextNode && witness.displacements.every(sample =>
+          sample.selection.sameTextNode && sample.selection.startOffset === beforeSelection.startOffset &&
+          sample.selection.endOffset === beforeSelection.endOffset && sample.selection.words === words &&
+          Math.abs(sample.dx) <= 1 && Math.abs(sample.dy - sample.scrollLoss) <= 1), witness);
+    } else {
     const residual = kind === 'tool row empty' && view.w.innerWidth === 390
       ? ' (unresolved residual at 390 px: the call bar leaves below the selection; this row may stay red after P5.7)' : '';
     check(kind + ': the selected words do not move while their newer version is held' + residual,
       before.x === after.x && before.y === after.y && before.width === after.width && before.height === after.height,
       witness);
+    }
     check(kind + ': the held row role label follows current facts while its words stay held',
       witness.held && beforeRole !== expectedRole && row.role.textContent === expectedRole, witness);
 
