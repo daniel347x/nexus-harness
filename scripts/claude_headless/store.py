@@ -149,6 +149,14 @@ class RowSetCounters:
 #   comment=Private append-only native bytes with durable event cursors and exact send receipts; raw fsync precedes each read batch and its committed caches. Session inventories omit undecodable rows without changing their bytes while exact lookup still raises; independent alarms and observations retain exact obligations.,
 # ]
 class Store:
+    # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
+    # stand-in, item 37, or any other) commits inline exactly as before R2; __init__ sets the same values.
+    commit_seq = 0
+    sync_hook = None
+    raw_hook = None
+    defer = 0
+    record_filter = None
+
     def __init__(self, root):
         opened_at = time.monotonic()
         self.root = private_dir(root)
