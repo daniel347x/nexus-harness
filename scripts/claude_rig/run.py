@@ -937,13 +937,25 @@ def crash_verdict(rig, acknowledged, killed_at, power):
             'SELECT 1 FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone() is None)
         # Every acknowledged Send's receipt state now, and apart, those its stand-in never read (a power cut kills
         # the CLI too).
-        receipts, undelivered = {}, {}
+        receipts, undelivered, undelivered_detail = {}, {}, []
         for eid, mid in acknowledged:
             row = db.execute('SELECT body FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone()
-            status = json.loads(row[0]).get('status') if row else 'no receipt'
+            body = json.loads(row[0]) if row else {}
+            status = body.get('status') if row else 'no receipt'
             receipts[status] = receipts.get(status, 0) + 1
             if mid not in delivered:
                 undelivered[status] = undelivered.get(status, 0) + 1
+                if len(undelivered_detail) < 10:  # kept for diagnosis: the rig's scratch store is removed after
+                    record = db.execute('SELECT record FROM sessions WHERE sid=?', (eid[3:],)).fetchone()
+                    record = json.loads(record[0]) if record else {}
+                    undelivered_detail.append({
+                        'execution_id': eid, 'mid': mid, 'receipt': {key: body.get(key) for key in (
+                            'status', 'durable', 'written', 'acknowledged', 'started', 'completed', 'queued',
+                            'priority', 'kind')},
+                        'record': {'state': record.get('state'), 'owner': record.get('owner'),
+                                   'pending': mid in (record.get('pending_message_uuids') or []),
+                                   'pending_count': len(record.get('pending_message_uuids') or []),
+                                   'pending_recovery': record.get('pending_recovery')}})
         integrity = db.execute('PRAGMA quick_check').fetchone()[0] if power else None
         epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
         indexed = db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
@@ -953,6 +965,7 @@ def crash_verdict(rig, acknowledged, killed_at, power):
     out = {'acknowledged_sends': len(acknowledged), 'acknowledged_without_receipt': missing_receipt,
            'acknowledged_never_delivered': sum(1 for _, mid in acknowledged if mid not in delivered),
            'never_delivered_receipts': undelivered, 'receipts_of_acknowledged': receipts,
+           'never_delivered_detail': undelivered_detail,
            'message_uuids_delivered_twice': double_messages, 'callback_answers_delivered_twice': double_answers,
            'callback_answers_after_the_kill': answers_after,
            'callbacks_unanswered_at_the_end': sum(r.get('unanswered', 0) for r in reports.values()),
