@@ -26,43 +26,87 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): the model's resident rows as round items from facts, the round-reads store it watches, the shared engine's ledger over them; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, lean pages with an ordinary fallback, retained on failure and retried, no cap), its totals (complete only for the counted membership, outline view and epoch) and a Programs row's count.,
+  //   comment=The one Rounds owner of a conversation view (C6): membership and exact order facts from the model's rows, patch-derived changed stretches consumed by one shared-engine pass, the round-reads store and ledger; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, ordinary fallback, retained on failure and retried, no cap), its certified totals and a Programs row's count.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
     const facts = new Map();   // rowId → {signature, projection, item}: each resident row projected once per version
     let list = null, dirty = true, cleared = false, watched = null, watchKey = null;
+    let orderFacts = null, positions = new Map(), sent = null, seam = null, placeable = true;
+    const changed = new Set(), removed = new Map();
     const outlines = new Map(), outlineState = new WeakMap();
     let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null, latestCoverage = null;
     const count = {value: null, partial: true, refreshing: false, unsupported: false,
       sig: undefined, revision: null, counted: null, reads: null, peekAt: null, failedAt: null};
     const off = typeof model?.subscribe === 'function' ? model.subscribe(patch => {
-      if (patch.phase === 'rows' || patch.phase === 'repaint' || patch.phase === 'close') { dirty = true; cleared = false; patches++; }
+      if (patch.phase !== 'rows' && patch.phase !== 'repaint' && patch.phase !== 'close') return;
+      dirty = true; cleared = false; patches++;
+      if (patch.phase === 'close') placeable = false;
+      // The patch is the change signal. No element comparison discovers a seam.
+      for (const id of [...(patch.head || []), ...(patch.tail || []), ...(patch.paint || []), ...(patch.rebound || [])]) changed.add(id);
+      for (const row of [...(patch.prepend || []), ...(patch.append || []), ...(patch.upsert || [])])
+        changed.add(row.rowId || row.recordRef || row.uuid);
+      for (const row of patch.remove || []) {
+        if (row.side !== 'head' && row.side !== 'tail') placeable = false;
+        removed.set(row.rowId, row.side);
+      }
     }) : null;
     function items() {
       const d = descriptor();
       if (!model || !d || cleared) return null;
       if (list && !dirty) return list;
       const {order, rowsById} = model.snapshot(), projection = d.projection.backend + ':' + !!d.projection.history;
-      const next = [], kept = new Set();
+      const previous = list, next = [], kept = new Set(), nextPositions = new Map(), stretches = [];
+      let usable = !!previous && sent === previous && placeable, oldAt = 0, newAt = 0, priorSeq;
+      const bounds = {ascending: true, lowest: Infinity, highest: -Infinity};
       for (const id of order) {
         const record = rowsById.get(id);
         if (!record) continue;
         let known = facts.get(id);
-        if (!known || known.signature !== record.signature || known.projection !== projection) {
-          known = {signature: record.signature, projection, item: toRoundItem({...project()(record.event, d.projection), seq: record.seq})};
+        const revised = !known || known.signature !== record.signature || known.projection !== projection || known.seq !== record.seq;
+        if (revised) {
+          known = {signature: record.signature, projection, seq: record.seq,
+            item: toRoundItem({...project()(record.event, d.projection), seq: record.seq})};
           facts.set(id, known);
         }
+        const oldIndex = positions.get(id), touched = changed.has(id);
+        if (oldIndex === undefined && !touched || revised && !touched) usable = false;
+        if (oldIndex !== undefined && !touched) {
+          if (oldIndex < oldAt) usable = false;
+          if (oldIndex !== oldAt || next.length !== newAt)
+            stretches.push({start: newAt, end: next.length, oldStart: oldAt, oldEnd: oldIndex});
+          oldAt = oldIndex + 1; newAt = next.length + 1;
+        }
+        nextPositions.set(id, next.length);
+        const seq = record.seq;
+        if (!Number.isSafeInteger(seq) || next.length && !(seq > priorSeq)) bounds.ascending = false;
+        if (Number.isSafeInteger(seq)) { bounds.lowest = Math.min(bounds.lowest, seq); bounds.highest = Math.max(bounds.highest, seq); }
+        priorSeq = seq;
         kept.add(id);
         const item = known.item;
         // A displayed message's node is the host's, looked up when the engine reads it (after the page mounted it).
         next.push(item.shown ? Object.defineProperty({...item}, 'node', {enumerable: true, configurable: true,
           get: () => host.nodeOf?.(id) || null}) : item);
       }
+      if (previous && (oldAt !== previous.length || newAt !== next.length))
+        stretches.push({start: newAt, end: next.length, oldStart: oldAt, oldEnd: previous.length});
+      // Only edge evictions can be located without inventing an interior removal contract.
+      for (const [id, side] of removed) {
+        const at = positions.get(id);
+        if (at === undefined || kept.has(id)) continue;
+        const edge = side === 'head' ? stretches[0] : stretches.at(-1);
+        if (!edge || (side === 'head' ? edge.oldStart !== 0 : edge.oldEnd !== previous?.length) ||
+          at < edge.oldStart || at >= edge.oldEnd) usable = false;
+      }
       for (const id of [...facts.keys()]) if (!kept.has(id)) facts.delete(id);
+      seam = usable ? {previous, stretches, head: stretches[0]?.start ?? next.length,
+        tail: stretches.length ? next.length - stretches.at(-1).end : 0, bounds} : null;
+      orderFacts = bounds; positions = nextPositions;
+      changed.clear(); removed.clear(); placeable = true;
       list = next; dirty = false;
       return list;
     }
+    function bounds() { return items() === null ? null : orderFacts; }
     function reads() {
       const store = marks(), d = descriptor();
       if (!store) return null;
@@ -191,8 +235,9 @@
       const store = reads(), run = model.snapshot();
       if (store && !d.archive) start({background: true});
       const view = outlineView();
+      const change = seam; seam = null; sent = current;
       const ledger = tracker.rounds(d.key.join('|'), current, {epoch: run.epoch, end: run.coverage.atEnd && !d.archive,
-        history: d.archive, outline: view, tasks: host.tasks?.() || [], reads: store});
+        history: d.archive, outline: view, tasks: host.tasks?.() || [], reads: store, seam: change, membership: current});
       latestReads = !!store; latestTotal = ledger.total;
       latestCoverage = {items: current, view, epoch: run.epoch};
       if (viewerComplete()) retainedTotal = latestTotal;
@@ -257,8 +302,8 @@
         if (count.value !== before) host.changed?.();
       }
     }
-    return Object.freeze({items, reads, rounds, start, outline, outlineView, outlines, total, due, refresh,
-      reset() { cleared = true; }, dispose() { off?.(); }});
+    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh,
+      reset() { cleared = true; sent = seam = null; placeable = false; }, dispose() { off?.(); }});
   }
 
   const api = Object.freeze({createConversationRounds, toRoundItem});
