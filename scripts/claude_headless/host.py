@@ -33,6 +33,7 @@ from .root_search import judge as judge_root_search
 from .delete_guard import check as check_delete
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
+from . import syncer  # line R2 ([ap:GVRRGJ]): group sync, the store's syncs off this thread
 from . import adoption, channels
 from . import agenda, catalog, frontdoor, metrics, reader  # contract rev 1 §10's seams
 from . import projector  # line R1 ([ap:8QQOSQ]): the rows mode, the four row verbs' read path, the Projector's link
@@ -931,9 +932,18 @@ class NativeSession:
                                                                  if rid != detail['request_id']])
                             self.event('observer_stop_withheld', {'request_id': detail['request_id'], 'reason': control['reason']})
                             continue
+                barrier = getattr(self.host, 'syncer', None)
+                if barrier is not None:
+                    # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit.
+                    try:
+                        await barrier.durable()
+                    except OSError:
+                        if kind == 'user':
+                            self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                        raise
                 self.process.stdin.write(data)
                 await self.process.stdin.drain()  # no control/send deadline
-                with self.store.batch():  # the write's evidence is one transaction
+                with self.store.batch(defer_sync=True):  # the write's evidence is one transaction (line R2: deferred)
                     self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
                     if kind == 'user':
                         receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
@@ -957,7 +967,7 @@ class NativeSession:
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One normal stdout parser on both lanes: sync native channel bytes or append pipe bytes before one frame/projection transaction; partial frames stay unindexed, channel failures pause and rewind to the committed boundary, and pipe failures retain their explicit gap path.,
+    #   comment=One normal stdout parser on both lanes: sync native channel bytes (group sync, line R2: read only below the Syncer's synced mark, the read's commit deferred) or append pipe bytes before one frame/projection transaction; partial frames stay unindexed, channel failures pause and rewind to the committed boundary, and pipe failures retain their explicit gap path.,
     # ]
     async def stdout(self):
         # Bytes are disk-spooled before parsing. No readline/StreamReader limit, no UTF-8
@@ -993,7 +1003,9 @@ class NativeSession:
                 self.lost_bytes['stdout'] += len(chunk)
                 continue  # drain even after logging failure; visible data-loss state
             try:
-                with self.store.batch():
+                # Line R2 (R2.4 path 1): on channels the read's commit is deferred (group sync: the Syncer's next
+                # cycle syncs it; whatever answers from it waits at the barrier); the pipe lane's stays inline.
+                with self.store.batch(defer_sync=self.on_channels):
                     offset = (self.process.stdout.retained() if self.on_channels else
                               self.store.append_bytes(self.sid, self.generation, 'stdout', chunk))
                     if self.stdout_resync:
@@ -1926,7 +1938,8 @@ class NativeSession:
                 self.lost_bytes['stderr'] += len(data)
                 continue
             try:
-                with self.store.batch():  # one transaction per read, after the raw append's fsync
+                # One transaction per read, after its raw bytes are durable; on channels deferred (line R2, path 2).
+                with self.store.batch(defer_sync=self.on_channels):
                     offset = (self.process.stderr.retained() if self.on_channels else
                               self.store.append_bytes(self.sid, self.generation, 'stderr', data))
                     self.host.supervisor.activity(self)
@@ -2003,7 +2016,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt.,
+    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier, still under the lock.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False):
@@ -2064,85 +2077,92 @@ class NativeSession:
                 raise RuntimeError('busy: native retry unsettled')
             if admission_check is not None and not await admission_check():
                 return None  # stale coordination must not disposition a recovery or admit input
-            superseded = None
-            if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
-                # Dan's own message replaces a still-scheduled automatic `continue` (two inputs
-                # would race); a recovery already claimed or sending is in flight and still waits.
-                rid = self.record['pending_recovery']
-                action = self.host.supervisor.actions.get((self.record['execution_id'], rid))
-                recovery = self.store.get('recoveries', self.sid, rid)
-                if (action is not None and not action.done()) or (recovery or {}).get('status') in ('claimed', 'accepted'):
-                    raise RuntimeError('busy: an automatic recovery is sending its continue right now; wait a moment')
-                if recovery and recovery.get('status') == 'scheduled':
-                    recovery.update(status='cancelled', operator_disposition="superseded by Dan's explicit Send " + mid)
-                    self.store.put('recoveries', self.sid, recovery, rid)
-                superseded = rid
-            receipt = {'execution_id': self.record['execution_id'], 'generation': self.generation,
-                'message_uuid': mid, 'original': original, 'submitted': submitted,
-                'original_sha256': hashlib.sha256(original.encode()).hexdigest(),
-                'submitted_sha256': hashlib.sha256(submitted.encode()).hexdigest(),
-                'status': 'accepted', 'durable': True, 'written': False, 'acknowledged': False,
-                 'started': False, 'completed': False, 'results': []}
-            if steer:
-                # Two moments of its own: `queued` (native command_lifecycle queued: Claude Code
-                # holds it) and `delivered` (its replay echo, which arrives only when the model
-                # receives it). One result of any origin may name it beside the input whose turn it joined.
-                receipt.update(kind='steer', turn_open_at_send=turn_open, queued=False, delivered=False)
-            if only_if_idle:
-                # Written with priority "later" (piece 0, contract §0 check 3: Claude Code holds it until a turn that
-                # opens in the same instant ends). opened_turn stays null until its frames show the order: true once a
-                # primary init follows its `started` frame before its replay echo, false if the echo comes first.
-                receipt.update(only_if_idle=True, priority='later', opened_turn=None)
-            if recovery_id:
-                receipt['recovery_id'] = recovery_id
-            if stamp is not None:
-                # What kind of message this is (a launch, a follow-up, a steer, a recovery …) and who sent it, as its
-                # sender stamped it: never read from the wording. `kind` above stays the native steer method's.
-                receipt['stamp'] = stamp
-            if self.record.get('pending_escalations'):
-                # An escalation is addressed to whoever writes next: Dan for a Manager, the owning
-                # Conductor (or the Manager) for a seat. Their message is the disposition, so open
-                # escalations are recorded on this receipt and stay listed until resolved, never a
-                # refusal. What really must stop input (launch_blocked, financial attention, a positive
-                # settings mismatch) blocks through state above.
-                receipt['escalations_open_at_send'] = list(self.record['pending_escalations'])
-            if superseded:
-                receipt['superseded_recovery'] = superseded
-            if self.infrastructure_error:
-                raise RuntimeError('durability unavailable: Send refused')
-            self.store.put('receipts', self.sid, receipt, mid)
-            # Read back before attempting stdin. This receipt never authorizes blind replay.
-            if self.store.get('receipts', self.sid, mid) != receipt:
-                raise OSError('exact original receipt readback failed')
-            self.pending.add(mid)
-            self.reset_settlement()
-            self.context_revision += 1
-            # last_input_uuid names the newest accepted input (a recovery continue included), so a
-            # seat script's wait can read that input's receipt and result without local state.
-            # A steer that joins the open turn keeps that turn's retry/rate-limit evidence: a terminal
-            # error of the same turn still schedules its recovery from it. A rejected usage window whose
-            # reset is still ahead is kept across any input: this process keeps the login it started with,
-            # and Claude Code repeats an unchanged rejection at most every 30 s, so a Send to a halted live
-            # process may get only the 429 retry, which must halt again rather than sleep to the reset.
-            rate_info = self.record.get('last_rate_limit_info')
-            if not usage_lockout(rate_info, self.host.supervisor.clock()):
-                rate_info = None
-            self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
-                        **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
-                        last_input_uuid=mid, last_input_at=time.time(),
-                        **({'pending_recovery': None} if superseded else {}))
-            if superseded:
-                self.host.supervisor.incident(self.record, 'recovery_superseded', 'retain', mids=[mid],
-                    detail={'recovery_id': superseded, 'by': 'explicit Send', 'original_replay': False})
-            if not steer_joins_turn and not recovery_id:
-                self.clear_quota_halt(mid)
-            payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
-                       'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
-            if only_if_idle:
-                payload['priority'] = 'later'
-            receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
-                                                    'user', {'message_uuid': mid})
-            self.store.put('receipts', self.sid, receipt, mid)
+            # Line R2 (R2.4 path 4): every commit from here to the intent is deferred, and no await may come inside
+            # this scope; the caller is told accepted only after the barrier, still under the command lock, so a
+            # duplicate Send waits and then finds this receipt on disk.
+            with self.store.deferred():
+                superseded = None
+                if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
+                    # Dan's own message replaces a still-scheduled automatic `continue` (two inputs
+                    # would race); a recovery already claimed or sending is in flight and still waits.
+                    rid = self.record['pending_recovery']
+                    action = self.host.supervisor.actions.get((self.record['execution_id'], rid))
+                    recovery = self.store.get('recoveries', self.sid, rid)
+                    if (action is not None and not action.done()) or (recovery or {}).get('status') in ('claimed', 'accepted'):
+                        raise RuntimeError('busy: an automatic recovery is sending its continue right now; wait a moment')
+                    if recovery and recovery.get('status') == 'scheduled':
+                        recovery.update(status='cancelled', operator_disposition="superseded by Dan's explicit Send " + mid)
+                        self.store.put('recoveries', self.sid, recovery, rid)
+                    superseded = rid
+                receipt = {'execution_id': self.record['execution_id'], 'generation': self.generation,
+                    'message_uuid': mid, 'original': original, 'submitted': submitted,
+                    'original_sha256': hashlib.sha256(original.encode()).hexdigest(),
+                    'submitted_sha256': hashlib.sha256(submitted.encode()).hexdigest(),
+                    'status': 'accepted', 'durable': True, 'written': False, 'acknowledged': False,
+                     'started': False, 'completed': False, 'results': []}
+                if steer:
+                    # Two moments of its own: `queued` (native command_lifecycle queued: Claude Code
+                    # holds it) and `delivered` (its replay echo, which arrives only when the model
+                    # receives it). One result of any origin may name it beside the input whose turn it joined.
+                    receipt.update(kind='steer', turn_open_at_send=turn_open, queued=False, delivered=False)
+                if only_if_idle:
+                    # Written with priority "later" (piece 0, contract §0 check 3: Claude Code holds it until a turn that
+                    # opens in the same instant ends). opened_turn stays null until its frames show the order: true once a
+                    # primary init follows its `started` frame before its replay echo, false if the echo comes first.
+                    receipt.update(only_if_idle=True, priority='later', opened_turn=None)
+                if recovery_id:
+                    receipt['recovery_id'] = recovery_id
+                if stamp is not None:
+                    # What kind of message this is (a launch, a follow-up, a steer, a recovery …) and who sent it, as its
+                    # sender stamped it: never read from the wording. `kind` above stays the native steer method's.
+                    receipt['stamp'] = stamp
+                if self.record.get('pending_escalations'):
+                    # An escalation is addressed to whoever writes next: Dan for a Manager, the owning
+                    # Conductor (or the Manager) for a seat. Their message is the disposition, so open
+                    # escalations are recorded on this receipt and stay listed until resolved, never a
+                    # refusal. What really must stop input (launch_blocked, financial attention, a positive
+                    # settings mismatch) blocks through state above.
+                    receipt['escalations_open_at_send'] = list(self.record['pending_escalations'])
+                if superseded:
+                    receipt['superseded_recovery'] = superseded
+                if self.infrastructure_error:
+                    raise RuntimeError('durability unavailable: Send refused')
+                self.store.put('receipts', self.sid, receipt, mid)
+                # Read back before attempting stdin. This receipt never authorizes blind replay.
+                if self.store.get('receipts', self.sid, mid) != receipt:
+                    raise OSError('exact original receipt readback failed')
+                self.pending.add(mid)
+                self.reset_settlement()
+                self.context_revision += 1
+                # last_input_uuid names the newest accepted input (a recovery continue included), so a
+                # seat script's wait can read that input's receipt and result without local state.
+                # A steer that joins the open turn keeps that turn's retry/rate-limit evidence: a terminal
+                # error of the same turn still schedules its recovery from it. A rejected usage window whose
+                # reset is still ahead is kept across any input: this process keeps the login it started with,
+                # and Claude Code repeats an unchanged rejection at most every 30 s, so a Send to a halted live
+                # process may get only the 429 retry, which must halt again rather than sleep to the reset.
+                rate_info = self.record.get('last_rate_limit_info')
+                if not usage_lockout(rate_info, self.host.supervisor.clock()):
+                    rate_info = None
+                self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
+                            **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
+                            last_input_uuid=mid, last_input_at=time.time(),
+                            **({'pending_recovery': None} if superseded else {}))
+                if superseded:
+                    self.host.supervisor.incident(self.record, 'recovery_superseded', 'retain', mids=[mid],
+                        detail={'recovery_id': superseded, 'by': 'explicit Send', 'original_replay': False})
+                if not steer_joins_turn and not recovery_id:
+                    self.clear_quota_halt(mid)
+                payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
+                           'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
+                if only_if_idle:
+                    payload['priority'] = 'later'
+                receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
+                                                        'user', {'message_uuid': mid})
+                self.store.put('receipts', self.sid, receipt, mid)
+            barrier = getattr(self.host, 'syncer', None)
+            if barrier is not None:
+                await barrier.durable()
             return receipt
 
     # @beacon[
@@ -2300,6 +2320,7 @@ class Host:
         # Contract rev 1 §10's seams: what attached modules add to health and run with serve; each attach answers None
         # (nothing attached) or its module's object, attached before reconstruction so its record writes are seen.
         self.health_parts, self.serve_parts = [], []
+        self.syncer = syncer.attach(self)  # line R2 (R2.2, R2.6): first, so a raised store_epoch precedes every other
         self.catalog = catalog.attach(self)
         self.metrics = metrics.attach(self)
         self.frontdoor = frontdoor.attach(self)
@@ -3616,10 +3637,15 @@ class Host:
                     record['channels'] = 1
                 elif stdio is not None:
                     record['channels_off_reason'] = stdio.get('reason') or 'stdio proof unavailable'
-                self.store.put('sessions', sid, record)
-                with self.store.batch():
-                    self.store.mark_task_inputs_complete(sid, generation)
-                    self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
+                # Line R2 (ruling [ap:IYPVIN] 4, R2.5 rule 3): the launch's journal is one deferred scope with no await,
+                # and no process (either lane) is started before the barrier says it is on disk.
+                with self.store.deferred():
+                    self.store.put('sessions', sid, record)
+                    with self.store.batch():
+                        self.store.mark_task_inputs_complete(sid, generation)
+                        self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
+                if self.syncer is not None:
+                    await self.syncer.durable()
                 if record.get('channels') == 1:
                     try:
                         process = channels.spawn(spec['argv'], run_dir=run_dir, cwd=cwd, env=spec['env'], lock_fd=lock_fd)
@@ -3636,16 +3662,21 @@ class Host:
                 from .launch import BEARER_ENV
                 session.workflowy_bearer = spec['env'].get(BEARER_ENV)
                 self.sessions[sid] = session
-                session.update()
-                session.event('process_started', {'pid': process.pid, 'process_witness': record['process_witness']})
-                if warned:
-                    self.supervisor.incident(record, 'annual_capture_unavailable', 'record_only',
-                        detail={'label': account['label'], 'warning': record['admission_warning']}, attention=True)
-                session.start()
-                record['root_search_hook'] = fresh_root_search_witness(record['generation'])
-                record['initialize_request_id'] = session.control('initialize', {'hooks': INITIALIZE_HOOKS})['request_id']
-                session.update()
-                self.warn_stdio(record, stdio)
+                # Line R2: the started process's journal, deferred with no await; the caller hears of the launch
+                # only after the barrier (the initialize control's bytes wait at the writer's own).
+                with self.store.deferred():
+                    session.update()
+                    session.event('process_started', {'pid': process.pid, 'process_witness': record['process_witness']})
+                    if warned:
+                        self.supervisor.incident(record, 'annual_capture_unavailable', 'record_only',
+                            detail={'label': account['label'], 'warning': record['admission_warning']}, attention=True)
+                    session.start()
+                    record['root_search_hook'] = fresh_root_search_witness(record['generation'])
+                    record['initialize_request_id'] = session.control('initialize', {'hooks': INITIALIZE_HOOKS})['request_id']
+                    session.update()
+                    self.warn_stdio(record, stdio)
+                if self.syncer is not None:
+                    await self.syncer.durable()
                 return record
             except BaseException as error:
                 if process is None:
@@ -4525,6 +4556,20 @@ class Host:
             return await self.use_account(**params)
         if method == 'account_status':
             return self.account_status()
+        if method == 'sync_switch':
+            # Line R2 (R2.2): store the NEXT start's sync mode; this run's changes only by R2.8's fall back.
+            to = params.get('to', 'status')
+            if set(params) - {'to'} or to not in ('inline', 'group', 'status'):
+                raise ValueError('sync_switch takes to: inline | group | status')
+            if to != 'status':
+                with self.store.batch():
+                    self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('sync_mode', to))
+                if self.syncer is not None:
+                    self.syncer.next = to
+            stored = self.store.db.execute("SELECT value FROM meta WHERE key='sync_mode'").fetchone()
+            return {'mode': 'inline' if self.syncer is None else self.syncer.mode,
+                    'next': stored[0] if stored and stored[0] in ('inline', 'group') else 'inline',
+                    'takes_effect': 'next warm restart'}
         if method == 'admit_account':
             return self.admit_account(**params)
         if method == 'release_account_admission':
@@ -4829,13 +4874,14 @@ class Host:
                     except Exception:
                         pass  # full storage cannot keep the host alive or provoke a native action
         finally:
+            self.syncer is None or self.syncer.close()  # line R2 (R2.6): the last inline sync; os._exit joins no thread
             os._exit(0)
 
     # @beacon[
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel, readiness, supervision and row lifecycle; the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
+    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel, readiness, supervision and row lifecycle; the channel tail is tail_tick inline and the Syncer's raw round under group sync (line R2); the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
     # ]
     async def serve(self):
         for part in self.serve_parts:
@@ -4865,7 +4911,8 @@ class Host:
         # Line R1: in file mode the Projector catches up, never a task on this loop.
         self.rows_backfill_task = asyncio.create_task(self.backfill_rows()) if self.projector is None else None
         self.loop_lag_task = asyncio.create_task(self.measure_loop_lag())
-        self.channel_tail_task = asyncio.create_task(channels.tail_tick(self))
+        # Line R2 (R2.4): under group sync the Syncer's raw round is the tail (its fall back starts this task).
+        self.channel_tail_task = asyncio.create_task(channels.tail_tick(self)) if self.syncer is None else None
         loop = asyncio.get_running_loop()
         handles_term = threading.current_thread() is threading.main_thread()
         prior_term = signal.getsignal(signal.SIGTERM) if handles_term else None
@@ -4884,8 +4931,9 @@ class Host:
                 loop.remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, prior_term)
             await asyncio.gather(*(part.stop() for part in reversed(self.serve_parts)), return_exceptions=True)  # socket closed
-            self.channel_tail_task.cancel()
-            await asyncio.gather(self.channel_tail_task, return_exceptions=True)
+            if self.channel_tail_task is not None:
+                self.channel_tail_task.cancel()
+                await asyncio.gather(self.channel_tail_task, return_exceptions=True)
             if self.forget_task:
                 self.forget_task.cancel()
                 await asyncio.gather(self.forget_task, return_exceptions=True)

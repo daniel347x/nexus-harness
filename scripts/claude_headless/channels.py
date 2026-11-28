@@ -108,6 +108,13 @@ class Reader:
         self.wake = asyncio.Event()
         self.error = None
         self.yield_read = False
+        # Line R2 (contract [ap:GVRRGJ] R2.4): under group sync a channel file is read only below its mark, the length
+        # the Syncer has synced, which starts at the committed checkpoint; None (inline, or a file no group-mode host
+        # watches, such as the stdio probe's) is no limit. syncer.attach installs Reader.sync_gate.
+        self.mark = None
+        gate = getattr(Reader, 'sync_gate', None)
+        if gate is not None:
+            gate(self)
 
     def size(self):
         return os.fstat(self.fd).st_size if self.fd is not None else self.path.stat().st_size
@@ -137,21 +144,28 @@ class Reader:
                     raise error
                 if self.fd is None:
                     return b''
-                if self.size() < self.checkpoint:
+                size = self.size()
+                if size < self.checkpoint:
                     raise ShortFile('channel shorter than committed stream end')
-                data = os.pread(self.fd, n, self.offset)
-                if data:
-                    self.last_offset = self.offset
-                    self.offset += len(data)
-                    self.yield_read = True
-                    return data
-                if self.process.returncode is not None:
+                mark = self.mark
+                if mark is None or self.offset < mark:
+                    data = os.pread(self.fd, n if mark is None else min(n, mark - self.offset), self.offset)
+                    if data:
+                        self.last_offset = self.offset
+                        self.offset += len(data)
+                        self.yield_read = True
+                        return data
+                # After a proved exit the file's length is final; under group sync the reader ends only once a
+                # round has synced all of it (its mark has reached that length).
+                if self.process.returncode is not None and (mark is None or mark >= size):
                     return b''
             await self.wake.wait()
 
     def retained(self):
-        # Native writes own growth; sync those bytes, never append them a second time.
-        os.fsync(self.fd)
+        # Native writes own growth; sync those bytes, never append them a second time. Under group sync every byte
+        # read lies below the mark the Syncer has already synced: nothing to sync here.
+        if self.mark is None:
+            os.fsync(self.fd)
         return self.last_offset
 
     def reset(self, offset):

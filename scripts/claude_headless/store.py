@@ -236,6 +236,13 @@ class Store:
         # or with False when the write failed or rolled back. Neither may raise.
         self.record_hook = None
         self.commit_hook = None
+        # Line R2's seams (contract [ap:GVRRGJ] R2.3; None until syncer.attach installs group sync): commit_seq counts
+        # the commits of the two funnels (batch, commit); sync_hook(deferred) runs after each, and raw_hook(path, stream)
+        # returning True replaces append_bytes' fsync. defer > 0 is an open deferred() scope.
+        self.commit_seq = 0
+        self.sync_hook = None
+        self.raw_hook = None
+        self.defer = 0
         self._rows_counters = None
         self.rows_changed, self.rows_deleted = set(), {}  # touched sids / pending events deleted in this batch
         # sid -> (record, its committed JSON) in table order: the session records as the table holds them, filled by
@@ -335,10 +342,10 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session, each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes session-record and row-health caches (commit_hook True), rollback discards row touches, drops the record cache and calls commit_hook False, and no later event reuses a rolled-back cursor.,
+    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session, each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes session-record and row-health caches (commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the record cache and calls commit_hook False, and no later event reuses a rolled-back cursor.,
     # ]
     @contextmanager
-    def batch(self):
+    def batch(self, defer_sync=False):
         """Everything written inside is one transaction, committed when the outermost batch closes.
 
         Raw bytes are appended (and fsynced) by the caller before the index rows that point at them, so the
@@ -349,7 +356,11 @@ class Store:
         and the bytes of that read become a gap once storage works again. The rollback also drops the record cache,
         so the next read decodes the table as it now is. Cursors handed out inside a rolled-back batch are never
         reused (``seq_floor``). Row-health touches publish only after this commit; a
-        rollback leaves their previously committed counters/maps untouched."""
+        rollback leaves their previously committed counters/maps untouched.
+
+        Line R2 (contract [ap:GVRRGJ] R2.3): after those publications ``commit_seq`` counts the commit and
+        ``sync_hook(deferred)`` runs, ``deferred`` being the outermost batch's ``defer_sync`` or an open
+        :meth:`deferred` scope. With no hook installed (inline, today's host) the flag changes nothing."""
         if self.depth:
             self.depth += 1
             try:
@@ -387,6 +398,9 @@ class Store:
                     self._rows_counters.update(self.rows_changed, self.rows_deleted)
                 except Exception:
                     self._rows_counters = None  # committed SQL is truth; recount on the next read
+            self.commit_seq += 1
+            if self.sync_hook is not None:
+                self.sync_hook(defer_sync or self.defer > 0)  # outside the try: an error here is no rollback
         finally:
             self.depth, self.batch_high = 0, 0
             self.dirty.clear()
@@ -396,6 +410,19 @@ class Store:
     def commit(self):
         if not self.depth:
             self.db.commit()
+            self.commit_seq += 1
+            if self.sync_hook is not None:
+                self.sync_hook(self.defer > 0)
+
+    @contextmanager
+    def deferred(self):
+        """Line R2 (R2.3 seam 4): unbatched commits and batches inside are deferred: their sync is the Syncer's cycle,
+        and whoever acknowledges them waits at its barrier first. Never open across an await."""
+        self.defer += 1
+        try:
+            yield
+        finally:
+            self.defer -= 1
 
     # @beacon[
     #   id=opc@Store.forget_batch,
@@ -740,7 +767,8 @@ class Store:
             offset = f.tell()
             f.write(data)
             f.flush()
-            os.fsync(f.fileno())  # the bytes and the file size, before any index row names them
+            if self.raw_hook is None or not self.raw_hook(path, stream):
+                os.fsync(f.fileno())  # the bytes and the file size, before any index row names them
         if path not in self.synced:
             # The file's directory entry needs one sync after the file appears; from then on the file's own fsync
             # makes each append durable.
