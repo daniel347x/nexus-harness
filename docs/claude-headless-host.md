@@ -1530,16 +1530,22 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   own code; the Reader never reads a module from disk) and holds only its stdio and control socket (the inherited
   host-lock descriptor is closed, never unlocked). Both children end on end-of-file from the core, a warm restart's
   `os._exit` included; stop a scratch one only by those pids.
-- **The switch.** `claude_host.sh reader on|off|status` (verb `reader_switch`), answered inside the core and stored
-  through the Catalog; nothing switches by itself and there is no fallback onto the core. Off is every host's state
-  until the operator turns it on; a scratch host's hidden `--_reader on|off` overrides it at start. An in-process
-  `Host(...)` (no fork parent) attaches no front door, no Reader and no `health` key.
+- **The switch.** `claude_host.sh reader on|off|status` (verb `reader_switch`), answered inside the core, stored in
+  `catalog_meta.reader` (`catalog.set_reader_mode`), applied at once and read at the next start
+  (`catalog.reader_mode`); nothing switches by itself and there is no fallback onto the core. Off is every host's
+  state until the operator turns it on; a scratch host's hidden `--_reader on|off` overrides it at start. An in-process
+  `Host(...)` (no fork parent) attaches no front door, no Reader and no `health` key. A fork parent that could not be
+  forked leaves the host running without a Reader: `health.reader` says `state: failed` with the `error`, and the switch
+  is still stored for the next start.
 - **The hand-off.** With the Reader on, the front door hands every Reader verb of the contract's table (§6) to the
-  Reader with one non-blocking `send_fds` and returns; it never waits (`list`, `state`, `program_activity` and the six
-  questions once a Catalog is attached: they read its cards). When the Reader cannot take it (starting,
-  restarting, frozen, gone) the caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first
-  packet get `one request per connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader
-  verb or a core verb alike, gets `one request per connection` and the connection is closed.
+  Reader with one non-blocking `send_fds` and returns; it never waits. `list`, `state`, `program_activity` and the six
+  questions go only while the core's Catalog serves (every record has its card; during a store's first build the core
+  answers them as with the Reader off), after the core's pending card touches are written, with the core's own Catalog
+  context (its clocks and cursor scope at that moment): the Reader runs `Cards.answer` itself on its read-only
+  connection, so its bytes are the core's. When the Reader cannot take it (starting, restarting, frozen, gone) the
+  caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first packet get `one request per
+  connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader verb or a core verb alike,
+  gets `one request per connection` and the connection is closed.
 - **The Reader.** 16 query workers and 1 bulk worker (`inventory by all`), each with its own read-only, query-only,
   autocommit connection. Each verb runs the core's own function in one short read transaction, ended before a byte is
   sent. A statement is cut after 200 ms of its own SQLite work (7 million steps, counted, never a clock that
@@ -1550,20 +1556,25 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 - **Held callers.** `subscribe`, and the contract's §7 `since`/`wait` on `session`, `changes` and `rows_changed` (V is
   the session's card version, the store's card version for the keyed question, the rows' own `changed` stamp), hold a
   connection only: one `PRAGMA data_version` watcher every 20 ms, re-asked at most 20 times a second; a caller that
-  hangs up is dropped at once. Found: the ordinary answer; at the end of `wait` (at most 60 s): `{changed: false,
-  version}`. At most 1,024 held (`subscribe` beyond: `busy`; `wait` beyond: answered at once). `since_wait: 1` is
-  announced only while the Reader is on; with it off both are refused.
+  hangs up is dropped at once. The first look runs the ordinary answer, so a malformed hold is refused at once, never
+  held. Found: the ordinary answer; at the end of `wait` (at most 60 s): `{changed: false, version}` (the version
+  the question's answer is complete through: the caller's next `since`). A keyed `changes` wakes only for a card
+  matching its key. At most 1,024 held (`subscribe` beyond: `busy`; `wait` beyond: answered at once). `since_wait: 1`
+  is announced only while the Reader is on; with it off both are refused.
 - **In `health`:** `reader_handoff: 1`; `reader` (`mode`, `state`, `pid`, `fork_parent_pid`, `restarts`, `queued`,
-  `held`, `running`, `sending`, `in_flight`, `handed_off`, `refused`, `answered`, `busy`, `dropped`, `later_refused`);
-  `since_wait`. A request the front door takes never reaches the metrics timer: these are its counts.
+  `held`, `running`, `sending`, `in_flight`, `handed_off`, `refused`, `answered`, `busy`, `dropped`, `later_refused`;
+  `state: failed` with `error` when the fork parent could not be forked); `since_wait`. A request the front door takes
+  never reaches the metrics timer: these are its counts.
 - **Seams for line R1** (its contract's R1.10): `reader.child(host, name, 'module:function', comm=…)` keeps a second
   kind of child of the fork parent alive with the Reader's life (its `describe()` is `{state, pid, restarts}`, also
-  under `health.reader.children`); `catalog.set_rows_ready(fn)` makes a held `rows_changed` ask `fn(db, params,
-  since)`; `host.reader.watch_file(path)` adds a database whose `data_version` wakes held callers;
-  `reader.StatementBudget(db)` puts the same per-statement cut on any read connection.
+  under `health.reader.children`); `catalog.set_rows_ready(fn)` makes a held `rows_changed` ask `fn(store, params,
+  since)` (the Reader worker's read-only store stand-in); `host.reader.watch_file(path)` adds a database whose
+  `data_version` wakes held callers; `reader.StatementBudget(db)` puts the same per-statement cut on any read
+  connection.
 - **The client.** `client.ReaderUnavailable` (a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
   call (`connect_wait`) asks again under the connect-wait rules, an observer makes one attempt. The question helpers ask
-  the question first and answer the old way only on an older host's exact `unknown method` refusal.
+  the question first and answer the old way only where the host does not answer questions now: an older host's exact
+  `unknown method`, or a new host's exact `the Catalog is still building its cards` during its first build.
 
 ### Line C1 · seats
 

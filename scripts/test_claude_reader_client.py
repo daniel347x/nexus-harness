@@ -147,3 +147,68 @@ def test_an_old_hosts_unknown_method_answers_the_old_way_through_either_adapter(
     assert [p['method'] for p in host.seen] == ['session', 'state', 'live', 'list']
     with pytest.raises(QuestionRefused, match='fault needs a host'):   # an old host has no fault key to select by
         client.ask_inventory(Client(host.path).call, 'fault')
+
+
+BUILDING = {'ok': False, 'error': 'RuntimeError',
+            'message': 'the Catalog is still building its cards: questions are not announced yet'}
+
+
+def test_a_host_still_building_its_cards_sends_the_helpers_the_old_way(scripted):
+    """Item 24: until every record has its card a new host announces no questions and refuses them with this exact
+    text; the helpers answer the old way there, as on an older host (and on nothing else)."""
+    record = {'execution_id': 'cc-00000000-0000-4000-8000-000000000002',
+              'native_uuid': '00000000-0000-4000-8000-000000000002', 'role': 'worker', 'state': 'exited',
+              'owner': 'gone', 'labels': {}, 'generation': 1}
+    host = scripted(lambda packet: BUILDING if packet['method'] in client.QUESTIONS else
+                    {'ok': True, 'result': {'records': [record], 'cursor': None, 'has_more': False}})
+    answer = client.ask_live(Client(host.path).call, fields='record')
+    assert answer['fallback'] and answer['rows'] == [record]
+    assert [p['method'] for p in host.seen] == ['live', 'list']
+    other = scripted(lambda packet: {**BUILDING, 'message': 'the Catalog is still building'})  # not the exact text
+    with pytest.raises(HostError):
+        client.ask_live(Client(other.path).call)
+    assert [p['method'] for p in other.seen] == ['live']
+
+
+def _asked_store(tmp_path, monkeypatch):
+    import test_claude_catalog_questions as q
+    host, rng, records, held = q.store(tmp_path, 5, monkeypatch)
+    return q, host, records
+
+
+def test_newest_cards_order_by_the_records_recency(tmp_path, monkeypatch):
+    """Item 79(2): a card body carries one of the four stamps recency reads, so the fallback orders the records (the
+    card's own recency column) and renders cards after; it then equals the question's newest page."""
+    q, host, records = _asked_store(tmp_path, monkeypatch)
+    try:
+        old = q.old_call(host)  # its question verbs are refused as a host still building (ready False): the old way
+        for by, value in (('role', 'worker'), ('socket', '[ap:SOCK01]'), ('all', None)):
+            params = {'purpose': 'maintenance'} if by == 'all' else {}
+            fallback = client.ask_inventory(old, by, value, newest=7, fields='card', **params)
+            asked = q.asked(host, 'inventory', by=by, **({'value': value} if value else {}), newest=7, fields='card',
+                            **params)
+            assert fallback['fallback'] and [row['id'] for row in fallback['rows']] == [row['id'] for row in asked['rows']]
+            assert fallback['rows'] == asked['rows']
+    finally:
+        q.close(host)
+
+
+def test_the_annual_fallback_has_section_4s_shape(tmp_path, monkeypatch):
+    """Item 79(2): an old host's annual lane is §4's {bindings, any_ready, frames}, by the cards' own derivation; over
+    the same records it equals the question's (the fallback reads the default window: here every record)."""
+    q, host, records = _asked_store(tmp_path, monkeypatch)
+    try:
+        old = q.old_call(host)
+
+        def every_record(method, **params):
+            return old(method, **({**params, 'all': True} if method == 'list' else params))
+        lane = {'label': 'personal', 'revision': q.REVISION}
+        fallback = client.ask_quota(every_record, annual=lane)['annual']
+        asked = q.asked(host, 'quota', annual=lane)['annual']
+        assert set(fallback) == {'bindings', 'any_ready', 'frames'} == set(asked)
+        assert fallback['bindings'] == asked['bindings'] and asked['bindings']
+        assert fallback['any_ready'] == asked['any_ready']
+        assert [row['execution_id'] for row in fallback['frames']] == [row['execution_id'] for row in asked['frames']]
+        assert asked['frames'] and client.ask_quota(every_record)['annual'] is None
+    finally:
+        q.close(host)
