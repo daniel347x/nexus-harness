@@ -646,7 +646,9 @@ def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfil
             assert health['status'] == 'complete' and health['error'] is None
             assert not host.rows_backfill_task.done()  # Quiescent, not a one-pass task that has terminated.
             assert health['unreadable'] == ['cc-' + bad] and health['remaining_sessions'] == 1
-            assert health['built_through']['cc-' + bad] == 0 and visited == [good]
+            # Four keys (line E, item 27: no per-conversation map); the unreadable set's own watermark never advanced.
+            assert set(health) == {'status', 'error', 'remaining_sessions', 'unreadable'}
+            assert SqliteRows(host.store, bad).state()['built_through'] == 0 and visited == [good]
             rows = await client.acall('rows', execution_id='cc-' + bad)
             assert rows['status'] == 'unreadable' and rows['rows'] == [] and rows['counts'] == {}
             assert (await client.acall('state', execution_id='cc-' + good))['owner'] == 'gone'

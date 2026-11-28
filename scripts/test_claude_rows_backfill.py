@@ -821,7 +821,9 @@ def test_host_wide_event_gets_no_row_set_and_a_stale_one_is_never_walked(tmp_pat
         assert '' not in walked
         assert host.rows_health()['status'] == 'complete'
         assert host.rows_health()['remaining_sessions'] == 0
-        assert 'cc-' not in host.rows_health()['built_through']
+        # Four keys (line E, item 27: no per-conversation map), and the stale '' set is reported in none of them.
+        health = host.rows_health()
+        assert set(health) == {'status', 'error', 'remaining_sessions', 'unreadable'} and 'cc-' not in health['unreadable']
         assert len(view(host.store, sid)['rows']) == 1
     finally:
         close(host)
