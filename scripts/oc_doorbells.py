@@ -79,6 +79,84 @@ def age(stamp, now):
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
 
 
+# @beacon[
+#   id=oc-doorbells@host_records,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The Claude records a doorbell listing starts from, asked never read off every record: every Manager at any age (inventory by role), everything v1 calls live (the busy set and live starts, a kept tombstone included), and every session active since the oldest live fork launched or the oldest unfinished background task of a live Manager began, at least the unsent-start grace (a fork a task launched, the Conductors a live fork launched, a start still sending).,
+# ]
+def host_records(call, now=None, since=()):
+    """[summary row] by id: the Managers (any age), v1 `list live`, and `inventory by window` back to the oldest of: a
+    live Manager's unfinished task start, a live fork's launch, any moment in `since`, and oc_claude.UNSENT_GRACE ago. A
+    session a fork launched or a task started is newer than that fork or task, so the window holds every one of them."""
+    from claude_headless.client import list_all
+    from oc_claude_view import asked_rows
+    now = time.time() if now is None else now
+    rows = {r["execution_id"]: r for r in asked_rows(call, "role", ["Manager"])}
+    for r in list_all(call, live=True, summary=True):
+        if isinstance(r, dict) and r.get("execution_id"):
+            rows.setdefault(r["execution_id"], r)
+    return window_records(call, list(rows.values()), now, since)
+
+
+def window_records(call, records, now, since=()):
+    """`records` plus every session active since the oldest moment that can still name one of them (see
+    host_records), one `inventory by window` question."""
+    from oc_claude_view import asked_rows
+    starts = [*since]
+    for r in records:
+        if r.get("role") == "Manager" and r.get("owner") in ("host", "draining"):
+            starts += [t.get("started_at") for t in (r.get("background_tasks") or {}).values()
+                       if isinstance(t, dict) and t.get("status") not in TERMINAL]
+        if (r.get("labels") or {}).get("kind") == "fork" and oc_backend.seat_busy(r):
+            starts.append(r.get("first_launched_at"))
+    oldest = min((s for s in starts if isinstance(s, (int, float)) and not isinstance(s, bool)), default=now)
+    rows = {r["execution_id"]: r for r in records if r.get("execution_id")}
+    for r in asked_rows(call, "window", [max(oc_claude.UNSENT_GRACE, now - oldest + 60)]):
+        rows.setdefault(r["execution_id"], r)
+    return [rows[eid] for eid in sorted(rows)]
+
+
+def related_records(call, records, *, ids=(), programs=()):
+    """`records` plus the sessions these keys select, one indexed question per key (never every record): exact ids
+    and a program's sessions at any age."""
+    from oc_claude_view import asked_rows, program_core
+    have = {r.get("execution_id") for r in records}
+    found = (asked_rows(call, "ids", sorted({i for i in ids if CC_ID.fullmatch(str(i or "")) and i not in have}))
+             + asked_rows(call, "program", sorted({c for c in map(program_core, programs) if c})))
+    out = list(records)
+    for r in found:
+        if r.get("execution_id") not in have:
+            have.add(r["execution_id"])
+            out.append(r)
+    return out
+
+
+def related_claude(call, records, bells, registry=(), now=None):
+    """`records` plus every Claude session the listing names, so it reads as it did over every record: each bell's and
+    each live registry waiter's target (by id); the Conductors a fork a bell waits on launched (the window back to that
+    fork's launch: they are newer than it); every session of each busy Conductor's program and the launchers its
+    Conductors name (by program, then by id: a fork's program successors)."""
+    def labels(r):
+        return r.get("labels") if isinstance(r.get("labels"), dict) else {}
+
+    def conductor(r):
+        return labels(r).get("kind") == "conductor" or r.get("role") == "conductor"
+
+    now = time.time() if now is None else now
+    records = related_records(call, records, ids=[c.get("target") for b in bells for c in b["targets"]]
+                              + [w.get("target") for w in registry or ()])
+    waited = {c.get("target") for b in bells for c in b["targets"] if c.get("fork")}
+    older = [r.get("first_launched_at") for r in records   # a busy fork's launch is in host_records' window already
+             if r.get("execution_id") in waited and not oc_backend.seat_busy(r)]
+    if older:
+        records = window_records(call, records, now, older)
+    programs = [r.get("program") or labels(r).get("program_core")
+                for r in records if conductor(r) and oc_backend.seat_busy(r)]
+    records = related_records(call, records, programs=programs)
+    return related_records(call, records, ids=[labels(r).get("launched_by") for r in records if conductor(r)])
+
+
 def manager_scopes(records, names, read_label=lambda path: None):
     scopes = {}
     for r in records:
@@ -800,7 +878,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only doorbell inventory for BOTH Manager kinds: explicitly all-time Claude summary pages (fast attempts, one array on old hosts; a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; unwatched starts end with the one wake line. The inbox agent's waits (its bell and each watched program, oc_inbox_agent.watch_report) are listed beside them, and a start the inbox watches counts as watched; never registers waits or controls anything.,
+#   comment=Read-only doorbell inventory for BOTH Manager kinds: the Claude records asked, never every record (host_records: the Managers, v1 live, a recent window; then related_records for the ids, launchers and programs the listing names; fast attempts, a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; unwatched starts end with the one wake line. The inbox agent's waits (its bell and each watched program, oc_inbox_agent.watch_report) are listed beside them, and a start the inbox watches counts as watched; never registers waits or controls anything.,
 # ]
 def main(argv=None, *, environ=None):
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)
@@ -814,14 +892,17 @@ def main(argv=None, *, environ=None):
     try:
         notes = []
         # A dead Claude host must never hide OpenCode's bells; only a Claude Manager selection needs it.
-        host, records = None, []
+        host, records, call = None, [], None
+        from claude_headless.client import HostError
         try:
-            from claude_headless.client import list_all
+            from oc_claude_view import observer_call
             # A read-only inventory: one fast attempt, never a host restart's wait. A dead Claude host must never hide
             # OpenCode's bells; only a Claude Manager selection needs it, and it then reports UNKNOWN loudly.
             host = oc_backend.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
-            records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
-        except (oc_backend.SeatError, OSError) as e:
+            call = observer_call(host)
+            records = host_records(call)
+        except (oc_backend.SeatError, OSError, HostError) as e:
+            host, call = None, None
             asking = calling_runtime(env, runtime)
             explicit_claude = bool(args.manager) and not str(args.manager).strip().startswith("ses_")
             if explicit_claude or (not args.manager and not args.all and args.session is None and asking == "claude"):
@@ -851,7 +932,8 @@ def main(argv=None, *, environ=None):
                     and calling_runtime(env, runtime) == "opencode")):
             raise ValueError("OpenCode sessions UNKNOWN; cannot resolve a Manager now. Retry when the server is "
                              "readable.")
-        managers, numbers = select_managers(args, host, records, scopes, env, oc_scopes, runtime=runtime)
+        # The handle is resolved by the host itself (oc_backend.resolve_claude_id asks it), not among held rows.
+        managers, numbers = select_managers(args, host, None, scopes, env, oc_scopes, runtime=runtime)
         claude_managers = [m for m in managers if m in scopes]
         opencode_selected = [m for m in managers if m in oc_scopes]
         coverage_bells, task_notes = ([], [])
@@ -887,7 +969,10 @@ def main(argv=None, *, environ=None):
             active_oc = None
             notes.append("OpenCode active-session liveness UNKNOWN: " + (plain(e) or type(e).__name__))
         sessions = sessions_from(records, opencode)
-        normalize_targets(coverage_bells, host, records, sessions)
+        normalize_targets(coverage_bells, host, None, sessions)
+        if call is not None:   # the sessions the listing names beyond its starting records, asked by key
+            records = related_claude(call, records, coverage_bells, registry)
+            sessions = sessions_from(records, opencode)
         active = {r["execution_id"] for r in records if oc_backend.seat_busy(r)}
         unknown = ()
         if active_oc is not None:
@@ -920,6 +1005,10 @@ def main(argv=None, *, environ=None):
             inbox = oc_inbox_agent.watch_report()
         except Exception as e:  # noqa: BLE001
             notes.append("The inbox agent's waits UNKNOWN: " + (plain(e) or type(e).__name__))
+        watched = [w.get("target") for w in (inbox or {}).get("watches") or []]
+        if call is not None and any(t not in {s["id"] for s in sessions} for t in watched if t):
+            sessions = sessions + sessions_from([r for r in related_records(call, [], ids=watched)
+                                                 if r["execution_id"] not in {s["id"] for s in sessions}], [])
         print(render(managers, {**scopes, **oc_scopes}, bells, started, sessions, notes, time.time(),
                      coverage_bells, registry, inbox=inbox))
         return 1 if any("UNKNOWN" in n or "incomplete" in n or "liveness" in n for n in notes) else 0

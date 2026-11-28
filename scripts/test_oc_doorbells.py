@@ -80,8 +80,12 @@ class Host:
             assert wait is False          # read-only inventory calls: one fast attempt, never a host restart's wait
         self.calls.append((method, params))
         if method == "list":
-            assert params == {"summary": True, "all": True, "paged": True, "cursor": None}
-            return self.rows
+            # The selection it is asked, as the host's own list_view answers it; paged summaries only, and never every
+            # record (`all` only narrowed by role: the inventory-by-role question's old-host answer).
+            from claude_headless.host import list_view
+            assert params.get("summary") is True and params.get("paged") is True
+            assert not params.get("all") or params.get("role"), "a whole-inventory read"
+            return list_view(self.rows, params)
         if method == "state":
             return next(r for r in self.rows if r["execution_id"] == params["execution_id"])
         if method == "tool_snapshot":
@@ -382,8 +386,9 @@ def test_main_only_uses_read_rpc_and_gets(monkeypatch, capsys):
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     output = capsys.readouterr().out
     assert "1 doorbells live · 0 started sessions unwatched" in output and f"{SEAT} · quick seat · watched" in output
-    assert host.calls == [("list", {"summary": True, "all": True, "paged": True, "cursor": None}),
-                          ("state", {"execution_id": M})]  # Old fixture still answers in ONE call; no health/retry.
+    # Only read methods, no health or retry, and never every record (Conductor ruling 54).
+    assert {method for method, _ in host.calls} <= {"list", "state"}
+    assert all(not params.get("all") or params.get("role") for method, params in host.calls if method == "list")
 
 
 def test_backend_failure_is_not_silently_empty(monkeypatch, capsys):

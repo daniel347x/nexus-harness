@@ -881,12 +881,13 @@ def _host_refused_busy(e: oc_backend.SeatError) -> bool:
 
 
 def claude_quota(host, record) -> str:
-    """This generation's quota over every default-window page; an ended generation is explicitly historical."""
+    """This generation's quota from its login's quota rows (oc_backend.quota_rows: the quota question's candidates,
+    record-shaped, so quota_snapshot answers as over every record); an ended generation is explicitly historical."""
     try:
-        from claude_headless.client import list_all
+        account, binding = oc_claude.process_account(record), record.get("credential_binding")
         line = oc_backend.quota_line(oc_backend.quota_snapshot(
-            list_all(lambda method, **params: host.call(method, wait=True, **params)),
-            account=oc_claude.process_account(record), credential_binding=record.get("credential_binding")))
+            oc_backend.quota_rows(host, account=account, credential_binding=binding, wait=True),
+            account=account, credential_binding=binding))
         return line + (' · last generation (resume uses the new-work default)' if record.get('owner') == 'gone' else '')
     except oc_backend.SeatError:
         return "🔋 Max quota: unavailable"

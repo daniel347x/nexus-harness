@@ -132,18 +132,19 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
     convs: dict[str, dict] = {}
     ok = {"claude": False, "opencode": False}
     notes: list[str] = []
+    from claude_headless.client import HostError
     try:
-        from claude_headless.client import list_all
-        if records is None:
+        from oc_claude_view import asked_rows, observer_call
+        if records is None:   # the Managers only, any age (inventory by role), never every record
             host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
-            records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
+            records = asked_rows(observer_call(host), "role", ["Manager"])
         names, read_label = _pane_readers(notes)
         for eid, scope in oc_doorbells.manager_scopes(records, names, read_label).items():
             r = scope["record"]
             convs[eid] = conversation(eid, "claude", scope, *claude_status(r),
                                       r.get("last_activity_at") or r.get("first_launched_at"))
         ok["claude"] = True
-    except (oc_backend.SeatError, OSError) as e:
+    except (oc_backend.SeatError, OSError, HostError) as e:
         notes.append(f"Claude host UNKNOWN ({str(e).splitlines()[0][:120]}): Claude Manager conversations not listed")
     try:
         sessions = oc_list("/api/session", timeout=20, deadline=time.monotonic() + 30)

@@ -102,23 +102,139 @@ def status_token(phase: str, reasons: list[str]) -> str | None:
     return phase if phase in ("starting", "recovering", "unknown") else None
 
 
+# ------------------------------------------------------------------------------------ asking the host (contract rev 1 §4)
+
+def observer_call(host):
+    """The one call adapter the observers hand the question helpers: a view's single fast attempt (`wait=False`, never
+    a restart's wait); HostConnection turns every host refusal into a SeatError, which each caller reads as UNKNOWN."""
+    return lambda method, **params: host.call(method, wait=False, **params)
+
+
+def pages(ask, call, *args, **kw) -> list[dict]:
+    """Every row of one question, following its opaque cursor (§4: pages of at most 100 summaries, in id order). An old
+    host answers in one page (the client's fallback)."""
+    from claude_headless.client import HostError
+    rows, seen, cursor = [], set(), None
+    while True:
+        page = ask(call, *args, **kw) if cursor is None else ask(call, *args, cursor=cursor, **kw)
+        rows.extend(row for row in page.get("rows") or [] if isinstance(row, dict))
+        if not page.get("has_more"):
+            return rows
+        cursor = page.get("cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise HostError("a question's cursor made no progress")
+        seen.add(cursor)
+
+
+def program_core(handle) -> str | None:
+    """`[ap:CORE]` or a bare six-character core → CORE; anything else None."""
+    text = str(handle or "").strip()
+    found = re.search(r"\[ap:([A-Z0-9]{6})\]", text)
+    return found.group(1) if found else text if re.fullmatch(r"[A-Z0-9]{6}", text) else None
+
+
+def asked_rows(call, by, values, *, fields="summary") -> list[dict]:
+    """The sessions `inventory by ‹by›` selects for each value (ids in batches of 500; a window in seconds back), every
+    page, de-duplicated by id in the order first answered. Each row is checked against the key it was asked by, so a transport that answers
+    more than it was asked (an old host ignoring a selector) never widens the answer."""
+    from claude_headless.catalog import rules
+    from claude_headless.client import ask_inventory
+    values = [v for v in dict.fromkeys(values or ()) if (isinstance(v, str) and v) or (
+        by == "window" and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)]
+    keep = {"program": lambda row, value: rules.program_of(row) == value,
+            "parent": lambda row, value: row.get("parent") == value,
+            "role": lambda row, value: row.get("role") == value,
+            "launched_by": lambda row, value: ((row.get("labels") if isinstance(row.get("labels"), dict) else {})
+                                               .get("launched_by") == value)}.get(by)
+    found: dict[str, dict] = {}
+    batches = ([values[i:i + 500] for i in range(0, len(values), 500)] if by == "ids" else values)
+    for value in batches:
+        for row in pages(ask_inventory, call, by, value, fields=fields):
+            eid = row.get("execution_id")
+            if not isinstance(eid, str) or eid in found:
+                continue
+            if (eid in value) if by == "ids" else (keep is None or keep(row, value)):
+                found[eid] = row
+    return list(found.values())
+
+
+# @beacon[
+#   id=oc-claude-view@program_members,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=One program's Claude members at any age, asked not scanned: inventory by program for its core, then inventory by parent for every session already known or found (registry rows, their OpenCode children and forks, each member) until nothing new; Managers are never members. Seal and freeze both read it.,
+# ]
+def program_members(call, core, known=()) -> dict[str, dict]:
+    """{execution_id: summary row} of every non-Manager Claude session of program `core`: the sessions whose program is
+    that core (rules.program_of), then every session whose parent is one of `known` (the caller's own sessions) or a
+    member found so far, until nothing new (a helper's parent may itself be a seat found in the pass)."""
+    mine: dict[str, dict] = {}
+    frontier = [k for k in dict.fromkeys(known or ()) if isinstance(k, str) and k]
+
+    def admit(rows):
+        for row in rows:
+            eid = row.get("execution_id")
+            if isinstance(eid, str) and eid not in mine and row.get("role") != "Manager":
+                mine[eid] = row
+                frontier.append(eid)
+
+    admit(asked_rows(call, "program", [core]) if core else [])
+    asked: set = set()
+    while frontier:
+        parent = frontier.pop(0)
+        if parent not in asked:
+            asked.add(parent)
+            admit(asked_rows(call, "parent", [parent]))
+    return mine
+
+
+def selected_rows(call, *, live=False, window_days=None, programs=(), ids=()) -> list[dict]:
+    """The summary rows the selectors name, their union in id order: `live` v1 `list live` (every record v1 calls live,
+    a kept tombstone included: Conductor ruling 39), `window_days` v1's window (recency since then, plus kept records
+    and tombstones archived inside it: ruling 46; callers re-filter it to what they show), `programs` every session of
+    those program cores at any age, `ids` exactly those sessions."""
+    from claude_headless.client import list_all
+    rows: dict[str, dict] = {}
+
+    def add(found):
+        for row in found or []:
+            if isinstance(row, dict) and is_claude_id(row.get("execution_id")):
+                rows.setdefault(row["execution_id"], row)
+
+    if live:
+        add(list_all(call, live=True, summary=True))
+    if window_days is not None:
+        if not (isinstance(window_days, (int, float)) and not isinstance(window_days, bool) and 0 < window_days < 1e6):
+            raise ValueError("window_days is a positive number of days")
+        add(list_all(call, window_days=window_days, summary=True))
+    add(asked_rows(call, "program", [c for c in map(program_core, programs or ()) if c]))
+    add(asked_rows(call, "ids", [i for i in ids or () if is_claude_id(i)]))
+    return [rows[eid] for eid in sorted(rows)]
+
+
 # @beacon[
 #   id=oc-claude-view@inventory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Fast explicitly all-time Claude inventory as OpenCode-shaped sessions plus the live-status map through every summary page with old-host fallback; an unreachable or missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
+#   comment=Claude sessions as OpenCode-shaped sessions plus the live-status map of those same records. Bare it keeps today's any-age read (v1 list all) for the callers no line owns; with selectors it asks only what they name (v1 live, v1 window_days, inventory by program, inventory by ids). An unreachable or missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
 # ]
-def inventory(host=None) -> dict:
-    """{"ok", "sessions", "status", "note"} for every Claude session the host knows (any age).
+def inventory(host=None, *, live=False, window_days=None, programs=(), ids=()) -> dict:
+    """{"ok", "sessions", "status", "note"} for the Claude sessions asked for.
 
-    ok False = the host did not answer: its sessions are UNKNOWN, not absent. That holds for a missing socket too —
-    a live generation can outlive its host (§10.3). Each session dict also carries `claude: {phase, reasons}`."""
+    Called bare: every Claude session the host knows (any age), today's meaning. With selectors, only the sessions they
+    name (selected_rows: `live`, `window_days`, `programs`, `ids`, their union). ok False = the host did not answer: its
+    sessions are UNKNOWN, not absent. That holds for a missing socket too — a live generation can outlive its host
+    (§10.3). Each session dict also carries `claude: {phase, reasons}`; host_record() keeps each row read."""
     import oc_backend
-    from claude_headless.client import list_all
+    from claude_headless.client import HostError, list_all
     try:
         host = host or oc_backend.connect(require_seats=False, wait=False)   # a view: one fast attempt, never a wait
-        rows = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
-    except oc_backend.SeatError as e:
+        call = observer_call(host)
+        if live or window_days is not None or programs or ids:
+            rows = selected_rows(call, live=live, window_days=window_days, programs=programs, ids=ids)
+        else:
+            rows = list_all(call, all=True, summary=True)
+    except (oc_backend.SeatError, HostError) as e:
         return {"ok": False, "sessions": [], "status": {},
                 "note": f"Claude host unavailable ({str(e).splitlines()[0][:160]}); Claude sessions UNKNOWN"}
     sessions, status = [], {}

@@ -227,49 +227,38 @@ def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[st
 #   id=oc_seal@claude_quiescence,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seal quiescence from explicitly all-time Claude summary pages with old-host fallback: program members and helpers must be quiet; busy/background work, scheduled recovery, unknown ownership and a silent or missing host block. One fast attempt per page, never a restart's wait.,
+#   comment=Seal quiescence asked, never read off every record: the program's Claude members by program core then by parent to closure (oc_claude_view.program_members) must be quiet; busy/background work, scheduled recovery, unknown ownership and a silent or missing host block; the host-wide busy count comes from v1 live. One fast attempt per page, never a restart's wait.,
 # ]
 def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple[list[str], list[str]]:
     """→ (notes, blockers) for the program's Claude Code sessions OTHER than its registry rows (those are checked one by
     one above): quick workers, cast workers, lead seats, helpers and any unbound Conductor launch. A record belongs to
-    the program when its `program` (or `program_core` label) names it, or when its parent or owning Conductor is one of
-    the program's sessions (`program_ids`: registry sessions, their OpenCode children and forks) or one of its Claude
-    sessions found so far (a helper under a Claude seat). Not quiet = oc_backend.seat_busy: launching, a turn or an
-    accepted input, background tasks, a native retry, a scheduled recovery (it would wake the seat later) or unknown
-    ownership. A host that cannot be read — a missing socket included — blocks: not sealing blind (§10.3)."""
+    the program when its program core (rules.program_of) names it, or when its parent is one of the program's sessions
+    (`program_ids`: registry sessions, their OpenCode children and forks) or one of its Claude sessions found so far (a
+    helper under a Claude seat): oc_claude_view.program_members asks `inventory by program`, then `by parent`, until
+    nothing new. Not quiet = oc_backend.seat_busy: launching, a turn or an accepted input, background tasks, a native
+    retry, a scheduled recovery (it would wake the seat later) or unknown ownership; every busy record is one v1 `list
+    live` holds (busy implies kept), so the host-wide count reads that set. A host that cannot be read — a missing
+    socket included — blocks: not sealing blind (§10.3)."""
     import oc_backend
     import oc_claude
-    from claude_headless.client import list_all
+    from claude_headless.client import HostError, list_all
+    from oc_claude_view import observer_call, program_members
     notes: list[str] = []
     blockers: list[str] = []
+    core = ap_core(program) or program
+    row_ids = {row_session_id(r) for r in rows if row_backend(r) == "claude"}
     try:
         host = oc_claude.connect(require_seats=False, wait=False)   # a seal check: one fast attempt, never a wait
-        records = list_all(lambda method, **params: host.call(method, wait=False, **params),
-                           all=True, summary=True)  # every record: a program may outlive the list window
-    except oc_backend.SeatError as e:
+        call = observer_call(host)
+        found = program_members(call, core, set(program_ids) | row_ids)   # any age: a program may outlive a window
+        live = list_all(call, live=True, summary=True)
+    except (oc_backend.SeatError, HostError) as e:
         blockers.append(f"the Claude host does not answer ({str(e).splitlines()[0][:160]}): the program's Claude "
                         f"Code seats cannot be ruled out — start it (`{oc_backend.HOST_START}`) and seal again; "
                         "not sealing blind")
         return notes, blockers
-    core = ap_core(program) or program
-    row_ids = {row_session_id(r) for r in rows if row_backend(r) == "claude"}
-    known = set(program_ids) | row_ids
-    mine: dict[str, dict] = {}
-    candidates = [r for r in records if r.get("role") != "Manager" and r.get("execution_id") not in row_ids]
-    grew = True
-    while grew:                                   # a helper's parent may itself be a Claude seat found in this pass
-        grew = False
-        for r in candidates:
-            eid = r.get("execution_id")
-            if eid in mine:
-                continue
-            labels = r.get("labels") or {}
-            if (ap_core(str(r.get("program") or "")) == core or labels.get("program_core") == core
-                    or r.get("parent") in known or r.get("owning_conductor") in known):
-                mine[eid] = r
-                known.add(eid)
-                grew = True
-    busy_anywhere = [r for r in records if r.get("role") != "Manager" and oc_backend.seat_busy(r)]
+    mine = {eid: r for eid, r in found.items() if eid not in row_ids}
+    busy_anywhere = [r for r in live if r.get("role") != "Manager" and oc_backend.seat_busy(r)]
     notes.append(f"{len(busy_anywhere)} Claude Code session(s) busy on the host (checked against the program's own)")
     busy = [r for r in mine.values() if oc_backend.seat_busy(r)]
     for r in busy:

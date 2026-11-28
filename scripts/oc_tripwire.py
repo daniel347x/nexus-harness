@@ -665,27 +665,45 @@ def run_as_user(cfg: Config, argv: list[str], *, timeout: float, cwd: str = '/')
 
 # ----------------------------------------------------------------------------------------------- interrupts
 
+# @beacon[
+#   id=oc-tripwire@host_call,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=One request on the Claude host's socket, one reply. Its one retried answer is ReaderUnavailable (contract rev 1 §6: the core sends it at once, without running the verb, when its Reader is gone or full), asked again until the call's timeout has passed since the first attempt, so the trip's list walk and its interrupt pass never break on it; every other refusal raises, and nothing that may have run is ever sent twice.,
+# ]
 def host_call(socket_path: str, method: str, timeout: float = 20.0, **params):
-    """One request on the Claude host's local socket (8-byte length + JSON, its wire format); one reply."""
+    """One request on the Claude host's local socket (8-byte length + JSON, its wire format); one reply.
+
+    `{"ok": false, "error": "ReaderUnavailable…"}` means the verb never ran (the core answers it at once when its
+    Reader is gone or its queue is full), so it alone is asked again, after a short pause, until `timeout` seconds have
+    passed since the first attempt. Any other refusal, a lost reply or a connection error raises as before: a request
+    that may have run is never sent twice."""
     data = json.dumps({'method': method, 'params': params}).encode()
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(timeout)
-        s.connect(socket_path)
-        s.sendall(struct.pack('!Q', len(data)) + data)
+    pauses = (0.1, 0.2, 0.5, 1.0)   # seconds between asks after ReaderUnavailable, the last one repeating
+    deadline, attempt = time.monotonic() + timeout, 0
+    while True:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(timeout if attempt == 0 else max(0.1, deadline - time.monotonic()))
+            s.connect(socket_path)
+            s.sendall(struct.pack('!Q', len(data)) + data)
 
-        def exact(n):
-            buf = bytearray()
-            while len(buf) < n:
-                chunk = s.recv(min(65536, n - len(buf)))
-                if not chunk:
-                    raise ConnectionError('host closed the connection')
-                buf.extend(chunk)
-            return bytes(buf)
+            def exact(n):
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = s.recv(min(65536, n - len(buf)))
+                    if not chunk:
+                        raise ConnectionError('host closed the connection')
+                    buf.extend(chunk)
+                return bytes(buf)
 
-        reply = json.loads(exact(struct.unpack('!Q', exact(8))[0]))
-    if not reply.get('ok'):
-        raise RuntimeError(f"{reply.get('error')}: {reply.get('message')}")
-    return reply.get('result')
+            reply = json.loads(exact(struct.unpack('!Q', exact(8))[0]))
+        if reply.get('ok'):
+            return reply.get('result')
+        pause = pauses[min(attempt, len(pauses) - 1)]
+        if not str(reply.get('error') or '').startswith('ReaderUnavailable') or time.monotonic() + pause >= deadline:
+            raise RuntimeError(f"{reply.get('error')}: {reply.get('message')}")
+        time.sleep(pause)
+        attempt += 1
 
 
 def host_rows(socket_path: str) -> list[dict]:

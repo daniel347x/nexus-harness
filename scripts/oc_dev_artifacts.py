@@ -129,11 +129,14 @@ def development_list(name: str) -> bool:
 
 
 def live_directories() -> list[tuple[Path, str]]:
-    """Current OpenCode runners and live/busy Claude owners, through their existing readers."""
+    """Current OpenCode runners and live/busy Claude owners, through their existing readers. The Claude half asks v1
+    `list live` (every record v1 calls live, a kept tombstone included: Conductor ruling 39), never every record, and
+    keeps the ones rules.is_kept keeps."""
     from oc_client import oc_sessions, oc_status
     import oc_claude
+    from claude_headless.catalog.rules import is_kept
     from claude_headless.client import list_all
-    from claude_headless.host import list_kept_regardless_of_age
+    from oc_claude_view import observer_call
 
     sessions = {s["id"]: s for s in oc_sessions()}
     ok, active = oc_status()
@@ -144,9 +147,9 @@ def live_directories() -> list[tuple[Path, str]]:
         if state and state != "idle":
             directories.append((path_key(sessions.get(sid, {}).get("directory") or ""), sid))
     host = oc_claude.connect(require_seats=False, wait=False)
-    records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
+    records = list_all(observer_call(host), live=True, summary=True)
     for record in records:
-        if list_kept_regardless_of_age(record):
+        if is_kept(record):
             directories.append((path_key(record.get("cwd") or ""), record["execution_id"]))
     return directories
 

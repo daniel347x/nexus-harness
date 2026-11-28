@@ -591,7 +591,7 @@ def _metadata(session):
 #   id=oc-freeze@live_sessions,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program (its program or program_core label, or a parent chain from its registry sessions) read field by field (claude_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3); so is a host durability failure or a pending infrastructure_error escalation (its incident read from the host only for a record that would otherwise read landed).,
+#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program, asked never read off every record (its registry sessions by id, then its members by program core and by parent to closure: oc_claude_view.program_members), read field by field (claude_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3); so is a host durability failure or a pending infrastructure_error escalation (its incident read from the host only for a record that would otherwise read landed).,
 # ]
 def live_sessions(program, registry=()):
     """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes'} for one program."""
@@ -600,29 +600,24 @@ def live_sessions(program, registry=()):
     from oc_common import ap_core
     core, notes, out, readable = ap_core(program) or program, [], [], True
     bound = [row_binding(row) for row in registry or ()]
-    host = None
+    known = {sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode")}
+    host, mine = None, {}
     try:
         import oc_claude
-        from claude_headless.client import list_all
+        from oc_claude_view import asked_rows, observer_call, program_members
         host = oc_claude.connect(require_seats=False, wait=False)
-        records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
+        call = observer_call(host)
+        # Asked, never every record: the registry's own Claude sessions, then the program's members by core and by
+        # parent to closure (a helper's parent may itself be a seat found in the pass).
+        for record in asked_rows(call, "ids", sorted(sid for sid in known if sid.startswith("cc-"))):
+            if record.get("role") != "Manager":
+                mine[record["execution_id"]] = record
+        for eid, record in program_members(call, core, sorted(known)).items():
+            mine.setdefault(eid, record)
     except Exception as error:  # noqa: BLE001 - an unread host is unclear, never idle
         readable = False
         notes.append(f"the Claude host does not answer ({' '.join(str(error).split())[:160]}): its sessions are unclear")
-        records = []
-    known = {sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode")}
-    mine, grew = {}, True
-    while grew:  # a helper's parent may itself be a seat found in this pass
-        grew = False
-        for record in records:
-            eid, labels = record.get("execution_id"), record.get("labels") or {}
-            if eid in mine or record.get("role") == "Manager":
-                continue
-            if (eid in known or ap_core(str(record.get("program") or "")) == core or labels.get("program_core") == core
-                    or record.get("parent") in known or record.get("owning_conductor") in known):
-                mine[eid] = record
-                known.add(eid)
-                grew = True
+        mine = {}
     for eid, record in mine.items():
         why = claude_in_flight(record, incident=lambda incident_id, eid=eid: host.call(
             "incident", execution_id=eid, incident_id=incident_id, wait=False))

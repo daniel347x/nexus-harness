@@ -470,7 +470,8 @@ def test_live_directories_reads_current_runners_and_all_claude_pages(monkeypatch
 
     def call(method, **params):
         calls.append(params)
-        assert method == "list" and params["all"] and params["summary"] and params["wait"] is False
+        assert method == "list" and not params.get("all") and params.get("paged") is True  # never every record
+        assert params.get("live") is True and params["summary"] and params["wait"] is False
         if params["cursor"] is None:
             return {"records": [{"execution_id": "cc-gone", "owner": "gone", "state": "exited"}],
                     "has_more": True, "cursor": "next"}

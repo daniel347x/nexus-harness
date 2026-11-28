@@ -18,7 +18,7 @@ import sys
 import time
 import uuid
 
-from claude_headless.client import Client, SOCKET_PATH, list_all
+from claude_headless.client import Client, SOCKET_PATH
 from claude_headless.manager_notice import bounded_notice, notice_value
 
 SKIPPED_NOTICE = "notice skipped: short joins only"
@@ -79,7 +79,9 @@ def notify_manager(text: str, client=None) -> dict:
     client = client or Client(os.environ.get("OC_CLAUDE_HOST_SOCKET") or SOCKET_PATH)
     deadline = time.monotonic() + 15
     call = lambda method, **params: client.request(method, deadline=deadline, **params)
-    records = [record for record in list_all(call, all=True, summary=True) if record.get("role") == "Manager"]
+    # The Managers only (inventory by role, any age), through this same 15-second adapter; never every record.
+    from oc_claude_view import asked_rows
+    records = asked_rows(call, "role", ["Manager"])
     if not records:
         raise RuntimeError("No registered Claude Manager is available; the alert remains in Workflowy")
     manager = max(records, key=lambda record: (record.get("last_input_at") or record.get("first_launched_at") or 0,

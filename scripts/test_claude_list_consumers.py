@@ -47,8 +47,8 @@ class PagedHost:
         return self.call(method, **params)
 
 
-@pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'view', 'launch',
-                                      'preflight', 'seal', 'unbog-snapshot', 'unbog-interrupt', 'unbog-stop-idle'])
+@pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'launch',
+                                      'preflight', 'unbog-snapshot', 'unbog-interrupt', 'unbog-stop-idle'])
 def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
     rows = [record(n) for n in range(1, 6)]
     target = rows[-1]
@@ -61,19 +61,12 @@ def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
         assert oc_claude.sessions_on_socket('[ap:SOCKET]', host=host)[0]['id'] == target['execution_id']
     elif consumer == 'prefix':
         assert oc_backend.resolve_claude_id('cc-00000005', host) == target['execution_id']
-    elif consumer == 'view':
-        result = oc_claude_view.inventory(host)
-        assert result['ok'] and target['execution_id'] in {r['id'] for r in result['sessions']}
     elif consumer == 'launch':
         assert oc_launch.claude_records(host, required=True)[1][target['execution_id']] == target
     elif consumer == 'preflight':
         target.update(native_retry_active=True, owner='host', state='ready')
         registry = [{'number': 1, 'execution': {'backend': 'claude', 'id': target['execution_id']}}]
         assert target['execution_id'] in oc_preflight.other_busy_conductors(registry, None, {}, True, {})[0][0]
-    elif consumer == 'seal':
-        target.update(program='[ap:PROGRM]', native_retry_active=True, owner='host', state='ready')
-        _, blockers = oc_seal.claude_quiescence([], '[ap:PROGRM]', set())
-        assert any(target['execution_id'] in text for text in blockers)
     elif consumer == 'unbog-snapshot':
         assert len(oc_unbog.snapshot(host)[0]) == len(rows)
     elif consumer == 'unbog-interrupt':
@@ -83,21 +76,6 @@ def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
         assert oc_unbog.stop_idle(host, target['execution_id']) == 0
         assert host.calls[-1][0] == 'close_input'
     assert sum(method == 'list' for method, _ in host.calls) == 3
-
-
-def test_doorbell_main_reads_every_summary_page(monkeypatch, capsys, tmp_path):
-    import oc_doorbells as doorbells
-    from test_oc_doorbells import record as manager_record
-    rows = [manager_record(record(n)['execution_id']) for n in range(1, 6)]
-    host = PagedHost(rows)
-    monkeypatch.setattr(oc_backend, 'connect', lambda *args, **kwargs: host)
-    monkeypatch.setattr(doorbells, 'oc_list', lambda *args, **kwargs: [])
-    monkeypatch.setattr(doorbells, 'oc_get', lambda *args, **kwargs: {})
-    monkeypatch.setattr(doorbells, 'registered_waiters', lambda *args, **kwargs: [])
-    assert doorbells.main(['--all'], environ={}) == 0
-    assert sum(method == 'list' for method, _ in host.calls) == 3
-    # All the Manager scopes, including the final page, reached the rendered inventory.
-    assert rows[-1]['execution_id'] in capsys.readouterr().out
 
 
 def test_claude_records_waits_only_where_a_launch_needs_the_host(monkeypatch):
@@ -141,20 +119,3 @@ def test_a_supplied_host_takes_the_callers_explicit_policy():
     host = H()
     assert oc_launch.claude_records(host, required=False)[1]
     assert host.calls == [('list', False)]
-
-
-def test_the_live_checker_asks_for_one_id_never_the_whole_inventory(monkeypatch):
-    rows = [record(n) for n in range(1, 6)]
-    calls = []
-
-    class ExactHost(PagedHost):
-        def call(self, method, **params):
-            calls.append((method, params))
-            assert method == 'list' and 'all' not in params and params.get('summary') is True
-            return list_view(self.rows, {**params, 'limit': 2})
-
-    monkeypatch.setattr(oc_claude, 'connect', lambda **kwargs: ExactHost(rows))
-    checker = oc_common.claude_live_checker()
-    assert checker(rows[-1]['execution_id']) and not checker(record(99)['execution_id'])
-    assert checker(rows[-1]['execution_id'])  # cached: no second read for the same id
-    assert [params['execution_ids'] for _, params in calls] == [[rows[-1]['execution_id']], [record(99)['execution_id']]]

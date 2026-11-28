@@ -329,11 +329,18 @@ def registry_rows(root_note: str, *, history: bool = True) -> list[dict]:
 from oc_binding import is_reservation, row_backend, row_binding, row_session_id  # noqa: E402,F401
 
 
+# @beacon[
+#   id=oc-common@claude_live_checker,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=newest_live_row's Claude membership test: one indexed question per id asked (inventory by ids, contract rev 1 §4), cached; the host reads only that record, at any age (an old host answers today's execution_ids list). A host that does not answer counts every Claude id live: UNKNOWN is never gone.,
+# ]
 def claude_live_checker():
     """→ live(cc_id) -> bool for newest_live_row: the Claude host knows that session (a record exists, in any state, as
-    an OpenCode session exists until deleted). One exact `execution_ids` read per id asked, cached: the host completes
-    only that record, at any age (an old host's whole array answers the same membership). Never a whole-inventory
-    walk: many concurrent peeks once starved the host's loop, and the Manager App with it, on `all` walks (11-28).
+    an OpenCode session exists until deleted). One `inventory by ids` question per id asked (oc_claude_view.asked_rows;
+    an old host answers it with today's exact `execution_ids` list read), cached: the host reads only that record, at
+    any age, and an unknown id is an empty answer, never an error. Never a whole-inventory walk: many concurrent peeks
+    once starved the host's loop, and the Manager App with it, on `all` walks (11-28).
     A host that does not answer — or a missing socket — counts every Claude id as live: UNKNOWN is never 'gone'."""
     known: dict = {}
     host_seen: dict = {}
@@ -344,15 +351,14 @@ def claude_live_checker():
         if sid not in known:
             import oc_backend
             import oc_claude
-            from claude_headless.client import list_all
+            from claude_headless.client import HostError
+            from oc_claude_view import asked_rows, observer_call
             try:
                 if "host" not in host_seen:   # a listing: one fast attempt, never a wait
                     host_seen["host"] = oc_claude.connect(require_seats=False, wait=False)
-                host = host_seen["host"]
-                rows = list_all(lambda method, **params: host.call(method, wait=False, **params),
-                                execution_ids=[sid], summary=True)
-                known[sid] = any(r.get("execution_id") == sid for r in rows)
-            except oc_backend.SeatError:
+                known[sid] = any(r.get("execution_id") == sid
+                                 for r in asked_rows(observer_call(host_seen["host"]), "ids", [sid]))
+            except (oc_backend.SeatError, HostError):
                 host_seen["unknown"] = True   # UNKNOWN: every Claude id stays live, never 'gone'
                 return True
         return known[sid]
