@@ -5621,10 +5621,9 @@
       const geo=[v?.scrollTop,v?.scrollHeight,v?.clientHeight,v?.clientWidth,visible];
       let ledgerRan=false,listRan=false;
       // The ledger: the window, the outline's view and state, epoch, end, task ids, read/cue revisions and geometry historyRounds() itself reads.
-      const ledgerKey=[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,roundsOwner?.outlineView(),roundsOwner?.outline()?.state,
+      const ledgerKey=()=>[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,roundsOwner?.outlineView(),roundsOwner?.outline()?.state,
         state.liveState?.background_tasks,outlineSettled(),state.readsRev,state.cueRev,...geo];
-      if(!samePass(ledgerKey,keys.ledger)) {
-        keys.ledger=ledgerKey;
+      if(!samePass(ledgerKey(),keys.ledger)) {
         const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
         state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
         // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
@@ -5633,6 +5632,8 @@
         // Only once the owner's total is complete: until then the pill counts the loaded window alone and its Programs row keeps its own count.
         const total=roundsOwner?.total(),key=total?.reads && total.complete && !archived(state.session)?conversationKey():null,pill=key?{key,total:rounds.total}:null;
         if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
+        // Saved as the stage leaves it: historyRounds() may have started an outline read, and the pill above was judged in that state.
+        keys.ledger=ledgerKey();
         ledgerRan=true;
       }
       // A ☆ set or removed anywhere moves the rows' dots and the open list without recounting the rounds.
