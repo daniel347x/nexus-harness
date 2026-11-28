@@ -118,7 +118,7 @@
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
       ocManagerBusy:false, ocManagerNextPoll:0,
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
-      detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0, unread:new Map(), pillUnread:null,
+      detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0, pillUnread:null,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, foldRoots:new Map(), auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
       treeCycle:'collapsed', collapseSeeded:new Set(), programsVisible:null, programsAwayAt:null, programsPageHidden:false,
@@ -3582,8 +3582,7 @@
     // ------------------------------------------------------------- unread counts on Manager rows
     // How many finished rounds of each visible Manager conversation are unread, by the Rounds pill's own rule and engine
     // (seen-latest.js unread over the conversation's lean outline, marks.js's peek of its round-reads shard). Display only:
-    // nothing here changes a read state. Kept per conversation by its session key (state.unread); see unreadOf.
-    const UNREAD_PEEK_MS=10000,UNREAD_RETRY_MS=30000,UNREAD_PAGES=25;
+    // nothing here changes a read state. Kept per conversation by its permanent key in a Rounds owner (rowRounds); see unreadOf.
     // D1: a live Manager conversation's row only (isManagerRow: never a worker, Conductor, seat, helper or subagent; an
     // OpenCode row as the program tree lists it, by its root Manager claim), named by its permanent session key.
     function unreadKey(row,oc=isOpenCode(row)) {
@@ -3609,75 +3608,53 @@
     function outerPill() {
       try{return sidebarOnly && view.parent!==view?view.parent?.opcPillUnread?.() || null:null;}catch(_){return null;}
     }
+    // One Rounds owner in Programs mode per Manager row's count (conversation-rounds.js), by its permanent key; the
+    // row object is refreshed on every count so a re-issued handle is read.
+    const rowsRounds=new Map();
+    function rowRounds(row,key,oc) {
+      let entry=rowsRounds.get(key);
+      if(!entry) {
+        const make=globalThis.opcConversationRounds?.createConversationRounds;if(!make)return null;  // without the module a row counts nothing, as the viewer's owner is then null
+        entry={row};
+        const scopeOf=()=>oc?null:(entry.row.scopes || []).find(s=>s.label==='main');
+        entry.owner=make({
+          descriptor:()=>({key:[key,'live','main'],projection:descriptorOf(oc?{...entry.row,backend:'opencode'}:entry.row),archive:null,manager:true}),
+          marks:()=>globalThis.opcMarks?.kind?.('round-reads') || null,
+          host:{readPage:async({fromSeq,fileEpoch,lean})=>{
+            const r=entry.row,scope=scopeOf();
+            if(!oc && (!ref(r.sessionRef) || !ref(scope?.scopeRef)))throw new Error('no conversation handle');
+            const q=oc?new URLSearchParams({id:r.id}):new URLSearchParams({sessionRef:r.sessionRef,scopeRef:scope.scopeRef});
+            if(fileEpoch)q.set('fileEpoch',fileEpoch);q.set('fromSeq',String(fromSeq));if(lean)q.set('lean','1');
+            const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':'claude');return data;},
+            validPage:(data,epoch)=>Array.isArray(data?.events) && (!epoch || data.fileEpoch===epoch) && (oc || data.sessionRef===entry.row.sessionRef && data.scopeRef===scopeOf()?.scopeRef),
+            changed:()=>inventory()}});
+        rowsRounds.set(key,entry);
+      }
+      entry.row=row;return entry.owner;
+    }
     // @beacon[
     //   id=opc-pane@unreadOf,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own Rounds pill's total (desktop state.pillUnread; the phone's Chat through opcPillUnread); any other one its cached count, recomputed through the sidebar's detail slots (detailWant: visible rows only, two reads at a time) when its activity signature moved, its outline is still being read, or the marks cadence (10 s) is due for its round-reads peek; 30 s after a failure; never for a server without session= peeks. Display only.,
+    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own Rounds pill's total once that is complete (desktop state.pillUnread; the phone's Chat through opcPillUnread only while this row's own count is not complete); any other one its Rounds owner's total in Programs mode (rowRounds), recounted through the sidebar's detail slots when the owner says a count is due. Display only.,
     // ]
     function unreadOf(row,key,oc,nodes,active) {
       if(!key)return null;
       if(!sidebarOnly && state.pillUnread?.key===key && isSelected(row))return state.pillUnread.total;
-      const outer=outerPill();if(outer?.key===key && Number.isSafeInteger(outer.total))return outer.total;
-      let u=state.unread.get(key);if(!u)state.unread.set(key,u={count:null});
-      const now=Date.now(),sig=unreadSig(row,oc);
-      if(!u.loading && !u.unsupported && now-(u.failedAt || 0)>=UNREAD_RETRY_MS && (u.sig!==sig || u.partial || now-(u.peekAt || 0)>=UNREAD_PEEK_MS))
-        detailWant('unread:'+key,nodes,active,unreadActivity(row,oc) ?? row.createdAt ?? 0,()=>unreadRead(row,key,oc,sig));
-      return u.count;
+      const owner=rowRounds(row,key,oc);if(!owner)return null;
+      const total=owner.total(),sig=unreadSig(row,oc);
+      // The phone Chat's pill is taken only while this row's own count is not complete: it carries no completeness.
+      if(!total.complete){const outer=outerPill();if(outer?.key===key && Number.isSafeInteger(outer.total))return outer.total;}
+      if(owner.due({sig}))detailWant('unread:'+key,nodes,active,unreadActivity(row,oc) ?? row.createdAt ?? 0,()=>unreadRead(row,key,oc,sig));
+      return total.unread;
     }
     // @beacon[
     //   id=opc-pane@unreadRead,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=One Manager row's unread-count read: the round-reads peek (marks.js peek by session key, with its last revision, so an unchanged shard costs a stat); then, only when the shard or the conversation's activity moved since the last count, 0 without any outline when the conversation has no activity after since and no explicit read:false mark (nothing can be unread), else the conversation's whole lean outline (unreadOutline, read on incrementally) through seen-latest.js unread, the pill's own engine. A count is shown only once its outline is complete; failures keep the last count and wait UNREAD_RETRY_MS; a changed count repaints the list.,
+    //   comment=One Manager row's count: its Rounds owner's refresh (conversation-rounds.js: the round-reads peek, the zero shortcut, the whole outline with no page cap, the shared engine's unread).,
     // ]
-    async function unreadRead(row,key,oc,sig) {
-      const u=state.unread.get(key),store=globalThis.opcMarks?.kind?.('round-reads'),engine=globalThis.opcSeenLatest?.unread;
-      if(!u || u.loading)return;
-      if(typeof store?.peek!=='function' || typeof engine!=='function'){u.unsupported=true;return;}
-      u.loading=true;const before=u.count;
-      try {
-        const peek=await store.peek(key,u.rev || null);u.peekAt=Date.now();
-        if(peek?.unsupported){u.unsupported=true;u.count=null;return;}
-        if(!peek){u.failedAt=Date.now();return;}
-        if(!peek.unchanged){u.rev=peek.revision;u.reads=peek;}
-        if(!u.reads || u.sig===sig && u.counted===u.rev && !u.partial)return;  // nothing moved since the last count
-        const last=unreadActivity(row,oc);
-        if(!u.reads.marked && Number.isFinite(u.reads.since) && Number.isFinite(last) && last<u.reads.since){u.count=0;u.sig=sig;u.counted=u.rev;u.partial=false;return;}
-        const items=await unreadOutline(row,u,oc);
-        if(!items){u.partial=true;return;}  // read on at the next flush
-        u.count=engine(items,{reads:u.reads});u.sig=sig;u.counted=u.rev;u.partial=false;
-      } catch(e) {u.failedAt=Date.now();u.outline=null;u.partial=false;}
-      finally {u.loading=false;if(u.count!==before)inventory();}
-    }
-    // @beacon[
-    //   id=opc-pane@unreadOutline,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=A Programs row's whole-conversation outline for its unread count: lean pages (lean=1 on /api/claude/events by the row's sessionRef and main scopeRef, /api/opencode/events by its ses_ id) from the first row, projected exactly as historyOutline projects them (the one projection with that row's descriptor, roundItem node-less). Kept per conversation and read on from just after its last result receipt, so the round under way and rows still settling are read again each time; a changed file epoch starts over. At most UNREAD_PAGES pages per call: answers the items once the conversation's newest row is read, else null (progress kept; the next flush reads on).,
-    // ]
-    async function unreadOutline(row,u,oc) {
-      const scope=oc?null:(row.scopes || []).find(s=>s.label==='main');
-      if(!oc && (!ref(row.sessionRef) || !ref(scope?.scopeRef)))throw new Error('no conversation handle');
-      let o=u.outline;
-      if(!o || !oc && row.fileEpoch && o.epoch && o.epoch!==row.fileEpoch)o={epoch:null,end:0,items:[]};
-      if(!o.reading){const kept=o.items.findLastIndex(item=>item.kind==='result');o={...o,items:o.items.slice(0,kept+1),end:kept>=0?o.items[kept].seq+1:0,reading:true};}
-      u.outline=o;
-      const session=oc?{...row,backend:'opencode'}:row;
-      for(let page=0;page<UNREAD_PAGES;page++) {
-        const q=oc?new URLSearchParams({id:row.id}):new URLSearchParams({sessionRef:row.sessionRef,scopeRef:scope.scopeRef});
-        if(o.epoch)q.set('fileEpoch',o.epoch);q.set('fromSeq',String(o.end));q.set('lean','1');
-        const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':'claude');
-        if(!Array.isArray(data.events))throw new Error('invalid lean page');
-        if(o.epoch && data.fileEpoch!==o.epoch)throw new Error('the conversation was rewritten');  // starts over after the retry wait
-        o.epoch=data.fileEpoch;
-        const rows=data.events.filter(e=>Number.isSafeInteger(e?.seq) && e.seq>=o.end);
-        for(const e of rows)o.items.push(roundItem(projectEvent(e,descriptorOf(session)),e.seq,null));
-        if(rows.length)o.end=rows.at(-1).seq+1;
-        if(!rows.length || (data.rowsAhead ?? data.hasMore)===false){o.reading=false;return o.items;}
-      }
-      return null;
-    }
+    async function unreadRead(row,key,oc,sig) { return rowRounds(row,key,oc)?.refresh({sig,activity:unreadActivity(row,oc),epoch:oc?null:row.fileEpoch || null}); }
     // A Manager row's count beside its name: red, hidden at 0 and while not known yet.
     function unreadBadge(count) {
       if(!Number.isSafeInteger(count) || count<=0)return null;
@@ -6173,13 +6150,6 @@
       // Facts for the turn classifier and the rounds, from the one projection (conversation-row.js); a record with nothing to read becomes a flag.
       row.facts=f;row.factsSignature=row.signature;
       if(row.facts.empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
-    }
-    // One row as the rounds read it (seen-latest.js rounds), from its projected facts' round (conversation-row.js): a displayed message (yours, the Manager's prose, tools or
-    // thinking) carries its node; a lean outline row has none and says shown instead. A text cut at its start carries its
-    // end; a lean row cut without one (a server without textEnd) has an unknown end (null). isMeta and an existing
-    // originKind ride along so a metadata row cannot take the reply's read key.
-    function roundItem(f,seq,node) {
-      return opcConversationRounds.toRoundItem({...f,seq},{node,outline:!node});
     }
     // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
     // shared player loaded (read-aloud.js).
