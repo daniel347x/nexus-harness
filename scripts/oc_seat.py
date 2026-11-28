@@ -4205,7 +4205,7 @@ def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = Fa
 #   id=oc-seat@launched_conductors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Find a forklift's Conductors only by launched_by: inventory by launched_by on a host that answers the questions (its summaries carry the accepted input, so no per-hit state), else every default-window Claude summary page and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; fast Claude attempts preserve missing-backend evidence without gating an OpenCode forklift.,
+#   comment=Find a forklift's Conductors only by launched_by: inventory by launched_by under today's two-week bound on a host that answers the questions (its summaries carry the accepted input, so no per-hit state), else every default-window Claude summary page and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; fast Claude attempts preserve missing-backend evidence without gating an OpenCode forklift.,
 # ]
 def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None]:
     """The Conductors whose `launched_by` names `fork` → ([{id, backend, root, quick, ignited}], why OpenCode could not
@@ -4213,8 +4213,9 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     half is one fast attempt (never a wait), because a lookup must not hang a doorbell that has already rung.
     A record counts as ignited once an input was sent to it (Claude: its host `state` carries
     last_input_uuid; OpenCode: a user message in its history or inbox); one that never was is a launch that failed
-    after its record existed. Asks inventory by launched_by on a host that answers the questions (every age), else
-    exhausts the default-window Claude summary pages; reads no registry."""
+    after its record existed. Asks inventory by launched_by on a host that answers the questions and keeps today's
+    two-week bound on those rows (the host's own default window, [ap:BQKQDF] item 59: all ages answered differently
+    on the live store), else exhausts the default-window Claude summary pages; reads no registry."""
     found = []
     claude_unknown = None
     asked = False
@@ -4222,9 +4223,10 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
         host = host or oc_claude.connect(require_seats=False, wait=False)   # a lookup: one fast attempt, never a wait
         call = lambda method, **params: host.call(method, wait=False, **params)  # noqa: E731
         asked = oc_backend.asks_questions(host)
-        if asked:
+        if asked:   # the fork's own rows, under today's two-week bound (list_view's default window; item 59)
             from claude_headless.client import ask_inventory
-            records = oc_backend.question_pages(ask_inventory, call, "launched_by", fork, fields="summary")
+            from claude_headless.host import list_view
+            records = list_view(oc_backend.question_pages(ask_inventory, call, "launched_by", fork, fields="summary"), {})
         else:
             records = list_all(call, summary=True)
     except oc_backend.SeatError as e:

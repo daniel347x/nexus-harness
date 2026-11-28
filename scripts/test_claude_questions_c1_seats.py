@@ -3,6 +3,7 @@ learns equals the same fact computed from every record, and no converted site re
 that answers the questions. Fixtures and fakes only; no test reads ``cards``."""
 import json
 import math
+import os
 import random
 import uuid
 from pathlib import Path
@@ -529,11 +530,13 @@ def test_fork_conductor_and_registry_checks_equal_every_record(seed, fast_questi
     assert claimed <= every_claim and {r["labels"]["fork_call"] for r in records if r["labels"].get("fork_call")
                                        and now - r["first_launched_at"] <= oc_seat.FORK_CALL_MAX_AGE_S} <= claimed
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    window = list_view(records, {}, now=now)   # today's two-week bound, kept by item 59
     for fork in ("cc-forka", "cc-forkb"):
         found, unknown = oc_seat.launched_conductors(fork, host=host)
         assert unknown is None and sorted((c["id"], c["ignited"]) for c in found) == sorted(
-            (r["execution_id"], bool(r.get("last_input_uuid"))) for r in records
+            (r["execution_id"], bool(r.get("last_input_uuid"))) for r in window
             if r["labels"].get("launched_by") == fork)
+        assert len(found) <= sum(1 for r in records if r["labels"].get("launched_by") == fork)
     monkeypatch.setattr(oc_claude, "connect", lambda **kwargs: host)
     import oc_socket_wait
     assert sorted(oc_seat._manager_subagents(now - 3600, None)()) == \
@@ -576,6 +579,61 @@ def test_check_launch_judges_nothing_without_preconditions_and_never_ignores_one
         catalog.check_launch(attached, {"preconditions": {"seats_below": 5}})
     attached.health_parts.append(lambda: {"questions": 1, **launch.health(attached)})   # line A's part, item 52
     assert launch.health(attached) == {"launch_preconditions": 1}
+
+
+def test_two_launches_racing_for_one_socket_admit_exactly_one(tmp_path):
+    """The done test (item 18) on a real scratch host built from this branch, its Catalog answering from cards: two
+    launches carrying socket_idle for one socket race; exactly one is admitted, the other is refused socket_busy naming
+    the blocker with nothing written for it; seats_below refuses seat_cap the same way; health announces it."""
+    import asyncio
+    import sys as system
+    from claude_headless.client import Client, HostError
+    from claude_headless.host import Host
+    from test_claude_headless_host import FIXTURE, auth, teardown, until
+
+    def slow_builder(run_dir, **kwargs):   # the native process answers initialize two seconds late: busy meanwhile
+        from claude_headless.host import private_file
+        for name in ("settings.json", "mcp.json", "prompt.md"):
+            private_file(run_dir / name, b"fixture")
+        return {"argv": ["sh", "-c", f'sleep 2; exec "{system.executable}" "{FIXTURE}"'], "env": dict(os.environ),
+                "safe": {"fixture": True}}
+
+    async def scenario():
+        host = Host(tmp_path / "state", tmp_path / "host.sock", launch_builder=slow_builder, auth_check=auth)
+        serving = asyncio.create_task(host.serve())
+        await until(lambda: host.socket_path.exists())
+        client = Client(host.socket_path)
+        try:
+            for _ in range(300):
+                health = await client.acall("health")
+                if health.get("launch_preconditions"):
+                    break
+                await asyncio.sleep(.05)
+            assert health.get("questions") == 1 and health.get("launch_preconditions") == 1
+            first, second, third = (str(uuid.uuid4()) for _ in range(3))
+
+            def launch(sid, preconditions):
+                return client.acall("launch", native_uuid=sid, cwd=str(tmp_path), model="haiku", effort="low",
+                                    system_prompt="fixture", role="worker", socket_handle="[ap:RACE01] a job",
+                                    preconditions=preconditions)
+            answers = await asyncio.gather(launch(first, {"socket_idle": "[ap:RACE01]"}),
+                                           launch(second, {"socket_idle": "[ap:RACE01] the same node"}),
+                                           return_exceptions=True)
+            admitted = [a for a in answers if isinstance(a, dict)]
+            refused = [a for a in answers if isinstance(a, HostError)]
+            assert len(admitted) == 1 and len(refused) == 1, answers
+            winner = admitted[0]["native_uuid"]
+            loser = second if winner == first else first
+            assert str(refused[0]).startswith(f"LaunchRefused: socket_busy: cc-{winner} still running on")
+            assert host.store.get("sessions", loser) is None and not (host.root / loser).exists()
+            with pytest.raises(HostError, match=f"LaunchRefused: seat_cap: 1 busy Claude seat\\(s\\), cap 1: cc-{winner}"):
+                await client.acall("launch", native_uuid=third, cwd=str(tmp_path), model="haiku", effort="low",
+                                   system_prompt="fixture", role="worker", preconditions={"seats_below": 1})
+            assert host.store.get("sessions", third) is None and not (host.root / third).exists()
+            await until(lambda: host.sessions[winner].record.get("state") == "ready")
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
 
 
 class LaunchHost(QuestionHost):
