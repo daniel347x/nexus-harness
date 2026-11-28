@@ -1279,5 +1279,42 @@ test("P4.53 an exact owner repeat through the shipped desktop host reads no memb
       });
     } finally { newer.close(); }
   } finally { f.close(); }
+
+  // Arm (d): the model fills a resident null position in place, leaving a fully positioned window out of order.
+  const {createConversation} = require('../static/conversation.js');
+  const row = (id, seq) => ({rowId: id, recordRef: id, uuid: id, seq,
+    kind: 'assistant', text: 'Stored reply ' + id, calls: [], time: 1});
+  const initial = [row('first', 10), row('middle', null), row('last', 5)], requests = [];
+  const model = createConversation({reader: {async read(request) {
+    requests.push(request.purpose);
+    return {outcome: 'ok', epoch: 'witness-epoch', rows: requests.length === 1 ? initial : [],
+      residentReplacements: requests.length === 2 ? [{...initial[1], seq: 11}] : [],
+      coverage: {atStart: false, atEnd: true, newerKnown: false}, forwardCursor: null};
+  }}});
+  const descriptor = {key: ['P4.53-order-witness', 'live', 'main'],
+    projection: {backend: 'claude', history: false}, archive: null, manager: true};
+  const state = {session: {}, get next() { return model.snapshot().next; }};
+  const context = vm.createContext({state, views: new Map(), seen: () => null});
+  vm.runInContext(['archived', 'roundsHostFacts'].map(name => p452Function(text, name)).join('\n') +
+    '\nglobalThis.p453OrderHost = roundsHostFacts();', context, {filename: 'sessions.js shipped order target'});
+  const host = context.p453OrderHost;
+  const owner = roundsModule().createConversationRounds({model, descriptor: () => descriptor, host});
+  context.roundsOwner = owner;
+  Object.defineProperty(state, 'roundItems', {get: () => owner.items()});
+  try {
+    await model.open({binding: {backend: 'claude', fileEpoch: 'witness-epoch'}, at: 'latest'});
+    assert.equal(model.snapshot().lastError, null, 'The real model accepts the fallback placement.');
+    assert.deepEqual(owner.items().map(item => item.seq), [10, null, 5]);
+    await model.readPage(null, 'delta');
+    assert.equal(model.snapshot().lastError, null, 'The real model accepts the resident replacement.');
+    const membership = owner.items().map(item => item.seq), target = host.outlineEnd();
+    assert.deepEqual(membership, [10, 11, 5]);
+    assert.equal(model.snapshot().coverage.atEnd, true);
+    assert.equal(state.next, null, 'The real window has no newer-page cursor.');
+    t.diagnostic(JSON.stringify({arm: 'Arm (d)', requests, membership, target, expectedTarget: 5}));
+    check('Arm (d)', () => {
+      assert.equal(target, 5, 'The shipped target remains the lowest seq after an in-place position fill.');
+    });
+  } finally { owner.dispose(); model.close(); }
   if (failures.length) throw failures[0];
 });

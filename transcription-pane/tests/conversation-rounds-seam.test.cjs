@@ -273,6 +273,13 @@ test('P4.47 seam regrouping equals a full regroup at 1,290 and 5,700 rows', depe
       page = data.events.slice(openRunStart + 9, openRunStart + 20);
       commit([...resident, ...page], {append: page, tail: page.map(f.model.idOf)});
 
+      // The lower prepended position is second and is a genuine reply, so the first row is not the lower bound.
+      const head = resident[0].seq;
+      page = [data.events[head - 2], data.events[head - 3]];
+      commit([...page, ...resident], {prepend: page, head: page.map(f.model.idOf)});
+      page = data.events.slice(resident.at(-1).seq + 1, resident.at(-1).seq + 11);
+      commit([...resident, ...page], {append: page, tail: page.map(f.model.idOf)});
+
       // End coverage and a partial native row exercise the actual round-under-way return fields.
       resident = data.events.slice(-20).map(row => row.seq === size - 2 ? {...row, kind: 'assistant',
         isMeta: false, originKind: 'assistant', partial: true, star: null, text: 'An unfinished tail.', textBytes: 19,
