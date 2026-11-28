@@ -909,6 +909,14 @@ def crash_verdict(rig, acknowledged, killed_at, power):
     try:
         missing_receipt = sum(1 for eid, mid in acknowledged if db.execute(
             'SELECT 1 FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone() is None)
+        # An acknowledged Send its stand-in never read (a power cut kills the CLI too): what its receipt says now.
+        undelivered = {}
+        for eid, mid in acknowledged:
+            if mid in delivered:
+                continue
+            row = db.execute('SELECT body FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone()
+            status = json.loads(row[0]).get('status') if row else 'no receipt'
+            undelivered[status] = undelivered.get(status, 0) + 1
         integrity = db.execute('PRAGMA quick_check').fetchone()[0] if power else None
         epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
         indexed = db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
@@ -917,6 +925,7 @@ def crash_verdict(rig, acknowledged, killed_at, power):
     written = sum(r.get('lines', 0) for r in reports.values())
     out = {'acknowledged_sends': len(acknowledged), 'acknowledged_without_receipt': missing_receipt,
            'acknowledged_never_delivered': sum(1 for _, mid in acknowledged if mid not in delivered),
+           'never_delivered_receipts': undelivered,
            'message_uuids_delivered_twice': double_messages, 'callback_answers_delivered_twice': double_answers,
            'callback_answers_after_the_kill': answers_after,
            'callbacks_unanswered_at_the_end': sum(r.get('unanswered', 0) for r in reports.values()),
