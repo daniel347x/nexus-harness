@@ -67,7 +67,9 @@ class Background:
             pass
 
     def result(self, timeout=600):
-        out, _ = self.proc.communicate(timeout=timeout)
+        out = self.proc.stdout.read()  # the child prints its answer and exits
+        self.proc.wait(timeout)
+        self.stop()
         assert self.proc.returncode == 0, out
         return json.loads(out.strip().splitlines()[-1])
 
@@ -136,8 +138,9 @@ def health(socket_path):
     return call(socket_path, 'health')
 
 
-def until(predicate, timeout=30.0, every=0.02):
-    """Poll ``predicate`` (a fixture budget, never host policy); answer its first true value."""
+def until(predicate, timeout=30.0, every=0.02, why=None):
+    """Poll ``predicate`` (a fixture budget, never host policy); answer its first true value. ``why()`` names the
+    state when it is not reached."""
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -147,7 +150,8 @@ def until(predicate, timeout=30.0, every=0.02):
         if value:
             return value
         if time.monotonic() >= deadline:
-            raise AssertionError('condition not reached within the fixture budget')
+            raise AssertionError('condition not reached within the fixture budget'
+                                 + (f': {why()}' if why is not None else ''))
         time.sleep(every)
 
 

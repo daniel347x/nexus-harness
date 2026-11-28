@@ -105,6 +105,8 @@ def test_the_helpers_ask_the_question_first_and_pass_its_answer_through(scripted
                              'params': {'by': 'program', 'value': 'PROG01', 'fields': 'card', 'limit': 5}}
     assert client.ask_changes(Client(host.path).call, 3, program='PROG01') == page
     assert host.seen[-1] == {'method': 'changes', 'params': {'since': 3, 'fields': 'card', 'program': 'PROG01'}}
+    assert client.ask_inventory(Client(host.path).call, 'fault') == page          # item 66: reaches the question
+    assert host.seen[-1] == {'method': 'inventory', 'params': {'by': 'fault', 'fields': 'card'}}
 
 
 def test_a_new_hosts_refusal_and_a_reader_gap_never_fall_back(scripted):
@@ -143,3 +145,5 @@ def test_an_old_hosts_unknown_method_answers_the_old_way_through_either_adapter(
     seats = client.ask_live(connection.call, fields='record')
     assert seats['fallback'] and seats['version'] is None
     assert [p['method'] for p in host.seen] == ['session', 'state', 'live', 'list']
+    with pytest.raises(QuestionRefused, match='fault needs a host'):   # an old host has no fault key to select by
+        client.ask_inventory(Client(host.path).call, 'fault')

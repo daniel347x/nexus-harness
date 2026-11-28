@@ -48,12 +48,17 @@ QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat
 READER_VERBS = QUESTIONS | frozenset((
     'list', 'state', 'program_activity', 'receipt', 'permission_receipt', 'replay', 'subscribe', 'raw', 'raw_frames',
     'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incidents', 'incident', 'recoveries', 'quota_checks'))
+# Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
+CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 
 QUEUE_MAX = 256            # connections waiting for a worker; beyond it the Reader answers ReaderUnavailable: busy
 QUERY_WORKERS, BULK_WORKERS = 16, 1
 HELD_MAX = 1024            # callers held at once (subscribe beyond it: busy; wait beyond it: answered at once)
-STATEMENT_CUT = 0.2        # seconds per statement, on every worker
-PROGRESS_STEPS = 1000      # SQLite VM steps between two looks at the statement's clock
+# §6's cut, on every worker: 200 ms of one statement's own SQLite work: measured here at about 34,000 VM steps per ms on the unindexed sort the
+# questions refuse to run (row_diagnostics over 300,000 rows), so the cut is 7 million steps; an indexed page of 500
+# large rows takes about 2,000.
+STATEMENT_STEPS = 7_000_000
+PROGRESS_STEPS = 100_000   # SQLite VM steps between two counts (each count takes the interpreter lock once)
 SLOW_CALLER = 30.0         # a caller that stops reading (or sits idle after its reply) is dropped after this
 WATCH_EVERY = 0.02         # PRAGMA data_version while anyone is held
 REASK_EVERY = 0.05         # held callers are re-asked at most 20 times a second
@@ -661,20 +666,22 @@ class _Reads:
 
     def __init__(self, root, config):
         self.db = _connect(root)
-        self.started, self.cut = time.thread_time(), False
+        self.steps, self.cut = 0, False
         self.db.set_trace_callback(self._statement)
         self.db.set_progress_handler(self._progress, PROGRESS_STEPS)
         self.store = read_store(root, self.db)
         self.host = read_host(self.store, config)
         self.config = config
 
-    # The cut is 200 ms of this worker's own CPU per statement: wall time would cut a statement for its neighbours'
-    # work while it waits on the interpreter lock, which a storm of callers always makes it do.
+    # The cut counts the statement's own SQLite work (STATEMENT_STEPS, 200 ms of it), never a clock: under a storm,
+    # sixteen workers hand the interpreter lock back and forth on every row, which inflated a 4 ms replay to 408 ms of
+    # CPU and 3.5 s of wall time on this machine, while the scan the cut is for costs the same steps either way.
     def _statement(self, _sql):
-        self.started = time.thread_time()  # each statement's own clock: the cut is never per conversation
+        self.steps = 0  # each statement's own count: the cut is never per conversation
 
     def _progress(self):
-        if time.thread_time() - self.started > STATEMENT_CUT:
+        self.steps += PROGRESS_STEPS
+        if self.steps > STATEMENT_STEPS:
             self.cut = True
             return 1
         return 0

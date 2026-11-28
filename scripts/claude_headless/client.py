@@ -302,7 +302,8 @@ def required_call(client, method, **params):
 # refusal rule: an unlisted parameter, a missing required one or a malformed value is refused (QuestionRefused).
 
 QUESTION_FIELDS = ('card', 'summary', 'record')
-INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title', 'ids', 'prefix', 'window', 'all')
+INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title', 'ids', 'prefix', 'window', 'all',
+                  'fault')  # fault: item 51's key, no value (item 66)
 CHANGE_KEYS = ('role', 'program', 'socket', 'parent', 'ids')
 SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
 _FALLBACK = {'version': None, 'fallback': True}
@@ -457,6 +458,8 @@ def ask_inventory(call, by, value=None, *, fields='card', cursor=None, limit=Non
         _refuse('limit is a positive integer')
     if newest is not None and (type(newest) is not int or not 1 <= newest <= 500):
         _refuse('newest is an integer 1..500')
+    if by == 'fault':  # an older host keeps no fault key: only a host that answers the question selects by it
+        _refuse('inventory by fault needs a host that answers the inventory question')
     if by == 'all':
         if purpose != 'maintenance' or value is not None:
             _refuse("inventory by all is the maintenance export: purpose 'maintenance', no value")

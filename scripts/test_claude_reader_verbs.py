@@ -108,5 +108,12 @@ def test_core_verbs_never_leave_the_core(tmp_path):
                                ('get_context_usage', {}), ('observer_recoveries', {}), ('no-such-verb', {})]:
             exchange(sock, {'method': method, 'params': params})
         assert health(sock)['reader']['handed_off'] == handed
+        # With no Catalog attached (before line A), list, state, program_activity and the questions stay the core's:
+        # the restart's readiness proof (health, then one list page) is answered with the Reader on.
+        page = call(sock, 'list', all=True, summary=True, paged=True, limit=1)
+        assert page['records'] == [] and call(sock, 'program_activity') is not None
+        for method in ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'):
+            assert json.loads(exchange(sock, {'method': method, 'params': {}}))['message'] == 'unknown method'
+        assert health(sock)['reader']['handed_off'] == handed
     finally:
         stop_host(sock)

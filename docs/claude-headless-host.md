@@ -1535,13 +1535,15 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   until the operator turns it on; a scratch host's hidden `--_reader on|off` overrides it at start. An in-process
   `Host(...)` (no fork parent) attaches no front door, no Reader and no `health` key.
 - **The hand-off.** With the Reader on, the front door hands every Reader verb of the contract's table (§6) to the
-  Reader with one non-blocking `send_fds` and returns; it never waits. When the Reader cannot take it (starting,
+  Reader with one non-blocking `send_fds` and returns; it never waits (`list`, `state`, `program_activity` and the six
+  questions once a Catalog is attached: they read its cards). When the Reader cannot take it (starting,
   restarting, frozen, gone) the caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first
   packet get `one request per connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader
   verb or a core verb alike, gets `one request per connection` and the connection is closed.
 - **The Reader.** 16 query workers and 1 bulk worker (`inventory by all`), each with its own read-only, query-only,
   autocommit connection. Each verb runs the core's own function in one short read transaction, ended before a byte is
-  sent. A statement is cut at 200 ms of its worker's CPU (`StatementCut`); 256 waiting connections, then
+  sent. A statement is cut after 200 ms of its own SQLite work (7 million steps, counted, never a clock that
+  other workers' turns would fill: `StatementCut`); 256 waiting connections, then
   `ReaderUnavailable: busy`. Replies go out through a non-blocking sender; a caller that stops reading, or sits idle
   after its reply, is dropped after 30 s. Restarted with backoff from 1 s doubling to 30 s; `start` waits at most 5 s
   for it before the public socket binds, and the host starts either way.

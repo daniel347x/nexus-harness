@@ -9,9 +9,11 @@ never awaits, never runs a verb, never reads a second packet.
 - A host with no fork parent (every in-process ``Host(...)``) attaches no front door: it behaves exactly as before.
 - ``reader_switch`` (``to: on | off | status``; ``claude_host.sh reader on|off|status``) is answered here, inside the
   core: the operator's switch, stored through the Catalog and applied at once (ruling 30). Nothing switches by itself.
-- With the Reader on, every Reader verb of §6's table is handed off, also while the core is stopping. Bytes beyond the
-  first packet are refused ``one request per connection`` and nothing is forwarded; a Reader that cannot take the
-  connection now (stopped, starting, frozen, gone) gets ``ReaderUnavailable`` at once, never a fallback onto the core.
+- With the Reader on, every Reader verb of §6's table is handed off, also while the core is stopping; ``list``,
+  ``state``, ``program_activity`` and the six questions only once a Catalog is attached (they read its cards). Bytes
+  beyond the first packet are refused ``one request per connection`` and nothing is forwarded; a Reader that cannot
+  take the connection now (stopped, starting, frozen, gone) gets ``ReaderUnavailable`` at once, never a fallback onto
+  the core.
 - A handed-off connection stays with the Reader for its life: a later packet on it, for a Reader verb or a core verb
   alike, is refused ``one request per connection`` and the connection closed (the client library never sends one).
 """
@@ -31,7 +33,7 @@ class FrontDoor:
     #   id=opc@frontdoor.FrontDoor.take,
     #   slice_labels=opc-claude-restart,
     #   kind=ast,
-    #   comment=Synchronous, never awaited: answers reader_switch inside the core; with the Reader on hands a Reader verb's connection off by one non-blocking send_fds, refuses bytes beyond the first packet (one request per connection) and answers ReaderUnavailable at once when the Reader cannot take it. Core verbs, and every verb while the Reader is off, go to dispatch as today.,
+    #   comment=Synchronous, never awaited: answers reader_switch inside the core; with the Reader on hands a Reader verb's connection off by one non-blocking send_fds (the Catalog's verbs once a Catalog is attached), refuses bytes beyond the first packet (one request per connection) and answers ReaderUnavailable at once when the Reader cannot take it. Core verbs, and every verb while the Reader is off, go to dispatch as today.,
     # ]
     def take(self, packet, reader, writer):
         method = packet.get('method')
@@ -41,6 +43,8 @@ class FrontDoor:
         link = self.host.reader
         if link is None or not link.handing_off() or method not in _reader.READER_VERBS:
             return False
+        if method in _reader.CATALOG_VERBS and getattr(self.host, 'catalog', None) is None:
+            return False  # no Catalog yet: today's v1 reads are the core's own (live state in memory), not the Reader's
         if reader._buffer:  # what the client sent after its first packet: refused, never forwarded
             link.counts['refused_one_request'] += 1
             writer.write(_reader.reply_bytes(_reader.ONE_REQUEST))
