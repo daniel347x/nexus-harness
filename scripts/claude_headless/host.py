@@ -2736,9 +2736,8 @@ class Host:
     # ]
     def rows_health(self):
         """Report committed progress without row-set reads; unreadable still counts as not complete."""
-        projector_ = getattr(self, 'projector', None)
-        if projector_ is not None:  # file mode (line R1): the legacy tables are frozen; the Projector's sets are the rows
-            facts = projector_.health()
+        if self.projector is not None:  # file mode (line R1): the legacy tables are frozen; the Projector's sets are the rows
+            facts = self.projector.health()
             return {'status': facts.get('status'), 'error': facts.get('error'),
                     'remaining_sessions': facts.get('remaining_sessions'),
                     'unreadable': list(facts.get('unreadable') or [])}
@@ -2776,9 +2775,8 @@ class Host:
         now = self.monotonic()
         while self.loop_lag_samples and self.loop_lag_samples[0][0] < now - LOOP_LAG_WINDOW_SECONDS:
             self.loop_lag_samples.popleft()
-        projector_ = getattr(self, 'projector', None)
-        if projector_ is not None:  # file mode (line R1): the Projector's own debt, under the same two keys
-            facts = projector_.health()
+        if self.projector is not None:  # file mode (line R1): the Projector's own debt, under the same two keys
+            facts = self.projector.health()
             behind_sets, behind_events = facts.get('behind_sets'), facts.get('behind_events')
         else:
             counters = self.store.row_counters()
