@@ -426,6 +426,64 @@ cores. 100,000 records (cold start 32.6 s; first build 31.7 s); the held rows wa
   `leg7/b10-file-group.log` (1 passed, 750 s); the toy smoke `leg7/smoke-b10-group/` (B1, B2 and B6 held at toy
   scale). Command: the same as above with `CLAUDE_RIG_SYNC=group CLAUDE_RIG_HOST_REF=c98f694c`.
 
+## The Reader profiled (rig `reader`, leg 7, clarification 122, 2026-11-28 16:54 EST)
+
+Merge 24's head `dcaea96e` (tree `ec92322b`), rows file, sync group, the Reader on with the rig's profile inside it
+(`host_main.ReaderProfile`), driver `dff61fb8`; B10's rig (100,000 records, 500 stand-ins, the mix after lines C and
+D). Spans: `load` (150 streaming and the 200 callers, 245 s), `readers_only` (61 s), then, callers stopped and the
+core idle, one cycle of the mix's reads (`SWEEP_CYCLE`: `state`, `session`, `seat_facts`, `quota`, the live set as
+cards, a v1 live page, a question page, a `changes` page) at 1, 2, 4, 8 and 50 closed-loop callers for 30 s each, and
+the App's live poll from 8 tabs against one shared walk. Machine: 21:54–22:07Z, load average 12.3 (max 26.6), 3.6%
+of 192 cores. **Overlaps:** Conversation view's lane until about 21:59:03Z (the setup and `load`'s first 70 s) and
+R2 leg 6's 30 s smoke 21:57:56–21:59:01Z (`load`'s first 65 s); `readers_only` and every sweep span ran after both.
+
+| span | answers a second | Reader cores | CPU ms an answer | of which system (cores) | voluntary switches a second | mean request: wall · CPU · inside SQLite · waiting (ms) |
+|---|---|---|---|---|---|---|
+| load | 37.4 | 1.74 | 46.4 | 1.34 | 54,027 | 405 · 45 · 391 · 360 |
+| readers only | 39.7 | 1.71 | 43.0 | 1.32 | 53,199 | 397 · 41 · 386 · 356 (queued 1,074 more) |
+| 1 caller | **129.9** | 0.79 | **6.1** | 0.00 | 170 | 5.5 · 5.6 · 0.9 · 0 |
+| 2 callers | 109.9 | 1.09 | 10.0 | 0.10 | 10,433 | 14.3 · 9.2 · 8.7 · 5.1 |
+| 4 callers | 27.4 | 1.46 | 53.5 | 0.93 | 42,624 | 138 · 52 · 130 · 86 |
+| 8 callers | **9.8** | 1.73 | **176** | 1.43 | 57,386 | 809 · 174 · 800 · 635 |
+| 50 callers | 10.0 | 1.76 | 177 | 1.47 | 58,595 | 1,597 · 175 · 1,587 · 1,422 (queued 3,240 more) |
+| live poll, 8 tabs every 3 s | 11.9 | 0.134 | 11.3 | 0.00 | 20 | 10.3 · 10.5 · 1.5 · 0 |
+| live poll, 1 shared walk every 3 s | 1.7 | 0.019 | 11.2 | 0.00 | 3 | 9.8 · 10.0 · 1.4 · 0 |
+
+- **A lock convoy, not capacity.** Each added caller past one makes the Reader slower: 130 answers a second at one
+  caller, 10 at eight. The CPU an answer climbs 29 times (6.1 → 176 ms), almost all of it system time, with about
+  57,000 voluntary context switches a second. Under the real mix (`readers_only`) a request's wall is 97% inside
+  SQLite calls, but its own CPU is a tenth of that: it waits.
+- **The lock is the interpreter lock.** Sampled from `/proc/PID/task/TID/syscall` every 10 ms (`Blocked`), 14.3 of
+  the 16 query workers are in `futex` on average, about 12.5 of them on three adjacent words at
+  `/usr/bin/python3.12` +0x748280–8: inside `_PyRuntime`, 77,504 bytes into the main interpreter's state, where its
+  interpreter lock lives. Python's `sqlite3` releases that lock around every `sqlite3_step` and takes it back for
+  each row, so 16 workers hand it over on every row (line B's `StatementBudget` docstring already saw "the workers
+  trade the interpreter lock on every row"). With one caller nothing waits (0 ms, 170 switches a second).
+- **Threads:** 19 (16 query workers, 1 bulk worker, the loop, the profile's writer). The 1.71 cores are the query
+  workers (1.66: user 0.34, system 1.32) and the loop (0.04); the bulk worker idles.
+- **Per call kind under the mix:** the live set as v1 summary pages 44% of the Reader's CPU (232 ms of CPU and
+  2.25 s of wall a page, against 9.4 ms alone), `view --running`'s every-record read 28%, the Managers by role 11%,
+  `state` 7%, `quota` 4%. JSON decoding and encoding stay at 1–14 ms a request in every span.
+- **The App's live poll:** 8 tabs out of step cost 0.134 cores and 65 ms a walk (p99 176) with nothing else running,
+  against 0.019 cores for one shared walk: 7 times the work, cheap alone. It is 40–44% of the Reader's work under
+  the mix only because every page then costs 25 times its CPU.
+- The profile's own cost (two clock reads per row and statement) leaves `readers_only` within 6% of the unprofiled
+  B10 runs (39.7 against 41.6–42.3 answers a second, 43 against 40 ms an answer). Evidence: `leg7/reader-file-group/`
+  (`reader.json`, `reader.md`), log `leg7/reader-file-group.log` (1 passed, 778 s); the toy smoke `leg7/smoke-reader/`
+  (the same collapse at 2,000 records: 255 answers a second at 1 caller, 28 at 8). Command: `CLAUDE_RIG=reader
+  CLAUDE_RIG_ROWS=file CLAUDE_RIG_SYNC=group CLAUDE_RIG_HOST_REF=dcaea96e CLAUDE_RIG_OUT=/abs/out bash
+  scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 13 minutes).
+
+## A walk's first page, timed uncached (leg 7; leg 4's caveat)
+
+`scripts/test_claude_cost_reads.py` now clears line A's cached walk plans before each timed run of a walk's first page
+(`uncached_plans`), so every run builds its plan as a caller's own first page does, and records the cached wall
+beside it. On the 500,000-record window store (`CLAUDE_COST_SIZES=5000,100000 CLAUDE_COST_WINDOW_SIZE=500000`, worktree
+at `dff61fb8`, 22:09–22:11Z, alone): the large selection's first page (W = 50,010) takes **70.6 ms uncached**, against
+the 3.4 ms the cached repeats reported, within its §8 allowance (a·W·log₂W + 50 = 128 ms; line A's uncached 70–131 ms,
+item 79(3)); its later pages 3.2–3.3 ms (4,440 steps each). The sparse window's (W = 10) is 0.48 ms uncached, 0.45
+cached. 11 passed, 1 strict known failure (the refusal case), 129 s. Evidence: `leg7/cost-leg7.log`, `cost-leg7.xml`.
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |
