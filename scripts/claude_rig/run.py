@@ -1251,12 +1251,14 @@ def tally(errors):
     return dict(sorted(counts.items(), key=lambda item: -item[1]))
 
 
-def b10_phase(rig, kit, name, work, probe_s=None):
+def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     """One phase of B10: ``work()`` (line B's case, or a hold) with the host's ``health`` at both ends (its slow
     steps, verbs and Reader numbers), the core's, the Reader's and the rig's own CPU over it, and line B's core probe
     (``probe_core``, its stand-in for B1/B2: ``health`` four times a second) in a process of its own beside it. The
-    callers', the probe's and the stand-ins' numbers are cut to the phase afterwards (``b10_numbers``)."""
-    before = rig.call('health')
+    callers', the probe's and the stand-ins' numbers are cut to the phase afterwards (``b10_numbers``). ``last``
+    carries one phase's closing ``health`` into the next as its opening one: under the whole load one ``health``
+    takes seconds, so each boundary asks once."""
+    before = (last or {}).get('health') or rig.call('health')
     rig.remember_reader(before)
     pids = {'core': rig.host.pid, 'reader': (before.get('reader') or {}).get('pid'), 'rig': os.getpid()}
     cpu = {key: (proc(pid) or {}).get('cpu_s') if pid else None for key, pid in pids.items()}
@@ -1269,6 +1271,8 @@ def b10_phase(rig, kit, name, work, probe_s=None):
     ended = time.time()
     after = rig.call('health')
     rig.remember_reader(after)
+    if last is not None:
+        last['health'] = after
     span = max(1e-9, ended - started)
     same_reader = pids['reader'] and pids['reader'] == (after.get('reader') or {}).get('pid')
     share = {}
@@ -1339,7 +1343,9 @@ def b10_storm(rig, ctx, kit):
     line B's four cases run in turn, each in its own phase, then the write-ahead log 20 and 30 s after the run."""
     args, sock, root = rig.args, str(rig.socket), rig.root
     hold, freeze = args.hold, args.freeze
-    stream_s = 6 * hold + freeze + max(30, 3 * hold)  # every phase below, room for a slow flood; the rest is the tail
+    # Every streaming phase below, room for a slow flood, and 15 s a phase for its boundary's health (about 10 s
+    # each under the whole load at full scale); what is left over is the tail, still streaming.
+    stream_s = 6 * hold + freeze + max(30, 3 * hold) + 15 * 7
     callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
                       programs=ctx['programs'], scale=args.callers / 200)
     samples, stop = [], threading.Event()
@@ -1362,30 +1368,40 @@ def b10_storm(rig, ctx, kit):
         held.extend(kit.case_slow_and_abandoned(sock, SLOW, slow=args.slow, abandoned=args.abandoned))
         time.sleep(hold + 10)  # past the Reader's 30 s drop of a caller that stops reading, at full scale
         return {'slow': args.slow, 'abandoned': args.abandoned}
+    last = {}
     try:
-        phases.append(b10_phase(rig, kit, 'warmup', lambda: time.sleep(hold), hold))
-        phases.append(b10_phase(rig, kit, 'baseline', lambda: time.sleep(2 * hold), 2 * hold))
-        phases.append(b10_phase(rig, kit, 'stopped', lambda: {**kit.case_stopped(sock), 'then_s': (time.sleep(hold), hold)[1]}, 4))
+        phases.append(b10_phase(rig, kit, 'warmup', lambda: time.sleep(hold), hold, last))
+        phases.append(b10_phase(rig, kit, 'baseline', lambda: time.sleep(2 * hold), 2 * hold, last))
+        phases.append(b10_phase(rig, kit, 'stopped', lambda: {**kit.case_stopped(sock), 'then_s': (time.sleep(hold), hold)[1]}, 4,
+                                last))
         phases.append(b10_phase(rig, kit, 'frozen', lambda: kit.case_frozen(
-            sock, freeze, during=lambda: (time.sleep(freeze), kit.wal_state(root))[1]), freeze))
-        phases.append(b10_phase(rig, kit, 'recovered', recovered, None))
+            sock, freeze, during=lambda: (time.sleep(freeze), kit.wal_state(root))[1]), freeze, last))
+        phases.append(b10_phase(rig, kit, 'recovered', recovered, None, last))
         phases.append(b10_phase(rig, kit, 'flooded', lambda: kit.Background('case_flooded', sock, FLOOD,
-                                                                            args.flood).result(timeout=600), 8))
-        phases.append(b10_phase(rig, kit, 'slow_and_abandoned', slow_and_abandoned, 5))
+                                                                            args.flood).result(timeout=600), 8, last))
+        phases.append(b10_phase(rig, kit, 'slow_and_abandoned', slow_and_abandoned, 5, last))
     finally:
         for conn in held:
             conn.close()
     out['streams_outlasted_cases'] = first_end > time.time()
     if streams_end - time.time() > 1:
-        phases.append(b10_phase(rig, kit, 'tail', lambda: time.sleep(max(0.0, streams_end - time.time())), None))
+        phases.append(b10_phase(rig, kit, 'tail', lambda: time.sleep(max(0.0, streams_end - time.time())), None, last))
+    # Item 73's question at the real mix: the callers alone, every stream ended and the core nearly idle, so what is
+    # refused or slow now is the Reader's own capacity, not the core's front door queueing behind the write path.
+    phases.append(b10_phase(rig, kit, 'readers_only', lambda: (time.sleep(max(0.0, streams_end + 5 - time.time())),
+                                                               time.sleep(2 * hold))[1], None, last))
+    for phase in phases:
+        phase['streams'] = ('all' if phase['end'] <= first_end else 'none' if phase['start'] >= streams_end
+                            else 'partial')
     out['callers_still_in_a_call'] = callers.stop()
     out['probe'] = probe.stop()
     out['window_end'] = time.time()
-    # The run is over: 30 s later every frame is checkpointed and the log no longer grows (item 33).
+    # The run is over: 30 s later every frame is checkpointed and the log no longer grows (item 33). The Reader's
+    # numbers beside each look say whether a read it still runs holds the log back.
     time.sleep(20)
-    early = kit.wal_state(root)
+    early, early_reader = kit.wal_state(root), health_reader(rig)
     time.sleep(10)
-    late = kit.wal_state(root)
+    late, late_reader = kit.wal_state(root), health_reader(rig)
     stop.set()
     sampling.join(10)
     final = rig.call('health')
@@ -1403,7 +1419,11 @@ def b10_storm(rig, ctx, kit):
         'phases': phases, 'wal': {'at_start': out.pop('wal_at_start'), 'max_bytes_during': worst,
                                   'end_of_freeze': frozen.get('during') if isinstance(frozen, dict) else None,
                                   'after_20s': early, 'after_30s': late, 'growing': late['wal_bytes'] > early['wal_bytes'],
-                                  'checkpointed': late['frames'] == late['checkpointed']},
+                                  'checkpointed': late['frames'] == late['checkpointed'],
+                                  'reader_after_20s': {key: early_reader.get(key) for key in
+                                                       ('state', 'queued', 'running', 'sending', 'held', 'in_flight')},
+                                  'reader_after_30s': {key: late_reader.get(key) for key in
+                                                       ('state', 'queued', 'running', 'sending', 'held', 'in_flight')}},
         'reader_final': final.get('reader'), 'agents': reports, 'frames_indexed': rig.indexed_frames(),
         'catch_up_s': round(time.monotonic() - catch_up, 3), 'stream_sends_ms': spread(stream_sends),
         'callers': callers.counts(), 'by_kind': summarize(callers.calls, until=out['window_end']),
@@ -1493,10 +1513,10 @@ def report_b10(result):
              f"- write-ahead log: {json.dumps(storm.get('wal'))}",
              f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}", '',
              '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
-             '| phase | s | B1 hook | B1 perm | B2 Send | B2 host | B6 longest | >50 ms | busy | B3 session | B3 state '
-             '| B4 live cards | B4 live walk | B5 list page | callers failed | Reader handed / refused / busy | CPU core / '
-             'Reader / rig | B\'s probe p99 | case |',
-             '|' + '---|' * 19]
+             '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest | >50 ms | busy | B3 session | '
+             'B3 state | B4 live cards | B4 live walk | B5 list page | callers failed | Reader handed / refused / busy | '
+             'CPU core / Reader / rig | B\'s probe p99 | case |',
+             '|' + '---|' * 20]
 
     def p(value):
         return '' if not value else value.get('p99')
@@ -1508,7 +1528,8 @@ def report_b10(result):
         case = {key: value for key, value in (phase.get('case') or {}).items() if key not in ('during',)} \
             if isinstance(phase.get('case'), dict) else phase.get('case')
         lines.append(
-            f"| {phase['name']} | {phase['seconds']} | {p(b1.get('hook_ms'))} | {p(b1.get('permission_ms'))} | "
+            f"| {phase['name']} | {phase['seconds']} | {phase.get('streams')} | {p(b1.get('hook_ms'))} | "
+            f"{p(b1.get('permission_ms'))} | "
             f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms') or '<50'} | "
             f"{b6.get('steps_over_50ms')} | {b6.get('busy_fraction')} | {p(b3.get('session_ms'))} | "
             f"{p(b3.get('state_ms_callers'))} | {p(b4.get('live_cards_ms'))} | {p(b4.get('live_walk_ms_callers'))} | "
