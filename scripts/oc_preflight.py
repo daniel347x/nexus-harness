@@ -1112,19 +1112,26 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
     why)]: the one-active-Conductor rule ([ap:O2QNOF] §6) holds across OpenCode and the Claude host. A Claude-bound
     row is asked on the host (busy, background waits, a scheduled recovery or unknown ownership = running); a host
     that does not answer leaves it unknown, which is not idle. A stopped predecessor with only background tasks
-    prints one warning instead of a failure, using the same exception as launch. Full records use the shared page reader."""
+    prints one warning instead of a failure, using the same exception as launch. The Claude rows' own records are asked
+    by id (inventory by ids) on a host that answers the questions, else read through the shared page reader."""
     found: list[tuple[str, str]] = []
     others = [x for x in rows if row_binding(x) and x is not live_row and row_backend(x) in ("opencode", "claude")]
     records: dict | None = None
     problem = ""
     if any(row_backend(x) == "claude" for x in others):
         try:
-            from claude_headless.client import list_all
+            from claude_headless.client import ask_inventory, list_all
             # A report: one fast attempt, never a wait. A host that cannot be read — a missing socket included — leaves
             # every Claude-bound row UNKNOWN, never "no such session".
             host = oc_claude.connect(require_seats=False, wait=False)
-            records = {rec.get("execution_id"): rec
-                       for rec in list_all(lambda method, **params: host.call(method, wait=False, **params), all=True)}
+            call = lambda method, **params: host.call(method, wait=False, **params)  # noqa: E731
+            if oc_backend.asks_questions(host):
+                ids = list(dict.fromkeys(row_session_id(x) for x in others if row_backend(x) == "claude"))
+                found_records = [rec for start in range(0, len(ids), 500) for rec in oc_backend.question_pages(
+                    ask_inventory, call, "ids", ids[start:start + 500], fields="record")]
+            else:
+                found_records = list_all(call, all=True)
+            records = {rec.get("execution_id"): rec for rec in found_records}
         except oc_backend.SeatError as e:
             problem = str(e).lstrip("❌ ").splitlines()[0][:160]
     for x in others:

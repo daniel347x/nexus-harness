@@ -3058,16 +3058,26 @@ def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = Fa
         raise refuse(f"the Manager's transcript could not be read ({e})") from None
 
 
+def fork_rows(host) -> list[dict]:
+    """The summaries every Manager-fork check reads: on a host that answers the questions, v1 `list window_days` over
+    oc_claude.UNSENT_GRACE (the kept set, tombstones included, plus everything active since: [ap:BQKQDF] items 18 and
+    46), which holds every busy fork, every unsent start the live count holds and every fork a call within the proof's
+    age bound (FORK_CALL_MAX_AGE_S) made; an older host keeps today's default window."""
+    if oc_backend.asks_questions(host):
+        return list_all(host.call, window_days=(oc_claude.UNSENT_GRACE + 60) / 86400, summary=True)
+    return list_all(host.call, summary=True)
+
+
 def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> list[dict]:
     """The Manager's busy forks, plus unsent starts within oc_claude.UNSENT_GRACE. Summary rows retain the input and
-    launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed).
-    A definite unsent failure's exact-id marker releases its slot; accepted input overrides that marker.
+    launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed, else
+    fork_rows). A definite unsent failure's exact-id marker releases its slot; accepted input overrides that marker.
     Native OpenCode forks use their active/inbox/allocated-start facts, including the older socket route."""
     if manager.startswith("ses_"):
         from oc_manager_fork import live_forks
         return live_forks(manager, rows)
     if rows is None:
-        rows = list_all(host.call, summary=True)
+        rows = fork_rows(host)
     live, now = [], time.time()
     for r in rows:
         if not isinstance(r, dict) or r.get("forked_from") != manager:
@@ -3087,11 +3097,12 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
 
 
 def claimed_fork_calls(host) -> set:
-    """The tool ids that already made a fork, from native metadata or the Claude host's labels."""
+    """The tool ids that already made a fork, from native metadata or the Claude host's labels (fork_rows: every fork a
+    call young enough to be a proof can have made)."""
     if host is None:
         return {str(s["metadata"]["fork_call"]) for s in oc_sessions()
                 if (s.get("metadata") or {}).get("fork_call")}
-    return {str(r["labels"]["fork_call"]) for r in list_all(host.call, summary=True)
+    return {str(r["labels"]["fork_call"]) for r in fork_rows(host)
             if isinstance(r, dict) and isinstance(r.get("labels"), dict) and r["labels"].get("fork_call")}
 
 
@@ -3192,8 +3203,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
               flush=True)
 
     def precheck(h) -> None:
-        """Inside the start lock: exhaust default-window summaries for live forks and one fork per call."""
-        rows = list_all(h.call, summary=True)
+        """Inside the start lock: one read (fork_rows) for live forks and one fork per call."""
+        rows = fork_rows(h)
         live = live_manager_forks(h, me, rows)
         if len(live) >= MAX_LIVE_MANAGER_FORKS:
             lines = "\n".join(f"   {r.get('execution_id')} · {((r.get('labels') or {}).get('title') or '')[:80]}"
@@ -4194,7 +4205,7 @@ def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = Fa
 #   id=oc-seat@launched_conductors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Find a forklift's Conductors only by launched_by: every default-window Claude summary page and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; fast Claude attempts preserve missing-backend evidence without gating an OpenCode forklift.,
+#   comment=Find a forklift's Conductors only by launched_by: inventory by launched_by on a host that answers the questions (its summaries carry the accepted input, so no per-hit state), else every default-window Claude summary page and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; fast Claude attempts preserve missing-backend evidence without gating an OpenCode forklift.,
 # ]
 def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None]:
     """The Conductors whose `launched_by` names `fork` → ([{id, backend, root, quick, ignited}], why OpenCode could not
@@ -4202,12 +4213,20 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     half is one fast attempt (never a wait), because a lookup must not hang a doorbell that has already rung.
     A record counts as ignited once an input was sent to it (Claude: its host `state` carries
     last_input_uuid; OpenCode: a user message in its history or inbox); one that never was is a launch that failed
-    after its record existed. Exhausts the default-window Claude summary pages; reads no registry."""
+    after its record existed. Asks inventory by launched_by on a host that answers the questions (every age), else
+    exhausts the default-window Claude summary pages; reads no registry."""
     found = []
     claude_unknown = None
+    asked = False
     try:
         host = host or oc_claude.connect(require_seats=False, wait=False)   # a lookup: one fast attempt, never a wait
-        records = list_all(lambda method, **params: host.call(method, wait=False, **params), summary=True)
+        call = lambda method, **params: host.call(method, wait=False, **params)  # noqa: E731
+        asked = oc_backend.asks_questions(host)
+        if asked:
+            from claude_headless.client import ask_inventory
+            records = oc_backend.question_pages(ask_inventory, call, "launched_by", fork, fields="summary")
+        else:
+            records = list_all(call, summary=True)
     except oc_backend.SeatError as e:
         if not fork.startswith("ses_"):
             raise
@@ -4218,7 +4237,7 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
         if labels.get("launched_by") != fork or "conductor" not in (r.get("role"), labels.get("kind")):
             continue
         eid = str(r.get("execution_id") or "")
-        state = host.call("state", execution_id=eid, wait=False) or {}
+        state = r if asked else (host.call("state", execution_id=eid, wait=False) or {})
         found.append({"id": eid, "backend": "claude", "root": r.get("program") or labels.get("program_core") or "?",
                       "quick": bool(labels.get("quick_program")), "ignited": bool(state.get("last_input_uuid"))})
     try:
@@ -4760,7 +4779,10 @@ def _manager_subagents(since: float | None, opencode_unknown: str | None):
         if opencode_unknown:
             raise RuntimeError(opencode_unknown)                 # an OpenCode subagent cannot be ruled out
         host = oc_claude.connect(require_seats=False, wait=False)   # an observer lap: one fast attempt, never a wait
-        return oc_socket_wait.subagent_holders(list_all(lambda method, **params: host.call(method, wait=False, **params)), since)
+        call = lambda method, **params: host.call(method, wait=False, **params)  # noqa: E731
+        if oc_backend.asks_questions(host):   # v1 live Managers, kept tombstones included ([ap:BQKQDF] item 40)
+            return oc_socket_wait.subagent_holders(list_all(call, live=True, role="Manager"), since)
+        return oc_socket_wait.subagent_holders(list_all(call), since)
     return holders
 
 

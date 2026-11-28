@@ -5,6 +5,7 @@ import json
 import math
 import random
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -170,10 +171,10 @@ def fast_seat_facts(call, socket, *, title=None):
 class QuestionHost:
     """A host that announces the questions: each one answered by the doubles above over every record, v1 ``list``
     and ``state`` by the host's own list_view."""
-    socket_path = "/no-live-host/c1.sock"
+    socket_path = Path("/no-live-host/c1.sock")
 
-    def __init__(self, records, *, questions=True):
-        self.records, self.calls = records, []
+    def __init__(self, records, *, questions=True, now=NOW):
+        self.records, self.calls, self.now = records, [], now
         self.health = {"seat_interface": 1, **({"questions": 1} if questions else {})}
 
     def call(self, method, wait=None, **params):
@@ -181,7 +182,7 @@ class QuestionHost:
         if method == "quota":
             return quota_question(self.records, **params)
         if method == "list":
-            return list_view(self.records, {**params, "limit": 50}, now=NOW)
+            return list_view(self.records, {**params, "limit": 50}, now=self.now)
         if method == "state":
             record = next((r for r in self.records if r["execution_id"] == params["execution_id"]), None)
             if record is None:
@@ -191,9 +192,11 @@ class QuestionHost:
 
 
 def whole_reads(calls):
-    """Every v1 list read that is not narrowed to the live set, named ids or programs: the default window or all."""
+    """Every v1 list read that is not narrowed to the live set, named ids, programs or a window under a day (the
+    fork checks' UNSENT_GRACE): the default two-week window or all time."""
     return [params for method, params in calls if method == "list"
-            and not (params.get("live") is True or params.get("execution_ids") or params.get("programs"))]
+            and not (params.get("live") is True or params.get("execution_ids") or params.get("programs")
+                     or (params.get("all") is not True and 0 < (params.get("window_days") or 0) < 1))]
 
 
 @pytest.fixture
@@ -466,6 +469,92 @@ def test_the_guard_refuses_at_the_cap_in_todays_words_and_excludes_the_follow_up
     follow_up = backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None,
                                     exclude=busy[0]["execution_id"], follow_up=True)
     assert follow_up["busy_seats"] == 4 and whole_reads(host.calls) == []
+
+
+# ------------------------------------------------------------------------------------ forks, Conductors, registry rows
+
+def fork_records(seed, now):
+    """A Manager's forks (busy, unsent and failed, old, made by recent or old calls, tombstoned), another Manager's,
+    the Managers themselves and a forklift's Conductors, around a real clock."""
+    import oc_claude
+    rnd = random.Random(2000 + seed)
+    rows = []
+    for i in range(120):
+        sid = str(uuid.UUID(int=rnd.getrandbits(128)))
+        age = rnd.choice([30, 300, 900, 3000, oc_claude.UNSENT_GRACE - 60, oc_claude.UNSENT_GRACE + 600, 30 * 86400])
+        row = {"execution_id": "cc-" + sid, "native_uuid": sid, "generation": 1, "role": "worker", "owner": "gone",
+               "state": "exited", "exit_code": 0, "first_launched_at": now - age, "labels": {}}
+        kind = rnd.random()
+        if kind < 0.55:
+            manager = rnd.choice(["cc-mgr", "cc-mgr", "cc-other"])
+            row.update(forked_from=manager)
+            row["labels"] = {"forked_from": manager, "kind": "fork", "fork_call": f"toolu_{i}"}
+            if rnd.random() < 0.6:
+                row["last_input_uuid"] = f"m{i}"
+            if rnd.random() < 0.25:
+                row.update(owner="host", state="ready", exit_code=None, native_session_state="running")
+            elif rnd.random() < 0.2:
+                row.update(state="launch_failed", exit_code=None)
+        elif kind < 0.8:
+            row.update(role="conductor", program="[ap:PROGRM]", labels={
+                "kind": "conductor", "launched_by": rnd.choice(["cc-forka", "cc-forkb"]), "program_core": "PROGRM",
+                "registry_n": rnd.randint(1, 4), "title": f"[ap:PROGRM]-{rnd.randint(1, 4):03d} · a program"})
+            if rnd.random() < 0.6:
+                row["last_input_uuid"] = f"m{i}"
+        else:
+            row.update(role="Manager", owner=rnd.choice(["host", "gone"]), native_session_state="running",
+                       background_tasks={"t": {"task_type": "local_agent", "started_at": now - 100}})
+        if rnd.random() < 0.08:
+            row["archived"] = {"at": (now - rnd.randint(0, 3000)) * 1000, "key": "fixture", "by": "trim"}
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_fork_conductor_and_registry_checks_equal_every_record(seed, fast_questions, monkeypatch):
+    import time as clock
+    import oc_claude
+    import oc_launch
+    import oc_preflight
+    import oc_seat
+    from claude_headless.host import LIST_SUMMARY_OMITS
+    now = clock.time()
+    records = fork_records(seed, now)
+    summaries = [{**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, "summary": True} for r in records]
+    old, host = QuestionHost(records, questions=False, now=now), QuestionHost(records, now=now)
+    ids = lambda rows: sorted(r["execution_id"] for r in rows)  # noqa: E731
+    assert ids(oc_seat.live_manager_forks(host, "cc-mgr")) == ids(oc_seat.live_manager_forks(old, "cc-mgr", summaries))
+    every_claim = {r["labels"]["fork_call"] for r in records if r["labels"].get("fork_call")}
+    claimed = oc_seat.claimed_fork_calls(host)
+    assert claimed <= every_claim and {r["labels"]["fork_call"] for r in records if r["labels"].get("fork_call")
+                                       and now - r["first_launched_at"] <= oc_seat.FORK_CALL_MAX_AGE_S} <= claimed
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    for fork in ("cc-forka", "cc-forkb"):
+        found, unknown = oc_seat.launched_conductors(fork, host=host)
+        assert unknown is None and sorted((c["id"], c["ignited"]) for c in found) == sorted(
+            (r["execution_id"], bool(r.get("last_input_uuid"))) for r in records
+            if r["labels"].get("launched_by") == fork)
+    monkeypatch.setattr(oc_claude, "connect", lambda **kwargs: host)
+    import oc_socket_wait
+    assert sorted(oc_seat._manager_subagents(now - 3600, None)()) == \
+        sorted(oc_socket_wait.subagent_holders(records, now - 3600))
+    registry = [{"number": n, "execution": {"backend": "claude", "id": r["execution_id"]}}
+                for n, r in enumerate(records[::5], start=1)] + [
+        {"number": 99, "execution": {"backend": "claude", "id": "cc-" + str(uuid.UUID(int=7))}}]
+    found = oc_preflight.other_busy_conductors(registry, None, {}, True, {})
+    monkeypatch.setattr(oc_claude, "connect", lambda **kwargs: old)
+    assert found == oc_preflight.other_busy_conductors(registry, None, {}, True, {})
+    _, mine, _ = oc_launch.claude_records(host, required=False, program="[ap:PROGRM]",
+                                          ids=[row["execution"]["id"] for row in registry])
+    _, every, _ = oc_launch.claude_records(old, required=False)
+    for n in range(1, 5):
+        assert oc_launch.earlier_conductor(mine, program="[ap:PROGRM]", n=n, model_id="m", variant="v")[0] == \
+            oc_launch.earlier_conductor(every, program="[ap:PROGRM]", n=n, model_id="m", variant="v")[0]
+        prefix = f"[ap:PROGRM]-{n:03d}"
+        assert sorted(r["execution_id"] for r in mine.values() if r["labels"].get("title", "").startswith(prefix)) == \
+            sorted(r["execution_id"] for r in every.values() if r["labels"].get("title", "").startswith(prefix))
+    assert all(mine.get(row["execution"]["id"]) == every.get(row["execution"]["id"]) for row in registry)
+    assert whole_reads(host.calls) == []
 
 
 def test_an_unreadable_host_is_a_seat_error_never_an_empty_quota(offline):

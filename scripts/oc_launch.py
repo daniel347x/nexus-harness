@@ -267,11 +267,16 @@ def claude_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: 
             f"host · ignition {delivery} · model {model_ref} variant {variant}")
 
 
-def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) -> tuple:
+def claude_records(host: "oc_backend.HostConnection | None", *, required: bool, ids=(),
+                   program: str | None = None) -> tuple:
     """(host, {cc-id: record} or None, problem or None). `required` (a Claude launch): any failure raises SeatError,
     and a host that is restarting is waited out (§10.2, no elapsed cutoff) — explicitly, on a supplied host too.
     Otherwise the read is ONE fast attempt and every failure, including a missing socket, is `(None, None, reason)`:
-    an absent or unreachable host is UNKNOWN, never proof that no Claude record exists."""
+    an absent or unreachable host is UNKNOWN, never proof that no Claude record exists.
+    On a host that answers the questions the dict holds what its consumers select, each by its own question: the
+    registry rows' records (`ids`: inventory by ids) and the program's sessions (`program`: inventory by program, its
+    core upper-cased), which hold this program's earlier Conductor and every title of its rows ([ap:BQKQDF] item 53).
+    An older host keeps today's read of every record."""
     wait = bool(required)
     try:
         host = host or oc_claude.connect(require_seats=required, wait=wait)
@@ -280,11 +285,18 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
             raise
         return None, None, str(e).splitlines()[0][:200]
     try:
-        from claude_headless.client import list_all
+        from claude_headless.client import ask_inventory, list_all
 
         def call(method, **params):      # the caller's policy, explicit — a supplied host may carry the other one
             return host.call(method, wait=wait, **params)
-        return host, {r.get("execution_id"): r for r in list_all(call, all=True)}, None  # every record: registry ids and title clashes
+        if not oc_backend.asks_questions(host):
+            return host, {r.get("execution_id"): r for r in list_all(call, all=True)}, None  # every record: registry ids and title clashes
+        wanted = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i.startswith("cc-")))
+        found = [r for start in range(0, len(wanted), 500) for r in oc_backend.question_pages(
+            ask_inventory, call, "ids", wanted[start:start + 500], fields="record")]
+        if core := (ap_core(program or "") or "").upper():
+            found += oc_backend.question_pages(ask_inventory, call, "program", core, fields="record")
+        return host, {r.get("execution_id"): r for r in found}, None
     except oc_backend.SeatError as e:
         if required:
             raise
@@ -735,13 +747,14 @@ async def run(args: argparse.Namespace) -> int:
                     composed = compose_conductor_prompt()
                 except ValueError as e:
                     raise oc_backend.SeatError(f"❌ {e}") from None
-                host, records, _ = claude_records(None, required=True)
+                host, records, _ = claude_records(None, required=True, ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
                 if reservations:
                     earlier, earlier_problems = earlier_conductor(records, program=program, n=candidate_n,
                                                                   model_id=choice["model"], variant=choice["effort"])
                 try:
                     if earlier is None or earlier_problems:   # binding an earlier attempt's Conductor launches nothing
-                        oc_backend.quota_guard(host, role="conductor", records=list(records.values()))
+                        oc_backend.quota_guard(host, role="conductor",   # an older host reuses its one read of every record
+                                              **({} if oc_backend.asks_questions(host) else {"records": list(records.values())}))
                 except oc_backend.SeatError as e:
                     if not args.dry_run:
                         raise
@@ -767,7 +780,7 @@ async def run(args: argparse.Namespace) -> int:
         # A Claude-bound row needs the host to say whether its Conductor may still run (an OpenCode launch asks too).
         host_problem = None
         if records is None and any(row_backend(r) == "claude" for r in rows):
-            host, records, host_problem = claude_records(None, required=False)
+            host, records, host_problem = claude_records(None, required=False, ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
         # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with NO binding of either kind (no
         # opencode_session_id, no execution) AND state `registered` is a RESERVATION, not a session. (A legacy row whose
         # session ID is simply unknown is `stopped` — registered from evidence, never a reservation.) If the Manager (or a
@@ -816,7 +829,8 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
             raise SystemExit("registry and server are OUT OF SYNC — settle it with Dan before launching; nothing written")
         if records is None and backend != "claude" and host_problem is None:
-            host, records, host_problem = claude_records(host, required=False)   # the title glance covers the host too
+            host, records, host_problem = claude_records(host, required=False,   # the title glance covers the host too
+                                                             ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
         cc_clash = [r for r in (records or {}).values()
                     if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)
                     and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
