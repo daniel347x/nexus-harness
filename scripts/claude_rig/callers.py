@@ -1,12 +1,22 @@
-"""The rig's 200 callers: the mix of reads after line C, replayed against the scratch host (contract rev 1 §11).
+"""The rig's 200 callers: the mix of reads after lines C and D, replayed against the scratch host (contract rev 1 §11).
 
 Each row of ``MIX`` is one kind of caller: how many run at once on the rig, how often each asks, and what it asks:
-the calls its code makes on ``host-architecture`` once lines C1-C4 moved the scripts onto the six questions (§4). The
-kinds and the counts are the problem statement's caller table ([ap:ZEQ6GN] §2) scaled to the 200 concurrent callers
-§7 targets, as before line C; only what each asks changed. Each row's source:
+the calls its code makes on ``host-architecture`` once lines C1-C4 moved the scripts onto the six questions (§4) and
+line D gave the Manager App's Programs list its held rows. The kinds and the counts are the problem statement's caller
+table ([ap:ZEQ6GN] §2) scaled to the 200 concurrent callers §7 targets, as before line C; only what each asks
+changed. Each row's source:
 
-- ``app_*``: the Manager App (``transcription-pane/claude_live.py``: ``_host_list``, ``health``, ``rows_changed``,
-  ``state``). Line D's, not converted yet, so today's v1 calls.
+- ``app_*``: the Manager App (``transcription-pane/claude_live.py``). ``app_live`` (each visible tab's live poll,
+  ``_host_list(live=True)``: v1 ``list live`` as summaries, every page), ``app_managers``
+  (``_host_list(role='Manager')``), ``app_conversation`` (``rows_changed``) and ``app_state`` (``state``) keep their
+  v1 calls; each read is the request's own, since line D retired the shared walk (``_InventoryFlight``).
+  ``app_programs`` is the Programs list (``_host_list``, week view) on line D's held rows (``HeldRows``, DECISION
+  [ap:VHLWIW]): ``health``, then, under the mirror's lock, the live set fresh (v1 ``list live`` as summaries, every
+  page) and ``changes`` from the held version to its end (summaries); the 7-day window and its program cores answer
+  from the held rows, each read whole through v1 only the first time it is asked. ``HeldMirror`` makes those calls:
+  one mirror for every Programs caller, since the App's one process serves every tab, filled once before the load
+  (``Callers.warm``), as line D's four-tab proof warms it. A request whose ``health`` fails takes today's walk, as
+  ``_host_list`` does: the window whole and no program reads.
 - ``wait_loop``: ``oc_claude.wait`` (``oc_seat wait``). A wait opens one connection (``oc_backend.connect``: one
   ``health``); each lap asks ``state``, then ``recoveries`` only for a pending recovery and ``receipt`` only once the
   session is not busy (``_recovery``, ``_receipt``: unchanged, line C1 left the one ``ask_session(include)`` read
@@ -37,9 +47,11 @@ kinds and the counts are the problem statement's caller table ([ap:ZEQ6GN] §2) 
 
 Not in the mix, as before line C: History's capture and sweep (``changes`` from its remembered version, C3), seal,
 freeze, the doorbells' listing, the restart inspection (``restart.every_record``: ``inventory by all`` for
-maintenance, once per restart, C4) and ``oc.sh search`` by substring (a whole read on purpose, C4): per run, by hand
-or on slow timers. The rig keeps no annual enrolment: each ``quota_rows`` ask is a plain ``quota`` question (an
-annual lane adds a few index rows; the stored lane every answer carries is the same).
+maintenance, once per restart, C4), ``oc.sh search`` by substring (a whole read on purpose, C4) and View's writer
+lookup (``view_writer.WriterSources``, line D: one session by its exact id and the Managers by role, per View write):
+per run, by hand or on slow timers. Nor are the Programs list's pins and the parents it follows by exact id (the
+rig's stand-ins have none). The rig keeps no annual enrolment: each ``quota_rows`` ask is a plain ``quota`` question
+(an annual lane adds a few index rows; the stored lane every answer carries is the same).
 
 Every caller is closed-loop (one unit of work at a time, then its cadence with ±20% jitter, starts spread over its
 first cadence), so what it offers is bounded by what the host answers. A **walk** (every page of one selection, as
@@ -49,6 +61,7 @@ the converted observers make it (a ``ReaderUnavailable`` is UNKNOWN to them, ite
 unit, except where its source goes on (a seat start's run number and socket guard). When a line converts another
 caller, its row here changes to its question.
 """
+import json
 import random
 import statistics
 import threading
@@ -75,11 +88,16 @@ WALK_DEADLINE = 60.0          # the rig's budget for one whole walk (today's scr
 QUOTA_EVERY = 24              # a wait loop's quota read: once per 24 polls (a two-minute wait)
 NOW_DAYS = 2 + 60 / 86400     # oc_view_now.WINDOW (48h) and the minute window_inventory adds to it
 ANNUAL_LOGINS = 3             # quota_rows(host) for every login asks once per enrolled annual login (live: 3)
+PROGRAMS_DAYS = 7             # the App's week view (settings.view_window_days)
+HELD_PROBE_SINCE = 1 << 62    # claude_live.HELD_PROBE_SINCE: a fresh mirror's first changes, asked beyond the head
+HELD_IDLE_SECONDS = 600.0     # claude_live: a window or program core no Programs request asked for this long is let go
+HELD_SWEEP_SECONDS = 60.0     # looked at once a minute
 
 MIX = (
     # kind, callers, every (s), what it replays (each row's source: the module docstring)
     ('app_live', 8, 3.0, 'the App, each visible tab: the live set as summaries, every page'),
-    ('app_programs', 8, 10.0, 'the App: the Programs inventory (7-day window), health, then those programs by core'),
+    ('app_programs', 8, 10.0, "the App's Programs list on held rows: health; the live set as summaries and changes "
+                              'since the held version; the 7-day window and its programs read whole only once'),
     ('app_managers', 4, 30.0, 'the App: the Manager list (role Manager, summaries)'),
     ('app_conversation', 8, 0.6, "the App: the open conversation's new rows (rows_changed)"),
     ('app_state', 4, 2.0, "the App: the open session's state"),
@@ -95,15 +113,162 @@ MIX = (
 )
 
 
+class WalkFailed(Exception):
+    """A walk that must complete did not (the App's ``list_all`` raises: its request answers 502, nothing applied)."""
+
+
+# @beacon[
+#   id=opc@rig.HeldMirror,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The Manager App's one HeldRows replayed on the rig (line D, DECISION [ap:VHLWIW]): per Programs request under one lock the live set fresh as v1 summaries, any held row the core still holds live by exact id, then changes from the held version to its end; the 7-day window and each program core read whole through v1 only the first time; a fresh or reset mirror probes changes beyond the head for the store token and version; a request without health gets none. Makes the App's host calls with the state that decides them, shared by every Programs caller (one App process, every tab).,
+# ]
+class HeldMirror:
+    """The Manager App's one ``HeldRows`` (``transcription-pane/claude_live.py``; DECISION [ap:VHLWIW]), shared by every
+    Programs caller as the App's one process serves every tab: the host calls it makes, in its order, with the state
+    that decides them (the store token and host process it follows, the version it is complete through, the rows it
+    holds, the windows and program cores it has read whole) and nothing more. Every method runs under ``lock``, as the
+    App's ``begin``, ``window`` and ``programs`` do: one follow at a time, held across its own host reads. A failed read
+    raises with what was applied before it kept (complete through its version), as the App's 502 does."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.identity = None   # (store token, host process) the held rows belong to
+        self.version = None    # the card version they are complete through: the next changes' since
+        self.rows = {}         # execution id -> the host's summary row, as last answered
+        self.windows = {}      # window days read whole -> when a request last asked
+        self.programs = {}     # program cores read whole -> when a request last asked
+        self.swept = None
+
+    def begin(self, callers, client, kind, health):
+        """``HeldRows.begin``: the live set fresh (and any held row the core still holds live, by exact id), then
+        ``changes`` to its end. False when the host follows no ``changes`` (no ``questions`` in ``health``, no
+        ``health`` at all, or no store token): the request takes today's walk."""
+        if not isinstance(health, dict) or health.get('questions') != 1:
+            return False
+        process = json.dumps(health.get('process_witness') or health.get('host_pid'), sort_keys=True, default=repr)
+        with self.lock:
+            live = callers.walk(client, kind, 'live', strict=True, summary=True, live=True)
+            fresh = {row.get('execution_id') for row in live if isinstance(row, dict)}
+            measured = sorted(execution for execution, row in self.rows.items()
+                              if execution not in fresh and 'collection_check_in_progress' in row)
+            if measured:
+                live = [*live, *callers.walk(client, kind, 'measured', strict=True, summary=True,
+                                             execution_ids=measured)]
+            touched = self.follow(callers, client, kind, process)
+            if touched is None:
+                self.reset()
+                return False
+            for row in live:
+                if isinstance(row, dict) and row.get('execution_id') not in touched:
+                    self.hold(row)
+            self.sweep(time.time())
+        return True
+
+    def follow(self, callers, client, kind, process):
+        """``HeldRows._follow``: ``changes(since=V, fields='summary')`` page by page to its end (a walk of its own,
+        ``follow``, bounded as every walk is), each row replacing the held one; the ids it named, or None with no store
+        token. Another store, a version below the since or a new host process resets and probes beyond the head."""
+        if self.identity is not None and self.identity[1] == process:
+            touched, since = set(), self.version
+            began, deadline, rows, pages = time.monotonic(), time.monotonic() + WALK_DEADLINE, 0, 0
+            while True:
+                if time.monotonic() >= deadline or callers.stop_event.is_set():
+                    callers.note(kind, 'walk:follow', began, False, rows=rows, pages=pages, complete=False,
+                                 error='abandoned' if time.monotonic() >= deadline else 'stopped')
+                    raise WalkFailed('follow')
+                try:
+                    answer = callers.call(client, kind, 'changes', label='follow',
+                                          deadline=min(deadline, time.monotonic() + PAGE_DEADLINE), since=since,
+                                          fields='summary')
+                except (OSError, HostError, TimeoutError, ValueError) as error:
+                    callers.note(kind, 'walk:follow', began, False, rows=rows, pages=pages, complete=False,
+                                 error=type(error).__name__)
+                    raise
+                pages += 1
+                version = answer.get('version') if isinstance(answer, dict) else None
+                if (not isinstance(answer, dict) or answer.get('store') != self.identity[0]
+                        or type(version) is not int or version < since):
+                    break
+                for row in answer.get('rows') or ():
+                    if self.hold(row):
+                        touched.add(row['execution_id'])
+                rows += len(answer.get('rows') or ())
+                self.version = since = version
+                if not answer.get('has_more'):
+                    callers.note(kind, 'walk:follow', began, True, rows=rows, pages=pages, complete=True)
+                    return touched
+        self.reset()
+        answer = callers.call(client, kind, 'changes', label='probe', since=HELD_PROBE_SINCE, fields='card', limit=1)
+        store = answer.get('store') if isinstance(answer, dict) else None
+        version = answer.get('version') if isinstance(answer, dict) else None
+        if store is None or type(version) is not int:
+            return None
+        self.identity, self.version = (store, process), version
+        return set()
+
+    def hold(self, row):
+        execution = row.get('execution_id') if isinstance(row, dict) else None
+        if not isinstance(execution, str):
+            return False
+        self.rows[execution] = row
+        return True
+
+    def sweep(self, now):
+        """``HeldRows._sweep``: once a minute, let go of the windows and cores no request asked for in
+        HELD_IDLE_SECONDS, then of every row no held window or core still selects."""
+        if self.swept is not None and now - self.swept < HELD_SWEEP_SECONDS:
+            return
+        self.swept = now
+        idle = now - HELD_IDLE_SECONDS
+        self.windows = {days: asked for days, asked in self.windows.items() if asked >= idle}
+        self.programs = {core: asked for core, asked in self.programs.items() if asked >= idle}
+        widest = max(self.windows, default=None)
+        cutoff = None if widest is None else now - widest * 86400
+        for execution, row in list(self.rows.items()):
+            if not (rules.program_of(row) in self.programs or (cutoff is not None and rules.in_window(row, cutoff))):
+                del self.rows[execution]
+
+    def window(self, callers, client, kind, days):
+        """``HeldRead.window``: the held rows a window of ``days`` selects (``rules.in_window``); a window wider than
+        any held is read whole through v1 first, once."""
+        with self.lock:
+            if not any(have >= days for have in self.windows):
+                for row in callers.walk(client, kind, f'window{days:g}', strict=True, summary=True, window_days=days):
+                    self.hold(row)
+            now = time.time()
+            self.windows[days] = now
+            cutoff = now - days * 86400
+            return [self.rows[execution] for execution in sorted(self.rows)
+                    if rules.in_window(self.rows[execution], cutoff)]
+
+    def members(self, callers, client, kind, cores):
+        """``HeldRead.programs``: cores not yet held are read whole through v1 first, once (the members themselves
+        answer from the held rows)."""
+        wanted = {core for core in cores if isinstance(core, str)}
+        with self.lock:
+            missing = sorted(wanted - self.programs.keys())
+            if missing:
+                for row in callers.walk(client, kind, 'programs', strict=True, summary=True, programs=missing):
+                    self.hold(row)
+            now = time.time()
+            for core in wanted:
+                self.programs[core] = now
+
+
 # @beacon[
 #   id=opc@rig.Callers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The rig's callers replaying the mix of reads after line C (MIX: the App's live set, Programs, Managers, open conversation and state, still v1; wait loops with their quota question; seat starts asking inventory by socket, seat_facts, quota and the live set; views and tools asking the NOW window, inventory by fault and by role, quota, or every record for view --running; timers; agents' context readings), closed-loop threads with walks of v1 pages or question pages bounded at 60 s, every host call and walk recorded; a line that converts a caller to a question changes its row.,
+#   comment=The rig's callers replaying the mix of reads after lines C and D (MIX: the App's live set, Managers, open conversation and state in v1, its Programs list on held rows (HeldMirror: the live set and changes, the window and programs read whole once, warmed before the load); wait loops with their quota question; seat starts asking inventory by socket, seat_facts, quota and the live set; views and tools asking the NOW window, inventory by fault and by role, quota, or every record for view --running; timers; agents' context readings), closed-loop threads with walks of v1 pages or question pages bounded at 60 s, every host call (a walk's pages named by their walk) and walk recorded; a line that converts a caller changes its row.,
 # ]
 class Callers:
-    """The mix's threads over one rig: ``start()``, ``stop()``; ``calls`` holds one entry per host call and one per
-    walk: ``{kind, verb, at, ms, ok, rows?, pages?, complete?, error?}``."""
+    """The mix's threads over one rig: ``warm()``, ``start()``, ``stop()``; ``calls`` holds one entry per host call
+    (a walk's page also names its walk) and one per walk: ``{kind, verb, at, ms, ok, walk?, rows?, pages?,
+    complete?, error?}``."""
 
     def __init__(self, socket_path, sessions, *, streaming, managers, programs, sockets=(), scale=1.0, seed=7):
         self.socket_path = socket_path
@@ -118,6 +283,23 @@ class Callers:
         self.threads = []
         self.calls = []
         self.started_at = None
+        self.held = HeldMirror()                  # the App's one mirror, every Programs caller's
+        self.warmed = None
+
+    def warm(self):
+        """One Programs request before the load, its calls recorded under kind ``app_programs_warm``: the App's held
+        rows filled (the 7-day window and its program cores read whole), as line D's four-tab proof warms them before
+        the tabs open; what it took is ``warmed``."""
+        began, client = time.monotonic(), Client(self.socket_path)
+        try:
+            self.app_programs(client, self.rng, None, None, {}, kind='app_programs_warm')
+            error = None
+        except Exception as caught:  # recorded: a load that starts unwarmed is reported so, never hidden
+            error = f'{type(caught).__name__}: {str(caught)[:120]}'
+        self.warmed = {'ms': round((time.monotonic() - began) * 1000, 3), 'error': error, 'rows': len(self.held.rows),
+                       'windows': sorted(self.held.windows), 'programs': len(self.held.programs),
+                       'version': self.held.version}
+        return self.warmed
 
     def counts(self):
         return {kind: max(1, round(count * self.scale)) for kind, count, _, _ in MIX}
@@ -159,20 +341,26 @@ class Callers:
         self.calls.append({'kind': kind, 'verb': verb, 'at': time.time(), 'ms': round((time.monotonic() - began) * 1000, 3),
                            'ok': ok, **extra})
 
-    def call(self, client, kind, method, **params):
+    def call(self, client, kind, method, *, label=None, deadline=None, **params):
+        """One host call, recorded; ``label`` names the walk it is a page of (its cost in the report is a page of
+        that walk), ``deadline`` a walk's own when it is nearer than the page's."""
         began = time.monotonic()
+        mark = {'walk': label} if label else {}
         try:
-            answer = client.request(method, deadline=time.monotonic() + PAGE_DEADLINE, **params)
+            answer = client.request(method, deadline=deadline or time.monotonic() + PAGE_DEADLINE, **params)
         except (OSError, HostError, TimeoutError, ValueError) as error:
-            self.note(kind, method, began, False, error=f'{type(error).__name__}: {str(error)[:120]}')
+            self.note(kind, method, began, False, error=f'{type(error).__name__}: {str(error)[:120]}', **mark)
             raise
-        self.note(kind, method, began, True)
+        self.note(kind, method, began, True, **mark, **({'rows': len(answer.get('rows') or [])}
+                                                       if label and isinstance(answer, dict) else {}))
         return answer
 
-    def walk(self, client, kind, label, method='list', **params):
+    def walk(self, client, kind, label, method='list', *, strict=False, **params):
         """Every page of one selection, abandoned after WALK_DEADLINE: a v1 ``list`` selection as ``list_all`` reads
         it (``paged``, its ``records``), or a ``live``/``inventory`` question as ``oc_backend.question_pages`` reads
-        it (its ``rows``, the cursor sent only to continue, as the client's helpers send it)."""
+        it (its ``rows``, the cursor sent only to continue, as the client's helpers send it). Each page is recorded
+        with its walk's ``label``. ``strict``: a walk that does not complete raises (the failed page's own error, or
+        WalkFailed), as ``list_all`` does for the App; otherwise it answers the rows it read."""
         began = time.monotonic()
         deadline = began + WALK_DEADLINE
         cursor, rows, pages = None, [], 0
@@ -181,6 +369,8 @@ class Callers:
             if time.monotonic() >= deadline or self.stop_event.is_set():
                 self.note(kind, 'walk:' + label, began, False, rows=len(rows), pages=pages, complete=False,
                           error='abandoned' if time.monotonic() >= deadline else 'stopped')
+                if strict:
+                    raise WalkFailed(label)
                 return rows
             page_began = time.monotonic()
             paging = ({'paged': True, 'cursor': cursor} if method == 'list'
@@ -189,12 +379,15 @@ class Callers:
                 page = client.request(method, deadline=min(deadline, time.monotonic() + PAGE_DEADLINE), **paging,
                                       **params)
             except (OSError, HostError, TimeoutError, ValueError) as error:
-                self.note(kind, method, page_began, False, error=f'{type(error).__name__}: {str(error)[:120]}')
+                self.note(kind, method, page_began, False, error=f'{type(error).__name__}: {str(error)[:120]}',
+                          walk=label)
                 self.note(kind, 'walk:' + label, began, False, rows=len(rows), pages=pages, complete=False,
                           error=type(error).__name__)
+                if strict:
+                    raise
                 return rows
             pages += 1
-            self.note(kind, method, page_began, True, rows=len(page.get(key) or []))
+            self.note(kind, method, page_began, True, rows=len(page.get(key) or []), walk=label)
             rows.extend(page.get(key) or [])
             if not page.get('has_more'):
                 self.note(kind, 'walk:' + label, began, True, rows=len(rows), pages=pages, complete=True)
@@ -205,13 +398,36 @@ class Callers:
     def app_live(self, client, rng, mine, streamer, state):
         self.walk(client, 'app_live', 'live', summary=True, live=True)
 
-    def app_programs(self, client, rng, mine, streamer, state):
-        rows = self.walk(client, 'app_programs', 'window7', summary=True, window_days=7)
-        self.call(client, 'app_programs', 'health')
-        cores = sorted({(row.get('program') or '')[4:10] for row in rows if (row.get('program') or '').startswith('[ap:')})
-        cores = (cores or self.programs)[:30]
-        if cores:
-            self.walk(client, 'app_programs', 'programs', summary=True, programs=cores)
+    def app_programs(self, client, rng, mine, streamer, state, kind='app_programs'):
+        """The App's Programs list after line D (``ClaudeFacade._host_list``, week view): ``health``, then the held
+        rows (``HeldMirror.begin``: the live set and ``changes`` to its end); the 7-day window and the program cores
+        it shows answer from them, each core read whole only once. A ``health`` that fails, or a host that follows no
+        ``changes``, takes today's walk: the window whole, then (with ``health``) those programs whole. The whole
+        request is recorded as ``request:programs``."""
+        began = time.monotonic()
+        try:
+            health = self.call(client, kind, 'health')
+        except (OSError, HostError, TimeoutError, ValueError):
+            health = None  # _host_list: the request goes on without the held rows, and asks no program members
+        try:
+            if self.held.begin(self, client, kind, health):
+                rows = self.held.window(self, client, kind, PROGRAMS_DAYS)
+                self.held.members(self, client, kind, self.cores(rows))
+            else:
+                rows = self.walk(client, kind, f'window{PROGRAMS_DAYS:g}', strict=True, summary=True,
+                                 window_days=PROGRAMS_DAYS)
+                cores = self.cores(rows) if health is not None else []
+                if cores:
+                    self.walk(client, kind, 'programs', strict=True, summary=True, programs=cores)
+        except (OSError, HostError, TimeoutError, ValueError, WalkFailed) as error:
+            self.note(kind, 'request:programs', began, False, error=f'{type(error).__name__}: {str(error)[:120]}')
+            raise
+        self.note(kind, 'request:programs', began, True)
+
+    def cores(self, rows):
+        """The program cores a Programs answer shows (``rules.program_of``), at most 30; the stand-ins' own when the
+        window shows none."""
+        return (sorted({core for core in map(rules.program_of, rows) if core}) or self.programs)[:30]
 
     def app_managers(self, client, rng, mine, streamer, state):
         self.walk(client, 'app_managers', 'managers', summary=True, role='Manager')
@@ -285,7 +501,7 @@ class Callers:
             else:
                 self.walk(client, 'view_tool', 'running_all', summary=True, all=True)
         elif turn == 1:
-            self.walk(client, 'view_tool', 'managers', 'inventory', by='role', value='Manager', fields='summary')
+            self.walk(client, 'view_tool', 'managers_role', 'inventory', by='role', value='Manager', fields='summary')
         else:
             for _ in range(ANNUAL_LOGINS):
                 self.call(client, 'view_tool', 'quota')

@@ -5,7 +5,7 @@ live store's record shape (``clone.py``: read-only, inert copies) and a small on
 and memory are measured flat against history; ``--live`` (500) stand-ins in today's live role mix; each read alone
 first (the quiet probes: B3, B4, B5 before load); then **the storm** for ``--seconds``: ``--streaming`` sessions
 streaming (started together), ``--idle`` sessions taking one Send a second, and ``--callers`` (200) callers
-replaying the mix of reads after line C (``callers.MIX``), with B1, B2, B4, B5 and B6 measured under all of it; then a warm
+replaying the mix of reads after lines C and D (``callers.MIX``), with B1, B2, B4, B5 and B6 measured under all of it; then a warm
 restart with every stand-in running (B7: drain, start to accepting requests, what the new host adopted, one Send),
 and the host's memory at every stage (B9). Results land in ``--out`` as ``full.json`` and ``full.md``. B8 (each
 clock pass at 1,000 and 100,000 finished records) is measured in-process by ``scripts/test_claude_cost_passes.py``.
@@ -29,9 +29,10 @@ scratch start override), its first card build awaited; the quiet probes with the
 (``scripts/test_claude_reader_kit.py``: stopped, frozen ``--freeze`` s, flooded by ``--flood`` callers at once, slow and
 abandoned callers) run in turn, each its own phase beside a baseline, a recovery and a tail. Per phase: B1 at the
 stand-ins, B2's Send, B3's ``session`` and B4's live set as cards from a probe in its own process (``Probe``), B3-B5
-of the mix at the callers through the Reader (B3 also its ``seat_facts`` and ``quota``, B5 its question pages beside
-v1's), B6 from the host's slow steps, the Reader's hand-offs, refusals
-and restarts, the CPU of the core, the Reader and the rig, and line B's own core probe beside it. Then the
+of the mix at the callers through the Reader (B3 also its ``seat_facts`` and ``quota``, B5 its question pages and the
+App's held rows' ``changes`` pages beside v1's) and every verb there, B6 from the host's slow steps, the Reader's
+hand-offs, refusals, restarts and answers a second, where its work went by caller kind (count × quiet cost:
+``work_share``), the CPU of the core, the Reader and the rig, and line B's own core probe beside it. Then the
 write-ahead log 20 and 30 s after the run (every frame checkpointed and the log still, item 33). ``b10.json``,
 ``b10.md``.
 
@@ -78,7 +79,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from claude_headless.client import Client, HostError  # noqa: E402
-from callers import MIX, NOW_DAYS, Callers, by_verb, spread, summarize  # noqa: E402
+from callers import HELD_PROBE_SINCE, MIX, NOW_DAYS, Callers, by_verb, spread, summarize  # noqa: E402
 
 BUDGET_MS = 50
 TREE_PARTS = ('scripts', 'config', 'agents', 'packages')  # what a host reads from its repository at run time
@@ -1080,9 +1081,9 @@ def settle(rig, seconds=5, socket_path=None):
 
 def quiet(rig, ctx, questions=False):
     """Each read alone, one at a time, with 500 stand-ins idle: what each costs before any load (B3, B4, B5); with
-    ``questions`` (a host that announces them) also B3's ``session`` and B4's live set as cards, ``health``, and the
+    ``questions`` (a host that announces them) also B3's ``session`` and B4's live set as cards, ``health``, the
     questions the mix asks after line C (``seat_facts`` and ``quota``; ``inventory`` by socket, by role and by fault;
-    v1's NOW window)."""
+    v1's NOW window) and a full page of ``changes`` as summaries (the App's held rows follow them, line D)."""
     probe = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
                     programs=ctx['programs'], sockets=ctx.get('sockets', ()))
     client = Client(rig.socket)
@@ -1108,7 +1109,7 @@ def quiet(rig, ctx, questions=False):
     for _ in range(2):
         attempt(lambda: probe.walk(client, 'quiet', 'window7', summary=True, window_days=7))
         attempt(lambda: probe.walk(client, 'quiet', 'quota14full'))
-    attempt(lambda: probe.walk(client, 'quiet', 'run_number_all', summary=True, all=True))
+    attempt(lambda: probe.walk(client, 'quiet', 'running_all', summary=True, all=True))
     if questions:
         for _ in range(20):
             eid, _ = ctx['sessions'][rng.randrange(len(ctx['sessions']))]
@@ -1127,6 +1128,14 @@ def quiet(rig, ctx, questions=False):
                                        fields='summary'))
             attempt(lambda: probe.walk(client, 'quiet', 'faults', 'inventory', by='fault', fields='summary'))
             attempt(lambda: probe.walk(client, 'quiet', 'now_window', summary=True, window_days=NOW_DAYS))
+        try:  # the store's version (an answer with no rows), then the 100 newest changes: one full page
+            version = client.request('changes', deadline=time.monotonic() + 12, since=HELD_PROBE_SINCE, fields='card',
+                                     limit=1).get('version')
+        except (OSError, HostError, TimeoutError, ValueError, AttributeError):
+            version = None
+        if type(version) is int:
+            for _ in range(10):
+                attempt(lambda: probe.call(client, 'quiet', 'changes', since=max(0, version - 100), fields='summary'))
     return summarize(probe.calls), probe.calls
 
 
@@ -1136,6 +1145,7 @@ def storm(rig, ctx):
     args = rig.args
     callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
                       programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
+    held_warm = callers.warm()  # the App's held rows, filled before the load (line D's four-tab proof does so)
     before = rig.call('health')
     window_start = time.time()
     samples, stop = [], threading.Event()
@@ -1166,6 +1176,7 @@ def storm(rig, ctx):
     stop.set()
     sampling.join(10)
     return {'seconds': round(window_end - window_start, 1), 'callers': callers.counts(), 'callers_still_in_a_call': still,
+            'held_warm': held_warm,
             'mix': [{'kind': kind, 'callers': count, 'every_s': every, 'what': what} for kind, count, every, what in MIX],
             'streams_started': started, 'stream_sends_ms': spread(stream_sends),
             'send_ms': spread([p for p in pings if p is not None]), 'send_failures': sum(p is None for p in pings),
@@ -1200,7 +1211,7 @@ def warm_restart(rig, ctx):
 #   id=opc@rig.full,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The full scale rig (contract rev 1 §11): history cloned read-only from the live store's shape at 1000 and 100000 records, cold starts, 500 stand-ins in today's live role mix, quiet probes, the storm (150 streaming started together, Sends, 200 callers replaying the mix after line C) and a warm restart with every stand-in running; B1-B7 and B9 into full.json and full.md.,
+#   comment=The full scale rig (contract rev 1 §11): history cloned read-only from the live store's shape at 1000 and 100000 records, cold starts, 500 stand-ins in today's live role mix, quiet probes, the storm (150 streaming started together, Sends, 200 callers replaying the mix after lines C and D, the App's held rows warmed first) and a warm restart with every stand-in running; B1-B7 and B9 into full.json and full.md.,
 # ]
 def full(rig):
     """The full rig (contract rev 1 §11): history cloned from the live store's shape, 500 stand-ins, 200 callers."""
@@ -1414,11 +1425,77 @@ def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     return out
 
 
-def b10_numbers(phase, answers, probed, calls):
+CORE_VERBS = frozenset(('health', 'get_context_usage'))  # §6: the core answers these itself, never the Reader
+
+
+def unit_costs(quiet):
+    """What each Reader call costs alone (quiet p50 ms, the stand-ins idle), for ``work_share``: a page of a walk is
+    its walk's quiet p50 over that walk's pages (``('page', label)``), any other call its verb's (``('call', verb)``;
+    a v1 ``list`` or ``inventory`` page with no quiet walk of its own takes the verb's page cost)."""
+    costs = {}
+    for key, row in (quiet or {}).items():
+        name = key.split(' ', 1)[1] if ' ' in key else key
+        if row.get('p50') is None:
+            continue
+        if name.startswith('walk:'):
+            if row.get('pages_max'):
+                costs[('page', name[5:])] = row['p50'] / row['pages_max']
+        else:
+            costs[('call', name)] = row['p50']
+    return costs
+
+
+def call_cost(entry, costs):
+    """One recorded call's estimated Reader milliseconds: None for a core verb or a walk's or request's own entry
+    (its pages are counted), ``'unpriced'`` for a Reader call no quiet probe priced. A ``changes`` page costs the
+    quiet full page (100 rows) in proportion to the rows it carried (a failed one as a full page)."""
+    verb = entry['verb']
+    if verb in CORE_VERBS or verb == 'caller' or verb.startswith(('walk:', 'request:')):
+        return None
+    if verb == 'changes':
+        full = costs.get(('call', 'changes'))
+        rows = entry.get('rows')
+        return 'unpriced' if full is None else full * (100 if rows is None else max(1, rows)) / 100
+    label = entry.get('walk')
+    found = costs.get(('page', label)) if label else None
+    found = costs.get(('call', verb)) if found is None else found
+    return 'unpriced' if found is None else found
+
+
+def work_share(calls, costs):
+    """Where the Reader's work goes over some callers' calls (leg 6's count × quiet cost): estimated milliseconds and
+    share by caller kind, by kind and walk (or verb), the App's rows together (``app_*``), and the Reader calls no
+    quiet probe priced. The probe process's own reads are not callers' and are not in it."""
+    kinds, parts, unpriced = {}, {}, {}
+    for entry in calls:
+        cost = call_cost(entry, costs)
+        if cost is None:
+            continue
+        if cost == 'unpriced':
+            unpriced[entry['verb']] = unpriced.get(entry['verb'], 0) + 1
+            continue
+        for table, key in ((kinds, entry['kind']), (parts, f"{entry['kind']} {entry.get('walk') or entry['verb']}")):
+            slot = table.setdefault(key, [0.0, 0])
+            slot[0] += cost
+            slot[1] += 1
+    total = sum(ms for ms, _ in kinds.values())
+
+    def ranked(table, top=None):
+        rows = sorted(table.items(), key=lambda item: -item[1][0])[:top]
+        return {key: {'ms': round(ms, 1), 'calls': count, 'share': round(ms / total, 3) if total else None}
+                for key, (ms, count) in rows}
+    app = sum(ms for kind, (ms, _) in kinds.items() if kind.startswith('app_'))
+    return {'total_ms': round(total, 1), 'app_share': round(app / total, 3) if total else None,
+            'by_kind': ranked(kinds), 'parts': ranked(parts, 16), 'unpriced': unpriced}
+
+
+def b10_numbers(phase, answers, probed, calls, costs=None):
     """One phase's budgets from the whole run's records: B1 at the stand-ins, B2/B3/B4 at the probe, B3-B5 at the
-    callers (the mix after line C, through the Reader: B3 its ``state``, ``seat_facts`` and ``quota``, B5 its v1
-    ``list`` pages and its question pages, ``inventory``), B6 from the host's own slow steps; the Reader's hand-offs
-    and refusals in the phase (the link's counts carry across a restart, the Reader's own start again)."""
+    callers (the mix after lines C and D, through the Reader: B3 its ``state``, ``seat_facts`` and ``quota``, B5 its
+    v1 ``list`` pages, its question pages, ``inventory``, and the held rows' ``changes`` pages), B6 from the host's
+    own slow steps; the Reader's hand-offs and refusals in the phase (the link's counts carry across a restart, the
+    Reader's own start again) and the answers it gave a second; every verb at the callers (``callers_by_verb``) and
+    where the Reader's work went (``work``, by ``costs``: ``unit_costs`` of the quiet probes)."""
     t0, t1 = phase['start'], phase['end']
     inside = [entry for entry in probed if t0 <= entry['t'] < t1]
     probe = {}
@@ -1451,14 +1528,17 @@ def b10_numbers(phase, answers, probed, calls):
         'B3': {'session_ms': probe['session'], 'state_ms_callers': verbs.get('state'),
                'seat_facts_ms_callers': verbs.get('seat_facts'), 'quota_ms_callers': verbs.get('quota')},
         'B4': {'live_cards_ms': probe['live'], 'live_walk_ms_callers': verbs.get('walk:live')},
-        'B5': {'list_page_ms_callers': verbs.get('list'), 'question_page_ms_callers': verbs.get('inventory')},
+        'B5': {'list_page_ms_callers': verbs.get('list'), 'question_page_ms_callers': verbs.get('inventory'),
+               'changes_page_ms_callers': verbs.get('changes')},
         'B6': {'longest_step_ms': longest, 'steps_over_50ms': window_.get('stalls_over_50ms'),
                'busy_fraction': window_.get('busy_fraction'), 'loop_lag_ms_60s': phase.get('loop_lag_ms'),
                'longest_step_gc_ms': ((window_.get('longest_steps') or [{}])[0]).get('gc_ms'), 'gc': window_.get('gc')},
         'callers': {'calls': len(mine), 'failed': sum(not entry['ok'] for entry in mine),
                     'errors': tally(entry.get('error') for entry in mine if not entry['ok'])},
         'reader': {'state': after.get('state'), 'pid': after.get('pid'), 'restarted': restarted, **link, **reader,
+                   'answered_per_s': round(reader['answered'] / max(1e-9, t1 - t0), 1),
                    'queued': after.get('queued'), 'held': after.get('held'), 'in_flight': after.get('in_flight')},
+        'callers_by_verb': verbs, 'work': work_share(mine, costs or {}),
         'cpu_share': phase.get('cpu_share'), 'core_probe': phase.get('core_probe'),
         'held': {'B1': held(max(hook['p99'] or 0, permission['p99'] or 0)) if hook['n'] or permission['n'] else None,
                  'B2': held(probe['send']['p99']), 'B6': held(longest)}}
@@ -1477,6 +1557,7 @@ def b10_storm(rig, ctx, kit):
     samples, stop = [], threading.Event()
     sampling = sampler(rig, samples, stop, every=2, extra=lambda: {'wal_bytes': wal_bytes(root)})
     out = {'stream_s': stream_s, 'wal_at_start': kit.wal_state(root)}
+    out['held_warm'] = callers.warm()  # the App's held rows, filled before the load (line D's four-tab proof does so)
     probe = Probe(rig, ctx['idle'], ctx['sessions'])
     stream_sends, out['streams_started'] = start_streams(rig, ctx['streaming'], stream_s)
     accepted = out['streams_started']
@@ -1536,9 +1617,9 @@ def b10_storm(rig, ctx, kit):
     catch_up = time.monotonic()
     while time.monotonic() - catch_up < 600 and rig.indexed_frames() < rig.agent_reports()['lines']:
         time.sleep(1)
-    answers, probed = agent_answers(rig), probe.entries()
+    answers, probed, costs = agent_answers(rig), probe.entries(), unit_costs(rig.result.get('quiet'))
     for phase in phases:
-        phase['numbers'] = b10_numbers(phase, answers, probed, callers.calls)
+        phase['numbers'] = b10_numbers(phase, answers, probed, callers.calls, costs)
     worst = max((s.get('wal_bytes') or 0 for s in samples), default=None)
     frozen = next((phase.get('case') or {} for phase in phases if phase['name'] == 'frozen'), {})
     out.update({
@@ -1581,7 +1662,7 @@ def serving(rig, health, limit=1800):
 #   id=opc@rig.b10,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 from the mix after line C (its questions included), B6 from the host's slow steps, per phase; the write-ahead log 30 s after the run.,
+#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 and every verb at the callers from the mix after lines C and D (its questions and the App's held rows, warmed first), B6 from the host's slow steps, the Reader's answers a second and its work by caller kind (count × quiet cost), per phase; the write-ahead log 30 s after the run.,
 # ]
 def b10(rig):
     """B10: the Reader stopped, then frozen for 60 s, flooded and fed slow and abandoned callers, under the whole load
@@ -1683,6 +1764,29 @@ def report_b10(result):
             f"{json.dumps(callers.get('errors'))} | {reader.get('handed_off')} / {refused} / {reader.get('busy')} | "
             f"{cpu.get('core')} / {cpu.get('reader')} / {cpu.get('rig')} | "
             f"{(n.get('core_probe') or {}).get('p99_ms')} | {json.dumps(case)[:160]} |")
+    lines += ['', f"- the App's held rows, filled before the load: {json.dumps(storm.get('held_warm'))}", '',
+              "## The Reader's work by caller kind (count × quiet cost; the probe's own reads not included)", '',
+              '| phase | answered / s | CPU Reader | the App\'s share | by kind (share) | largest parts (share) | '
+              'unpriced |', '|---|---|---|---|---|---|---|']
+    for phase in storm.get('phases') or []:
+        n = phase.get('numbers') or {}
+        work, reader = n.get('work') or {}, n.get('reader') or {}
+        kinds = ', '.join(f"{kind} {row['share']:.0%}" for kind, row in (work.get('by_kind') or {}).items()
+                          if row.get('share'))
+        parts = ', '.join(f"{part} {row['share']:.0%}" for part, row in list((work.get('parts') or {}).items())[:6]
+                          if row.get('share'))
+        lines.append(f"| {phase['name']} | {reader.get('answered_per_s')} | {(n.get('cpu_share') or {}).get('reader')} | "
+                     f"{'' if work.get('app_share') is None else format(work['app_share'], '.0%')} | {kinds} | "
+                     f"{parts} | {json.dumps(work.get('unpriced') or {})} |")
+    for name in ('baseline', 'readers_only'):
+        n = next((phase.get('numbers') or {} for phase in storm.get('phases') or [] if phase['name'] == name), None)
+        if not n:
+            continue
+        lines += ['', f"## At the callers in `{name}`, per verb (a walk's pages under their verb; ms)", '',
+                  '| verb | n | failed | p50 | p99 | max |', '|---|---|---|---|---|---|']
+        for verb, row in (n.get('callers_by_verb') or {}).items():
+            lines.append(f"| {verb} | {row['count']} | {row['failed']} | {row.get('p50')} | {row.get('p99')} | "
+                         f"{row.get('max')} |")
     lines += ['', f"## Quiet, the Reader on: each read alone, {(result.get('live') or {}).get('count')} stand-ins idle", '',
               '| read | n | failed | p50 ms | p99 ms | max ms |', '|---|---|---|---|---|---|']
     for key, row in (result.get('quiet') or {}).items():
