@@ -183,7 +183,8 @@ def test_group_round_trip_tail_barriers_and_counters(tmp_path, mode):
             assert health['barrier_ms']['count'] >= len(requests) and health['raw_lag_ms']['count'] > 0
             assert health['channels']['synced_for_barriers'] > 0  # each answer's session synced before it
             splits = health['barrier_split']  # clarification 123(1): every released waiter's time, split by part
-            assert splits['writer']['released'] >= len(requests)
+            # a writer's barrier met at its call never waits, so is never split
+            assert splits['writer']['released'] + health['barrier']['met_at_call'] >= len(requests)
             assert sum(split['released'] for split in splits.values()) == health['barrier_ms']['count']
             for split in splits.values():
                 timed = split['released'] - split['released_inline']
@@ -428,6 +429,65 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
             met = sync.met_at_call
             assert await sync.durable(seq=durable, write=lambda: made.append('caller')) is None
             assert made[-1] == 'later' and sync.met_at_call == met + 1  # met at the call: the caller writes
+            sync.hold.clear()
+    asyncio.run(scenario())
+
+
+def test_a_round_s_file_syncs_run_one_at_a_time_and_a_scratch_host_s_wave_at_once(tmp_path, mode, monkeypatch):
+    """Clarification 123(1): by default a log round syncs its files one after another on the Syncer's thread (no
+    pool: concurrent syncs ran slower each on this device); a scratch host's CLAUDE_HOST_SYNC_WAVE runs them as one
+    wave on a pool of that width, and every answer is still written only after its bytes and its commit are synced."""
+    mode('group')
+
+    async def scenario(width):
+        root = tmp_path / f'wave-{width}'
+        root.mkdir()
+        async with hosted(root) as host:
+            sync = host.syncer
+            assert sync.wave == width and (sync.pool is not None) == (width > 1)
+            session = await launch(host, root)
+            await send(session, 'stream 40 300')
+            await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            wave = (await host.dispatch({'method': 'health'}))['sync']['wave']
+            assert wave['pool'] == (width if width > 1 else 0) and wave['width']['count'] > 0
+    asyncio.run(scenario(1))
+    monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE', '4')
+    asyncio.run(scenario(4))
+
+
+def test_the_barrier_wake_jumps_the_loop_queue_and_falls_back_to_its_back(tmp_path, mode):
+    """Clarification 127: on CPython 3.12's selector loop the log round's wake goes to the front of the loop's ready
+    queue, so its release runs before callbacks already queued; on any other loop (here: the front forced off) it
+    goes to the back through call_soon_threadsafe, after them. Either way the covered waiter is released, and health
+    names the path and counts each."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync, loop, order = host.syncer, asyncio.get_running_loop(), []
+            if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
+                assert sync.front is not None and sync.front is loop._ready  # the fast path is the one 3.12 takes
+            path = (await host.dispatch({'method': 'health'}))['sync']['barrier_wake']['path']
+            assert path == ('front' if sync.front is not None else 'back')
+            sync.hold.set()  # no round of the Syncer's own: this test schedules the wakes
+            await until(lambda: not sync.in_cycle)
+            durable = sync.durable_seq
+            for front in (syncer._front(loop), None):
+                sync.front, name = front, 'front' if front is not None else 'back'
+                future = loop.create_future()
+                sync.waiters.append((durable, future, time.monotonic(), (), lambda name=name: order.append(name)))
+                for index in range(5):
+                    loop.call_soon(order.append, f'{name} queued {index}')
+                thread = threading.Thread(target=sync._schedule_wake, args=(durable,))  # as the Syncer's thread does
+                thread.start()
+                thread.join()
+                await until(lambda: future.done())
+                assert future.result() == 'written'
+                queued = [index for index, item in enumerate(order) if item.startswith(f'{name} queued')]
+                assert (order.index(name) < queued[0]) if front is not None else (order.index(name) > queued[-1]), order
+            wakes = (await host.dispatch({'method': 'health'}))['sync']['barrier_wake']
+            assert wakes['front'] >= 1 and wakes['back'] >= 1
+            sync.front = syncer._front(loop)
             sync.hold.clear()
     asyncio.run(scenario())
 
@@ -981,7 +1041,10 @@ def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_
             for session in sessions:
                 await until(lambda: indexed(host.store, session.sid) == written(session))
             view = records.view()
-            assert view['held_writes'] > view['written'] / 2 and view['flushed'] > 0, view
+            # Volatile-only writes are held and later flushed. How many of all writes are held is how many frames
+            # each read took, which the machine's load decides (held 35 of 159 on three heads alike at 22:48Z), so no
+            # share is asserted.
+            assert view['held_writes'] > 0 and view['flushed'] > 0, view
             assert checks and all(checks)
             assert view['longest_held_ms'] < syncer.FLUSH_SECONDS * 1000 + 250, view  # its bound, plus loop delay
             for session in sessions:

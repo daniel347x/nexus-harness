@@ -11,8 +11,8 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
   110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
-  so far and the channel files a waiting barrier needs, as one parallel wave of at most ``WAVE_WIDTH`` syncs
-  (clarification 123(1)), then one sync of the log covering every commit through
+  so far and the channel files a waiting barrier needs (one at a time; a scratch host may run them as a wave:
+  clarification 123(1)), then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
   sync that covers it: the converted paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before
@@ -51,6 +51,7 @@ inline sync).
 """
 import asyncio
 from bisect import bisect_left
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -101,7 +102,10 @@ RECENT_EVENTS = 256             # rederive: the newest events of a generation re
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 CALL_BUCKETS_MS = (.01, .02, .05, .1, .2, .5, 1, 2, 3, 5, 7.5, 10, 20, 50)  # one syscall on the Syncer's thread
 COUNT_BUCKETS = (0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000)  # commits made between a decision and its barrier
-WAVE_WIDTH = 16                 # clarification 123(1): a log round's file syncs run at once, at most this many (R2.4)
+# Clarification 123(1): a log round's file syncs may run at once, at most this many (R2.4). Off by default (1: one
+# after another): over a full W1 two or three syncs in flight made each about 3.4 times slower on this device (6.1 ms
+# against 1.8), rounds longer and the log larger; a scratch host's CLAUDE_HOST_SYNC_WAVE still sets it, for measuring.
+WAVE_WIDTH = 1
 RING = 1024                     # clarification 123(1): the cycles kept for the barrier split (their start and end)
 SPLIT_SLOW_MS = 50.0            # ... a waiter this slow keeps its parts' sums, the slowest SLOWEST_KEPT their account
 SLOWEST_KEPT = 12
@@ -166,6 +170,21 @@ def _scratch_seconds(host, name, default):
         return default
 
 
+def _scratch_count(host, name, default):
+    """A group-sync count: ``default``, or for a scratch host where ``CLAUDE_HOST_SYNC`` is honoured, the whole number
+    in ``CLAUDE_HOST_SYNC_<name>`` (a measurement's choice: ``WAVE``, a log round's file syncs at once). Never on the
+    live root."""
+    from .host import STATE_ROOT
+    text = os.environ.get(f'{ENV_KEY}_{name}')
+    if text is None or os.path.realpath(host.root) == os.path.realpath(STATE_ROOT) or not (
+            getattr(host, 'launch_builder', None) is not None or getattr(host, 'auth_check', None) is not None):
+        return default
+    try:
+        return max(1, int(text))
+    except ValueError:
+        return default
+
+
 def _boot_id():
     try:
         return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -225,6 +244,17 @@ def _fsync_channel(path):
 
 def _job(job):
     return job[0](job[1])
+
+
+def _front(loop):
+    """Clarification 127: the ready queue of a plain CPython selector loop (a deque, with the self-pipe that wakes
+    it), where a barrier's wake may be put first; None for any other loop, whose wakes go through
+    ``call_soon_threadsafe`` at the back of its queue."""
+    ready = getattr(loop, '_ready', None)
+    if (isinstance(loop, asyncio.SelectorEventLoop) and isinstance(ready, deque)
+            and callable(getattr(loop, '_write_to_self', None))):
+        return ready
+    return None
 
 
 def _generation(salt):
@@ -714,7 +744,11 @@ class Syncer:
         self.calls = [0, 0.0, 0.0, 0, 0.0]  # this cycle's: cheap calls, their ms, the longest; fsyncs, their ms
         self.round_parts = [0, 0.0, 0.0, 0.0]  # log rounds; ms opening the host files, their wave, the log's sync
         self.wave_width, self.pool = _Hist(COUNT_BUCKETS), None
+        self.wave = _scratch_count(host, 'WAVE', WAVE_WIDTH)  # the wave's width (1: one sync at a time, no pool)
         self.wake_burst = _Hist(COUNT_BUCKETS)  # readers woken by one cycle (the reads the loop is handed at once)
+        # Clarification 127: the barrier's wake goes to the front of the loop's ready queue when the loop allows it
+        # (_front, decided at start), else to the back as any call_soon_threadsafe; how many went each way.
+        self.front, self.wakes_front, self.wakes_back = None, 0, 0
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -1123,6 +1157,24 @@ class Syncer:
         if self.state == 'running' and self.waiters:
             self._release(durable, info)
 
+    def _schedule_wake(self, durable, info=None):
+        """Clarification 127, from the Syncer's thread: the log round's wake, at the front of the loop's ready queue
+        when the loop is a plain CPython selector loop (``self.front``), so a release no longer waits behind the
+        hundreds of callbacks a 75%-busy loop queues (the split measured 100–500 at the release for most Sends). It is
+        ``call_soon_threadsafe`` with ``appendleft`` for ``append`` (one handle, then the self-pipe write that wakes a
+        selecting loop); the loop pops it next, and the batch it is running finishes in its next turn. Safe to jump
+        the queue: the release only makes its waiters' writes (a few non-blocking bytes each) and resolves their
+        futures, microseconds of work, so nothing behind it waits long and nothing else is reordered. Any other loop
+        (none here today): the back of the queue, as before."""
+        loop, front = self.loop, self.front
+        if front is not None and not loop.is_closed():
+            front.appendleft(asyncio.Handle(self._wake, (durable, info), loop))
+            loop._write_to_self()
+            self.wakes_front += 1
+        else:
+            loop.call_soon_threadsafe(self._wake, durable, info)
+            self.wakes_back += 1
+
     def _tick(self):
         """Every 250 ms on the loop's thread: the stall watch, and retiring files no session reads any more (one
         read past what is known durable is owed its sync first, in the background)."""
@@ -1181,7 +1233,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._fall_back,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
+    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -1250,6 +1302,7 @@ class Syncer:
         if self.state != 'starting':
             return
         self.loop = asyncio.get_running_loop()
+        self.front = _front(self.loop)      # clarification 127: where the barrier's wake goes
         self.state = 'running'
         self.last_cycle = time.monotonic()
         self.switch_was = sys.getswitchinterval()
@@ -1257,8 +1310,10 @@ class Syncer:
             sys.setswitchinterval(self.switch)  # the Syncer's thread gets the lock back soon after each sync
         self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
         self.checkpointer = threading.Thread(target=self._checkpoints, name='claude-checkpoint', daemon=True)
-        # Clarification 123(1): the log round's wave of file syncs (threads made at its first use, after the fork).
-        self.pool = ThreadPoolExecutor(max_workers=WAVE_WIDTH, thread_name_prefix='claude-syncer-wave')
+        # Clarification 123(1): the log round's wave of file syncs, when wider than one (threads made at its first use,
+        # after the fork); one at a time, the Syncer's own thread syncs them in turn.
+        if self.wave > 1:
+            self.pool = ThreadPoolExecutor(max_workers=self.wave, thread_name_prefix='claude-syncer-wave')
         self.thread.start()
         self.checkpointer.start()
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
@@ -1367,8 +1422,10 @@ class Syncer:
                 'syscalls_ms': {'cheap': self.cheap_call_ms.view(), 'fsync': self.fsync_call_ms.view()},
                 'log_round_parts_ms': dict(zip(('rounds', 'opening', 'wave', 'log'),
                                                [self.round_parts[0], *(round(ms, 1) for ms in self.round_parts[1:])])),
-                'wave': {'width': self.wave_width.view(), 'pool': WAVE_WIDTH if self.pool is not None else 0},
+                'wave': {'width': self.wave_width.view(), 'pool': self.wave if self.pool is not None else 0},
                 'wake_burst': self.wake_burst.view(),
+                'barrier_wake': {'path': 'front' if self.front is not None else 'back',
+                                 'front': self.wakes_front, 'back': self.wakes_back},
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1463,7 +1520,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced as one parallel wave of at most 16 (clarifications 105 and 123(1)), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's wave runs them at once: 123(1)), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
     # ]
     def _cycle(self, woke=None):
         self.in_cycle = True
@@ -1581,17 +1638,17 @@ class Syncer:
         self.cpu += time.thread_time() - started_cpu
         if synced and self.waiters:
             info = (cycle, woke, now, *log_times, time.monotonic(), self.calls)  # the split's (clarification 123(1))
-            self.loop.call_soon_threadsafe(self._wake, self.durable_seq, info)
+            self._schedule_wake(self.durable_seq, info)  # the front of the loop's queue (clarification 127)
         if later:   # behind the barrier wake: the release (its writes, a Send's resume) runs before this cycle's reads
             self.loop.call_soon_threadsafe(self._woken, later, now)
 
     def _wave(self, fds, paths):
         """Clarification 123(1): a log round's file syncs, the host files' (open descriptors) and the channel files'
-        (``(key, path)``) a waiting barrier needs, as one wave on the Syncer's pool, at most ``WAVE_WIDTH`` at once
-        (R2.4: several at once), so a round lasts about its slowest sync instead of their sum, which grew with every
-        file a burst of answers and Sends dirtied; a lone file is synced on this thread. The log's sync follows the
-        wave (files before the log). Each sync's wall time is kept; a channel file's length is recorded as durable,
-        a gone one needs nothing more. Answers the errors (none: all durable)."""
+        (``(key, path)``) a waiting barrier needs: one after another on this thread by default, or as one wave on the
+        Syncer's pool, at most ``self.wave`` at once (R2.4: several at once; a scratch host's knob), so a round would
+        last about its slowest sync rather than their sum, but over a full W1 concurrent syncs each ran about 3.4 times
+        slower on this device. The log's sync follows (files before the log). Each sync's wall time is kept; a channel
+        file's length is recorded as durable, a gone one needs nothing more. Answers the errors (none: all durable)."""
         jobs = [(_fsync_fd, fd) for fd in fds] + [(_fsync_channel, path) for _, path in paths]
         if not jobs:
             return []
