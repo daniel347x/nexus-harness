@@ -184,8 +184,10 @@ def _primary(db, after, upper):
         position = rows[-1]['sid']
 
 
-def _listed(db, sids, after, upper):
-    for sid in sids:
+def _listed(db, sids, after, upper, start=0):
+    """Cards of a sorted id list inside (after, upper], from index ``start`` (a page never copies the plan's tail)."""
+    for index in range(start, len(sids)):
+        sid = sids[index]
         if (after is None or sid > after) and sid <= upper:
             entry = card(db, sid)
             if entry is not None:
@@ -265,7 +267,7 @@ def candidates(context, selection, after, upper, plan_key=None):
         build = lambda: window_ids(db, selection.cutoff, upper)  # noqa: E731
         ids = _plan(plan_key, build) if plan_key is not None else build()
         start = 0 if after is None else bisect.bisect_right(ids, after)
-        stream = _listed(db, ids[start:], after, upper)
+        stream = _listed(db, ids, after, upper, start)
     return (entry for entry in stream if selection.admits(entry))
 
 

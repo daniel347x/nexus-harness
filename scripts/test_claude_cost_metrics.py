@@ -129,8 +129,8 @@ def test_step_recorder_unavailable_never_raises(monkeypatch):
 
 
 def test_host_health_carries_verbs_and_a_named_slow_step(tmp_path, monkeypatch):
-    import claude_headless.host as host_module
-    real = host_module.list_view
+    from claude_headless.catalog import v1 as catalog_v1  # list answers from the Catalog (line A; [ap:BQKQDF] 68)
+    real = catalog_v1.list_v1
 
     def slow_list(*args, **kwargs):
         time.sleep(.06)  # one list answer holding the thread for about 60 ms
@@ -145,7 +145,7 @@ def test_host_health_carries_verbs_and_a_named_slow_step(tmp_path, monkeypatch):
             assert first['verbs']['rows'] == [] and first['slow_steps']['available'] is True
             for _ in range(3):
                 await client.acall('list', all=True)
-            monkeypatch.setattr(host_module, 'list_view', slow_list)
+            monkeypatch.setattr(catalog_v1, 'list_v1', slow_list)
             await client.acall('list', all=True)
             with pytest.raises(Exception):
                 await client.acall('no-such-verb')

@@ -294,7 +294,7 @@ def inventory(db, **params):
         ids = v1._plan((context.store, 'inventory-window', since), lambda: sorted(
             sid for (sid,) in context.db.execute("SELECT sid FROM cards INDEXED BY cards_by_recency "
                                                  "WHERE recency >= ? AND phase != 'tombstone'", (since,))))
-        stream = (entry for entry in v1._listed(context.db, ids[_after(ids, last):], last, _END)
+        stream = (entry for entry in v1._listed(context.db, ids, last, _END, _after(ids, last))
                   if entry['recency'] is not None and entry['recency'] >= since and entry['phase'] != 'tombstone')
         extra = since
     else:
