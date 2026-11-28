@@ -2066,6 +2066,10 @@ def test_history_source_observer_never_inherits_a_required_wait(tmp_path):
         wait = True
 
         def call(self, method, *, wait=None, **params):
+            if method == 'inventory':   # the question first; an older host refuses it ([ap:BQKQDF] 55-56)
+                from claude_headless.client import HostError
+                assert wait is False and params == {'by': 'program', 'value': 'ABC123', 'fields': 'summary'}
+                raise HostError('ValueError: unknown method')
             assert method == 'list' and wait is False
             assert params == {'summary': True, 'programs': ['ABC123'], 'paged': True, 'cursor': None}
             return []
