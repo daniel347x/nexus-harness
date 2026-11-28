@@ -76,29 +76,6 @@ HOST_GAP_PAUSE_SECONDS = 0.25
 # Host rows per sidebar inventory page (each row is a cheap summary; no history read).
 HOST_INVENTORY_PAGE = 100
 
-# Identical broad inventory walks share one host walk: a request arriving while one runs waits
-# for its answer, and a walk slower than INVENTORY_REUSE_AFTER_SECONDS (load, not a normal read)
-# also answers identical requests for INVENTORY_REUSE_SECONDS after it lands. A browser's retry
-# after its 12 s abort, and every open tab or device, then cost one walk, not one walk each.
-INVENTORY_REUSE_AFTER_SECONDS = 1.0
-INVENTORY_REUSE_SECONDS = 3.0
-# Flight timing's own clock, bound at import: never the reader deadlines' (tests replace that one).
-_flight_clock = time.perf_counter
-
-
-class _InventoryFlight:
-    """One shared host inventory walk: its leader reads it; identical requests wait for the answer."""
-
-    def __init__(self, client, started):
-        self.client, self.started, self.landed = client, started, None
-        self.value, self.error, self.done = None, None, threading.Event()
-
-    def reusable(self, now):
-        return (self.landed is not None and self.error is None and
-                self.landed - self.started >= INVENTORY_REUSE_AFTER_SECONDS and
-                now - self.landed <= INVENTORY_REUSE_SECONDS)
-
-
 # Held rows (HeldRows): a fresh or reset mirror takes its first ``since`` from ``changes`` asked beyond the head, which
 # answers no rows, ``has_more`` false and the store's own version: complete through it ([ap:BQKQDF] items 43, 102).
 HELD_PROBE_SINCE = 1 << 62
@@ -726,8 +703,6 @@ class ClaudeFacade:
         self.idle_lock = threading.Lock()
         self.idle_scanning, self.idle_scanned_at, self.idle_records = False, None, ()
         self.activity_unsupported = False
-        # Shared inventory walks (_inventory_call), keyed by their exact selection; never held over IPC.
-        self.inventory_lock, self.inventory_flights = threading.Lock(), {}
         # The Programs list's held rows: what the host answered, followed by changes (HeldRows).
         self.held_rows = HeldRows()
         # Lock order: control -> history (native validate_target only) -> maps.
@@ -1228,17 +1203,14 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._inventory_call,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Every host inventory read of the facade (the Programs list, the Manager list, the live poll). Given the request's HeldRead, the Programs list's window and program members answer from the held rows (execution_ids still read exactly). Otherwise identical broad list walks share ONE host walk: a request arriving meanwhile waits for its answer, and a walk slower than a second also answers identical requests for three seconds after it lands; each caller gets its own row dicts. Exact selectors and other methods always read the host themselves. Never under the facade lock.,
+    #   comment=Every host inventory read of the facade (the Programs list, the Manager list, the live poll). Given the request's HeldRead, the Programs list's window and program members answer from the held rows (execution_ids still read exactly); every other read is the request's own host read, never shared, and each caller owns its row dicts. Never under the facade lock.,
     # ]
     def _inventory_call(self, method, *, all_records=False, held=None, **params):
         """Exhaust the exact list selection without the facade lock; each page owns its existing 12 s budget.
 
         ``held`` (the Programs request's HeldRead, from _held_read) answers the Programs list's two broad selections,
-        a window and program members, from the held rows (_held_answer); every other read goes to the host.
-        Identical broad ``list`` walks share one host walk (INVENTORY_REUSE_*), so a browser's retry after
-        an abort, and several tabs or devices polling the same view, cost one walk instead of stacking
-        walks on the host. Each caller gets shallow copies of the rows: callers add display keys.
-        Exact selectors (``execution_ids``, ``programs``) and non-list methods are never shared."""
+        a window and program members, from the held rows (_held_answer); every other read is the request's own host
+        read, never shared with another request. Each caller owns its row dicts: callers add display keys."""
         if all_records:
             params['all'] = True
         client = self._source_client()
@@ -1246,38 +1218,7 @@ class ClaudeFacade:
             rows = self._held_answer(held, client, params)
             if rows is not None:
                 return rows
-        if method != 'list' or 'execution_ids' in params or 'programs' in params:
-            return self._inventory_read(client, method, params)
-        key = json.dumps(params, sort_keys=True, default=repr)
-        with self.inventory_lock:
-            now = _flight_clock()
-            for stale in [k for k, f in self.inventory_flights.items()
-                          if f.landed is not None and not f.reusable(now)]:
-                del self.inventory_flights[stale]
-            flight = self.inventory_flights.get(key)
-            lead = flight is None or flight.client is not client
-            if lead:
-                flight = self.inventory_flights[key] = _InventoryFlight(client, now)
-        if lead:
-            try:
-                flight.value = self._inventory_read(client, method, params)
-            except BaseException as error:
-                flight.error = error
-                raise
-            finally:
-                with self.inventory_lock:
-                    flight.landed = _flight_clock()
-                    if not flight.reusable(flight.landed) and self.inventory_flights.get(key) is flight:
-                        del self.inventory_flights[key]
-                flight.done.set()
-        else:
-            flight.done.wait()
-            error = flight.error
-            if isinstance(error, ReaderError):
-                raise ReaderError(error.code, error.status, str(error)) from error
-            if error is not None:
-                raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
-        return [dict(row) if isinstance(row, dict) else row for row in flight.value]
+        return self._inventory_read(client, method, params)
 
     def _inventory_read(self, client, method, params, *, names=True):
         """One unshared host read: list pages exhausted, launch names attached (``names``: never on rows the

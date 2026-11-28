@@ -943,7 +943,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const rows=new Map(); let cursor=null, claudeError=null;
       try {
         do {
-          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}),undefined,{budget:45000});  // a patient inventory read under host load
+          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}));
           if (!Array.isArray(data.sessions)) throw new Error('Manager inventory missing');
           for (const row of data.sessions) if (registered(row)) rows.set(row.executionId,{...row,backend:'claude'});
           renderList(); notice(data.status === 'discovering' ? 'Discovering Managers…' : '',false,'list-status');
@@ -1376,7 +1376,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function findClaudeSession(v) {
     const rows=[]; let cursor=null, pages=0;
     do {
-      const data=await request('/api/claude/sessions'+(cursor ? '?'+new URLSearchParams({cursor}) : ''),undefined,{budget:45000});  // a patient inventory read under host load
+      const data=await request('/api/claude/sessions'+(cursor ? '?'+new URLSearchParams({cursor}) : ''));
       if (!Array.isArray(data.sessions)) throw new Error('session list missing');
       rows.push(...data.sessions); cursor=data.hasMore ? data.nextCursor : null;
     } while (cursor && ++pages < 40);

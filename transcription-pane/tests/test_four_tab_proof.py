@@ -22,8 +22,8 @@ fast with four tabs open? It runs
 It measures at the pane, per list (Programs week, Managers, the live set): requests, failures, median, 99th
 percentile and slowest, over every page, over the first pages (the ones that walk the host) and over whole list
 reads (first page through last, linked by cursor); and the pane's own share: a request's time less the time its
-thread spent blocked on the host socket and waiting for another request's shared walk (``_InventoryFlight``, while
-it exists) or for the held rows' lock while another request follows the host (``HeldRows``). The held rows fill once
+thread spent blocked on the host socket and waiting for the held rows' lock while another request follows the host
+(``HeldRows``; before it, waiting for another request's shared walk, ``_InventoryFlight``). The held rows fill once
 per pane process: with FOUR_TAB_WARM=1 (the default) one first Programs page fills them before the tabs open, timed
 and reported apart (``held_fill``), with the host calls of the run counted by kind.
 
@@ -38,7 +38,6 @@ points at a closed port), no live socket or port 9911 is opened, and dictation.j
 """
 import scratch_settings  # noqa: F401  (a scratch Library before any pane import)
 import base64
-import contextlib
 import hashlib
 import json
 import math
@@ -719,22 +718,6 @@ def test_four_tab_proof():
                 WAITS.socket += time.perf_counter() - started
             return TimedSocket(connection), gap
 
-        class TimedEvent(threading.Event):
-            def wait(self, timeout=None):
-                started = time.perf_counter()
-                try:
-                    return super().wait(timeout)
-                finally:
-                    WAITS.shared += time.perf_counter() - started
-
-        flight = contextlib.nullcontext()
-        if hasattr(live, '_InventoryFlight'):  # the shared walk, while it exists: its waiters' time is not the pane's own
-            class TimedFlight(live._InventoryFlight):
-                def __init__(self, client, started):
-                    super().__init__(client, started)
-                    self.done = TimedEvent()
-
-            flight = patch.object(live, '_InventoryFlight', TimedFlight)
         host_calls, real_call = {}, live.PaneHostClient.call
 
         def counted_call(client, method, **params):
@@ -745,7 +728,7 @@ def test_four_tab_proof():
             return real_call(client, method, **params)
         log = Log()
         names = ['desktop-1', 'desktop-2', 'desktop-3', 'phone']
-        with patch.object(live, 'connect_host_socket', timed_connect), flight, \
+        with patch.object(live, 'connect_host_socket', timed_connect), \
                 patch.object(live.PaneHostClient, 'call', counted_call):
             facade = live.ClaudeFacade(ClaudeReader([]), live.PaneHostClient(socket_path),
                                        command_client=live.PaneManagerClient(socket_path),
