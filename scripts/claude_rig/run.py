@@ -1509,14 +1509,14 @@ def report_b10(result):
             if isinstance(phase.get('case'), dict) else phase.get('case')
         lines.append(
             f"| {phase['name']} | {phase['seconds']} | {p(b1.get('hook_ms'))} | {p(b1.get('permission_ms'))} | "
-            f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms')} | "
+            f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms') or '<50'} | "
             f"{b6.get('steps_over_50ms')} | {b6.get('busy_fraction')} | {p(b3.get('session_ms'))} | "
             f"{p(b3.get('state_ms_callers'))} | {p(b4.get('live_cards_ms'))} | {p(b4.get('live_walk_ms_callers'))} | "
             f"{p(b5.get('list_page_ms_callers'))} | {callers.get('failed')} of {callers.get('calls')} "
             f"{json.dumps(callers.get('errors'))} | {reader.get('handed_off')} / {refused} / {reader.get('busy')} | "
             f"{cpu.get('core')} / {cpu.get('reader')} / {cpu.get('rig')} | "
             f"{(n.get('core_probe') or {}).get('p99_ms')} | {json.dumps(case)[:160]} |")
-    lines += ['', '## Quiet, the Reader on: each read alone, 500 stand-ins idle', '',
+    lines += ['', f"## Quiet, the Reader on: each read alone, {(result.get('live') or {}).get('count')} stand-ins idle", '',
               '| read | n | failed | p50 ms | p99 ms | max ms |', '|---|---|---|---|---|---|']
     for key, row in (result.get('quiet') or {}).items():
         lines.append(f"| {key} | {row['count']} | {row['failed']} | {row.get('p50')} | {row.get('p99')} | {row.get('max')} |")
