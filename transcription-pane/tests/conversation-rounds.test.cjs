@@ -1125,3 +1125,159 @@ test('P4.52 a revalidation after a repaint publishes its complete total from its
   } finally { b.close(); }
   if (failures.length) throw failures[0];
 });
+
+// P4.53 counts the actual desktop target and engine together, not a cheaper host stand-in.
+async function p453Fixture(text, {newer = false} = {}) {
+  const context = vm.createContext({TextEncoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout});
+  for (const name of ['conversation-reader.js', 'conversation.js', 'conversation-row.js',
+    'seen-latest.js', 'conversation-rounds.js']) {
+    vm.runInContext(staticSource(name), context, {filename: name});
+  }
+  const data = makeScaleFixture({source: 'host-stored', rows: 50, seed: 'P4.53-shipped-host-repeat'});
+  const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
+    sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
+  const page = (events, more = false) => ({schemaVersion: 1, ...binding, events,
+    eventUpdates: [], summaryUpdates: [], hasMore: more, rowsAhead: more,
+    nextCursor: more ? 'fixture_next' : null});
+  const residentReplies = [], outlineReplies = [], requests = [], itemReads = [];
+  let projections = 0, ledgerPasses = 0, hostCalls = 0, shippedHost;
+  const projection = context.opcConversationRow;
+  context.opcConversationRow = {...projection, projectEvent(...args) {
+    projections++;
+    return projection.projectEvent(...args);
+  }};
+  const reader = context.opcConversationReader.createConversationReader({includeEnvelope: true,
+    async fetch(url) {
+      const queue = url === '/fixture/resident' ? residentReplies : outlineReplies;
+      requests.push(url);
+      assert.ok(queue.length, 'The real JSON reader has a scripted reply for ' + url + '.');
+      return {status: 200, text: async () => JSON.stringify(queue.shift())};
+    }});
+  const model = context.opcConversation.createConversation({
+    reader: {read: request => reader.read({...request, url: '/fixture/resident'})}, schedule: async () => {},
+  });
+  const reads = {available: true, gone: () => false, watch() {}, isRead: () => false};
+  const doc = {hidden: false, defaultView: {frameElement: null, IntersectionObserver: class { observe() {} }}};
+  const viewport = {ownerDocument: doc, scrollTop: 0, scrollHeight: 1000, clientHeight: 200, clientWidth: 600,
+    getClientRects: () => [{}], getBoundingClientRect: () => ({top: 0, bottom: 200, height: 200})};
+  const badge = {dataset: {}, hidden: false, textContent: '', offsetWidth: 1,
+    getClientRects: () => [{}], setAttribute() {}};
+  const tracker = context.opcSeenLatest.create(viewport);
+  const state = {session: {...data.descriptor, key: data.sessionKey, realRole: 'manager'},
+    scope: {label: 'main', scopeRef: binding.scopeRef}, liveState: {}, readsRev: 0, cueRev: 0,
+    roundsShown: null, pillUnread: null, rows: new Map()};
+  for (const key of ['epoch', 'next', 'order']) {
+    Object.defineProperty(state, key, {get: () => model.snapshot()[key]});
+  }
+  Object.assign(context, {model, state, doc, views: state.rows, view: {frameElement: null},
+    snapshot: model.snapshot, isOpenCode: () => false,
+    managerConversation: row => row.realRole === 'manager', conversationKey: () => data.sessionKey,
+    viewBinding: () => binding, conversationReader: () => context.opcConversationReader,
+    async json(url) {
+      const fromSeq = Number(new URL(url, 'http://fixture.invalid').searchParams.get('fromSeq'));
+      return (await reader.read({url, binding, range: {fromSeq}})).envelope;
+    },
+    seen: () => ({rounds(...args) { ledgerPasses++; return tracker.rounds(...args); }}),
+    opcMarks: {kind: () => reads},
+    $: id => id === 'history-viewport' ? viewport : id === 'history-latest-badge' ? badge : null,
+    paintReads() {}, aimRounds() {}, paintRoundsPanel() {}, inventory() {},
+    roundsHost() { hostCalls++; },
+  });
+  const api = context.opcConversationRounds;
+  context.opcConversationRounds = {...api, createConversationRounds(options) {
+    shippedHost = options.host;
+    return api.createConversationRounds(options);
+  }};
+  const setupStart = text.indexOf('    const roundsOwner=globalThis.opcConversationRounds');
+  const setupEnd = text.indexOf('\n', text.indexOf('    state.outlines=roundsOwner?.outlines', setupStart));
+  assert.ok(setupStart >= 0 && setupEnd > setupStart, 'The shipped owner constructor and state accessor are present.');
+  const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
+  assert.ok(settled, 'The shipped outline gate is present.');
+  vm.runInContext([
+    ...['archived', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
+      'roundReads', 'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
+    settled, text.slice(setupStart, setupEnd),
+    'globalThis.p453 = {owner: roundsOwner, pass: historyRounds};',
+  ].join('\n'), context, {filename: 'sessions.js shipped counted adapters'});
+  const {owner, pass} = context.p453, resident = data.events.slice(20);
+  residentReplies.push(page(resident, newer));
+  await model.open({at: 20, binding, viewId: data.viewId});
+  assert.equal(model.snapshot().lastError, null, 'The real reader and C3 model accepted the resident tail.');
+  const membership = owner.items();
+  for (const [index, item] of membership.entries()) {
+    membership[index] = new Proxy(item, {get(target, property, receiver) {
+      itemReads.push({index, property: String(property)});
+      return Reflect.get(target, property, receiver);
+    }});
+  }
+  const asItems = events => events.map(event => api.toRoundItem({
+    ...projection.projectEvent(event, {backend: 'claude', history: false}), seq: event.seq}, {outline: true}));
+  return {owner, pass, state, data, page, outlineReplies, requests, itemReads, membership, host: shippedHost,
+    fullCount: context.opcSeenLatest.unread(asItems(data.events), {reads}),
+    residentCount: context.opcSeenLatest.unread(asItems(resident), {reads}),
+    expectedTarget: Math.min(...resident.map(event => event.seq).filter(Number.isSafeInteger)),
+    counts: () => ({projections, ledgerPasses, requests: requests.length, hostCalls}),
+    close() {
+      owner.dispose(); model.close();
+      context.opcSeenLatest.paintBadge(badge, null, 'Rounds');
+    }};
+}
+
+test("P4.53 an exact owner repeat through the shipped desktop host reads no membership item beyond the window's first seq", async t => {
+  const text = staticSource('sessions.js'), failures = [];
+  const check = (label, assertions) => {
+    try { assertions(); t.diagnostic(label + ' passed.'); }
+    catch (error) { failures.push(error); t.diagnostic(label + ' failed: ' + error.message); }
+  };
+  const f = await p453Fixture(text);
+  try {
+    // A wrong Infinity target can finish harmlessly, so arm (b), not a transport error, rejects that shortcut.
+    f.outlineReplies.push(f.page(f.data.events.slice(0, 20), true), f.page([]));
+    await f.owner.start({background: true});
+    const outline = f.owner.outline();
+    assert.equal(outline.state, 'completeThrough');
+    assert.ok(f.counts().hostCalls > 0, 'The shipped notification ran latestBadge through its final host call.');
+    f.pass(); // Warm the real owner and engine with these same counting proxies and the completed prefix.
+    const before = f.counts();
+    f.itemReads.length = 0;
+    const ledger = f.pass(); // Do not let latestBadge's separate key skip the owner pass being measured.
+    const observed = f.counts(), itemReads = f.itemReads.slice();
+    const forbidden = itemReads.filter(({index, property}) => index !== 0 || property !== 'seq');
+    t.diagnostic(JSON.stringify({arm: 'Arm (a)', itemReads, forbiddenReads: forbidden.length,
+      projections: observed.projections - before.projections, requests: observed.requests - before.requests,
+      ledgerPasses: observed.ledgerPasses - before.ledgerPasses}));
+    check('Arm (a)', () => {
+      assert.equal(forbidden.length, 0,
+        "An exact owner repeat through the shipped host may read only the window's first item's seq.");
+      assert.equal(observed.projections, before.projections, 'The exact repeat projects no row.');
+      assert.equal(observed.requests, before.requests, 'The exact repeat makes no request.');
+      assert.equal(observed.ledgerPasses, before.ledgerPasses + 1, 'The measured call actually reaches the shared engine.');
+      assert.equal(f.owner.items(), f.membership, 'The repeat keeps the same membership array.');
+    });
+    const target = f.host.outlineEnd();
+    t.diagnostic(JSON.stringify({arm: 'Arm (b)', target: Number.isFinite(target) ? target : String(target), expectedTarget: f.expectedTarget,
+      total: ledger.total, fullCount: f.fullCount, residentCount: f.residentCount,
+      outlineState: outline.state, outlineComplete: outline.complete}));
+    check('Arm (b)', () => {
+      assert.equal(target, f.expectedTarget, 'The shipped target is the lowest safe-integer seq in the window.');
+      assert.equal(outline.complete, false, 'The live outline reached the window, not a terminal page.');
+      assert.equal(outline.end, f.expectedTarget);
+      assert.ok(f.fullCount > f.residentCount, 'The full count includes replies outside the resident window.');
+      assert.equal(ledger.total, f.fullCount, 'The completed prefix joins the resident window in the shared ledger.');
+    });
+    f.state.session = {...f.state.session, storeRef: 'history'};
+    const historyTarget = f.host.outlineEnd();
+    const newer = await p453Fixture(text, {newer: true});
+    try {
+      const newerTarget = newer.host.outlineEnd();
+      t.diagnostic(JSON.stringify({arm: 'Arm (c)', historyTarget: String(historyTarget),
+        newerTarget: String(newerTarget), next: newer.state.next}));
+      check('Arm (c)', () => {
+        assert.equal(historyTarget, Infinity, 'History still reads through the end.');
+        assert.ok(newer.state.next, 'The real C3 model has a newer-page cursor.');
+        assert.equal(newerTarget, Infinity, 'A window with newer pages still reads through the end.');
+      });
+    } finally { newer.close(); }
+  } finally { f.close(); }
+  if (failures.length) throw failures[0];
+});
