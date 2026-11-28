@@ -94,6 +94,8 @@ def main(argv=None):
         return {'argv': [sys.executable, '-I', '-S', str(HERE / 'agent.py'), '--run-dir', str(run_dir)],
                 'env': dict(agent_env), 'safe': {'rig': True}}
 
+    # TODO(line B, [ap:BQKQDF] item 36): once line B's Reader fork-parent function is on host-architecture, call it
+    # here, before the Host is constructed, exactly as scripts/claude_host.py does (one line).
     started = time.monotonic()
     host = Host(root, socket_path, launch_builder=builder, auth_check=auth,
                 stdio_proof={'ok': True, 'reason': 'rig stand-in agents'})
