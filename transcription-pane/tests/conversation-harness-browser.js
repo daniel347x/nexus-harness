@@ -1607,18 +1607,49 @@
         report('P4.22 short pages beyond the old Programs walk ceiling retain every round',
           reads(r,id).filter(q=>q.rule?.startsWith('u26-short-ordinary-')&&q.status===200).length>25&&
           ordinaryReached(r,id)&&badgeText(view)===want);
-        r.plan({id:'u26-phone-partial',tab:id,host:'phone',lane:'read',source:sample.source,lean:true,
-          status:503,error:'fixture Chat outline interrupted'});
-        await a.dispatch({type:'open',source:sample.source});
-        await a.dispatch({type:'rounds'});
-        await until(()=>response(r,'u26-phone-partial')?.status===503,'legacy partial Chat outcome');
-        const chat=await until(()=>a.w.opcPillUnread?.(),'legacy Chat publishes its existing pill payload');
-        a.d.getElementById('m-view-programs').click();
-        view.api.inventory();
-        await frames(a);
+        const partialAt=r.requests.length,phoneLean=()=>r.requests.slice(partialAt).filter(q=>q.tab===id&&q.host==='phone'&&
+          q.source===sample.source&&q.lane==='read'&&q.query.lean==='1'&&
+          q.query.sessionRef===sample.descriptor.sessionRef&&q.query.scopeRef===sample.descriptor.scopeRef);
+        const leanFacts=()=>phoneLean().map(q=>({id:q.id,rule:q.rule,fromSeq:q.query.fromSeq,status:q.status,
+          delivered:q.deliveredAt!==undefined}));
+        let beforeRetry,afterRetry,reason,failedEnd;
+        try{
+          r.plan({id:'u26-phone-partial',tab:id,host:'phone',lane:'read',source:sample.source,lean:true,
+            status:503,error:'fixture Chat outline interrupted'});
+          await a.dispatch({type:'open',source:sample.source});
+          await until(()=>response(r,'u26-phone-partial')?.status===503,'P4.36 part 1 Chat outline failure');
+          const chat=await until(()=>a.w.opcPillUnread?.(),'P4.36 part 1 Chat publishes its unproved pill');
+          const fault=response(r,'u26-phone-partial'),failedRecord=a.snapshot().outline.find(o=>o.failed&&!o.reading);
+          failedEnd=failedRecord?.end;
+          a.d.getElementById('m-view-programs').click();
+          view.api.inventory();
+          await frames(a);
+          const firstReads=phoneLean(),firstOwner=moduleInstance(view.w)?.total();
+          beforeRetry={chat,programs:badgeText(view),owner:firstOwner,failedEnd,phoneReads:leanFacts(),marks:marksWrites(r).length};
+          beforeRetry.passed=chat.key===sample.sessionKey&&String(chat.total)!==want&&
+            firstReads.length===1&&firstReads[0]===fault&&fault.status===503&&Number.isSafeInteger(failedEnd)&&
+            beforeRetry.programs===want&&firstOwner?.complete===true&&firstOwner.unread===Number(want)&&beforeRetry.marks===0;
+
+          a.d.getElementById('m-view-chat').click();
+          await until(()=>a.api.state.view==='chat'&&!a.d.getElementById('m-chat-view').hidden,'P4.36 part 2 page Chat control');
+          await a.dispatch({type:'rounds'});
+          const retriedChat=await until(()=>{
+            const retry=phoneLean()[1],pill=a.w.opcPillUnread?.();
+            return retry?.query.fromSeq===String(failedEnd)&&retry.status===200&&retry.deliveredAt!==undefined&&
+              pill?.total===Number(want)&&pill;
+          },'P4.36 part 2 retry from the failed end completes the Chat pill');
+          a.d.getElementById('m-view-programs').click();
+          view.api.inventory();
+          await frames(a);
+          const finalOwner=moduleInstance(view.w)?.total();
+          afterRetry={chat:retriedChat,programs:badgeText(view),owner:finalOwner,phoneReads:leanFacts(),marks:marksWrites(r).length};
+          afterRetry.passed=retriedChat.key===sample.sessionKey&&String(retriedChat.total)===want&&afterRetry.programs===want&&
+            finalOwner?.complete===true&&finalOwner.unread===Number(want)&&afterRetry.marks===0;
+        }catch(error){reason=error.message;}
         report('P4.36 phone Programs does not replace a complete total with unproved Chat data',
-          chat?.key===sample.sessionKey&&String(chat.total)!==want&&badgeText(view)===want,
-          {chat,programs:badgeText(view),complete:want});
+          beforeRetry?.passed&&afterRetry?.passed,
+          {failedPart:!beforeRetry?.passed?'part 1 before the retry':!afterRetry?.passed?'part 2 after the retry':null,
+            beforeRetry,afterRetry,complete:want,failedEnd,phoneReads:leanFacts(),reason});
       }finally{if(pending(r,'u26-hold-fallback'))r.release('u26-hold-fallback');a.dispose();}
     });
 
