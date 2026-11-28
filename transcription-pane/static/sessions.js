@@ -5578,7 +5578,7 @@
       return {nodeOf:key=>views.get(key)?.node || null,tracker:seen,
         tasks:()=>{const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;return tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[];},
         epoch:()=>state.session && state.scope?state.epoch || null:null,
-        outlineEnd:()=>archived(state.session) || state.next?Infinity:Math.min(...(state.roundItems || []).map(item=>item.seq).filter(Number.isSafeInteger)),
+        outlineEnd:()=>archived(state.session) || state.next?Infinity:(roundsOwner?.bounds()?.lowest ?? Infinity),
         readPage:async({fromSeq,lean})=>{const s=state.session,data=await json(address({fromSeq})+(lean?'&lean=1':''));envelope(data,archived(s)?'history':isOpenCode(s)?'opencode':'claude');return data;},
         validPage:(data,epoch)=>!!state.session && data.sessionRef===state.session.sessionRef && data.scopeRef===state.scope?.scopeRef && data.fileEpoch===epoch && Array.isArray(data.events),
         keepReading:()=>!!state.roundsShown,
