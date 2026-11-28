@@ -142,6 +142,165 @@ function regionOnly(accesses, allowed, first, last) {
     'item reads outside the declared round region: ' + JSON.stringify(outside.slice(0, 16)));
 }
 
+// T23's live arms use the witness's real C3 reader and eviction patches, not a second paging model.
+function reentryPages(data, {backend, maxResidentRows = 10}) {
+  const {createConversation} = require(asset('conversation.js'));
+  const {createConversationReader} = require(asset('conversation-reader.js'));
+  const f = engine(), full = engine(), replies = [];
+  vm.runInNewContext(fs.readFileSync(modulePath, 'utf8'), f.context);
+  const binding = {backend, source: backend === 'opencode' ? 'opencode' : 'host',
+    sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
+  const reader = createConversationReader({includeEnvelope: true, fetch: async () => {
+    assert.ok(replies.length, 'the fixture supplies every requested page');
+    return {status: 200, text: async () => JSON.stringify(replies.shift())};
+  }});
+  const model = createConversation({reader, limits: {maxResidentRows}, schedule: async () => {}});
+  const mounted = new Map();
+  let lastCall, opened = false;
+  const owner = f.context.opcConversationRounds.createConversationRounds({model,
+    descriptor: () => ({key: [data.sessionKey, 'live', 'main'], projection: {backend, history: false},
+      archive: null, manager: false}),
+    host: {nodeOf: id => {
+      const row = model.snapshot().rowsById.get(id);
+      if (!row) return null;
+      if (!mounted.has(id)) mounted.set(id, {fixtureNode: 'row ' + row.seq});
+      return mounted.get(id);
+    }, tracker: () => ({rounds(key, items, options) {
+      lastCall = {key, items, options};
+      return f.tracker.rounds(key, items, options);
+    }})}});
+  function call() {
+    const actual = owner.rounds(), {seam, ...options} = lastCall.options;
+    const expected = full.tracker.rounds(lastCall.key, lastCall.items, options);
+    const facts = plain(actual);
+    assert.deepEqual(facts, plain(expected), 'the seam ledger equals a full regroup with the same history');
+    return facts;
+  }
+  return {model, owner, call,
+    async read(from, to, mode = 'forward', events = data.events) {
+      replies.push({schemaVersion: 1, ...binding, events: events.slice(from, to),
+        eventUpdates: [], summaryUpdates: [], hasMore: to < data.events.length,
+        rowsAhead: to < data.events.length, nextCursor: to < data.events.length ? 'fixture_next' : null});
+      if (!opened) {
+        opened = true;
+        await model.open({at: from, binding, viewId: data.viewId});
+      } else await model.readPage({fromSeq: from}, mode);
+      assert.equal(model.snapshot().lastError, null, 'the scripted page is accepted by the real C3 model');
+      return call();
+    },
+    dispose() { owner.dispose(); model.close(); }};
+}
+
+function reentryRandom(seed) {
+  return n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+}
+
+// The two RECON fuzzers' mutations; each sequence owns its current rows and its fixed random stream.
+function mutateReentry(data, current, seq, kind, random, history = false) {
+  const row = current[seq];
+  if (kind === 5 && row.kind === 'assistant' && row.star) {
+    for (let at = seq - 1; at >= Math.max(0, seq - 6); at--) {
+      if (current[at].kind === 'assistant' && current[at].star) {
+        current[seq] = {...row, star: {...row.star, key: current[at].star.key}}; return;
+      }
+    }
+    return;
+  }
+  if (kind === (history ? 4 : 6) && row.kind === 'system')
+    current[seq] = {...row, kind: 'task', isMeta: false, runId: 't' + random(2), text: 'description: Task ' + seq};
+  else if (kind === 0 && (row.kind === 'assistant' || row.kind === 'user') && row.text)
+    current[seq] = {...row, isMeta: true, semanticKind: 'meta', prose: {availability: 'stored', hasProse: false}};
+  else if (kind === 1 && row.star)
+    current[seq] = {...row, star: {...row.star, key: row.star.key + '~' + random(3)}};
+  else if (kind === 2 && row.kind === 'assistant') current[seq] = {...row, partial: !row.partial};
+  else if (kind === 3 && row.kind === 'result')
+    current[seq] = {...row, receipt: {...row.receipt, origin: {kind: 'task-notification', runId: 't' + random(2)}}};
+  else if (history || kind === 4) current[seq] = {...data.events[seq]};
+}
+
+async function seededLiveReentry(data, backend) {
+  // Fixed seeds and 24 operations each keep this a seconds-scale differential, not a timing assertion.
+  for (const seed of [1, 7]) {
+    const random = reentryRandom(seed * 7919 + 13), size = 40 + random(160), limit = 6 + random(55);
+    const local = {...data, events: data.events.slice(0, size)}, current = local.events.map(row => ({...row}));
+    const f = reentryPages(local, {backend, maxResidentRows: limit});
+    try {
+      const start = random(size), count = 1 + random(12);
+      await f.read(start, Math.min(size, start + count), 'forward', current);
+      for (let step = 0; step < 24; step++) {
+        const {order, rowsById} = f.model.snapshot(), lo = rowsById.get(order[0]).seq, hi = rowsById.get(order.at(-1)).seq;
+        const op = random(4), count = 1 + random(12);
+        let from, to, mode = 'forward';
+        if (op === 0 && lo > 0) { from = Math.max(0, lo - count); to = lo; mode = 'older'; }
+        else if (op === 1 && hi < size - 1) { from = hi + 1; to = Math.min(size, from + count); }
+        else { from = lo + random(hi - lo + 1); to = Math.min(size, from + count); }
+        for (let seq = from; seq < to; seq++) if (!random(3)) mutateReentry(local, current, seq, random(8), random);
+        await f.read(from, to, mode, current);
+        if (!random(4)) f.call();
+      }
+    } finally { f.dispose(); }
+  }
+  // Sequence zero in the live fuzzer is Leg 6's exact three-page witness.
+  const f = reentryPages(data, {backend});
+  try {
+    await f.read(100, 110);
+    await f.read(90, 100, 'older');
+    const changed = data.events.map(row => row.seq === 105 ? {...row, isMeta: true,
+      semanticKind: 'meta', prose: {availability: 'stored', hasProse: false}} : row);
+    await f.read(100, 110, 'forward', changed);
+  } finally { f.dispose(); }
+}
+
+async function seededHistoryReentry(data, backend) {
+  // Seed 14 is the first History divergence: 40 rows, initial 21–26, outline end 26.
+  for (const [seed, steps] of [[14, 60], [1, 24]]) {
+    const random = reentryRandom(seed * 104729 + 7), size = 40 + random(160);
+    const local = {...data, events: data.events.slice(0, size)}, current = local.events.map(row => ({...row}));
+    let lo = random(size - 6), hi = Math.min(size - 1, lo + 5 + random(30));
+    const end = lo + random(hi - lo + 1);
+    let resident = current.slice(lo, hi + 1);
+    const f = scenario(local, resident, {backend, history: true});
+    f.host.outlineEnd = () => end;
+    f.host.readPage = async ({fromSeq}) => ({fileEpoch: local.epoch,
+      sessionRef: local.descriptor.sessionRef, scopeRef: local.descriptor.scopeRef,
+      events: local.events.slice(fromSeq, end), rowsAhead: true});
+    const call = () => {
+      for (const row of current) if (row.star) f.values.set(row.star.key, (row.star.key.length + row.time) % 3 !== 0);
+      return f.call();
+    };
+    try {
+      await f.outline();
+      if (seed === 14) assert.deepEqual([size, lo, hi, f.owner.outlineView().end], [40, 21, 26, 26]);
+      call();
+      for (let step = 0; step < steps; step++) {
+        const old = resident, op = random(5);
+        let patch;
+        if (op === 0 && hi < size - 1) {
+          const count = 1 + random(Math.min(8, size - 1 - hi)), page = current.slice(hi + 1, hi + count + 1);
+          resident = [...old, ...page]; hi += count; patch = {append: page, tail: page.map(f.model.idOf)};
+        } else if (op === 1 && lo > 0) {
+          const count = 1 + random(Math.min(8, lo)), page = current.slice(lo - count, lo);
+          resident = [...page, ...old]; lo -= count; patch = {prepend: page, head: page.map(f.model.idOf)};
+        } else if (op === 2 && old.length > 4) {
+          const count = 1 + random(Math.min(5, old.length - 3));
+          resident = old.slice(count); lo += count;
+          patch = {remove: old.slice(0, count).map(row => ({rowId: f.model.idOf(row), side: 'head', reason: 'window'}))};
+        } else if (op === 3 && old.length > 4) {
+          const count = 1 + random(Math.min(5, old.length - 3));
+          resident = old.slice(0, -count); hi -= count;
+          patch = {remove: old.slice(-count).map(row => ({rowId: f.model.idOf(row), side: 'tail', reason: 'window'}))};
+        } else {
+          const at = random(old.length), seq = lo + at;
+          mutateReentry(local, current, seq, random(7), random, true);
+          resident = old.slice(); resident[at] = current[seq]; patch = {upsert: [current[seq]]};
+        }
+        f.model.commit(resident, patch);
+        call();
+      }
+    } finally { f.owner.dispose(); }
+  }
+}
+
 test("P4.44 an appended page regroups only from the seam's nearest round boundary", dependent, async t => {
   for (const base of [1290, 5700]) await t.test('retained prefix ' + base, () => {
     const data = makeScaleFixture({source: 'host-stored', rows: base + 20, seed: 'u26-seam-append'});
@@ -368,6 +527,63 @@ test('P4.47 seam regrouping equals a full regroup at 1,290 and 5,700 rows', depe
       f.setKey([data.sessionKey, history ? 'history' : 'live', 'another scope']);
       f.call();
       f.owner.dispose();
+
+      // Each arm is reported separately so a red equality cannot hide the other re-entry populations.
+      const arm = (name, run) => t.test(name, async t => {
+        try { await run(); } catch (error) {
+          if (error.operator === 'deepStrictEqual' && error.actual?.rounds && error.expected?.rounds) {
+            const actual = new Map(error.actual.rounds.map(entry => [entry.id, entry]));
+            const expected = new Map(error.expected.rounds.map(entry => [entry.id, entry]));
+            t.diagnostic('Retained re-entry difference: ' + JSON.stringify({
+              extra: [...actual.values()].filter(entry => !expected.has(entry.id)).map(entry => ({id: entry.id, seq: entry.info.seq})),
+              missing: [...expected.keys()].filter(id => !actual.has(id))}));
+          }
+          throw error;
+        }
+      });
+      for (const change of ['metadata', 'item key']) await arm('live retained re-entry with changed ' + change, async () => {
+        // History's join on every call cannot witness this live population, so all eight children use a live scenario.
+        const live = reentryPages(data, {backend}), id = data.events[105].star.key;
+        try {
+          assert.ok((await live.read(100, 110)).rounds.some(entry => entry.id === id));
+          const retained = (await live.read(90, 100, 'older')).rounds.find(entry => entry.id === id);
+          assert.equal(retained.node, null);
+          assert.deepEqual(retained.nodes, []);
+          assert.deepEqual(Array.from(live.model.snapshot().rowsById.values(), row => row.seq), [90, 91, 92, 93, 94, 95, 96, 97, 98, 99]);
+          const changed = data.events.map(row => row.seq !== 105 ? row : change === 'metadata'
+            ? {...row, isMeta: true, semanticKind: 'meta', prose: {availability: 'stored', hasProse: false}}
+            : {...row, star: {...row.star, key: row.star.key + '~reentered'}});
+          const after = await live.read(100, 110, 'forward', changed);
+          assert.ok(!after.rounds.some(entry => entry.id === id), 'the re-entering position no longer produces the retained entry');
+        } finally { live.dispose(); }
+      });
+      if (history) await arm('History retained tail beyond the outline re-enters changed', async () => {
+        // Seed 14's shape, reduced to its retained population: R 40 and an outline ending at 26.
+        const initial = data.events.slice(21, 40), h = scenario(data, initial, {backend, history});
+        h.host.outlineEnd = () => 26;
+        h.host.readPage = async ({fromSeq}) => ({fileEpoch: data.epoch,
+          sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef,
+          events: data.events.slice(fromSeq, 26), rowsAhead: true});
+        try {
+          await h.outline();
+          const outline = h.owner.outlineView(), id = data.events[35].star.key;
+          assert.equal(outline.end, 26);
+          assert.ok(h.call().facts.rounds.some(entry => entry.id === id));
+          h.model.commit(initial.slice(0, -5), {remove: initial.slice(-5).map(row =>
+            ({rowId: h.model.idOf(row), side: 'tail', reason: 'window'}))});
+          const retained = h.call().facts.rounds.find(entry => entry.id === id);
+          assert.equal(retained.node, null);
+          assert.deepEqual(retained.nodes, []);
+          const page = data.events.slice(35, 40).map(row => row.seq === 35 ? {...row, isMeta: true,
+            semanticKind: 'meta', prose: {availability: 'stored', hasProse: false}} : row);
+          h.model.commit([...initial.slice(0, -5), ...page], {append: page, tail: page.map(h.model.idOf)});
+          const after = h.call().facts;
+          assert.equal(h.owner.outlineView(), outline, 'the History outline is unchanged and cannot refill the retained tail');
+          assert.ok(!after.rounds.some(entry => entry.id === id));
+        } finally { h.owner.dispose(); }
+      });
+      await arm('seeded ' + (history ? 'History' : 'live') + ' seam versus full differential', () =>
+        history ? seededHistoryReentry(data, backend) : seededLiveReentry(data, backend));
     });
   }
 });
