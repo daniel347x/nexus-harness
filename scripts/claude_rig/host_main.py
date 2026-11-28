@@ -306,6 +306,193 @@ class GcPauses:
                 'long_ms': self.LONG_MS, 'thresholds': list(gc.get_threshold()), 'frozen': gc.get_freeze_count()}
 
 
+# @beacon[
+#   id=opc@rig.ReaderProfile,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The rig's profile of line B's Reader (clarification 122), inside the Reader child only (reader._reader_main wrapped before the fork parent is forked): every request by call kind with its queue wait, wall and thread CPU, the wall inside SQLite calls (statements and every row fetched), JSON decoding and the reply's encoding, and the rows read; cumulative, written to a file once a second with the worker threads' native ids, so the rig cuts it per phase. No host code is edited.,
+# ]
+class ReaderProfile:
+    """Line B's Reader profiled from inside its own process (``--profile-reader PATH``; clarification 122). Before the
+    fork parent is forked, ``arm`` wraps ``reader._reader_main``, the Reader child's entry, so only the Reader is
+    instrumented; there, before its loop starts, it wraps the worker's request (``_Job.run``), the read connections
+    (``_connect``: a cursor that times every statement and every row fetched), ``json.loads`` and the reply's encoding
+    (``reply_bytes``). Per call kind it sums, over every request: the time queued since the hand-off, wall and the
+    thread's own CPU, the wall inside SQLite calls (the statement's work plus the wait to take the interpreter lock
+    back after it), JSON decoding, the reply's encoding, and rows. Wall minus CPU is time the thread waited: for the
+    interpreter lock, or for I/O. Every second the sums go to PATH (written whole, then renamed) with the
+    interpreter's switch interval and each thread's name and native id, so the rig reads the per-thread CPU from
+    ``/proc`` by name. The overhead is two clock reads per statement and per row, and the profile's own lock."""
+
+    def __init__(self, path):
+        import threading
+        self.path, self.lock, self.local = str(path), threading.Lock(), threading.local()
+        self.kinds, self.started = {}, time.time()
+
+    def arm(self, reader):
+        original = reader._reader_main
+
+        def profiled(fd, config):
+            self.install(reader)
+            return original(fd, config)
+        reader._reader_main = profiled
+
+    def install(self, reader):
+        import sqlite3
+        import threading
+        from urllib.parse import quote  # here, before the Reader refuses every import from disk
+        clock, cpu, profile = time.perf_counter, time.thread_time, self
+        raw_loads = json.loads
+        self.raw_loads = raw_loads
+
+        def acc():
+            found = getattr(profile.local, 'acc', None)
+            return found if found is not None else profile._fresh()
+
+        class TimedCursor(sqlite3.Cursor):
+            def execute(self, *args, **kwargs):
+                began = clock()
+                try:
+                    return super().execute(*args, **kwargs)
+                finally:
+                    acc()['sqlite'] += clock() - began
+
+            def fetchone(self):
+                began = clock()
+                row = super().fetchone()
+                spot = acc()
+                spot['sqlite'] += clock() - began
+                spot['rows'] += row is not None
+                return row
+
+            def fetchmany(self, *args, **kwargs):
+                began = clock()
+                rows = super().fetchmany(*args, **kwargs)
+                spot = acc()
+                spot['sqlite'] += clock() - began
+                spot['rows'] += len(rows)
+                return rows
+
+            def fetchall(self):
+                began = clock()
+                rows = super().fetchall()
+                spot = acc()
+                spot['sqlite'] += clock() - began
+                spot['rows'] += len(rows)
+                return rows
+
+            def __next__(self):
+                began = clock()
+                try:
+                    row = super().__next__()
+                finally:
+                    acc()['sqlite'] += clock() - began
+                acc()['rows'] += 1
+                return row
+
+        class TimedConnection(sqlite3.Connection):
+            def cursor(self, factory=TimedCursor):
+                return super().cursor(factory)
+
+            def execute(self, *args, **kwargs):  # Connection.execute's C body makes a plain cursor: ours times it
+                return self.cursor().execute(*args, **kwargs)
+
+        def connect(root, path=None):  # reader._connect's own body, on the timed connection class
+            path = quote(str(path or Path(root) / 'host.sqlite3'))
+            db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, autocommit=True, timeout=reader.READ_BUSY_TIMEOUT,
+                                 check_same_thread=False, factory=TimedConnection)
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=1')
+            return db
+        reader._connect = connect
+
+        def loads(*args, **kwargs):
+            began = clock()
+            try:
+                return raw_loads(*args, **kwargs)
+            finally:
+                spot = getattr(profile.local, 'acc', None)
+                if spot is not None:
+                    spot['decode'] += clock() - began
+        json.loads = loads
+
+        encode = reader.reply_bytes
+
+        def reply_bytes(response):
+            began, began_cpu = clock(), cpu()
+            try:
+                return encode(response)
+            finally:
+                spot = getattr(profile.local, 'acc', None)
+                if spot is not None:
+                    spot['encode'] += clock() - began
+                    spot['encode_cpu'] += cpu() - began_cpu
+        reader.reply_bytes = reply_bytes
+
+        run = reader._Job.run
+
+        def job_run(job, reads):
+            kind = profile.kind_of(job.conn)
+            queued = max(0.0, time.monotonic() - job.conn.arrived)
+            spot = profile.local.acc = profile._fresh()
+            began, began_cpu = clock(), cpu()
+            try:
+                return run(job, reads)
+            finally:
+                spot['wall'], spot['cpu'] = clock() - began, cpu() - began_cpu
+                spot['queued'] = queued
+                profile.local.acc = None
+                profile.add(kind, spot)
+        reader._Job.run = job_run
+        threading.Thread(target=self.writer, name='rig-profile', daemon=True).start()
+
+    @staticmethod
+    def _fresh():
+        return {'sqlite': 0.0, 'rows': 0, 'decode': 0.0, 'encode': 0.0, 'encode_cpu': 0.0}
+
+    def kind_of(self, conn):
+        """The call kind: the verb, a v1 ``list`` by its selection, an ``inventory`` by its key."""
+        method = conn.method or '?'
+        if method not in ('list', 'inventory'):
+            return method
+        try:
+            params = (self.raw_loads(conn.text).get('packet') or {}).get('params') or {}
+        except (ValueError, AttributeError):
+            return method
+        if method == 'inventory':
+            return f"inventory:{params.get('by')}"
+        for key in ('live', 'role', 'programs', 'execution_ids', 'socket', 'window_days', 'all'):
+            if params.get(key) not in (None, False):
+                return f'list:{key}'
+        return 'list:default'
+
+    def add(self, kind, spot):
+        with self.lock:
+            sums = self.kinds.setdefault(kind, {'n': 0, 'wall': 0.0, 'cpu': 0.0, 'queued': 0.0, 'sqlite': 0.0,
+                                                'decode': 0.0, 'encode': 0.0, 'encode_cpu': 0.0, 'rows': 0,
+                                                'wall_max': 0.0})
+            sums['n'] += 1
+            for key in ('wall', 'cpu', 'queued', 'sqlite', 'decode', 'encode', 'encode_cpu', 'rows'):
+                sums[key] += spot[key]
+            sums['wall_max'] = max(sums['wall_max'], spot['wall'])
+
+    def writer(self):
+        import sys
+        import threading
+        while True:
+            time.sleep(1.0)
+            with self.lock:
+                kinds = {kind: dict(sums) for kind, sums in self.kinds.items()}
+            body = {'pid': os.getpid(), 'at': time.time(), 'switch_interval': sys.getswitchinterval(), 'kinds': kinds,
+                    'threads': {thread.name: thread.native_id for thread in threading.enumerate()}}
+            try:
+                with open(self.path + '.tmp', 'w') as out:
+                    json.dump(body, out)
+                os.replace(self.path + '.tmp', self.path)
+            except OSError:
+                pass
+
+
 class SplitPart:
     """K0's serve part: time only the serving loop."""
 
@@ -337,6 +524,8 @@ def main(argv=None):
     parser.add_argument('--boot-id', default=None,
                         help="powercut's restart: the boot id R2's Syncer sees, so the imitated machine crash reads "
                              "as a new boot (R2.6); a tree without the Syncer ignores it")
+    parser.add_argument('--profile-reader', default=None,
+                        help="the Reader's own profile, written to this file once a second (ReaderProfile)")
     parser.add_argument('--frame-rate', default='15')
     parser.add_argument('--hook-every', default='5')
     parser.add_argument('--permission-every', default='10')
@@ -394,6 +583,8 @@ def main(argv=None):
     # scripts/claude_host.py serve does, and with it R1's Projector, a second child of the same fork parent
     # (R1.4, R1.10); a tree without it (K0, today's host) runs with neither.
     if getattr(reader, 'fork_parent', None) is not None:
+        if args.profile_reader:  # before the fork parent: only the Reader child it forks runs the profile
+            ReaderProfile(args.profile_reader).arm(reader)
         try:
             print(json.dumps({'rig_host': 'fork_parent', 'mode': args.reader,
                               'pid': reader.fork_parent(host_lock_fd=None, mode=args.reader)}), flush=True)

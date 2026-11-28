@@ -14,7 +14,10 @@ ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scra
 sets ``CLAUDE_HOST_SYNC`` for the rig's host). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
 time (the commit/sync split in ``split``). ``CLAUDE_RIG=b10`` is B10 on the full rig with the Reader on (about twenty
 minutes); its phases take ``CLAUDE_RIG_HOLD`` (30), ``CLAUDE_RIG_FREEZE`` (60), ``CLAUDE_RIG_FLOOD`` (600),
-``CLAUDE_RIG_SLOW`` (16) and ``CLAUDE_RIG_ABANDONED`` (64).
+``CLAUDE_RIG_SLOW`` (16) and ``CLAUDE_RIG_ABANDONED`` (64). ``CLAUDE_RIG=reader`` profiles the Reader on the same rig
+(clarification 122: the whole load for ``CLAUDE_RIG_SECONDS``, 240, then the callers alone for twice the hold, then the
+same calls at 1, 8 and 50 callers and the App's live poll from 8 tabs against one, ``CLAUDE_RIG_SWEEP_SECONDS`` 30
+each; about fifteen minutes).
 """
 import os
 import sys
@@ -23,7 +26,7 @@ from pathlib import Path
 import pytest
 
 MODE = os.environ.get('CLAUDE_RIG')
-pytestmark = pytest.mark.skipif(MODE not in ('w1', 'full', 'crash', 'powercut', 'b10'),
+pytestmark = pytest.mark.skipif(MODE not in ('w1', 'full', 'crash', 'powercut', 'b10', 'reader'),
                                 reason='the rig runs only when CLAUDE_RIG names a mode')
 
 
@@ -31,7 +34,7 @@ def options():
     out = os.environ.get('CLAUDE_RIG_OUT') or str(Path(os.environ.get('TMPDIR', '/tmp')) / 'rig-out')
     argv = ['--out', out, '--streaming', os.environ.get('CLAUDE_RIG_STREAMING', '150'),
             '--idle', os.environ.get('CLAUDE_RIG_IDLE', '10'),
-            '--seconds', os.environ.get('CLAUDE_RIG_SECONDS', {'w1': '600', 'full': '300'}.get(MODE, '60'))]
+            '--seconds', os.environ.get('CLAUDE_RIG_SECONDS', {'w1': '600', 'full': '300', 'reader': '240'}.get(MODE, '60'))]
     for env, flag in (('CLAUDE_RIG_HOST_REF', '--host-ref'), ('CLAUDE_RIG_HOST_SCRIPTS', '--host-scripts'),
                       ('CLAUDE_RIG_READER', '--reader'), ('CLAUDE_RIG_RECORDS', '--records'),
                       ('CLAUDE_RIG_SMALL', '--small'), ('CLAUDE_RIG_LIVE', '--live'),
@@ -39,7 +42,8 @@ def options():
                       ('CLAUDE_RIG_SYNC', '--sync'), ('CLAUDE_RIG_KILL_AFTER', '--kill-after'),
                       ('CLAUDE_RIG_SENDERS', '--senders'),
                       ('CLAUDE_RIG_HOLD', '--hold'), ('CLAUDE_RIG_FREEZE', '--freeze'), ('CLAUDE_RIG_FLOOD', '--flood'),
-                      ('CLAUDE_RIG_SLOW', '--slow'), ('CLAUDE_RIG_ABANDONED', '--abandoned')):
+                      ('CLAUDE_RIG_SLOW', '--slow'), ('CLAUDE_RIG_ABANDONED', '--abandoned'),
+                      ('CLAUDE_RIG_SWEEP_SECONDS', '--sweep-seconds')):
         if os.environ.get(env):
             argv += [flag, os.environ[env]]
     if os.environ.get('CLAUDE_RIG_SPLIT'):

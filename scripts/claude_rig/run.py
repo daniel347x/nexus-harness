@@ -159,6 +159,7 @@ class Rig:
         for path in (self.reports, self.cwd):
             path.mkdir(parents=True)
         self.socket = self.scratch / 'h.sock'
+        self.profile_path = self.scratch / 'reader-profile.json'  # reader mode: the Reader's own profile
         self.client = Client(self.socket)
         self.host = None
         self.log = open(self.scratch / 'host.log', 'ab')
@@ -189,6 +190,7 @@ class Rig:
                 *(['--split'] if getattr(self.args, 'split', False) else []),
                 *(['--sync', self.args.sync] if getattr(self.args, 'sync', None) else []),
                 *(['--freeze-file', str(self.scratch / 'freeze.json')] if self.args.mode == 'powercut' else []),
+                *(['--profile-reader', str(self.profile_path)] if self.args.mode == 'reader' else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every), *extra]
         started = time.monotonic()
@@ -1794,9 +1796,329 @@ def report_b10(result):
     return '\n'.join(lines) + '\n'
 
 
+SWEEP = (1, 8, 50)           # clarification 122: the same calls at 1, 8 and 50 callers
+
+
+def reader_threads(pid, names=None):
+    """``thread_stats`` of one process plus each thread's user and system CPU (``/proc/PID/task/TID/stat``, ms),
+    each named by the Reader profile's thread names where it gave one (else its OS ``comm``)."""
+    out, tick = thread_stats(pid), os.sysconf('SC_CLK_TCK')
+    by_tid = {str(tid): name for name, tid in (names or {}).items() if tid}
+    for tid, row in out.items():
+        try:
+            fields = Path(f'/proc/{pid}/task/{tid}/stat').read_text().rsplit(')', 1)[1].split()
+            row['user_ms'], row['sys_ms'] = int(fields[11]) * 1000 / tick, int(fields[12]) * 1000 / tick
+        except (OSError, ValueError, IndexError):
+            pass
+        row['name'] = by_tid.get(tid) or row.get('comm')
+    return out
+
+
+def thread_classes(before, after, seconds):
+    """What makes up the process's CPU over a span, per class of thread (the query workers, the bulk worker, the
+    loop, the profile's writer, any other): threads, cores on a CPU (schedstat), user and system cores, cores
+    runnable but waiting for a CPU, and context switches a second (voluntary: it blocked, on a lock or the
+    interpreter lock among others; involuntary: preempted)."""
+    classes = {}
+    for tid, end in after.items():
+        start = before.get(tid) or {}
+        name = end.get('name') or ''
+        group = ('query workers' if name.startswith('query-') else 'bulk worker' if name.startswith('bulk-')
+                 else 'loop' if name == 'MainThread' else 'profile writer' if name == 'rig-profile' else 'other')
+        row = classes.setdefault(group, {'threads': 0, 'on_cpu': 0.0, 'user': 0.0, 'sys': 0.0, 'runqueue': 0.0,
+                                         'voluntary': 0, 'involuntary': 0})
+        row['threads'] += 1
+        row['on_cpu'] += (end.get('on_cpu_ns', 0) - start.get('on_cpu_ns', 0)) / 1e9
+        row['user'] += (end.get('user_ms', 0) - start.get('user_ms', 0)) / 1000
+        row['sys'] += (end.get('sys_ms', 0) - start.get('sys_ms', 0)) / 1000
+        row['runqueue'] += (end.get('runqueue_ns', 0) - start.get('runqueue_ns', 0)) / 1e9
+        row['voluntary'] += end.get('voluntary', 0) - start.get('voluntary', 0)
+        row['involuntary'] += end.get('involuntary', 0) - start.get('involuntary', 0)
+    span = max(1e-9, seconds)
+    return {group: {'threads': row['threads'], 'cores': round(row['on_cpu'] / span, 3),
+                    'user_cores': round(row['user'] / span, 3), 'sys_cores': round(row['sys'] / span, 3),
+                    'runqueue_cores': round(row['runqueue'] / span, 3),
+                    'voluntary_per_s': round(row['voluntary'] / span), 'involuntary_per_s': round(row['involuntary'] / span)}
+            for group, row in sorted(classes.items())}
+
+
+def profile_read(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def profile_delta(before, after):
+    """The Reader profile's sums over a span, per call kind: requests, and per request the mean milliseconds of wall,
+    the thread's CPU, time queued since the hand-off, wall inside SQLite calls, JSON decoding, the reply's encoding,
+    the waits (wall less CPU: the interpreter lock, or I/O) and rows read; a Reader that restarted counts from zero."""
+    if before.get('pid') != after.get('pid'):
+        before = {}
+    out, keys = {}, ('wall', 'cpu', 'queued', 'sqlite', 'decode', 'encode', 'encode_cpu', 'rows')
+    total = dict.fromkeys(keys, 0.0)
+    total['n'] = 0
+    for kind, end in sorted((after.get('kinds') or {}).items()):
+        start = (before.get('kinds') or {}).get(kind) or {}
+        n = end.get('n', 0) - start.get('n', 0)
+        if n <= 0:
+            continue
+        d = {key: end.get(key, 0) - start.get(key, 0) for key in keys}
+        total['n'] += n
+        for key in keys:
+            total[key] += d[key]
+        out[kind] = {'n': n, **{f'{key}_ms': round(d[key] * 1000 / n, 3) for key in keys[:6]},
+                     'wait_ms': round((d['wall'] - d['cpu']) * 1000 / n, 3), 'rows': round(d['rows'] / n, 1),
+                     'cpu_s': round(d['cpu'], 3), 'wall_s': round(d['wall'], 3)}
+    n = total['n'] or 1
+    out['all'] = {'n': total['n'], **{f'{key}_ms': round(total[key] * 1000 / n, 3) for key in keys[:6]},
+                  'wait_ms': round((total['wall'] - total['cpu']) * 1000 / n, 3), 'rows': round(total['rows'] / n, 1),
+                  'cpu_s': round(total['cpu'], 3), 'wall_s': round(total['wall'], 3)}
+    return out
+
+
+def profile_phase(rig, kit, name, work):
+    """One span of the Reader's profile: ``work()`` with the Reader's health, its process CPU, its threads
+    (``reader_threads``) and its own profile (``profile_delta``) at both ends, and the write-ahead log."""
+    before = rig.call('health').get('reader') or {}
+    pid = before.get('pid')
+    rig.remember_reader({'reader': before})
+    prof0 = profile_read(rig.profile_path)
+    threads0, cpu0, wal0 = reader_threads(pid, prof0.get('threads')), (proc(pid) or {}).get('cpu_s'), kit.wal_state(
+        rig.root)
+    started = time.time()
+    try:
+        case = work()
+    except Exception as error:  # recorded; the run goes on
+        case = {'error': f'{type(error).__name__}: {str(error)[:300]}'}
+    ended = time.time()
+    time.sleep(1.2)  # the profile is written once a second: this span's last requests are in the next write
+    after = rig.call('health').get('reader') or {}
+    prof1 = profile_read(rig.profile_path)
+    threads1, cpu1, wal1 = reader_threads(pid, prof1.get('threads')), (proc(pid) or {}).get('cpu_s'), kit.wal_state(
+        rig.root)
+    span = max(1e-9, ended - started)
+    same = pid is not None and pid == after.get('pid')
+    answered = (after.get('answered') or 0) - (before.get('answered') or 0) if same else None
+    cpu = cpu1 - cpu0 if same and cpu0 is not None and cpu1 is not None else None
+    return {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case, 'reader_pid': pid,
+            'restarted': not same, 'answered': answered,
+            'answers_per_s': round(answered / span, 1) if answered is not None else None,
+            'reader_cores': round(cpu / span, 3) if cpu is not None else None,
+            'cpu_ms_per_answer': round(cpu * 1000 / answered, 2) if cpu is not None and answered else None,
+            'handed_off': (after.get('handed_off') or 0) - (before.get('handed_off') or 0),
+            'queued_at_end': after.get('queued'), 'thread_count': len(threads1),
+            'switch_interval': prof1.get('switch_interval'), 'threads': thread_classes(threads0, threads1, span),
+            'kinds': profile_delta(prof0, prof1), 'profile_span_s': round((prof1.get('at') or 0) - (prof0.get('at') or 0), 1),
+            'wal_before': wal0, 'wal_after': wal1}
+
+
+SWEEP_CYCLE = ('state', 'session', 'seat_facts', 'quota', 'live cards', 'v1 live page', 'question page', 'changes page')
+
+
+def sweep(rig, ctx, callers, seconds, version):
+    """``callers`` closed-loop callers, each repeating one cycle of the mix's reads with no pause for ``seconds``
+    (``SWEEP_CYCLE``: B3's ``state``, ``session``, ``seat_facts`` and ``quota``; B4's live set as cards; B5's first v1
+    page of the live set, a question page (the Managers by role), a page of 100 ``changes``): the same calls whatever
+    the count, each its own connection, spread per call at the caller."""
+    stop_at, calls, lock = time.monotonic() + seconds, [], threading.Lock()
+
+    def one(index):
+        client, rng = Client(rig.socket), random.Random(index)
+        while time.monotonic() < stop_at:
+            eid = ctx['sessions'][rng.randrange(len(ctx['sessions']))][0]
+            sock = ctx['sockets'][rng.randrange(len(ctx['sockets']))]
+            cycle = (('state', 'state', {'execution_id': eid}), ('session', 'session', {'id': eid, 'fields': 'card'}),
+                     ('seat_facts', 'seat_facts', {'socket': sock}), ('quota', 'quota', {}),
+                     ('live cards', 'live', {'fields': 'card', 'limit': 500}),
+                     ('v1 live page', 'list', {'live': True, 'summary': True, 'paged': True}),
+                     ('question page', 'inventory', {'by': 'role', 'value': 'Manager', 'fields': 'summary'}),
+                     ('changes page', 'changes', {'since': max(0, version - 100), 'fields': 'summary'}))
+            for label, method, params in cycle:
+                if time.monotonic() >= stop_at:
+                    break
+                began = time.monotonic()
+                try:
+                    client.request(method, deadline=began + 12, **params)
+                    entry = {'ok': True}
+                except (OSError, HostError, TimeoutError, ValueError) as error:
+                    entry = {'ok': False, 'error': type(error).__name__}
+                with lock:
+                    calls.append({'kind': 'sweep', 'verb': label, 'at': time.time(),
+                                  'ms': round((time.monotonic() - began) * 1000, 3), **entry})
+    threads = [threading.Thread(target=one, args=(index,), daemon=True) for index in range(callers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(seconds + 20)
+    return {'callers': callers, 'calls': len(calls), 'failed': sum(not c['ok'] for c in calls),
+            'by_call': {label: by_verb(calls).get(label) for label in SWEEP_CYCLE}}
+
+
+def tabs(rig, count, every, seconds):
+    """``count`` App tabs, each walking the live set (v1 ``list live`` as summaries, every page) every ``every``
+    seconds for ``seconds``: the App's live poll as each tab makes it, or (``count`` 1) one shared read of it."""
+    stop_at, walks, lock = time.monotonic() + seconds, [], threading.Lock()
+
+    def one(index):
+        client = Client(rig.socket)
+        time.sleep(every * index / max(1, count))  # tabs out of step, as the browser's timers are
+        while time.monotonic() < stop_at:
+            began, cursor, pages, ok = time.monotonic(), None, 0, True
+            while True:
+                try:
+                    page = client.request('list', deadline=time.monotonic() + 12, summary=True, live=True, paged=True,
+                                          cursor=cursor)
+                except (OSError, HostError, TimeoutError, ValueError):
+                    ok = False
+                    break
+                pages += 1
+                if not page.get('has_more'):
+                    break
+                cursor = page['cursor']
+            with lock:
+                walks.append({'kind': 'tabs', 'verb': 'walk:live', 'at': time.time(), 'ok': ok, 'pages': pages,
+                              'ms': round((time.monotonic() - began) * 1000, 3)})
+            time.sleep(max(0.0, every - (time.monotonic() - began)))
+    threads = [threading.Thread(target=one, args=(index,), daemon=True) for index in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(seconds + every + 20)
+    return {'tabs': count, 'every_s': every, 'walks': len(walks), **(by_verb(walks).get('walk:live') or {})}
+
+
+# @beacon[
+#   id=opc@rig.reader_profile,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The Reader profiled at full scale (clarification 122): B10's history, 500 stand-ins and the Reader on with ReaderProfile inside it; the whole load (streams and the mix) then the callers alone (readers_only), then the same calls at 1, 8 and 50 callers, then the App's live poll from 8 tabs against one shared read; per span the Reader's CPU per answer, its threads (user, system, runnable, context switches) and its own per-call-kind wall, CPU, queue, SQLite, decoding and encoding.,
+# ]
+def reader_profile(rig):
+    """Clarification 122: why the Reader's answers cost about 20 times their quiet CPU under concurrency. B10's
+    setup (``--records`` of history, ``--live`` stand-ins, the Reader on, the Catalog's first build awaited) with the
+    rig's profile inside the Reader (``host_main.ReaderProfile``); the quiet probes; ``load``, the whole load for
+    ``--seconds`` (``--streaming`` streaming and the 200 callers, the App's held rows warmed); ``readers_only``, the
+    callers alone for twice ``--hold``; the sweep, ``SWEEP_CYCLE`` at 1, 8 and 50 callers for ``--sweep-seconds``
+    each; and the App's live poll, 8 tabs every 3 s against one shared walk every 3 s. Each span's Reader CPU per
+    answer, its threads and its own per-call-kind profile land in ``reader.json`` and ``reader.md``."""
+    import test_claude_reader_kit as kit  # line B's write-ahead-log reader
+    args, result = rig.args, rig.result
+    result['clone'] = rig.clone(rig.root, args.records)
+    start_s, health = rig.start_host()
+    rig.remember_reader(health)
+    health, first_build_s = serving(rig, health)
+    if first_build_s is None or (health.get('reader') or {}).get('state') != 'serving':
+        raise RuntimeError(f"no serving Reader with a Catalog: {health.get('reader')}")
+    result['cold'] = {'records': args.records, 'start_s': start_s, 'first_build_s': first_build_s}
+    plan, roles = live_plan(args.live)
+    sessions, launch_s = rig.launch(args.live, 'live', plan)
+    managers = [s for s, role in zip(sessions, roles) if role == 'Manager']
+    others = [s for s, role in zip(sessions, roles) if role != 'Manager']
+    ctx = {'sessions': sessions, 'managers': managers, 'streaming': others[:args.streaming],
+           'idle': others[args.streaming:args.streaming + args.idle] or others[-1:],
+           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)}),
+           'sockets': [plan(i)['socket_handle'] for i in range(len(sessions))]}
+    result['live'] = {'count': len(sessions), 'launch_s': launch_s}
+    result['quiet'], _ = quiet(rig, ctx, questions=True)
+    samples, stop = [], threading.Event()
+    sampling = sampler(rig, samples, stop, every=2, extra=lambda: {'wal_bytes': wal_bytes(rig.root)})
+    callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
+                      programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
+    result['held_warm'] = callers.warm()
+    phases = []
+    if ctx['streaming'] and args.seconds > 0:
+        streams_s = args.seconds
+        _, result['streams_started'] = start_streams(rig, ctx['streaming'], streams_s)
+        ends = time.time() + streams_s
+        callers.start()
+        phases.append(profile_phase(rig, kit, 'load', lambda: time.sleep(max(0.0, ends - time.time()))))
+        time.sleep(max(0.0, ends + 5 - time.time()))
+    else:
+        callers.start()
+    phases.append(profile_phase(rig, kit, 'readers_only', lambda: time.sleep(2 * args.hold)))
+    result['callers_still_in_a_call'] = callers.stop()
+    try:
+        version = rig.call('changes', since=HELD_PROBE_SINCE, fields='card', limit=1).get('version') or 0
+    except (OSError, HostError):
+        version = 0
+    for count in SWEEP:
+        time.sleep(3)  # the queue drains between steps
+        phases.append(profile_phase(rig, kit, f'sweep {count}', lambda: sweep(rig, ctx, count, args.sweep_seconds,
+                                                                                 version)))
+    for count in (8, 1):
+        time.sleep(3)
+        phases.append(profile_phase(rig, kit, f'live poll, {count} tab{"s" if count > 1 else ""}',
+                                    lambda: tabs(rig, count, 3.0, args.sweep_seconds)))
+    stop.set()
+    sampling.join(10)
+    costs = unit_costs(result['quiet'])
+    for phase in phases:
+        if phase['name'] in ('load', 'readers_only'):
+            mine = [entry for entry in callers.calls if phase['start'] <= entry['at'] < phase['end']]
+            phase['callers'] = {'calls': len(mine), 'failed': sum(not entry['ok'] for entry in mine),
+                                'by_verb': by_verb(mine), 'work': work_share(mine, costs)}
+    result['phases'] = phases
+    result['machine'] = load_note(samples)
+    result['budgets'] = {'reader': {phase['name']: {key: phase.get(key) for key in
+                                                    ('answers_per_s', 'reader_cores', 'cpu_ms_per_answer')}
+                                    for phase in phases}}
+
+
+def report_reader(result):
+    tree, load = result.get('host_tree') or {}, result.get('machine') or {}
+    lines = [f"# Rig reader · {time.strftime('%Y-%m-%d %H:%M', time.localtime(result['started_at']))}", '',
+             f"- host measured: {tree.get('ref') or tree.get('scripts')} · commit {tree.get('commit')} · tree "
+             f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')} · rows {result['args'].get('rows')} · "
+             f"sync {result['args'].get('sync')} · the Reader on, profiled inside (host_main.ReaderProfile)",
+             f"- history {(result.get('clone') or {}).get('written')} records · cold start "
+             f"{(result.get('cold') or {}).get('start_s')} s · first build {(result.get('cold') or {}).get('first_build_s')} s"
+             f" · live {(result.get('live') or {}).get('count')} · the App's held rows: {json.dumps(result.get('held_warm'))}",
+             f"- machine: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · all cores busy "
+             f"{load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}", '',
+             '## Per span: the Reader process', '',
+             '| span | s | answers / s | Reader cores | CPU ms an answer | threads | switch interval | queued at end | '
+             'log frames before → after |', '|---|---|---|---|---|---|---|---|---|']
+    for phase in result.get('phases') or []:
+        lines.append(f"| {phase['name']} | {phase['seconds']} | {phase.get('answers_per_s')} | {phase.get('reader_cores')} | "
+                     f"{phase.get('cpu_ms_per_answer')} | {phase.get('thread_count')} | {phase.get('switch_interval')} | "
+                     f"{phase.get('queued_at_end')} | {(phase.get('wal_before') or {}).get('frames')} → "
+                     f"{(phase.get('wal_after') or {}).get('frames')} |")
+    lines += ['', '## Per span: what makes up its CPU, by thread (cores; context switches a second)', '',
+              '| span | class | threads | on CPU | user | system | runnable, waiting | voluntary | involuntary |',
+              '|---|---|---|---|---|---|---|---|---|']
+    for phase in result.get('phases') or []:
+        for group, row in (phase.get('threads') or {}).items():
+            lines.append(f"| {phase['name']} | {group} | {row['threads']} | {row['cores']} | {row['user_cores']} | "
+                         f"{row['sys_cores']} | {row['runqueue_cores']} | {row['voluntary_per_s']} | "
+                         f"{row['involuntary_per_s']} |")
+    lines += ['', "## Per span and call kind, inside the Reader (mean ms a request; wait = wall less the thread's CPU)", '',
+              '| span | kind | n | queued | wall | CPU | SQLite (wall) | decode | encode | wait | rows |',
+              '|---|---|---|---|---|---|---|---|---|---|---|']
+    for phase in result.get('phases') or []:
+        for kind, row in (phase.get('kinds') or {}).items():
+            lines.append(f"| {phase['name']} | {kind} | {row['n']} | {row['queued_ms']} | {row['wall_ms']} | "
+                         f"{row['cpu_ms']} | {row['sqlite_ms']} | {row['decode_ms']} | {row['encode_ms']} | "
+                         f"{row['wait_ms']} | {row['rows']} |")
+    lines += ['', '## The sweep and the live poll, at the caller (p50 / p99 ms)', '']
+    for phase in result.get('phases') or []:
+        case = phase.get('case') or {}
+        if 'by_call' in case:
+            calls = ', '.join(f"{label} {row.get('p50')} / {row.get('p99')}" for label, row in case['by_call'].items() if row)
+            lines.append(f"- {phase['name']}: {case.get('calls')} calls, {case.get('failed')} failed · {calls}")
+        elif 'tabs' in case:
+            lines.append(f"- {phase['name']}: {case.get('walks')} walks, p50 {case.get('p50')} / p99 {case.get('p99')} ms")
+    for phase in result.get('phases') or []:
+        work = (phase.get('callers') or {}).get('work')
+        if work:
+            lines.append(f"- {phase['name']}, the callers' work (count × quiet cost): the App {work.get('app_share')}, "
+                         + ', '.join(f"{kind} {row['share']}" for kind, row in (work.get('by_kind') or {}).items()))
+    return '\n'.join(lines) + '\n'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('w1', 'full', 'crash', 'powercut', 'b10'))
+    parser.add_argument('mode', choices=('w1', 'full', 'crash', 'powercut', 'b10', 'reader'))
     parser.add_argument('--out', required=True)
     parser.add_argument('--streaming', type=int, default=150)
     parser.add_argument('--idle', type=int, default=10)
@@ -1822,17 +2144,18 @@ def main(argv=None):
     parser.add_argument('--flood', type=int, default=600, help='b10: callers at once in the flood')
     parser.add_argument('--slow', type=int, default=16, help='b10: callers that never read their reply')
     parser.add_argument('--abandoned', type=int, default=64, help='b10: callers that hang up after sending')
+    parser.add_argument('--sweep-seconds', type=float, default=30, help='reader: seconds of each sweep and live-poll span')
     args = parser.parse_args(argv)
-    if args.mode == 'b10':
+    if args.mode in ('b10', 'reader'):
         if args.reader == 'off':
-            parser.error('b10 stops and freezes the Reader: it runs with the Reader on')
+            parser.error(f'{args.mode} measures the Reader: it runs with the Reader on')
         args.reader = 'on'  # the scratch host's start override (ruling 30)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rig = Rig(args)
     try:
         {'w1': w1, 'full': full, 'crash': crash, 'powercut': lambda rig: crash(rig, power=True),
-         'b10': b10}[args.mode](rig)
+         'b10': b10, 'reader': reader_profile}[args.mode](rig)
     except BaseException as error:
         rig.result['error'] = f'{type(error).__name__}: {error}'
         raise
@@ -1840,8 +2163,8 @@ def main(argv=None):
         rig.close()
         (out / f'{args.mode}.json').write_text(json.dumps(rig.result, indent=1, default=str))
         if 'budgets' in rig.result:
-            (out / f'{args.mode}.md').write_text({'full': report_full, 'b10': report_b10}.get(args.mode, report)(
-                rig.result))
+            (out / f'{args.mode}.md').write_text({'full': report_full, 'b10': report_b10,
+                                                  'reader': report_reader}.get(args.mode, report)(rig.result))
         elif 'verdict' in rig.result:
             (out / f'{args.mode}.md').write_text(f"# Rig {args.mode}\n\n- host: {rig.result.get('host_tree')}\n- kill: "
                                                  f"{rig.result.get('kill')} · machine at the kill "

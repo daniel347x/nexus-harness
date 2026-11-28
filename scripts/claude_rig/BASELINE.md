@@ -332,6 +332,62 @@ retained start-up heap, and file mode starts no such task, so a full collection 
 other step over 50 ms was a `NativeSession.stdout` batch (53–281 ms). The log reached 5.9 GB, all checkpointed and
 still at 20 and 30 s. Evidence: `host-architecture-f/b10-head-gc/` (`summary.md`, `b10-file-inline/b10.json`).
 
+## B10 at the mix after lines C and D (rig `b10`, leg 7, 2026-11-28 15:40 EST)
+
+The branch's head `ec9c00b8` (tree `966d61c0`: merge 21, carrying line D's held rows and line E's leg 3, slices 6–10)
+with the Reader on, **rows in file mode and sync inline**; the machine to this run alone (20:40–20:53Z; load average
+15.1, max 41.6; 3.2% of 192 cores; no other rig, no Conversation view lane). 100,000 records (cold start 32.1 s; the
+Catalog's first build 43.2 s, awaited); 500 stand-ins; 150 streaming for 435 s; the 200 callers of **`callers.MIX`
+after lines C and D**: the App's Programs list follows its held rows (`HeldMirror`: `health`, the live set, `changes`
+to its end; the 7-day window and its program cores read whole only once), filled once before the load as line D's
+four-tab proof fills them (7,455 rows in 2.1 s). Driver `ad58dd4e`. p99 ms:
+
+| phase | s | B1 hook | B2 Send (host) | B6 longest (its GC) | busy | B3 state · seat_facts · quota | B3 session (probe) | B4 cards · walk | B5 list · question · changes page | callers failed | Reader: handed / refused / busy | answers a second | CPU core / Reader |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| warm-up | 30 | 2,133 | 3,578 (≤ 20) | 60 (0) | 99.9% | 5,643 · 3,756 · — | 5,046 | 7,577 · 24,367 | 7,922 · 3,162 · 5,173 | 0 of 1,022 | 871 / 0 / 0 | 25.6 | 0.33 / 0.98 |
+| baseline | 61 | 1,806 | 3,332 (≤ 10) | 253 (0) | 99.9% | 4,936 · 3,493 · 4,405 | 4,654 | 7,042 · 27,700 | 9,494 · 5,744 · 5,384 | 20 of 2,069 | 1,784 / 0 / 0 | 29.9 | 0.32 / 1.36 |
+| stopped (back in 6.2 s) | 40 | 1,296 | 2,578 (≤ 20) | < 50 | 99.9% | 3,944 · 3,885 · 5,164 | 3,811 | 8,829 · 23,857 | 10,524 · 4,710 · 5,014 | 306 of 1,554 | 1,089 / 110 / 0 | 22.7 | 0.33 / — |
+| frozen 60 s | 65 | 1,802 | 4,344 (≤ 50) | 58 (0) | 99.9% | 3,720 · — · 4,193 | 4,662 | 9,955 · 21,817 | 5,472 · 2,648 · — | 2,548 of 2,995 | 375 / 1,116 / 0 | 4.1 | 0.30 / 0.17 |
+| recovered | 24 | 1,817 | 3,372 (≤ 10) | 170 (0) | 99.9% | 6,082 · 3,032 · 3,318 | 5,180 | 5,669 · 25,067 | 8,812 · 3,862 · 4,114 | 2 of 769 | 679 / 0 / 0 | 34.3 | 0.36 / 1.10 |
+| flooded (600 at once) | 21 | 1,203 | 3,492 (≤ 10) | < 50 | 99.9% | 6,080 · — · — | 3,462 | — · — | 8,271 · — · 4,810 | 605 of 829 | 930 / 43 / 316 | 27.3 | 0.36 / 1.85 |
+| slow and abandoned (16, 64) | 41 | 1,238 | 2,992 (≤ 10) | 85 (0) | 99.9% | 10,832 · 3,306 · 9,362 | 10,764 | 8,885 · — | 11,999 · 4,721 · — | 282 of 1,106 | 922 / 0 / 0 | 23.2 | 0.33 / 1.67 |
+| tail | 132 | 1,285 | 2,774 (≤ 50) | < 50 | 99.9% | 4,389 · 4,868 · 5,635 | 4,098 | 9,204 · 26,124 | 10,113 · 6,092 · 5,595 | 22 of 4,475 | 3,729 / 0 / 0 | 28.4 | 0.32 / 1.23 |
+| readers only | 61 | (stragglers) | 72 (≤ 20) | < 50 | 8.3% | 3,492 · 2,171 · 3,823 | 2,634 | 7,878 · 23,759 | 11,258 · 1,448 · 3,922 | **28 of 2,977** | 2,598 / **0 / 0** | **42.3** | 0.07 / 1.71 |
+
+- **B1, B2 and B6 fail in every streaming phase**, as in leg 6: inline sync keeps the core 99.9% busy. Every step
+  over 50 ms is a `NativeSession.stdout` or `NativeSession.writer` batch (51–253 ms), each with 0 ms of collection
+  inside. **This run had no full (generation 2) collection at all** ([433, 39, 0] by generation, 243 ms together;
+  375 objects frozen), where leg 6's rerun had one of 2,091 ms. The core's heap is smaller after line E's slice 6 (at
+  most 2.6 GB under the load, against 6.9 GB), but file mode still freezes nothing until item 115 lands, so this is
+  the collector's heuristic, not a fix.
+- **The Reader, with the core idle** (`readers_only`, item 73): it refuses nothing (0 of 2,598 hand-offs) and
+  answers **42.3 a second at 1.71 cores** (leg 6: 16.5–21 at 1.75–1.77), about 40 ms of its CPU an answer (leg 6:
+  107); 28 of 2,977 calls (0.9%; leg 6: 16% and 3.4%) passed their 12 s deadline and 45 were queued at the end.
+  **B3–B5 still miss** at the callers, p99 (p50): `state` 3,492 (1,025), `seat_facts` 2,171 (1,737), `quota` 3,823
+  (2,435), a v1 page 11,258 (2,878), a question page 1,448 (934), a `changes` page 3,922 (1,138); at the probe
+  `session` 2,634 and the live set as cards 7,878. Everything those callers asked costs about 5.2 s at its quiet
+  cost, against the Reader's 104 CPU-seconds in the phase: queueing and the cost of concurrency, not the reads' own.
+- **Where the Reader's work goes** (`work_share`, count × quiet cost; the 297 receipts, which no quiet probe prices,
+  at `state`'s): the App 61% (its live set 40%, the open conversation 8.5%, the Managers 5.3%, **Programs 4.6%**
+  against leg 6's 30%, state 1.8%), wait loops 23%, seat starts 8.6%, timers 4.9%, views and tools 2.8%. Leg 6's
+  three App rows (live, Programs, Managers) fell from 73% to 50%.
+- **The flood** raised B2 at the probe 1.05 times (3.5 s against the baseline's 3.3 s; leg 6: 1.45); 355 connects
+  found the listen backlog full, and the Reader refused 258 as busy and 43 as not taking requests.
+- **The write-ahead log**: 1.54 GB at the end of the freeze (992 of 373,256 frames checkpointed: the frozen Reader
+  pins it), 1.75 GB at most; 20 s and 30 s after the run every frame was checkpointed and the log still (item 33
+  **passes**); the file keeps its size.
+- Throughput holds: 1,001,214 frames written and indexed, caught up 0.36 s after. The core's memory: 6,869 MB when
+  the Catalog began serving (the first build's inventory), at most 2,605 MB under the load.
+
+Quiet, each read alone with 500 stand-ins idle (p50 / p99 ms): `state` 0.8 / 1.3, `session` 1.4 / 4.4, `seat_facts`
+3.1 / 3.9, `quota` 3.2 / 6.0, `live` as cards 8.8 / 11.7, a v1 page 27 / 63, a question page 19 / 26, **a `changes`
+page of 100 summaries 3.5 / 5.2**; whole selections: the live set 64, the Managers 112, by role 699, the NOW window
+1,249, the 7-day window 1,686, every record as summaries 31.4 s. Evidence:
+`oc-scratch/opencode-companion/host-architecture-f/leg7/b10-file-inline/` (`b10.json`, `b10.md`), log
+`leg7/b10-file-inline.log` (1 passed, 767 s); the toy smoke `leg7/smoke-b10/`. Command:
+`CLAUDE_RIG=b10 CLAUDE_RIG_ROWS=file CLAUDE_RIG_SYNC=inline CLAUDE_RIG_HOST_REF=ec9c00b8 CLAUDE_RIG_OUT=/abs/out bash
+scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 13 minutes).
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |
