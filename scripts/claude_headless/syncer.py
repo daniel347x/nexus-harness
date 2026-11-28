@@ -9,7 +9,7 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   but the small ones named below. A channel file is read as inline reads it, with no sync on the read path
   (clarification 105): the :class:`Syncer`'s thread is the tail (a one-shot watch on each reader that has caught up,
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
-  once when the new bytes hold a control frame, so one read pays its fixed cost for several frames: clarification
+  once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
   110(5); while it runs the interpreter's switch interval is ``SWITCH_SECONDS``, so the Syncer's thread gets the
   interpreter lock back soon after each sync) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
   so far and the channel files a waiting barrier needs, then one sync of the log covering every commit through
@@ -71,7 +71,8 @@ SWEEP_SECONDS = .05             # every watched channel file at least this often
 POLL_SECONDS = .005             # with no inotify: every file this often
 CYCLE_SECONDS = .001            # the Syncer thread's shortest cycle: a burst of inotify wakes is one cycle
 COALESCE_SECONDS = .1           # clarification 110(5): a waiting reader's new bytes gather this long before its wake ...
-CONTROL_FRAME = b'"control_'    # ... unless they hold a control frame (request, response, cancel): woken at once
+CONTROL_FRAME = b'"control_'    # ... unless they hold a control frame (request, response, cancel) ...
+TURN_END = b'"result"'          # ... or a turn's result (it settles the pending inputs a caller's next Send waits on)
 PEEK_BYTES = 1 << 20            # the most new bytes the tail reads to look for one; more than this wakes at once
 # While group sync runs, the interpreter's thread switch interval (Python's default is 5 ms): the Syncer's thread needs
 # the interpreter lock back after every sync it makes and at every wake, and waits for the loop's thread to give it up.
@@ -659,7 +660,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._caught_up,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=Clarification 105, Reader.read's word on the loop's thread: this reader has read everything in its channel file and waits. A one-shot watch is armed so the Syncer's thread wakes it at the file's next change (the tail; the 50 ms sweep backs it up), after the read-coalescing window unless the new bytes hold a control frame (clarification 110(5)); a write before the watch was armed is found here and handed to the Syncer's next cycle. No sync on the read path: a barrier acting for the session syncs the bytes before anything decided from them is acknowledged.,
+    #   comment=Clarification 105, Reader.read's word on the loop's thread: this reader has read everything in its channel file and waits. A one-shot watch is armed so the Syncer's thread wakes it at the file's next change (the tail; the 50 ms sweep backs it up), after the read-coalescing window unless the new bytes hold a control frame or a turn's result (clarification 110(5)); a write before the watch was armed is found here and handed to the Syncer's next cycle. No sync on the read path: a barrier acting for the session syncs the bytes before anything decided from them is acknowledged.,
     # ]
     def _caught_up(self, reader, size):
         entry = self.entries.get(id(reader))
@@ -686,7 +687,8 @@ class Syncer:
         in the read-coalescing window so that its next read takes more frames (and the loop pays a read's fixed cost
         once for them). At once when the window is off, the file is shorter than what was read (its read says why),
         the window is over, the new bytes hold a control frame (a request, a response or a cancel, so a callback or a
-        control is never held behind the batching), or they are too many to look at."""
+        control is never held behind the batching) or a turn's result (so the pending inputs it settles, which a
+        caller's next Send waits on, are never held either), or they are too many to look at."""
         if self.coalesce <= 0 or size < entry.seen:
             return True
         if entry.due is not None and now >= entry.due:
@@ -699,7 +701,7 @@ class Syncer:
         if size > entry.peeked:
             data = os.pread(entry.fd, size - start, start)
             self.peeked_bytes += len(data)
-            if CONTROL_FRAME in data:
+            if CONTROL_FRAME in data or TURN_END in data:
                 self.woken_by_control += 1
                 return True
         return False
@@ -1232,7 +1234,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced (clarification 105), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced (clarification 105), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
     # ]
     def _cycle(self):
         self.in_cycle = True

@@ -619,7 +619,7 @@ def test_reads_make_no_sync_and_a_barrier_syncs_what_its_session_read(tmp_path, 
 # ------------------------------------- clarification 110(5): the read-coalescing window that a control frame skips
 
 def test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it(tmp_path, mode, monkeypatch):
-    """Clarification 110(5): a waiting reader whose file grew with no control frame in the new bytes is woken when its
+    """Clarification 110(5): a waiting reader whose file grew with no control frame or result in the new bytes is woken when its
     read-coalescing window ends, so one read (and its fixed cost) takes the window's frames; new bytes that hold a
     control frame wake it at once, so a callback is never held behind the window."""
     mode('group')
@@ -651,10 +651,10 @@ def test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it(
             await send(session, 'script 1')  # a hook and a permission request, each awaited before the turn goes on
             elapsed = time.monotonic() - started
             assert all(answers(session).get(f['request_id']) == 1 for f in asked(session))
-            # Held behind windows, the two requests and the turn's end would take three windows (1.5 s); answered at
-            # once, only the turn's end (a result frame, no control) waits for one.
-            assert elapsed < 1.2, elapsed
-            assert sync.health()['channels']['coalescing']['woken_by_control'] >= by_control + 2
+            # Held behind windows, the two requests and the turn's end would take three windows (1.5 s); the requests
+            # (control frames) and the turn's result (it settles the pending input a next Send waits on) wake at once.
+            assert elapsed < .5, elapsed
+            assert sync.health()['channels']['coalescing']['woken_by_control'] >= by_control + 3
     asyncio.run(scenario())
 
 
