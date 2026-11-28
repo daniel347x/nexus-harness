@@ -173,7 +173,11 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
          "state": "exited", "owner": "gone", "pending_message_uuids": ["m1"]},
         {"execution_id": "cc-other", "role": "worker", "program": "[ap:OTHERP]", "socket": "[ap:X]",
          "state": "ready", "owner": "host", "native_session_state": "running"}]
-    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=lambda method, **p: None))
+    def old_host(method, **p):   # the question verbs, as an older host answers them (items 55-56)
+        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):
+            from claude_headless.client import HostError
+            raise HostError("ValueError: unknown method")
+    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=old_host))
     monkeypatch.setattr(client, "list_all", lambda call, **k: records)
     window = oc_view_now.Window(
         sessions=[{"id": "ses_a", "title": "worker", "metadata": json.dumps({"program": "[ap:PROGRM]", "socket": "[ap:OC0001]",
@@ -239,6 +243,9 @@ def test_a_session_the_host_lost_reads_unclear_whatever_its_state_and_owner_say(
     reads = []
 
     def call(method, **params):
+        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):   # the question verbs, as an older host answers them (items 55-56)
+            from claude_headless.client import HostError
+            raise HostError("ValueError: unknown method")
         reads.append((method, params))
         return INCIDENTS.get(params.get("incident_id"))
 

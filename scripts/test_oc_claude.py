@@ -64,6 +64,9 @@ class FakeHost:
         self.steered, self.deliver_steers = [], True
 
     def call(self, method, *, wait=None, **p):
+        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts") and not hasattr(self, "m_" + method):
+            # The question verbs, as an older host answers them through HostConnection (items 55-56).
+            raise SeatError(f"❌ Claude host {method}: ValueError: unknown method")
         self.calls.append((method, p))
         if method in self.fail:
             raise self.fail.pop(method)

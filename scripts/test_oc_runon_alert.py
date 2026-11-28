@@ -29,6 +29,9 @@ class FakeClient:
         self.calls, self.lost = [], lost
 
     def request(self, method, **params):
+        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):   # the question verbs, as an older host answers them (items 55-56)
+            from claude_headless.client import HostError
+            raise HostError("ValueError: unknown method")
         self.calls.append((method, params))
         if method == "list":
             return [{"role": role, "native_uuid": str(i), "execution_id": f"cc-{i}", "generation": 1,
@@ -58,7 +61,7 @@ def test_lost_send_reply_queries_same_receipt_never_resends():
 def test_an_uncertain_receipt_is_not_reported_as_a_delivered_notice():
     class UncertainClient(FakeClient):
         def request(self, method, **params):
-            return super().request(method, **params) if method == "list" else {"status": "uncertain"}
+            return super().request(method, **params) if method in ("list", *("session", "live", "inventory", "changes", "quota", "seat_facts")) else {"status": "uncertain"}
     assert notify_manager("Notice", UncertainClient())["status"] == "delivery unknown"
 
 
