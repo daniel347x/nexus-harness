@@ -182,6 +182,12 @@ def test_group_round_trip_tail_barriers_and_counters(tmp_path, mode):
             assert health['cycles'] > 0 and health['log_syncs'] > 0 and health['raw_syncs'] > 0
             assert health['barrier_ms']['count'] >= len(requests) and health['raw_lag_ms']['count'] > 0
             assert health['channels']['synced_for_barriers'] > 0  # each answer's session synced before it
+            split = health['barrier_split']  # clarification 123(1): every released waiter's time, split by part
+            assert split['released'] >= len(requests) and split['released'] == health['barrier_ms']['count']
+            assert {hist['count'] for hist in split['parts_ms'].values()} == {split['released'] - split['released_inline']}
+            assert sum(split['rounds_missed'].values()) == split['released'] - split['released_inline']
+            assert health['syscalls_ms']['fsync']['count'] >= health['log_syncs'] - 1
+            assert abs(health['log_round_parts_ms']['rounds'] - health['log_syncs']) <= 1
             assert health['thread'] == 'claude-syncer' and sync.thread.name == 'claude-syncer'
             durable = health['durable']
             stdout = Path(session.record['run_dir']) / 'stdout.bin'

@@ -96,6 +96,10 @@ FLUSH_BUDGET_MS = 5.0           # one flush step's writing time (clarification 1
 FLUSH_FIRST_MS = .5             # one record write's cost assumed until a flush step has measured it
 RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
+CALL_BUCKETS_MS = (.01, .02, .05, .1, .2, .5, 1, 2, 3, 5, 7.5, 10, 20, 50)  # one syscall on the Syncer's thread
+RING = 1024                     # clarification 123(1): the cycles kept for the barrier split (their start and end)
+SPLIT_SLOW_MS = 50.0            # ... a waiter this slow keeps its parts' sums, the slowest SLOWEST_KEPT their account
+SLOWEST_KEPT = 12
 IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
 # R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
 # rederive restores them. last_subagent_cursor is volatile only between two non-null values: its one reader
@@ -457,31 +461,93 @@ class _Records:
 
 
 class _Hist:
-    """A fixed-bucket histogram of milliseconds: count, mean, p50/p99 (bucket bounds) and max."""
-    __slots__ = ('buckets', 'count', 'total', 'longest')
+    """A fixed-bucket histogram of milliseconds: count, mean, p50/p99 (bucket bounds), max and the total."""
+    __slots__ = ('bounds', 'buckets', 'count', 'total', 'longest')
 
-    def __init__(self):
-        self.buckets = [0] * (len(BUCKETS_MS) + 1)
+    def __init__(self, bounds=BUCKETS_MS):
+        self.bounds = bounds
+        self.buckets = [0] * (len(bounds) + 1)
         self.count, self.total, self.longest = 0, 0.0, 0.0
 
     def add(self, ms):
-        self.buckets[bisect_left(BUCKETS_MS, ms)] += 1
+        self.buckets[bisect_left(self.bounds, ms)] += 1
         self.count += 1
         self.total += ms
-        self.longest = max(self.longest, ms)
+        if ms > self.longest:
+            self.longest = ms
 
     def point(self, fraction):
         need, seen = fraction * self.count, 0
         for index, count in enumerate(self.buckets):
             seen += count
             if count and seen >= need:
-                return BUCKETS_MS[index] if index < len(BUCKETS_MS) else f'>{BUCKETS_MS[-1]}'
+                return self.bounds[index] if index < len(self.bounds) else f'>{self.bounds[-1]}'
         return None
 
     def view(self):
         return {'count': self.count, 'mean': round(self.total / self.count, 3) if self.count else None,
                 'p50': self.point(.5), 'p99': self.point(.99), 'max': round(self.longest, 3),
-                'buckets_ms': list(BUCKETS_MS), 'buckets': list(self.buckets)}
+                'total_ms': round(self.total, 1), 'buckets_ms': list(self.bounds), 'buckets': list(self.buckets)}
+
+
+class _Split:
+    """Clarification 123(1): where each barrier waiter's time went, from its registration on the loop's thread to the
+    release that let it go, against the cycle whose wake released it. ``missed``: in cycles that began before it was
+    covered and did not cover it (the rest of one running at its registration, and any after); ``restart``: from
+    then (or the registration) to the covering cycle's start, the kick's wake and the interpreter lock (``idle_wake``:
+    a waiter that found the Syncer idle, until its select returned); ``tail_work``: that cycle's tail work until its
+    log round read its target; ``syncs``: the log round's host files, channel files and log; ``after``: the
+    Syncer's bookkeeping until it scheduled the wake; ``crossing``: from that to the release running on the loop's
+    thread. A waiter over ``SPLIT_SLOW_MS`` adds to the slow sums, and the slowest ``SLOWEST_KEPT`` keep their whole
+    account (with the covering cycle's syscall waits). Released by an inline sync: counted apart."""
+    PARTS = ('missed', 'restart', 'tail_work', 'syncs', 'after', 'crossing')
+
+    def __init__(self):
+        self.parts = {name: _Hist() for name in self.PARTS}
+        self.idle_wake = _Hist()
+        self.rounds_missed = [0, 0, 0, 0]   # 0, 1, 2, 3 or more cycles began before the covering one
+        self.released = self.inline = 0
+        self.slow, self.slow_sums, self.slowest = 0, dict.fromkeys(self.PARTS, 0.0), []
+
+    def add(self, registered, context, info, released, ring):
+        self.released += 1
+        if info is None or context is None:
+            self.inline += 1
+            return
+        cycle, woke, start, log_start, log_end, sched, calls = info
+        missed = cycle - context[0]
+        self.rounds_missed[min(missed, 3)] += 1
+        previous = ring[(cycle - 1) % RING] if missed > 0 else None
+        before = previous[2] if previous is not None and previous[0] == cycle - 1 else registered
+        parts = (max(0.0, before - registered), max(0.0, start - max(registered, before)),
+                 max(0.0, log_start - max(registered, start)), max(0.0, log_end - max(registered, log_start)),
+                 max(0.0, sched - max(registered, log_end)), max(0.0, released - max(registered, sched)))
+        for name, seconds in zip(self.PARTS, parts):
+            self.parts[name].add(seconds * 1000)
+        if missed == 0 and not context[1] and woke is not None and woke > registered:
+            self.idle_wake.add((woke - registered) * 1000)
+        total = (released - registered) * 1000
+        if total > SPLIT_SLOW_MS:
+            self.slow += 1
+            for name, seconds in zip(self.PARTS, parts):
+                self.slow_sums[name] += seconds * 1000
+            if len(self.slowest) < SLOWEST_KEPT or total > self.slowest[-1][0]:
+                record = {'at': round(time.time() - (time.monotonic() - registered), 3), 'ms': round(total, 3),
+                          'missed_cycles': missed, 'in_cycle_at_registration': context[1],
+                          **{name: round(seconds * 1000, 3) for name, seconds in zip(self.PARTS, parts)},
+                          'covering_cycle_calls': {'cheap': calls[0], 'cheap_ms': round(calls[1], 3),
+                                                   'cheap_longest_ms': round(calls[2], 3), 'fsyncs': calls[3],
+                                                   'fsync_ms': round(calls[4], 3)}}
+                self.slowest = sorted([*self.slowest, (total, record)], key=lambda item: -item[0])[:SLOWEST_KEPT]
+
+    def view(self):
+        return {'released': self.released, 'released_inline': self.inline,
+                'rounds_missed': dict(zip(('0', '1', '2', '3+'), self.rounds_missed)),
+                'parts_ms': {name: hist.view() for name, hist in self.parts.items()},
+                'idle_wake_ms': self.idle_wake.view(),
+                'slow': {'over_ms': SPLIT_SLOW_MS, 'count': self.slow,
+                         'sums_ms': {name: round(value, 1) for name, value in self.slow_sums.items()},
+                         'slowest': [record for _, record in self.slowest]}}
 
 
 class _Entry:
@@ -601,6 +667,13 @@ class Syncer:
         self.checkpoint_ms, self.tail_ms, self.log_round_ms = _Hist(), _Hist(), _Hist()
         self.inline_sites, self.core_sites = {}, {}
         self.barrier_ms, self.raw_lag_ms, self.channel_ms = _Hist(), _Hist(), _Hist()
+        # Clarification 123(1): each waiter's time by part (_Split), against a ring of the cycles' start and end; the
+        # Syncer thread's syscalls by wall time (a cheap one's is mostly the wait for the interpreter lock back); a
+        # log round's time by phase (opening the host files, their syncs, the channel files', the log's).
+        self.split, self.ring = _Split(), [None] * RING
+        self.cheap_call_ms, self.fsync_call_ms = _Hist(CALL_BUCKETS_MS), _Hist(CALL_BUCKETS_MS)
+        self.calls = [0, 0.0, 0.0, 0, 0.0]  # this cycle's: cheap calls, their ms, the longest; fsyncs, their ms
+        self.round_parts = [0, 0.0, 0.0, 0.0, 0.0]  # log rounds; ms opening, host-file syncs, channel syncs, log sync
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -932,20 +1005,22 @@ class Syncer:
             self._inline('barrier outside a run', needs)
             return None
         future = self.loop.create_future()
-        self.waiters.append((target, future, time.monotonic(), needs, write))
+        # The sixth field is the split's (clarification 123(1)): the cycles completed, and whether one is running.
+        self.waiters.append((target, future, time.monotonic(), needs, write, (self.cycles, self.in_cycle)))
         self._kick()
         return await future
 
-    def _release(self, durable):
+    def _release(self, durable, info=None):
         """Every barrier waiter whose commits are durable through ``durable`` and whose channel files are synced
         through the bytes its input was decided from goes on; the loop's thread. A waiter that brought its write
         (clarification 121) has it made here, under exactly that condition and before its future resolves, so the
         bytes reach the CLI in this callback and the writer resumes only to drain and journal them; waiters are
         released in the order they came (one session's writer holds one at a time). A cancelled writer's waiter is
-        skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain."""
+        skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain.
+        ``info``, the releasing cycle's times (a log round's wake), splits each waiter's time (clarification 123(1))."""
         now, keep = time.monotonic(), []
         for waiter in self.waiters:
-            seq, future, started, needs, write = waiter
+            seq, future, started, needs, write = waiter[:5]
             if future.done():
                 continue
             if seq <= durable and self._met(needs):
@@ -959,14 +1034,15 @@ class Syncer:
                         outcome = error
                 future.set_result(outcome)
                 self.barrier_ms.add((now - started) * 1000)
+                self.split.add(started, waiter[5] if len(waiter) > 5 else None, info, now, self.ring)
             else:
                 keep.append(waiter)
         self.waiters = keep
 
-    def _wake(self, durable):
+    def _wake(self, durable, info=None):
         """The log round's one wake, on the loop's thread: the waiters it covered go on."""
         if self.state == 'running' and self.waiters:
-            self._release(durable)
+            self._release(durable, info)
 
     def _tick(self):
         """Every 250 ms on the loop's thread: the stall watch, and retiring files no session reads any more (one
@@ -1196,6 +1272,12 @@ class Syncer:
                                          'skipped_by': dict(self.tail_skips), 'slow': self.tail_slow,
                                          'bound_runs': self.tail_bound_runs, 'ms': self.tail_ms.view()}},
                 'log_round_ms': self.log_round_ms.view(),
+                # Clarification 123(1): each barrier waiter's time by part; the Syncer thread's syscalls by wall time;
+                # the log rounds' summed milliseconds by phase.
+                'barrier_split': self.split.view(),
+                'syscalls_ms': {'cheap': self.cheap_call_ms.view(), 'fsync': self.fsync_call_ms.view()},
+                'log_round_parts_ms': dict(zip(('rounds', 'opening', 'host_files', 'channels', 'log'),
+                                               [self.round_parts[0], *(round(ms, 1) for ms in self.round_parts[1:])])),
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1265,6 +1347,7 @@ class Syncer:
                 watched = [self.kick_r] + ([self.inotify.fd] if self.inotify is not None else [])
                 if due > 0:
                     select.select(watched, [], [], due)
+                woke = time.monotonic()     # the split's (clarification 123(1)): the kick's wake, the lock back
                 try:
                     os.read(self.kick_r, 4096)
                 except BlockingIOError:
@@ -1277,7 +1360,7 @@ class Syncer:
                 if gap > 0:
                     time.sleep(gap)         # a burst of writes is one cycle
                 self.cycle_started = time.monotonic()
-                self._cycle()
+                self._cycle(woke)
         except BaseException as error:
             if not self.stopping:
                 try:
@@ -1291,15 +1374,28 @@ class Syncer:
     #   kind=ast,
     #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced (clarification 105), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
     # ]
-    def _cycle(self):
+    def _cycle(self, woke=None):
         self.in_cycle = True
         try:
-            self._round()
+            self._round(woke)
         finally:
             self.in_cycle = False
 
-    def _round(self):
+    def _cheap(self, began):
+        """A cheap syscall's wall time on the Syncer's thread (clarification 123(1)): it takes microseconds itself, so
+        the rest is the wait for the interpreter lock back."""
+        ms = (time.monotonic() - began) * 1000
+        self.cheap_call_ms.add(ms)
+        calls = self.calls
+        calls[0] += 1
+        calls[1] += ms
+        if ms > calls[2]:
+            calls[2] = ms
+
+    def _round(self, woke=None):
         started_cpu, now = time.thread_time(), time.monotonic()
+        cycle, self.calls = self.cycles, [0, 0.0, 0.0, 0, 0.0]
+        log_times = (None, None)
         written, overflow = self.inotify.read() if self.inotify is not None else (set(), False)
         sweep = overflow or self.inotify is None or now - self.last_sweep >= SWEEP_SECONDS
         self.overflows += overflow
@@ -1323,7 +1419,9 @@ class Syncer:
         woken, held, rearm = [], [], []
         try:
             for entry in due:
+                began = time.monotonic()
                 size = os.fstat(entry.fd).st_size
+                self._cheap(began)
                 if size == entry.seen:
                     if entry.wd is None:
                         rearm.append(entry)  # a spent watch whose write changed nothing it waits for
@@ -1380,30 +1478,40 @@ class Syncer:
         waiting = bool(unmet) or max(max((waiter[0] for waiter in waiters), default=0), self.wanted) > self.durable_seq
         synced = False
         if waiting or (pending and now - self.last_log >= LOG_IDLE_SECONDS):
-            self._log_round(unmet)
+            log_times = self._log_round(unmet)
             synced = True
         self.cycles += 1
         self.last_cycle = time.monotonic()
+        self.ring[cycle % RING] = (cycle, now, self.last_cycle)
         self.cpu += time.thread_time() - started_cpu
         if synced and self.waiters:
-            self.loop.call_soon_threadsafe(self._wake, self.durable_seq)
+            info = (cycle, woke, now, *log_times, time.monotonic(), self.calls)  # the split's (clarification 123(1))
+            self.loop.call_soon_threadsafe(self._wake, self.durable_seq, info)
 
     def _sync_fds(self, fds):
-        """Sync each descriptor in turn; answer the errors (none: all durable)."""
-        errors = []
+        """Sync each descriptor in turn, each one's wall time kept (clarification 123(1)); answer the errors (none:
+        all durable)."""
+        errors, calls = [], self.calls
         for fd in fds:
+            began = time.monotonic()
             try:
                 os.fsync(fd)
             except OSError as error:
                 errors.append(error)
+            ms = (time.monotonic() - began) * 1000
+            self.fsync_call_ms.add(ms)
+            calls[3] += 1
+            calls[4] += ms
         return errors
 
     def _log_round(self, unmet=()):
         """Target first, then the host-appended files dirtied for it and the channel files waiting barriers need
         (clarification 105), then the log: every commit through ``target``. While its syncs run the core's checkpoint
-        tail waits, and a slow round makes it wait a while longer (clarification 110(3))."""
+        tail waits, and a slow round makes it wait a while longer (clarification 110(3)). Answers when it read its
+        target and when every sync was done, and times its phases and syscalls (clarification 123(1))."""
         with self.raw_lock:
             target = self.store.commit_seq
+            read_at = time.monotonic()
             with self.lock:
                 files, self.dirty = self.dirty, set()
             opened = []                     # (path, descriptor, its length before the sync)
@@ -1418,10 +1526,11 @@ class Syncer:
                 frames, _, page, change, salt = self._shm()
                 self.log_syncing, began = True, time.monotonic()
                 errors = self._sync_fds([fd for _, fd, _ in opened])
+                files_at = time.monotonic()
                 if not errors and unmet:
-                    started = time.monotonic()
                     self.channel_syncs += self._sync_paths(unmet)
-                    self.channel_ms.add((time.monotonic() - started) * 1000)
+                    self.channel_ms.add((time.monotonic() - files_at) * 1000)
+                channels_at = time.monotonic()
                 if not errors:
                     errors = self._sync_fds([self.log_fd])
             finally:
@@ -1435,6 +1544,12 @@ class Syncer:
                     os.close(fd)
         if errors:
             raise errors[0]
+        parts = self.round_parts
+        parts[0] += 1
+        parts[1] += (began - read_at) * 1000
+        parts[2] += (files_at - began) * 1000
+        parts[3] += (channels_at - files_at) * 1000
+        parts[4] += (ended - channels_at) * 1000
         self.file_syncs += len(opened)
         self.log_syncs += 1
         with self.lock:
@@ -1448,9 +1563,12 @@ class Syncer:
             self.log_restarts += 1          # the log restarted since the last log round
         self.salt = salt if salt is not None else self.salt
         try:
+            began = time.monotonic()
             self.log_largest = max(self.log_largest, os.fstat(self.log_fd).st_size)
+            self._cheap(began)
         except OSError:
             pass
+        return read_at, ended
 
     def _checkpoints(self):
         """PASSIVE checkpoints on a connection of its own (``synchronous=FULL``): once BULK_FRAMES frames are left to
