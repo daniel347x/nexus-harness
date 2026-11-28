@@ -94,6 +94,18 @@ def _live_root(root):
     return os.path.realpath(root) == os.path.realpath(STATE_ROOT)
 
 
+def _rows_path(root, rows_path=None):
+    """The rows file: ``rows.sqlite3`` beside the store, or a scratch ``rows_path``, honoured only off the live state
+    root (one inside it is refused, so a scratch option can never write there)."""
+    if rows_path is None:
+        return Path(root) / ROWS_FILE
+    from .host import STATE_ROOT
+    live, path = os.path.realpath(STATE_ROOT), os.path.realpath(rows_path)
+    if path == live or path.startswith(live.rstrip(os.sep) + os.sep):
+        raise ValueError('a rows_path is a scratch path, never inside the live state root')
+    return Path(rows_path)
+
+
 def _start_mode(host):
     """``(mode, next)``: the mode this start runs in, and the stored key (what the next start reads)."""
     stored = _key(host.store.db, META_KEY)
@@ -269,11 +281,12 @@ def _stand_in(root, db, identity):
     return store
 
 
-def open_read(root):
-    """A read-only connection for rows-file answers: ``rows.sqlite3`` as ``main`` (so the row tables' names resolve
-    there), the store attached ``mode=ro`` as ``store``, ``query_only``, autocommit. Raises when the file is absent."""
+def open_read(root, rows_path=None):
+    """A read-only connection for rows-file answers: ``rows.sqlite3`` (or a scratch ``rows_path``) as ``main`` (so the
+    row tables' names resolve there), the store attached ``mode=ro`` as ``store``, ``query_only``, autocommit. Raises
+    when the file is absent."""
     root = Path(root)
-    path = root / ROWS_FILE
+    path = _rows_path(root, rows_path)
     if not path.exists():
         raise FileNotFoundError(str(path))
     db = sqlite3.connect(f'file:{quote(str(path))}?mode=ro', uri=True, timeout=READ_TIMEOUT,
@@ -290,8 +303,10 @@ def open_read(root):
 
 def _file_reader(store):
     """This store's rows-file reader, opened lazily and kept on the store object (one per Reader worker; a connection
-    belongs to its thread), reopened when the file is replaced; None while there is no usable rows file."""
-    path = Path(store.root) / ROWS_FILE
+    belongs to its thread), reopened when the file is replaced; None while there is no usable rows file. A store
+    carrying ``rows_path`` (the read-only live proof's stand-in) reads that scratch file instead."""
+    rows_path = getattr(store, 'rows_path', None)
+    path = _rows_path(store.root, rows_path)
     cached = getattr(store, '_rows_file_reader', None)
     try:
         inode = os.stat(path).st_ino
@@ -307,7 +322,7 @@ def _file_reader(store):
     reader = None
     if inode is not None:
         try:
-            db = open_read(store.root)
+            db = open_read(store.root, rows_path)
             owner = db.execute("SELECT value FROM rows_meta WHERE key='store'").fetchone()
             if owner is not None and owner[0] == store.identity:
                 reader = _stand_in(store.root, db, store.identity)
@@ -621,11 +636,23 @@ def _set_comm(name):
 
 class _Projector:
     """One Projector: the rows file, its connection (rows file as ``main``, the store attached read-only as ``store``),
-    the stand-in store the projection code writes through, and the pass loop's bookkeeping."""
+    the stand-in store the projection code writes through, and the pass loop's bookkeeping.
+
+    ``config['rows_path']`` (scratch only, refused inside the live state root) puts the rows file and everything made
+    or set aside beside it elsewhere, so a Projector can run on a store it must never write. ``config['sessions']``
+    (the read-only live proof only, with ``until_idle`` and a ``rows_path``) projects just those conversations, each
+    from an empty set through its newest event, by the same first-event and queued paths as a pass; nothing is
+    discovered, seeded from legacy (the set the proof compares against), swept or counted as debt."""
 
     def __init__(self, root, config):
         self.root = Path(root)
-        self.path = self.root / ROWS_FILE
+        self.path = _rows_path(self.root, config.get('rows_path'))
+        self.only = None
+        if config.get('sessions') is not None:
+            if not config.get('until_idle') or config.get('rows_path') is None:
+                raise ValueError('sessions is the read-only proof: it needs until_idle and a scratch rows_path')
+            self.only = [str(sid) for sid in config['sessions'] if sid]
+        self.only_pending = list(self.only or ())
         self.events_from = int(config.get('events_from') or 0)
         self.db = self.store = self.shim = self.inode = None
         self.events_through = self.legacy_seen = 0
@@ -663,9 +690,9 @@ class _Projector:
                 db = None
                 stamp = int(time.time())
                 for suffix in ('', '-wal', '-shm'):
-                    aside = self.root / f'{ROWS_FILE}{suffix}'
+                    aside = self._beside(suffix)
                     if aside.exists():
-                        aside.rename(self.root / f'{ROWS_FILE}.bad-{stamp}{suffix}')
+                        aside.rename(self._beside(f'.bad-{stamp}{suffix}'))
         if db is None:
             db = self._make(identity, epoch)
         self.db, self.inode = db, os.stat(self.path).st_ino
@@ -681,12 +708,17 @@ class _Projector:
         for sid, status in self.states.items():
             if status in ('queued', 'running'):
                 self.queued[sid] = None
-        self.sweep = sorted(self.states)
+        self.sweep = sorted(self.states) if self.only is None else None
+
+    def _beside(self, suffix):
+        """A file beside the rows file (its log, a temporary build, a set-aside copy): never elsewhere."""
+        return self.path.with_name(self.path.name + suffix)
 
     def _store_identity(self):
         """The store's identity and its store_epoch (absent: '0')."""
         db = sqlite3.connect(f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro', uri=True, timeout=1.0)
         try:
+            db.execute('PRAGMA query_only=1')
             identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
             epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
             return identity, str(epoch[0]) if epoch is not None and epoch[0] is not None else '0'
@@ -705,17 +737,18 @@ class _Projector:
     #   id=opc@projector._Projector._make,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL): the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0).,
+    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0).,
     # ]
     def _make(self, identity, epoch='0'):
         # Built whole under a temporary name, then renamed into place: a reader sees no file or all of it. A stray
-        # -wal or -shm of a removed file is set aside first, never applied to the new one.
+        # -wal or -shm of a removed file is set aside first, never applied to the new one. Every one of these files
+        # lives beside the rows file, so a scratch rows_path leaves the store's own folder untouched.
         stamp = int(time.time())
         for suffix in ('-wal', '-shm'):
-            stray = self.root / f'{ROWS_FILE}{suffix}'
+            stray = self._beside(suffix)
             if stray.exists():
-                stray.rename(self.root / f'{ROWS_FILE}.bad-{stamp}{suffix}')
-        temp = self.root / f'{ROWS_FILE}.new-{os.getpid()}'
+                stray.rename(self._beside(f'.bad-{stamp}{suffix}'))
+        temp = self._beside(f'.new-{os.getpid()}')
         for suffix in ('', '-wal', '-shm', '-journal'):
             Path(f'{temp}{suffix}').unlink(missing_ok=True)
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -770,7 +803,7 @@ class _Projector:
     #   id=opc@projector._Projector.run_pass,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=One pass = one rows-file transaction within 50 ms: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued); queued sets continued live first by backfill_rows_page; legacy debt and the start sweep; events_through and legacy_seen written; confirmations only after the commit.,
+    #   comment=One pass = one rows-file transaction within 50 ms: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued); queued sets continued live first by backfill_rows_page; legacy debt and the start sweep; events_through and legacy_seen written; confirmations only after the commit. The read-only live proof's pass takes its named conversations instead, each from an empty set, with no debt or sweep.,
     # ]
     def run_pass(self, now=time.monotonic):
         from .host import Host
@@ -785,19 +818,25 @@ class _Projector:
                     break
                 if self.delete_set(sid, deadline):
                     done_forgets.extend((sid, token) for token in self.deleting.pop(sid))
-            events = self.db.execute('SELECT seq, sid, time FROM store.events WHERE seq>? ORDER BY seq LIMIT ?',
-                                     (self.events_through, PASS_EVENTS)).fetchall()
+            events = [] if self.only is not None else self.db.execute(
+                'SELECT seq, sid, time FROM store.events WHERE seq>? ORDER BY seq LIMIT ?',
+                (self.events_through, PASS_EVENTS)).fetchall()
             first, last_seq = {}, self.events_through
             for seq, sid, at in events:
                 if sid:
                     first.setdefault(sid, seq)
                     touched.setdefault(sid, []).append((seq, at))
                 last_seq = seq
+            if self.only is not None:
+                first = dict.fromkeys(self.only_pending)  # the read-only proof's named conversations, not yet started
             through = last_seq
             for sid, seq in first.items():
                 if now() >= deadline:
-                    through = seq - 1  # this conversation and the ones after it are read again next pass
+                    if seq is not None:
+                        through = seq - 1  # this conversation and the ones after it are read again next pass
                     break
+                if self.only is not None:
+                    self.only_pending.remove(sid)
                 self.recent[sid] = self.passes
                 if self.tombstone(sid) or sid in self.deleting:
                     continue
@@ -825,8 +864,9 @@ class _Projector:
                     self.queued[sid] = backend
                 else:
                     self.queued.pop(sid, None)
-            self.legacy_debt(deadline, now)
-            self.sweep_sets(deadline, now)
+            if self.only is None:
+                self.legacy_debt(deadline, now)
+                self.sweep_sets(deadline, now)
             self.events_through = max(self.events_through, through)
             self.db.executemany('INSERT OR REPLACE INTO main.rows_meta VALUES (?,?)', [
                 ('events_through', str(self.events_through)), ('legacy_seen', str(self.legacy_seen)),
@@ -847,7 +887,7 @@ class _Projector:
         # The lag: an event committed to its rows committed, for the events this pass projected into a complete set.
         for sid in handled:
             if self.states.get(sid) == 'complete':
-                for seq, at in touched[sid]:
+                for seq, at in touched.get(sid, ()):
                     if at is not None and seq <= self.events_through:
                         self.lags.append((time.monotonic(), (committed - at) * 1000))
         self.max_pass_ms = max(self.max_pass_ms, (now() - started) * 1000)
@@ -868,6 +908,8 @@ class _Projector:
     #   comment=Seed one conversation that has no set in the rows file: copy its legacy set whole (all six tables, same epoch and built_through) in primary-key order within the pass budget, row_sets last so the set appears at once; no legacy set means an empty set (append_rows creates it). Answers True when the set is whole.,
     # ]
     def seed(self, sid, deadline, now=time.monotonic):
+        if self.only is not None:
+            return True  # the read-only proof starts every set empty: legacy is what it is compared against
         progress = self.seeding.get(sid)
         if progress is None:
             if self.db.execute('SELECT 1 FROM store.row_sets WHERE sid=?', (sid,)).fetchone() is None:
@@ -1005,10 +1047,12 @@ def _send(sock, message):
 #   id=opc@projector.main,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The Projector's whole life on its link: comm claude-projector, open or make the rows file, then passes whenever the store's data_version moves or work remains, status every 250 ms, forget requests deleted and confirmed after their commit; exits on the core's end-of-file. With until_idle (tests, scratch) it runs passes until caught up and returns its numbers.,
+#   comment=The Projector's whole life on its link: comm claude-projector, open or make the rows file, then passes whenever the store's data_version moves or work remains, status every 250 ms, forget requests deleted and confirmed after their commit; exits on the core's end-of-file. With until_idle (tests, scratch) it runs passes until caught up and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
 # ]
 def main(fd=None, config=None):
-    """Run one Projector. ``fd`` is its end of the core's link (``None`` with ``config['until_idle']``)."""
+    """Run one Projector. ``fd`` is its end of the core's link (``None`` with ``config['until_idle']``). Config:
+    ``root``, ``events_from``, ``core_pid``; scratch only ``until_idle``, ``rows_path`` and ``sessions``
+    (:class:`_Projector`)."""
     if fd is None and config is None:
         fd, config = int(sys.argv[1]), json.loads(sys.argv[2])
     config = config or {}

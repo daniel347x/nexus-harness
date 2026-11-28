@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+import claude_rows_compare as proof
 from claude_headless import projector
 from claude_headless.host import Host
 from claude_headless.rows import RowProjector
@@ -68,47 +69,12 @@ def project(host, events_from=0):
 
 
 def walk(host, sid=SID):
-    """Every page and scope of the four verbs, followed to their ends, plus their error replies."""
-    out = []
+    """Every page and scope of the four verbs, followed to their ends, plus their error replies: the read-only live
+    proof's own walk (``claude_rows_compare.verb_walk``), so these fixtures prove the walker the live store is proven
+    with."""
     eid = 'cc-' + sid
-
-    def call(name, **params):
-        try:
-            value = getattr(host, name)(eid, **params)
-        except Exception as error:
-            value = {'error': type(error).__name__, 'message': str(error)}
-        out.append([name, params, json.loads(json.dumps(value))])
-        return value
-
-    head = call('rows', limit=1)
-    for scope in sorted(head.get('counts') or {}):
-        call('rows', scope=scope)
-        start = 0
-        while start is not None:
-            page = call('rows', scope=scope, from_seq=start, limit=7)
-            start = page.get('next_from_seq')
-        for row in host.rows(eid, scope=scope, from_seq=0, limit=500)['rows']:
-            call('rows', by_origin=row['origin'], scope=scope)
-        point = [0, -1]
-        while point is not None:
-            page = call('rows_changed', scope=scope, since_changed=point[0], after_seq=point[1], limit=5)
-            point = page.get('next') if page.get('has_more') else None
-        call('row_diagnostics', scope=scope, limit=500)
-    window = [-1, None]
-    while window is not None:
-        page = call('rows', agent_window=window, limit=4)
-        window = [page['next_after_ordinal'], None] if page.get('next_after_ordinal') is not None else None
-    call('row_witnesses')
-    offset = 0
-    while offset is not None:
-        page = call('row_diagnostics', offset=offset, limit=3)
-        offset = page.get('next_offset')
-    call('rows', from_seq=1, by_origin='x')
-    call('rows', from_seq=-1)
-    call('rows', agent_window=[5, 1])
-    call('rows', scope='main', agent_window=[-1, None])
-    call('rows_changed', limit='many')
-    return out
+    return [[name, params, value] for name, params, value in
+            proof.verb_walk(lambda name, **params: getattr(host, name)(eid, **params))]
 
 
 def without(replies, key):

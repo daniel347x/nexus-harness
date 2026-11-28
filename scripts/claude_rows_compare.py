@@ -5,6 +5,11 @@ Replay and stored-rows sources share the pane's wire renderers, not a second pro
 Keep dumps and backup-API copies under /tmp/opencode/.
 Each JSONL record is one (sid, scope): rows, main-only context, diagnostics,
 witnesses, and the main scope's per-page subagent activity/registry.
+
+``--file`` is line R1's read-only proof on a store it must never write ([ap:8QQOSQ] R1.9 item 2): the Projector
+projects a sample of the store's conversations from empty sets into a private scratch rows file, then every page and
+scope of the four row verbs must answer byte for byte as the inline rows do (each set's epoch aside), and the rows file
+must render through the pane exactly as replay.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 
 
 REF_FIELDS = frozenset(('recordRef', 'callRef', 'leafRef', 'sessionRef', 'scopeRef',
@@ -445,18 +451,341 @@ def compare(left, right):
     return int(bool(mismatches))
 
 
+# ------------------------------------------------------------------- line R1: the rows file against inline rows
+
+def verb_walk(call, by_origin_rows=None):
+    """Every page and scope of the four row verbs followed to their ends, plus their error replies, as
+    ``(name, params, reply)``; ``call(name, **params)`` answers one verb, an error becomes ``{error, message}``.
+    ``by_origin_rows`` bounds the exact-origin lookups per scope (evenly spaced; None: every row). A continuation that
+    makes no progress ends its walk, so a wrong reply can never loop."""
+    def ask(name, **params):
+        return _ask(call, name, params)
+
+    head = ask('rows', limit=1)
+    yield 'rows', {'limit': 1}, head
+    for scope in sorted(head.get('counts') or {}):
+        yield 'rows', {'scope': scope}, ask('rows', scope=scope)
+        start, origins = 0, []
+        while start is not None:
+            page = ask('rows', scope=scope, from_seq=start, limit=7)
+            yield 'rows', {'scope': scope, 'from_seq': start, 'limit': 7}, page
+            origins.extend(row['origin'] for row in page.get('rows') or ())
+            start = page.get('next_from_seq') if (page.get('next_from_seq') or 0) > start else None
+        if by_origin_rows is not None and len(origins) > by_origin_rows:
+            step = len(origins) / by_origin_rows
+            origins = [origins[int(n * step)] for n in range(by_origin_rows)]
+        for origin in origins:
+            yield 'rows', {'by_origin': origin, 'scope': scope}, ask('rows', by_origin=origin, scope=scope)
+        point = [0, -1]
+        while point is not None:
+            page = ask('rows_changed', scope=scope, since_changed=point[0], after_seq=point[1], limit=5)
+            yield 'rows_changed', {'scope': scope, 'since_changed': point[0], 'after_seq': point[1], 'limit': 5}, page
+            following = page.get('next') if page.get('has_more') else None
+            point = following if following is not None and list(following) > list(point) else None
+        yield 'row_diagnostics', {'scope': scope, 'limit': 500}, ask('row_diagnostics', scope=scope, limit=500)
+    window = [-1, None]
+    while window is not None:
+        page = ask('rows', agent_window=window, limit=4)
+        yield 'rows', {'agent_window': window, 'limit': 4}, page
+        after = page.get('next_after_ordinal')
+        window = [after, None] if after is not None and after > window[0] else None
+    yield 'row_witnesses', {}, ask('row_witnesses')
+    offset = 0
+    while offset is not None:
+        page = ask('row_diagnostics', offset=offset, limit=3)
+        yield 'row_diagnostics', {'offset': offset, 'limit': 3}, page
+        offset = page.get('next_offset') if (page.get('next_offset') or 0) > offset else None
+    for params in ({'from_seq': 1, 'by_origin': 'x'}, {'from_seq': -1}, {'agent_window': [5, 1]},
+                   {'scope': 'main', 'agent_window': [-1, None]}):
+        yield 'rows', params, ask('rows', **params)
+    yield 'rows_changed', {'limit': 'many'}, ask('rows_changed', limit='many')
+
+
+def _ask(call, name, params):
+    try:
+        value = call(name, **params)
+    except Exception as error:
+        value = {'error': type(error).__name__, 'message': str(error)}
+    return json.loads(json.dumps(value))
+
+
+def _without_epoch(value):
+    if isinstance(value, dict) and 'epoch' in value:
+        value = {k: v for k, v in value.items() if k != 'epoch'}
+    return value
+
+
+def verb_compare(expected, actual, by_origin_rows=None, keep=10):
+    """One conversation, byte for byte: every call of ``expected``'s walk is asked of ``actual`` and both replies are
+    compared as JSON text (key order included) with the set's epoch removed, the one value R1.5 lets differ for a set
+    the Projector started empty. Answers ``(calls, mismatches, paths)``; paths name keys, never values."""
+    calls = mismatches = 0
+    paths = []
+    for name, params, value in verb_walk(expected, by_origin_rows):
+        other = _ask(actual, name, params)
+        calls += 1
+        left, right = _without_epoch(value), _without_epoch(other)
+        if json.dumps(left, ensure_ascii=False) != json.dumps(right, ensure_ascii=False):
+            mismatches += 1
+            if len(paths) < keep:
+                shown = {k: ('<origin>' if k == 'by_origin' else v) for k, v in params.items()}
+                found = list(differences(left, right))[:4] or ['(key order)']
+                paths.append(f'{name} {json.dumps(shown, sort_keys=True)}: {" ".join(found)}')
+    return calls, mismatches, paths
+
+
+def _read_only(store_type, path, **attributes):
+    """A Store-shaped read-only stand-in on ``host.sqlite3`` (mode=ro, query_only, autocommit), never Store's writing
+    constructor; ``rows_projection`` and ``rows_path`` choose how projector.answer reads it."""
+    class ReadOnlyStore(store_type):
+        def __init__(self):
+            self.root = path
+            self.db = sqlite3.connect((path / 'host.sqlite3').as_uri() + '?mode=ro', uri=True, isolation_level=None,
+                                      check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute('PRAGMA query_only=1')
+            self.identity = self.db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+            self.dirty, self.depth = {}, 0
+            self.__dict__.update(attributes)
+
+    return ReadOnlyStore()
+
+
+def _closed(store):
+    reader = getattr(store, '_rows_file_reader', None)
+    if reader is not None and reader[1] is not None:
+        reader[1].db.close()
+    store.db.close()
+
+
+def proof_heads(db, sid):
+    """One snapshot of both files for one conversation, on a connection with the rows file as main and the store
+    attached: ``(newest event, legacy (status, built_through, epoch), rows file (status, built_through, epoch))``."""
+    def head(row):
+        if row is None:
+            return None
+        try:
+            body = json.loads(row[0])
+            return body.get('status'), body.get('built_through'), body.get('epoch')
+        except ValueError:
+            return 'unparsable', None, None
+    db.execute('BEGIN')
+    try:
+        newest = db.execute('SELECT COALESCE(MAX(seq),0) FROM store.events WHERE sid=?', (sid,)).fetchone()[0]
+        legacy = head(db.execute('SELECT body FROM store.row_sets WHERE sid=?', (sid,)).fetchone())
+        filed = head(db.execute('SELECT body FROM main.row_sets WHERE sid=?', (sid,)).fetchone())
+    finally:
+        db.execute('ROLLBACK')
+    return newest, legacy, filed
+
+
+def proof_sample(store, args):
+    """The conversations to prove: ``--sessions`` (a list, or all), and ``--sample N`` more chosen by sha256(sid) among
+    sets that are eligible, idle and at most ``--max-events`` long, so a rerun proves the same ones."""
+    explicit = [] if args.sample is not None and args.sessions == 'all' else session_ids(store, args.sessions)
+    chosen = list(explicit)
+    if args.sample:
+        candidates = sorted((row[0] for row in store.db.execute("SELECT sid FROM row_sets WHERE sid!=''")),
+                            key=lambda sid: hashlib.sha256(sid.encode()).hexdigest())
+        picked = 0
+        for sid in candidates:
+            if picked >= args.sample:
+                break
+            if sid in chosen or rows_eligibility(store, sid) is not None or idle_reason(store, sid, args):
+                continue
+            if store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] > args.max_events:
+                continue
+            chosen.append(sid)
+            picked += 1
+    return chosen
+
+
+def idle_reason(store, sid, args):
+    """'live' while a conversation's newest event is younger than ``--idle-seconds`` (0: no bound): it may move under
+    the proof."""
+    if not args.idle_seconds:
+        return None
+    newest = store.db.execute('SELECT time FROM events WHERE sid=? ORDER BY seq DESC LIMIT 1', (sid,)).fetchone()
+    return 'live' if newest is None or newest[0] is None or time.time() - newest[0] < args.idle_seconds else None
+
+
+def dump_each(reader, live, open_store, sids, source, out, unreadable):
+    """write_dump one conversation at a time, each in its own short read snapshot (the store's log is never held for a
+    whole sample), into one private dump."""
+    failures = 0
+    out = Path(out)
+    part = out.with_suffix('.part')
+    with out.open('w', encoding='utf-8') as output:
+        out.chmod(0o600)
+        for sid in sids:
+            store = open_store()
+            try:
+                failures += write_dump(reader, live, store, [sid], source, part, unreadable)
+            finally:
+                store.db.rollback()
+                store.db.close()
+            output.write(part.read_text(encoding='utf-8'))
+            part.unlink()
+    return int(bool(failures))
+
+
+# @beacon[
+#   id=opc@claude_rows_compare.file_read_only,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=Line R1's live proof, read-only (R1.9 item 2): the Projector projects a sample of the store's conversations from empty sets into a private scratch rows_path, never the store's folder; every page and scope of the four verbs then answers byte for byte as inline, epoch aside, checked in lockstep with a before/after snapshot of both files; and the rows file renders through the pane as replay. Moved or ineligible sessions are named, never compared.,
+# ]
+def file_read_only(args):
+    """Line R1's read-only live proof: exit 0 equal, 1 a mismatch or a set the Projector could not finish."""
+    root = Path(args.raw_root).expanduser().resolve()
+    if args.store and Path(args.store).expanduser().resolve() != root:
+        raise ValueError('--file reads the store and its raw frames from one root: --store must equal --raw-root')
+    scratch = Path('/tmp/opencode').resolve()
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else Path(
+        tempfile.mkdtemp(prefix='claude-rows-file-', dir=scratch))
+    if not out_dir.is_relative_to(scratch):
+        raise ValueError('--out-dir must be private scratch under /tmp/opencode/')
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rows_path = out_dir / 'rows.sqlite3'
+    if any(out_dir.glob('rows.sqlite3*')):
+        raise ValueError('--out-dir already holds a rows file: each proof projects into a fresh one')
+    tree = Path(__file__).resolve().parents[1]
+    reader, live, storage = load_tree(tree)
+    projector = importlib.import_module('claude_headless.projector')
+    if not Path(projector.__file__).resolve().is_relative_to(tree):
+        raise ValueError('reference-tree import was shadowed by an already imported module')
+    started = time.time()
+    store = open_copy(storage.Store, root, root)  # mode=ro, one snapshot for choosing
+    try:
+        sids = proof_sample(store, args)
+        included, excluded = [], []
+        for sid in sids:
+            reason = rows_eligibility(store, sid) or idle_reason(store, sid, args)
+            if reason is None:
+                included.append(sid)
+            else:
+                excluded.append({'sid': sid, 'reason': reason})
+                print(f'EXCLUDED {sid}: {reason}', flush=True)
+    finally:
+        store.db.rollback()
+        store.db.close()
+    events = 0
+    numbers = projector.main(None, {'root': str(root), 'rows_path': str(rows_path), 'sessions': included,
+                                    'until_idle': True}) if included else None
+    projected_s = round(time.time() - started, 3)
+    inline = _read_only(storage.Store, root, rows_projection='inline')
+    filed = _read_only(storage.Store, root, rows_projection='file', rows_path=rows_path)
+    heads = projector.open_read(root, rows_path) if included else None
+    failed, compared, verb_calls, verb_mismatches = [], [], 0, 0
+    try:
+        for sid in included:
+            eid = 'cc-' + sid
+            before = proof_heads(heads, sid)
+            newest, legacy, file_set = before
+            events += heads.execute('SELECT COUNT(*) FROM store.events WHERE sid=?', (sid,)).fetchone()[0]
+            if file_set is None or file_set[0] != 'complete':
+                why = 'file-' + (file_set[0] if file_set else 'absent')
+                failed.append({'sid': sid, 'reason': why})
+                print(f'FAILED {sid}: {why}', flush=True)
+                continue
+            moved = ('moved:legacy' if legacy is None or legacy[0] != 'complete' or legacy[1] != newest else
+                     'moved:events' if file_set[1] != newest else None)
+            if moved:
+                excluded.append({'sid': sid, 'reason': moved})
+                print(f'EXCLUDED {sid}: {moved} newest={newest} legacy={legacy[:2] if legacy else None} '
+                      f'file={file_set[:2]}', flush=True)
+                continue
+
+            def inline_call(name, **params):
+                inline.db.execute('BEGIN')
+                try:
+                    return projector.answer(inline, name, {'execution_id': eid, **params})
+                finally:
+                    inline.db.execute('ROLLBACK')
+
+            def file_call(name, **params):
+                return projector.answer(filed, name, {'execution_id': eid, **params})
+
+            calls, mismatches, paths = verb_compare(inline_call, file_call, args.by_origin_rows)
+            if proof_heads(heads, sid) != before:
+                excluded.append({'sid': sid, 'reason': 'moved:during-walk'})
+                print(f'EXCLUDED {sid}: moved:during-walk', flush=True)
+                continue
+            verb_calls += calls
+            verb_mismatches += mismatches
+            compared.append(sid)
+            print(f'{sid}: verbs calls={calls} mismatches={mismatches} epoch_same={legacy[2] == file_set[2]}', flush=True)
+            for path in paths:
+                print(f'MISMATCH {sid} {path}', flush=True)
+    finally:
+        if heads is not None:
+            heads.close()
+        _closed(inline)
+        _closed(filed)
+    wire = None
+    if compared:
+        replay, rows = out_dir / 'replay.jsonl', out_dir / 'file.jsonl'
+        unreadable = {}
+        dump_each(reader, live, lambda: open_copy(storage.Store, root, root), compared, 'replay', replay, unreadable)
+
+        def file_store():
+            class FileCopyStore(storage.Store):
+                """The rows file as main and the store attached read-only (projector.open_read): the row tables
+                resolve in the rows file, events, sessions and receipts in the store."""
+                def __init__(self):
+                    self.root = root
+                    self.db = projector.open_read(root, rows_path)
+                    self.db.execute('BEGIN')
+                    self.identity = self.db.execute("SELECT value FROM store.meta WHERE key='identity'").fetchone()[0]
+                    self.dirty = {}
+            return FileCopyStore()
+
+        dump_each(reader, live, file_store, compared, 'rows', rows, unreadable)
+        if unreadable:
+            for sid, reason in sorted(unreadable.items()):
+                failed.append({'sid': sid, 'reason': reason})
+                print(f'FAILED {sid}: {reason}', flush=True)
+            for path in (replay, rows):
+                omit_unreadable(path, unreadable)
+        wire = {'sessions': len(set(compared) - set(unreadable)), 'exit': compare(replay, rows),
+                'replay_sha256': file_sha256(replay), 'file_sha256': file_sha256(rows)}
+    result = int(bool(failed or verb_mismatches or not compared or (wire and wire['exit'])))
+    # What the Projector made lives beside the scratch rows_path; the store's folder must hold no rows file of ours.
+    beside_store = sorted(p.name for p in root.glob('rows.sqlite3*'))
+    report = {'requested_sessions': len(sids), 'projected_sessions': len(included), 'compared_sessions': len(compared),
+              'events': events, 'excluded': excluded, 'failed': failed, 'projector': numbers,
+              'projected_seconds': projected_s, 'verbs': {'calls': verb_calls, 'mismatches': verb_mismatches},
+              'wire': wire, 'rows_files_beside_store': beside_store, 'rows_path': str(rows_path), 'exit': result}
+    report_path = out_dir / 'file-report.json'
+    with report_path.open('w', encoding='utf-8') as output:
+        report_path.chmod(0o600)
+        json.dump(report, output, indent=2)
+        output.write('\n')
+    print('FILE ' + json.dumps({k: v for k, v in report.items() if k != 'excluded'}, sort_keys=True), flush=True)
+    print(f'private outputs: {out_dir}', flush=True)
+    return result
+
+
 # @beacon[
 #   id=opc@claude_rows_compare.main,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Copy proofs and the single-snapshot read-only activation check; private JSONL dumps compare every scope and main-page agent placement without publishing bodies.,
+#   comment=Copy proofs, the single-snapshot read-only activation check, and line R1's read-only file proof (--file); private JSONL dumps compare every scope and main-page agent placement without publishing bodies.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--live-read-only', action='store_true')
+    parser.add_argument('--file', action='store_true',
+                        help="line R1's proof: the Projector's rows file against the inline rows, read-only")
     parser.add_argument('--store', help='activation snapshot DB directory; defaults to --raw-root')
     parser.add_argument('--raw-root', help='activation snapshot raw state directory')
     parser.add_argument('--sessions', default='all')
+    parser.add_argument('--sample', type=int, help='--file: this many more sessions, chosen by sha256(sid)')
+    parser.add_argument('--max-events', type=int, default=60000, help='--file --sample: longest session sampled')
+    parser.add_argument('--idle-seconds', type=float, default=600.0,
+                        help='--file: exclude a session whose newest event is younger (0: none)')
+    parser.add_argument('--by-origin-rows', type=int, default=50,
+                        help='--file: exact-origin lookups per scope (0: every row)')
     parser.add_argument('--out-dir', help='activation dumps/report under /tmp/opencode/ (private)')
     commands = parser.add_subparsers(dest='command')
     proof = commands.add_parser('dump')
@@ -470,12 +799,18 @@ def main(argv=None):
     equal.add_argument('a')
     equal.add_argument('b')
     args = parser.parse_args(argv)
-    if args.live_read_only:
+    if args.file:
+        if args.live_read_only or args.command or not args.raw_root:
+            parser.error('--file needs --raw-root, no subcommand and not --live-read-only')
+        args.by_origin_rows = args.by_origin_rows or None
+    elif args.live_read_only:
         if args.command or not args.raw_root:
             parser.error('--live-read-only needs --raw-root and no subcommand')
     elif args.command is None or args.out_dir:
-        parser.error('choose dump, compare, or --live-read-only')
+        parser.error('choose dump, compare, --live-read-only or --file')
     try:
+        if args.file:
+            return file_read_only(args)
         if args.live_read_only:
             return live_read_only(args)
         return dump(args) if args.command == 'dump' else compare(args.a, args.b)
