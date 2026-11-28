@@ -655,7 +655,8 @@ several quick programs; a full program only when Dan's words ask for one (PROGRA
 `--row` defaults to `FORKLIFT.seed_launch`, and its labels and title say forklift; any fork may launch
 without it. On any of Dan's names the Manager does zero preparation: one background call with a title
 naming its part, a one-line "which title does what" for several, and back to Dan in under 15 s. Any check
-the fork can do, the Manager does not.
+the fork can do, the Manager does not. The one exception is a line before the call naming any ✋ item the
+fork's job rests on.
 
 **Its reads.** The first message goes at once, without waiting for any gather: the one text, the `always`
 group (the quick worker's rules, carrying PLAN, THEN READ) and a menu of the held-back reads. The call

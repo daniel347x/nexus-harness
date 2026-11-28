@@ -2723,7 +2723,7 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every fork's one first-message text: the reader-keyed FORK head and call line, its own low-context choice, the job, the quick worker's rules, what this fork may turn into (answer itself, engage programs, offer a chosen program which may decline, start quick programs after the launch reads; a full program only on Dan's words; PROGRAM ENGAGEMENT, a routing read, named as the guidelines), the held-back routing and launch groups read through seat fork-reads, overlap routing, helpers, and the report: ROUTE, the Worker id line, a Purpose per launch, the Programs block, the human child through seat report (--no-human for a boom). The --forklift hint only asks for both groups in the first batch.,
+#   comment=Every fork's one first-message text: the reader-keyed FORK head (Dan's own words versus the Manager's reading, an Interpretations and decisions item included) and call line, its own low-context choice, the job, the quick worker's rules, what this fork may turn into (answer itself, engage programs, offer a chosen program which may decline, start quick programs after the launch reads; a full program only on Dan's words; PROGRAM ENGAGEMENT, a routing read, named as the guidelines), the held-back routing and launch groups read through seat fork-reads, overlap routing, helpers, and the report: ROUTE, the Worker id line, a Purpose per launch, the Programs block, the human child through seat report (--no-human for a boom). The --forklift hint only asks for both groups in the first batch.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2762,7 +2762,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "One difference survives the copy: Dan's own messages are his words, and what the Manager wrote about what "
             "he said, decided or wants is the Manager's reading. Before you write a decision, rule or requirement into "
             "a job, Brief, spec, gate or result as Dan's, find it in his own messages above and quote it; otherwise "
-            "attribute it to the Manager, or to the report it came from. "
+            "attribute it to the Manager, or to the report it came from. An item in a ✋ *Interpretations and "
+            "decisions* list, wherever you see one, is the Manager's reading or choice, never Dan's unless his own "
+            "words above confirm it: carry any your job rests on as the Manager's, and expect a correction by steer. "
             "The call that created you is the "
             f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "

@@ -131,7 +131,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `oc.sh seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"`.
   "Run", "kick off", "launch" or "start" a program means it too; you launch a program yourself only when
   Dan asks you to, or when the call is refused (below). On any of these, zero preparation: one call with a
-  title naming its part, back to Dan in under 15 s; any check the fork can do, you do not. **The fork
+  title naming its part, back to Dan in under 15 s; any check the fork can do, you do not. The one
+  exception is a line before the call naming any ✋ item the fork's job rests on. **The fork
   decides as it goes:** it does the job itself, runs a boom, steers, follows up with a program or offers
   it the request (a program the fork chose may decline, and the request stays the fork's), and launches
   zero, one or several quick programs; a full program only when Dan's words ask for one. It routes by

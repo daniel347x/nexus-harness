@@ -1680,7 +1680,8 @@ of the Board remain the primary Manager's. The final message has a ROUTE line an
 after its first line; a reported STEERED, WAITING or ASK DAN route exits 0 and is relayed by the
 Manager in one line without its own reconnaissance. On "forklift X", that Manager does zero preparation: one
 background call titled for its part, a one-line "which title does what" for several, and back to Dan
-in under 15 s; any check the forklift can do, the Manager does not.
+in under 15 s; any check the forklift can do, the Manager does not. The one exception is a line before
+the call naming any ✋ item the forklift's job rests on.
 A host without `manager_fork` refuses (exit 8). Only this Manager-fork start also waits for
 native input readiness: a background copy's orphan-notice startup result must be followed by an idle
 state push (an initialize readback saying idle is not that witness). Within the same `READY_BUDGET`,
