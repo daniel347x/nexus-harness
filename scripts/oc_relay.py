@@ -1557,6 +1557,12 @@ def spawn_owner(store: SeriesStore) -> tuple[int, str | None]:
     return process.pid, process_start(process.pid)
 
 
+def plain_code(code):
+    """A seat wait may return an oc_doorbell.Outcome (an int carrying a headline); the relay stores codes in its state,
+    which is deep-copied and written as JSON, so keep only the integer."""
+    return int(code) if isinstance(code, int) else code
+
+
 class Runtime:
     """Thin adapters only: seat starts and waits stay in their existing owners."""
     async def _read(self, handle):
@@ -1667,7 +1673,7 @@ class Runtime:
         output = io.StringIO()
         try:
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                code = oc_seat.wait_any(sid, max_s=5, tail=0)
+                code = plain_code(oc_seat.wait_any(sid, max_s=5, tail=0))
             return code, output.getvalue()
         except SystemExit as exc:
             return (exc.code if isinstance(exc.code, int) else 1), output.getvalue() + str(exc)
@@ -1687,7 +1693,7 @@ class Runtime:
             try:
                 with contextlib.redirect_stdout(ThreadOutput(output, sys.stdout)), \
                         contextlib.redirect_stderr(ThreadOutput(output, sys.stderr)):
-                    answer["code"] = oc_seat.cmd_resume(args)
+                    answer["code"] = plain_code(oc_seat.cmd_resume(args))
                 answer["guard_refused"] = answer["code"] == 3
             except (SystemExit, oc_backend.SeatError) as exc:
                 answer.update(code=getattr(exc, "exit_code", 1), guard_refused=True, error=str(exc))
@@ -1710,8 +1716,8 @@ class Runtime:
         output = io.StringIO()
         try:
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                code = (oc_seat.do_wait(sid, 5, after=scope["after"], tail=0) if scope["backend"] == "opencode"
-                        else oc_seat.oc_claude.wait(scope["sid"], max_s=5, tail=0))
+                code = plain_code(oc_seat.do_wait(sid, 5, after=scope["after"], tail=0) if scope["backend"] == "opencode"
+                                  else oc_seat.oc_claude.wait(scope["sid"], max_s=5, tail=0))
             if code == 0:
                 # A persisted pre-send scope is not proof of a new completed turn.
                 if scope["backend"] == "opencode":

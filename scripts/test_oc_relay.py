@@ -2076,6 +2076,21 @@ def test_r2_wait_back_keeps_the_scope_and_never_accepts_the_old_turn(monkeypatch
     assert R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2})[0] == 0
 
 
+def test_r2_wait_codes_are_plain_ints_the_state_can_deep_copy(monkeypatch):
+    # A still-running seat wait returns oc_doorbell.Outcome (an int with a headline); the relay keeps the code in its
+    # state, which is deep-copied: an Outcome there crashed Series 3 of U26 with "missing ... 'headline'".
+    import copy
+    import oc_doorbell
+    import oc_seat
+    running = oc_doorbell.Outcome(2, "⏳ still running")
+    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, maximum, **kw: running)
+    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, **kw: running)
+    for code, _ in (R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2}),
+                    R.Runtime().wait_leg("ses_leg")):
+        assert code == 2 and type(code) is int
+        assert copy.deepcopy({"last_wait": {"code": code}}) == {"last_wait": {"code": 2}}
+
+
 def test_r2_back_stall_is_w2_not_a_context_guard_refusal(process_fixture):
     runtime = BackRuntime()
     runtime.resume_leg = lambda *a: {"code": 3, "text": "Native scoped wait is open",
