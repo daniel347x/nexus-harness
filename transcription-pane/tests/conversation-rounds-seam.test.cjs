@@ -97,7 +97,14 @@ function scenario(data, initial, {backend = 'claude', history = false} = {}) {
     lastCall = {key, items, options};
     return f.tracker.rounds(key, counter.wrap(items), options);
   }};
-  const host = {nodeOf: () => null, tracker: () => tracker, tasks: () => tasks,
+  const mounted = new Map();
+  const nodeOf = id => {
+    const row = model.run.rowsById.get(id);
+    if (!row) return null;
+    if (!mounted.has(id)) mounted.set(id, {fixtureNode: 'row ' + row.seq});
+    return mounted.get(id);
+  };
+  const host = {nodeOf, tracker: () => tracker, tasks: () => tasks,
     epoch: () => outlineEnabled ? model.run.epoch : null,
     outlineEnd: () => model.run.rowsById.get(model.run.order[0])?.seq ?? 0, keepReading: () => true,
     readPage: async ({fromSeq}) => ({fileEpoch: model.run.epoch,
@@ -121,7 +128,7 @@ function scenario(data, initial, {backend = 'claude', history = false} = {}) {
     assert.deepEqual(actualFacts, expectedFacts, 'the seam ledger equals a full regroup with the same history');
     return {result, facts: actualFacts, accesses, options: lastCall.options};
   }
-  return {data, model, owner, call, values, counter,
+  return {data, model, owner, host, call, values, counter,
     setTasks(value) { tasks = value; },
     setKey(value) { descriptor = {...descriptor, key: value}; },
     async outline() { outlineEnabled = true; await owner.start(); }};
@@ -197,6 +204,57 @@ test('P4.47 seam regrouping equals a full regroup at 1,290 and 5,700 rows', depe
         for (const event of data.events) if (event.seq % 10 === 7) event.turnEnd = 'completed';
       }
       t.diagnostic('Fixture SHA-256: ' + createHash('sha256').update(JSON.stringify(data)).digest('hex'));
+
+      // Every child also checks the live join-once transition, including the History fixture variants.
+      // A tool-only row at the head belongs to the outline's earlier reply until the next full regroup detaches it.
+      {
+        const initial = data.events.slice(8, 20).map(row => row.seq === 8 ? {...row,
+          kind: 'assistant', originKind: 'assistant', isMeta: false, text: '', textBytes: 0,
+          calls: data.events[4].calls.map(call => ({...call, id: 'golden-outline-tool-8', callRef: 'golden-outline-call-8'}))} : row);
+        const live = scenario(data, initial, {backend});
+        await live.outline();
+        const outline = live.owner.outlineView();
+        assert.equal(outline.end, 8);
+        const id = data.events[7].star.key;
+        const joined = live.call().facts.rounds.find(entry => entry.id === id);
+        assert.equal(joined.node, null);
+        assert.deepEqual(joined.nodes, [{fixtureNode: 'row 8'}]);
+        const appended = data.events.slice(20, 30);
+        live.model.commit([...initial, ...appended], {append: appended, tail: appended.map(live.model.idOf)});
+        const detached = live.call().facts.rounds.find(entry => entry.id === id);
+        assert.equal(live.owner.outlineView(), outline, 'the live append keeps the joined outline object');
+        assert.deepEqual(detached.info, joined.info, 'detachment keeps the earlier reply facts');
+        assert.equal(detached.node, null);
+        assert.deepEqual(detached.nodes, []);
+        live.owner.dispose();
+      }
+
+      // The same failed outline object is first too short to join, then reaches a prepended page.
+      {
+        const initial = data.events.slice(8, 20), short = scenario(data, initial, {backend, history});
+        let pages = 0;
+        short.host.readPage = async ({fromSeq}) => {
+          if (++pages === 1) return {fileEpoch: short.model.run.epoch,
+            sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef,
+            events: data.events.slice(fromSeq, 4), rowsAhead: true};
+          throw Object.assign(new Error('Fixture outline read failed on its second page.'), {code: 503});
+        };
+        await short.outline();
+        const outline = short.owner.outlineView();
+        assert.equal(outline.end, 4);
+        assert.equal(short.owner.outline().state, 'failed');
+        const before = short.call().facts, prepended = data.events.slice(4, 8);
+        short.model.commit([...prepended, ...initial], {prepend: prepended, head: prepended.map(short.model.idOf)});
+        const after = short.call().facts;
+        assert.equal(short.owner.outlineView(), outline, 'the prepend first joins the same failed outline object');
+        for (const seq of [1, 2, 3]) {
+          const id = data.events[seq].star.key;
+          assert.ok(!before.rounds.some(entry => entry.id === id));
+          assert.ok(after.rounds.some(entry => entry.id === id), 'the first join adds the earlier reply at ' + seq);
+        }
+        short.owner.dispose();
+      }
+
       const middle = Math.floor(size / 20) * 10;
       let resident = data.events.slice(middle, middle + 40);
       const f = scenario(data, resident, {backend, history});
@@ -216,6 +274,18 @@ test('P4.47 seam regrouping equals a full regroup at 1,290 and 5,700 rows', depe
         .map((row, i) => ({...row, text: 'Simultaneous replacement ' + i + '.', textBytes: 27}));
       const replacements = new Map(two.map(row => [row.seq, row]));
       commit(resident.map(row => replacements.get(row.seq) || row), {upsert: two});
+
+      // History refills either removed edge from its ordinary, node-less outline.
+      if (history) {
+        const current = new Map(resident.map(row => [row.seq, row]));
+        f.host.outlineEnd = () => Infinity;
+        f.host.readPage = async ({fromSeq}) => ({fileEpoch: f.model.run.epoch,
+          sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef,
+          events: data.events.filter(row => row.seq >= fromSeq).map(row => current.get(row.seq) || row), rowsAhead: false});
+        await f.outline();
+        assert.equal(f.owner.outlineView().end, size);
+        f.call();
+      }
 
       let removed = resident.slice(0, 10);
       commit(resident.slice(10), {remove: removed.map(row => ({rowId: f.model.idOf(row), side: 'head', reason: 'window'}))});
