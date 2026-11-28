@@ -59,9 +59,11 @@ def pre_stop_record(h, monkeypatch, outcome):
     gate = restart.RestartControl(Path(h.state_root).parent / 'pre-stop-control.json')
     gate.initialize()
     if outcome == 'refused':
+        # In id order, as every paging host answers `list` (and the client helpers' old way: C4): the ready session
+        # is read, and closed, before the initializing one refuses the restart.
         h.rows = [rec(9001, state='ready', owner='host'), rec(9002, state='initializing', owner='host',
-            execution_id='cc-22222222-2222-4222-8222-222222222222',
-            native_uuid='22222222-2222-4222-8222-222222222222')]
+            execution_id='cc-42222222-2222-4222-8222-222222222222',
+            native_uuid='42222222-2222-4222-8222-222222222222')]
         h.witnesses.update({9001: wit(9001), 9002: wit(9002)})
     elif outcome == 'cancelled':
         gate.cancel()

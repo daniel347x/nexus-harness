@@ -299,6 +299,7 @@ class Connected:
 @pytest.mark.parametrize('seed', SEEDS)
 def test_search_sid_reads_only_what_the_id_can_name_and_admits_as_today(tmp_path, seed, monkeypatch):
     host, rng, records = store(tmp_path, seed)
+    real_handle = oc_claude_view.claude_handle
     try:
         new, old, seen = adapters(host)
         some = rng.choice([r for r in records if not r.get('archived')])['execution_id']
@@ -308,8 +309,10 @@ def test_search_sid_reads_only_what_the_id_can_name_and_admits_as_today(tmp_path
             for title in (None, 'session'):
                 args = SimpleNamespace(sid=sid, program=None, title=title, agent=None, since=None)
                 answers = []
-                for call in (old, new):
-                    monkeypatch.setattr(oc_backend, 'connect', lambda **kw: Connected(call))
+                for call, handle in ((old, lambda value: (None, None)), (new, real_handle)):
+                    # today: the bare read whatever the sid (no handle is ever narrowed); then the converted read
+                    monkeypatch.setattr(oc_claude_view, 'claude_handle', handle)
+                    monkeypatch.setattr(oc_backend, 'connect', lambda _call=call, **kw: Connected(_call))
                     live = set()
                     answers.append((oc_search.claude_sessions(args, _live_ids=live), live))
                 (today, every), (mine, named) = answers
@@ -327,7 +330,10 @@ def test_search_sid_reads_only_what_the_id_can_name_and_admits_as_today(tmp_path
 
 def narrowed(sid):
     """`--sid cc-…` naming an exact id or 8 or more hex: the only search filter a host index answers."""
-    return bool(sid and sid.startswith('cc-') and oc_claude_view.claude_handle(sid) != (None, None))
+    return bool(sid and sid.startswith('cc-') and CLAUDE_HANDLE(sid) != (None, None))
+
+
+CLAUDE_HANDLE = oc_claude_view.claude_handle
 
 
 # ------------------------------------------------------------------------------------------------- fault_rows
