@@ -233,6 +233,34 @@ class Split:
                                     for name, entry in self.by_thread.items()}}
 
 
+def exact_cut(host, path):
+    """``powercut``'s exact cut (R2's crash proof, [ap:4TPQTC]): on SIGUSR1 a thread freezes R2's Syncer (``hold``
+    set, ``checkpoint_lock`` taken: no channel sync, log round or checkpoint completes), waits until no cycle runs,
+    writes its ``durable`` map to ``path`` and kills this process at once, so nothing is synced between the map and
+    the kill. Only for a host whose ``syncer`` runs (group mode); R2's files are not touched."""
+    import signal
+    import threading
+    syncer = getattr(host, 'syncer', None)
+    if syncer is None:
+        return False
+
+    def freeze():
+        started = time.monotonic()
+        syncer.hold.set()
+        locked = syncer.checkpoint_lock.acquire(timeout=10)
+        while syncer.in_cycle and time.monotonic() - started < 10:
+            time.sleep(.001)
+        record = {'durable': syncer._durable(), 'checkpoint_lock': locked, 'in_cycle': syncer.in_cycle,
+                  'frozen_ms': round((time.monotonic() - started) * 1000, 3), 'at': time.time()}
+        temporary = Path(str(path) + '.tmp')
+        temporary.write_text(json.dumps(record))
+        os.replace(temporary, path)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    signal.signal(signal.SIGUSR1, lambda signum, frame: threading.Thread(target=freeze, daemon=True).start())
+    return True
+
+
 class SplitPart:
     """K0's serve part: time only the serving loop."""
 
@@ -259,6 +287,8 @@ def main(argv=None):
     parser.add_argument('--sync', choices=('inline', 'group'), default=None,
                         help="R2's sync mode for this scratch host (a tree without R2's syncer ignores it)")
     parser.add_argument('--split', action='store_true', help='time every step and every commit (rig_split)')
+    parser.add_argument('--freeze-file', default=None,
+                        help="powercut: on SIGUSR1 freeze R2's Syncer, write its durable map here, die (exact_cut)")
     parser.add_argument('--frame-rate', default='15')
     parser.add_argument('--hook-every', default='5')
     parser.add_argument('--permission-every', default='10')
@@ -325,6 +355,8 @@ def main(argv=None):
     if split is not None:
         host.health_parts.append(lambda: {'rig_split': split.view()})
         host.serve_parts.insert(0, SplitPart(split))
+    if args.freeze_file:
+        print(json.dumps({'rig_host': 'exact_cut', 'armed': exact_cut(host, args.freeze_file)}), flush=True)
     print(json.dumps({'rig_host': 'constructed', 'pid': os.getpid(), 'seconds': round(time.monotonic() - started, 3),
                       'startup': host.startup}), flush=True)
     asyncio.run(host.serve())

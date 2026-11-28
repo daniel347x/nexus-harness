@@ -37,6 +37,7 @@ def options():
                       ('CLAUDE_RIG_SMALL', '--small'), ('CLAUDE_RIG_LIVE', '--live'),
                       ('CLAUDE_RIG_CALLERS', '--callers'), ('CLAUDE_RIG_ROWS', '--rows'),
                       ('CLAUDE_RIG_SYNC', '--sync'), ('CLAUDE_RIG_KILL_AFTER', '--kill-after'),
+                      ('CLAUDE_RIG_SENDERS', '--senders'),
                       ('CLAUDE_RIG_HOLD', '--hold'), ('CLAUDE_RIG_FREEZE', '--freeze'), ('CLAUDE_RIG_FLOOD', '--flood'),
                       ('CLAUDE_RIG_SLOW', '--slow'), ('CLAUDE_RIG_ABANDONED', '--abandoned')):
         if os.environ.get(env):

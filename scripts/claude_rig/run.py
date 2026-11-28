@@ -186,6 +186,7 @@ class Rig:
                 *(['--rows', self.args.rows] if getattr(self.args, 'rows', None) else []),
                 *(['--split'] if getattr(self.args, 'split', False) else []),
                 *(['--sync', self.args.sync] if getattr(self.args, 'sync', None) else []),
+                *(['--freeze-file', str(self.scratch / 'freeze.json')] if self.args.mode == 'powercut' else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every)]
         started = time.monotonic()
@@ -806,15 +807,24 @@ def cut_back(rig, cycle):
     lengths = (cycle or {}).get('durable') if isinstance(cycle, dict) else None
     if not isinstance(lengths, dict):
         return {'cut': 0, 'why': 'no Syncer record of durable lengths on this host: its files are its durable state'}
-    cut = 0
+    cut, cut_bytes, missing, outside, cuts = 0, 0, 0, 0, []
     for name, length in lengths.items():
         path = (rig.root / name).resolve()
-        if rig.root.resolve() not in path.parents or not path.is_file():
+        if rig.root.resolve() not in path.parents:
+            outside += 1
             continue  # only this rig's own scratch files, never a path outside its root
-        if path.stat().st_size > int(length):
+        if not path.is_file():
+            missing += 1
+            continue
+        size = path.stat().st_size
+        cuts.append({'file': name, 'durable': int(length), 'size': size, 'cut': max(0, size - int(length))})
+        if size > int(length):
             os.truncate(path, int(length))
-            cut += 1
-    return {'cut': cut, 'files': len(lengths)}
+            cut, cut_bytes = cut + 1, cut_bytes + size - int(length)
+    wal = next((entry for entry in cuts if entry['file'].endswith('host.sqlite3-wal')), None)
+    return {'cut': cut, 'files': len(lengths), 'bytes_cut': cut_bytes, 'missing': missing, 'outside_root': outside,
+            'shorter_than_durable': sum(1 for entry in cuts if entry['size'] < entry['durable']), 'wal': wal,
+            'largest': sorted(cuts, key=lambda entry: -entry['cut'])[:5]}
 
 
 def crash(rig, power=False):
@@ -849,14 +859,25 @@ def crash(rig, power=False):
             except (OSError, HostError):
                 pass
             stop.wait(1)
-    workers = [threading.Thread(target=sender, args=(i,), daemon=True) for i in range(4)]
+    workers = [threading.Thread(target=sender, args=(i,), daemon=True) for i in range(args.senders)]
     workers.append(threading.Thread(target=watch, daemon=True))
     for worker in workers:
         worker.start()
     time.sleep(args.kill_after)
+    # A power cut on a host whose Syncer runs is cut exactly: SIGUSR1 makes the rig's host freeze the Syncer, write
+    # its durable map and kill itself (host_main.exact_cut), so no sync falls between the map and the death. Today's
+    # host (no Syncer), and every crash, is killed with SIGKILL.
+    freeze_file = rig.scratch / 'freeze.json'
+    exact = power and (health_seen.get('sync') or {}).get('mode') == 'group'
     killed_at, pid = time.time(), rig.host.pid
-    os.kill(pid, signal.SIGKILL)  # the exact PID of this rig's own host
-    rig.host.wait(60)
+    result['machine_at_kill'] = machine()
+    os.kill(pid, signal.SIGUSR1 if exact else signal.SIGKILL)  # the exact PID of this rig's own host
+    try:
+        rig.host.wait(30)
+    except subprocess.TimeoutExpired:
+        os.kill(pid, signal.SIGKILL)
+        rig.host.wait(60)
+        result['exact_cut_timed_out'] = True
     stop.set()
     for worker in workers:
         worker.join(15)
@@ -873,7 +894,11 @@ def crash(rig, power=False):
             cmdline = Path(f'/proc/{agent_pid}/cmdline')
             if cmdline.exists() and b'agent.py' in cmdline.read_bytes():
                 os.kill(agent_pid, signal.SIGKILL)
-        result['cut_back'] = cut_back(rig, health_seen.get('sync'))
+        frozen = json.loads(freeze_file.read_text()) if exact and freeze_file.exists() else None
+        result['cut_back'] = cut_back(rig, frozen or health_seen.get('sync'))
+        result['cut_back']['exact'] = frozen is not None  # else the last health.sync sampled (up to 1 s old)
+        if frozen is not None:
+            result['cut_back']['freeze'] = {key: frozen.get(key) for key in ('checkpoint_lock', 'in_cycle', 'frozen_ms')}
         result['sessions'] = list(rig.sessions)
         rig.sessions = []  # the stand-ins are gone; close() has nothing to end
     start_s, health = rig.start_host()
@@ -909,14 +934,15 @@ def crash_verdict(rig, acknowledged, killed_at, power):
     try:
         missing_receipt = sum(1 for eid, mid in acknowledged if db.execute(
             'SELECT 1 FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone() is None)
-        # An acknowledged Send its stand-in never read (a power cut kills the CLI too): what its receipt says now.
-        undelivered = {}
+        # Every acknowledged Send's receipt state now, and apart, those its stand-in never read (a power cut kills
+        # the CLI too).
+        receipts, undelivered = {}, {}
         for eid, mid in acknowledged:
-            if mid in delivered:
-                continue
             row = db.execute('SELECT body FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone()
             status = json.loads(row[0]).get('status') if row else 'no receipt'
-            undelivered[status] = undelivered.get(status, 0) + 1
+            receipts[status] = receipts.get(status, 0) + 1
+            if mid not in delivered:
+                undelivered[status] = undelivered.get(status, 0) + 1
         integrity = db.execute('PRAGMA quick_check').fetchone()[0] if power else None
         epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
         indexed = db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
@@ -925,7 +951,7 @@ def crash_verdict(rig, acknowledged, killed_at, power):
     written = sum(r.get('lines', 0) for r in reports.values())
     out = {'acknowledged_sends': len(acknowledged), 'acknowledged_without_receipt': missing_receipt,
            'acknowledged_never_delivered': sum(1 for _, mid in acknowledged if mid not in delivered),
-           'never_delivered_receipts': undelivered,
+           'never_delivered_receipts': undelivered, 'receipts_of_acknowledged': receipts,
            'message_uuids_delivered_twice': double_messages, 'callback_answers_delivered_twice': double_answers,
            'callback_answers_after_the_kill': answers_after,
            'callbacks_unanswered_at_the_end': sum(r.get('unanswered', 0) for r in reports.values()),
@@ -1574,6 +1600,7 @@ def main(argv=None):
     parser.add_argument('--rows', choices=('inline', 'file'), default=None, help="R1's rows mode for the scratch host")
     parser.add_argument('--sync', choices=('inline', 'group'), default=None, help="R2's sync mode for the scratch host")
     parser.add_argument('--kill-after', type=float, default=20, help='crash, powercut: seconds of streaming before the kill')
+    parser.add_argument('--senders', type=int, default=4, help='crash, powercut: threads sending to the idle sessions')
     parser.add_argument('--split', action='store_true', help="time every core step and commit (CPU and off-CPU)")
     parser.add_argument('--hold', type=float, default=30, help='b10: seconds of each hold (warm-up; baseline twice it)')
     parser.add_argument('--freeze', type=float, default=60, help="b10: seconds the Reader is frozen")
@@ -1602,7 +1629,8 @@ def main(argv=None):
                 rig.result))
         elif 'verdict' in rig.result:
             (out / f'{args.mode}.md').write_text(f"# Rig {args.mode}\n\n- host: {rig.result.get('host_tree')}\n- kill: "
-                                                 f"{rig.result.get('kill')}\n- restart: {rig.result.get('restart')}\n"
+                                                 f"{rig.result.get('kill')} · machine at the kill "
+                                                 f"{rig.result.get('machine_at_kill')}\n- restart: {rig.result.get('restart')}\n"
                                                  f"- cut back: {rig.result.get('cut_back')}\n- verdict: "
                                                  f"{json.dumps(rig.result['verdict'])}\n")
         (out / 'host.log').write_bytes((rig.scratch / 'host.log').read_bytes()[-200000:])
