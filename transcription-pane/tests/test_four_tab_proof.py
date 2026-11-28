@@ -518,17 +518,25 @@ def _stats(entries, key='seconds'):
             'p99': round(_percentile(values, 0.99), 4), 'max': round(max(values), 4)}
 
 
+CUT_SECONDS = 2.0  # a request answered nothing because the tabs closed: it ended this close to the run's last one
+
+
 def summarize(log, tabs):
     report = {'routes': {}, 'tabs': {}, 'other': {}}
     requests = log.requests
+    last = max((e['started'] + e['seconds'] for e in requests), default=0.0)
     for route in sorted({e['route'] for e in requests if e['route']}):
         mine = [e for e in requests if e['route'] == route]
         first = [e for e in mine if not e['continuation']]
         walks = [w for w in log.walks.values() if w['route'] == route]
         total = sum(e['seconds'] for e in mine) or 1e-12
-        failures = [e for e in mine if e['status'] != 200 or e['error']]
+        # Cut by the run's end: no status sent and no error, because the browser closed its tabs (the window ended),
+        # never a refusal or a tab giving up (those carry a status or an error, and stay failures).
+        cut = [e for e in mine if e['status'] is None and not e['error']
+               and last - (e['started'] + e['seconds']) <= CUT_SECONDS]
+        failures = [e for e in mine if (e['status'] != 200 or e['error']) and e not in cut]
         report['routes'][route] = {
-            'requests': len(mine), 'failures': len(failures),
+            'requests': len(mine), 'failures': len(failures), 'cut_at_end': len(cut),
             'failure_kinds': sorted({f"{e['status']}{' ' + e['error'] if e['error'] else ''}" for e in failures}),
             'all_pages': _stats(mine), 'first_pages': _stats(first),
             'first_pages_own': _stats(first, 'own'), 'first_pages_host': _stats(first, 'host'),
@@ -620,7 +628,8 @@ def _text(report):
     for route, verdict in (report.get('bar') or {}).items():
         lines.append(f"{route:<10} item 61: {'MET' if verdict['met'] else 'MISSED'} (first page p99 "
                      f"{verdict['first_page_p99']}, whole list at the pane slowest {verdict['whole_list_slowest']}, "
-                     f"failures {verdict['failures']})")
+                     f"failures {verdict['failures']}; cut by the run's end, not failures: "
+                     f"{report['summary']['routes'][route].get('cut_at_end', 0)})")
     host = report['host']
     if host.get('cpu_seconds'):
         refreshes = report['summary']['routes'].get('programs', {}).get('first_pages', {}).get('n') or 0
