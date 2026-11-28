@@ -27,8 +27,11 @@ window.
 names exactly the bytes it measured (commit and tree hash in the result) and later edits cannot reach it; another
 branch's host (R1's, line B's) is measured by naming its ref. ``--host-scripts DIR`` runs a checkout's ``scripts``
 folder as it is on disk instead. The rig's own stand-in and host wrapper are copied into the scratch folder at start.
-``--reader on|off`` is the scratch host's start override of line B's Reader switch (a tree without the Reader
-ignores it).
+``--reader on|off`` is the scratch host's start override of line B's Reader switch, ``--rows inline|file`` R1's rows
+mode (a tree without the Reader or the Projector ignores them). ``--split`` times every core step and every commit in
+wall and CPU time inside the rig's host (``host_main.Split``), so W1's report divides the thread's busy time into the
+commits' own sync, commit CPU, the host's raw fsyncs and the rest; every W1 also reports the mean step, CPU and WAL
+bytes per frame, frames per commit and checkpoints from the store's WAL-index header (``WalWatch``).
 
 The rig never opens the live socket and never writes the live store: its host runs on a scratch root under
 ``$TMPDIR`` (ext4 through ``scripts/run_tests.sh``), refuses the live root, and every stand-in is one of its own
@@ -576,6 +579,8 @@ def w1(rig):
         if frames and io_after else None}
     rig.result['split'] = split_view(before, window_health, window_seconds, frames, threads_before, threads_after,
                                      rig.host.pid)
+    if window_health.get('rows_projection') is not None:  # R1's own account (mode, Projector, lag), R1.9 item 6
+        rig.result['rows_projection'] = {'start': before.get('rows_projection'), 'end': window_health['rows_projection']}
     steps = after.get('slow_steps') or {}
     longest = rig.result['window']['longest_step_ms']
     rig.result['budgets'] = {
@@ -646,6 +651,8 @@ def report(result):
                      f"({path.get('wal_frames')} pages of {path.get('page_size')} B) · checkpoints: "
                      f"{path.get('log_restarts')} log restarts, {path.get('checkpoint_passes')} backfill passes · host "
                      f"writes {path.get('host_wchar_per_frame')} B a frame")
+    if result.get('rows_projection'):
+        lines.append(f"- rows projection (R1): {json.dumps(result['rows_projection'].get('end'))}")
     split = result.get('split')
     if split:
         part, main = split.get('of_busy') or {}, split.get('main_thread') or {}
