@@ -909,20 +909,20 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
 
 
 def _claude_host_rows():
-    from claude_headless.client import list_all
-
+    """The host's quota rows for every login: oc_backend.quota_rows, the one row source (the host's quota question),
+    record-shaped, so quota_snapshot, _annual_quota_snapshot and annual_meter_binding answer as on every record."""
     host = oc_backend.connect(require_seats=False, wait=False)
-    return list_all(lambda method, **params: host.call(method, wait=False, **params), summary=True)
+    return oc_backend.quota_rows(host)
 
 
 # @beacon[
 #   id=oc-usage@ClaudeMeterRead,
 #   slice_labels=opc-claude-seats,opc-allocator,
 #   kind=ast,
-#   comment=Share one command's monthly health and lazily read one projected host inventory. An unreachable host is no annual evidence and is distinct from a reachable host with no legacy frame. Observer bindings use the exact enrolled revision and no process probe.,
+#   comment=Share one command's monthly health and lazily read the host's quota rows once (oc_backend.quota_rows for every login, record-shaped; never an inventory). An unreachable host is no annual evidence and is distinct from a reachable host with no legacy frame. Observer bindings use the exact enrolled revision and no process probe.,
 # ]
 class ClaudeMeterRead:
-    """One command's monthly health and host inventory, retaining host unavailability for legacy output."""
+    """One command's monthly health and the host's quota rows, retaining host unavailability for legacy output."""
 
     def __init__(self, rows: list[dict] | None = None, now: float | None = None):
         self._rows = rows
@@ -967,7 +967,7 @@ def claude_frame_line(rows: list[dict] | None = None, account: dict | None = Non
                       now: float | None = None) -> str | None:
     """Fallback: the host's newest native rate-limit frame for the account named (default: the SELECTED one; an
     explicit read names any enrolled account), or None when the host is unreachable. Frames of any other account are
-    never printed as the current quota. The default-window list consumes every page with old-host fallback."""
+    never printed as the current quota. The rows are the host's quota rows (oc_backend.quota_rows), never a list."""
     try:
         from oc_backend import quota_line, quota_snapshot
         if rows is None:

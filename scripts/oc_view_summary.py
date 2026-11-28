@@ -123,16 +123,15 @@ def _writer():
 #   id=oc-view-summary@quota_check,
 #   slice_labels=opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=Standing account admission reads the shared quota for the writer's exact captured route without a host seat cap. The tool answering agent keeps its existing unbound precheck; unknown is not a refusal.,
+#   comment=Standing account admission reads the shared quota for the writer's exact captured route without a host seat cap, from the host's quota rows for every login (oc_backend.quota_rows: record-shaped, never an inventory). The tool answering agent keeps its existing unbound precheck; unknown is not a refusal.,
 # ]
 def quota_check(*, route=None) -> tuple[str | None, str]:
     """Check the bound standing writer, or keep the existing unbound precheck for a tool answering agent."""
     annual = route is not None and route.annual is not None
     try:
         import oc_backend
-        from claude_headless.client import list_all
         host = oc_backend.connect(require_seats=False, wait=False)
-        rows = list_all(lambda method, **params: host.call(method, wait=False, **params))
+        rows = oc_backend.quota_rows(host)
         if annual:
             snap = oc_backend._annual_guard_snapshot(rows, route.account, route.binding, None)
             line = oc_backend.quota_line(snap)

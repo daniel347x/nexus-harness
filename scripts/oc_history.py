@@ -47,7 +47,7 @@ import oc_client
 import oc_history_settings
 from oc_claude_view import queued_message
 import oc_seal_ledger
-from claude_headless.host import list_program, list_recency
+from claude_headless.catalog.rules import program_of as list_program, recency as list_recency  # the one copy (§3)
 from claude_headless.settlement import owner_proved_gone
 from oc_pins import SessionPins
 
@@ -533,14 +533,209 @@ class Metrics:
     telemetry_errors: list = field(default_factory=list)
 
 
-class Sources:
-    """Read-only source access, injectable in tests; all host calls are selected lists."""
+INVENTORY_IDS = 500
+"""At most this many ids in one ``inventory by ids`` question (contract rev 1 §4)."""
 
-    def __init__(self, projects=None, *, metrics=None, host_db=None):
+TRIM_RECORD_KEYS = ('execution_id', 'program', 'role', 'socket', 'archived', 'native_transcript_path_expected', 'run_dir',
+                    'last_activity_at', 'last_input_at', 'context_generation_started_at', 'first_launched_at',
+                    'owner', 'state', 'pending_message_uuids', 'pending_recovery', 'native_session_state',
+                    'background_unsettled', 'background_tasks', 'native_retry_active', 'native_queued_turns',
+                    'native_wake_pending')
+"""Every key of a host record the trim rules read: trim_plan itself and the rules it calls (rules.program_of,
+rules.recency, rules.is_busy, settlement.owner_proved_gone, _claude_run_folder). A rule that reads another key adds it
+here; test_claude_questions_c3_history's key guard fails until it does."""
+TRIM_LABEL_KEYS = ('program_core', 'title', 'seat_base', 'pre_pass', 'registry_n')
+"""Every launch label the trim rules read."""
+
+REMEMBERED_SHAPE = json.dumps([TRIM_RECORD_KEYS, TRIM_LABEL_KEYS])
+"""The remembered rows' shape: a change to either key list starts History's remembered rows again from the beginning."""
+
+REMEMBERED_DDL = """
+CREATE TABLE IF NOT EXISTS remembered(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS host_rows(sid TEXT PRIMARY KEY, row BLOB NOT NULL);
+"""
+"""History's remembered host rows (RememberedHostRows): ``remembered`` holds ``store`` (the store's token, JSON),
+``version`` (the card version the rows are current through) and ``shape`` (REMEMBERED_SHAPE); ``host_rows`` holds one
+zlib JSON trim row (trim_record) per session."""
+
+
+def trim_record(row):
+    """One host record cut to the keys the trim rules read (TRIM_RECORD_KEYS, TRIM_LABEL_KEYS), and nothing else."""
+    out = {key: row[key] for key in TRIM_RECORD_KEYS if key in row}
+    labels = row.get('labels')
+    if isinstance(labels, dict):
+        out['labels'] = {key: labels[key] for key in TRIM_LABEL_KEYS if key in labels}
+    elif 'labels' in row:
+        out['labels'] = labels   # a malformed value stays as it was: the rules judge it
+    return out
+
+
+def inventory_rows(call, by, value):
+    """Every page of one ``inventory`` question as summary rows, following its cursor (§4: pages are ordered by id)."""
+    from claude_headless.client import ask_inventory
+    rows, cursor, seen = [], None, set()
+    while True:
+        answer = ask_inventory(call, by, value, fields='summary', cursor=cursor)
+        rows.extend(answer['rows'])
+        if not answer.get('has_more'):
+            return rows
+        cursor = answer.get('cursor')
+        if not answer['rows'] or not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError(f'host inventory by {by} made no progress')
+        seen.add(cursor)
+
+
+def remembered_rows_path(settings):
+    """Where History remembers the host's rows: beside its archive, never inside it (derived and droppable)."""
+    archive = str(settings.archive_path)
+    return ':memory:' if archive == ':memory:' else Path(archive).with_name('host-rows.sqlite3')
+
+
+def _row_id(row):
+    return str(row.get('execution_id') or '') if isinstance(row, dict) else ''
+
+
+# @beacon[
+#   id=opc-history@RememberedHostRows,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=History's own remembered copy of every host session (tombstones included) cut to the keys the trim rules read (trim_record), with the store's token and the card version it is current through, in a derived, droppable file beside the archive. read asks the host's changes question from that version (never wait), folds the changed rows in with one compare-and-set write and answers every row: the set a whole-inventory list(all=True) gave, at the cost of what changed. Another store token or none, a version below the remembered one, a changed key list, or the old host's way (K0's fallback: version None, a full resync) starts again from the beginning; two stores' versions never mix.,
+# ]
+class RememberedHostRows:
+    """History's remembered host rows: every session's trim row (trim_record), current through one store's version.
+
+    ``read(call)`` answers every host record, tombstones included, as of now: it asks ``changes`` since the remembered
+    version (contract rev 1 §4; [ap:BQKQDF] items 17 and 42–44: never ``wait``), each changed session's row replacing
+    its old one, and passes each answer's ``version`` (the version it is complete through) as the next ``since``. The
+    rows belong to the store whose token they carry: an answer naming another store or none, a ``version`` below the
+    remembered one (a store restored from a backup keeps its token), or a changed key list (REMEMBERED_SHAPE) starts
+    again from version 0 with nothing kept. An answer the old way (``fallback``, or ``version`` None: every record, in
+    no version order) is answered as it is and nothing is remembered from it. Each write is one short transaction that
+    applies only while the remembered store and version are still the ones this read began from, so concurrent
+    readers never interleave two walks.
+    """
+
+    ATTEMPTS = 3
+
+    def __init__(self, path):
+        self.path = path
+
+    def _open(self, *, create):
+        """The remembered rows' connection; None while the file does not exist and ``create`` is false."""
+        memory = str(self.path) == ':memory:'
+        if not memory and not create and not Path(self.path).exists():
+            return None
+        if not memory:
+            Path(self.path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        con = sqlite3.connect(str(self.path), isolation_level=None, timeout=30)
+        con.execute('PRAGMA busy_timeout=30000')
+        if not memory:
+            con.execute('PRAGMA journal_mode=WAL')
+            os.chmod(self.path, 0o600)
+        con.executescript(REMEMBERED_DDL)
+        return con
+
+    @staticmethod
+    def _state(con):
+        """The remembered (store token, version); (None, 0) when nothing, or another shape, is remembered."""
+        values = dict(con.execute('SELECT key, value FROM remembered'))
+        if values.get('shape') != REMEMBERED_SHAPE or 'store' not in values or 'version' not in values:
+            return None, 0
+        return json.loads(values['store']), int(values['version'])
+
+    @staticmethod
+    def _walk(call, since):
+        """Every ``changes`` page from ``since``: ('old', rows) for an answer the old way; ('store', None) when the store
+        changed under the walk or a version went backwards; else ('ok', (store token, version through, rows by id))."""
+        from claude_headless.client import ask_changes
+        changed, store, first = {}, None, True
+        while True:
+            answer = ask_changes(call, since, fields='summary')
+            version = answer.get('version')
+            if answer.get('fallback') or version is None:
+                return 'old', answer['rows']
+            if type(version) is not int or version < since:
+                return 'store', None          # a version below since: another store (or one restored from a backup)
+            token = answer.get('store')
+            if first:
+                store, first = token, False
+            elif token != store:
+                return 'store', None
+            for row in answer['rows']:
+                changed[_row_id(row)] = trim_record(row)   # version order: a later row of one session is newer
+            if not answer.get('has_more'):
+                return 'ok', (store, version, changed)
+            if version == since and not answer['rows']:
+                raise ValueError('host changes made no progress')
+            since = version
+
+    def read(self, call):
+        """Every host record as a trim row, ordered by id: the remembered rows brought current through ``changes``."""
+        con = self._open(create=False)
+        try:
+            for _attempt in range(self.ATTEMPTS):
+                store, version = self._state(con) if con is not None else (None, 0)
+                kind, found = self._walk(call, version if store is not None else 0)
+                if kind == 'old':
+                    if store is not None:   # the old way remembers nothing, and what was remembered is another store's
+                        self._replace(con, (store, version), None, None, {}, fresh=True)
+                    return sorted((trim_record(row) for row in found), key=_row_id)
+                if kind == 'store':
+                    if store is not None:
+                        self._replace(con, (store, version), None, None, {}, fresh=True)
+                    continue                  # start again from version 0 with nothing kept
+                token, through, changed = found
+                if store is not None and token != store:
+                    self._replace(con, (store, version), None, None, {}, fresh=True)
+                    continue                  # another store, or none named: its versions are not ours
+                if token is None:
+                    return sorted(changed.values(), key=_row_id)   # walked from 0, with nothing to remember it by
+                if con is None:
+                    con = self._open(create=True)
+                rows = self._replace(con, (store, version), token, through, changed, fresh=store is None)
+                if rows is not None:
+                    return rows
+            raise ValueError(f"host changes: History's remembered rows moved under {self.ATTEMPTS} reads")
+        finally:
+            if con is not None:
+                con.close()
+
+    def _replace(self, con, began, store, version, changed, *, fresh):
+        """One compare-and-set write: apply ``changed`` (every row cleared first when ``fresh``) and remember (store,
+        version, shape), or forget everything when ``store`` is None. Answers every row afterwards, or None (writing
+        nothing) when the remembered state is no longer ``began``."""
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            if self._state(con) != began:
+                con.execute('ROLLBACK')
+                return None
+            if fresh:
+                con.execute('DELETE FROM host_rows')
+            con.executemany('INSERT OR REPLACE INTO host_rows VALUES (?, ?)', [
+                (sid, zlib.compress(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')))
+                for sid, row in changed.items() if sid])
+            con.execute('DELETE FROM remembered')
+            if store is not None:
+                con.executemany('INSERT INTO remembered VALUES (?, ?)', (
+                    ('store', json.dumps(store, sort_keys=True)), ('version', str(version)), ('shape', REMEMBERED_SHAPE)))
+            rows = [json.loads(zlib.decompress(blob)) for (blob,) in con.execute('SELECT row FROM host_rows ORDER BY sid')]
+            con.execute('COMMIT')
+            return rows
+        except BaseException:
+            con.execute('ROLLBACK')
+            raise
+
+
+class Sources:
+    """Read-only source access, injectable in tests; every host read is one of the host's questions (host_list)."""
+
+    def __init__(self, projects=None, *, metrics=None, host_db=None, remembered=None):
         self.projects = Path(projects) if projects else Path.home() / '.claude/projects'
         self.metrics = metrics or Metrics()
         # Send receipts (their stamps) are read from the host database, read-only; a fixture tree reads none.
         self.host_db = Path(host_db) if host_db else HOST_DB if projects is None else None
+        # History's remembered host rows: a RememberedHostRows or its file's path (None: beside the archive, at use).
+        self.remembered = remembered
         self._transcripts = None
         self._host = None
 
@@ -594,25 +789,54 @@ class Sources:
     #   id=opc@history_host_list,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=History's fast selected host-list reader: every page of the exact program/id selection with one-array old-host fallback; LIST only and no health probe, even on a supplied required connection. Retains per-selection timing and metrics.,
+    #   comment=History's one host reader, as summary rows and always fast (no wait on a host restart, even on a supplied required connection; no health probe): one id through the host's session question, several through inventory by ids, each program through inventory by program, and every record (all=True) from History's own remembered rows brought current by the changes question (RememberedHostRows), never a whole-inventory list. An unreadable host raises, so callers record a source failure, never an empty set. Retains per-selection timing and metrics.,
     # ]
     def host_list(self, **selector):
-        """Selected observation, always fast even on a supplied required connection."""
+        """The selected host records as summary rows: ``execution_ids=[…]``, ``programs=[…]`` (cores) or ``all=True``.
+
+        Each selection is the host question that answers it (contract rev 1 §4): one id ``session``, several
+        ``inventory by ids`` (at most 500 a question), each program ``inventory by program``, and every record History's
+        remembered rows brought current through ``changes`` (``remembered_rows``). Any other selection is refused.
+        """
         start = time.perf_counter()
         self.metrics.host_calls.append(selector)
         try:
+            from claude_headless.client import ask_session
             if self._host is None:
                 from oc_backend import HostConnection, host_socket
-                # connect() additionally calls health. This reader's contract is LIST ONLY.
+                # connect() additionally calls health; this reader makes no health call.
                 self._host = HostConnection(host_socket())
-            from claude_headless.client import list_all
-            rows = list_all(lambda method, **params: self._host.call(method, wait=False, **params),
-                            summary=True, **selector)
-            if not isinstance(rows, list):
-                raise ValueError('host list did not return rows')
-            return rows
+            host = self._host
+
+            def call(method, **params):
+                return host.call(method, wait=False, **params)
+
+            keys = set(selector)
+            if keys == {'all'} and selector['all'] is True:
+                return self.remembered_rows().read(call)
+            if keys == {'execution_ids'} and isinstance(selector['execution_ids'], (list, tuple)):
+                ids = list(selector['execution_ids'])
+                if len(ids) == 1:
+                    row = ask_session(call, ids[0], fields='summary')['row']
+                    return [row] if row is not None else []
+                return [row for offset in range(0, len(ids), INVENTORY_IDS)
+                        for row in inventory_rows(call, 'ids', ids[offset:offset + INVENTORY_IDS])]
+            if keys == {'programs'} and isinstance(selector['programs'], (list, tuple)):
+                found = {}
+                for core in dict.fromkeys(selector['programs']):
+                    for row in inventory_rows(call, 'program', core):
+                        found.setdefault(row.get('execution_id'), row)
+                return sorted(found.values(), key=lambda row: str(row.get('execution_id') or ''))
+            raise ValueError(f'History reads the host by execution_ids, programs or all, not {sorted(keys)}')
         finally:
             self.metrics.host_seconds += time.perf_counter() - start
+
+    def remembered_rows(self):
+        """History's remembered host rows (RememberedHostRows), beside the configured archive unless given."""
+        if not isinstance(self.remembered, RememberedHostRows):
+            path = self.remembered or remembered_rows_path(oc_history_settings.load())
+            self.remembered = RememberedHostRows(path)
+        return self.remembered
 
     def _oc(self, operation, *args):
         # Count actual GET pages, while keeping oc_client's one paging implementation.
@@ -2390,7 +2614,7 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a relay leg, a PARTIAL socket, a wait, a session star; a program star never holds a program not sealed; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal/state/keep observations, never verified results.,
+#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a relay leg, a PARTIAL socket, a wait, a session star; a program star never holds a program not sealed; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast and are the host's questions (Sources.host_list): the records of no program, the programs not sealed and the fork bases come from History's remembered host rows brought current through changes (RememberedHostRows), never a whole-inventory read; reuses root/seal/state/keep observations, never verified results.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -2480,7 +2704,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         status_ok, status = True, {}
         loose_error, listing = None, None
         if loose and (not recheck_key or recheck_key.startswith('claude:')):
-            # Every host record of no program (or the one rechecked), before any program's enumeration.
+            # Every host record of no program (or the one rechecked), before any program's enumeration. Every record
+            # (all=True) is History's remembered host rows brought current through the host's changes question
+            # (RememberedHostRows: the keys the trim rules read), never a whole-inventory read.
             selector = {'execution_ids': [recheck_key.removeprefix('claude:')]} if recheck_key else {'all': True}
             try:
                 listing = sources.host_list(**selector)
