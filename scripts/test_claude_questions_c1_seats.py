@@ -557,6 +557,178 @@ def test_fork_conductor_and_registry_checks_equal_every_record(seed, fast_questi
     assert whole_reads(host.calls) == []
 
 
+# ------------------------------------------------------------------------------------ launch preconditions
+
+def test_check_launch_judges_nothing_without_preconditions_and_never_ignores_one_it_cannot_judge():
+    from types import SimpleNamespace
+    from claude_headless import catalog
+    from claude_headless.catalog import launch
+    bare = SimpleNamespace(catalog=None, health_parts=[])
+    assert catalog.check_launch(bare, {"native_uuid": "x", "preconditions": None}) is None
+    assert launch.health(bare) == {}
+    for bad in ({}, {"socket_idle": ""}, {"seats_below": -1}, {"seats_below": True}, {"other": 1}):
+        with pytest.raises(ValueError):
+            catalog.check_launch(bare, {"preconditions": bad})
+    with pytest.raises(ValueError, match="need the Catalog's cards"):
+        catalog.check_launch(bare, {"preconditions": {"socket_idle": "[ap:SOCKA1]", "seats_below": 5}})
+    attached = SimpleNamespace(catalog=object(), health_parts=[lambda: {"catalog": 1}])
+    with pytest.raises(ValueError, match="need the Catalog's cards"):   # attached, cards not yet complete
+        catalog.check_launch(attached, {"preconditions": {"seats_below": 5}})
+    attached.health_parts.append(lambda: {"questions": 1, **launch.health(attached)})   # line A's part, item 52
+    assert launch.health(attached) == {"launch_preconditions": 1}
+
+
+class LaunchHost(QuestionHost):
+    """Announces launch preconditions; its launch refuses as the core's check_launch would."""
+    def __init__(self, records, refusal):
+        super().__init__(records)
+        self.health.update(launch_preconditions=1, account_admission=False)
+        self.refusal = refusal
+
+    def call(self, method, wait=None, **params):
+        if method == "launch":
+            self.calls.append((method, params))
+            raise backend.SeatError(f"❌ Claude host launch: LaunchRefused: {self.refusal}", backend.EXIT_ERROR)
+        return super().call(method, wait=wait, **params)
+
+
+@pytest.mark.parametrize("refusal", ["seat_cap", "socket_busy"])
+def test_a_launch_carries_todays_checks_and_a_refusal_keeps_todays_words(refusal, offline, fast_questions, monkeypatch,
+                                                                        tmp_path):
+    import oc_claude
+    monkeypatch.setattr(backend, "_quota_usage", lambda *a: {"ok": False})
+    monkeypatch.setattr(backend, "journal_guard_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(oc_claude, "start_lock", lambda host: __import__("contextlib").nullcontext())
+    records = seat_records(4)
+    blocker = next(r for r in records if r["role"] == "worker" and backend.seat_busy(r))
+    blocker["socket"] = "[ap:SOCKZ9]"
+    host = LaunchHost(records, f"{refusal}: {blocker['execution_id']} still running")
+    settings = {**SETTINGS, "claude_max_seats": 50}
+    with pytest.raises(backend.SeatError) as refused:
+        oc_claude.start(model="claude-opus-5-5", effort="high", system_prompt="s", prompt="p", role="worker",
+                        cwd=str(tmp_path), socket="[ap:SOCKZ9]", host=host, settings=settings, socket_guard=True,
+                        out=lambda _: None)
+    launch, = [params for method, params in host.calls if method == "launch"]
+    assert launch["preconditions"] == {"seats_below": 50, "socket_idle": "[ap:SOCKZ9]"}
+    text = str(refused.value)
+    if refusal == "seat_cap":
+        busy = sum(1 for r in records if r["role"] in backend.SEAT_ROLES and backend.seat_busy(r))
+        assert refused.value.exit_code == backend.EXIT_CAP
+        assert text.startswith(f"❌ Claude seat cap: {busy} seat(s) already busy (cap 50); wait for one to finish")
+    else:
+        assert refused.value.exit_code == backend.EXIT_ERROR
+        assert text.startswith("❌ refusing to start: socket [ap:SOCKZ9] already has a session that is still running:")
+        assert f"   {blocker['execution_id']} · " in text and "`--force` only if you are certain." in text
+    assert "(nothing started)" in text
+
+
+def test_a_host_without_preconditions_gets_todays_launch(offline, monkeypatch):
+    import oc_claude
+    host = QuestionHost([])
+    assert oc_claude.launch_preconditions(host, role="worker", settings=SETTINGS, socket="[ap:S]",
+                                          enforce_quota=True) is None
+    host.health["launch_preconditions"] = 1
+    assert oc_claude.launch_preconditions(host, role="conductor", settings=SETTINGS, socket=None,
+                                          enforce_quota=True) is None   # no cap for a Conductor, no guard ran
+    assert oc_claude.launch_preconditions(host, role="helper", settings=SETTINGS, socket=None,
+                                          enforce_quota=False) is None
+
+
+# ------------------------------------------------------------------------------------ the Reader's refusal
+
+def scratch_host(answers):
+    """A one-packet-per-connection unix socket host answering ``answers`` in turn (the last one repeats)."""
+    import shutil
+    import socket as sockets
+    import struct
+    import tempfile
+    import threading
+    folder = tempfile.mkdtemp(prefix="c1rd", dir="/tmp")
+    path = Path(folder) / "h.sock"
+    server = sockets.socket(sockets.AF_UNIX)
+    server.bind(str(path))
+    server.listen(8)
+    served = []
+
+    def serve():
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return
+            with connection:
+                length = struct.unpack("!Q", connection.recv(8))[0]
+                data = b""
+                while len(data) < length:
+                    data += connection.recv(length - len(data))
+                served.append(json.loads(data))
+                reply = json.dumps(answers[min(len(served), len(answers)) - 1]).encode()
+                connection.sendall(struct.pack("!Q", len(reply)) + reply)
+    threading.Thread(target=serve, daemon=True).start()
+
+    def close():
+        server.close()
+        shutil.rmtree(folder, ignore_errors=True)
+    return path, served, close
+
+
+def test_reader_unavailable_is_waited_out_by_a_required_read_and_unknown_to_an_observer(monkeypatch):
+    monkeypatch.setattr(backend.time, "sleep", lambda s: None)
+    refusal = {"ok": False, "error": "ReaderUnavailable", "message": "busy"}
+    answer = {"ok": True, "result": {"records": [], "cursor": None, "has_more": False}}
+    path, served, close = scratch_host([refusal, answer])
+    try:
+        required = backend.HostConnection(path, wait=True)
+        assert required.call("list", paged=True) == answer["result"] and len(served) == 2
+        observer = backend.HostConnection(path)
+        path2, served2, close2 = scratch_host([refusal])
+        try:
+            observer = backend.HostConnection(path2)
+            with pytest.raises(backend.SeatError) as unknown:
+                observer.call("list", wait=False, paged=True)
+            assert unknown.value.exit_code == backend.EXIT_NO_HOST and not unknown.value.lost
+            assert "Reader is unavailable" in str(unknown.value) and len(served2) == 1
+        finally:
+            close2()
+    finally:
+        close()
+
+
+def test_a_cached_no_questions_health_is_read_again_and_follows_a_restart(monkeypatch):
+    """Item 55: a long-lived caller connected to an older host follows a restart onto one that answers questions."""
+    class Client:
+        def __init__(self):
+            self.health = {"protocol_version": 1, "seat_interface": 1}
+            self.calls = []
+
+        def call(self, method, **params):
+            self.calls.append(method)
+            return self.health
+
+    fake = Client()
+    host = backend.connect("/no-live-host/c1.sock", client=fake, wait=False)
+    assert not backend.asks_questions(host) and fake.calls == ["health"]   # fresh: no second read
+    fake.health = {**fake.health, "questions": 1}                         # the host restarts onto the new build
+    monkeypatch.setattr(backend.time, "monotonic", lambda: host.health_at + backend.QUESTIONS_RECHECK_S)
+    assert backend.asks_questions(host) and fake.calls == ["health", "health"]
+    assert backend.asks_questions(host) and fake.calls == ["health", "health"]   # announced: never read again
+
+
+def test_the_socket_run_number_never_waits_or_refuses_on_an_unreadable_history(monkeypatch, capsys):
+    import oc_seat
+
+    def unreadable(socket, **kwargs):
+        raise backend.SeatError("❌ Claude host inventory: ReaderUnavailable: busy", backend.EXIT_NO_HOST)
+
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    monkeypatch.setattr(oc_seat.oc_claude, "sessions_on_socket", unreadable)
+    number = oc_seat.SocketRunNumber("[ap:SOCKA1]", spawn=lambda work: work())
+    assert number.stamp("[ap:SOCKA1] · a title") == "[ap:SOCKA1] · a title"
+    assert "launching unnumbered" in capsys.readouterr().out
+    pending = oc_seat.SocketRunNumber("[ap:SOCKA1]", spawn=lambda work: None)   # still being read: never waited on
+    assert pending.stamp("t") == "t"
+
+
 def test_an_unreadable_host_is_a_seat_error_never_an_empty_quota(offline):
     class Gone(QuestionHost):
         def call(self, method, **params):

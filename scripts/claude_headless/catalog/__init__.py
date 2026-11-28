@@ -65,9 +65,10 @@ def rebuild(all=False):
 
 
 def check_launch(host, params):
-    """§5's launch preconditions, judged under the launch lock before any admission or spawn. K0 judges nothing and
-    answers None (``launch`` behaves as today); line C1 writes the judgement in ``catalog/launch.py``."""
-    return None
+    """§5's launch preconditions, judged under the launch lock before any admission or spawn (``catalog/launch.py``):
+    no ``preconditions`` judges nothing (``launch`` behaves as today); a failed one raises ``LaunchRefused``."""
+    from .launch import check_launch as judge
+    return judge(host, params)
 
 
 def reader_mode(host):

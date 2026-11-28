@@ -1674,7 +1674,7 @@ def fork_claude(a) -> int:
               f"socket {a.socket}" + (f" · lead {parent}" if parent else ""), flush=True)
 
     with claude_hints():
-        res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None,
+        res = oc_claude.start(socket_guard=not a.force, model=choice["model"], effort=choice["effort"], system_prompt=None,
                               prompt=fork_claude_prompt(sid=eid, base=base, base_socket=record.get("socket"),
                                                         socket=a.socket, program=program),
                               role=record["role"], cwd=record["cwd"], socket=a.socket, program=program, parent=parent,
@@ -2055,7 +2055,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
 
     with claude_hints():
-        res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
+        res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
                               prompt=quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                                   as_said="as your instructions say", map_handles=map_handles,
                                                   attachment=attachment),
@@ -3800,7 +3800,7 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
               f"socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
 
     with claude_hints():
-        res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
+        res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
                               prompt=dispatch_prompt(sid=eid, socket=socket, program=program, lead=lead, pre_pass=pre_pass),
                               role="worker", cwd=CAST_CWD, socket=socket, program=program, agent=agent,
                               owning_conductor=cond[0] if cond else None, context_target=target, labels=labels,

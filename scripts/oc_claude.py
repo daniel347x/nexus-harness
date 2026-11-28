@@ -843,6 +843,44 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
 #   kind=ast,
 #   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work.,
 # ]
+def launch_preconditions(host, *, role: str, settings: dict | None, socket: str | None,
+                         enforce_quota: bool) -> dict | None:
+    """The launch's own preconditions (contract rev 1 §5) on a host whose health announces them, today's checks moved
+    under the host's launch lock: the seat cap (``seats_below``) wherever quota_guard applies it, and ``socket_idle``
+    where the caller's socket guard ran (``socket``). None on a host that does not announce them."""
+    from oc_backend import SEAT_ROLES
+    if not (getattr(host, "health", None) or {}).get("launch_preconditions"):
+        return None
+    preconditions = {}
+    if enforce_quota and role in SEAT_ROLES:
+        preconditions["seats_below"] = (load_settings() if settings is None else settings)["claude_max_seats"]
+    if socket:
+        preconditions["socket_idle"] = socket
+    return preconditions or None
+
+
+def launch_refusal(host, error: SeatError, *, socket: str | None, role: str, settings: dict | None,
+                   account: dict | None) -> SeatError:
+    """A host's LaunchRefused in today's words and exit codes: the seat cap's (exit 7, journaled, the busy seats
+    listed) or the socket guard's (exit 1); any other error unchanged. Only a launch that raced another reaches it."""
+    from oc_backend import SEAT_ROLES, busy_sessions, seat_cap_refusal
+    text = str(error)
+    if "LaunchRefused: seat_cap" in text:
+        try:
+            busy = [r for r in busy_sessions(host) if r.get("role") in SEAT_ROLES]
+        except SeatError:
+            busy = []
+        return seat_cap_refusal(busy, (load_settings() if settings is None else settings)["claude_max_seats"],
+                                role=role, account=account)
+    if "LaunchRefused: socket_busy" in text:
+        rows = busy_on_socket(socket or "", host=host)[1]
+        first = rows[0]["id"] if rows else text.partition("socket_busy: ")[2].partition(" ")[0].rstrip(",")
+        listing = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in rows) or f"   {first} · BUSY"
+        return SeatError(f"❌ refusing to start: socket {socket} already has a session that is still running:\n{listing}\n"
+                         f"   Wait for it (`oc_seat wait {first}`), or `--force` only if you are certain.", EXIT_ERROR)
+    return error
+
+
 @contextmanager
 def account_admission(host, eid, *, fork_from=None, fork_self_binding=None, model=None, login=None,
                       resume=False, out=print):
@@ -916,7 +954,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one exact quota and credential admission and the existing cap; show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start under one exact quota and credential admission and the existing cap; on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -926,7 +964,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
           fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None,
-          stamp: dict | None = None, login: str | None = None) -> dict:
+          stamp: dict | None = None, login: str | None = None, socket_guard: bool = False) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -946,7 +984,11 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     never changes the default or the account of any fresh launch made from inside the fork.
     Only a proved pre-spawn expired-ticket refusal can complete once after querying this
     UUID, with fresh admission/quota under the same account-selection rule; ambiguous losses never re-admit.
-    `stamp` (the caller's send stamp, kind `launch`) rides on the first message when the host takes it."""
+    `stamp` (the caller's send stamp, kind `launch`) rides on the first message when the host takes it.
+    On a host whose health announces `launch_preconditions` the launch carries them (contract rev 1 §5): the seat
+    cap where the quota guard applies it and, with `socket_guard` (the caller ran its socket guard on `socket`),
+    socket_idle; the host judges them under its launch lock, so two racing launches admit one, and its refusal is
+    shown in the guard's own words and exit code (launch_refusal)."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -980,13 +1022,22 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
             if enforce_quota:
                 quota_guard(host, role=role, settings=settings, out=out,
                             account=admission.get("account"), credential_binding=admission.get("credential_binding"))
-            return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
-                             system_prompt=system_prompt, role=role, agent=agent, program=program,
-                             socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
-                             context_target=context_target, labels=labels, wait=True,
-                             **({'admission_id': admission['admission_id']} if admission else {}),
-                             **({"fork_from": fork_from} if fork_from is not None else {}),
-                             **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}))
+            preconditions = launch_preconditions(host, role=role, settings=settings, enforce_quota=enforce_quota,
+                                                 socket=socket if socket_guard else None)
+            try:
+                return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
+                                 system_prompt=system_prompt, role=role, agent=agent, program=program,
+                                 socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
+                                 context_target=context_target, labels=labels, wait=True,
+                                 **({'admission_id': admission['admission_id']} if admission else {}),
+                                 **({"fork_from": fork_from} if fork_from is not None else {}),
+                                 **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}),
+                                 **({"preconditions": preconditions} if preconditions else {}))
+            except SeatError as error:
+                if not preconditions or error.lost:
+                    raise
+                raise launch_refusal(host, error, socket=socket, role=role, settings=settings,
+                                     account=admission.get("account")) from None
     with start_lock(host):
         try:
             record = _admission_after_gap(host, eid, 'launch', attempt)

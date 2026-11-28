@@ -121,6 +121,10 @@ class SeatError(Exception):
         self.lost = lost
 
 
+class _ReaderGap(Exception):
+    """The host's Reader did not run this read (``ReaderUnavailable``): never a SeatError, never a possible write."""
+
+
 class SeatBusy(SeatError):
     """The host refused an only-if-idle Send before writing anything (its typed SendBusy: contract [ap:547BDB] §5):
     nothing was delivered, exit 4. `reason` is the host's word: own_turn, pending_input, wake_due or retry."""
@@ -322,7 +326,7 @@ def host_socket(environ: dict | None = None) -> Path:
 #   id=oc-backend@HostConnection,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; transport flags never enter host params and no possibly written request is retried.,
+#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; a ReaderUnavailable answer (a read never run) is waited out by a required call and is UNKNOWN to an observer; transport flags never enter host params and no possibly written request is retried.,
 # ]
 class HostConnection:
     """One endpoint with an explicit required/observer policy, never a post-write retry.
@@ -339,21 +343,28 @@ class HostConnection:
             client = Client(self.socket_path)
         self.client = client
         self.health: dict = {}
+        self.health_at = 0.0
         self.wait = wait
         self.require_seats = False
         self._health_stale = False
 
     def _request(self, method, *, wait, on_reconnect=None, **params):
         from claude_headless.client import Client
-        if isinstance(self.client, Client):
-            return self.client.request(method, connect_wait=wait, on_reconnect=on_reconnect, **params)
-        # Existing injected clients are exact call adapters, not socket implementations.
-        return self.client.call(method, **params)
+        try:
+            if isinstance(self.client, Client):
+                return self.client.request(method, connect_wait=wait, on_reconnect=on_reconnect, **params)
+            # Existing injected clients are exact call adapters, not socket implementations.
+            return self.client.call(method, **params)
+        except Exception as error:   # noqa: BLE001 - only the Reader's refusal is recognized here; all else unchanged
+            if type(error).__name__ == "ReaderUnavailable" or str(error).startswith("ReaderUnavailable"):
+                raise _ReaderGap(str(error) or "ReaderUnavailable") from None
+            raise
 
     def _accept_health(self, health):
         if not isinstance(health, dict) or health.get('protocol_version') != 1:
             raise SeatError(f"❌ {self.socket_path} answered health with an unknown protocol; nothing done")
         self.health = health
+        self.health_at = time.monotonic()
         self._health_stale = False
         if self.require_seats and (health.get('seat_interface') or 0) < SEAT_INTERFACE:
             raise SeatError("❌ the running Claude host predates the seat interface (launch labels, last input): Claude "
@@ -369,8 +380,28 @@ class HostConnection:
             raise HostNotSent(error) from error
 
     def call(self, method: str, *, wait: bool | None = None, **params):
-        from claude_headless.client import HostError, HostNotSent, HostReplyLost
+        """One host call under the caller's policy. A ``ReaderUnavailable`` answer ([ap:BQKQDF] item 22; contract §6)
+        is a read the core never ran: a required call waits it out and asks again, like a host gap (no elapsed
+        cutoff, the same notices); an observer reports the host unavailable (UNKNOWN), as for a gap. Nothing else is
+        ever retried, and a call that may have written never is."""
+        from claude_headless.client import host_wait_notice
         policy = self.wait if wait is None else wait
+        started, notice = time.monotonic(), 5.0
+        while True:
+            try:
+                return self._call_once(method, policy, params)
+            except _ReaderGap as gap:
+                if not policy:
+                    raise SeatError(f"❌ Claude host {method}: its Reader is unavailable ({gap}); nothing was read",
+                                    EXIT_NO_HOST) from None
+                waited = time.monotonic() - started
+                if waited >= notice:
+                    host_wait_notice(self.socket_path, waited)
+                    notice += 30
+                time.sleep(0.25)
+
+    def _call_once(self, method: str, policy: bool, params: dict):
+        from claude_headless.client import HostError, HostNotSent, HostReplyLost
         try:
             if method != 'health' and self._health_stale:
                 self._refresh_health(policy)
@@ -876,10 +907,26 @@ QUOTA_WITNESS = "quota-witness"
 """The execution id of a witness row: an annual-lane fact the quota question answers that is not a frame."""
 
 
+QUESTIONS_RECHECK_S = 30.0
+"""How long a connection's cached health may say "no questions" before it is read again ([ap:BQKQDF] item 55)."""
+
+
 def asks_questions(host: Any) -> bool:
     """Whether this host answers the six questions (contract rev 1 §4: its health announces ``questions``). Every
-    converted call site asks its question only then; an older host keeps today's one read, unchanged."""
-    return bool((getattr(host, "health", None) or {}).get("questions"))
+    converted call site asks its question only then; an older host keeps today's one read (the helpers' fallback
+    bodies would take several reads per fact there). A HostConnection whose health, read at least
+    QUESTIONS_RECHECK_S ago, lacked ``questions`` reads health once more, so a long-lived caller follows a restart
+    onto a host that answers them instead of staying on today's reads (item 55)."""
+    health = getattr(host, "health", None) or {}
+    if health.get("questions"):
+        return True
+    if isinstance(host, HostConnection) and health and time.monotonic() - host.health_at >= QUESTIONS_RECHECK_S:
+        try:
+            host.call("health")
+        except SeatError:
+            return False
+        return bool((host.health or {}).get("questions"))
+    return False
 
 
 def _host_call(host: Any, wait: bool | None) -> Callable:
