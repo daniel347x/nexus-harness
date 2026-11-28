@@ -1,0 +1,280 @@
+"""Line C1 (seats) at the question helpers' seam (contract rev 1 §4, §5; [ap:BQKQDF]): every fact a converted call site
+learns equals the same fact computed from every record, and no converted site reads the whole inventory on a host
+that answers the questions. Fixtures and fakes only; no test reads ``cards``."""
+import json
+import math
+import random
+import uuid
+
+import pytest
+
+import oc_backend as backend
+import oc_usage as usage
+from claude_headless import accounts, annual_enrollment, client
+from claude_headless.host import list_view
+
+NOW = 1_800_000_000
+LOGIN_AT = NOW - 20 * 86400
+REV1, REV2 = "a" * 32, "b" * 32
+WORK = {"label": "work", "identity": "id-work", "epoch": 1}
+HOME = {"label": "home", "identity": "id-home", "epoch": 2}
+HOUSE = {"label": "house", "identity": "id-home", "epoch": 3}          # the same login, relabelled
+THIRD = {"label": "third", "identity": "id-third", "epoch": 4}
+DEFAULT = {"label": "default", "identity": None, "epoch": 0, "config_dir": None}   # the untouched default login
+ACCOUNTS = (WORK, HOME, HOUSE, THIRD, DEFAULT, {**DEFAULT, "identity": "id-default"})
+LABELS = ("default", "work", "home", "third")
+ENROLLED = {"third": {"label": "third", "phase": "stored", "revision": REV1},
+            "home": {"label": "home", "phase": "expired", "revision": REV2}}
+
+
+def unexpected(*args, **kwargs):
+    pytest.fail("the fixture reached provider, native or renewal I/O")
+
+
+# ------------------------------------------------------------------------------------ the quota question's double
+
+def frame_at(row):
+    at = row.get("last_rate_limit_at")
+    return at if type(at) in (int, float) and math.isfinite(at) else None
+
+
+def is_frame(row):
+    info = row.get("last_rate_limit_info")
+    return isinstance(info, dict) and bool(info) and frame_at(row) is not None
+
+
+def newest(rows, n=4):
+    return sorted(rows, key=lambda r: (frame_at(r), backend.cursor_seq(r.get("last_rate_limit_cursor"))),
+                  reverse=True)[:n]
+
+
+def quota_question(records, *, identity=None, annual=None):
+    """Section 4's ``quota`` as [ap:BQKQDF] item 39 reads it, computed over every record (this file's double of line
+    A): the four newest frame rows of each stored login group (the frame's account: identity, epoch, label), and for
+    an annual {label, revision} the distinct bindings and readiness of its generations and their four newest
+    own-generation frames. Rows are whole records."""
+    stored = {}
+    for row in records:
+        if is_frame(row) and not backend._is_annual(row.get("credential_binding")):
+            account = backend._frame_account(row) or {}
+            if identity is None or account.get("identity") == identity:
+                key = json.dumps({k: account.get(k) for k in ("identity", "epoch", "label")}, sort_keys=True)
+                stored.setdefault(key, []).append(row)
+    lane = None
+    if annual is not None:
+        want = {"mode": accounts.ANNUAL_OAUTH, "label": annual["label"], "revision": annual["revision"]}
+        candidates = [row for row in records if backend._generation_binding(row, annual["label"]) == want]
+        bindings = []
+        for row in candidates:
+            if row["credential_binding"] not in bindings:
+                bindings.append(row["credential_binding"])
+        lane = {"bindings": bindings, "any_ready": any(row.get("state") == "ready" for row in candidates),
+                "frames": newest([row for row in candidates
+                                  if is_frame(row) and backend._matches_annual_frame(row, want)])}
+    return {"stored": [row for rows in stored.values() for row in newest(rows)], "annual": lane, "version": 7}
+
+
+def fast_ask_quota(call, *, identity=None, annual=None):
+    """Line B's fast path, as a double: the question itself on a host that announces ``questions``."""
+    assert annual is None or set(annual) == {"label", "revision"}
+    return call("quota", **{k: v for k, v in (("identity", identity), ("annual", annual)) if v is not None})
+
+
+class QuestionHost:
+    """A host that announces the questions: ``quota`` by the double above, v1 ``list`` by the host's own list_view."""
+    socket_path = "/no-live-host/c1.sock"
+
+    def __init__(self, records, *, questions=True):
+        self.records, self.calls = records, []
+        self.health = {"seat_interface": 1, **({"questions": 1} if questions else {})}
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == "quota":
+            return quota_question(self.records, **params)
+        if method == "list":
+            return list_view(self.records, {**params, "limit": 50}, now=NOW)
+        raise AssertionError(f"unexpected host call {method}")
+
+
+# ------------------------------------------------------------------------------------ fixtures
+
+def annual_binding(label, revision, identity=None):
+    binding = {"mode": accounts.ANNUAL_OAUTH, "label": label, "revision": revision}
+    return {**binding, "identity": identity, "config_dir": f"/fixture/{label}"} if identity else binding
+
+
+def fixture_records(seed, n=260):
+    """Many sessions per login, frames of every age (some older than the default window), relabels, legacy frames
+    with no account, annual generations of two revisions with several native identities, tombstones, foreign frame
+    accounts and other generations' frames."""
+    rnd = random.Random(seed)
+    rows = []
+    for i in range(n):
+        sid = str(uuid.UUID(int=(seed + 1) << 80 | i + 1))
+        account = rnd.choice([WORK, HOME, HOUSE, THIRD, None])
+        row = {"execution_id": "cc-" + sid, "native_uuid": sid, "generation": rnd.choice([0, 1, 2, 3]),
+               "role": rnd.choice(["worker", "helper", "Manager", "conductor"]),
+               "state": rnd.choice(["ready", "exited", "launching", "ready"]), "owner": rnd.choice(["host", "gone"]),
+               "first_launched_at": NOW - rnd.randint(0, 40 * 86400), "labels": {}}
+        if account is not None:
+            row["account"] = dict(account)
+        if rnd.random() < 0.4:
+            label = rnd.choice(["third", "third", "home"])
+            row["credential_binding"] = annual_binding(label, rnd.choice([REV1, REV2]), rnd.choice([None, "v1", "v2"]))
+            if rnd.random() < 0.85:
+                row["account"] = {**(THIRD if label == "third" else HOME)}
+        elif rnd.random() < 0.3:
+            row["credential_binding"] = {"mode": accounts.STORED_OAUTH}
+        if rnd.random() < 0.12:
+            row["archived"] = {"at": (NOW - rnd.randint(0, 30 * 86400)) * 1000, "key": "fixture", "by": "trim"}
+        if rnd.random() < 0.75:
+            at = NOW - rnd.randint(1, 30 * 86400) + i / 1000   # distinct observation times, as the host's clock gives
+            row.update(last_rate_limit_at=at, last_rate_limit_cursor=f"{sid}:{rnd.randint(-1, 400)}",
+                       last_rate_limit_info={"status": rnd.choice(["allowed", "allowed_warning", "rejected"]),
+                                             "rateLimitType": "seven_day",
+                                             "resetsAt": at + rnd.randint(-86400, 7 * 86400),
+                                             "unifiedWindows": {"seven_day": {"utilization": round(rnd.random(), 3),
+                                                                              "resetsAt": at + 3 * 86400}}})
+            marker = rnd.random()
+            if marker < 0.6 and row.get("account"):
+                row["last_rate_limit_account"] = dict(row["account"])
+            elif marker < 0.75:
+                row["last_rate_limit_account"] = dict(rnd.choice([WORK, HOME, THIRD]))
+            row["last_rate_limit_generation"] = row["generation"] if rnd.random() < 0.8 else row["generation"] + 1
+        rows.append(row)
+    return rows
+
+
+@pytest.fixture
+def offline(monkeypatch, tmp_path):
+    """The annual lane's edges, inert: enrolment metadata, the failure owner, the label registry, no monthly I/O."""
+    def no_login(label):
+        raise backend.SeatError("no enrolled native Max login currently holds " + label)
+
+    monkeypatch.setattr(backend, "account_for_label", no_login)
+    monkeypatch.setattr(accounts, "known_login_expiry", lambda binding, **kw: "annual_credential_expired"
+                        if binding.get("identity") == "v2" and binding.get("revision") == REV2 else None)
+    monkeypatch.setattr(accounts, "login_rows", lambda **kw: [])
+    monkeypatch.setattr(accounts, "account_labels", lambda registry=None: list(LABELS))
+    monkeypatch.setattr(annual_enrollment, "status", lambda label: ENROLLED.get(
+        label, {"label": label, "phase": "not_enrolled", "revision": None}))
+    monkeypatch.setattr(usage, "CLAUDE_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(usage, "claude_usage", unexpected)
+    monkeypatch.setattr(usage, "trigger_claude_renewal", unexpected)
+    monkeypatch.setenv("OC_USAGE_DB", str(tmp_path / "absent.sqlite"))
+    monkeypatch.setattr(client, "ask_quota", fast_ask_quota)
+
+
+def projected_bindings(records):
+    found = []
+    for row in records:
+        binding = row.get("credential_binding")
+        if backend._is_annual(binding):
+            projected = backend._annual_binding(binding["label"], binding)
+            if projected not in found:
+                found.append(projected)
+    return found
+
+
+def stored_snapshot(rows, account):
+    return backend.quota_snapshot(rows, NOW, LOGIN_AT, account=account)
+
+
+# ------------------------------------------------------------------------------------ the quota seam
+
+@pytest.mark.parametrize("seed", range(16))
+def test_quota_rows_answer_every_reading_as_every_record_does(seed, offline):
+    """Stored lane per login (relabel, legacy default, identities), annual lane per binding, the observer binding and
+    the annual guard: the quota question's candidates answer exactly as every record, with no list read."""
+    records = fixture_records(seed)
+    host = QuestionHost(records)
+    every = backend.quota_rows(host)    # no account: every enrolled login at once, both lanes
+    for account in ACCOUNTS:
+        expected = stored_snapshot(records, account)
+        assert stored_snapshot(backend.quota_rows(host, account=account), account) == expected
+        assert stored_snapshot(every, account) == expected
+    for binding in projected_bindings(records):
+        account = {**(THIRD if binding["label"] == "third" else HOME)}
+        expected = backend.quota_snapshot(records, NOW, account=account, credential_binding=binding)
+        rows = backend.quota_rows(host, account=account, credential_binding=binding)
+        assert backend.quota_snapshot(rows, NOW, account=account, credential_binding=binding) == expected
+        assert backend._annual_guard_snapshot(rows, account, binding, NOW) == \
+            backend._annual_guard_snapshot(records, account, binding, NOW)
+        if binding["revision"] == ENROLLED[binding["label"]]["revision"]:
+            assert backend.quota_snapshot(every, NOW, account=account, credential_binding=binding) == expected
+    for label in LABELS:
+        assert backend.annual_meter_binding(label, lambda: every) == backend.annual_meter_binding(label, lambda: records)
+    assert not [method for method, _ in host.calls if method != "quota"]
+
+
+def test_the_fixtures_discriminate(offline):
+    """The equality above is not vacuous: readings are known, the four-newest cut drops rows, the annual lane sees
+    failed and healthy bindings, and the default window differs from every record (item 39's question)."""
+    known = annual_known = failed = cut = window_differs = 0
+    for seed in range(16):
+        records = fixture_records(seed)
+        rows = backend.quota_rows(QuestionHost(records))
+        cut += len(rows) < len(records)
+        window = list_view(records, {}, now=NOW)
+        for account in ACCOUNTS:
+            snap = stored_snapshot(records, account)
+            known += snap["known"]
+            window_differs += snap != stored_snapshot(window, account)
+        for binding in projected_bindings(records):
+            account = THIRD if binding["label"] == "third" else HOME
+            snap = backend.quota_snapshot(records, NOW, account=account, credential_binding=binding)
+            annual_known += snap["known"]
+            candidates = [r for r in records if backend._generation_binding(r, binding["label"]) == binding]
+            failed += backend._annual_failure(candidates)
+    assert cut == 16 and known > 30 and annual_known > 10 and failed > 3 and window_differs > 0
+
+
+def test_quota_rows_follow_logins_and_epochs_never_sessions(offline):
+    """Two thousand sessions on one login and one annual revision: a handful of rows, all of the newest frames."""
+    records = []
+    for i in range(2000):
+        sid = str(uuid.UUID(int=i + 1))
+        records.append({"execution_id": "cc-" + sid, "native_uuid": sid, "generation": 1, "state": "ready",
+                        "account": dict(THIRD), "credential_binding": annual_binding("third", REV1, f"v{i % 3}"),
+                        "last_rate_limit_account": dict(THIRD), "last_rate_limit_generation": 1,
+                        "last_rate_limit_at": NOW - i, "last_rate_limit_cursor": f"{sid}:{i}",
+                        "last_rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day"}})
+        records.append({**records[-1], "execution_id": "cc-w" + sid, "native_uuid": "w" + sid,
+                        "credential_binding": None, "account": dict(WORK), "last_rate_limit_account": dict(WORK)})
+    rows = backend.quota_rows(QuestionHost(records))
+    assert len(rows) <= 4 + 4 + 3   # one stored group, one annual lane's frames, its three bindings as witnesses
+    assert backend.quota_snapshot(rows, NOW, account=THIRD, credential_binding=annual_binding("third", REV1)) == \
+        backend.quota_snapshot(records, NOW, account=THIRD, credential_binding=annual_binding("third", REV1))
+
+
+def test_a_witness_row_is_never_a_frame_or_a_source(offline):
+    binding = annual_binding("third", REV1, "v1")
+    lane = {"bindings": [binding], "any_ready": True, "frames": []}
+    witness, = backend._annual_witnesses("third", lane)
+    assert witness["state"] == "ready" and witness["quota_witness"] and "last_rate_limit_info" not in witness
+    assert backend.annual_meter_binding("third", lambda: [witness]) == annual_binding("third", REV1)
+    snap = backend.quota_snapshot([witness], NOW, account=THIRD, credential_binding=annual_binding("third", REV1))
+    assert snap["known"] is False and snap["source"] is None
+
+
+def test_an_older_host_keeps_todays_one_default_window_read(offline):
+    """A host without ``questions`` (and the helpers' fallback answer) keeps today's read: the default window."""
+    records = fixture_records(3)
+    host = QuestionHost(records, questions=False)
+    rows = backend.quota_rows(host)
+    assert [method for method, _ in host.calls] == ["list"] * len(host.calls) and "all" not in host.calls[0][1]
+    window = list_view(records, {}, now=NOW)
+    for account in ACCOUNTS:
+        assert stored_snapshot(rows, account) == stored_snapshot(window, account)
+
+
+def test_an_unreadable_host_is_a_seat_error_never_an_empty_quota(offline):
+    class Gone(QuestionHost):
+        def call(self, method, **params):
+            raise backend.SeatError("❌ no Claude host at /x (FileNotFoundError)", backend.EXIT_NO_HOST)
+
+    with pytest.raises(backend.SeatError):
+        backend.quota_rows(Gone([]))
+    with pytest.raises(backend.SeatError):
+        backend.quota_rows(Gone([], questions=False))

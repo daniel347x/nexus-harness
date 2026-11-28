@@ -866,6 +866,101 @@ def _quota_usage(account: dict, now: float) -> dict:
         return {"ok": False}
 
 
+QUOTA_WITNESS = "quota-witness"
+"""The execution id of a witness row: an annual-lane fact the quota question answers that is not a frame."""
+
+
+def asks_questions(host: Any) -> bool:
+    """Whether this host answers the six questions (contract rev 1 §4: its health announces ``questions``). Every
+    converted call site asks its question only then; an older host keeps today's one read, unchanged."""
+    return bool((getattr(host, "health", None) or {}).get("questions"))
+
+
+def _host_call(host: Any, wait: bool | None) -> Callable:
+    """The caller's explicit wait policy on a HostConnection (None: the host's own policy, unchanged)."""
+    if wait is None or not isinstance(host, HostConnection):
+        return host.call
+    return lambda method, **params: host.call(method, wait=wait, **params)
+
+
+def _annual_terms(account: dict | None, credential_binding: dict | None) -> list[dict]:
+    """The annual lanes quota_rows asks for, as the quota question's {label, revision}: the binding's own revision;
+    else the account's current enrollment; with neither, every enrolled login's current enrollment (the revision
+    annual_meter_binding and an admitted binding name). A registry that cannot be read is a loud SeatError."""
+    from claude_headless import accounts
+    from claude_headless.annual_enrollment import status
+
+    if _is_annual(credential_binding):
+        binding = _annual_binding(credential_binding.get("label"), credential_binding)
+        return [{"label": binding["label"], "revision": binding["revision"]}] if binding else []
+    if account is not None:
+        labels = [account.get("label")]
+    else:
+        try:
+            labels = accounts.account_labels()
+        except Exception as e:  # noqa: BLE001 - the registry owns this failure; never a silently empty annual lane
+            raise SeatError(f"❌ cannot list the enrolled Claude logins for the annual quota lane "
+                            f"({type(e).__name__}: {e})") from None
+    terms = []
+    for label in dict.fromkeys(labels):
+        if not accounts.valid_label(label):
+            continue
+        meta = status(label)
+        binding = (_annual_binding(label, {**meta, "mode": accounts.ANNUAL_OAUTH})
+                   if meta.get("label") == label and meta.get("phase") in ("stored", "expired") else None)
+        if binding is not None:
+            terms.append({"label": label, "revision": binding["revision"]})
+    return terms
+
+
+def _annual_witnesses(label: str, lane: dict) -> list[dict]:
+    """The annual lane's two facts that are not frames, as rows its choosing rules read unchanged: one row per distinct
+    credential binding of the label and revision (``_annual_failure`` asks the failure owner about each), the first
+    marked ``ready`` when any of its generations is (``annual_meter_binding``). No rate-limit field: never a frame,
+    never a source."""
+    bindings = [binding for binding in lane.get("bindings") or [] if isinstance(binding, dict)]
+    if lane.get("any_ready") and not bindings and isinstance(lane.get("frames"), list):
+        bindings = [binding for row in lane["frames"][:1] if isinstance(binding := row.get("credential_binding"), dict)]
+    return [{"execution_id": QUOTA_WITNESS, "quota_witness": True, "generation": 1, "archived": False,
+             "account": {"label": label}, "credential_binding": binding,
+             "state": "ready" if lane.get("any_ready") and index == 0 else None}
+            for index, binding in enumerate(bindings)]
+
+
+# @beacon[
+#   id=oc-backend@quota_rows,
+#   slice_labels=opc-claude-seats,opc-allocator,
+#   kind=ast,
+#   comment=The one quota row source (contract rev 1 §4, [ap:BQKQDF] items 15 and 39): record-shaped rows on which quota_snapshot, _annual_guard_snapshot and annual_meter_binding answer exactly as on every record. A host that announces questions answers the quota question (each login's newest frames, and the annual lanes' frames, bindings and readiness as witness rows), sized by logins and epochs, never sessions; an older host keeps today's default-window read. An unreadable host is a SeatError.,
+# ]
+def quota_rows(host: Any, *, account: dict | None = None, credential_binding: dict | None = None,
+               wait: bool | None = False) -> list[dict]:
+    """The rows every quota reading chooses from, never a read of the whole inventory.
+
+    On a host whose health announces ``questions``: the quota question's candidates (contract rev 1 §4): the four
+    newest frame rows of each stored login group, and for each annual lane asked (``_annual_terms``) its four newest
+    own-generation frames plus witness rows for its distinct bindings and readiness (``_annual_witnesses``). With no
+    account it serves every enrolled login at once, stored and annual lanes (``oc_usage.ClaudeMeterRead`` hands one
+    list to all of them). On an older host (or the client's fallback answer): today's default-window read. The choosing
+    rules stay in ``quota_snapshot`` and its annual lane. ``wait`` is the caller's explicit policy (None: the host's
+    own). An unreadable host raises SeatError, as every quota reader's read does today."""
+    from claude_headless import client
+
+    call = _host_call(host, wait)
+    if not asks_questions(host):
+        return client.list_all(call, summary=True)
+    terms = _annual_terms(account, credential_binding)
+    answer = client.ask_quota(call, **({"annual": terms[0]} if terms else {}))
+    if answer.get("fallback"):
+        return list(answer.get("stored") or [])
+    rows = list(answer.get("stored") or [])
+    for index, term in enumerate(terms):
+        lane = (answer if index == 0 else client.ask_quota(call, annual=term)).get("annual") or {}
+        rows += [row for row in lane.get("frames") or [] if isinstance(row, dict)]
+        rows += _annual_witnesses(term["label"], lane)
+    return rows
+
+
 # @beacon[
 #   id=oc-backend@extra_usage_entitlement,
 #   slice_labels=opc-claude-seats,
