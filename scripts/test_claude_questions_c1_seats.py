@@ -80,21 +80,128 @@ def fast_ask_quota(call, *, identity=None, annual=None):
     return call("quota", **{k: v for k, v in (("identity", identity), ("annual", annual)) if v is not None})
 
 
+def render(record, fields):
+    from claude_headless.catalog import rules
+    from claude_headless.host import LIST_SUMMARY_OMITS
+    if fields == "card":
+        return rules.card_of(record)
+    if fields == "summary":
+        return {**{k: v for k, v in record.items() if k not in LIST_SUMMARY_OMITS}, "summary": True}
+    return record
+
+
+def own_window(row, model):
+    from claude_headless.controls import compare_model
+    return next((w for name, w in ((row or {}).get("context_windows") or {}).items()
+                 if type(w) is int and w > 0 and compare_model(model, name) == "match"), None)
+
+
+def page(rows, cursor, size=2):
+    """Pages of two through an opaque offset cursor: every converted reader must follow the cursor."""
+    start = int(cursor or 0)
+    more = start + size < len(rows)
+    return {"rows": rows[start:start + size], "cursor": str(start + size) if more else None, "has_more": more,
+            "version": 7}
+
+
+def question(records, method, params):
+    """Section 4's other questions over every record (this file's double of line A)."""
+    from claude_headless.catalog import rules
+    params = dict(params)
+    fields = params.pop("fields", "card")
+    if method == "session":
+        record = next((r for r in records if r["execution_id"] == params["id"]), None)
+        answer = {"row": render(record, fields) if record else None, "version": 7}
+        if params.get("window_for"):
+            model = params["window_for"]
+            found = own_window(record, model)
+            if found is None:
+                hits = sorted((r for r in records if own_window(r, model) is not None),
+                              key=lambda r: rules.recency(r) or 0, reverse=True)
+                found = own_window(hits[0], model) if hits else None
+            answer["window"] = found
+        return answer
+    if method == "live":
+        rows = [r for r in records if rules.is_live(r) and not r.get("archived")
+                and (params.get("role") is None or r.get("role") == params["role"])]
+        return page([render(r, fields) for r in rows], params.get("cursor"))
+    if method == "inventory":
+        by, value = params["by"], params.get("value")
+        keep = {"prefix": lambda r: r["native_uuid"].startswith(value),
+                "socket": lambda r: backend.same_socket(r.get("socket"), value),
+                "ids": lambda r: r["execution_id"] in value,
+                "launched_by": lambda r: (r.get("labels") or {}).get("launched_by") == value,
+                "program": lambda r: rules.program_of(r) == value,
+                "title": lambda r: (r.get("labels") or {}).get("title") == value,
+                "role": lambda r: r.get("role") == value,
+                "parent": lambda r: r.get("parent") == value,
+                "window": lambda r: not r.get("archived") and (rules.recency(r) or 0) >= NOW - value,
+                "all": lambda r: True}[by]
+        return page([render(r, fields) for r in records if keep(r)], params.get("cursor"))
+    if method == "seat_facts":
+        socket, title = params["socket"], params.get("title")
+        busy = [r for r in records if rules.is_busy(r)]
+        return {"busy_on_socket": [rules.card_of(r) for r in busy if backend.same_socket(r.get("socket"), socket)
+                                   and r.get("role") != "Manager"],
+                "seats_busy": sum(1 for r in busy if r.get("role") in backend.SEAT_ROLES),
+                "title_taken": [rules.card_of(r) for r in records if title is not None
+                                and (r.get("labels") or {}).get("title") == title][:4],
+                "quota": quota_question(records), "version": 7}
+    raise AssertionError(f"no double for {method}")
+
+
+def fast_session(call, id, *, fields="card", include=(), window_for=None):
+    return call("session", id=id, fields=fields, include=list(include),
+                **({"window_for": window_for} if window_for else {}))
+
+
+def fast_live(call, *, fields="card", role=None, cursor=None, limit=None):
+    return call("live", fields=fields, **{k: v for k, v in (("role", role), ("cursor", cursor)) if v is not None})
+
+
+def fast_inventory(call, by, value=None, *, fields="card", cursor=None, limit=None, newest=None, purpose=None):
+    return call("inventory", by=by, value=value, fields=fields, **({"cursor": cursor} if cursor is not None else {}))
+
+
+def fast_seat_facts(call, socket, *, title=None):
+    return call("seat_facts", socket=socket, **({"title": title} if title else {}))
+
+
 class QuestionHost:
-    """A host that announces the questions: ``quota`` by the double above, v1 ``list`` by the host's own list_view."""
+    """A host that announces the questions: each one answered by the doubles above over every record, v1 ``list``
+    and ``state`` by the host's own list_view."""
     socket_path = "/no-live-host/c1.sock"
 
     def __init__(self, records, *, questions=True):
         self.records, self.calls = records, []
         self.health = {"seat_interface": 1, **({"questions": 1} if questions else {})}
 
-    def call(self, method, **params):
+    def call(self, method, wait=None, **params):
         self.calls.append((method, params))
         if method == "quota":
             return quota_question(self.records, **params)
         if method == "list":
             return list_view(self.records, {**params, "limit": 50}, now=NOW)
-        raise AssertionError(f"unexpected host call {method}")
+        if method == "state":
+            record = next((r for r in self.records if r["execution_id"] == params["execution_id"]), None)
+            if record is None:
+                raise backend.SeatError("❌ Claude host state: ValueError: unknown exact execution ID")
+            return record
+        return question(self.records, method, params)
+
+
+def whole_reads(calls):
+    """Every v1 list read that is not narrowed to the live set, named ids or programs: the default window or all."""
+    return [params for method, params in calls if method == "list"
+            and not (params.get("live") is True or params.get("execution_ids") or params.get("programs"))]
+
+
+@pytest.fixture
+def fast_questions(monkeypatch):
+    """Line B's fast path, as doubles: each helper asks its own question of the host."""
+    for name, double in (("ask_session", fast_session), ("ask_live", fast_live), ("ask_inventory", fast_inventory),
+                         ("ask_seat_facts", fast_seat_facts), ("ask_quota", fast_ask_quota)):
+        monkeypatch.setattr(client, name, double)
 
 
 # ------------------------------------------------------------------------------------ fixtures
@@ -267,6 +374,98 @@ def test_an_older_host_keeps_todays_one_default_window_read(offline):
     window = list_view(records, {}, now=NOW)
     for account in ACCOUNTS:
         assert stored_snapshot(rows, account) == stored_snapshot(window, account)
+
+
+# ------------------------------------------------------------------------------------ the seat readers
+
+SOCKETS = ("[ap:SOCKA1]", "[ap:SOCKA1] · a title after the core", "[ap:SOCKB2]", "plain socket text", None)
+SETTINGS = {"claude_quota_seven_day": 0.97, "claude_max_seats": 5}
+
+
+def seat_records(seed, n=90):
+    """Sessions of every role on a few sockets: busy by a turn, a pending recovery (also on a tombstone) or unknown
+    ownership; Managers busy too; context windows that agree per model; frames for the guard's reading."""
+    rnd = random.Random(1000 + seed)
+    rows = []
+    for i in range(n):
+        sid = str(uuid.UUID(int=rnd.getrandbits(128)))
+        model = rnd.choice(["claude-opus-5-5", "claude-sonnet-5-5"])
+        row = {"execution_id": "cc-" + sid, "native_uuid": sid, "generation": 1, "requested_model": model,
+               "role": rnd.choice(["worker", "helper", "base", "conductor", "Manager"]), "socket": rnd.choice(SOCKETS),
+               "owner": "gone", "state": "exited", "exit_code": 0, "account": dict(WORK),
+               "first_launched_at": NOW - rnd.randint(0, 40 * 86400),
+               "labels": {"title": f"t{i}", "launched_by": rnd.choice(["cc-forka", "cc-forkb", None])}}
+        busy = rnd.random()
+        if busy < 0.2:
+            row.update(owner="host", state="ready", exit_code=None, native_session_state="running")
+        elif busy < 0.27:
+            row.update(pending_recovery="r1")
+        elif busy < 0.32:
+            row.update(owner="unknown", state="ownership_unknown", exit_code=None)
+        if rnd.random() < 0.1:
+            row["archived"] = {"at": (NOW - rnd.randint(0, 30 * 86400)) * 1000, "key": "fixture", "by": "trim"}
+        if rnd.random() < 0.3:
+            row["context_windows"] = {model: 1_000_000 if "opus" in model else 200_000}
+        if rnd.random() < 0.5:
+            at = NOW - rnd.randint(1, 20 * 86400) + i / 1000
+            row.update(last_rate_limit_at=at, last_rate_limit_cursor=f"{sid}:{i}", last_rate_limit_account=dict(WORK),
+                       last_rate_limit_info={"status": "allowed", "rateLimitType": "seven_day",
+                                             "unifiedWindows": {"seven_day": {"utilization": round(rnd.random(), 2),
+                                                                              "resetsAt": NOW + 86400}}})
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_the_seat_readers_equal_every_record_and_never_read_it_all(seed, offline, fast_questions, monkeypatch):
+    """The cc- router, the socket inventory, busy on a socket, a model's window and the guard's quota and seat count,
+    each against the same fact computed from every record; no default-window or all-time list read."""
+    import oc_claude
+    from claude_headless.catalog import rules
+    monkeypatch.setattr(backend, "_quota_usage", lambda *a: {"ok": False})
+    records = seat_records(seed)
+    host = QuestionHost(records)
+    for record in records[::9]:
+        for handle in ("cc-" + record["native_uuid"][:8], "cc-" + record["native_uuid"][:13],
+                       "cc-" + record["native_uuid"][:13].replace("-", "")):
+            flat = handle[3:].replace("-", "")
+            hits = [r for r in records if r["native_uuid"].replace("-", "").startswith(flat)]
+            assert backend.resolve_claude_id(handle, host) == "cc-" + hits[0]["native_uuid"] and len(hits) == 1
+    for socket in SOCKETS[:4]:
+        expected = sorted((rules.card_of(r) for r in records if backend.same_socket(r.get("socket"), socket)),
+                          key=lambda r: r.get("created") or 0, reverse=True)
+        assert oc_claude.sessions_on_socket(socket, host=host) == expected
+        known, busy = oc_claude.busy_on_socket(socket, host=host)
+        assert known and sorted(c["id"] for c in busy) == sorted(
+            r["execution_id"] for r in records if backend.same_socket(r.get("socket"), socket)
+            and r.get("role") != "Manager" and backend.seat_busy(r))
+    for record in records[::7]:
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+            expected = next((w for r in [record] + records if (w := own_window(r, model)) is not None), None)
+            assert oc_claude.known_window(host, model, record) == expected
+    guard = backend.quota_guard(host, role="conductor", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None)
+    assert guard["quota"] == backend.quota_snapshot(records, NOW, account=WORK, include_extra_usage=True)
+    assert guard["busy_seats"] == sum(1 for r in records if r.get("role") in backend.SEAT_ROLES and backend.seat_busy(r))
+    assert whole_reads(host.calls) == []
+
+
+def test_the_guard_refuses_at_the_cap_in_todays_words_and_excludes_the_follow_up(offline, fast_questions, monkeypatch):
+    monkeypatch.setattr(backend, "_quota_usage", lambda *a: {"ok": False})
+    journal = []
+    monkeypatch.setattr(backend, "journal_guard_refusal", lambda *a, **k: journal.append((a, k)))
+    records = [r for r in seat_records(2) if not (r.get("role") in backend.SEAT_ROLES and backend.seat_busy(r))]
+    busy = [{**records[i], "role": "worker", "owner": "host", "state": "ready", "exit_code": None,
+             "native_session_state": "running"} for i in range(5)]
+    host = QuestionHost(records[5:] + busy)
+    with pytest.raises(backend.SeatError) as refused:
+        backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None)
+    assert refused.value.exit_code == backend.EXIT_CAP
+    assert str(refused.value).startswith("❌ Claude seat cap: 5 seat(s) already busy (cap 5); wait for one to finish")
+    assert all(f"   {r['execution_id']} · worker · " in str(refused.value) for r in busy)
+    assert journal[0][0][0] == "seat_cap" and journal[0][1]["busy_seats"] == 5
+    follow_up = backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None,
+                                    exclude=busy[0]["execution_id"], follow_up=True)
+    assert follow_up["busy_seats"] == 4 and whole_reads(host.calls) == []
 
 
 def test_an_unreadable_host_is_a_seat_error_never_an_empty_quota(offline):

@@ -426,7 +426,7 @@ def is_claude_handle(handle: str | None) -> bool:
 #   id=oc-backend@resolve_claude_id,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The cc- router: exact UUID checked on the host or unique ≥8-hex prefix among paged summaries with old-host fallback; carries the caller's required/fast observation policy, never fuzzy or OpenCode's resolve_sid.,
+#   comment=The cc- router: exact UUID checked on the host or a unique ≥8-hex prefix, asked as inventory by prefix on a host that answers the questions (else today's paged summaries with old-host fallback); carries the caller's required/fast observation policy, never fuzzy or OpenCode's resolve_sid.,
 # ]
 def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | None = None,
                       *, wait: bool | None = None) -> str:
@@ -448,9 +448,15 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
     flat = body.replace("-", "")
     if not re.fullmatch(r"[0-9a-f]+", flat) or len(flat) < 8:
         raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
-    # A prefix names one session among ALL of them (the default list is two weeks plus live/busy).
-    from claude_headless.client import list_all
-    rows = list_all(call, all=True, summary=True) if records is None else records
+    # A prefix names one session among ALL of them: asked by its first 8 hex (no dash yet in a canonical UUID), then
+    # judged by the whole prefix below, so a longer or dashed prefix keeps today's meaning exactly.
+    from claude_headless.client import ask_inventory, list_all
+    if records is not None:
+        rows = records
+    elif asks_questions(host):
+        rows = question_pages(ask_inventory, call, "prefix", flat[:8], fields="summary")
+    else:
+        rows = list_all(call, all=True, summary=True)
     hits = sorted({r["native_uuid"] for r in rows if str(r.get("native_uuid", "")).replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return "cc-" + hits[0]
@@ -877,10 +883,41 @@ def asks_questions(host: Any) -> bool:
 
 
 def _host_call(host: Any, wait: bool | None) -> Callable:
-    """The caller's explicit wait policy on a HostConnection (None: the host's own policy, unchanged)."""
-    if wait is None or not isinstance(host, HostConnection):
+    """The caller's explicit wait policy on every call, as each reader passed it before (None: the host's own)."""
+    if wait is None:
         return host.call
     return lambda method, **params: host.call(method, wait=wait, **params)
+
+
+def question_pages(ask: Callable, *args, **kwargs) -> list[dict]:
+    """Every page of one ``live`` or ``inventory`` answer (client.ask_live / ask_inventory), through its own cursor:
+    the same selection continued, never a second one."""
+    rows, cursor = [], None
+    while True:
+        page = ask(*args, **kwargs, **({"cursor": cursor} if cursor is not None else {}))
+        rows += [row for row in page.get("rows") or [] if isinstance(row, dict)]
+        if not page.get("has_more"):
+            return rows
+        if not isinstance(page.get("cursor"), str) or not page["cursor"] or page["cursor"] == cursor:
+            raise SeatError("❌ Claude host question: its cursor made no progress; nothing decided")
+        cursor = page["cursor"]
+
+
+def busy_sessions(host: Any, *, wait: bool | None = None) -> list[dict]:
+    """Every busy Claude session (seat_busy) as a summary row, from v1 ``list live=True``: the live set with its kept
+    tombstones ([ap:BQKQDF] item 40: ``ask_live`` drops those), never the default window. Busy implies kept, so
+    nothing busy is outside it."""
+    from claude_headless.client import list_all
+    return [row for row in list_all(_host_call(host, wait), live=True, summary=True) if seat_busy(row)]
+
+
+def seat_cap_refusal(busy: list[dict], cap: int, *, role: str | None, account: dict | None) -> SeatError:
+    """The seat cap's one refusal (exit 7, Dan's ruling D5), journaled, listing up to eight busy seats."""
+    listing = "\n".join(f"   {r.get('execution_id')} · {r.get('role')} · {r.get('socket') or '—'}" for r in busy[:8])
+    journal_guard_refusal("seat_cap", f"Claude seat cap: {len(busy)} seat(s) already busy (cap {cap})",
+                          role=role, account=account, busy_seats=len(busy))
+    return SeatError(f"❌ Claude seat cap: {len(busy)} seat(s) already busy (cap {cap}); wait for one to finish, "
+                     f"or use the cast row's fallback:\n{listing}", EXIT_CAP)
 
 
 def _annual_terms(account: dict | None, credential_binding: dict | None) -> list[dict]:
@@ -1170,7 +1207,7 @@ def _annual_guard_snapshot(rows, account, binding, now) -> dict:
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 admission on the actual captured route. Annual quota uses the shared monthly-first meter and exact native rejection; missing monthly detail is not a veto or paid allowance. Stored OAuth, weekly-only follow-up warnings, the seat cap and refusal journal retain their roles.,
+#   comment=D5 admission on the actual captured route. Annual quota uses the shared monthly-first meter and exact native rejection; missing monthly detail is not a veto or paid allowance. Stored OAuth, weekly-only follow-up warnings, the seat cap and refusal journal retain their roles. On a host that answers the questions the quota comes from quota_rows and the cap from the busy set (v1 live=True), never the default window; an older host keeps today's one read for both.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
@@ -1180,6 +1217,9 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     quota only warns; known disabled/exhausted paid entitlement stops overage, never the mere use
     of overage. The unchanged global cap still applies. Callers without a launch ticket,
     such as quick preflight, observe a separate default admission and release it without starting work.
+    ``records`` (a caller's own rows) answers both the quota and the cap with no host call. Otherwise a host that
+    answers the questions gives the quota through quota_rows and the cap's population through busy_sessions; an
+    older host keeps today's one default-window read for both.
     """
     from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
@@ -1189,7 +1229,11 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
         with account_admission(host, new_execution_id(), out=out) as admission:
             account = admission.get("account")
             credential_binding = admission.get("credential_binding")
-    rows = list_all(host.call) if records is None else records
+    if records is None and not asks_questions(host):
+        records = list_all(host.call)   # an older host: today's one read answers the quota and the cap
+    rows = records if records is not None else quota_rows(
+        host, account=selected_account() if account is None else account, credential_binding=credential_binding,
+        wait=None)
     annual = _is_annual(credential_binding)
     snap = (_annual_guard_snapshot(rows, account or {}, credential_binding, now) if annual else
             quota_snapshot(rows, now, account=account, include_extra_usage=True))
@@ -1219,12 +1263,10 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     elif problems:
         journal_guard_refusal("quota", problems[0], role=role, account=account, follow_up=follow_up)
         raise SeatError(f"❌ {problems[0]}; no new Claude seat: " + fallback, EXIT_QUOTA)
-    busy = [r for r in rows if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
+    # The cap's population (Dan's ruling D5): roles worker · helper · base, busy by seat_busy, less the follow-up itself.
+    busy = [r for r in (records if records is not None else busy_sessions(host))
+            if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
     cap = settings["claude_max_seats"]
     if role in SEAT_ROLES and len(busy) >= cap:
-        listing = "\n".join(f"   {r.get('execution_id')} · {r.get('role')} · {r.get('socket') or '—'}" for r in busy[:8])
-        journal_guard_refusal("seat_cap", f"Claude seat cap: {len(busy)} seat(s) already busy (cap {cap})",
-                              role=role, account=account, busy_seats=len(busy))
-        raise SeatError(f"❌ Claude seat cap: {len(busy)} seat(s) already busy (cap {cap}); wait for one to finish, "
-                        f"or use the cast row's fallback:\n{listing}", EXIT_CAP)
+        raise seat_cap_refusal(busy, cap, role=role, account=account)
     return {"quota": snap, "busy_seats": len(busy), "cap": cap}
