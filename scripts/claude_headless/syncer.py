@@ -11,15 +11,17 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
   110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
-  so far and the channel files a waiting barrier needs, then one sync of the log covering every commit through
+  so far and the channel files a waiting barrier needs, as one parallel wave of at most ``WAVE_WIDTH`` syncs
+  (clarification 123(1)), then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
   sync that covers it: the converted paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before
   they write to a CLI, answer a caller or start a process (the stdout/stderr read batches, the writer, ``send``,
   ``Host.launch`` and ``collection.collect_session``), and a barrier that acts for a session waits too for that
   session's channel files to be synced through everything its readers have read, so whatever was decided from them is
-  on disk first. Every other commit is synced inline before its call returns (the dirty host-appended files, then the
-  log): as durable as today, named by site in ``health``.
+  on disk first; a writer's barrier for an answer decided in a read waits for that read's commit and the bytes read
+  then, not for later ones (clarifications 121 and 123(1)). Every other commit is synced inline before its call returns
+  (the dirty host-appended files, then the log): as durable as today, named by site in ``health``.
 - **The log restarts** (item 94(a)): a checkpoint thread copies the log back on its own connection, PASSIVE only, a
   thousand frames at a time; once the log holds ``RESTART_FRAMES`` frames the core's thread, right after a commit,
   copies the few frames left itself (one PASSIVE checkpoint that never waits on a lock: two syncs), so its next write
@@ -49,6 +51,7 @@ inline sync).
 """
 import asyncio
 from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -97,6 +100,8 @@ FLUSH_FIRST_MS = .5             # one record write's cost assumed until a flush 
 RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 CALL_BUCKETS_MS = (.01, .02, .05, .1, .2, .5, 1, 2, 3, 5, 7.5, 10, 20, 50)  # one syscall on the Syncer's thread
+COUNT_BUCKETS = (0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000)  # commits made between a decision and its barrier
+WAVE_WIDTH = 16                 # clarification 123(1): a log round's file syncs run at once, at most this many (R2.4)
 RING = 1024                     # clarification 123(1): the cycles kept for the barrier split (their start and end)
 SPLIT_SLOW_MS = 50.0            # ... a waiter this slow keeps its parts' sums, the slowest SLOWEST_KEPT their account
 SLOWEST_KEPT = 12
@@ -195,6 +200,31 @@ def _fsync_path(path):
     finally:
         os.close(fd)
     return size
+
+
+def _fsync_fd(fd):
+    """One host file's sync in a log round's wave: ``(ms, None, error)``."""
+    began = time.monotonic()
+    try:
+        os.fsync(fd)
+    except OSError as error:
+        return (time.monotonic() - began) * 1000, None, error
+    return (time.monotonic() - began) * 1000, None, None
+
+
+def _fsync_channel(path):
+    """One channel file's sync by path in a log round's wave (its open and close included): ``(ms, length, error)``,
+    the length None when the file is gone."""
+    began = time.monotonic()
+    try:
+        size = _fsync_path(path)
+    except OSError as error:
+        return (time.monotonic() - began) * 1000, None, error
+    return (time.monotonic() - began) * 1000, size, None
+
+
+def _job(job):
+    return job[0](job[1])
 
 
 def _generation(salt):
@@ -642,6 +672,11 @@ class Syncer:
         # waiter yet, so the sync runs while the writer is on its way; and how the writers' barriers ended.
         self.intents, self.prepared, self.wanted, self.kick_after = {}, [], 0, False
         self.met_at_call = self.written_in_release = self.prepares = 0
+        # Clarification 123(1): an input decided inside a read's batch has that batch's commit as its writer's log
+        # target (sealing: its intents, until the commit names its seq); how many barriers took it, and how many
+        # commits later the call-time target would have been.
+        self.sealing, self.decided_targets, self.target_gap = [], 0, _Hist(COUNT_BUCKETS)
+        self.kick_soon = False              # clarification 125(a): a kick waits for the end of the deciding step
         self.loop = self.thread = self.checkpointer = self.tick_handle = self.flush_handle = None
         self.stopping = False
         self.hold = threading.Event()       # tests only: a held Syncer completes no cycle and no channel sync
@@ -670,11 +705,12 @@ class Syncer:
         # Clarification 123(1): each waiter's time by part (_Split), apart for a writer's barrier (B1's), a Send's (B2's)
         # and any other, against a ring of the cycles' start and end; the Syncer thread's syscalls by wall time (a cheap
         # one's is mostly the wait for the interpreter lock back); a log round's time by phase (opening the host files,
-        # their syncs, the channel files', the log's).
+        # the wave of file syncs, the log's sync) and its wave's width; the wave's pool (started with the thread).
         self.split, self.ring = {kind: _Split() for kind in ('writer', 'send', 'other')}, [None] * RING
         self.cheap_call_ms, self.fsync_call_ms = _Hist(CALL_BUCKETS_MS), _Hist(CALL_BUCKETS_MS)
         self.calls = [0, 0.0, 0.0, 0, 0.0]  # this cycle's: cheap calls, their ms, the longest; fsyncs, their ms
-        self.round_parts = [0, 0.0, 0.0, 0.0, 0.0]  # log rounds; ms opening, host-file syncs, channel syncs, log sync
+        self.round_parts = [0, 0.0, 0.0, 0.0]  # log rounds; ms opening the host files, their wave, the log's sync
+        self.wave_width, self.pool = _Hist(COUNT_BUCKETS), None
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -839,20 +875,38 @@ class Syncer:
         read's batch, or just after its own commit): the channel bytes it was decided from are what its session's
         readers have read now. They are kept for its writer's barrier, by the intent's cursor, and synced by the round
         that the deciding commit kicks (_sync_hook), so that sync and the log's run while the writer is on its way
-        instead of starting only at its barrier."""
+        instead of starting only at its barrier. Decided inside a batch, its writer's log target is that batch's
+        commit, sealed by _sync_hook (clarification 123(1)): the request's event, its decision and its intent are that
+        one transaction, so the round its commit kicks covers it whatever other sessions commit meanwhile. Decided
+        outside a batch (a Send's step), the writer keeps the call-time target and the round is kicked when the step
+        ends, after its last commit (clarification 125(a))."""
         if self.state != 'running':
             return
         needs = self._needs(session)
         if len(self.intents) >= INTENTS_KEPT:
-            self.intents.pop(next(iter(self.intents)))  # its barrier then takes the needs at its call, as before
-        self.intents[intent] = needs
+            self.intents.pop(next(iter(self.intents)))  # its barrier then takes its needs and target at its call
+        self.intents[intent] = (needs, None)
         self.prepares += 1
         if needs:
             with self.lock:
                 self.prepared.extend(needs)
         if self.store.depth:
-            self.kick_after = True          # inside the read's batch: its commit kicks the round
-        else:
+            # Inside the read's batch: its commit kicks the round, and (clarification 123(1)) that commit, which holds
+            # the request's event, its decision and its intent (R2.5's one transaction), is its writer's log target.
+            self.sealing.append(intent)
+            self.kick_after = True
+        elif not self.kick_soon:
+            # Clarification 125(a): outside a batch (a Send's step), the round it wants starts when the step ends, so
+            # it reads a target after the step's last commit (the receipt's, after the intent's); a round kicked here
+            # could read it between the two and miss the step's own barrier, which kicks in the step anyway.
+            self.kick_soon = True
+            self.loop.call_soon(self._kick_soon)
+
+    def _kick_soon(self):
+        """Clarification 125(a), on the loop's thread at the end of the step that decided an input outside a batch:
+        every commit of that step is made, so the round it wants covers them all."""
+        self.kick_soon = False
+        if self.state == 'running':
             self.wanted = max(self.wanted, self.store.commit_seq)
             self._kick()
 
@@ -879,6 +933,12 @@ class Syncer:
         if not deferred or self.state != 'running':
             self._inline(_site())
         if self.state == 'running':
+            if self.sealing:                # clarification 123(1): the inputs this commit decided have it as target
+                seq, sealing, self.sealing = self.store.commit_seq, self.sealing, []
+                for intent in sealing:
+                    kept = self.intents.get(intent)
+                    if kept is not None and kept[1] is None:
+                        self.intents[intent] = (kept[0], seq)
             self._finish_log()
             if self.kick_after:             # clarification 121: this commit decided an input; its round starts now
                 self.kick_after = False
@@ -979,10 +1039,12 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None):
-        """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now) is on disk and, with a
+        """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
+        inside a read's batch, that batch's commit, which holds the request's event, its decision and its intent:
+        clarification 123(1)) is on disk and, with a
         ``session``, its channel files through the bytes its input was decided from: the needs :meth:`prepare` kept
         for ``intent`` (its stdin_intent cursor; clarification 121), else everything its readers have read now
         (clarification 105). ``write``, the writer's stdin write, is made by :meth:`_release` the moment both hold, on
@@ -991,7 +1053,14 @@ class Syncer:
         Met at the call (or outside a run) the answer is None and the caller writes, as before."""
         target = self.store.commit_seq if seq is None else seq
         kept = self.intents.pop(intent, None) if intent is not None else None
-        needs = self._needs(session) if kept is None else tuple(need for need in kept if not self._met((need,)))
+        if kept is None:
+            needs = self._needs(session)
+        else:
+            needs = tuple(need for need in kept[0] if not self._met((need,)))
+            if seq is None and kept[1] is not None:
+                self.decided_targets += 1   # clarification 123(1): its deciding commit, not the commits made since
+                self.target_gap.add(target - kept[1])
+                target = kept[1]
         if target <= self.durable_seq and not needs:
             if write is not None:
                 self.met_at_call += 1
@@ -1114,6 +1183,7 @@ class Syncer:
         self.cover_ok = False
         self.stopping = True
         self._restore_switch()
+        self._stop_pool()
         self._kick()
         self.hold.clear()
         _active.pop(str(self.root), None)
@@ -1146,6 +1216,11 @@ class Syncer:
             print(f'claude host group sync: fall back incident unrecorded ({type(error).__name__})', file=sys.stderr,
                   flush=True)
 
+    def _stop_pool(self):
+        """The wave's pool ends (a stop, a fall back): a wave already running finishes, and none starts after."""
+        if self.pool is not None:
+            self.pool.shutdown(wait=False)
+
     def _restore_switch(self):
         """The interpreter's switch interval as it was before group sync ran (a stop, a fall back)."""
         if self.switch_was is not None:
@@ -1175,6 +1250,8 @@ class Syncer:
             sys.setswitchinterval(self.switch)  # the Syncer's thread gets the lock back soon after each sync
         self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
         self.checkpointer = threading.Thread(target=self._checkpoints, name='claude-checkpoint', daemon=True)
+        # Clarification 123(1): the log round's wave of file syncs (threads made at its first use, after the fork).
+        self.pool = ThreadPoolExecutor(max_workers=WAVE_WIDTH, thread_name_prefix='claude-syncer-wave')
         self.thread.start()
         self.checkpointer.start()
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
@@ -1206,6 +1283,7 @@ class Syncer:
         for thread in (self.thread, self.checkpointer):
             if thread is not None and thread is not threading.current_thread():
                 thread.join(2)
+        self._stop_pool()
         self.state = 'stopped'
         _active.pop(str(self.root), None)
         try:
@@ -1255,7 +1333,8 @@ class Syncer:
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
                 'barrier': {'met_at_call': self.met_at_call, 'written_in_release': self.written_in_release,
-                            'prepared': self.prepares, 'intents_kept': len(self.intents)},
+                            'prepared': self.prepares, 'intents_kept': len(self.intents),
+                            'decided_targets': self.decided_targets, 'target_gap_commits': self.target_gap.view()},
                 'channels': {'synced_for_barriers': self.channel_syncs, 'synced_owed': self.first_syncs,
                              'synced_at_stop': self.stop_syncs, 'sync_ms': self.channel_ms.view(),
                              'wakes': {'by_watch': self.wakes_by_watch, 'by_sweep': self.wakes_by_sweep},
@@ -1279,8 +1358,9 @@ class Syncer:
                 # the log rounds' summed milliseconds by phase.
                 'barrier_split': {kind: split.view() for kind, split in self.split.items()},
                 'syscalls_ms': {'cheap': self.cheap_call_ms.view(), 'fsync': self.fsync_call_ms.view()},
-                'log_round_parts_ms': dict(zip(('rounds', 'opening', 'host_files', 'channels', 'log'),
+                'log_round_parts_ms': dict(zip(('rounds', 'opening', 'wave', 'log'),
                                                [self.round_parts[0], *(round(ms, 1) for ms in self.round_parts[1:])])),
+                'wave': {'width': self.wave_width.view(), 'pool': WAVE_WIDTH if self.pool is not None else 0},
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1375,7 +1455,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced (clarification 105), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends, at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced as one parallel wave of at most 16 (clarifications 105 and 123(1)), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
     # ]
     def _cycle(self, woke=None):
         self.in_cycle = True
@@ -1491,6 +1571,41 @@ class Syncer:
             info = (cycle, woke, now, *log_times, time.monotonic(), self.calls)  # the split's (clarification 123(1))
             self.loop.call_soon_threadsafe(self._wake, self.durable_seq, info)
 
+    def _wave(self, fds, paths):
+        """Clarification 123(1): a log round's file syncs, the host files' (open descriptors) and the channel files'
+        (``(key, path)``) a waiting barrier needs, as one wave on the Syncer's pool, at most ``WAVE_WIDTH`` at once
+        (R2.4: several at once), so a round lasts about its slowest sync instead of their sum, which grew with every
+        file a burst of answers and Sends dirtied; a lone file is synced on this thread. The log's sync follows the
+        wave (files before the log). Each sync's wall time is kept; a channel file's length is recorded as durable,
+        a gone one needs nothing more. Answers the errors (none: all durable)."""
+        jobs = [(_fsync_fd, fd) for fd in fds] + [(_fsync_channel, path) for _, path in paths]
+        if not jobs:
+            return []
+        self.wave_width.add(len(jobs))
+        if len(jobs) == 1 or self.pool is None:
+            results = [_job(job) for job in jobs]
+        else:
+            results = list(self.pool.map(_job, jobs))
+        errors, calls, synced = [], self.calls, 0
+        for ms, _, error in results:
+            self.fsync_call_ms.add(ms)
+            calls[3] += 1
+            calls[4] += ms
+            if error is not None:
+                errors.append(error)
+        with self.lock:
+            for (key, _), (_, size, error) in zip(paths, results[len(fds):]):
+                if error is not None:
+                    continue
+                if size is None:
+                    self.gone.add(key)
+                else:
+                    self.durable_files[key] = max(self.durable_files.get(key, 0), size)
+                    synced += 1
+        self.raw_syncs += synced
+        self.channel_syncs += synced
+        return errors
+
     def _sync_fds(self, fds):
         """Sync each descriptor in turn, each one's wall time kept (clarification 123(1)); answer the errors (none:
         all durable)."""
@@ -1509,7 +1624,8 @@ class Syncer:
 
     def _log_round(self, unmet=()):
         """Target first, then the host-appended files dirtied for it and the channel files waiting barriers need
-        (clarification 105), then the log: every commit through ``target``. While its syncs run the core's checkpoint
+        (clarification 105), as one wave (clarification 123(1)), then the log: every commit through ``target``.
+        While its syncs run the core's checkpoint
         tail waits, and a slow round makes it wait a while longer (clarification 110(3)). Answers when it read its
         target and when every sync was done, and times its phases and syscalls (clarification 123(1))."""
         with self.raw_lock:
@@ -1528,12 +1644,10 @@ class Syncer:
                     opened.append((path, fd, os.fstat(fd).st_size))
                 frames, _, page, change, salt = self._shm()
                 self.log_syncing, began = True, time.monotonic()
-                errors = self._sync_fds([fd for _, fd, _ in opened])
+                errors = self._wave([fd for _, fd, _ in opened], unmet)  # host and channel files at once (123(1))
                 files_at = time.monotonic()
-                if not errors and unmet:
-                    self.channel_syncs += self._sync_paths(unmet)
-                    self.channel_ms.add((time.monotonic() - files_at) * 1000)
-                channels_at = time.monotonic()
+                if unmet:
+                    self.channel_ms.add((files_at - began) * 1000)  # the wave that synced them
                 if not errors:
                     errors = self._sync_fds([self.log_fd])
             finally:
@@ -1551,8 +1665,7 @@ class Syncer:
         parts[0] += 1
         parts[1] += (began - read_at) * 1000
         parts[2] += (files_at - began) * 1000
-        parts[3] += (channels_at - files_at) * 1000
-        parts[4] += (ended - channels_at) * 1000
+        parts[3] += (ended - files_at) * 1000
         self.file_syncs += len(opened)
         self.log_syncs += 1
         with self.lock:

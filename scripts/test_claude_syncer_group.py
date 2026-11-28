@@ -432,6 +432,55 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
     asyncio.run(scenario())
 
 
+def test_an_input_decided_in_a_batch_waits_for_its_own_commit_and_no_later_one(tmp_path, mode, monkeypatch):
+    """Clarification 123(1): an input decided inside a read's batch has that batch's commit as its writer's log
+    target (the request's event, its decision and its intent are that one transaction), so the commits other sessions
+    make after it never hold its barrier; an input decided outside a batch keeps the call-time target."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync, store, made = host.syncer, host.store, []
+            monkeypatch.setattr(sync, '_needs', lambda session: ())  # the log target alone
+            sync.hold.set()  # no round of the Syncer's own: each waiter is released by hand
+            await until(lambda: not sync.in_cycle)
+
+            def commit(value):
+                with store.batch(defer_sync=True):
+                    store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('leg6_probe', value))
+                    if value == 'decided':
+                        sync.prepare(None, 'inside')
+            commit('decided')
+            decided, before = store.commit_seq, sync.decided_targets
+            commit('other session 1')
+            commit('other session 2')  # as other sessions' reads would commit before this writer's barrier
+            sync.prepare(None, 'outside')  # outside a batch: its writer keeps the call-time target
+            assert decided > sync.durable_seq and store.commit_seq == decided + 2
+            inside = asyncio.ensure_future(sync.durable(intent='inside', write=lambda: made.append('inside')))
+            outside = asyncio.ensure_future(sync.durable(intent='outside', write=lambda: made.append('outside')))
+            await until(lambda: len(sync.waiters) >= 2)
+            assert sorted(entry[0] for entry in sync.waiters) == [decided, decided + 2], sync.waiters
+            assert sync.decided_targets == before + 1
+            sync._release(decided)  # the round its own commit kicked
+            await until(lambda: inside.done())
+            assert inside.result() == 'written' and made == ['inside'] and not outside.done()
+            sync._release(decided + 2)
+            await until(lambda: outside.done())
+            assert outside.result() == 'written' and made == ['inside', 'outside']
+            gap = (await host.dispatch({'method': 'health'}))['sync']['barrier']['target_gap_commits']
+            assert gap['count'] >= 1 and gap['max'] >= 2
+            # Clarification 125(a): decided outside a batch, the round it wants is kicked when the step ends, after
+            # the step's last commit (a Send's receipt follows its intent), never in between.
+            wanted = sync.wanted
+            sync.prepare(None, 'a send')
+            commit('the receipt after its intent')
+            assert sync.wanted == wanted and sync.kick_soon  # nothing asked mid-step
+            await asyncio.sleep(0)
+            assert sync.wanted == store.commit_seq and not sync.kick_soon
+            sync.hold.clear()
+    asyncio.run(scenario())
+
+
 def test_a_write_error_in_the_barrier_release_is_the_writer_s_stdin_uncertain(tmp_path, mode, monkeypatch):
     """Clarification 121: a release whose write failed (the CLI's stdin gone) hands its writer that error, which the
     writer journals as it would its own write's: stdin_uncertain, never a withheld input or a storage failure."""
@@ -465,12 +514,16 @@ def test_a_request_read_past_what_is_durable_is_answered_only_after_its_bytes_ar
     """Clarification 105: while channel syncs are withheld the tail keeps reading, so requests are read and decided
     past what is known durable, and none is answered until a barrier's round has synced their bytes."""
     mode('group')
-    gate, real = threading.Event(), syncer.Syncer._sync_paths
+    gate, real, real_channel = threading.Event(), syncer.Syncer._sync_paths, syncer._fsync_channel
     gate.set()
 
     def gated(self, paths):
         return real(self, paths) if gate.is_set() else 0  # withheld: nothing more is known durable
+
+    def gated_channel(path):  # a log round's wave (clarification 123(1)): withheld, its length stays as it was
+        return real_channel(path) if gate.is_set() else (0.0, 0, None)
     monkeypatch.setattr(syncer.Syncer, '_sync_paths', gated)
+    monkeypatch.setattr(syncer, '_fsync_channel', gated_channel)
 
     async def scenario():
         async with hosted(tmp_path) as host:
@@ -678,8 +731,8 @@ def test_reads_make_no_sync_and_a_barrier_syncs_what_its_session_read(tmp_path, 
         reader = getattr(getattr(session, 'process', None), 'stdout', None)
         entry = self.entries.get(id(reader)) if reader is not None else None
         kept = self.intents.get(intent) if intent is not None else None  # decision time (prepare, at enqueue)
-        read = (None if entry is None else reader.offset if kept is None else
-                max((offset for key, _, offset in kept if key == entry.key), default=0))
+        read = (None if entry is None else reader.offset if kept is None else  # kept: (needs, its log target)
+                max((offset for key, _, offset in kept[0] if key == entry.key), default=0))
         outcome = await real(self, seq, session, intent, write)
         if entry is not None:
             checks.append(self.durable_files.get(entry.key, 0) >= read)
