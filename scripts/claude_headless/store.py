@@ -1,6 +1,7 @@
 """Append-only bytes + FULL-synchronous SQLite index/projections, private to the host."""
 import base64
 from contextlib import ExitStack, contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -868,7 +869,9 @@ class Store:
             f.seek(row['offset'] + start)
             data = f.read(min(length, row['length'] - start))
         if len(data) != min(length, row['length'] - start):
-            raise OSError('durable raw record missing bytes')
+            # Line R2 (clarification 105): a file shorter than its event (a machine crash under group sync can leave
+            # one) is a short read; ENODATA tells it apart, and it stays today's OSError.
+            raise OSError(errno.ENODATA, 'durable raw record missing bytes (short-read)')
         return {'base64': base64.b64encode(data).decode('ascii'), 'start': start,
                 'next_start': start + len(data), 'total': row['length'],
                 'has_more': start + len(data) < row['length']}

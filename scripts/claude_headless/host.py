@@ -935,9 +935,10 @@ class NativeSession:
                             continue
                 barrier = getattr(self.host, 'syncer', None)
                 if barrier is not None:
-                    # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit.
+                    # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit,
+                    # nor before this session's channel bytes it was decided from are synced (clarification 105).
                     try:
-                        await barrier.durable()
+                        await barrier.durable(session=self)
                     except OSError:
                         if kind == 'user':
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
@@ -968,7 +969,7 @@ class NativeSession:
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One normal stdout parser on both lanes: sync native channel bytes (group sync, line R2: read only below the Syncer's synced mark, the read's commit deferred) or append pipe bytes before one frame/projection transaction; partial frames stay unindexed, channel failures pause and rewind to the committed boundary, and pipe failures retain their explicit gap path.,
+    #   comment=One normal stdout parser on both lanes: sync native channel bytes (group sync, line R2: no sync on the read path and the read's commit deferred; a barrier syncs the bytes before anything decided from them is acknowledged) or append pipe bytes before one frame/projection transaction; partial frames stay unindexed, channel failures pause and rewind to the committed boundary, and pipe failures retain their explicit gap path.,
     # ]
     async def stdout(self):
         # Bytes are disk-spooled before parsing. No readline/StreamReader limit, no UTF-8
@@ -2017,7 +2018,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier, still under the lock.,
+    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False):
@@ -2163,7 +2164,7 @@ class NativeSession:
                 self.store.put('receipts', self.sid, receipt, mid)
             barrier = getattr(self.host, 'syncer', None)
             if barrier is not None:
-                await barrier.durable()
+                await barrier.durable(session=self)  # and this session's channel bytes (clarification 105)
             return receipt
 
     # @beacon[

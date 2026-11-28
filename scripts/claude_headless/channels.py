@@ -108,12 +108,13 @@ class Reader:
         self.wake = asyncio.Event()
         self.error = None
         self.yield_read = False
-        # Line R2 (contract [ap:GVRRGJ] R2.4): under group sync a channel file is read only below its mark, the length
-        # the Syncer has synced, which starts at the committed checkpoint; None (inline, or a file no group-mode host
-        # watches, such as the stdio probe's) is no limit. syncer.attach installs Reader.sync_gate, and the gate this
-        # reader's at_mark(reader, size): the read has reached its mark, so the file is synced on demand (item 94(b)).
-        self.mark = None
-        self.at_mark = None
+        # Line R2 (contract [ap:GVRRGJ] R2.4, relaxed by clarification 105): under group sync a channel file is read as
+        # inline reads it, but retained() makes no sync: the Syncer syncs a session's channel files at the barrier
+        # before anything decided from them is acknowledged. syncer.attach installs Reader.sync_gate, and the gate this
+        # reader's at_end(reader, size): the read has caught up with the file, so the Syncer wakes it at its next
+        # growth (the tail). None (inline, or a file no group-mode host watches, such as the stdio probe's): retained()
+        # syncs and tail_tick wakes, as today.
+        self.at_end = None
         gate = getattr(Reader, 'sync_gate', None)
         if gate is not None:
             gate(self)
@@ -149,26 +150,22 @@ class Reader:
                 size = self.size()
                 if size < self.checkpoint:
                     raise ShortFile('channel shorter than committed stream end')
-                mark = self.mark
-                if mark is None or self.offset < mark:
-                    data = os.pread(self.fd, n if mark is None else min(n, mark - self.offset), self.offset)
-                    if data:
-                        self.last_offset = self.offset
-                        self.offset += len(data)
-                        self.yield_read = True
-                        return data
-                # After a proved exit the file's length is final; under group sync the reader ends only once a
-                # sync has covered all of it (its mark has reached that length).
-                if self.process.returncode is not None and (mark is None or mark >= size):
-                    return b''
-                if mark is not None and self.at_mark is not None:
-                    self.at_mark(self, size)  # group sync: everything below the mark is read; sync the rest on demand
+                data = os.pread(self.fd, n, self.offset)
+                if data:
+                    self.last_offset = self.offset
+                    self.offset += len(data)
+                    self.yield_read = True
+                    return data
+                if self.process.returncode is not None:
+                    return b''  # after a proved exit the file's length is final
+                if self.at_end is not None:
+                    self.at_end(self, size)  # group sync: caught up; the Syncer wakes this reader at the next growth
             await self.wake.wait()
 
     def retained(self):
-        # Native writes own growth; sync those bytes, never append them a second time. Under group sync every byte
-        # read lies below the mark the Syncer has already synced: nothing to sync here.
-        if self.mark is None:
+        # Native writes own growth; sync those bytes, never append them a second time. Under group sync the Syncer
+        # syncs them at the barrier before anything decided from them is acknowledged: nothing to sync here.
+        if self.at_end is None:
             os.fsync(self.fd)
         return self.last_offset
 

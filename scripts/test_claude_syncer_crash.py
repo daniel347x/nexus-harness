@@ -7,8 +7,11 @@ and permission requests in flight) and two idle ones taking Sends, Sends and ste
   delivered twice; every callback answered exactly once; frames indexed equal frames written.
 - **Machine crash, imitated:** group sync frozen at a completed cycle, then the host and every stand-in killed, and the
   log and raw files cut back to the Syncer's durable lengths (the shared-memory index dropped). The store opens and
-  passes quick_check; no acknowledged Send lost; no input written whose intent is gone; no event names a missing channel
-  byte; store_epoch rose by one and the next events jump past the lost cursors."""
+  passes quick_check; no acknowledged Send lost; no input written whose intent is gone; every answer a stand-in received
+  answers a request whose bytes survived the cut; store_epoch rose by one and the next events jump past the lost
+  cursors. Clarification 105's relaxation is shown, not avoided: events past a cut channel file are named, with what
+  each reader answers for them (raw, raw_frames, replay, rows, adoption's recovery, forget)."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -19,6 +22,8 @@ import sys
 import threading
 import time
 import uuid
+
+import pytest
 
 from claude_headless.client import Client, HostError
 from test_claude_syncer_group import HERE as GROUP, lines
@@ -250,6 +255,13 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         harness.stop_sends.set()
         sender.join(10)
         durable = json.loads(frozen.read_text())['durable']
+        requests = {}  # each request frame as its stand-in wrote it: where its bytes end
+        for _, _, run in harness.streaming:
+            end = 0
+            for line in (run / 'stdout.bin').read_bytes().splitlines(keepends=True):
+                end += len(line)
+                if b'"control_request"' in line:
+                    requests[json.loads(line)['request_id']] = (run, end)
         cut = 0
         for path in harness.root.glob('*/g*/*.bin'):
             length = durable.get(str(path.relative_to(harness.root)), 0)
@@ -275,17 +287,75 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         intents = {json.loads(row[0]).get('message_uuid') for row in db.execute(
             "SELECT detail FROM events WHERE kind='stdin_intent'")}
         decided = {row[0] for row in db.execute('SELECT rid FROM permissions')}
+        answered = 0
         for _, _, run in harness.streaming + harness.idle:
             users, answers, _ = counts(run)
             assert set(users) <= intents | {None}      # no input written whose intent is gone
             assert set(answers) <= decided | intents   # no answer written whose decision is gone
-        for row in db.execute("SELECT sid, generation, stream, offset, length FROM events "
-                              "WHERE stream IN ('stdout','stderr')"):
+            for rid in answers:                        # nothing acknowledged depended on a lost channel byte
+                if rid in requests:
+                    where, end = requests[rid]
+                    assert end <= (where / 'stdout.bin').stat().st_size, rid
+                    answered += 1
+        # R2.6 as amended by clarification 105: events past a cut channel file, and what each reader answers.
+        identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+        past = {}
+        for row in db.execute("SELECT seq, sid, generation, kind, stream, offset, length FROM events "
+                              "WHERE stream IN ('stdout','stderr') ORDER BY seq"):
             path = harness.root / row['sid'] / f"g{row['generation']:06d}" / f"{row['stream']}.bin"
-            assert row['offset'] + row['length'] <= path.stat().st_size  # no event names a missing channel byte
-        print('R2_POWERCUT ' + json.dumps({'acked': len(acked), 'files_cut': cut, 'epoch': health['epoch'],
-              'wal_cut_to': durable['host.sqlite3-wal'], 'events_resume_after': newest}))
+            if row['offset'] + row['length'] > path.stat().st_size:
+                past.setdefault(row['sid'], []).append((row['seq'], row['kind']))
+        assert past, 'no channel byte read past what was durable: the relaxation was not exercised'
+        sid, events = next(iter(past.items()))
+        cursors = [f'{identity}:{seq}' for seq, _ in events[:20]]
+        answers = {'events_past_cut': sum(map(len, past.values())), 'sessions_past_cut': len(past),
+                   'kinds': sorted({kind for events in past.values() for _, kind in events})}
+        with pytest.raises(HostError) as raw:
+            harness.call('raw', cursor=cursors[0])
+        answers['raw'] = str(raw.value)[:160]
+        frames = harness.call('raw_frames', cursors=cursors)
+        assert not frames['frames'] and {item['reason'] for item in frames['skipped']} == {'short-read'}
+        answers['raw_frames'] = sorted({item['reason'] for item in frames['skipped']})
+        replayed = harness.call('replay', execution_id='cc-' + sid, limit=500)
+        seqs = {int(item['cursor'].rsplit(':', 1)[1]) for item in replayed['events']}
+        answers['replay'] = f"{len(replayed['events'])} events, those past the cut among them: {bool(seqs & {s for s, _ in events})}"
+        state = harness.call('state', execution_id='cc-' + sid)
+        assert state.get('owner') == 'gone' and state.get('protocol_attention')  # adoption: ended, never parsed on
+        answers['adoption'] = {key: state.get(key) for key in ('state', 'owner', 'protocol_attention')}
+        rows = harness.call('rows', execution_id='cc-' + sid)
+        answers['rows'] = {key: rows.get(key) for key in ('status', 'reason') if key in rows}
+        result = harness.call('forget', execution_ids=['cc-' + sid])
+        harness.wait(lambda: not (harness.root / sid).exists(), 60)
+        answers['forget'] = {'accepted': len(result.get('accepted', [])), 'files_removed': True}
+        print('R2_POWERCUT ' + json.dumps({'acked': len(acked), 'answers_checked': answered, 'files_cut': cut,
+              'epoch': health['epoch'], 'wal_cut_to': durable['host.sqlite3-wal'], 'events_resume_after': newest,
+              'readers': answers}, default=str))
         db.close()
     finally:
         harness.stop_sends.set()
         harness.stop()
+
+
+def test_a_frame_cut_from_its_channel_file_is_a_short_read_diagnostic_in_the_rows_rebuild(tmp_path):
+    """Clarification 105's reader rule for R1's rows: a frame a machine crash cut from its channel file is short-read,
+    a diagnostic of its own event, and the rest of the conversation's rows are built (never the whole set unreadable).
+    raw answers today's OSError (ENODATA tells it apart) and raw_frames 'short-read'."""
+    from test_claude_rows_backfill import append, assistant, close, drain, host_at, queue, view
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    try:
+        kept = append(host, sid, assistant('kept'))
+        lost = append(host, sid, assistant('lost'))
+        offset = host.store.db.execute('SELECT offset FROM events WHERE seq=?',
+                                       (int(lost.rsplit(':', 1)[1]),)).fetchone()[0]
+        os.truncate(host.store.path(sid, 1, 'stdout'), offset + 5)  # the second frame cut short, as a crash leaves it
+        queue(host.store, sid, empty=True)
+        assert drain(host.store, sid).data['status'] == 'complete'
+        built = view(host.store, sid)
+        assert len(built['rows']) == 1 and [item['status'] for item in built['diagnostics']] == ['short-read']
+        with pytest.raises(OSError, match='short-read') as error:
+            host.store.raw(lost)
+        assert error.value.errno == errno.ENODATA
+        assert host.store.raw_frames([kept, lost])['skipped'] == [{'cursor': lost, 'reason': 'short-read'}]
+    finally:
+        close(host)

@@ -140,7 +140,7 @@ def test_inline_by_default_and_the_switch(tmp_path, mode):
             assert host.store.sync_hook is None and host.store.raw_hook is None
             assert host.store.db.execute('PRAGMA synchronous').fetchone()[0] == 2
             session = await launch(host, tmp_path)
-            assert session.process.stdout.mark is None and host.channel_tail_task is not None
+            assert session.process.stdout.at_end is None and host.channel_tail_task is not None
             await send(session, 'hello')
             assert await host.dispatch({'method': 'sync_switch', 'params': {}}) == {
                 'mode': 'inline', 'next': 'inline', 'takes_effect': 'next warm restart'}
@@ -160,7 +160,7 @@ def test_inline_by_default_and_the_switch(tmp_path, mode):
 
 # ------------------------------------------------------------------------------- group mode, end to end; counters
 
-def test_group_round_trip_marks_barriers_and_counters(tmp_path, mode):
+def test_group_round_trip_tail_barriers_and_counters(tmp_path, mode):
     mode('group')
 
     async def scenario():
@@ -170,7 +170,7 @@ def test_group_round_trip_marks_barriers_and_counters(tmp_path, mode):
             assert [host.store.db.execute(f'PRAGMA {name}').fetchone()[0]
                     for name in ('synchronous', 'wal_autocheckpoint')] == [1, 0]
             session = await launch(host, tmp_path)
-            assert session.process.stdout.mark is not None
+            assert session.process.stdout.at_end is not None  # read as inline, no sync on the read path
             mid, _ = await send(session, 'hello')
             await send(session, 'stream 40 400')
             assert [frame['uuid'] for frame in seen(session) if frame.get('type') == 'user'].count(mid) == 1
@@ -178,10 +178,10 @@ def test_group_round_trip_marks_barriers_and_counters(tmp_path, mode):
             assert len(requests) >= 8
             await until(lambda: all(answers(session).get(rid) == 1 for rid in requests))
             await until(lambda: indexed(host.store, session.sid) == written(session))
-            await until(lambda: session.process.stdout.mark == (Path(session.record['run_dir']) / 'stdout.bin').stat().st_size)
             health = (await host.dispatch({'method': 'health'}))['sync']
             assert health['cycles'] > 0 and health['log_syncs'] > 0 and health['raw_syncs'] > 0
             assert health['barrier_ms']['count'] >= len(requests) and health['raw_lag_ms']['count'] > 0
+            assert health['channels']['synced_for_barriers'] > 0  # each answer's session synced before it
             assert health['thread'] == 'claude-syncer' and sync.thread.name == 'claude-syncer'
             durable = health['durable']
             stdout = Path(session.record['run_dir']) / 'stdout.bin'
@@ -367,9 +367,17 @@ def test_no_answer_is_written_while_the_syncer_is_held(tmp_path, mode):
             await asyncio.sleep(2.0)
             assert answers(session) == before and len(asked(session)) > asked_before  # requests came, none answered
             assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
+            # Clarification 105: those requests were read and decided past what is known durable (no sync on the
+            # read path); none is answered until a barrier's round has synced their bytes.
+            key = str((Path(session.record['run_dir']) / 'stdout.bin').relative_to(host.store.root))
+            newest = host.store.db.execute(
+                "SELECT MAX(offset+length) FROM events WHERE sid=? AND kind='native_frame' AND stream='stdout' "
+                "AND detail LIKE '%control_request%'", (session.sid,)).fetchone()[0]
+            assert host.syncer.durable_files.get(key, 0) < newest
             host.syncer.hold.clear()
             await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
             await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            assert host.syncer.durable_files[key] >= newest
     asyncio.run(scenario())
 
 
@@ -429,7 +437,7 @@ def test_a_sync_error_falls_back_to_inline_and_keeps_the_session(tmp_path, mode,
             assert [host.store.db.execute(f'PRAGMA {name}').fetchone()[0]
                     for name in ('synchronous', 'wal_autocheckpoint')] == [2, sync.autocheckpoint]
             assert host.channel_tail_task is not None and not host.channel_tail_task.done()
-            assert session.process.stdout.mark is None and host.store.raw_hook is None
+            assert session.process.stdout.at_end is None and host.store.raw_hook is None
             assert host.store.db.execute("SELECT COUNT(*) FROM incidents WHERE body LIKE '%group_sync_fell_back%'"
                                          ).fetchone()[0] == 1
             assert mid not in [frame.get('uuid') for frame in seen(session)]
@@ -488,115 +496,43 @@ def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mo
     asyncio.run(scenario())
 
 
-# ----------------------------------------------------------------------- item 94(b): channel files sync on demand
+# ----------------------------------------- clarification 105: no sync on the read path; the barrier syncs what it needs
 
-def test_a_channel_file_is_synced_when_its_reader_reaches_its_mark(tmp_path, mode):
+def test_reads_make_no_sync_and_a_barrier_syncs_what_its_session_read(tmp_path, mode, monkeypatch):
+    """A channel file is read past what is known durable with no sync on the read path; a barrier acting for a session
+    returns only once that session's channel files are synced through everything its readers had read at the call."""
     mode('group')
+    checks, real = [], syncer.Syncer.durable
+
+    async def checked(self, seq=None, session=None):
+        reader = getattr(getattr(session, 'process', None), 'stdout', None)
+        entry = self.entries.get(id(reader)) if reader is not None else None
+        read = reader.offset if entry is not None else None
+        await real(self, seq, session)
+        if entry is not None:
+            checks.append(self.durable_files.get(entry.key, 0) >= read)
+    monkeypatch.setattr(syncer.Syncer, 'durable', checked)
 
     async def scenario():
         async with hosted(tmp_path) as host:
             sync = host.syncer
             session = await launch(host, tmp_path)
-            helpers = [thread for thread in threading.enumerate() if thread.name.startswith('claude-sync-')]
-            assert len(helpers) == syncer.HELPERS
-            mid, _ = await send(session, 'stream 400 200', done=False)
-            await until(lambda: written(session) > 20)
-            before, frames = sync.raw_syncs, written(session)
-            time.sleep(.5)  # the loop held: the stand-in writes ~100 frames its reader cannot read meanwhile
-            await until(lambda: indexed(host.store, session.sid) >= frames + 80)
-            assert sync.raw_syncs - before <= 6  # what waited past the mark took a sync or two, not one a frame
+            key = str((Path(session.record['run_dir']) / 'stdout.bin').relative_to(host.store.root))
+            await send(session, 'hello')
+            mid, _ = await send(session, 'deltas 300 400', done=False)  # no control request in it: no barrier
+            before = sync.raw_syncs
+            await until(lambda: indexed(host.store, session.sid) > 200)
+            assert sync.raw_syncs == before  # hundreds of frames read and committed, no channel sync
+            assert sync.durable_files.get(key, 0) < session.process.stdout.offset  # read past what is durable
             await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+            checks.clear()
+            await send(session, 'stream 60 300')  # a Send and callbacks: barriers acting for the session
             await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            assert checks and all(checks) and sync.raw_syncs > before
             await until(lambda: indexed(host.store, session.sid) == written(session))
-            await until(lambda: (lambda h: h['raw']['queued'] == 0)(sync.health()))
-            health = sync.health()
-            assert health['raw']['asked_by_reader'] + health['raw']['asked_by_watch'] == health['raw_syncs']
-            assert health['raw']['asked_by_reader'] > 0 and health['raw_wait_ms']['count'] == health['raw_syncs']
-            stdout = Path(session.record['run_dir']) / 'stdout.bin'
-            assert session.process.stdout.mark == stdout.stat().st_size  # every byte read lies below its mark
-    asyncio.run(scenario())
-
-
-def test_helpers_take_urgent_requests_first_and_a_promoted_request_once(tmp_path, monkeypatch):
-    order, gate = [], threading.Event()
-
-    class Stub:
-        def _raw_sync(self, entry):
-            gate.wait(5)
-            order.append(entry.name)
-
-        def _failed(self, reason):
-            raise AssertionError(reason)
-
-    class Entry:
-        def __init__(self, name, fd=None):
-            self.name, self.taken, self.fd = name, 0, fd
-    helpers = syncer._Helpers(Stub(), 1)
-    try:
-        helpers.submit([(Entry('busy'), 1)])  # the one helper is taken
-        time.sleep(.05)
-        a, b, c = Entry('a'), Entry('b'), Entry('c')
-        helpers.submit([(a, 1), (b, 1)])
-        # c asked urgent; b promoted while it waited, then b's next request (ticket 2) urgent too, all before
-        # b's stale normal copy of ticket 1 comes up: that copy never runs after the newer one.
-        helpers.submit([(c, 1), (b, 1), (b, 2)], True)
-        gate.set()
-        deadline = time.monotonic() + 5
-        while len(order) < 5 and time.monotonic() < deadline:
-            time.sleep(.01)
-        time.sleep(.1)
-        assert order == ['busy', 'c', 'b', 'b', 'a']  # urgent first; each of b's tickets synced once
-    finally:
-        helpers.close()
-    path = tmp_path / 'stdout.bin'
-    path.write_bytes(b'{"type":"stream_event"}\n{"type": "control_request", "request_id": "r"}\n')
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        entry, end = Entry('peek', fd), path.stat().st_size
-        monkeypatch.setattr(syncer, 'URGENT_FIRST', False)
-        assert syncer.Syncer._peek(None, entry, 0, end) is False  # switched off: no byte past a mark is read
-        monkeypatch.setattr(syncer, 'URGENT_FIRST', True)
-        assert syncer.Syncer._peek(None, entry, 24, end) is True
-        assert syncer.Syncer._peek(None, entry, 0, 24) is False
-    finally:
-        os.close(fd)
-
-
-def test_a_control_request_past_the_mark_waits_for_its_sync_and_its_file_goes_first(tmp_path, mode, monkeypatch):
-    """Clarification 100: a control request planted past its file's durable mark is not answered before that file's
-    sync covers it, and that file is synced ahead of the requests queued before it (one helper, held meanwhile)."""
-    mode('group')
-    monkeypatch.setattr(syncer, 'HELPERS', 1)
-    gate, order, real = threading.Event(), [], syncer.Syncer._raw_sync
-
-    def held(self, entry):
-        order.append((entry.key, gate.is_set()))
-        gate.wait(30)
-        return real(self, entry)
-    monkeypatch.setattr(syncer.Syncer, '_raw_sync', held)
-
-    async def scenario():
-        async with hosted(tmp_path) as host:
-            gate.set()
-            a, b, c = [await launch(host, tmp_path) for _ in range(3)]
-            gate.clear()  # the one helper holds the next sync it takes; the rest queue behind it
-            await send(b, 'deltas 40 100', done=False)
-            await send(c, 'deltas 40 100', done=False)
-            await until(lambda: any(not released for _, released in order) and host.syncer.helpers.queue)
-            await send(a, 'stream 5 100', done=False)  # four deltas, then a hook callback: the planted request
-            await until(lambda: len(asked(a)) == 1)
-            rid, stdout = asked(a)[0]['request_id'], Path(a.record['run_dir']) / 'stdout.bin'
-            await asyncio.sleep(.3)  # the sweep finds it in bytes past the mark while A's sync waits
-            assert answers(a).get(rid) is None  # past its mark: not parsed, not answered
-            assert a.process.stdout.mark < stdout.stat().st_size
-            assert host.syncer.helpers.urgent  # A's request goes first
-            gate.set()
-            await until(lambda: answers(a).get(rid) == 1)
-            released = [key for key, after in order if after]
-            assert released and released[0] == str(stdout.relative_to(host.store.root)), released[:4]
-            for session in (a, b, c):
-                await until(lambda: indexed(host.store, session.sid) == written(session))
-            assert host.syncer.health()['raw']['urgent_wait_ms']['count'] >= 1
+            channels_health = sync.health()['channels']
+            assert channels_health['synced_for_barriers'] > 0
+            assert channels_health['wakes']['by_watch'] + channels_health['wakes']['by_sweep'] > 0  # the tail
     asyncio.run(scenario())
 
 

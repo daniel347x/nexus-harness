@@ -7,6 +7,7 @@ replay order and the existing per-event diagnostic policy.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import math
 import time
@@ -36,7 +37,13 @@ class RowsSource:
     def raw(self, **params):
         try:
             return self.store.raw(**params)
-        except (OSError, RuntimeError, ValueError, AttributeError) as error:
+        except OSError as error:
+            if error.errno == errno.ENODATA:
+                # Line R2 (clarification 105): a frame a machine crash cut from its channel file is a short read: a
+                # diagnostic of its own event, never the whole conversation's rows unreadable.
+                raise ReaderError(410, 'short-read', 'raw frame shorter than its event') from error
+            raise ReaderError(502, 'read-failure', 'host rows raw unavailable') from error
+        except (RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'host rows raw unavailable') from error
 
 
