@@ -261,22 +261,20 @@ def test_a_narrow_list_copies_and_completes_only_the_rows_it_answers(tmp_path, m
             for n in range(1, 201):
                 host.store.put('sessions', str(uuid.UUID(int=n)),
                                stored(n, program='[ap:AAAAAA]' if n <= 3 else '[ap:BBBBBB]'))
+            from claude_headless.catalog import v1  # the Catalog's one decode and one completion per row (line A)
             copies, completed = [], []
-            real_fresh, real_attention = Store.fresh, host.attention_fields
-            monkeypatch.setattr(Store, 'fresh', staticmethod(lambda record, text=None: copies.append(1) or
-                                                             real_fresh(record, text)))
-            monkeypatch.setattr(host, 'attention_fields', lambda sid, record: completed.append(sid) or
-                                real_attention(sid, record))
+            real_decode, real_render = v1.decode_record, v1.render
+            monkeypatch.setattr(v1, 'decode_record', lambda raw: copies.append(1) or real_decode(raw))
+            monkeypatch.setattr(v1, 'render', lambda context, card, row: completed.append(card['sid']) or
+                                real_render(context, card, row))
             for params, rows in (({'execution_ids': []}, 0), ({'execution_ids': [stored(7)['execution_id']]}, 1),
                                  ({'programs': ['AAAAAA']}, 3), ({'live': True}, 1)):
                 copies.clear()
                 completed.clear()
                 answer = await host.dispatch({'method': 'list', 'params': params})
                 assert len(answer) == rows, params
-                stored_rows = rows - (1 if params.get('live') else 0)  # the live session is its own state() row
-                assert len(copies) == stored_rows, params           # one copy per stored row answered, not 201
-                # attention for each stored row answered, plus state() of each live session (always, as before)
-                assert len(completed) == stored_rows + len(host.sessions), params
+                assert len(copies) == rows, params                   # one record decoded per row answered, not 201
+                assert len(completed) == rows, params                # one completion per row answered, live or stored
         finally:
             await teardown(host, serving)
     asyncio.run(run())

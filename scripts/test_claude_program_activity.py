@@ -192,12 +192,19 @@ def test_the_answer_reads_only_the_cached_records_no_sql_no_decode_no_copy(tmp_p
             opaque = {'native_uuid': '00000002', 'program': '[ap:AAAAAA]', 'last_activity_at': 1_800_000_050,
                       'labels': {'program_core': 'AAAAAA', 'marker': {1, 2}}}
             stub = CacheOnly([*host.store.cached_sessions(), ('00000002', opaque, Undecodable())])
+            host.catalog.ready = False  # the old path, the oracle while it lives: one pass over the cache
             real_store, host.store = host.store, stub
             try:
                 answer = await host.dispatch({'method': 'program_activity', 'params': {}})
             finally:
                 host.store = real_store
+                host.catalog.ready = True
             assert stub.calls == 1                                   # one pass over the cache, nothing else
+            # The Catalog's answer (line A, §8): an indexed query over the cards that decodes no record and copies none.
+            host.store.put('sessions', '00000002', {k: v for k, v in opaque.items() if k != 'labels'})
+            from claude_headless.catalog import v1
+            monkeypatch.setattr(v1, 'decode_record', lambda raw: pytest.fail('program_activity decoded a record'))
+            assert await host.dispatch({'method': 'program_activity', 'params': {}}) == answer
             assert answer == {'programs': [{'core': 'AAAAAA', 'last_at': 1_800_000_050_000, 'sessions': 2}],
                               'as_of': 1_800_000_000_000}
             assert opaque == {'native_uuid': '00000002', 'program': '[ap:AAAAAA]', 'last_activity_at': 1_800_000_050,

@@ -66,7 +66,7 @@ def test_moved_rules_are_the_old_names():
     # The session's own generation decides, exactly as before the move.
     assert collection.collection_refusal(Session()) == rules.collection_refusal(Session.record, 3)
     assert 'no native effective-settings readback' in collection.collection_refusal(Session())
-    for name in ('start_settled', 'socket_core', 'model_key', 'quota_group', 'summary_of'):
+    for name in ('start_settled',):  # line E's; line A wrote socket_core, model_key, quota_group, summary_of
         with pytest.raises(NotImplementedError, match='K0 stub'):
             getattr(rules, name)({})
 
@@ -75,12 +75,7 @@ def test_catalog_stubs_and_empty_modules():
     assert catalog.attach(object()) is None and catalog.check_launch(object(), {}) is None
     for module in (metrics, frontdoor, reader, agenda):
         assert callable(module.attach)  # each line fills its own module; K0 only fixes the seam
-    for name in ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'):
-        with pytest.raises(NotImplementedError):
-            getattr(catalog, name)(None)
-    for name in ('list_v1', 'state_v1', 'program_activity_v1'):
-        with pytest.raises(NotImplementedError):
-            getattr(catalog, name)(None, {})
+    # Line A wrote the questions and v1 (test_claude_catalog_*.py prove them); a stand-in host still attaches nothing.
     assert issubclass(QuestionRefused, ValueError)
 
 

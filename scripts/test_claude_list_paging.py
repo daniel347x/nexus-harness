@@ -107,8 +107,10 @@ def test_host_pages_complete_only_the_returned_rows_and_advertise_paging(tmp_pat
         for n in range(1, 11):
             row = record(n)
             host.store.put('sessions', row['native_uuid'], row)
-        completed, original = [], host.attention_fields
-        monkeypatch.setattr(host, 'attention_fields', lambda sid, row: completed.append(sid) or original(sid, row))
+        from claude_headless.catalog import v1  # the Catalog's one completion step per answered row (line A)
+        completed, original = [], v1.render
+        monkeypatch.setattr(v1, 'render', lambda context, card, row: completed.append(card['sid']) or
+                            original(context, card, row))
         page = asyncio.run(host.dispatch({'method': 'list', 'params': {'all': True, 'paged': True, 'limit': 2}}))
         assert len(page['records']) == len(completed) == 2 and page['has_more']
         assert asyncio.run(host.dispatch({'method': 'health'}))['list_paging'] == 1
@@ -132,8 +134,10 @@ def test_role_narrows_before_any_row_is_completed_and_binds_the_cursor(tmp_path,
     try:
         for row in rows:
             host.store.put('sessions', row['native_uuid'], row)
-        completed, original = [], host.attention_fields
-        monkeypatch.setattr(host, 'attention_fields', lambda sid, row: completed.append(sid) or original(sid, row))
+        from claude_headless.catalog import v1  # the Catalog's one completion step per answered row (line A)
+        completed, original = [], v1.render
+        monkeypatch.setattr(v1, 'render', lambda context, card, row: completed.append(card['sid']) or
+                            original(context, card, row))
         page = asyncio.run(host.dispatch({'method': 'list', 'params': {
             'all': True, 'paged': True, 'summary': True, 'role': 'Manager'}}))
         assert [row['execution_id'] for row in page['records']] == managers and not page['has_more']
