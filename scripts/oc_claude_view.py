@@ -192,13 +192,18 @@ def program_members(call, core, known=()) -> dict[str, dict]:
 
 
 def fault_rows(call) -> list[dict]:
-    """The sessions with a host durability failure (oc_claude.seat_phase's `unknown` from `infrastructure_error`), at any
-    age: they stay visible however old (Conductor ruling 51). Line A gives them a card fact, `fault`, and the question
-    `inventory by fault`; until it merges no question selects them, so none is read here and a durability failure shows
-    while its session is inside the window, as any other session does (ruling 51's interim (a)). The switch, once line
-    A is merged and proven on the live store copy, is this one line:
-    `return pages(ask_inventory, call, "fault", fields="summary")`."""
-    return []
+    """The sessions with a host durability failure, at any age, through `inventory by fault` (Conductor ruling 51: line
+    A's card fact `fault`, set exactly when oc_claude.seat_phase calls the record `unknown` for its
+    `infrastructure_error`, with its partial index), so a durability failure stays visible however old, as a full read
+    showed it. Until line B's client knows the key (clarification 66: `INVENTORY_KEYS` gains `fault`) the helper
+    refuses it before any byte is sent; that one refusal reads as ruling 51's interim, none read, and a durability
+    failure then shows while its session is inside the window."""
+    from claude_headless.catalog import QuestionRefused
+    from claude_headless.client import ask_inventory
+    try:
+        return pages(ask_inventory, call, "fault", fields="summary")
+    except QuestionRefused:
+        return []
 
 
 def claude_handle(handle) -> tuple[str | None, str | None]:

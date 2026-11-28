@@ -107,6 +107,7 @@ class Questions:
                 "parent": lambda r: r.get("parent") == value, "ids": lambda r: r["execution_id"] in value,
                 "launched_by": lambda r: (r.get("labels") or {}).get("launched_by") == value,
                 "prefix": lambda r: r["native_uuid"].replace("-", "").startswith(value),
+                "fault": lambda r: rules.has_fault(r) and oc_claude.seat_phase(r)[0] == "unknown",
                 "window": lambda r: not r.get("archived") and (rules.recency(r) or 0) >= time.time() - value}[by]
         rows = sorted(({**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, "summary": True}
                        for r in self.rows if keep(r)), key=lambda r: r["execution_id"])
@@ -198,9 +199,9 @@ def test_every_page_of_a_question_is_read():
 
 @pytest.mark.parametrize("seed", range(5))
 def test_the_now_window_and_its_readers_show_todays_claude_rows(seed, monkeypatch, asked):
-    """window_inventory and Window.claude_for over the questions give today's rows: the window's sessions and status,
-    a named program's any-age sessions, another program's sessions asked on demand, the sessions since an older
-    moment; the durability failures outside the window are ruling 51's interim gap, and only they differ."""
+    """window_inventory and Window.claude_for over the questions give today's rows: the window's sessions and status
+    (a durability failure at any age included, through inventory by fault: ruling 51), a named program's any-age
+    sessions, another program's sessions asked on demand, the sessions since an older moment."""
     import oc_client
     import oc_view_now as N
     rows = records(seed)
@@ -208,7 +209,7 @@ def test_the_now_window_and_its_readers_show_todays_claude_rows(seed, monkeypatc
     monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {})
     cut_ms, older_ms = (NOW - 2 * 86400) * 1000, (NOW - 9 * 86400) * 1000
-    faults = {r["execution_id"] for r in rows if r.get("infrastructure_error") and not rules.is_live(r)}
+    faults = set()   # ruling 51 complete: nothing is excluded from the comparison
     seen = []
     for everything in (True, False):
         host = Host(rows, everything=everything)
@@ -650,3 +651,14 @@ def test_peeks_prefix_and_program_inputs_equal_todays(seed, asked):
     host = Host(rows)
     got = C.inventory(host, programs=["[ap:PROGBB]"], families=True)
     assert {s["id"] for s in got["sessions"]} == members and not whole_reads(host)
+
+
+def test_fault_rows_reads_the_fault_question_and_keeps_the_interim_until_the_client_knows_the_key(asked):
+    """Through the question (the double answers it as line A's card does) every durability failure at any age; with
+    K0's client, which does not know the key yet (clarification 66), the refusal comes before any byte: none read."""
+    rows = records(1) + [dict(records(2)[0], infrastructure_error="FileNotFoundError", owner="gone", state="exited")]
+    host = Host(rows)
+    assert C.fault_rows(C.observer_call(host)) == [] and host.calls == []       # K0's client refuses `fault`
+    asked(rows)
+    want = sorted(r["execution_id"] for r in rows if rules.has_fault(r) and oc_claude.seat_phase(r)[0] == "unknown")
+    assert want and sorted(r["execution_id"] for r in C.fault_rows(C.observer_call(host))) == want
