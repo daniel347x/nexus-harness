@@ -892,9 +892,11 @@ def cli(run):
     receives (seen.jsonl) and every request before it writes it (asked.jsonl). ``stream N RATE`` streams N frames at
     RATE a second with a hook callback every 5th frame and a permission request every 13th, answered whenever their
     answers come; ``deltas N RATE`` the same with no control request (``deltas N RATE child``: every 7th frame a
-    subagent's); ``script K`` is a fixed turn that waits for each answer before it goes on; ``exit`` ends it."""
+    subagent's); ``script K`` is a fixed turn that waits for each answer before it goes on; ``exit`` ends it. Its pid
+    goes into its own run directory (standin.pid), so a crash proof reaps every generation it started by exact pid."""
     import random
     session = run.parent.name
+    (run / 'standin.pid').write_text(f'{os.getpid()}\n')
     lock, waiting = threading.Lock(), {}
     log_in = (run / 'seen.jsonl').open('ab', buffering=0)
     log_out = (run / 'asked.jsonl').open('ab', buffering=0)

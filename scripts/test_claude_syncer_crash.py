@@ -3,8 +3,10 @@ harness until line F's rig modes run): a group-mode scratch host process with ei
 and permission requests in flight) and two idle ones taking Sends, Sends and steers acknowledged as they go.
 
 - **Host crash:** the host is killed with SIGKILL mid-stream and started again on the same root, every unacknowledged
-  Send retried with its own UUID. Zero acknowledged Sends without a receipt; no message UUID and no callback request id
-  delivered twice; every callback answered exactly once; frames indexed equal frames written.
+  Send retried with its own UUID. Zero acknowledged Sends without a receipt; no message UUID delivered twice; every
+  callback answered at least once, and twice only by clarification 119's rule (``callback_rule``): its decision and
+  intent committed at the kill with no stdin_written evidence, and its second answer the stored decision byte for byte,
+  which the Claude CLI drops silently; frames indexed equal frames written.
 - **Machine crash, imitated:** group sync frozen at a completed cycle, then the host and every stand-in killed, and the
   log and raw files cut back to the Syncer's durable lengths (the shared-memory index dropped). The store opens and
   passes quick_check; no acknowledged Send lost; no input written whose intent is gone; every answer a stand-in received
@@ -123,6 +125,77 @@ class Harness:
             self.host.send_signal(signal.SIGTERM)
             self.host.wait(60)
 
+    def survivors(self):
+        """Every stand-in still running whose run directory is under this harness's own root (read from /proc; this
+        scan kills nothing)."""
+        found, mine = [], str(self.root).encode()
+        for entry in Path('/proc').iterdir():
+            if entry.name.isdigit():
+                try:
+                    argv = (entry / 'cmdline').read_bytes()
+                except OSError:
+                    continue
+                if b'--cli' in argv and mine in argv and alive(int(entry.name)):
+                    found.append(int(entry.name))
+        return found
+
+    def reap(self, seconds=15):
+        """Kill every stand-in this harness's hosts started, every generation's, by exact pid, then wait for each to
+        exit; after the host stopped, on any outcome. The pids are the ones the store recorded at each spawn
+        (process_started, committed with no await after it) and the ones each stand-in wrote into its own run
+        directory (standin.pid); each is killed only while its command line is a stand-in under this harness's root.
+        The store matters: the restarted host resumes sessions in a new generation, the last of them as it stops, so a
+        stand-in may still be starting, its pid file not yet written, when the test ends."""
+        pids = set()
+        try:
+            db = self.store()
+            try:
+                pids.update(json.loads(detail).get('pid') for (detail,) in db.execute(
+                    "SELECT detail FROM events WHERE kind='process_started'"))
+            finally:
+                db.close()
+        except sqlite3.Error:
+            pass  # no store, or one the test cut: the pid files alone
+        for path in self.root.glob('*/g*/standin.pid'):
+            try:
+                pids.add(int(path.read_text()))
+            except (OSError, ValueError):
+                pass
+        mine, killed = str(self.root).encode(), []
+        for pid in pids:
+            if not isinstance(pid, int) or not alive(pid):
+                continue
+            try:
+                argv = Path(f'/proc/{pid}/cmdline').read_bytes()
+            except OSError:
+                continue  # exited already
+            if b'--cli' in argv and mine in argv:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    continue
+                killed.append(pid)
+        deadline = time.monotonic() + seconds
+        while any(alive(pid) for pid in killed) and time.monotonic() < deadline:
+            time.sleep(.05)
+        return killed
+
+    def close(self):
+        """The teardown both proofs share: the host stopped, then every stand-in reaped, even if the stop fails."""
+        self.stop_sends.set()
+        try:
+            self.stop()
+        finally:
+            self.reap()
+
+
+def alive(pid):
+    """Running, not exited: a zombie (exited, its parent yet to reap it) counts as gone."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    except (OSError, IndexError):
+        return False
+
 
 def kill_exact(pids):
     for pid in pids:  # exact PIDs this harness's own host recorded for its own stand-ins
@@ -140,6 +213,71 @@ def counts(run_dir):
             rid = frame['response']['request_id']
             answers[rid] = answers.get(rid, 0) + 1
     return users, answers, [entry['request_id'] for entry in asked]
+
+
+def raw_answers(run_dir):
+    """Every control_response line a stand-in received, as its exact bytes, by request id."""
+    answers = {}
+    for line in (run_dir / 'seen.jsonl').read_bytes().splitlines(keepends=True):
+        if line.endswith(b'\n') and b'"control_response"' in line:
+            answers.setdefault(json.loads(line)['response']['request_id'], []).append(line)
+    return answers
+
+
+def in_flight(db, sid, generation):
+    """The answers a host kill left without their write's evidence: each permission intent (a hook's or a permission
+    request's answer) committed with its decision and no stdin_written naming it, by request id, with the stored
+    decision's exact bytes. Adoption answers each of these once more (clarification 119)."""
+    written = set()
+    for (detail,) in db.execute("SELECT detail FROM events WHERE sid=? AND generation=? AND kind='stdin_written'",
+                                (sid, generation)):
+        cursor = json.loads(detail).get('intent_cursor')
+        if isinstance(cursor, str):
+            written.add(int(cursor.rsplit(':', 1)[1]))
+    found = {}
+    for seq, detail in db.execute("SELECT seq, detail FROM events WHERE sid=? AND generation=? AND kind='stdin_intent'",
+                                  (sid, generation)):
+        intent = json.loads(detail)
+        if intent.get('intent_kind') == 'permission' and not intent.get('duplicate') and seq not in written:
+            row = db.execute('SELECT body FROM permissions WHERE sid=? AND generation=? AND rid=?',
+                             (sid, generation, intent.get('request_id'))).fetchone()
+            if row is not None:
+                found[intent['request_id']] = json.loads(row[0])['response_raw'].encode('utf-8') + b'\n'
+    return found
+
+
+def callback_rule(users, answers, asked, allowed):
+    """R2.10 item 4 as clarification 119 revised it, for one stand-in, as its violations (none: the rule holds).
+    ``users``: message UUID -> times written; ``answers``: request id -> the exact answer lines received; ``asked``:
+    the request ids it wrote; ``allowed``: request id -> the stored decision's bytes, for each answer a host kill left
+    without its stdin_written evidence (``in_flight``). A Send is written exactly once; every request is answered at
+    least once; a second answer only for a request in ``allowed``, and only as its stored bytes; never a third."""
+    problems = [('send_twice', mid) for mid, times in users.items() if times > 1]
+    problems += [('unanswered', rid) for rid in asked if not answers.get(rid)]
+    for rid, received in answers.items():
+        if len(received) > 2:
+            problems.append(('answered_thrice', rid))
+        elif len(received) == 2 and rid not in allowed:
+            problems.append(('twice_outside_the_window', rid))
+        elif len(received) == 2 and any(line != allowed[rid] for line in received):
+            problems.append(('twice_with_another_decision', rid))
+    return problems
+
+
+def test_the_kill_9_rule_admits_only_the_window_s_identical_second_answer():
+    """Clarification 119's rule bites: a callback answered twice passes only when a host kill left its answer without
+    stdin_written evidence and both answers are its stored decision; a doubled Send, a missing answer, a second answer
+    outside that window, a second answer with another decision and a third answer each fail."""
+    stored = b'{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{}}}\n'
+    other = stored.replace(b'"response":{}', b'"response":{"hookSpecificOutput":{}}')
+    allowed = {'r1': stored}
+    assert callback_rule({'m': 1}, {'r1': [stored, stored]}, ['r1'], allowed) == []
+    assert callback_rule({'m': 1}, {'r1': [stored]}, ['r1'], allowed) == []
+    assert callback_rule({'m': 2}, {'r1': [stored]}, ['r1'], allowed) == [('send_twice', 'm')]
+    assert callback_rule({}, {}, ['r1'], allowed) == [('unanswered', 'r1')]
+    assert callback_rule({}, {'r2': [stored, stored]}, ['r2'], allowed) == [('twice_outside_the_window', 'r2')]
+    assert callback_rule({}, {'r1': [stored, other]}, ['r1'], allowed) == [('twice_with_another_decision', 'r1')]
+    assert callback_rule({}, {'r1': [stored] * 3}, ['r1'], allowed) == [('answered_thrice', 'r1')]
 
 
 def begin(harness):
@@ -172,6 +310,8 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
             newest = db.execute("SELECT MAX(seq) FROM events WHERE sid=? AND generation=? AND kind IN "
                                 "('native_frame','unknown_frame')", (sid, generation)).fetchone()[0]
             trailing += int(record['last_native_cursor'].rsplit(':', 1)[1]) < newest  # a held write left behind
+        allowed = {run.parent.name: in_flight(db, run.parent.name, generation)  # the one window (clarification 119)
+                   for _, generation, run in harness.streaming + harness.idle}
         db.close()
         harness.start()
         health = harness.call('health')['sync']
@@ -183,9 +323,9 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
             harness.send(session, text, steer=steer, mid=mid)
         for session in harness.streaming:  # each stream ends with its own result
             harness.wait(lambda: (harness.receipt(session, harness.first(session)) or {}).get('completed'))
-        def unanswered():
+        def unanswered():  # at least once: a second answer may still come only by the rule checked below
             return {run.parent.name[:8]: {rid[:8]: counts(run)[1].get(rid) for rid in counts(run)[2]
-                                          if counts(run)[1].get(rid) != 1} for _, _, run in harness.streaming}
+                                          if not counts(run)[1].get(rid)} for _, _, run in harness.streaming}
         deadline = time.monotonic() + 90
         while any(unanswered().values()):
             if time.monotonic() > deadline:
@@ -206,10 +346,13 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
                      >= STREAMING + IDLE)
         receipts = {row['mid'] for row in db.execute('SELECT mid FROM receipts')}
         assert set(harness.acked) <= receipts
+        twice = 0
         for _, _, run in harness.streaming + harness.idle:
-            users, answers, asked = counts(run)
-            assert max(users.values(), default=1) == 1 and max(answers.values(), default=1) == 1
-            assert all(answers.get(rid) == 1 for rid in asked)
+            users, _, asked = counts(run)
+            received = raw_answers(run)
+            problems = callback_rule(users, received, asked, allowed[run.parent.name])
+            assert not problems, problems[:10]
+            twice += sum(len(lines) == 2 for lines in received.values())
             sid = run.parent.name
             frames = db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND stream='stdout' AND kind IN "
                                 "('native_frame','unknown_frame','malformed_frame','unsupported_frame')",
@@ -217,15 +360,12 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
             assert frames == (run / 'stdout.bin').read_bytes().count(b'\n')
         print('R2_KILL9 ' + json.dumps({'acked': len(harness.acked), 'retried': len(pending),
               'callbacks': sum(len(counts(run)[2]) for _, _, run in harness.streaming),
+              'in_flight_at_kill': sum(map(len, allowed.values())), 'answered_twice': twice,
               'records_trailing_at_kill': trailing, 'rederived': health['records']['rederived']}))
         db.close()
     finally:
-        harness.stop_sends.set()
-        try:
-            kill_exact(harness.pids())
-        except (OSError, HostError):
-            pass
-        harness.stop()
+        harness.close()
+    assert not harness.survivors(), 'stand-ins left running after the test'
 
 
 def first(self, session):
@@ -332,8 +472,8 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
               'readers': answers}, default=str))
         db.close()
     finally:
-        harness.stop_sends.set()
-        harness.stop()
+        harness.close()  # the restart resumed its sessions: generation 2's stand-ins are reaped too
+    assert not harness.survivors(), 'stand-ins left running after the test'
 
 
 def test_a_frame_cut_from_its_channel_file_is_a_short_read_diagnostic_in_the_rows_rebuild(tmp_path):
