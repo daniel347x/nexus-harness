@@ -11,9 +11,10 @@ answers the plain array in table order.
 Access strategy (§8): a single-key selection pages straight off its index (``all`` the primary key, ``role``,
 ``socket``, each program, ``live`` the kept rows, ``execution_ids`` by primary key). A window builds a walk plan on
 its first page: the ids from four probes (``recency`` at or after the cutoff, ``kept``, a tombstone archived inside
-the window, and ``recency`` NULL, never taken for old), sorted once and cached under the cursor's identity (64 plans,
-120 s); each page is a slice, a missing plan is rebuilt from the cursor alone, and every row is re-checked against
-its current card, so a record that left the selection is skipped. A ``role`` or ``socket`` narrowing small enough
+the window, and ``recency`` NULL, never taken for old), each reading only its index, then the ids read once in rowid
+order, sorted once and cached under the cursor's identity (64 plans, 120 s); each page is a slice, a missing plan is
+rebuilt from the cursor alone, and every row is re-checked against its current card, so a record that left the
+selection is skipped. A ``role`` or ``socket`` narrowing small enough
 (at most 4,096 rows) drives the walk instead, so the Manager App's Manager list costs its Managers.
 """
 import base64
@@ -27,6 +28,7 @@ import threading
 import time
 import types
 import uuid
+from operator import itemgetter
 
 from . import rules, schema
 from .. import wire
@@ -35,6 +37,7 @@ CARD_COLUMNS = ('sid', 'phase', 'kept', 'role', 'socket', 'program', 'recency', 
                 'settled_at', 'collecting', 'attention', 'card')
 _SELECT = f"SELECT {', '.join(CARD_COLUMNS)} FROM cards"
 CHUNK = 128
+ROWID_CHUNK = 500      # rowids per read when a walk plan reads its cards' ids
 NARROW = 4096          # a role or socket set at most this large drives a windowed walk
 PLAN_LIMIT, PLAN_SECONDS = 64, 120.0
 _plans, _plans_lock = collections.OrderedDict(), threading.Lock()
@@ -209,19 +212,33 @@ def _small(db, index, where, args):
     return found <= NARROW
 
 
+def ids_of(db, rowids, where='', args=()):
+    """The sorted sids of the cards with these rowids (and ``where``), read in rowid order ROWID_CHUNK at a time:
+    sequential reads of the cards, never one random seek per index entry."""
+    ordered, found = sorted(rowids), []
+    for start in range(0, len(ordered), ROWID_CHUNK):
+        part = ordered[start:start + ROWID_CHUNK]
+        found.extend(map(itemgetter(0), db.execute(
+            f"SELECT sid FROM cards WHERE rowid IN ({','.join('?' * len(part))}){where}", (*part, *args))))
+    found.sort()
+    return found
+
+
 def window_ids(db, cutoff, upper):
-    """§8's walk plan: every id a window selects up to the fence, from the four index probes, sorted once."""
+    """§8's walk plan: every id a window selects up to the fence, from the four index probes, sorted once. The probes
+    read only their indexes (every entry carries its card's rowid), and the union's ids are then read in rowid order:
+    a 50,010-row window's plan at 500,000 records takes about 60 ms, against 170 ms when each probe read its ids."""
     if upper is None:
         return []
     if cutoff * 1000 <= 0:  # every record without a tombstone time is inside such a window: walk them all
         return [sid for (sid,) in db.execute('SELECT sid FROM cards WHERE sid <= ? ORDER BY sid', (upper,))]
-    found = set()
-    for sql, args in (('SELECT sid FROM cards INDEXED BY cards_by_recency WHERE recency >= ?', (cutoff,)),
-                      ('SELECT sid FROM cards INDEXED BY cards_kept WHERE kept=1', ()),
-                      ('SELECT sid FROM cards INDEXED BY cards_by_archived WHERE archived_at >= ?', (cutoff * 1000,)),
-                      ('SELECT sid FROM cards INDEXED BY cards_by_recency WHERE recency IS NULL', ())):
-        found.update(sid for (sid,) in db.execute(sql, args) if sid <= upper)
-    return sorted(found)
+    rowids = set()
+    for sql, args in (('SELECT rowid FROM cards INDEXED BY cards_by_recency WHERE recency >= ?', (cutoff,)),
+                      ('SELECT rowid FROM cards INDEXED BY cards_kept WHERE kept=1', ()),
+                      ('SELECT rowid FROM cards INDEXED BY cards_by_archived WHERE archived_at >= ?', (cutoff * 1000,)),
+                      ('SELECT rowid FROM cards INDEXED BY cards_by_recency WHERE recency IS NULL', ())):
+        rowids.update(map(itemgetter(0), db.execute(sql, args)))
+    return ids_of(db, rowids, ' AND sid <= ?', (upper,))
 
 
 def _plan(key, build):

@@ -75,13 +75,16 @@ def record(rng, n):
     return value
 
 
-def build(tmp_path, seed, n=80):
-    """A store of random records (two undecodable) and the host opened on it, its first build run."""
+def build(tmp_path, seed, n=80, enrich=None):
+    """A store of random records (two undecodable) and the host opened on it, its first build run; ``enrich(records,
+    rng)`` adds what another test needs before they are written."""
     rng = random.Random(seed)
     root = tmp_path / 'state'
     Store(root).db.close()
     db = sqlite3.connect(root / 'host.sqlite3')
     records = [record(rng, i) for i in range(n)]
+    if enrich is not None:
+        enrich(records, rng)
     for value in records:
         db.execute('INSERT INTO sessions VALUES (?,?)', (value['native_uuid'], json.dumps(value)))
     db.execute('INSERT INTO sessions VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), b'\xff\xfe'))

@@ -291,9 +291,9 @@ def inventory(db, **params):
     last, extra = _resume('inventory', params)
     if by == 'window':
         since = extra if isinstance(extra, (int, float)) else context.now - value
-        ids = v1._plan((context.store, 'inventory-window', since), lambda: sorted(
-            sid for (sid,) in context.db.execute("SELECT sid FROM cards INDEXED BY cards_by_recency "
-                                                 "WHERE recency >= ? AND phase != 'tombstone'", (since,))))
+        ids = v1._plan((context.store, 'inventory-window', since), lambda: v1.ids_of(context.db, (
+            rowid for (rowid,) in context.db.execute('SELECT rowid FROM cards INDEXED BY cards_by_recency '
+                                                     'WHERE recency >= ?', (since,))), " AND phase != 'tombstone'"))
         stream = (entry for entry in v1._listed(context.db, ids, last, _END, _after(ids, last))
                   if entry['recency'] is not None and entry['recency'] >= since and entry['phase'] != 'tombstone')
         extra = since
