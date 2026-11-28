@@ -197,13 +197,16 @@
         return timeOnly?time:`${parts.weekday}, ${parts.month} ${day}${suffix}, ${parts.year} ${time}`;
       } catch(_) {return clock(seconds);}
     }
+    // The Claude inventory reads (Programs and Manager lists) may take longer than an ordinary page under host
+    // load: the server shares identical walks, so a patient read finishes instead of aborting and retrying.
+    const INVENTORY_BUDGET_MS=45000;
     async function pageTransport(url, options = {}, responseLimit = snapshot().limits.pageBytes) {
-      const ctrl = new AbortController(), abort = () => ctrl.abort();
+      const ctrl = new AbortController(), abort = () => ctrl.abort(), {budgetMs=12000,...fetchOptions}=options;
       options.signal?.addEventListener('abort',abort,{once:true});
       if (options.signal?.aborted) ctrl.abort();
-      const timer=setTimeout(abort,12000);
+      const timer=setTimeout(abort,budgetMs);
       try {
-        const response=await fetch(url,{...options,signal:ctrl.signal,cache:'no-store'});
+        const response=await fetch(url,{...fetchOptions,signal:ctrl.signal,cache:'no-store'});
         let text='';
         if (response.body?.getReader) {
           const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true}); let total=0;
@@ -1930,7 +1933,7 @@
         (async()=>{try {
           const rows=[],seen=new Set();let cursor=null;
           do {
-            const data=await json('/api/claude/sessions?details=0&native=0&role=Manager'+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
+            const data=await json('/api/claude/sessions?details=0&native=0&role=Manager'+(cursor?'&cursor='+encodeURIComponent(cursor):''),{budgetMs:INVENTORY_BUDGET_MS});envelope(data);
             if(!current())return;
             if(!Array.isArray(data.sessions) || data.hasMore && (!ref(data.nextCursor) || seen.has(data.nextCursor)))throw new Error('invalid Manager inventory');
             rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
@@ -4920,8 +4923,8 @@
       try {
         do {
           const route='/api/claude/sessions?details=0'+(withHistory?'':'&native=0')+(cursor?'&cursor='+encodeURIComponent(cursor):'');let data;
-          try {data=await json(route+(state.viewSupported.claude?'&view='+selectedView:''),{signal:state.listAbort.signal});}
-          catch(e) {if(e.code!==400 || !state.viewSupported.claude)throw e;state.viewSupported.claude=false;data=await json(route,{signal:state.listAbort.signal});}
+          try {data=await json(route+(state.viewSupported.claude?'&view='+selectedView:''),{signal:state.listAbort.signal,budgetMs:INVENTORY_BUDGET_MS});}
+          catch(e) {if(e.code!==400 || !state.viewSupported.claude)throw e;state.viewSupported.claude=false;data=await json(route,{signal:state.listAbort.signal,budgetMs:INVENTORY_BUDGET_MS});}
           if(generation!==state.listGeneration)return; envelope(data);
           if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance; refresh scan');

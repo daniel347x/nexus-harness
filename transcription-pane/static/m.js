@@ -943,7 +943,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const rows=new Map(); let cursor=null, claudeError=null;
       try {
         do {
-          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}));
+          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}),undefined,{budget:45000});  // a patient inventory read under host load
           if (!Array.isArray(data.sessions)) throw new Error('Manager inventory missing');
           for (const row of data.sessions) if (registered(row)) rows.set(row.executionId,{...row,backend:'claude'});
           renderList(); notice(data.status === 'discovering' ? 'Discovering Managers…' : '',false,'list-status');
