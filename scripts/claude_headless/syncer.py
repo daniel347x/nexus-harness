@@ -10,8 +10,7 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   (clarification 105): the :class:`Syncer`'s thread is the tail (a one-shot watch on each reader that has caught up,
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
-  110(5); while it runs the interpreter's switch interval is ``SWITCH_SECONDS``, so the Syncer's thread gets the
-  interpreter lock back soon after each sync) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
+  110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
   so far and the channel files a waiting barrier needs, then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
@@ -74,9 +73,10 @@ COALESCE_SECONDS = .1           # clarification 110(5): a waiting reader's new b
 CONTROL_FRAME = b'"control_'    # ... unless they hold a control frame (request, response, cancel) ...
 TURN_END = b'"result"'          # ... or a turn's result (it settles the pending inputs a caller's next Send waits on)
 PEEK_BYTES = 1 << 20            # the most new bytes the tail reads to look for one; more than this wakes at once
-# While group sync runs, the interpreter's thread switch interval (Python's default is 5 ms): the Syncer's thread needs
-# the interpreter lock back after every sync it makes and at every wake, and waits for the loop's thread to give it up.
-SWITCH_SECONDS = .001
+# While group sync runs, the interpreter's thread switch interval (0: Python's own, 5 ms by default): the Syncer's thread
+# needs the interpreter lock back after every sync and at every wake. Off: at 1 ms a full W1 showed no gain over the
+# default (leg 4); a scratch host's CLAUDE_HOST_SYNC_SWITCH_MS still sets it, for measuring.
+SWITCH_SECONDS = 0.0
 FIRST_SYNCS = 16                # owed channel files (adopted of unknown durability, retired unsynced) synced a cycle
 LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at least this often
 BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)

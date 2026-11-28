@@ -659,9 +659,10 @@ def test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it(
     asyncio.run(scenario())
 
 
-def test_group_sync_shortens_the_interpreter_switch_interval_while_it_runs(tmp_path, mode):
-    """While group sync runs the interpreter's switch interval is SWITCH_SECONDS (the Syncer's thread gets the lock
-    back soon after each sync); a clean stop restores it, and inline never touches it."""
+def test_group_sync_shortens_the_interpreter_switch_interval_while_it_runs(tmp_path, mode, monkeypatch):
+    """With SWITCH_SECONDS set (off by default; a scratch host's knob sets it), the interpreter's switch interval is
+    that while group sync runs; a clean stop restores it, and inline never touches it."""
+    monkeypatch.setattr(syncer, 'SWITCH_SECONDS', .001)
     before = sys.getswitchinterval()
     assert syncer.SWITCH_SECONDS < before
 
