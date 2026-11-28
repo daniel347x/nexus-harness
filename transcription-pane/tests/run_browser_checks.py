@@ -22,6 +22,12 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
+BASELINE_SUITES['u25-p55-piece-check-390'] = 'u25-p55-piece-check.html?width=390&settled=1'
+BASELINE_SUITES['u25-p55-piece-control'] = 'u25-p55-piece-check.html?control=1'
+BASELINE_SUITES['u25-p55-piece-narrow'] = 'u25-p55-piece-check.html?control=1&width=390'
+BASELINE_SUITES['u25-p55-piece-narrow-tool'] = 'u25-p55-piece-check.html?control=1&width=390&settled=1&only=tool%20row%20empty'
+# The original class-restoration controls remain opt-in evidence, never default acceptance.
+EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool')
 SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
@@ -31,10 +37,11 @@ SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sess
           'opencode-managers', 'phone-opencode-managers', 'held-send', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards', 'programs-bulk-select', 'phone-programs-bulk-select',
            'refine-and-send', 'u08-chain-focus', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'captured-read-operations', 'rounds-list', 'rounds-messages', 'assistant-colors', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
-          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'phone-rounds-timing', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device', 'conversation-double-tap', 'phone-plus-during-wait') + tuple(BASELINE_SUITES)
+          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'phone-rounds-timing', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device', 'conversation-double-tap', 'phone-plus-during-wait') + tuple(name for name in BASELINE_SUITES if name not in EVIDENCE_SUITES)
 MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window-scale.html?rows={rows}'
                       for rows in (5700, 8700)}
 SUITES += ('read-dot-boundaries',)
+SUITES += ('u25-p55-piece-check',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -46,6 +53,7 @@ SUITES += ('read-dot-boundaries',)
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 CDP_SUITES += ('read-dot-boundaries',)
+CDP_SUITES += ('u25-p55-piece-check',)
 CDP_SUITES += ('phone-glare',)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
@@ -145,7 +153,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -153,7 +161,7 @@ def main():
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--real-time-markdown', action='store_true',
                         help='Run Markdown via Windows Node/Chrome CDP without virtual time for real timing receipts')
-    parser.add_argument('--suite', action='append', choices=SUITES + tuple(MEASUREMENT_SUITES),
+    parser.add_argument('--suite', action='append', choices=SUITES + EVIDENCE_SUITES + tuple(MEASUREMENT_SUITES),
                         help='Run only this suite (repeatable); default: regression suites, without opt-in measurements')
     args = parser.parse_args()
     suites = tuple(args.suite or SUITES)

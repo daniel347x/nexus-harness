@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>P5.7 held selected-word acceptance</title>
+<style>iframe { width: 1100px; height: 760px; border: 0; } pre { white-space: pre-wrap; }</style>
+<script src="conversation-harness.cjs"></script>
+<pre id="results">Running the selected-word geometry check.</pre>
+<script>
+(async () => {
+  'use strict';
+  const checks = [], observations = [];
+  const control = new URLSearchParams(location.search).has('control');
+  const check = (name, passed, detail) => checks.push({name, passed: !!passed, detail});
+  const source = await (await fetch('conversation-harness-browser.js')).text();
+  // Reuse the real-page asset loader without executing any inherited scenario.
+  // Its original asset bytes, CSS, dependencies and inert transport stay intact.
+  const start = source.indexOf('  const scenario=');
+  const end = source.indexOf('  async function measureConversationWindow()');
+  if (start < 0 || end < start) throw Error('The actual-page fixture loader was not found.');
+  const {loadActualPage, errors} = new Function(
+    source.slice(start, end) + '\nreturn {loadActualPage, errors};')();
+  const H = ConversationHarness;
+  const framePair = w => new Promise(resolve => w.requestAnimationFrame(() => w.requestAnimationFrame(resolve)));
+  const rect = range => {
+    const r = range.getBoundingClientRect();
+    return {x: r.x, y: r.y, width: r.width, height: r.height};
+  };
+  const scroll = viewport => ({scrollTop: viewport.scrollTop,
+    scrollHeight: viewport.scrollHeight, clientHeight: viewport.clientHeight});
+  const turns = ['turn-user', 'turn-final', 'turn-mid', 'turn-tools', 'turn-thinking'];
+  const turnClass = row => turns.filter(name => row.node.classList.contains(name)).join(' ');
+  async function arm(kind) {
+    const data = H.makeScaleFixture({source: 'host-replay', rows: 3});
+    const original = data.events[kind === 'user empty' ? 0 : 1];
+    original.text = 'These selected words must stay exactly where Dan put them.';
+    original.semanticKind = original.kind;
+    original.prose = {availability: 'stored', hasProse: true};
+    if (kind === 'tool row empty') original.calls = [{
+      id: 'selected-tool', block: 0, callRef: 'selected-call', name: 'Read', status: 'stored',
+      previewData: null, inputBytes: 1, outputBytes: 1
+    }];
+    const reader = H.makeReader({fixtures: [data], origin: location.origin});
+    const frame = document.createElement('iframe');
+    frame.title = 'Actual sessions page for ' + kind;
+    const width = new URLSearchParams(location.search).get('width');
+    if (width) frame.style.width = width + 'px';
+    document.body.append(frame);
+    let api;
+    const view = await loadActualPage(frame, 'sessions.html', {reader, storage: H.makeStorage(),
+      host: 'desktop', tab: 'p55-' + kind, observe: value => api = value});
+    await api.browse(data.descriptor, null, null, {readOnly: true});
+    // Finish startup inventory before measuring a narrow stacked layout.
+    if (new URLSearchParams(location.search).has('settled')) await api.list(true);
+    api.showPane('conversation');
+    api.state.nextPoll = Number.MAX_SAFE_INTEGER;
+    api.setFollow(false, {byScroll: true});
+    await framePair(view.w);
+    const row = [...api.state.rows.values()].find(value => value.seq === original.seq);
+    const viewport = view.d.getElementById('history-viewport');
+    const walker = view.d.createTreeWalker(row.prose, view.w.NodeFilter.SHOW_TEXT);
+    const node = walker.nextNode();
+    if (!node) throw Error('The selected row has no actual text node.');
+    const range = view.d.createRange();
+    range.setStart(node, 0); range.setEnd(node, Math.min(20, node.length));
+    const selection = view.w.getSelection();
+    selection.removeAllRanges(); selection.addRange(range);
+    view.d.dispatchEvent(new view.w.Event('selectionchange'));
+    await framePair(view.w);
+    const words = selection.toString(), before = rect(range), beforePageY = view.w.scrollY;
+    const oldHiding = ['event-silent', 'event-flagged', 'event-quiet'].map(name => row.node.classList.contains(name));
+    const beforeClass = row.node.className, beforeRole = row.role.textContent, beforeScroll = scroll(viewport);
+    const update = kind === 'assistant gains call' ? {...original, calls: [{
+      id: 'new-tool', block: 0, callRef: 'new-call', name: 'Read', status: 'pending-or-missing',
+      previewData: null, inputBytes: 1, outputBytes: null
+    }]} : {...original, text: '', calls: [], prose: {availability: 'stored', hasProse: false}};
+    api.reconcile([update], 'delta', data.epoch);
+    const immediate = rect(range), immediateScroll = scroll(viewport);
+    await framePair(view.w);
+    const after = rect(range), afterScroll = scroll(viewport);
+    const expectedRole = kind === 'assistant gains call' ? 'Claude · tools' : '';
+    const witness = {kind, viewportWidth: view.w.innerWidth, before, immediate, after, beforeClass, afterClass: row.node.className,
+      wordsUnchanged: selection.toString() === words, sameTextNode: selection.anchorNode === node,
+      held: !!row.deferred, oldHiding,
+      newHiding: ['event-silent', 'event-flagged', 'event-quiet'].map(name => row.node.classList.contains(name)),
+      beforeRole, afterRole: row.role.textContent, expectedRole,
+      beforeScroll, immediateScroll, afterScroll, scrollTop: viewport.scrollTop,
+      beforePageY, afterPageY: view.w.scrollY};
+    observations.push(witness);
+    if (!control) check(kind + ': the selected words and their native text node stay held',
+      witness.wordsUnchanged && witness.sameTextNode && witness.held, witness);
+    const residual = kind === 'tool row empty' && view.w.innerWidth === 390
+      ? ' (unresolved residual at 390 px: the call bar leaves below the selection; this row may stay red after P5.7)' : '';
+    check(kind + ': the selected words do not move while their newer version is held' + residual,
+      before.x === after.x && before.y === after.y && before.width === after.width && before.height === after.height,
+      witness);
+    check(kind + ': the held row role label follows current facts while its words stay held',
+      witness.held && beforeRole !== expectedRole && row.role.textContent === expectedRole, witness);
+
+    // Exercise a real unselected neighbour after the position sample, so its update
+    // cannot create or conceal the selected row's original geometry failure.
+    const neighbour = [...api.state.rows.values()].find(value => value.seq === data.events[2].seq);
+    const neighbourBeforeTurn = turnClass(neighbour), neighbourBeforeScroll = scroll(viewport);
+    api.reconcile([{...data.events[2], partial: true}], 'delta', data.epoch);
+    const neighbourImmediateTurn = turnClass(neighbour), neighbourImmediateScroll = scroll(viewport);
+    await framePair(view.w);
+    witness.neighbour = {seq: neighbour.seq, beforeTurn: neighbourBeforeTurn,
+      immediateTurn: neighbourImmediateTurn, afterTurn: turnClass(neighbour), expectedTurn: 'turn-mid',
+      held: !!neighbour.deferred, selectedRowStillHeld: !!row.deferred,
+      beforeScroll: neighbourBeforeScroll, immediateScroll: neighbourImmediateScroll, afterScroll: scroll(viewport)};
+    check(kind + ': an unselected neighbour takes its current turn class immediately while the selected row stays held',
+      neighbourBeforeTurn === 'turn-final' && neighbourImmediateTurn === 'turn-mid' &&
+      witness.neighbour.afterTurn === 'turn-mid' && !neighbour.deferred && !!row.deferred, witness.neighbour);
+    if (control) {
+      // A fixture-only discrimination intervention, not a proposed product repair:
+      // restore only the painted turn classes, leaving current facts and call DOM alone.
+      const beforeControlScroll = scroll(viewport);
+      const painted = new Set(beforeClass.split(' '));
+      for (const name of turns) row.node.classList.toggle(name, painted.has(name));
+      await framePair(view.w);
+      const restored = rect(range);
+      witness.restored = restored;
+      witness.controlScroll = {before: beforeControlScroll, after: scroll(viewport)};
+      check(kind + ': restoring only the painted turn classes restores the selected-word rectangle',
+        before.x === restored.x && before.y === restored.y &&
+        before.width === restored.width && before.height === restored.height, witness);
+    }
+    const beforeReleaseScroll = scroll(viewport);
+    selection.removeAllRanges(); view.d.dispatchEvent(new view.w.Event('selectionchange'));
+    await framePair(view.w);
+    const expectedClass = row.facts.display.silent ? 'event-silent' : 'event-flagged';
+    check(kind + ': release applies the current record', !row.deferred &&
+      (kind === 'assistant gains call' ? row.calls.length === 1 : row.node.classList.contains(expectedClass)),
+      {expectedClass, held: !!row.deferred, classes: row.node.className,
+        beforeScroll: beforeReleaseScroll, afterScroll: scroll(viewport)});
+    view.disconnect(); frame.remove();
+  }
+  try {
+    const only = new URLSearchParams(location.search).get('only');
+    for (const kind of ['user empty', 'tool row empty', 'assistant gains call'])
+      if (!only || kind === only) await arm(kind);
+    check('The actual-page loader reported no asset or script errors', errors.length === 0, errors);
+  } catch (error) {
+    check('The selected-word geometry fixture completed', false, String(error.stack || error));
+  }
+  document.getElementById('results').textContent = JSON.stringify({
+    passed: checks.filter(value => value.passed).length,
+    failed: checks.filter(value => !value.passed).length, checks, observations
+  }, null, 2);
+  document.body.dataset.testPassed = String(checks.every(value => value.passed));
+})();
+</script>
+</html>
