@@ -15,6 +15,15 @@ import math
 
 WAIT_MAX = 60
 HOLDS = ('session', 'changes', 'rows_changed')
+_rows_ready = None  # item 69, 2: R1's rows-readiness function, else today's read of ``rows``
+
+
+def set_rows_ready(function):
+    """Item 69, 2: R1 installs ``projector.ready(db, params, since)`` as the readiness of a held ``rows_changed``
+    (None restores today's read). Install it when its module is imported: every host module is imported before the
+    fork parent is forked, so the fork parent and every Reader inherit it."""
+    global _rows_ready
+    _rows_ready = function
 
 
 def _refuse(message):
@@ -71,7 +80,7 @@ def hold_terms(method, params):
 #   id=opc@catalog.hold_ready,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=From one read-only connection, whether a held request now has something to answer: the session's card version past V; for changes the same indexed question asked with limit 1; for rows_changed a row past (since_changed, after_seq) in its scope.,
+#   comment=From one read-only connection, whether a held request now has something to answer: the session's card version past V; for changes the same indexed question asked with limit 1; for rows_changed R1's installed readiness (set_rows_ready) or else a row past (since_changed, after_seq) in its scope.,
 # ]
 def hold_ready(db, method, params, since):
     """Whether the held request ``method(params)`` would now answer something past ``since``."""
@@ -82,6 +91,8 @@ def hold_ready(db, method, params, since):
         from . import changes
         return bool(changes(db, **{**params, 'limit': 1})['rows'])
     if method == 'rows_changed':
+        if _rows_ready is not None:
+            return bool(_rows_ready(db, params, since))  # R1's projector.ready (item 69, 2)
         return db.execute('SELECT 1 FROM rows WHERE sid=? AND scope=? AND (changed,seq)>(?,?) LIMIT 1',
                           (_sid(params.get('execution_id')), params.get('scope', 'main'), int(since),
                            int(params.get('after_seq', -1)))).fetchone() is not None

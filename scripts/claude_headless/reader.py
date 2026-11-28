@@ -155,10 +155,67 @@ def _keep_only(keep):
 # ------------------------------------------------------------------------------------------------- the fork parent
 
 class _ForkParent:
-    """The core's handle on its fork parent: pid, the core's end of the control socket, the start override."""
+    """The core's handle on its fork parent: pid, the core's end of the control socket, the start override, and the
+    children it keeps (the Reader, and item 69's second kind): each reply reaches the asking link by its token."""
     def __init__(self, pid, control, mode):
         self.pid, self.control, self.mode = pid, control, mode
-        self.claimed = False
+        self.claimed, self.alive = False, True
+        self.loop, self.token, self.waiting, self.children = None, 0, {}, set()
+
+    def listen(self, loop):
+        if self.loop is None and self.alive:
+            self.loop = loop
+            loop.add_reader(self.control.fileno(), self._replies)
+
+    def spawn(self, link, entry, comm, config, fd):
+        """Ask for one child, never waiting: the token its reply will carry, or None when the request cannot go."""
+        if not self.alive:
+            return None
+        self.token += 1
+        request = json.dumps({'op': 'spawn', 'token': self.token, 'entry': entry, 'comm': comm,
+                              'config': config}).encode()
+        try:
+            socket.send_fds(self.control, [request], [fd], socket.MSG_DONTWAIT)
+        except OSError:
+            return None
+        self.waiting[self.token] = link
+        return self.token
+
+    def _replies(self):
+        while True:
+            try:
+                data = self.control.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                data = b''
+            if not data:
+                self.close()
+                return
+            try:
+                message = json.loads(data)
+            except ValueError:
+                continue
+            link = self.waiting.pop(message.get('token'), None) if isinstance(message, dict) else None
+            if link is not None and link.token == message.get('token'):
+                link.parent_said(message)
+
+    def close(self):
+        """The fork parent is gone, or this core is done with it: no child can be started again."""
+        if not self.alive:
+            return
+        self.alive = False
+        if self.loop is not None:
+            try:
+                self.loop.remove_reader(self.control.fileno())
+            except (ValueError, OSError):
+                pass
+        try:
+            self.control.close()  # the fork parent ends on this end-of-file
+        except OSError:
+            pass
+        for link in list(self.children):
+            link.parent_gone()
 
 
 _REGISTERED = None
@@ -257,13 +314,27 @@ def _fork_parent_loop(control):
                 control.close()
                 _keep_only({0, 1, 2, fds[0]})
                 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-                _reader_main(fds[0], request.get('config') or {})
+                _child_main(request.get('entry') or 'reader', request.get('comm'), fds[0], request.get('config') or {})
             except BaseException:
-                _report('Reader failed')
+                _report(f"child {request.get('entry')!r} failed")
             finally:
                 os._exit(0)
         os.close(fds[0])
         _tell(control, {'op': 'spawned', 'token': request.get('token'), 'pid': pid})
+
+
+def _child_main(entry, comm, fd, config):
+    """In a fresh fork of the fork parent: the Reader, or another line's ``module:function`` the fork parent already
+    holds (in memory since before the fork: never imported from disk here), called as ``function(sock, config)``."""
+    if entry == 'reader':
+        _reader_main(fd, config)
+        return
+    module, _, function = entry.partition(':')
+    target = getattr(sys.modules[module], function)
+    _set_comm(comm or 'claude-child')
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sys.meta_path.insert(0, _NoDiskImport())
+    target(socket.socket(fileno=fd), config)
 
 
 def _tell(sock, message):
@@ -317,55 +388,203 @@ def _handoff_message(packet):
 
 
 # @beacon[
-#   id=opc@reader.ReaderLink,
+#   id=opc@reader.ChildLink,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=The core's side of the Reader: started by serve before the public socket binds (bounded wait for a Reader that takes hand-offs), restarted with 1 s to 30 s backoff on its end-of-file, its numbers read from status messages without waiting; hand_off is one non-blocking send_fds, refused at once while it cannot take one. Never awaited, never an automatic fallback onto the core.,
+#   comment=A child of the fork parent the core keeps alive (the Reader, and item 69's second kind: R1's projector.main): forked on request running an entry already in memory, its own comm, one socket pair, ended by the core's end-of-file, restarted with 1 s to 30 s backoff, its messages read without waiting. start() waits a bounded time for its ready; send() never blocks.,
 # ]
-class ReaderLink:
-    """The core's side of the Reader: its life, its switch, its numbers and the one non-blocking hand-off."""
+class ChildLink:
+    """One child of the fork parent, kept alive by the core: forked on request running ``entry`` (``'reader'``, or a
+    ``'module:function'`` the fork parent already holds, called as ``function(sock, config)``), with the Reader's
+    descriptor hygiene and its own ``comm``, one SEQPACKET socket pair to the core, ended by the core's end-of-file and
+    restarted with backoff from 1 s doubling to 30 s. The child says ``{"op": "ready"}`` when it serves; every message
+    either way is one JSON datagram (``send`` may add descriptors). Registered in ``host.serve_parts``."""
 
-    def __init__(self, host, fork):
-        self.host, self.fork = host, fork
-        self.mode, self.state = 'off', 'off'
-        self.loop = self.sock = self.reader_pid = self.ready = None
+    def __init__(self, host, fork, name, entry, comm, *, config=None, on_message=None, wanted=None):
+        self.host, self.fork, self.name, self.entry, self.comm = host, fork, name, entry, comm
+        self.config, self.on_message = config or (lambda: {}), on_message
+        self.wanted = wanted or (lambda: True)
+        self.state = 'off'
+        self.loop = self.sock = self.pid = self.ready = None
         self.restarts, self.backoff = 0, BACKOFF_FIRST
-        self.serving_since = self.restart_handle = None
-        self.parent_alive = True
-        self.spawn_token = 0
-        self.handed = self.taken = 0  # this Reader's hand-offs, and how many of them it has taken off its socket
+        self.serving_since = self.restart_handle = self.token = None
         self.counts = collections.Counter()
-        self.status = {}
+        fork.children.add(self)
 
-    # serve_parts ---------------------------------------------------------------------------------------------------
     async def start(self):
-        """Read the switch and, when on, return only once a Reader takes hand-offs (or the bound passed: the host still
-        starts and ``health.reader.state`` says so). Runs before the public socket binds."""
         self.loop = asyncio.get_running_loop()
         self.ready = asyncio.Event()
-        self.loop.add_reader(self.fork.control.fileno(), self._from_parent)
-        self.mode = self.fork.mode or _stored_mode(self.host)
-        if self.mode == 'on':
+        self.fork.listen(self.loop)
+        if self.wanted():
             self._spawn()
             try:
                 await asyncio.wait_for(self.ready.wait(), START_BOUND)
             except asyncio.TimeoutError:
-                pass
+                pass  # the host still starts; describe() says so
 
     async def stop(self):
-        """An in-process host's ordinary end (a warm restart never runs this: both children follow the core's exit)."""
-        self.mode = 'off'
+        """An in-process host's ordinary end (a warm restart never runs this: every child follows the core's exit)."""
         self._cancel_restart()
-        self._close_reader('off')
-        if self.loop is not None:
+        self._close('off')
+        self.fork.close()
+
+    def send(self, data, fds=()):
+        """One non-blocking datagram (with descriptors) to the child; False when it cannot take it now."""
+        if self.sock is None or self.state != 'serving':
+            return False
+        try:
+            socket.send_fds(self.sock, [data], list(fds), socket.MSG_DONTWAIT) if fds else self.sock.send(
+                data, socket.MSG_DONTWAIT)
+        except OSError:
+            return False
+        return True
+
+    def describe(self):
+        return {'state': self.state, 'pid': self.pid, 'restarts': self.restarts}
+
+    def _spawn(self):
+        if not self.wanted() or not self.fork.alive or self.loop is None:
+            return
+        core_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            self.token = self.fork.spawn(self, self.entry, self.comm, self.config(), child_sock.fileno())
+        finally:
+            child_sock.close()  # only the child keeps its end: its exit is our end-of-file, ours is its
+        if self.token is None:
+            core_sock.close()
+            self.counts['spawn_failed'] += 1
+            self.state = 'restarting'
+            self._schedule_restart()
+            return
+        core_sock.setblocking(False)
+        self.sock, self.state, self.pid = core_sock, 'starting', None
+        self.spawned()
+        self.loop.add_reader(core_sock.fileno(), self._from_child)
+
+    def spawned(self):
+        """A fresh child's counters start again (the Reader's hand-off count)."""
+
+    def parent_said(self, message):
+        if message.get('op') == 'spawned':
+            self.pid = self.pid or message.get('pid')
+        elif message.get('op') == 'spawn_failed':
+            self.counts['spawn_failed'] += 1
+            self._gone()
+
+    def parent_gone(self):
+        if self.sock is None and self.state in ('restarting', 'starting'):
+            self.state = 'unavailable'
+
+    def _from_child(self):
+        sock = self.sock
+        while sock is not None and sock is self.sock:
             try:
-                self.loop.remove_reader(self.fork.control.fileno())
+                data = sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                data = b''
+            if not data:
+                self._gone()
+                return
+            try:
+                message = json.loads(data)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                self.heard(message)
+
+    def heard(self, message):
+        if message.get('op') == 'ready' and self.state == 'starting':
+            self.state, self.pid = 'serving', message.get('pid') or self.pid
+            self.serving_since = time.monotonic()
+            self.ready.set()
+        if self.on_message is not None:
+            self.on_message(message)
+
+    def _gone(self):
+        if self.serving_since is not None and time.monotonic() - self.serving_since >= BACKOFF_RESET:
+            self.backoff = BACKOFF_FIRST
+        self._close('restarting')
+        if self.wanted() and self.fork.alive:
+            self._schedule_restart()
+        else:
+            self.state = 'off' if not self.wanted() else 'unavailable'
+
+    def _close(self, state):
+        sock, self.sock = self.sock, None
+        self.serving_since = None
+        if sock is not None:
+            try:
+                self.loop.remove_reader(sock.fileno())
             except (ValueError, OSError):
                 pass
-        try:
-            self.fork.control.close()  # the fork parent ends on this end-of-file
-        except OSError:
-            pass
+            sock.close()  # the child's end-of-file: it finishes what it holds and exits
+        self.state = state
+
+    def _schedule_restart(self):
+        if self.restart_handle is not None or self.loop is None:
+            return
+        delay, self.backoff = self.backoff, min(self.backoff * 2, BACKOFF_MAX)
+        self.restart_handle = self.loop.call_later(delay, self._restart)
+
+    def _restart(self):
+        self.restart_handle = None
+        if self.wanted() and self.sock is None:
+            self.restarts += 1
+            self._spawn()
+
+    def _cancel_restart(self):
+        if self.restart_handle is not None:
+            self.restart_handle.cancel()
+            self.restart_handle = None
+
+
+# @beacon[
+#   id=opc@reader.ReaderLink,
+#   slice_labels=opc-claude-restart,
+#   kind=ast,
+#   comment=The core's side of the Reader, a ChildLink: started by serve before the public socket binds while the switch is on, its numbers read from status messages without waiting; hand_off is one non-blocking send_fds, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
+# ]
+class ReaderLink(ChildLink):
+    """The core's side of the Reader: its switch, its numbers and the one non-blocking hand-off."""
+
+    def __init__(self, host, fork):
+        super().__init__(host, fork, 'reader', 'reader', 'claude-reader', config=self._config,
+                         wanted=lambda: self.mode == 'on')
+        self.mode = 'off'
+        self.handed = self.taken = 0  # this Reader's hand-offs, and how many of them it has taken off its socket
+        self.status = {}
+        self.watch_files = []
+
+    def _config(self):
+        return {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
+                'core_pid': os.getpid(), 'watch': list(self.watch_files)}
+
+    def watch_file(self, path):
+        """Item 69, 3: one more database file (R1's rows file) whose ``data_version`` moving re-asks held callers;
+        named before ``serve`` starts (an attach), it reaches every Reader started after."""
+        if str(path) not in self.watch_files:
+            self.watch_files.append(str(path))
+
+    async def start(self):
+        """Read the switch and, when on, return only once a Reader takes hand-offs (or the bound passed: the host still
+        starts and ``health.reader.state`` says so). Runs before the public socket binds."""
+        self.mode = self.fork.mode or _stored_mode(self.host)
+        await super().start()
+
+    async def stop(self):
+        self.mode = 'off'
+        await super().stop()
+
+    def spawned(self):
+        self.handed = self.taken = 0
+        self.status = {}
+
+    def heard(self, message):
+        self.status = message
+        self.taken = max(self.taken, int(message.get('taken') or 0))
+        super().heard(message)
 
     # the switch ----------------------------------------------------------------------------------------------------
     def switch(self, to):
@@ -378,7 +597,7 @@ class ReaderLink:
         self.mode = to
         if to == 'off':
             self._cancel_restart()
-            self._close_reader('off')
+            self._close('off')
         elif self.sock is None and self.restart_handle is None:
             self.backoff = BACKOFF_FIRST
             self._spawn()
@@ -419,21 +638,21 @@ class ReaderLink:
     # health_parts --------------------------------------------------------------------------------------------------
     def describe(self):
         status = self.status if self.state == 'serving' else {}
-        reader = {'mode': self.mode, 'state': self.state, 'pid': self.reader_pid, 'fork_parent_pid': self.fork.pid,
-                  'fork_parent': 'alive' if self.parent_alive else 'gone', 'restarts': self.restarts,
-                  'queued': status.get('queued', 0), 'held': status.get('held', 0),
-                  'running': status.get('running', 0), 'sending': status.get('sending', 0),
-                  'in_flight': self.handed - self.taken if self.state == 'serving' else 0,
-                  'handed_off': self.counts['handed_off'],
-                  'refused': {'not_running': self.counts['refused_not_running'],
-                              'not_answering': self.counts['refused_not_answering'],
-                              'one_request': self.counts['refused_one_request']},
-                  'answered': status.get('answered', 0), 'busy': status.get('busy', 0), 'cut': status.get('cut', 0),
-                  'dropped': {'slow': status.get('dropped_slow', 0), 'gone': status.get('dropped_gone', 0),
-                              'idle': status.get('dropped_idle', 0)},
-                  'later_refused': status.get('later_refused', 0), 'held_peak': status.get('held_peak', 0),
-                  'spawn_failed': self.counts['spawn_failed']}
-        return reader
+        return {'mode': self.mode, 'state': self.state, 'pid': self.pid, 'fork_parent_pid': self.fork.pid,
+                'fork_parent': 'alive' if self.fork.alive else 'gone', 'restarts': self.restarts,
+                'queued': status.get('queued', 0), 'held': status.get('held', 0),
+                'running': status.get('running', 0), 'sending': status.get('sending', 0),
+                'in_flight': self.handed - self.taken if self.state == 'serving' else 0,
+                'handed_off': self.counts['handed_off'],
+                'refused': {'not_running': self.counts['refused_not_running'],
+                            'not_answering': self.counts['refused_not_answering'],
+                            'one_request': self.counts['refused_one_request']},
+                'answered': status.get('answered', 0), 'busy': status.get('busy', 0), 'cut': status.get('cut', 0),
+                'dropped': {'slow': status.get('dropped_slow', 0), 'gone': status.get('dropped_gone', 0),
+                            'idle': status.get('dropped_idle', 0)},
+                'later_refused': status.get('later_refused', 0), 'held_peak': status.get('held_peak', 0),
+                'spawn_failed': self.counts['spawn_failed'],
+                'children': {link.name: link.describe() for link in self.fork.children if link is not self}}
 
     def health(self):
         answer = {'reader_handoff': 1, 'reader': self.describe()}
@@ -441,121 +660,28 @@ class ReaderLink:
             answer['since_wait'] = 1
         return answer
 
-    # the Reader's life ---------------------------------------------------------------------------------------------
-    def _spawn(self):
-        if self.mode != 'on' or not self.parent_alive or self.loop is None:
-            return
-        core_sock, reader_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self.spawn_token += 1
-        config = {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
-                  'core_pid': os.getpid()}
-        request = json.dumps({'op': 'spawn', 'token': self.spawn_token, 'config': config}).encode()
-        try:
-            socket.send_fds(self.fork.control, [request], [reader_sock.fileno()], socket.MSG_DONTWAIT)
-        except OSError:
-            core_sock.close()
-            self.counts['spawn_failed'] += 1
-            self.state = 'restarting'
-            self._schedule_restart()
-            return
-        finally:
-            reader_sock.close()  # only the Reader keeps its end: its exit is our end-of-file, ours is its
-        core_sock.setblocking(False)
-        self.sock, self.state, self.reader_pid = core_sock, 'starting', None
-        self.handed = self.taken = 0
-        self.status = {}
-        self.loop.add_reader(core_sock.fileno(), self._from_reader)
 
-    def _from_parent(self):
-        while True:
-            try:
-                data = self.fork.control.recv(65536)
-            except (BlockingIOError, InterruptedError):
-                return
-            except OSError:
-                data = b''
-            if not data:
-                self.parent_alive = False
-                try:
-                    self.loop.remove_reader(self.fork.control.fileno())
-                except (ValueError, OSError):
-                    pass
-                if self.state in ('restarting', 'starting') and self.sock is None:
-                    self.state = 'unavailable'
-                return
-            try:
-                message = json.loads(data)
-            except ValueError:
-                continue
-            if message.get('token') != self.spawn_token:
-                continue
-            if message.get('op') == 'spawned':
-                self.reader_pid = self.reader_pid or message.get('pid')
-            elif message.get('op') == 'spawn_failed':
-                self.counts['spawn_failed'] += 1
-                self._reader_gone()
-
-    def _from_reader(self):
-        sock = self.sock
-        while sock is not None and sock is self.sock:
-            try:
-                data = sock.recv(65536)
-            except (BlockingIOError, InterruptedError):
-                return
-            except OSError:
-                data = b''
-            if not data:
-                self._reader_gone()
-                return
-            try:
-                message = json.loads(data)
-            except ValueError:
-                continue
-            if not isinstance(message, dict):
-                continue
-            self.status = message
-            self.taken = max(self.taken, int(message.get('taken') or 0))
-            if message.get('op') == 'ready' and self.state == 'starting':
-                self.state, self.reader_pid = 'serving', message.get('pid')
-                self.serving_since = time.monotonic()
-                self.ready.set()
-
-    def _reader_gone(self):
-        if self.serving_since is not None and time.monotonic() - self.serving_since >= BACKOFF_RESET:
-            self.backoff = BACKOFF_FIRST
-        self._close_reader('restarting')
-        if self.mode == 'on' and self.parent_alive:
-            self._schedule_restart()
-        else:
-            self.state = 'off' if self.mode == 'off' else 'unavailable'
-
-    def _close_reader(self, state):
-        sock, self.sock = self.sock, None
-        self.serving_since = None
-        if sock is not None:
-            try:
-                self.loop.remove_reader(sock.fileno())
-            except (ValueError, OSError):
-                pass
-            sock.close()  # the Reader's end-of-file: it finishes what it holds and exits
-        self.state = state
-
-    def _schedule_restart(self):
-        if self.restart_handle is not None:
-            return
-        delay, self.backoff = self.backoff, min(self.backoff * 2, BACKOFF_MAX)
-        self.restart_handle = self.loop.call_later(delay, self._restart)
-
-    def _restart(self):
-        self.restart_handle = None
-        if self.mode == 'on' and self.sock is None:
-            self.restarts += 1
-            self._spawn()
-
-    def _cancel_restart(self):
-        if self.restart_handle is not None:
-            self.restart_handle.cancel()
-            self.restart_handle = None
+# @beacon[
+#   id=opc@reader.child,
+#   slice_labels=opc-claude-restart,
+#   kind=ast,
+#   comment=Item 69, 1: a second kind of child of the fork parent for another line (R1's projector.main), with the Reader's life: the entry must already be in memory (every host module is preloaded before the fork); answers its ChildLink, registered in serve_parts, or None on a core with no fork parent.,
+# ]
+def child(host, name, entry, *, comm, config=None, on_message=None, wanted=None):
+    """Keep one more child of the fork parent alive for this core (item 69, 1). ``entry`` is ``'module:function'`` of
+    a module the fork parent already holds (every host module is imported before the fork), called in the child as
+    ``function(sock, config)`` with ``config()``'s dict; ``comm`` is its process name (at most 15 bytes); ``on_message``
+    gets each JSON datagram it sends; ``wanted()`` (default always) decides whether it runs. Its ``describe()`` (state,
+    pid, restarts) is the caller's to publish in ``health``, and ``health.reader.children`` lists it too. Answers the
+    ChildLink (call it from an attach, before ``serve`` starts), or None when this core has no fork parent."""
+    link = getattr(host, 'reader', None)
+    if not isinstance(link, ReaderLink):
+        return None
+    if len(comm.encode()) > 15 or ':' not in entry:
+        raise ValueError("a child needs entry 'module:function' and a comm of at most 15 bytes")
+    sibling = ChildLink(host, link.fork, name, entry, comm, config=config, on_message=on_message, wanted=wanted)
+    host.serve_parts.append(sibling)
+    return sibling
 
 
 def catalog_waits():
@@ -601,9 +727,9 @@ def _reader_main(fd, config):
     loop.run_until_complete(_Reader(socket.socket(fileno=fd), config).main())
 
 
-def _connect(root):
-    """One read-only, autocommit, query-only connection: a write attempted through it fails loudly."""
-    path = quote(str(Path(root) / 'host.sqlite3'))
+def _connect(root, path=None):
+    """One read-only, autocommit, query-only connection (the store's, or ``path``'s): a write through it fails loudly."""
+    path = quote(str(path or Path(root) / 'host.sqlite3'))
     db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, autocommit=True, timeout=READ_BUSY_TIMEOUT,
                          check_same_thread=False)
     db.row_factory = sqlite3.Row
@@ -661,21 +787,18 @@ def complete(work):
     raise RuntimeError('this verb needs the live core')
 
 
-class _Reads:
-    """One worker's reads: its connection with the per-statement cut, the store stand-in and the core's methods."""
+class StatementBudget:
+    """§6's cut on one read connection (item 69, 4: R1 applies it to the connection ``projector.open_read`` returns):
+    200 ms of one statement's own SQLite work, ``STATEMENT_STEPS`` counted from each statement's start, never a clock
+    (under a storm the workers trade the interpreter lock on every row: a 4 ms replay measured 408 ms of CPU and 3.5 s
+    of wall time here, while the scan the cut is for costs the same steps either way). ``arm()`` before a read;
+    ``check(error)`` raises StatementCut for a statement it interrupted."""
 
-    def __init__(self, root, config):
-        self.db = _connect(root)
+    def __init__(self, db):
         self.steps, self.cut = 0, False
-        self.db.set_trace_callback(self._statement)
-        self.db.set_progress_handler(self._progress, PROGRESS_STEPS)
-        self.store = read_store(root, self.db)
-        self.host = read_host(self.store, config)
-        self.config = config
+        db.set_trace_callback(self._statement)
+        db.set_progress_handler(self._progress, PROGRESS_STEPS)
 
-    # The cut counts the statement's own SQLite work (STATEMENT_STEPS, 200 ms of it), never a clock: under a storm,
-    # sixteen workers hand the interpreter lock back and forth on every row, which inflated a 4 ms replay to 408 ms of
-    # CPU and 3.5 s of wall time on this machine, while the scan the cut is for costs the same steps either way.
     def _statement(self, _sql):
         self.steps = 0  # each statement's own count: the cut is never per conversation
 
@@ -686,17 +809,34 @@ class _Reads:
             return 1
         return 0
 
+    def arm(self):
+        self.cut = False
+
+    def check(self, error):
+        if self.cut and isinstance(error, sqlite3.OperationalError):
+            raise StatementCut('a read statement ran past its 200 ms cut; ask a narrower question') from error
+
+
+class _Reads:
+    """One worker's reads: its connection with the per-statement cut, the store stand-in and the core's methods."""
+
+    def __init__(self, root, config):
+        self.db = _connect(root)
+        self.budget = StatementBudget(self.db)
+        self.store = read_store(root, self.db)
+        self.host = read_host(self.store, config)
+        self.config = config
+
     def snapshot(self, read):
         """Run ``read()`` in one short explicit read transaction (one snapshot), ended before anything is sent."""
         self.store.session_cache = None  # never a cache across verbs: each answer reads its own snapshot
         self.store._rows_counters = None
-        self.cut = False
+        self.budget.arm()
         self.db.execute('BEGIN')
         try:
             return read()
         except sqlite3.OperationalError as error:
-            if self.cut:
-                raise StatementCut('a read statement ran past its 200 ms cut; ask a narrower question') from error
+            self.budget.check(error)
             raise
         finally:
             if self.db.in_transaction:
@@ -852,6 +992,7 @@ class _Reader:
         self.closing = False
         self.loop = self.done = self.watch_db = None
         self.data_version = None
+        self.extra_paths, self.extra = list(config.get('watch') or []), {}  # item 69, 3: path -> (inode, db, version)
         self.watching = self.waking = False
         self.last_wake = 0.0
         self.last_status = 0.0
@@ -1060,10 +1201,40 @@ class _Reader:
             version = None
         changed = version is None or version != self.data_version
         self.data_version = version
+        changed = self._extra_moved() or changed
         if changed and not self.waking and time.monotonic() - self.last_wake >= REASK_EVERY:
             self.waking, self.last_wake = True, time.monotonic()
             self._put(self.query_jobs, _Wake([(key, conn.hold) for key, conn in self.held.items()]))
         self.loop.call_later(WATCH_EVERY, self._watch)
+
+    def _extra_moved(self):
+        """Whether an extra database the core named (R1's rows file) committed, appeared or was replaced since the
+        last look: its own ``data_version``, read on its own read-only connection."""
+        moved = False
+        for path in self.extra_paths:
+            try:
+                inode = os.stat(path).st_ino
+            except OSError:
+                inode = None
+            known = self.extra.get(path)
+            if known is None or known[0] != inode:
+                if known is not None and known[1] is not None:
+                    known[1].close()
+                try:
+                    db = _connect(self.root, path) if inode is not None else None
+                except sqlite3.Error:
+                    db = None
+                known = self.extra[path] = (inode, db, None)
+                moved = True
+            if known[1] is not None:
+                try:
+                    version = known[1].execute('PRAGMA data_version').fetchone()[0]
+                except sqlite3.Error:
+                    version = None
+                if version != known[2]:
+                    self.extra[path] = (known[0], known[1], version)
+                    moved = True
+        return moved
 
     def _woke(self, keys):
         self.waking = False

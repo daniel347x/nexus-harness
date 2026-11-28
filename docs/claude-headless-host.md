@@ -1556,6 +1556,11 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 - **In `health`:** `reader_handoff: 1`; `reader` (`mode`, `state`, `pid`, `fork_parent_pid`, `restarts`, `queued`,
   `held`, `running`, `sending`, `in_flight`, `handed_off`, `refused`, `answered`, `busy`, `dropped`, `later_refused`);
   `since_wait`. A request the front door takes never reaches the metrics timer: these are its counts.
+- **Seams for line R1** (its contract's R1.10): `reader.child(host, name, 'module:function', comm=…)` keeps a second
+  kind of child of the fork parent alive with the Reader's life (its `describe()` is `{state, pid, restarts}`, also
+  under `health.reader.children`); `catalog.set_rows_ready(fn)` makes a held `rows_changed` ask `fn(db, params,
+  since)`; `host.reader.watch_file(path)` adds a database whose `data_version` wakes held callers;
+  `reader.StatementBudget(db)` puts the same per-statement cut on any read connection.
 - **The client.** `client.ReaderUnavailable` (a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
   call (`connect_wait`) asks again under the connect-wait rules, an observer makes one attempt. The question helpers ask
   the question first and answer the old way only on an older host's exact `unknown method` refusal.
