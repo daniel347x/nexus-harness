@@ -347,7 +347,10 @@ CASES = [
     Case('v1 list live, first page', lambda t: t.dispatch('list', live=True, paged=True, summary=True), page_rows),
     Case('v1 list Managers, first page', lambda t: t.dispatch('list', role='Manager', all=True, paged=True,
                                                                summary=True), page_rows),
-    Case('v1 list 14-day window, first page', lambda t: t.dispatch('list', paged=True, summary=True), page_rows),
+    # The default 14-day window's first page is not a fixed-size answer here: this store spreads history over a year,
+    # so the window selects n·14/365 records (about 400, 4,000 and 19,400 at the three sizes) and its first page
+    # gathers and sorts that selection once, linearly (about 16 steps a selected id on the Catalog). That is §8's
+    # a·W·log W shape, judged in WALKS on the window store and in line A's STORE_WALKS on this one.
     # Each program it answers carries every member counted, and that count grows with history: it costs what it
     # returns (line A's activity_rows and bound), never a fixed-size answer.
     Case('v1 program_activity, last hour', lambda t: t.dispatch('program_activity', since=int((t.fx.now - 3600) * 1000)),
