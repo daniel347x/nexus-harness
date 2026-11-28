@@ -367,14 +367,40 @@ def test_no_answer_is_written_while_the_syncer_is_held(tmp_path, mode):
             await asyncio.sleep(2.0)
             assert answers(session) == before and len(asked(session)) > asked_before  # requests came, none answered
             assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
-            # Clarification 105: those requests were read and decided past what is known durable (no sync on the
-            # read path); none is answered until a barrier's round has synced their bytes.
+            host.syncer.hold.clear()
+            await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+            await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+    asyncio.run(scenario())
+
+
+def test_a_request_read_past_what_is_durable_is_answered_only_after_its_bytes_are_synced(tmp_path, mode, monkeypatch):
+    """Clarification 105: while channel syncs are withheld the tail keeps reading, so requests are read and decided
+    past what is known durable, and none is answered until a barrier's round has synced their bytes."""
+    mode('group')
+    gate, real = threading.Event(), syncer.Syncer._sync_paths
+    gate.set()
+
+    def gated(self, paths):
+        return real(self, paths) if gate.is_set() else 0  # withheld: nothing more is known durable
+    monkeypatch.setattr(syncer.Syncer, '_sync_paths', gated)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
             key = str((Path(session.record['run_dir']) / 'stdout.bin').relative_to(host.store.root))
+            mid, _ = await send(session, 'stream 400 120', done=False)
+            await until(lambda: len(answers(session)) >= 2)
+            gate.clear()
+            await asyncio.sleep(.3)  # answers whose bytes were synced before land now
+            before, asked_before = dict(answers(session)), len(asked(session))
+            await asyncio.sleep(1.5)
             newest = host.store.db.execute(
                 "SELECT MAX(offset+length) FROM events WHERE sid=? AND kind='native_frame' AND stream='stdout' "
                 "AND detail LIKE '%control_request%'", (session.sid,)).fetchone()[0]
+            assert len(asked(session)) > asked_before and answers(session) == before  # read and decided, none answered
             assert host.syncer.durable_files.get(key, 0) < newest
-            host.syncer.hold.clear()
+            assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
+            gate.set()
             await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
             await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
             assert host.syncer.durable_files[key] >= newest
