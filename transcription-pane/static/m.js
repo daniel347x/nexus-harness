@@ -91,9 +91,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       keep:mid(row) === state.selected})),Date.now()/1000).map(item=>item.row);
   }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
-  // A slow or failed conversation read never blanks the messages on screen: this quiet line says so and clears
-  // itself with the next good read (SLOW_READ_MS: a read still unanswered after this long says it too).
-  const CATCHING_UP = 'Catching up … the messages on screen stay; newer ones follow by themselves.', SLOW_READ_MS = 4000;
+  // A slow or failed conversation read never blanks the messages on screen, and it stays silent: this quiet line
+  // shows only once the conversation has not caught up after CATCHING_UP_SHOW_MS (its coming and going every few
+  // seconds moved the chat), and clears itself with the next good read (SLOW_READ_MS: a read still unanswered after
+  // this long counts as catching up too).
+  const CATCHING_UP = 'Catching up … the messages on screen stay; newer ones follow by themselves.', SLOW_READ_MS = 4000, CATCHING_UP_SHOW_MS = 30000;
   // The facade's per-read damage witness (a top-level Boolean on the events page): this conversation's stored rows
   // could not be read, so the page shows what the raw log still yields. It is a quiet line of its own beside
   // "Catching up", never a warning, and never a reason to blank rows, disable a button or change Send/Refine.
@@ -504,6 +506,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const WINDOW={top:null,hi:null,keep:null,paging:false};
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
+  // Catching up, one episode per conversation: silent until it has lasted CATCHING_UP_SHOW_MS, then the quiet line;
+  // a good page of the shown conversation ends it (caughtUp). A resync's episode (chat null) passes to the chat
+  // that replaces the kept one; another conversation starts its own.
+  let catchingUpEpisode=null;
+  function catchingUp(chat, since=Date.now()) {
+    if (catchingUpEpisode && chat && catchingUpEpisode.chat && catchingUpEpisode.chat !== chat) caughtUp();
+    if (!catchingUpEpisode) catchingUpEpisode={chat,since,timer:null};
+    else if (chat && !catchingUpEpisode.chat) catchingUpEpisode.chat=chat;
+    const episode=catchingUpEpisode, wait=episode.since+CATCHING_UP_SHOW_MS-Date.now();
+    if (wait <= 0) { notice(CATCHING_UP,false,'read-status'); return; }
+    if (!episode.timer) episode.timer=setTimeout(()=>{ episode.timer=null;
+      if (catchingUpEpisode === episode && (!episode.chat || shown() === episode.chat) && $('messages')?.childElementCount) notice(CATCHING_UP,false,'read-status'); },wait);
+  }
+  function caughtUp() { if (catchingUpEpisode?.timer) clearTimeout(catchingUpEpisode.timer); catchingUpEpisode=null; }
   // The damaged-rows note gets its own quiet span beside the read status (.m-lines-text hides an empty one), made
   // on first use: no markup or CSS of its own, and it can never overwrite what "Catching up" says.
   let damagedNode=null;
@@ -1022,7 +1038,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // The messages on screen stay until the same conversation's fresh first page has arrived: a slow or failed
     // read (or the server's replay retry answering stale-epoch) never blanks them.
     const kept=!state.viewing && $('messages')?.childElementCount > 0;
-    if (!state.viewing) notice(kept ? CATCHING_UP : 'Reconnecting to the same conversation: '+reason,false,'read-status');
+    if (!state.viewing) { if (kept) catchingUp(null); else notice('Reconnecting to the same conversation: '+reason,false,'read-status'); }
     stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept});
     state.keptChat=kept ? state.chat : null; state.chat=null; state.keepRows=kept;
     try {
@@ -2750,7 +2766,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end; that anchor is taken at the top of what is on screen and past an open thinking block there, so the round fold Dan's own message brings never moves the reply he reads. Slow/failed reads keep messages with a quiet catching-up line; a resync (or the same Manager's new generation) swaps only after a fresh page and, read above the newest, keeps the reading place: the row read, by its uuid (heldPlace; read in above that page first when it stops short, rowsToPlace), back where it was once Dan's scroll is still, not Following. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end; that anchor is taken at the top of what is on screen and past an open thinking block there, so the round fold Dan's own message brings never moves the reply he reads. Slow/failed reads keep the messages and stay silent, the quiet catching-up line showing only once the conversation has not caught up for 30 s; a resync (or the same Manager's new generation) swaps only after a fresh page and, read above the newest, keeps the reading place: the row read, by its uuid (heldPlace; read in above that page first when it stops short, rowsToPlace), back where it was once Dan's scroll is still, not Following. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -2758,7 +2774,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // An archived conversation never changes: once its newest page is read, only Dan's own paging reads it again.
     if (chat.reader.backend === 'history' && chat.loaded && !chat.next && !(chat.seek && chat.lo > 0)) return;
     chat.busy=true;
-    const slow=setTimeout(()=>{ if (shown() === chat && chat.busy && $('messages')?.childElementCount) notice(CATCHING_UP,false,'read-status'); },SLOW_READ_MS);
+    const readStart=Date.now();
+    const slow=setTimeout(()=>{ if (shown() === chat && chat.busy && $('messages')?.childElementCount) catchingUp(chat,readStart); },SLOW_READ_MS);
     try {
       const params={};
       if (chat.start) params.fromSeq=chat.from ?? 0;  // ⤒ First, or a turn View jumps back to (phoneShowTurn)
@@ -2828,6 +2845,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const arrived=trackRows(touched,fromTail);
       offerLatest(chat);
       for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);
+      caughtUp();
       notice(chat.start && chat.rows.size ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
@@ -2838,10 +2856,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (shown() !== chat) return;
       chat.readError=e.message;refreshToolRunning();
       if (e.outcome === 'changedBinding') await resyncChat(chat,e.message);
-      // Slow or unanswered (a 5xx, a timed-out request, the network): the messages on screen stay, quietly. A refusal
-      // or a page that failed its checks (another execution, missing rows) says why, as before.
+      // Slow or unanswered (a 5xx, a timed-out request, the network): the messages on screen stay, silently until
+      // the conversation has not caught up for CATCHING_UP_SHOW_MS. A refusal or a page that failed its checks
+      // (another execution, missing rows) says why, as before.
       else if ($('messages')?.childElementCount && ((Number.isInteger(e.status) && e.status >= 500) || ['AbortError','TypeError'].includes(e.name)))
-        notice(CATCHING_UP,false,'read-status');
+        catchingUp(chat,readStart);
       else notice('Conversation unavailable: '+e.message+' · retrying',true,'read-status');
     } finally { clearTimeout(slow); chat.busy=false; }
   }

@@ -52,8 +52,11 @@
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
   // A resync warns only after this long of real failures (or when the conversation is not listed).
   const RESYNC_WARN_MS = 30000;
-  // A history read still unanswered after this long says "Catching up" quietly; the rows on screen stay.
+  // A history read still unanswered after this long counts as catching up; the rows on screen stay.
   const SLOW_READ_MS = 4000;
+  // Catching up is silent: its line coming and going under the rows moved the whole conversation every few
+  // seconds. Only a conversation that has not caught up after this long shows it, the failure worth seeing.
+  const CATCHING_UP_SHOW_MS = 30000;
   // Quiet host information only, refreshed by the existing full inventory read, never a work gate.
   const HOST_LAG_BUSY_MS = 1000;
   // The facade's per-read damage witness (a top-level Boolean on the events page): the host's stored rows for this
@@ -5294,18 +5297,30 @@
       try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
       await browse(session,null,null,{readOnly});
     }
+    // How much longer catching up stays silent (≤ 0: its line shows); since is when the first slow read began.
+    function catchingUpWait() {
+      const episode=state.catchingUp;if(!episode)return 0;
+      if(!Number.isFinite(episode.since))episode.since=Date.now();
+      return episode.since+CATCHING_UP_SHOW_MS-Date.now();
+    }
+    // A read can hang with nothing else repainting the edge, so the edge looks again when the silence ends.
+    let catchingUpTimer=null;
+    function showCatchingUpLater(wait) {
+      clearTimeout(catchingUpTimer);
+      catchingUpTimer=setTimeout(()=>{catchingUpTimer=null;if(state.catchingUp){edge();ribbon();}},wait+50);
+    }
     // @beacon[
     //   id=opc-pane@loadState,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole loading-word predicate for the edge and Follow toggle: stale then resync then first-page/indexing wait then catching up (a slow or failed read: the rows on screen stay) then older read then real newer rows or behind then native index limit; metadata-only paging stays quiet.,
+    //   comment=The sole loading-word predicate for the edge and Follow toggle: stale then resync then first-page/indexing wait then catching up (a slow or failed read not caught up after CATCHING_UP_SHOW_MS; before that it claims nothing, so the edge stays as it was and the rows never jump) then older read then real newer rows or behind then native index limit; metadata-only paging stays quiet.,
     // ]
     function loadState() {
       if(!state.session)return null;
       if(state.blocked || state.resyncWarn)return 'stale';
       if(state.resync)return 'reconnecting';
       if(!state.epoch || state.indexingContinuation)return 'still-loading';
-      if(state.catchingUp)return 'catching-up';
+      if(state.catchingUp && catchingUpWait()<=0)return 'catching-up';
       if(state.loadingMode==='older')return 'older';
       if(state.next && state.rowsAhead!==false)return state.follow?'newer':'behind';
       if(state.indexLimit)return 'limit';
@@ -5315,10 +5330,11 @@
     //   id=opc-pane@historyEdge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, a quiet catching-up note after a slow or failed read (rows stay, clears by itself), older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden. Beside it, a damaged-rows read adds its own quiet line (stored rows unreadable: showing what the raw log allows) without replacing that line or the rows, and with no warning kind or action.,
+    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, a quiet catching-up note only once a slow or failed read has not caught up for 30 s (shorter ones change nothing on screen; rows stay, clears by itself), older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden. Beside it, a damaged-rows read adds its own quiet line (stored rows unreadable: showing what the raw log allows) without replacing that line or the rows, and with no warning kind or action.,
     // ]
     function edge() {
       const node=$('history-edge');if(!node)return;
+      if(state.catchingUp){const wait=catchingUpWait();if(wait>0)showCatchingUpLater(wait);}
       const last=model.lookupRow(snapshot().order.at(-1)),since=last?.time?fullTime(last.time):'';
       const damaged=state.rowsUnreadable?DAMAGED_ROWS:'';
       let kind='',line='',actions=[];
