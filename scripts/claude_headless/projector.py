@@ -627,7 +627,7 @@ class _Projector:
         self.seeding = {}        # sid -> [table index, last key] of a legacy copy in progress
         self.deleting = {}       # sid -> [forget tokens]: sets to delete (forget, or the start sweep)
         self.forgotten = set()
-        self.sweep = ''          # start sweep cursor over rows-file sets; None when done
+        self.sweep = None        # the start sweep: the rows-file sets found at open, still to check
         self.states = {}         # sid -> status of every rows-file set
         self.lags = deque()
         self.passes = self.left_complete = 0
@@ -672,7 +672,7 @@ class _Projector:
         for sid, status in self.states.items():
             if status in ('queued', 'running'):
                 self.queued[sid] = None
-        self.sweep = ''
+        self.sweep = sorted(self.states)
 
     def _store_identity(self):
         db = sqlite3.connect(f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro', uri=True, timeout=1.0)
@@ -921,19 +921,19 @@ class _Projector:
                     return
 
     def sweep_sets(self, deadline, now):
-        """At each start: delete every rows-file set whose session record is a tombstone or absent (a forget made
-        while inline)."""
-        while self.sweep is not None and now() < deadline:
-            found = [row[0] for row in self.db.execute('SELECT sid FROM main.row_sets WHERE sid>? ORDER BY sid LIMIT ?',
-                                                       (self.sweep, SWEEP_ROWS))]
-            if not found:
-                self.sweep = None
-                return
-            for sid in found:
-                self.sweep = sid
-                absent = self.db.execute('SELECT 1 FROM store.sessions WHERE sid=?', (sid,)).fetchone() is None
-                if absent or self.tombstone(sid):
+        """At each start, over the sets the rows file held at open: delete a set whose session record is a tombstone
+        (a forget made while inline), or is absent with no event of that conversation left. A conversation that still
+        has events is projected as inline projects it, record or not."""
+        while self.sweep and now() < deadline:
+            for sid in self.sweep[:SWEEP_ROWS]:
+                if self.tombstone(sid):
                     self.deleting.setdefault(sid, [])
+                elif (self.db.execute('SELECT 1 FROM store.sessions WHERE sid=?', (sid,)).fetchone() is None and
+                      self.db.execute('SELECT 1 FROM store.events WHERE sid=? LIMIT 1', (sid,)).fetchone() is None):
+                    self.deleting.setdefault(sid, [])
+            del self.sweep[:SWEEP_ROWS]
+        if self.sweep == []:
+            self.sweep = None
 
     # numbers ------------------------------------------------------------------------------------------------------
     def numbers(self):
