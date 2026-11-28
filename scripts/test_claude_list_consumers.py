@@ -47,7 +47,7 @@ class PagedHost:
         return self.call(method, **params)
 
 
-@pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'live-checker', 'view', 'launch',
+@pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'view', 'launch',
                                       'preflight', 'seal', 'unbog-snapshot', 'unbog-interrupt', 'unbog-stop-idle'])
 def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
     rows = [record(n) for n in range(1, 6)]
@@ -61,9 +61,6 @@ def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
         assert oc_claude.sessions_on_socket('[ap:SOCKET]', host=host)[0]['id'] == target['execution_id']
     elif consumer == 'prefix':
         assert oc_backend.resolve_claude_id('cc-00000005', host) == target['execution_id']
-    elif consumer == 'live-checker':
-        checker = oc_common.claude_live_checker()
-        assert checker(target['execution_id']) and not checker(record(99)['execution_id'])
     elif consumer == 'view':
         result = oc_claude_view.inventory(host)
         assert result['ok'] and target['execution_id'] in {r['id'] for r in result['sessions']}
@@ -144,3 +141,20 @@ def test_a_supplied_host_takes_the_callers_explicit_policy():
     host = H()
     assert oc_launch.claude_records(host, required=False)[1]
     assert host.calls == [('list', False)]
+
+
+def test_the_live_checker_asks_for_one_id_never_the_whole_inventory(monkeypatch):
+    rows = [record(n) for n in range(1, 6)]
+    calls = []
+
+    class ExactHost(PagedHost):
+        def call(self, method, **params):
+            calls.append((method, params))
+            assert method == 'list' and 'all' not in params and params.get('summary') is True
+            return list_view(self.rows, {**params, 'limit': 2})
+
+    monkeypatch.setattr(oc_claude, 'connect', lambda **kwargs: ExactHost(rows))
+    checker = oc_common.claude_live_checker()
+    assert checker(rows[-1]['execution_id']) and not checker(record(99)['execution_id'])
+    assert checker(rows[-1]['execution_id'])  # cached: no second read for the same id
+    assert [params['execution_ids'] for _, params in calls] == [[rows[-1]['execution_id']], [record(99)['execution_id']]]
