@@ -5923,11 +5923,20 @@
       row.thinking.some(block=>contains(block.node,doc.activeElement)&&!listField(event.thinking,'thinking').some(b=>b?.blockIndex===block.blockIndex));}
     function text(node,value) {if(node.textContent!==value)node.textContent=value;}
     function mark() {
-      for(const row of state.rows.values())for(const call of row.calls){
+      // One page's mark work: only the calls of the rows the page names (classify's roleChanges rows, plus its rebound rows, whose OpenCode call keys presentRun rebinds to the page's epoch), unless the page was a full pass or the marked keys changed.
+      const changes=state.markChanges;state.markChanges=null;
+      const keys=[state.accepted?.key ?? null,state.pending?.key ?? null,state.failed ?? null];
+      const all=!changes || changes.full || !state.markKeys || keys.some((key,i)=>key!==state.markKeys[i]);
+      state.markKeys=keys;
+      const paint=call=>{
         const key=call.key,node=call.node;
         node.classList.toggle('accepted',state.accepted?.key===key);node.classList.toggle('pending',state.pending?.key===key);node.classList.toggle('failed',state.failed===key);
         node.setAttribute('aria-pressed',String(state.accepted?.key===key));
-      }
+      };
+      if(all){for(const row of state.rows.values())for(const call of row.calls)paint(call);return;}
+      const visit=new Set(changes.rows);
+      for(const key of changes.rebound){const row=state.rows.get(key);if(row)visit.add(row);}
+      for(const row of visit)for(const call of row.calls || [])paint(call);
     }
     // Refresh only an OpenCode button's witness, never its mounted body or disclosure.
     function bindOpenCodeCall(call,epoch) {
@@ -6288,6 +6297,7 @@
       const patch=state.rolePatch;state.rolePatch=null;
       const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
       const {order}=snapshot(),changes=roleChanges(patch,order);
+      state.markChanges={full:changes.full,rows:changes.rows,rebound:patch?.rebound || []};
       for(const [lo,hi] of roleRegions(changes,order))paintRoles(order,lo,hi,child,who);
       state.roleChild=child;state.roleWho=who;
       markRunning(child,Date.now(),changes.rows);
