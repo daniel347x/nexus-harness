@@ -1244,7 +1244,7 @@ window.opcHelpContent = {
         ],
         cards: [
           {cat: 'steer', title: '📨 A steer: you tell an agent', lines: [
-            'Into a program\'s Conductor, one of its workers, or a fork still at work. Labelled with its true sender: `Dan rules: …` only when it is your ruling, relayed.',
+            'Into a program\'s Conductor, one of its workers, or a fork still at work. Labelled with its true sender: `Dan rules: …` only when it is your ruling, relayed. When the Manager adds its own reading, that follows your words in a block labelled `Manager-Session-NNN adds (its reading, not Dan\'s):`, and the conversation view shows the block inside the steer\'s body.',
           ]},
           {cat: 'steer', title: '🙋 An agent asks the Manager', lines: [
             'A Conductor, a worker or a fork that needs the Manager, or you, sends its question up as a message, and carries on with what does not depend on the answer.',
@@ -1258,7 +1258,7 @@ window.opcHelpContent = {
             back: 'A [[delivery confirmation]], nothing more. If the agent needs to reply, it sends a steer of its own.',
             brief: [
               {title: 'What it is', lines: [
-                'The one-way call: you tell a live agent something. A correction, a ruling, a piece of news. The message opens with a [[label]] naming its true sender; `Dan rules: …` appears only when a Manager (or its fork) relays your ruling.',
+                'The one-way call: you tell a live agent something. A correction, a ruling, a piece of news. The message opens with a [[label]] naming its true sender; `Dan rules: …` appears only when a Manager (or its fork) relays your ruling. It carries your words, quoted, and at most one plain sentence of what they decide. Anything the Manager adds is its own part, in a labelled block below your words.',
               ]},
               {title: 'Why nothing comes back', lines: [
                 'A steer does not wait. The agent reads it at its next step and carries on with its work; whatever it then writes belongs to its job, not to you. To get an answer, the question has to be an ask (`oc.sh ask`). If the agent has something to say, it steers back: to the Manager, or to the Conductor that steered it.',
@@ -1273,7 +1273,7 @@ window.opcHelpContent = {
               'oc.sh steer "[ap:RESULT]" --sid ‹id› --socket "[ap:RESULT]" --rules --record --file steer.md',
             ],
             fields: [
-              ['The prompt goes in', 'The message: `--file F`, or `--file -` for stdin. No socket. One of two flags says what it is: `--rules` for a ruling, `--asks` for anything else (a question, a piece of news).'],
+              ['The prompt goes in', 'The message: `--file F`, or `--file -` for stdin. No socket. One of two flags says what it is: `--rules` for a ruling, `--asks` for anything else (a question, a piece of news). Beside a ruling of yours, `--adds-file F` carries the Manager\'s own reading of it, sent below your words under its own label; it goes with `--rules` alone, never with `--under` or `--asks`. A ruling of yours that quotes nothing is sent as written, with a warning.'],
               ['The long answer lives', 'Nowhere: a steer collects no answer. `--record` keeps a copy of the message as a `📨 Steer · …` Anchor Point: in the program\'s [[📁 Working notes]], or under a worker\'s socket.'],
               ['What comes back', 'The delivery confirmation: one status line. ✅ `delivered`: the message is in the agent\'s conversation. ✅ `pending`, or ⏳ `queued`: it is held for the agent\'s next step. ✅ `acknowledged`: a Claude agent echoed it and is reading it now. Every one of them means the steer worked; none is an answer.'],
               ['The doorbell', 'Nothing. A reply, if there is one, arrives later as a steer into the sender\'s own conversation.'],
@@ -3639,9 +3639,13 @@ window.opcHelpContent = {
           },
           {
             id: 'ib-a-dan', cat: 'ib-answer', name: 'Your ruling, relayed', cmd: 'B0007.N → [ap:PROG] (Dan rules): your words',
-            in: 'A ruling of yours the primary passes on.',
+            in: 'A ruling of yours the primary passes on: your words, quoted, and at most one plain sentence of what they decide.',
             lives: 'Sent as `Dan rules: … (relayed by Manager-Session-NNN via Inbox-NNN)`.',
             back: '**You** rule; the primary writes the line; **code** sends it.',
+            fields: [
+              ['Its own reading', 'Anything the primary adds goes on a second line for the same item and program, in the same reply: `B0007.N → [ap:PROG] (adds): its words`. It is sent in the same message as your ruling, below your words, labelled `Manager-Session-NNN adds (its reading, not Dan\'s):`.'],
+              ['An `(adds)` line alone', 'With no `(Dan rules)` line for that item and program, it goes out as the primary\'s own words: `Manager-Session-NNN writes: …`.'],
+            ],
           },
           {
             id: 'ib-a-noted', cat: 'ib-answer', name: 'Noted', small: true, cmd: 'B0007.N (noted)',
@@ -3687,6 +3691,7 @@ window.opcHelpContent = {
               ['`B0007.1 → [ap:PROG]: Yes, start it.`', '`Manager-Session-306 writes: Yes, start it. (from Manager-Session-306 via Inbox-001, not Dan; reply with oc.sh steer --manager)`'],
               ['`B0007.2 → [ap:PROG] (rules, under [ap:X]): Pause unit 4.`', '`Manager-Session-306 rules, under [ap:X]: Pause unit 4. (from Manager-Session-306 via Inbox-001, not Dan; reply with oc.sh steer --manager)`'],
               ['`B0007.3 → [ap:PROG] (Dan rules): Ship it tonight.`', '`Dan rules: Ship it tonight. (relayed by Manager-Session-306 via Inbox-001)`'],
+              ['`B0007.3 → [ap:PROG] (Dan rules): Ship it tonight.` with a second line, `B0007.3 → [ap:PROG] (adds): I read tonight as before the 22:00 UTC backup.`', 'One message, your words first: `Dan rules: Ship it tonight.`, then `Manager-Session-306 adds (its reading, not Dan\'s): I read tonight as before the 22:00 UTC backup.`, then `(relayed by Manager-Session-306 via Inbox-001)`'],
               ['`B0007.4 (noted)`', 'Nothing: the item is settled.'],
               ['`B0007 (hold)`', 'Nothing yet: every item without a line rides the next batch.'],
             ],
@@ -4492,7 +4497,7 @@ window.opcHelpContent = {
         ]},
         {section: 'cd-reach', kind: '4 · How do you reach it?', sub: 'and how it asks back', cells: [
           'The **job** is its assignment. Your next request is a **follow-up**: a new leg, even when it is done.',
-          '**Briefs:** your words for the start of a session, written down by the Manager.',
+          '**Briefs:** written by the Manager for the start of a session: your words quoted, its own sentences marked as its own.',
           'A **steer** lands in its conversation, labelled with its true sender. Unsure, it **asks the Manager**.',
         ]},
         {section: 'cd-prompts', kind: '5 · Who writes the prompts?', sub: 'the reading pass and its forks', cells: [
@@ -4979,7 +4984,7 @@ window.opcHelpContent = {
         title: 'Reaching it',
         sub: 'Briefs, steers and follow-ups',
         lead: [
-          '**There are three ways to tell a Conductor something, and one way it asks back.** A Brief is your words for the start of a session, written down. A steer drops a message into its conversation while it works. A follow-up is your next request to a quick program. And a Conductor that is unsure **asks the Manager** instead of stopping, and carries on with whatever does not depend on the answer.',
+          '**There are three ways to tell a Conductor something, and one way it asks back.** A Brief is the talk for the start of a session, written down by the Manager: it quotes your words where it speaks for you and marks its own sentences as its own, and a Conductor cites only the quoted words as yours. A steer drops a message into its conversation while it works. A follow-up is your next request to a quick program. And a Conductor that is unsure **asks the Manager** instead of stopping, and carries on with whatever does not depend on the answer.',
           'Every message says who really sent it. A Conductor acts on *Dan rules:* as your ruling. It takes the Manager\'s own words as words: a question, information or an answer, never a new ruling.',
         ],
         cards: [

@@ -383,7 +383,7 @@
         ['ib-a-noted','B0007.N (noted)'],['ib-a-hold','B0007 (hold)']].every(([id,cmd])=>icmd(id)===cmd)&&
       has(ient('ib-a-guard'),/start with this batch's id/,/asks the primary once/,/never guesses/,/rides the next batch/,/never sent again/));
     check('inbox: what each program receives: the primary\'s own head byte for byte, the inbox named only in the tail, (from … via Inbox-NNN, not Dan; reply with oc.sh steer --manager) or (relayed by … via Inbox-NNN); the relay reachable from code only; the inbox\'s own words labelled as its own, its ruling as Inbox-NNN rules, under [ap:9YT8P2]',
-      (()=>{const t=itable('ib-relay'),s=JSON.stringify(t.rows);return t.rows.length===5&&
+      (()=>{const t=itable('ib-relay'),s=JSON.stringify(t.rows);return t.rows.length===6&&
         has(s,/Manager-Session-306 writes: Yes, start it\. \(from Manager-Session-306 via Inbox-001, not Dan; reply with oc\.sh steer --manager\)/,
           /Manager-Session-306 rules, under \[ap:X\]: Pause unit 4\. \(from Manager-Session-306 via Inbox-001, not Dan;/,/Dan rules: Ship it tonight\. \(relayed by Manager-Session-306 via Inbox-001\)/);})()&&
       has(ient('ib-l-label'),/via Inbox-NNN/,/never as a command-line flag/)&&has(ient('ib-l-own'),/Inbox-NNN writes:/,/Inbox-NNN rules, under \[ap:9YT8P2\]/,/Never the primary's words or yours/));
