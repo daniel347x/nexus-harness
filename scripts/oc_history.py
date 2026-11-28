@@ -823,7 +823,7 @@ class Sources:
                         for row in inventory_rows(call, 'ids', ids[offset:offset + INVENTORY_IDS])]
             if keys == {'programs'} and isinstance(selector['programs'], (list, tuple)):
                 found = {}
-                for core in dict.fromkeys(selector['programs']):
+                for core in dict.fromkeys(_core(p) or p for p in selector['programs']):   # CORE or [ap:CORE], as v1
                     for row in inventory_rows(call, 'program', core):
                         found.setdefault(row.get('execution_id'), row)
                 return sorted(found.values(), key=lambda row: str(row.get('execution_id') or ''))

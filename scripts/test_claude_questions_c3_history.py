@@ -302,10 +302,11 @@ def test_selected_reads_ask_session_and_inventory_and_equal_the_old_reads(trim_e
     every = sorted(r['execution_id'] for r in e.sources.records)
     for selector in ({'execution_ids': [ids['idle']]}, {'execution_ids': every}, {'execution_ids': ['cc-' + uid(99)]},
                      {'execution_ids': []}, {'programs': ['UNS001']}, {'programs': ['ABC123', 'UNS001', 'ABC123']},
-                     {'programs': ['NONE01']}):
+                     {'programs': ['[ap:UNS001]']}, {'programs': ['NONE01']}):
         assert new.host_list(**selector) == old.host_list(**selector), selector
     names = [name for name, _args, _kw in asked]
-    assert names.count('ask_session') == 2 and names.count('ask_inventory') == 1 + 1 + 2 + 1
+    assert names.count('ask_session') == 2 and names.count('ask_inventory') == 1 + 1 + 2 + 1 + 1
+    assert ('ask_inventory', ('program', 'UNS001'), {'fields': 'summary', 'cursor': None}) in asked
     assert all(kw.get('fields') == 'summary' for _name, _args, kw in asked)
     assert not any(params.get('all') for method, params in host.calls if method == 'list')
     monkeypatch.setattr(h, 'INVENTORY_IDS', 3)
@@ -406,3 +407,31 @@ def test_boom_quota_check_reads_the_one_row_source_and_answers_as_on_those_recor
     oc_view_summary.quota_check(route=SimpleNamespace(annual={'label': 'x', 'revision': 1}, account=personal,
                                                       binding=None, monthly_identity=None))
     assert fed[1][0] == 'annual' and fed[1][1] is rows
+
+
+def test_quota_sites_on_c1s_quota_rows_answer_as_on_every_record(monkeypatch):
+    """Against C1's own quota_rows (1d6170df) on a host without questions: the frame line and the boom's check equal
+    the same facts computed from every record, and the meter's rows are quota_rows' rows."""
+    rows, now, personal = quota_records()
+
+    class OldHost:
+        health = {}                       # no `questions` announced: quota_rows keeps today's one read
+
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, **params):
+            assert method == 'list' and 'all' not in params
+            self.calls.append(params)
+            return list_view(copy.deepcopy(rows), params, now=now)
+
+    host = OldHost()
+    monkeypatch.setattr(oc_backend, 'connect', lambda **kw: host)
+    monkeypatch.setattr(oc_backend, 'selected_account', lambda: personal)
+    monkeypatch.setattr(oc_backend, '_quota_usage', lambda account, now: {'ok': False})
+    assert oc_usage.ClaudeMeterRead(now=now).rows() == oc_backend.quota_rows(host)
+    assert oc_usage.claude_frame_line(account=personal, now=now) == oc_backend.quota_line(
+        oc_backend.quota_snapshot(rows, now, account=personal))
+    assert oc_view_summary.quota_check() == (None, oc_backend.quota_line(
+        oc_backend.quota_snapshot(rows, include_extra_usage=True)))
+    assert host.calls and all(params.get('summary') is True for params in host.calls)
