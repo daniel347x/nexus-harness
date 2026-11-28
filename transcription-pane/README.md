@@ -5710,7 +5710,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. `u26_named_checks.py` selects rows for one piece by `--check` (an exact name), `--prefix` (every name starting with it), `--all`, `--all-except` (repeatable) or `--id FILE::NAME`, over one Node file or one or more browser suites, and exits 0 only when every selected check was found and passed: a selected check that is missing is a failure, never a pass. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `claude-login-renewal` checks the distinct amber and violet warning palettes, daily annual glow,
@@ -5723,7 +5723,7 @@ public warning dates, guarded writes and the real annual callable against a synt
 executable. None of these observes an actual phone or provider approval.
 `conversation-harness` drives the actual editor/sessions frame and phone page with one source/action trace;
 `conversation-faults` schedules held/reordered/error reads and ACKs, two tabs, note/draft/marks overlap,
-inert background Refine, storage failure and renewal on those actual shells. The C13 transport, deterministic
+inert background Refine, storage failure and renewal on those actual shells. Its P3.18–P3.24 and P3.30 hold one pass to exactly its own work: a conversation scroll repaints no list entry and writes no row (P3.18); an amber cue still clears through the observer when nothing else changes, the observer-only arm included with no viewport scroll event (P3.19); an outline that settles without new rows still updates Mark all read and the Programs total (P3.20); one star change touches only that item row and its list entries (P3.21); one mark change repaints only the conversation rows that carry its read key (P3.22); a read-state notice reads no noted row and leaves the notes badge as it was (P3.23); a changed list pass reads list geometry in one batch after its writes (P3.24); and a row-layout change with no scroll keeps the pill (P3.30). The C13 transport, deterministic
 clock, observation schema and generated scale/Library inputs are maintained under `tests/fixtures/conversation/`
 and `tests/conversation-harness.cjs`; `conversation-harness.test.cjs` checks the fixture machinery and corruption
 detection, not a substitute presenter. Explicit readers/clocks stay fixture-owned; without injection, IO and
@@ -6116,7 +6116,7 @@ window, and its one-word closing message each have independent ☆, note saves, 
 exact jumps; textless tools and thinking add none. Its conversation checks cover the header circle and bottom reply/read
 pair on the tool-call message: each circle and the Rounds circle repaint the same state and unread count; the bottom
 reply opens the same message as the header. Tool styling stays unchanged. `history-rounds.test.cjs` checks the same message rule in both
-History formats, outline joins, settlement and stable keys. The new message cases fail on the old one-reply model.
+History formats, outline joins, settlement and stable keys. `conversation-rounds-pass.test.cjs` counts the rounds pass itself: a repeated `rounds()` call with the same window reads no item (P3.14), a read-state change re-judges the rounds without regrouping the window (P3.15), a History recount with the same outline reads no outline item (P3.16), and the ledger's `version` moves only when the listed rounds change (P3.17). The new message cases fail on the old one-reply model.
 `rounds-pill` loads the actual `/m` page and the actual desktop viewer, with the actual `marks.js`, against inert readers
 whose rounds each end in their receipt and an in-memory `/api/marks/round-reads` (rounds before its `since` read, later
 ones unread): finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no layout shift); a wake-up
@@ -6229,7 +6229,7 @@ position; the item's note, ★ and ✎ (Escape closing the Edit Note window firs
 and then 📝 from the reader, its note shown in the reader and the list; Dan's own message; a moving finger opens nothing;
 Close, Escape or a press outside return to the list as it was (the host hidden and empty again, the list's scroll
 unchanged; the desktop row focused). Every piece fails on the code before it (A: the lists without
-`data-opc-no-handles`; B and C: A's code). E (each device): the yellow 📝 notes badge left of the grey "Rounds" pill on
+`data-opc-no-handles`; B and C: A's code). P3.25 then opens the actual phone sheet twice, the second pass unchanged, and finds no write or mutation on any rounds-sheet entry. E (each device): the yellow 📝 notes badge left of the grey "Rounds" pill on
 its line, in the notes' yellow, the pill at least 15 px: on a middle round "📝 ↑1 ↓2" (a reply above the loaded rows, a
 message and a reply below), the reply on screen counted ● with the rest by where their rows are, a note saved on a message
 counted at once and gone with it (phone), and a tap showing the ★ Starred pane or tab at This conversation. G (each
@@ -6312,7 +6312,7 @@ one element between hosts, resident and read-required jumps retaining list nodes
 independent scrolls, both pill modes, the original controls and close rules, conversation/frame changes, a real width-divider
 drag with persistence, History and the standalone-page exclusion. Its 660-row / 120-prose-message fixture records five taps
 per jump case (pop-up and pane, resident and read-required) plus pop-up open/paint/place, raw times, median and max in `timings`.
-The fixture transport has no network latency; real position reads and sequential lean outline reads add server time.
+The fixture transport has no network latency; real position reads and sequential lean outline reads add server time. P3.26–P3.29 and P3.31–P3.33 hold a pass to its own work too: scrolling the docked list recounts its head without touching an entry (P3.26); a note fold opening or closing leaves the head counting by the rectangle rule and the next list scroll touches no entry (P3.27); a row menu's Copy text source answers that row's whole message (P3.28); older clipped rounds arriving above the docked list keep the exact reading position (P3.29); a width or height change repaints the clips and recounts the head (P3.31); a non-structural rewrite above the view keeps the reading place within 1 px (P3.32); and after a note save the next unchanged pass leaves no scanner work on any entry (P3.33). P3.35 keeps several entries' remembered places and the list head exact when they change height in one non-structural pass, in the actual docked Manager App.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot

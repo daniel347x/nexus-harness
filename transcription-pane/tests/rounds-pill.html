@@ -51,13 +51,13 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>{
       const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
-      const bytes=await (await fetch(new URL(name,base))).text()+
-        (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
-      if(name!=='conversation.js')return row+bytes;
+      const bytes=await (await fetch(new URL(name,base))).text();
+      const presenter=(name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+      if(name!=='conversation.js')return row+bytes+presenter;
       const r=await fetch(new URL('conversation-rounds.js',base));
-      if(r.status===404){window.u26RoundsModule='absent';return row+bytes;}
+      if(r.status===404){window.u26RoundsModule='absent';return row+bytes+presenter;}
       if(!r.ok)throw Error('Rounds loader response: '+r.status);
-      window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text();
+      window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text()+presenter;
     };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)

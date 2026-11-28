@@ -7,6 +7,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try {
     const base=new URL('../static/',location.href),read=async path=>(path==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(path,base))).text()+
+      (path==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (path==='conversation.js'||path==='sessions.css'?await fetch(new URL(path==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, css, conversationReader, conversation, viewer, marked, purify, renderer, fixture, shared, core]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', '../tests/fixtures/message-markdown.md', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
     const js=conversation+'\n'+viewer;

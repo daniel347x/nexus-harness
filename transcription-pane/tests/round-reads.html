@@ -70,13 +70,13 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>{
       const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
-      const r=await fetch(new URL(name,base)),bytes=r.ok?row+await r.text()+
-        (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''):'';
-      if(name!=='conversation.js')return bytes;
+      const r=await fetch(new URL(name,base)),bytes=r.ok?row+await r.text():'';
+      const presenter=r.ok && (name==='conversation.js'||name==='sessions.css')?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'';
+      if(name!=='conversation.js')return bytes+presenter;
       const rounds=await fetch(new URL('conversation-rounds.js',base));
-      if(rounds.status===404){window.u26RoundsModule='absent';return bytes;}
+      if(rounds.status===404){window.u26RoundsModule='absent';return bytes+presenter;}
       if(!rounds.ok)throw Error('Rounds loader response: '+rounds.status);
-      window.u26RoundsModule='loaded';return bytes+'\n'+await rounds.text();
+      window.u26RoundsModule='loaded';return bytes+'\n'+await rounds.text()+presenter;
     };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, itemStars, editRecords, noteEditor, noteCSS, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'reply.css'].map(read));

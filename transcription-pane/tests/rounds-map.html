@@ -123,13 +123,13 @@
     let roundsModule;
     const base=new URL('../static/',location.href),read=async name=>{
       const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
-      const bytes=await (await fetch(new URL(name,base))).text()+
-        (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
-      if(name!=='conversation.js')return row+bytes;
+      const bytes=await (await fetch(new URL(name,base))).text();
+      const presenter=(name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+      if(name!=='conversation.js')return row+bytes+presenter;
       const response=await fetch(new URL('conversation-rounds.js',base));
-      if(response.status===404){roundsModule='absent';return row+bytes;}
+      if(response.status===404){roundsModule='absent';return row+bytes+presenter;}
       if(!response.ok)throw Error('Rounds loader response: '+response.status);
-      roundsModule='loaded';return row+bytes+'\n'+await response.text();
+      roundsModule='loaded';return row+bytes+'\n'+await response.text()+presenter;
     };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // ---------------------------------------------------------------- the phone (/m)

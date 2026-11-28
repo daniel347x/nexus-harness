@@ -302,12 +302,28 @@ test('U24: desktop patch and every facts feed use the one projection', async t =
       parallelProjection: /\b(?:rowFacts|ocRowFacts)\s*\(/.test(presenter),
     };
     assert.deepEqual(actual, {
-      outlines:['historyOutline','unreadOutline'], presenter:['paintRow','paintRow','upsertRow'],
+      outlines:[], presenter:['paintRow','paintRow','upsertRow'],
       updateDelegate:true, heldDelegates:true, desktopFactory:true, sharedProjection:true,
       paintFacts:true, upsertFacts:true, factsWriters:['paintRow','upsertRow'], desktopFactsWriters:[],
       factoryMethods:true, browserFactory:true, parallelProjection:false,
     },
       'structural red: projection must feed the active row, held update and both outlines');
+  });
+  await t.test('the actual desktop call edges and the Rounds owner use the one projection', () => {
+    const definitions = [...sessions.matchAll(/^\s*(?:async\s+)?function\s+(\w+)\(/gm)];
+    const callers = [...sessions.matchAll(/\bprojectEvent\s*\(/g)].map(call => definitions.findLast(def => def.index < call.index)?.[1]);
+    const ownerPath = path.join(root, 'conversation-rounds.js');
+    assert.ok(fs.existsSync(ownerPath),
+      'interface absent: conversation-rounds.js; owner projection proof is unexecuted; current desktop callers: ' + callers.sort().join(', '));
+    assert.deepEqual(callers.sort(), [],
+      'structural red: the active and held row use the projection; historyOutline and unreadOutline must delegate or leave');
+    const owner = fs.readFileSync(ownerPath, 'utf8');
+    const ownerDefinitions = [...owner.matchAll(/^\s*(?:async\s+)?function\s+(\w+)\(/gm)];
+    const ownerCallers = [...owner.matchAll(/\bproject\(\)\s*\(/g)].map(call => ownerDefinitions.findLast(def => def.index < call.index)?.[1]);
+    assert.deepEqual(ownerCallers.sort(), ['items','walk'],
+      'the resident membership and the shared outline walk use exactly the Rounds owner projection call sites');
+    assert.match(owner, /opcConversationRow\?\.projectEvent[\s\S]*?require\(['"]\.\/conversation-row\.js['"]\)\.projectEvent/,
+      "the Rounds owner's lazy projection is conversation-row.js projectEvent, not a second semantic body");
   });
   await t.test('facts are adopted before painting the accepted patch', () => {
     assert.match(sessions, /\badoptFacts\(patch\);\s*presentRun\(patch\)/, 'structural red: accepted patch is painted without adopting facts first');

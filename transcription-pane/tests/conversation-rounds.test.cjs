@@ -530,7 +530,8 @@ test('P4.2 desktop Rounds delegates without an independent feeder', () => {
   const text = staticSource('sessions.js');
   noOldDecision(text, ['historyRounds', 'historyOutline', 'outlineSettled', 'roundItem', 'roundReads']);
   assert.doesNotMatch(namedBody(text, 'classify'), /\bstate\.roundItems\s*=\s*order\.map/, 'classification is not a membership feeder');
-  assert.doesNotMatch(namedBody(text, 'outlineSettled'), /\.tried\s*&&\s*!.*\.reading/, 'failed is not complete coverage');
+  assert.doesNotMatch(namedBody(text, 'latestBadge'), /outlineSettled\(\)\s*\?\s*conversationKey\(\)/, 'a settled outline is not a complete total');
+  assert.match(namedBody(text, 'latestBadge'), /\.complete\b[^;\n]*\?\s*conversationKey\(\)/, 'the pill reaches Programs only from a complete total');
 });
 
 test('P4.3 both Programs shells use the same membership owner', () => {
@@ -589,6 +590,30 @@ function producerPairs() {
   return {full, lean, limited, limitedLean, star, call};
 }
 
+function proseOnlyPages(kinds) {
+  const inputs = makeScaleFixture({source: 'host-stored', rows: 10}).events;
+  const events = [inputs[0], inputs[1], inputs[9]].map((event, seq) => {
+    const text = kinds.includes(event.kind)
+      ? ' '.repeat(2000) + (event.kind === 'user' ? 'Dan asks the actual question here.' : 'The genuine answer is in the middle.') + ' '.repeat(600)
+      : event.text;
+    return {...event, seq, text, textBytes: Buffer.byteLength(text), calls: [], thinking: []};
+  });
+  const script = [
+    'import json, sys',
+    'from conversation_rows import make_row_record',
+    'from lean_rows import lean_page',
+    'page = json.load(sys.stdin)',
+    'for row in page["events"]: row.update(make_row_record(row))',
+    'print(json.dumps({"full": page, "lean": lean_page(page)}))',
+  ].join('\n');
+  const run = require('node:child_process').spawnSync('python3', ['-B', '-c', script], {
+    cwd: path.resolve(__dirname, '..'), input: JSON.stringify({events}), encoding: 'utf8', timeout: 10000,
+    env: {...process.env, PYTHONDONTWRITEBYTECODE: '1'},
+  });
+  assert.equal(run.status, 0, run.stderr || String(run.error || 'The producer process failed.'));
+  return JSON.parse(run.stdout);
+}
+
 test('P4.7 resident outline and Programs inputs yield the same stamped round facts', () => {
   const {toRoundItem} = roundsModule(), {full, lean, star, call} = producerPairs();
   const f = trackerFixture(), node = f.row();
@@ -637,10 +662,17 @@ test('P4.13 C2 role and prose facts decide split you and wake without preview bl
 test('P4.13 a typed outline does not mistake a blank preview for no prose', () => {
   const {toRoundItem} = roundsModule(), {full, lean} = producerPairs();
   const f = trackerFixture();
+  const proseOnly = proseOnlyPages(['user', 'assistant']);
   for (const [row, outline] of [[full, false], [lean, true]]) {
     const item = toRoundItem(projected(row), {outline});
     assert.equal(item.hasProse, true);
     assert.equal(vmLedger(f, [item]).rounds[0].info.readKey, full.star.key);
+    const page = outline ? proseOnly.lean : proseOnly.full;
+    const items = page.events.map(event => toRoundItem(projected(event), {outline}));
+    const info = vmLedger(trackerFixture(), items).rounds[0].info;
+    assert.equal(info.readKey, proseOnly.full.events[1].star.key);
+    assert.equal(info.you.length, 1);
+    assert.deepEqual(info.you[0].star, proseOnly.full.events[0].star);
   }
 });
 
@@ -663,4 +695,433 @@ test('P4.16 MN9 limit rows retain boundary identity and represented key', () => 
 test('P4.22 short pages beyond the old Programs walk ceiling retain every round', () => {
   // Behavioural reach is recorded separately in the actual Programs fixture.
   assert.ok(!/\bUNREAD_PAGES\b/.test(staticSource('sessions.js')), 'the old Programs feeder ceiling is reachable at the base');
+});
+
+test('P4.48 a stamped prose-only reply keeps its read key and star after a blank lean preview', t => {
+  const pair = proseOnlyPages(['assistant']);
+  const [fullRows, leanRows] = [pair.full, pair.lean].map(page => page.events.map(event => roundFacts(projected(event))));
+  assert.equal(leanRows[1].hasProse, true);
+  assert.equal(leanRows[1].shown, false);
+  assert.equal(leanRows[1].text.trim(), '');
+  const runs = [fullRows, leanRows].map(rows => {
+    const f = trackerFixture(), result = vmLedger(f, rows);
+    return {result, readKeys: [...f.lib.readReplies(result).keys()],
+      unread: f.lib.unread(rows, {reads: {available: true, isRead: () => false}})};
+  });
+  t.diagnostic(JSON.stringify(runs.map(({result, readKeys, unread}) => ({
+    total: result.total, readKey: result.rounds[0]?.info.readKey, star: result.rounds[0]?.info.star, readKeys, unread,
+  }))));
+  for (const [form, run] of [['full', runs[0]], ['lean', runs[1]]]) {
+    assert.equal(run.result.total, 1, `${form}: the stamped reply remains unread`);
+    assert.equal(run.result.rounds[0].info.readKey, pair.full.events[1].star.key, `${form}: the reply keeps its read key`);
+    assert.deepEqual(run.result.rounds[0].info.star, pair.full.events[1].star, `${form}: the reply keeps its star`);
+    assert.deepEqual(run.readKeys, [pair.full.events[1].star.key], `${form}: readReplies keeps the same key`);
+    assert.equal(run.unread, 1, `${form}: Programs counts the same unread reply`);
+  }
+});
+
+test('P4.49 a stamped prose-only prompt keeps its own controls after a blank lean preview', t => {
+  const pair = proseOnlyPages(['user']);
+  const [fullRows, leanRows] = [pair.full, pair.lean].map(page => page.events.map(event => roundFacts(projected(event))));
+  assert.equal(leanRows[0].hasProse, true);
+  assert.equal(leanRows[0].shown, false);
+  assert.equal(leanRows[0].text.trim(), '');
+  const results = [fullRows, leanRows].map(rows => vmLedger(trackerFixture(), rows));
+  t.diagnostic(JSON.stringify(results.map(result => ({you: result.rounds[0]?.info.you}))));
+  for (const [form, result] of [['full', results[0]], ['lean', results[1]]]) {
+    const info = result.rounds[0].info;
+    assert.equal(info.you.length, 1, `${form}: the stamped prompt keeps its own item`);
+    assert.equal(info.you[0].uuid, pair.full.events[0].uuid, `${form}: it is the same prompt`);
+    assert.deepEqual(info.you[0].star, pair.full.events[0].star, `${form}: the prompt keeps its star and note target`);
+  }
+});
+
+// Read the shipped adapters verbatim: this row must go red before P45 supplies its host interface.
+function p451Function(text, name) {
+  const at = new RegExp(`^([ \\t]*)function ${name}\\(`, 'm').exec(text);
+  assert.ok(at, `interface absent: sessions.js must provide ${name}() for the outline completion notification (P45).`);
+  const tail = text.slice(at.index + at[0].length);
+  const end = new RegExp(`^${at[1]}}[ \\t]*$`, 'm').exec(tail);
+  assert.ok(end, `The shipped ${name} function has a complete body.`);
+  return text.slice(at.index, at.index + at[0].length + end.index + end[0].length);
+}
+
+function p451Deferred() {
+  let resolve;
+  const promise = new Promise(yes => { resolve = yes; });
+  return {promise, resolve};
+}
+
+async function p451Fixture(hostSource, badgeSource) {
+  const {createConversationReader} = require('../static/conversation-reader.js');
+  const {createConversation} = require('../static/conversation.js');
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const context = vm.createContext({});
+  for (const name of ['conversation-row.js', 'seen-latest.js', 'conversation-rounds.js']) {
+    vm.runInContext(staticSource(name), context, {filename: name});
+  }
+  const data = makeScaleFixture({source: 'host-stored', rows: 50, seed: 'P44-parser-boundary'});
+  const descriptor = {key: [data.sessionKey, 'live', 'main'],
+    projection: {backend: 'claude', history: false}, archive: null, manager: true};
+  const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
+    sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
+  const page = (events, more = false) => ({schemaVersion: 1, ...binding, events,
+    eventUpdates: [], summaryUpdates: [], hasMore: more, rowsAhead: more,
+    nextCursor: more ? 'fixture_next' : null});
+  const modelReplies = [], script = [], requests = [], notices = [], ledgerCalls = [], publications = [], trace = [];
+  const reader = createConversationReader({includeEnvelope: true, fetch: async url => {
+    const queue = url === '/fixture/model' ? modelReplies : script;
+    assert.ok(queue.length, 'The JSON reader has a scripted response for ' + url);
+    let response = queue.shift();
+    if (typeof response === 'function') response = await response();
+    return {status: response?.httpStatus ?? 200, text: async () => JSON.stringify(response)};
+  }});
+  const model = createConversation({reader: {read: request => reader.read({...request, url: '/fixture/model'})},
+    schedule: async () => {}});
+  const doc = {hidden: false, defaultView: {frameElement: null, IntersectionObserver: class { observe() {} }}};
+  const viewport = {ownerDocument: doc, scrollTop: 0, scrollHeight: 1000, clientHeight: 200, clientWidth: 600,
+    getClientRects: () => [{}], getBoundingClientRect: () => ({top: 0, bottom: 200, height: 200})};
+  const realTracker = context.opcSeenLatest.create(viewport);
+  const tracker = {rounds(key, items, options) {
+    trace.push('ledger');
+    ledgerCalls.push({items, view: options.outline, epoch: options.epoch});
+    return realTracker.rounds(key, items, options);
+  }};
+  const reads = {available: true, gone: () => false, watch() {}, isRead: () => false};
+  const state = {session: {key: data.sessionKey, sessionRef: binding.sessionRef},
+    scope: {label: 'main', scopeRef: binding.scopeRef}, epoch: data.epoch, liveState: {},
+    readsRev: 0, cueRev: 0, next: 'fixture_next', roundsShown: null, pillUnread: null, order: [], rows: new Map()};
+  let aims = 0, paints = 0;
+  Object.assign(context, {state, doc, view: {frameElement: null}, views: new Map(), seen: () => tracker,
+    snapshot: () => model.snapshot(), historyRounds: () => context.roundsOwner.rounds(),
+    outlineSettled: () => { const o = context.roundsOwner.outline(); return !!o && (o.ready || o.tried && !o.reading); },
+    samePass: (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]),
+    archived: () => false, isOpenCode: () => false, conversationKey: () => data.sessionKey,
+    $: id => id === 'history-viewport' ? viewport : null, paintReads() {}, roundsHost() {},
+    inventory() { trace.push('inventory'); publications.push(plain(state.pillUnread)); },
+    aimRounds() { aims++; }, paintRoundsPanel() { paints++; }});
+  vm.runInContext(hostSource + '\n' + badgeSource +
+    '\nglobalThis.p451Host = roundsHostFacts(); globalThis.p451Badge = latestBadge;', context,
+    {filename: 'sessions.js shipped Rounds adapters'});
+  const firstNotice = p451Deferred(), shippedHost = context.p451Host;
+  const owner = context.opcConversationRounds.createConversationRounds({model, descriptor: () => descriptor,
+    marks: () => reads, host: {...shippedHost,
+      async readPage(request) {
+        requests.push({...request});
+        const result = await reader.read({url: '/fixture/outline', range: {fromSeq: request.fromSeq},
+          binding: {...binding, fileEpoch: request.fileEpoch}});
+        return result.envelope;
+      },
+      changed(grew) {
+        trace.push('notification'); notices.push(grew);
+        shippedHost.changed(grew);
+        firstNotice.resolve();
+      }}});
+  context.roundsOwner = owner;
+  Object.defineProperty(state, 'roundItems', {get: () => owner.items()});
+  state.outlines = owner.outlines;
+  modelReplies.push(page(data.events.slice(0, 10), true));
+  await model.open({at: 0, binding, viewId: data.viewId});
+  assert.equal(model.snapshot().lastError, null, 'The real model accepted resident positions 0 through 9.');
+  const fullCount = context.opcSeenLatest.unread(data.events.map(event => context.opcConversationRounds.toRoundItem({
+    ...context.opcConversationRow.projectEvent(event, descriptor.projection), seq: event.seq}, {outline: true})), {reads});
+  return {owner, state, data, descriptor, page, script, requests, notices, ledgerCalls, publications, trace, fullCount,
+    firstNotice: firstNotice.promise, badge: context.p451Badge, notify: context.p451Host.changed,
+    geometry: () => ({aims, paints}),
+    close() { owner.dispose(); model.close(); }};
+}
+
+test('P4.51 an outline that completes without new rows publishes its complete total from its own notification', async t => {
+  const text = staticSource('sessions.js');
+  const hostSource = p451Function(text, 'roundsHostFacts');
+  const badgeSource = p451Function(text, 'latestBadge');
+  const plain = value => JSON.parse(JSON.stringify(value)), failures = [];
+  // Keep one acceptance row, but reach both independent orderings even if one publication assertion fails.
+  const check = (label, assertions) => {
+    try { assertions(); t.diagnostic(label + ' passed.'); }
+    catch (error) { failures.push(label + ': ' + error.message); t.diagnostic(label + ' failed: ' + error.message); }
+  };
+  for (const ordinaryBadge of [true, false]) {
+    const arm = ordinaryBadge ? 'Arm (a)' : 'Arm (b)', f = await p451Fixture(hostSource, badgeSource);
+    try {
+      assert.equal(f.fullCount, 30, 'The shared engine counts every unread reply in the 50-row fixture.');
+      f.script.push(f.page(f.data.events, true),
+        {httpStatus: 503, schemaVersion: 1, backend: 'claude', error: 'Fixture terminal outline probe failed'});
+      f.badge();
+      await f.firstNotice;
+      const record = f.owner.outline(), view = record.view;
+      assert.equal(record.state, 'failed');
+      assert.equal(record.end, 50);
+      assert.equal(record.ready, false);
+      assert.equal(f.state.rounds.total, f.fullCount);
+      assert.equal(f.owner.total().complete, false);
+      assert.equal(f.state.pillUnread, null);
+      assert.deepEqual(f.requests.map(request => request.fromSeq), [0, 50]);
+      f.state.roundsShown = new Set();
+      const terminal = p451Deferred();
+      f.script.push(() => terminal.promise);
+      const reading = f.owner.start();
+      assert.equal(record.state, 'reading');
+      if (ordinaryBadge) f.badge(); // The list-opening badge pass, while its foreground retry is held.
+      const before = {ledger: f.ledgerCalls.length, inventory: f.publications.length, trace: f.trace.length};
+      terminal.resolve(f.page([]));
+      await reading;
+      // Inspect the consumer immediately: no badge pass or other product call repairs the notification.
+      const total = plain(f.owner.total()), pill = plain(f.state.pillUnread), completionTrace = f.trace.slice(before.trace);
+      t.diagnostic(JSON.stringify({arm, total, pill, ledgerPasses: f.ledgerCalls.length - before.ledger,
+        inventoryCalls: f.publications.length - before.inventory, completionTrace, geometry: f.geometry()}));
+      check(arm, () => {
+        assert.deepEqual(total, {key: f.descriptor.key, complete: true, unread: f.fullCount, reads: true});
+        assert.deepEqual(pill, {key: f.data.sessionKey, total: f.fullCount},
+          'The outline completion notification itself publishes the complete total, without another badge pass.');
+        assert.equal(f.ledgerCalls.length, before.ledger + 1, 'Exactly one ledger pass follows the completion notification.');
+        assert.ok(f.publications.length > before.inventory, 'The notification publishes through inventory().');
+        assert.equal(completionTrace[0], 'notification');
+        assert.ok(completionTrace.indexOf('ledger') > 0);
+        assert.ok(completionTrace.indexOf('inventory') > completionTrace.indexOf('ledger'));
+        assert.equal(record.view, view, 'The empty terminal page adds no rows and keeps the same outline view.');
+        assert.equal(record.state, 'completeThrough');
+        assert.deepEqual(f.notices, [true, false]);
+        assert.deepEqual(f.requests.map(request => request.fromSeq), [0, 50, 50]);
+      });
+      const control = {ledger: f.ledgerCalls.length, requests: f.requests.length};
+      f.notify(false); // Arm (c): the same shipped callback once more, with nothing moved.
+      check('Arm (c) after ' + arm, () => {
+        assert.equal(f.ledgerCalls.length, control.ledger, 'An equal-input notification makes no ledger pass.');
+        assert.equal(f.requests.length, control.requests, 'An equal-input notification makes no request.');
+      });
+    } finally { f.close(); }
+  }
+  assert.equal(failures.length, 0, failures.join('\n'));
+});
+
+// This repaint case also uses the shipped constructor and state accessor, with no source substitution.
+function p452Function(text, name) {
+  const lines = text.split('\n');
+  const start = lines.findIndex(line => new RegExp(`^    (?:async )?function ${name}\\(`).test(line));
+  assert.ok(start >= 0, 'The shipped shell defines ' + name + '.');
+  if (/}\s*$/.test(lines[start])) return lines[start];
+  const end = lines.findIndex((line, index) => index > start && line === '    }');
+  assert.ok(end > start, 'The shipped function has a complete body: ' + name + '.');
+  return lines.slice(start, end + 1).join('\n');
+}
+
+async function p452Fixture(text) {
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const context = vm.createContext({TextEncoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout});
+  for (const name of ['conversation-reader.js', 'conversation.js', 'conversation-row.js',
+    'seen-latest.js', 'conversation-rounds.js']) {
+    vm.runInContext(staticSource(name), context, {filename: name});
+  }
+  const data = makeScaleFixture({source: 'host-stored', rows: 50, seed: 'P4.52-repaint-notification'});
+  const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
+    sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
+  const page = (events, more = false, eventUpdates = []) => ({schemaVersion: 1, ...binding,
+    events, eventUpdates, summaryUpdates: [], hasMore: more, rowsAhead: more,
+    nextCursor: more ? 'fixture_next' : null});
+  const residentReplies = [], outlineReplies = [], requests = [], patches = [], notices = [];
+  const publications = [], ledgerCalls = [], noticeWaiters = [], trace = [];
+  let held = false, hostCalls = 0, notify;
+  const reader = context.opcConversationReader.createConversationReader({includeEnvelope: true,
+    async fetch(url) {
+      const resident = url === '/fixture/resident', queue = resident ? residentReplies : outlineReplies;
+      requests.push({resident, url});
+      assert.ok(queue.length, 'The real JSON reader has a scripted reply for ' + url + '.');
+      let reply = queue.shift();
+      if (typeof reply === 'function') reply = await reply();
+      return {status: 200, text: async () => JSON.stringify(reply)};
+    }});
+  const model = context.opcConversation.createConversation({
+    reader: {read: request => reader.read({...request, url: '/fixture/resident'})},
+    anchorHost: {defer: () => held}, schedule: async () => {},
+  });
+  const reads = {available: true, gone: () => false, watch() {}, isRead: () => false};
+  const doc = {hidden: false, defaultView: {frameElement: null, IntersectionObserver: class { observe() {} }}};
+  const viewport = {ownerDocument: doc, scrollTop: 0, scrollHeight: 1000, clientHeight: 200, clientWidth: 600,
+    getClientRects: () => [{}], getBoundingClientRect: () => ({top: 0, bottom: 200, height: 200})};
+  const badge = {dataset: {}, hidden: false, textContent: '', offsetWidth: 1,
+    getClientRects: () => [{}], setAttribute() {}};
+  const tracker = context.opcSeenLatest.create(viewport);
+  const state = {session: {...data.descriptor, key: data.sessionKey, realRole: 'manager'},
+    scope: {label: 'main', scopeRef: binding.scopeRef}, liveState: {}, readsRev: 0, cueRev: 0,
+    roundsShown: null, pillUnread: null, rows: new Map()};
+  for (const key of ['epoch', 'next', 'order']) {
+    Object.defineProperty(state, key, {get: () => model.snapshot()[key]});
+  }
+  Object.assign(context, {model, state, doc, views: state.rows, view: {frameElement: null},
+    snapshot: model.snapshot, archived: () => false, isOpenCode: () => false,
+    descriptorOf: () => ({backend: 'claude', history: false}),
+    managerConversation: row => row.realRole === 'manager', conversationKey: () => data.sessionKey,
+    viewBinding: () => binding, conversationReader: () => context.opcConversationReader,
+    async json(url) {
+      const fromSeq = Number(new URL(url, 'http://fixture.invalid').searchParams.get('fromSeq'));
+      return (await reader.read({url, binding, range: {fromSeq}})).envelope;
+    },
+    seen: () => ({rounds(...args) {
+      trace.push('ledger'); ledgerCalls.push(args);
+      return tracker.rounds(...args);
+    }}),
+    opcMarks: {kind: () => reads},
+    $: id => id === 'history-viewport' ? viewport : id === 'history-latest-badge' ? badge : null,
+    paintReads() {}, aimRounds() {}, paintRoundsPanel() {},
+    roundsHost() { hostCalls++; },
+    inventory() { trace.push('inventory'); publications.push(plain(state.pillUnread)); },
+  });
+  const api = context.opcConversationRounds;
+  context.opcConversationRounds = {...api, createConversationRounds(options) {
+    notify = grew => {
+      trace.push('notification'); notices.push(grew);
+      options.host.changed(grew);
+      noticeWaiters.shift()?.resolve();
+    };
+    return api.createConversationRounds({...options, host: {...options.host, changed: notify}});
+  }};
+  const setupStart = text.indexOf('    const roundsOwner=globalThis.opcConversationRounds');
+  const setupEnd = text.indexOf('\n', text.indexOf('    state.outlines=roundsOwner?.outlines', setupStart));
+  assert.ok(setupStart >= 0 && setupEnd > setupStart, 'The shipped owner constructor and state accessor are present.');
+  const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
+  assert.ok(settled, 'The shipped outline gate is present.');
+  vm.runInContext([
+    ...['roundsDescriptor', 'roundsHostFacts', 'address', 'envelope', 'roundReads',
+      'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
+    settled, text.slice(setupStart, setupEnd),
+    'globalThis.p452 = {owner: roundsOwner, badge: latestBadge};',
+  ].join('\n'), context, {filename: 'sessions.js shipped repaint adapters'});
+  const {owner} = context.p452;
+  // The real shell offers loading, rows and idle passes for an ordinary page, but no idle after flushRepaints().
+  const off = model.subscribe(patch => {
+    patches.push({phase: patch.phase, paint: patch.paint, upsert: patch.upsert?.length});
+    if (['loading', 'idle', 'rows', 'repaint'].includes(patch.phase)) context.p452.badge();
+  });
+  const nextNotice = () => {
+    const waiting = p451Deferred();
+    noticeWaiters.push(waiting);
+    return waiting.promise;
+  };
+  const initialNotice = nextNotice();
+  outlineReplies.push(page(data.events));
+  residentReplies.push(page(data.events.slice(0, 10), true));
+  await model.open({at: 0, binding, viewId: data.viewId});
+  await initialNotice;
+  assert.equal(model.snapshot().lastError, null, 'The real parser and model accepted the resident page.');
+  assert.equal(model.snapshot().order.length, 10, 'Only ten of the fifty conversation rows are resident.');
+  assert.equal(owner.total().complete, true);
+  assert.equal(owner.total().unread, 30, 'The real shared engine counts all fifty fixture rows.');
+  assert.deepEqual(plain(state.pillUnread), {key: data.sessionKey, total: 30});
+  assert.ok(hostCalls > 0, 'The badge has layout methods, so latestBadge reaches its final host call.');
+  return {owner, model, state, data, page, requests, patches, notices, publications, ledgerCalls, trace,
+    badge: context.p452.badge, notify: grew => notify(grew),
+    counts: () => ({ledger: ledgerCalls.length, inventory: publications.length, requests: requests.length, trace: trace.length}),
+    async holdReplacement() {
+      held = true;
+      const terminal = p451Deferred(), done = nextNotice();
+      outlineReplies.push(() => terminal.promise);
+      const original = data.events[1];
+      const changed = {...original, text: original.text + '\nThe settled text changed.'};
+      changed.textBytes = Buffer.byteLength(changed.text);
+      residentReplies.push(page([], true, [changed]));
+      await model.readPage('fixture_delta', 'delta');
+      assert.equal(model.snapshot().lastError, null, 'The real reader accepted the parsed replacement.');
+      assert.ok(model.lookupRow(original.recordRef).deferred, 'The selected row keeps its old paint until release.');
+      assert.equal(patches.at(-1).phase, 'idle', 'The ordinary page offers its own idle badge pass.');
+      assert.equal(owner.outline().state, 'reading');
+      assert.equal(state.pillUnread, null, 'The ordinary revalidation withholds its incomplete total.');
+      return {terminal, done};
+    },
+    holdRepaint() {
+      const before = {view: owner.outline().view, items: owner.items(), patches: patches.length};
+      const terminal = p451Deferred(), done = nextNotice();
+      outlineReplies.push(() => terminal.promise);
+      held = false;
+      model.flushRepaints();
+      assert.deepEqual(patches.slice(before.patches).map(patch => patch.phase), ['repaint'],
+        'The real flush publishes a repaint with no synthetic idle patch.');
+      assert.ok(patches.at(-1).paint.length > 0, 'The released row is in the real repaint patch.');
+      assert.notEqual(owner.items(), before.items, 'The owner rebuilt membership for the repaint seam.');
+      assert.equal(owner.outline().state, 'reading');
+      assert.equal(state.pillUnread, null, 'The repaint revalidation withholds its incomplete total.');
+      return {terminal, done, view: before.view};
+    },
+    close() {
+      off(); owner.dispose(); model.close();
+      context.opcSeenLatest.paintBadge(badge, null, 'Rounds');
+    }};
+}
+
+test('P4.52 a revalidation after a repaint publishes its complete total from its own notification', async t => {
+  const text = staticSource('sessions.js'), plain = value => JSON.parse(JSON.stringify(value)), failures = [];
+  const check = (label, assertions) => {
+    try { assertions(); t.diagnostic(label + ' passed.'); }
+    catch (error) { failures.push(error); t.diagnostic(label + ' failed: ' + error.message); }
+  };
+  const f = await p452Fixture(text);
+  try {
+    const ordinaryView = f.owner.outline().view, ordinary = await f.holdReplacement();
+    const idle = f.counts();
+    f.badge();
+    const idleRepeat = {ledger: f.ledgerCalls.length - idle.ledger, requests: f.requests.length - idle.requests};
+    ordinary.terminal.resolve(f.page([]));
+    await ordinary.done;
+    t.diagnostic(JSON.stringify({arm: 'Arm (d)', total: f.owner.total(), pill: f.state.pillUnread, idleRepeat}));
+    check('Arm (d)', () => {
+      assert.equal(idleRepeat.ledger, 0, 'An equal-input call after the ordinary idle pass makes no ledger pass.');
+      assert.equal(idleRepeat.requests, 0, 'An equal-input call after the ordinary idle pass makes no request.');
+      assert.equal(f.owner.outline().view, ordinaryView, 'The ordinary empty terminal page keeps the same outline view.');
+      assert.equal(f.owner.total().complete, true);
+      assert.deepEqual(plain(f.state.pillUnread), {key: f.data.sessionKey, total: 30});
+      const equal = f.counts();
+      f.badge();
+      assert.equal(f.ledgerCalls.length, equal.ledger, 'The ordinary completion also keeps the equal-input ledger skip.');
+      assert.equal(f.requests.length, equal.requests, 'The ordinary completion also keeps the equal-input request skip.');
+    });
+
+    const repaint = f.holdRepaint(), reading = f.counts();
+    repaint.terminal.resolve(f.page([]));
+    await repaint.done;
+    // Inspect after the owner's own changed(false), before any further badge call or notification.
+    const total = plain(f.owner.total()), pill = plain(f.state.pillUnread), completionTrace = f.trace.slice(reading.trace);
+    t.diagnostic(JSON.stringify({arm: 'Arm (a)', total, pill, notices: f.notices,
+      completionLedgerPasses: f.ledgerCalls.length - reading.ledger,
+      completionPublications: f.publications.length - reading.inventory, completionTrace}));
+    check('Arm (a)', () => {
+      assert.deepEqual(total, {key: [f.data.sessionKey, 'live', 'main'], complete: true, unread: 30, reads: true});
+      assert.deepEqual(pill, {key: f.data.sessionKey, total: 30},
+        'The owner completion notification must restore the complete Programs payload itself.');
+      assert.ok(f.publications.length > reading.inventory, 'The completion publishes through inventory().');
+      assert.equal(f.ledgerCalls.length, reading.ledger + 1, 'Exactly one ledger pass follows the completion notification.');
+      assert.equal(completionTrace[0], 'notification');
+      assert.ok(completionTrace.indexOf('ledger') > 0);
+      assert.ok(completionTrace.indexOf('inventory') > completionTrace.indexOf('ledger'));
+      assert.equal(f.owner.outline().view, repaint.view, 'The empty repaint completion keeps the same outline view.');
+      assert.deepEqual(f.notices, [true, false, false], 'The owner itself notifies without growth at both revalidations.');
+    });
+    const equal = f.counts();
+    f.notify(false);
+    t.diagnostic(JSON.stringify({arm: 'Arm (c)', ledgerPasses: f.ledgerCalls.length - equal.ledger,
+      requests: f.requests.length - equal.requests}));
+    check('Arm (c)', () => {
+      assert.equal(f.ledgerCalls.length, equal.ledger, 'An equal-input notification after the repaint completion makes no ledger pass.');
+      assert.equal(f.requests.length, equal.requests, 'An equal-input notification after the repaint completion makes no request.');
+    });
+  } finally { f.close(); }
+
+  // Arm (b) has its own repaint sequence: its badge call must not hide arm (a)'s missed completion.
+  const b = await p452Fixture(text);
+  try {
+    const ordinary = await b.holdReplacement();
+    ordinary.terminal.resolve(b.page([]));
+    await ordinary.done;
+    const repaint = b.holdRepaint(), reading = b.counts();
+    b.badge();
+    t.diagnostic(JSON.stringify({arm: 'Arm (b)', state: b.owner.outline().state,
+      ledgerPasses: b.ledgerCalls.length - reading.ledger, requests: b.requests.length - reading.requests}));
+    check('Arm (b)', () => {
+      assert.equal(b.ledgerCalls.length, reading.ledger,
+        'An equal-input badge call during the repaint read must not make an extra ledger pass.');
+      assert.equal(b.requests.length, reading.requests, 'An equal-input badge call during the repaint read makes no request.');
+    });
+    repaint.terminal.resolve(b.page([]));
+    await repaint.done;
+  } finally { b.close(); }
+  if (failures.length) throw failures[0];
 });

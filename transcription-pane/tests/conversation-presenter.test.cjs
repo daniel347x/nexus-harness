@@ -239,7 +239,7 @@ function actualFactory({tracker = 'current', rows = 0, limits = {}} = {}) {
     Date, performance, queueMicrotask, setTimeout: clock.setTimeout, clearTimeout() {}, setInterval() {}};
   vm.createContext(ctx);
   if (fs.existsSync(path.join(root, 'conversation-presenter.js'))) ctx.document = dom.doc;
-  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-rounds.js')) ? ['conversation-rounds.js'] : []), ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
     vm.runInContext(source(name), ctx, {filename: name});
   const modelAPI = ctx.opcConversation, projection = ctx.opcConversationRow, seenAPI = ctx.opcSeenLatest;
   let model, realTracker, pulses = 0;
@@ -250,6 +250,18 @@ function actualFactory({tracker = 'current', rows = 0, limits = {}} = {}) {
   ctx.opcConversation = Object.freeze({...modelAPI, createConversation(options) {
     model = modelAPI.createConversation(options);
     return {...model, subscribe(listener) {
+      const viewer = /model\.subscribe\((patch=>\{[\s\S]*?\n    })\);/.exec(viewerSource)?.[1];
+      if (!viewer) throw new Error('The actual viewer subscription is absent from sessions.js.');
+      const identity = Function.prototype.toString.call(listener);
+      if (identity !== viewer) return model.subscribe(patch => {
+        const start = dom.log.length, direct = /\b(presentRun|attach|track)\s*\(/.exec(identity);
+        if (direct) throw new Error('Non-viewer model subscriber attempted ' + direct[1] + ': ' + identity);
+        try { return listener(patch); }
+        finally {
+          const crossed = dom.log.slice(start).find(entry => ['publication', 'attach', 'track'].includes(entry.kind));
+          if (crossed) throw new Error('Non-viewer model subscriber reached ' + crossed.kind + ': ' + identity);
+        }
+      });
       return model.subscribe(patch => {
         dom.record('publication', null, 'begin', patch);
         try { return listener(patch); }

@@ -7,6 +7,7 @@
   const waitFor=async predicate=>{for(let i=0;i<400;i++){const result=predicate();if(result)return result;await sleep(10);}return null;};
   try{
     const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, inspector, reading, historyHTML, conversationReader, model, viewer, historyCSS, marksJs, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js'].map(read));
     const historyJS=model+'\n'+viewer;

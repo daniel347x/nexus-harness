@@ -12,7 +12,14 @@
   const inert = Object.freeze({enabled: false, attach() {}, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none, noted: () => null});
   const said = text => typeof text === 'string' && !!text.trim();
-  const assistantText = row => row.kind === 'assistant' && said(row.text) && row.isMeta !== true;
+  // Genuine prose of one role. An item carrying C2 facts (a boolean hasProse: desktop and outline items) is judged by
+  // semanticKind, hasProse and isMeta, never by its preview text. One without them (the phone's own items, until U30)
+  // keeps the old rules exactly: a reply needs text and no isMeta; Dan's message needs text.
+  const typed = row => typeof row?.hasProse === 'boolean';
+  const proseOf = (row, role) => !!row && (typed(row)
+    ? row.isMeta !== true && row.semanticKind === role && row.hasProse === true
+    : row.kind === role && said(row.text) && (role === 'user' || row.isMeta !== true));
+  const assistantText = row => proseOf(row, 'assistant'), userText = row => proseOf(row, 'user');
   const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out. It reads
   // only the text's start (a long reply is recounted at every repaint).
@@ -38,12 +45,30 @@
     const summary = field('summary') || (history ? decode(/<summary>([\s\S]*?)<\/summary>/.exec(String(text || ''))?.[1] || '').trim() : '');
     return field('description') || /"([^"]+)"/.exec(summary)?.[1] || summary || '';
   }
+  // The identity of a rounds() call's task facts: for each task its run id and the four label values the task loop reads,
+  // so a label changed under the same run id is a new call rather than a repeated one.
+  function taskKey(tasks) {
+    if (!Array.isArray(tasks)) return '';
+    const facts = [];
+    for (const task of tasks) {
+      if (typeof task?.run_id !== 'string' || !task.run_id) continue;
+      facts.push([task.run_id, task.description, task.tool_input?.description, task.tool_input?.command, task.task_type]
+        .map(value => value == null ? '' : value).join('\u0001'));
+    }
+    return facts.join('\n');
+  }
   // What woke a round, from rows alone: Dan's message, an OpenCode notice (a background shell's command, a subagent's
   // description, a system line) or, on live Claude, the receipt's origin joined to the waking task by its run id.
   // History Claude has the raw task notification at the start instead; null when nothing says.
   function wakeOf(first, rows, end, tasks, history = false) {
-    if (first?.kind === 'user' && said(first.text)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
+    if (userText(first)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
     if (history && first?.kind === 'task') return {icon: '⚙', kind: 'task', label: firstLine(taskLabel(first.text, true)) || 'Background task'};
+    // A native notice (live OpenCode): a shell run names its command, a skill its name (else its id).
+    if (first?.kind === 'shell') return {...commandWake(/^command: (.*)$/m.exec(String(first.text || ''))?.[1] || ''), kind: 'shell'};
+    if (first?.kind === 'skill') {
+      const text = String(first.text || ''), name = /"name":\s*"([^"]*)"/.exec(text)?.[1] || /"skill":\s*"([^"]*)"/.exec(text)?.[1] || '';
+      return {icon: '🧩', kind: 'skill', label: firstLine(name) || 'Skill'};
+    }
     if (first?.kind === 'synthetic' || first?.kind === 'system') {
       const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
       const agent = /<subagent\b[^>]*\bdescription="([^"]*)"/.exec(text), shell = /<shell\b[^>]*\bcommand="([^"]*)"/.exec(text);
@@ -56,7 +81,7 @@
       const task = tasks.get(origin.runId);
       return {...(task ? commandWake(task.command, task.description, task.type) : {icon: '⚙', label: 'Background task'}), kind: 'task'};
     }
-    const user = rows.find(row => row.kind === 'user' && said(row.text));
+    const user = rows.find(userText);
     return user ? {icon: '💬', kind: 'you', label: firstLine(user.text)} : null;
   }
   // A message's start and end as its row in the rounds list previews them (paintRounds): its first and its last CLIP
@@ -71,7 +96,8 @@
   // disqualify its text. A partial message stays under way until it settles or its run ends. A labelled metadata row
   // (isMeta) is not prose: assistantText excludes it, so it never becomes the reply or the read key.
   function judge(rows, end) {
-    const content = rows.filter(row => row.node || row.shown);
+    // Typed items are content by their facts (shown, or genuine prose whatever the preview), never by a node; the phone's own items as before.
+    const content = rows.filter(row => typed(row) ? row.shown === true || assistantText(row) || userText(row) : !!(row.node || row.shown));
     const spoke = [...content].reverse().find(assistantText), final = spoke && !(spoke.partial && !end) ? spoke : null;
     const readKey = typeof spoke?.star?.key === 'string' ? spoke.star.key : null;
     return {content, final, spoke, readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null};
@@ -80,7 +106,7 @@
     const {content, final, spoke, readKey, readTime} = judge(rows, end), times = rows.map(row => row.time).filter(Number.isFinite);
     return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
       readKey, readTime,
-      you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
+      you: content.filter(userText).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
       reply: spoke ? {...clip(spoke), seq: spoke.seq, uuid: spoke.uuid || null, time: spoke.time ?? null, star: spoke.star || null} : null,
       wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
@@ -91,7 +117,7 @@
   //   id=opc-pane@splitRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The one round definition for both devices and unread counts: each visible-text assistant message is its own round, even beside calls, with no length filter. Receipts and stored History markers delimit runs only for wake and settlement facts. Completed messages are keyed by their own row, never replaced by a later reply; only a partial tail remains under way. Tool-only, thinking-only and metadata rows supply no reply. User messages stay in order without repetition.,
+  //   comment=The one round definition for both devices and unread counts: each visible-text assistant message is its own round, even beside calls, with no length filter. Receipts and stored History markers delimit runs only for wake and settlement facts. Completed messages are keyed by their own row, never replaced by a later reply; only a partial tail remains under way. Tool-only, thinking-only and metadata rows supply no reply. User messages stay in order without repetition. C2 facts (semanticKind, hasProse, isMeta) decide what is prose; the phone's untyped items keep the text rule; native shell and skill notices name their wake.,
   // ]
   function split(all, history, exact) {
     const groups = [];
@@ -108,13 +134,13 @@
       if (endRow) {
         // A prompt with no reply still has its own message row, never a fake assistant reply. Trailing tool/thinking
         // rows belong to the last message of this run, not an extra round of their own.
-        if (tail.some(row => row.kind === 'user' && said(row.text))) groups.push({rows: tail, end: endRow, whole});
+        if (tail.some(userText)) groups.push({rows: tail, end: endRow, whole});
         else if (groups.length > first) groups.at(-1).rows.push(...tail);
         rows = []; whole = true;
       } else rows = tail;
     };
     for (const item of all) {
-      if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || item.kind === 'user' && said(item.text))) close(rows.at(-1));
+      if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || userText(item))) close(rows.at(-1));
       if (item.kind === 'result') { close(item); continue; }
       rows.push(item);
       if (history && (exact ? typeof item.turnEnd === 'string' : item.kind === 'assistant' && said(item.text) && !item.calls && !item.partial)) close(item);
@@ -258,7 +284,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store.,
+    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit read marks alone determine unread positions. An unavailable marks read still uses the last list; only a 404 drops it. No separate History painter or favorite store. An exact repeat of the window (the same items array and element references), outline, epoch, end, History mode and task facts regroups nothing: it re-judges read marks over the memoized list, and version moves only when the listed rounds changed (a new or regrouped call, a changed read or first unread round, the round under way beginning or ending). A round's controls follow its represented reply.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -271,48 +297,68 @@
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null, reads = null} = {}) {
       tally();  // the round under way: whatever of it is on screen now is no longer new
       const ledger = ledgerOf(key), on = shown(), store = reads && !reads.gone?.() && (reads.available || reads.status?.() === 'unavailable') ? reads : null;
-      if (history && ledger.historyEpoch !== epoch) {
-        ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
+      // An exact repeat (the same window array and element references, outline object, epoch, end, History mode and
+      // task facts) regroups nothing: callers replace their items array when the conversation grows, so the window,
+      // its grouping and the task labels are the same. Only the read marks are judged again, over the memoized list.
+      const ids = taskKey(tasks), input = ledger.input;
+      const repeat = !!input && input.items === items && input.epoch === epoch &&
+        input.end === end && input.history === history && input.outline === outline &&
+        input.tasks === ids && input.length === items.length &&
+        input.elements.every((element, i) => element === items[i]);
+      let list, rows, whole, lo, hi, tail;
+      if (repeat) ({list, rows, whole, lo, hi, tail} = ledger.memo);
+      else {
+        if (history && ledger.historyEpoch !== epoch) {
+          ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
+        }
+        if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
+        for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
+          ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
+        const seqs = items.map(item => item.seq).filter(Number.isSafeInteger);
+        lo = seqs.length ? Math.min(...seqs) : Infinity; hi = seqs.length ? Math.max(...seqs) : -Infinity;
+        let all = items;
+        if (outline && (history || outline !== ledger.outline) && outline.epoch === epoch && outline.end >= lo) {
+          ledger.outline = outline;
+          all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
+        }
+        for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
+          ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
+        const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
+        // A stored marker first found in the earlier outline replaces provisional run metadata, not any item favorite.
+        // Retain it for a window with no marker of its own; an archive epoch change starts its map afresh.
+        if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
+        const parts = split(all, history, exact), groups = parts.groups;
+        rows = parts.rows; whole = parts.whole;
+        const loaded = new Set(), present = new Set(all.map(item => item.seq));
+        for (const group of groups) {
+          const facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
+          const id = facts.readKey || group.end.uuid || 'seq:' + epoch + ':' + group.end.seq;
+          let entry = ledger.entries.get(id);
+          if (!entry) ledger.entries.set(id, entry = {id, read: null, info: null});
+          if (!entry.info || group.whole || !entry.info.whole)
+            entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.reply?.star || null,
+              seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
+          entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
+          // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
+          for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
+        }
+        for (const [id, entry] of ledger.entries) if (!loaded.has(entry)) {
+          // A native message can gain another block: its uuid or partial flag changes while its item key and position
+          // stay the same. Replace that represented message, but keep rounds merely outside the resident window.
+          if (entry.info.epoch === epoch && present.has(entry.info.seq)) ledger.entries.delete(id);
+          else { entry.node = null; entry.nodes = []; }
+        }
+        const order = entry => [ledger.epochs.indexOf(entry.info.epoch), entry.info.receipt];
+        list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
+          const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
+        });
+        tail = !history && end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null;
+        const live = tail?.target ? tail : null;
+        ledger.input = {items, elements: items.slice(), length: items.length, epoch, end, history, outline, tasks: ids};
+        ledger.memo = {list, rows, whole, lo, hi, tail, tailNodes: rows.map(row => row.node).filter(Boolean),
+          placed: items.map(item => ({seq: item.seq, node: item.node})),
+          liveOut: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null, epoch}};
       }
-      if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
-      for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
-        ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
-      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity, hi = seqs.length ? Math.max(...seqs) : -Infinity;
-      let all = items;
-      if (outline && (history || outline !== ledger.outline) && outline.epoch === epoch && outline.end >= lo) {
-        ledger.outline = outline;
-        all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
-      }
-      for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
-        ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
-      const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
-      // A stored marker first found in the earlier outline replaces provisional run metadata, not any item favorite.
-      // Retain it for a window with no marker of its own; an archive epoch change starts its map afresh.
-      if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
-      const {groups, rows, whole} = split(all, history, exact);
-      const loaded = new Set(), present = new Set(all.map(item => item.seq));
-      for (const group of groups) {
-        const facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
-        const id = facts.readKey || group.end.uuid || 'seq:' + epoch + ':' + group.end.seq;
-        let entry = ledger.entries.get(id);
-        if (!entry) ledger.entries.set(id, entry = {id, read: null, info: null});
-        if (!entry.info || group.whole || !entry.info.whole)
-          entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.final?.star || null,
-            seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
-        entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
-        // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
-        for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
-      }
-      for (const [id, entry] of ledger.entries) if (!loaded.has(entry)) {
-        // A native message can gain another block: its uuid or partial flag changes while its item key and position
-        // stay the same. Replace that represented message, but keep rounds merely outside the resident window.
-        if (entry.info.epoch === epoch && present.has(entry.info.seq)) ledger.entries.delete(id);
-        else { entry.node = null; entry.nodes = []; }
-      }
-      const order = entry => [ledger.epochs.indexOf(entry.info.epoch), entry.info.receipt];
-      const list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
-        const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
-      });
       let above = 0, below = 0, total = 0, first = null; const loose = [];
       for (const entry of list) {
         // Dan's explicit marks alone decide (the store's default rule for a round he never marked).
@@ -326,14 +372,19 @@
       }
       if (loose.length && on) {
         const v = viewport.getBoundingClientRect();
-        const top = items.find(item => item.node?.isConnected && item.node.getClientRects().length && item.node.getBoundingClientRect().bottom > v.top);
+        const top = ledger.memo.placed.find(({node}) => node?.isConnected && node.getClientRects().length && node.getBoundingClientRect().bottom > v.top);
         for (const entry of loose) if (top && entry.info.seq < top.seq) above++; else below++;
       }
-      const tail = !history && end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
-      const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
-      const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
-      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
-        live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null, epoch}};
+      const live = ledger.memo.liveOut, judged = ledger.judged;
+      const fresh = !!live && ledger.memo.tailNodes.some(node => unseen.has(node));
+      const working = fresh && ledger.memo.tailNodes.some(node => unseen.has(node) && where(node) === 'below');
+      // The list version moves on a new or regrouped call, and on a repeat only when the listed rounds could have changed.
+      const moved = !repeat || !judged || (first?.id ?? null) !== judged.first || !!live !== judged.live ||
+        list.some(entry => !judged.reads.has(entry) || judged.reads.get(entry) !== entry.read);
+      if (moved) ledger.version = (ledger.version || 0) + 1;
+      ledger.judged = {first: first?.id ?? null, live: !!live, reads: new Map(list.map(entry => [entry, entry.read]))};
+      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list, version: ledger.version,
+        live};
     }
     // @beacon[
     //   id=opc-pane@notedPlaces,
@@ -457,17 +508,48 @@
   //   id=opc-pane@listSummary,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Reads the painted rows' layout only; the pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
+  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Each counted entry's place is remembered in content coordinates (its rectangle less the list's own top plus its scroll), and read afresh only when the list's children, its width or a note fold or a saved note moved; otherwise only the entries the last pass inserted or rewrote are read, and their height change moves every entry below them as each sat before the pass, so a list scroll or one changed mark reads no other entry. The pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
   // ]
   function listSummary(list, rounds) {
-    const s = rounds || none, spans = new Map(), v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
-    if (v && v.height > 0) for (const li of list.children) {
-      if (!(li.dataset.state === 'first' || li.dataset.state === 'unread' || li.dataset.unread)) continue;
-      const r = li.getBoundingClientRect(), span = spans.get(li.dataset.round);
-      spans.set(li.dataset.round, span ? {top: Math.min(span.top, r.top), bottom: Math.max(span.bottom, r.bottom)} : {top: r.top, bottom: r.bottom});
+    const s = rounds || none, v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
+    const counted = li => li.dataset.state === 'first' || li.dataset.state === 'unread' || li.dataset.unread;
+    const scroll = v ? (list.scrollTop ?? 0) : 0;
+    let spans = new Map();
+    if (v && v.height > 0) {
+      const width = list.clientWidth, children = list.children.length;
+      const place = li => { const r = li.getBoundingClientRect(); return {top: r.top - v.top + scroll, bottom: r.bottom - v.top + scroll}; };
+      if (!(list._roundSpans instanceof Map) || list._roundSpansStale || width !== list._roundSpansWidth || children !== list._roundSpansLength) {
+        // A full measure: no place is known yet, or the list's structure or width moved, or a note fold or saved note did.
+        list._roundSpans = spans; list._roundSpansWidth = width; list._roundSpansLength = children; list._roundSpansStale = false; list._roundsRewritten = [];
+        for (const li of list.children) if (counted(li)) spans.set(li, place(li));
+      } else {
+        // Only the entries the last pass inserted or rewrote are read. Each height change moves the entries that sat
+        // below that entry before the pass, judged by their places as stored, never by a place already moved here.
+        spans = list._roundSpans;
+        const moves = [], measured = [];
+        for (const {li, before} of list._roundsRewritten || []) {
+          if (!li.isConnected) continue;
+          const now = place(li);
+          if (before) { const d = (now.bottom - now.top) - (before.bottom - before.top); if (d) moves.push([before.bottom, d]); }
+          measured.push([li, now]);
+        }
+        if (moves.length) for (const span of spans.values()) {
+          let d = 0;
+          for (const [at, by] of moves) if (span.top >= at) d += by;
+          if (d) { span.top += d; span.bottom += d; }
+        }
+        for (const [li, now] of measured) if (counted(li)) spans.set(li, now); else spans.delete(li);
+        list._roundsRewritten = [];
+      }
     }
+    const byRound = new Map();
+    for (const [li, r] of spans) {
+      const span = byRound.get(li.dataset.round);
+      byRound.set(li.dataset.round, span ? {top: Math.min(span.top, r.top), bottom: Math.max(span.bottom, r.bottom)} : r);
+    }
+    const viewBottom = scroll + (v ? v.height : 0);
     let above = 0, here = 0, below = 0;
-    for (const r of spans.values()) if (r.bottom <= v.top + 1) above++; else if (r.top >= v.bottom - 1) below++; else here++;
+    for (const r of byRound.values()) if (r.bottom <= scroll + 1) above++; else if (r.top >= viewBottom - 1) below++; else here++;
     const parts = [above && '↑' + above, here && '●' + here, below && '↓' + below].filter(Boolean), say = n => n + (n === 1 ? ' unread round' : ' unread rounds');
     const text = (parts.length ? parts.join(' ') : s.total ? s.total + ' unread' : 'Nothing unread') + (s.streaming ? ' ⋯' : '');
     const where = parts.length ? [above && say(above) + ' above in this list', here && say(here) + ' in view', below && say(below) + ' below in this list'].filter(Boolean) :
@@ -647,15 +729,16 @@
   // The jump's content width is the measure (a pinned line must not be read as the natural width). A paint while the
   // scrollbar is already gone keeps the classic width in the pin, so the scrollbar's return does not rewrap either.
   // An overlay scrollbar is 0 and, never having been seen, pins nothing: a real iPhone is unchanged. Desktop lists are
-  // not this id, and are not touched.
-  function pinPhoneRoundLines(list, nodes) {
+  // not this id, and are not touched. A pass whose scrollbar width is what the last pin used pins only the entries it
+  // rewrote or created (changed); any other pass pins every entry it was given.
+  function pinPhoneRoundLines(list, nodes, changed) {
     if (list.id !== 'm-rounds-list') return;
     const view = list.ownerDocument.defaultView, root = list.ownerDocument.documentElement;
     const bar = view && root ? Math.max(0, Math.round(view.innerWidth - root.clientWidth)) : 0;
     const classic = Math.max(bar, list._roundBar || 0);
     if (!classic) return;
     const lines = [], ends = [];
-    for (const li of nodes) {
+    for (const li of (classic === list._roundBar ? changed : nodes)) {
       const text = li.jumpButton?.querySelector('.round-text');
       if (!text) continue;
       const line = text.querySelector('.round-line'), end = text.querySelector('.round-end');
@@ -672,19 +755,39 @@
     for (const el of ends) { el.style.width = 'calc(100% + ' + barPx + ')'; el.style.maxWidth = cap; }
     list._roundBar = classic;
   }
+  // Two paint keys equal element for element: the rule the Rounds pass keys compare by (sessions.js samePass).
+  function samePaint(a, b) { return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]); }
+  // Everything one Rounds-list entry is drawn from: the row and its round, the message or reply text and place, the wake
+  // label, the tools and times, the opened round, its ☆, and the store, marks, menus, hold, width and note the body reads.
+  // ROW_PAINT_WIDTH is where the list's width sits in the result (the note text stays last: step 7 compares it there).
+  const ROW_PAINT_WIDTH = 39;
+  function rowPaintKey(row, ctx) {
+    const {round: {id, info, state, read}, message, key, item, whole} = row;
+    return [key, id, state, read,
+      message?.seq, message?.uuid, message?.time, message?.head, message?.tail,
+      info.wake?.icon, info.wake?.label, info.wake?.kind, info.you?.length || 0,
+      info.whole, !!info.final, info.outcome,
+      info.reply?.head, info.reply?.tail, info.reply?.seq, info.reply?.uuid, info.reply?.time,
+      info.tools, info.start, info.end, info.readKey, info.epoch, info.seq,
+      item?.key, whole?.seq, whole?.uuid, whole?.role,
+      ctx.opened != null && ctx.opened === id,
+      !!ctx.store && !!item && ctx.store.isStarred(item.key),
+      !!ctx.store, ctx.notes, ctx.menus, !!ctx.marks, !!ctx.press.open, ctx.you, ctx.width,
+      ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null];
+  }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. On the phone list, a classic document scrollbar's width is pinned into each preview line so hiding that scrollbar does not rewrap the row; an overlay scrollbar pins nothing.,
+  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created. Geometry is read before the writes, then in one batch after them, a second only for a clip above the reading position; a classic phone scrollbar pin has its own reads before its width writes. Reading-place correction adds only what native scroll anchoring left, and every pass that changed an entry flushes handle-links after its mutation records, leaving no scan for an unchanged pass. The phone pin keeps a hidden document scrollbar from rewrapping previews; an overlay scrollbar pins nothing. Each entry's ⋯ takes the host's Copy text source (rowSource), a getter for that row's whole message that is not a paint input; the phone passes none.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null}) {
-    const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
+  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null}) {
+    const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
     const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
     const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function', menus = !!store && typeof store.itemMenu === 'function';
     const folds = notes ? roundNoteFolds(list) : list.roundNoteFolds;
-    if (folds) { folds.actions.hidden = !notes; folds.onLayout = onNoteLayout; }
+    if (folds) { folds.actions.hidden = !notes; folds.onLayout = (...args) => { list._roundSpansStale = true; return onNoteLayout?.(...args); }; }
     const press = wireHold(list); press.open = typeof hold === 'function' ? li => hold({round: li.dataset.round, message: li.message, item: li.whole, what: li.what, li}) : null;
     const listed = s.rounds.map(entry => ({id: entry.id, info: entry.info, read: entry.read,
       state: entry.id === s.first ? 'first' : entry.read === false ? 'unread' : 'read'}));
@@ -701,12 +804,37 @@
     // unread round is always listed whole: the ★ view must never hide what the Rounds pill counts (open threads).
     const fresh = state => state === 'first' || state === 'unread';
     for (const row of rows) if (!only || row.item && store.isStarred(row.item.key) || fresh(row.round.state)) shown.add(row.key);
-    // The first row in the list's view and where it sits, so rows placed above it leave the list's reading position.
-    const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
-    const at = anchor?.getBoundingClientRect().top, width = list.clientWidth, measure = [];
+    // The pass's plan, from the paint keys alone: an entry whose key is unchanged is reused with no DOM call of any kind.
+    const view = list.getBoundingClientRect?.(), width = list.clientWidth, measure = [];
     const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-    const nodes = rows.filter(row => shown.has(row.key)).map(({round: {id, info, state, read}, message, key, item, whole}) => {
-      let li = keep.get(key);
+    const ctx = {store, notes, menus, marks, press, opened, you, width};
+    const plan = rows.filter(row => shown.has(row.key)).map(row => {
+      const li = keep.get(row.key) || null, sig = rowPaintKey(row, ctx);
+      return {row, li, sig, reuse: !!li && samePaint(li.paintKey, sig)};
+    });
+    const planned = new Set(); for (const step of plan) if (step.li) planned.add(step.li);
+    const removed = [...keep.values()].filter(li => !planned.has(li));
+    const retained = plan.filter(step => step.li);
+    let moved = false;
+    for (let i = 0, at = 0; i < had.length && !moved; i++) if (planned.has(had[i]) && had[i] !== retained[at++].li) moved = true;
+    const structural = plan.some(step => !step.li) || removed.length > 0 || moved;
+    // The pass's geometry, read before its first write: on a structural pass the first entry crossing the list's view
+    // (and where it sat), and every entry about to be rewritten, its box in content coordinates to keep the reading place.
+    const scrollBefore = list.scrollTop;
+    const anchor = structural && view ? had.find(li => li.getBoundingClientRect().bottom > view.top) : null;
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    let noteChanged = false, shift = 0;
+    const above = [];
+    for (const step of plan) if (step.li && !step.reuse && view) {
+      const box = step.li.getBoundingClientRect();
+      step.before = {top: box.top - view.top + scrollBefore, bottom: box.bottom - view.top + scrollBefore};
+      if (!anchor && step.before.bottom <= scrollBefore) above.push(step);
+    }
+    const starts = [], rewritten = [];
+    const nodes = plan.map(({row: {round: {id, info, state, read}, message, key, item, whole}, li: kept, sig, reuse, before}, i) => {
+      if (reuse) return kept;
+      starts.push([measure.length, i]);
+      let li = kept;
       if (!li) {
         li = doc.createElement('li'); li.dataset.key = key;
         const button = doc.createElement('button'); button.type = 'button'; button.className = 'round-jump';
@@ -807,20 +935,54 @@
       // never asked: one conversation's view), ↩ Reply, Copy, ⤢ Large view (this row's own press-and-hold reader) and
       // Delete note. Only with the real store, on a row with a starrable item, as its ☆.
       if (menus && item) {
-        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', large: press.open ? () => press.open?.(li) : null}); li.append(li.more); }
+        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', large: press.open ? () => press.open?.(li) : null, copyText: rowSource ? () => (li.whole ? rowSource(li.whole) : Promise.resolve(null)) : null}); li.append(li.more); }
         else store.paint?.(li.more, li.noteItem);
       } else if (li.more) { li.more.remove(); li.more = null; }
+      if (li.paintKey && li.paintKey[li.paintKey.length - 1] !== sig[sig.length - 1]) noteChanged = true;
+      li.paintKey = sig;
+      rewritten.push({li, before: before || null});
       return li;
     });
     const used = new Set(nodes);
     for (const li of keep.values()) if (!used.has(li)) li.remove();
-    nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
-    pinPhoneRoundLines(list, nodes);
+    // Placement by cursor: a retained entry is moved only when its order actually changed, never to seat a new one.
+    let cursor = list.firstChild;
+    for (const li of nodes) { if (li === cursor) cursor = cursor.nextSibling; else list.insertBefore(li, cursor); }
+    pinPhoneRoundLines(list, nodes, rewritten.map(entry => entry.li));
     // A short message takes its start-and-end form only when more than six lines of it would show here (one layout read).
     // The phone pin, when it applies, is already on the line, so this reads the stable width rather than the scrollbar-narrow one.
     const over = measure.map(box => box.firstChild.scrollHeight > box.firstChild.clientHeight + 1);
+    // The width the entries are actually laid out at: an empty list gains its scrollbar as this pass fills it, so the
+    // width read before the writes is not the one the clips below are measured in. That settled width is what the keys
+    // remember, so the next pass reuses these entries instead of repainting the whole list for a bar it drew itself.
+    const settled = list.clientWidth;
+    // A clip written above the reading position moves it: only then is the shift read again, after that write.
+    const owner = k => { let j = -1; for (const [at, index] of starts) { if (at > k) break; j = index; } return j; };
+    const anchorAt = anchor ? nodes.indexOf(anchor) : -1;
+    const late = over.some((yes, k) => yes && (anchor ? owner(k) < anchorAt : above.some(step => step.li === nodes[owner(k)])));
+    const measureShift = () => {
+      if (anchor) return anchor.isConnected ? anchor.getBoundingClientRect().top - anchorTop : 0;
+      if (!rewritten.length) return 0;
+      let sum = 0;
+      for (const step of above) if (step.li.isConnected) {
+        const box = step.li.getBoundingClientRect();
+        sum += (box.bottom - box.top) - (step.before.bottom - step.before.top);
+      }
+      // The browser may already have anchored this growth: correct only the scroll it has not supplied.
+      return scrollBefore + sum - list.scrollTop;
+    };
+    if (!late) shift = measureShift();
     measure.forEach((box, i) => { if (over[i]) box.dataset.clip = 'split'; });
-    if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
+    if (late) shift = measureShift();
+    if (Math.abs(shift) >= 1) list.scrollTop += Math.round(shift);
+    // For the list's head: the entries this pass rewrote (with where each sat before) and whether its spans are stale.
+    list._roundsRewritten = rewritten;
+    list._roundSpansStale = structural || noteChanged || !!list._roundSpansStale;
+    if (settled !== width) for (const {li} of rewritten) li.paintKey[ROW_PAINT_WIDTH] = settled;
+    // A pass that changed entries ends by running handle-links' debounced scan of them now, so the decoration of
+    // these entries lands in the pass that made them, never as visits during a later, unrelated one. The microtask runs
+    // after the page's own mutation records are delivered, which is what fills the scanner's pending set.
+    if (structural || rewritten.length) queueMicrotask(() => globalThis.opcHandleLinks?.flush?.());
     return nodes.length;
   }
   // A row's ☆ tapped: its own item (Dan's message, or the round's final reply) is starred, or unstarred if it is. The store
