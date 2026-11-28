@@ -6214,19 +6214,46 @@
       return ids;
     }
 
-    // @beacon[
-    //   id=opc-pane@classifyClaudeTurns,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Paints turn roles and flags for mounted rows from each row's projected facts, which stay current while selected words are held in the painter; Rounds membership is the Rounds owner's (conversation-rounds.js), from the same facts.,
-    // ]
-    function classify() {
+    function roleChanges(patch,order) {
       const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
-      const {order,rowsById}=snapshot();
-      for(const key of order){const row=views.get(key),f=row?.facts;if(!f || model.lookupRow(key)?.deferred)continue;row.silent=f.empty && f.display.silent;}
+      let full=!patch || state.roleChild!==child || state.roleWho!==who;
+      const keys=new Set([...(patch?.head || []),...(patch?.tail || []),...(patch?.paint || [])]);
+      for(const key of patch?.rebound || [])
+        if(model.lookupRow(key)?.signature!==views.get(key)?.roleSig)keys.add(key);
+      if((patch?.remove || []).some(item=>item.side==='tail') && order.length)keys.add(order[order.length-1]);
+      const idx=new Set(),rows=[],lo=snapshot().coverage.lo;
+      for(const key of keys) {
+        const record=model.lookupRow(key),row=views.get(key),at=record?.seq-lo;
+        if(row)rows.push(row);
+        if(Number.isSafeInteger(lo) && Number.isSafeInteger(record?.seq) && order[at]===record.key)idx.add(at);
+        else full=true;
+      }
+      return {full,idx:[...idx].sort((a,b)=>b-a),rows};
+    }
+    function roleRegions(changes,order) {
+      const n=order.length;
+      if(changes.full)return n?[[0,n-1]]:[];
+      const boundary=i=>{const f=views.get(order[i])?.facts;return !!f && (f.result || (!f.empty && f.display.role==='user' && f.prose.hasProse));};
+      const regions=[];
+      for(const at of changes.idx) {
+        const next=regions[regions.length-1];
+        if(next && at>=next[0])continue;
+        let lo=at,hi=at;
+        while(lo>0 && !boundary(lo-1))lo--;
+        // A changed boundary can join the region already scanned above it; do not scan that round twice.
+        while(hi+1<n && (!next || hi+1<next[0]) && !boundary(hi+1))hi++;
+        if(next && hi+1===next[0]){next[0]=lo;continue;}
+        regions.push([lo,hi]);
+      }
+      return regions;
+    }
+    function paintRoles(order,lo,hi,child,who) {
       let toolsAhead=false;
-      for(let i=order.length-1;i>=0;i--) {
+      for(let i=hi;i>=lo;i--) {
         const row=views.get(order[i]),f=row?.facts;if(!f)continue;
+        const record=model.lookupRow(order[i]),held=!!record?.deferred;
+        row.roleSig=record?.signature;
+        if(!held)row.silent=f.empty && f.display.silent;
         let turn=null,label=String(f.kind);
         if(f.result)toolsAhead=false;
         else if(f.empty)label='';
@@ -6242,7 +6269,7 @@
           else label=who;
         } else if(f.kind==='task')label='Task observation';
         for(const name of TURNS)row.node.classList.toggle(name,name===turn);
-        if(!model.lookupRow(order[i])?.deferred) {
+        if(!held) {
           row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
           row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
         }
@@ -6250,7 +6277,20 @@
         // Claude blocks only (answer, tools, thinking, prose): the model/level recorded on that message.
         if(row.model)text(row.model,f.kind==='assistant' && label && row.turnModel?row.turnModel.text:'');
       }
-      markRunning(child);
+    }
+    // @beacon[
+    //   id=opc-pane@classifyClaudeTurns,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=Paints turn roles, labels, captions and flags from each row's C2 facts (display.role and prose, never legacy text), only over a page's changed rows and their round: from the nearest boundary before each change (a user message with prose or a result receipt) to the nearest after it, or to the window's edge where no boundary is resident, so the whole window only when one round fills it or the changes span it. A full pass otherwise happens only when no patch was recorded, a change cannot be placed, or the view's subagent or speaker inputs changed. A row whose newer version is held keeps the hiding classes (silent, flagged, quiet) its painted version gave it until release. Rounds membership is the Rounds owner's (conversation-rounds.js), from the same facts.,
+    // ]
+    function classify() {
+      const patch=state.rolePatch;state.rolePatch=null;
+      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
+      const {order}=snapshot(),changes=roleChanges(patch,order);
+      for(const [lo,hi] of roleRegions(changes,order))paintRoles(order,lo,hi,child,who);
+      state.roleChild=child;state.roleWho=who;
+      markRunning(child,Date.now(),changes.rows);
     }
     // @beacon[
     //   id=opc-pane@paintCallTime,
@@ -6284,9 +6324,9 @@
     //   id=opc-pane@markRunningCalls,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Yellow conversation call plus its ticking elapsed time, from evidence only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it; the host must record a working activity state — unknown, idle or an offline read never claims one), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy (a fresh fact, not a failed read) and it is pending or streaming after the last end-of-turn receipt; idle, unknown and stale busy never mark one, and a background subagent's own status is not consulted.,
+    //   comment=Yellow conversation call plus its ticking elapsed time, from evidence only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it; the host must record a working activity state — unknown, idle or an offline read never claims one), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy (a fresh fact, not a failed read) and it is pending or streaming after the last end-of-turn receipt; idle, unknown and stale busy never mark one, and a background subagent's own status is not consulted. Each pass visits only the changed rows' calls, the calls already marked running, the round under way's calls (rows after the last result receipt) and, in a subagent view, the calls still pending; every other call keeps what its last paint gave it.,
     // ]
-    function markRunning(child,now=Date.now()) {
+    function markRunning(child,now=Date.now(),changed=[]) {
       const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
       let busy=false;
       if(isOpenCode(session)) {
@@ -6294,18 +6334,28 @@
         busy=state.ocBusyFact===true && !state.observationError && age<=BUSY_FACT_MS;
       } else if(host) busy=!state.observationError && WORKING_ACTIVITY.has(state.liveState?.activity?.state);
       const childRunning=child && typeof session.agentId==='string' && runningAgents(state.childParent).has(session.agentId);
-      let open=true;
-      const {order}=snapshot();
-      for(let i=order.length-1;i>=0;i--) {
-        const row=views.get(order[i]);if(!row?.facts)continue;
-        if(row.facts.result)open=false;
-        for(const call of row.calls) {
-          const running=RUNNING.includes(call.status) && (child?childRunning:busy && open);
-          call.running=running;call.node.classList.toggle('running',running);
-          const title=call.node.children?.[0];
-          if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
-           paintCallTime(call,now);
+      state.runningCalls ||= new Set();state.pendingCalls ||= new Set();
+      const visit=new Set(state.runningCalls),openCalls=new Set();
+      for(const row of changed)for(const call of row?.calls || [])visit.add(call);
+      if(child)for(const call of state.pendingCalls)visit.add(call);
+      else if(busy) {
+        const {order}=snapshot();let i=order.length-1;
+        while(i>=0) {
+          const row=views.get(order[i--]);if(!row?.facts)continue;
+          if(row.facts.result)break;
+          for(const call of row.calls){openCalls.add(call);visit.add(call);}
         }
+      }
+      for(const call of visit) {
+        if(call.node.isConnected===false){state.runningCalls.delete(call);state.pendingCalls.delete(call);continue;}
+        const pending=RUNNING.includes(call.status),open=openCalls.has(call);
+        if(pending)state.pendingCalls.add(call);else state.pendingCalls.delete(call);
+        const running=pending && (child?childRunning:busy && open);
+        call.running=running;call.node.classList.toggle('running',running);
+        const title=call.node.children?.[0];
+        if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
+        paintCallTime(call,now);
+        if(running)state.runningCalls.add(call);else state.runningCalls.delete(call);
       }
     }
     // @beacon[
@@ -6351,9 +6401,11 @@
     //   id=opc-conversation@adoptFacts,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Patch-time fact adoption: before presentRun, adopts the current model record of each rebound row the patch did not paint (held by a selection) and, when its signature changed, repaints that row's head, rail states, note line and tool bars from current facts while its prose and thinking stay painted (the one held-row rule); attaches or samples nothing.,
+    //   comment=Patch-time fact adoption: before presentRun, adopts the current model record of each rebound row the patch did not paint (held by a selection) and, when its signature changed, repaints that row's head, rail states, note line and tool bars from current facts while its prose and thinking stay painted (the one held-row rule); attaches or samples nothing. It also records the patch (state.rolePatch) for the classify that presentRun runs next.,
     // ]
     function adoptFacts(patch) {
+      // Records this page's changes for the classify immediately after fact adoption.
+      state.rolePatch=patch;
       const painted=new Set(patch.paint || []);
       for(const key of patch.rebound || []) {
         if(painted.has(key))continue;
