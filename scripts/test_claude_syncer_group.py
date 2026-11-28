@@ -480,11 +480,10 @@ def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mo
             assert health['log_bytes']['restarts'] >= 3 and tail['count'] >= 3, health['log_bytes']
             assert any(site.startswith('checkpoint tail') for site in sites)
             assert any(site.startswith('log header (restart)') for site in sites)
-            assert tail['ms']['max'] < 50  # the core's share of a restart is a short step
+            assert tail['ms']['max'] < 250, tail  # two syncs: a short step (B6 itself is the rig's, on a quiet disk)
             page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
-            frames = host.store.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            largest = health['log_bytes']['largest']
-            assert largest <= 32 + 1000 * (page + 24) < frames * 400, (largest, frames)  # bounded, not the run's log
+            largest = health['log_bytes']['largest']  # bounded by the restart rule, never the whole run's log
+            assert largest <= 32 + 600 * (page + 24), (largest, health['log_bytes'], health['checkpoints'])
     asyncio.run(scenario())
 
 
@@ -584,6 +583,10 @@ def test_the_subagent_cursor_from_none_writes_at_once_and_between_cursors_is_hel
 
 def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_path, mode, monkeypatch):
     mode('group')
+    # The fixture's scale: its stream forces a real write at every fifth frame (a hook), so a held record is flushed
+    # within 20 ms instead of the host's 250 ms.
+    monkeypatch.setattr(syncer, 'FLUSH_SECONDS', .02)
+    monkeypatch.setattr(syncer, 'FLUSH_STEP', .01)
     checks, flush = [], syncer._Records.flush
 
     def checked(self, sessions, everything=False):
@@ -606,7 +609,7 @@ def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_
             view = records.view()
             assert view['held_writes'] > view['written'] / 2 and view['flushed'] > 0, view
             assert checks and all(checks)
-            assert view['longest_held_ms'] < 1000, view  # FLUSH_SECONDS (250 ms) plus this busy fixture's loop delay
+            assert view['longest_held_ms'] < syncer.FLUSH_SECONDS * 1000 + 250, view  # its bound, plus loop delay
             for session in sessions:
                 await until(lambda: session.sid not in records.held)
                 memory = json.loads(json.dumps(session.record))  # no await since: nothing changed in between

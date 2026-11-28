@@ -1159,12 +1159,16 @@ class Syncer:
             self.helpers.submit(asked)
         frames, _, page, change, salt = self._shm()
         pending = self.store.commit_seq > self.durable_seq or (change is not None and change != self.synced_change)
-        if self.waiters or (pending and now - self.last_log >= LOG_IDLE_SECONDS):
+        # A waiter the last log sync already covered is only waiting for the loop's wake: no second sync for it.
+        waiting = max((seq for seq, _, _ in list(self.waiters)), default=0) > self.durable_seq
+        synced = False
+        if waiting or (pending and now - self.last_log >= LOG_IDLE_SECONDS):
             self._log_round()
+            synced = True
         self.cycles += 1
         self.last_cycle = time.monotonic()
         self.cpu += time.thread_time() - started_cpu
-        if shrunk or self.waiters:
+        if shrunk or (synced and self.waiters):
             self.loop.call_soon_threadsafe(self._wake, self.durable_seq, shrunk)
 
     def _sync_fds(self, fds):
