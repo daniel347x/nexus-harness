@@ -22,7 +22,10 @@ fast with four tabs open? It runs
 It measures at the pane, per list (Programs week, Managers, the live set): requests, failures, median, 99th
 percentile and slowest, over every page, over the first pages (the ones that walk the host) and over whole list
 reads (first page through last, linked by cursor); and the pane's own share: a request's time less the time its
-thread spent blocked on the host socket and waiting for another request's shared walk (``_InventoryFlight``).
+thread spent blocked on the host socket and waiting for another request's shared walk (``_InventoryFlight``, while
+it exists) or for the held rows' lock while another request follows the host (``HeldRows``). The held rows fill once
+per pane process: with FOUR_TAB_WARM=1 (the default) one first Programs page fills them before the tabs open, timed
+and reported apart (``held_fill``), with the host calls of the run counted by kind.
 
 Run it only through the pane's isolated runner (a private HOME: none of Dan's settings), on its own:
 
@@ -403,6 +406,31 @@ class TimedSocket:
         return getattr(self._real, name)
 
 
+class TimedLock:
+    """The held rows' lock, unchanged, with the time this thread waits to take it counted as shared: another request
+    is following the host meanwhile, which is that request's host time and own time, not this one's."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def acquire(self, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return self._real.acquire(*args, **kwargs)
+        finally:
+            WAITS.shared += time.perf_counter() - started
+
+    def release(self):
+        return self._real.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
 class Log:
     """Every pane request of the run, and the cursor chains that make whole list reads."""
 
@@ -602,6 +630,14 @@ def _text(report):
                      + (f" ({reader_cpu / refreshes:.2f} s per Programs refresh at most, {refreshes} refreshes)"
                         if reader_cpu and refreshes else '')
                      + f"; Reader at end: {json.dumps(host.get('reader_at_end'))}")
+    fill = report.get('held_fill')
+    if fill:
+        lines.append(f"held rows filled before the tabs opened: one first Programs page in {fill['seconds']} s "
+                     f"({fill['held_rows']} rows held; host calls {json.dumps(fill['host_calls'], sort_keys=True)}"
+                     f"{'; error ' + fill['error'] if fill['error'] else ''})")
+    if report.get('host_calls') is not None:
+        lines.append(f"host calls during the tabs' run: {json.dumps(report['host_calls'], sort_keys=True)}"
+                     + (f"; held at the end: {json.dumps(report['held_end'])}" if report.get('held_end') else ''))
     machine = report.get('machine') or {}
     if machine:
         lines.append(f"machine: load {machine['before'].get('loadavg')} → {machine['after'].get('loadavg')} on "
@@ -699,12 +735,36 @@ def test_four_tab_proof():
                     self.done = TimedEvent()
 
             flight = patch.object(live, '_InventoryFlight', TimedFlight)
+        host_calls, real_call = {}, live.PaneHostClient.call
+
+        def counted_call(client, method, **params):
+            kind = (method + (' window' if 'window_days' in params else ' programs' if 'programs' in params else
+                              ' ids' if 'execution_ids' in params else ' live' if params.get('live') else
+                              ' role' if 'role' in params else '') + (' page' if params.get('cursor') else ''))
+            host_calls[kind] = host_calls.get(kind, 0) + 1
+            return real_call(client, method, **params)
         log = Log()
         names = ['desktop-1', 'desktop-2', 'desktop-3', 'phone']
-        with patch.object(live, 'connect_host_socket', timed_connect), flight:
+        with patch.object(live, 'connect_host_socket', timed_connect), flight, \
+                patch.object(live.PaneHostClient, 'call', counted_call):
             facade = live.ClaudeFacade(ClaudeReader([]), live.PaneHostClient(socket_path),
                                        command_client=live.PaneManagerClient(socket_path),
                                        names=claude_launch.SessionNames(), universe_state=server._session_universe)
+            held = getattr(facade, 'held_rows', None)
+            if held is not None:  # a request waiting while another one follows the host: not the pane's own time
+                held.lock = TimedLock(held.lock)
+            if held is not None and os.environ.get('FOUR_TAB_WARM', '1') == '1':
+                # The held rows fill once per pane process (and once per host process): filled before the tabs open,
+                # timed as one first Programs page, and reported beside the steady state the tabs measure.
+                started = time.perf_counter()
+                try:
+                    page, fill_error = facade.sessions(storeRef=facade.store_ref, view='week'), None
+                except Exception as error:  # noqa: BLE001 - reported; the run goes on
+                    page, fill_error = None, repr(error)
+                report['held_fill'] = {'seconds': round(time.perf_counter() - started, 3), 'error': fill_error,
+                                       'first_page_rows': len((page or {}).get('sessions') or ()),
+                                       'host_calls': dict(host_calls), 'held_rows': len(held.rows)}
+                host_calls.clear()
             servers = []
             for name in names:
                 httpd = ThreadingHTTPServer(('127.0.0.1', 0), timed_handler(server, name, log))
@@ -747,7 +807,10 @@ def test_four_tab_proof():
         report.update(tabs=tabs, wall_seconds=round(wall, 1),
                       pane_cpu_seconds=round((used.user - cpu.user) + (used.system - cpu.system), 1),
                       summary=summarize(log, names), browser={k: browser.get(k) for k in ('error', 'tabs', 'samples')},
-                      driver_exit=driver.returncode)
+                      driver_exit=driver.returncode, host_calls=dict(host_calls))
+        if held is not None:
+            report['held_end'] = {'rows': len(held.rows), 'windows': sorted(held.windows),
+                                  'programs': len(held.programs), 'version': held.version}
         report['bar'] = bar(report['summary'])
         if standin is not None:
             standin.send_signal(signal.SIGTERM)

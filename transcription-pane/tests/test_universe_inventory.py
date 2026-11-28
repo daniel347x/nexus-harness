@@ -16,7 +16,7 @@ from oc_history_settings import load
 from oc_pins import SessionPins
 from claude_headless.host import list_view, program_activity
 from claude_reader import ClaudeReader, ReaderError
-from claude_live import ClaudeFacade, PaneHostClient
+from claude_live import HOST_INVENTORY_PAGE, ClaudeFacade, PaneHostClient
 from unittest.mock import patch
 from opencode_programs import OpenCodePrograms
 
@@ -366,7 +366,7 @@ class Inventory(unittest.TestCase):
             self.assertNotIn('all', params)
 
     def test_cursors_bind_view_but_manager_and_live_cursors_do_not(self):
-        host = FakeHost([record(n, days=1) for n in range(1, 70)])
+        host = FakeHost([record(n, days=1) for n in range(1, HOST_INVENTORY_PAGE + 6)])  # more than a page
         facade = self.facade(host)
         first = facade.sessions(storeRef=facade.store_ref, view='week')
         with self.assertRaises(ReaderError) as caught:

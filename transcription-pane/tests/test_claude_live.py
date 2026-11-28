@@ -268,7 +268,7 @@ class LiveTests(unittest.TestCase):
         original = self.host.call
         health_calls = []
         records = [{**self.host.record, 'execution_id': 'cc-' + str(n), 'native_uuid': str(n)}
-                   for n in range(65)]
+                   for n in range(claude_live.HOST_INVENTORY_PAGE + 1)]
 
         def call(method, **params):
             if method == 'health':
@@ -279,7 +279,7 @@ class LiveTests(unittest.TestCase):
         with patch.object(self.host, 'call', side_effect=call):
             first = self.reader.sessions()
             self.assertEqual(first.get('listWindowDays'), 7)
-            self.assertEqual(len(first['sessions']), 64)
+            self.assertEqual(len(first['sessions']), claude_live.HOST_INVENTORY_PAGE)
             self.assertEqual(len(health_calls), 1)
             second = self.reader.sessions(cursor=first['nextCursor'])
             self.assertEqual(len(second['sessions']), 1)

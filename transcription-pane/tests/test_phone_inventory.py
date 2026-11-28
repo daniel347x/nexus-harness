@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
-from claude_live import ClaudeFacade
+from claude_live import HOST_INVENTORY_PAGE, ClaudeFacade
 from claude_reader import ClaudeReader
 from test_claude_lockout_batch_a import FleetHost, host_record
 
@@ -126,9 +126,10 @@ class PhoneInventoryTests(unittest.TestCase):
                 history_scan.assert_not_called()
 
     def test_more_than_64_managers_continuations_bound_to_role_and_independent_scans(self):
-        self.install([record(n + 1, started_at=n + 1) for n in range(70)])
+        count = HOST_INVENTORY_PAGE + 6  # more than one page of Managers
+        self.install([record(n + 1, started_at=n + 1) for n in range(count)])
         first = self.request(role='Manager')[1]
-        self.assertEqual(len(first['sessions']), 64)
+        self.assertEqual(len(first['sessions']), HOST_INVENTORY_PAGE)
         self.assertTrue(first['hasMore'])
         cursor = first['nextCursor']
         self.assertEqual(self.request(cursor=cursor)[0], 400)  # cannot silently become an all-role scan
@@ -140,7 +141,7 @@ class PhoneInventoryTests(unittest.TestCase):
             self.assertEqual(code, 200, tail)
             history_scan.assert_not_called()
         combined = first['sessions'] + tail['sessions']
-        self.assertEqual([r['createdAt'] for r in combined], list(range(70, 0, -1)))
+        self.assertEqual([r['createdAt'] for r in combined], list(range(count, 0, -1)))
         self.assertFalse(tail['hasMore'])
         self.assertIsNone(tail['nextCursor'])
         self.assertEqual(self.request(role='Manager', cursor=second['nextCursor'])[1]['sessions'], tail['sessions'])
