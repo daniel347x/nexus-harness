@@ -7,18 +7,38 @@ were as one-line re-exports (``host.list_live``, ``host.list_kept_regardless_of_
 ``oc_claude.session_row``); a second copy of a rule
 anywhere is a bug (``scripts/test_claude_rules_bite.py`` fails on one).
 
-K0 moved the rules that existed as functions. The rest of §3's rules are stubs here until their lines write them by
-moving today's inline code: ``socket_core`` and ``summary_of`` (inline in ``host.list_view``), ``start_settled`` (the
-record-only clauses of ``Host.finished_at_start``), ``model_key`` and ``quota_group`` (new with the cards).
+K0 moved the rules that existed as functions; line A moved ``socket_core`` and ``summary_of`` (``host.list_view``
+keeps its inline copies only while it is the frozen oracle, contract clarification [ap:BQKQDF] 8) and wrote
+``model_key``, ``quota_group`` and ``has_fault`` with the cards. ``start_settled`` (the record-only clauses of
+``Host.finished_at_start``) is line E's stub. ``RULES_VERSION`` names this file's card-derived rules: any change to
+one of them bumps it, and the Catalog restages every card once, in bounded batches.
 """
+import json
 import math
 import re
+
+RULES_VERSION = 1
+"""The version of the rules a card is derived with (catalog_meta's ``rules_version``); bump it with any rule change."""
 
 LIST_ENDED_STATES = ('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected')
 """The states the pane's ClaudeFacade._ended calls ended (beside an owner gone or draining, or an exit code)."""
 
+LIST_WINDOW_DAYS = 14
+"""Dan's ruling ([ap:WPWZ14]): `list` answers sessions whose most recent turn is within the last two weeks, plus
+anything live or busy regardless of age. `all: true` answers everything, `window_days: N` another window, and
+`execution_ids` (asking by id) every named session; `state` always answers any one session."""
+
+LIST_SUMMARY_OMITS = ('launch', 'synthetic_results', 'native_effective_settings', 'tools', 'mcp_servers',
+                      'result_identities')
+"""The bulky detail fields `list(summary=True)` leaves out: launch argv and paths, the native tool and MCP lists
+and effective-settings dumps (result copies no longer live in records: they are rows of their own, Store.results;
+the two names stay for a record an older host wrote). State, settlement, routing, labels, quota, rate-limit and
+context fields all stay; `state` always answers the full record."""
+
 _PROGRAM_HANDLE = re.compile(r'\[ap:([A-Z0-9]{6})\]')
 _PROGRAM_CORE = re.compile(r'[A-Z0-9]{6}')
+_AP_CORE = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
+_ACCOUNT_KEYS = ('label', 'epoch', 'identity')  # oc_backend.ACCOUNT_KEYS: what names one login and its epoch
 
 
 def recency(record):
@@ -134,11 +154,18 @@ def collection_refusal(record, generation=None):
 #   id=opc@rules.card_of,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record in the shape the oc_* listings use (an OpenCode session dict's useful fields): the card body's base (contract rev 1 §2; oc_claude.session_row re-exports it; line A alone adds §2's extra keys here). Pure.,
+#   comment=One host record as the card body (contract rev 1 §2): the shape the oc_* listings use (oc_claude.session_row re-exports it) plus identity, generation, recency, exit and turn state, pending recovery, account, last input and measured windows; archived is the tombstone's {at, key, by} or False (callers test it by truth). Pure.,
 # ]
 def card_of(record):
-    """One host record in the shape the oc_* listings use (an OpenCode session dict's useful fields)."""
+    """One host record as the card body: the oc_* listings' shape plus §2's keys. ``archived`` is the tombstone's
+    ``{at, key, by}`` (None for what the record lacks) or False, so a caller testing it as a flag reads the same;
+    ``account`` is the generation's login (label, epoch, identity) or None."""
     labels = record.get("labels") or {}
+    archived = record.get("archived")
+    if archived:
+        archived = ({key: archived.get(key) for key in ("at", "key", "by")} if isinstance(archived, dict)
+                    else {"at": None, "key": None, "by": None})
+    account = record.get("account")
     return {"id": record.get("execution_id"), "backend": "claude", "title": labels.get("title") or "",
             "kind": labels.get("kind") or record.get("role"), "quick": bool(labels.get("quick")),
             "role": record.get("role"), "agent": record.get("agent"), "program": record.get("program"),
@@ -146,7 +173,91 @@ def card_of(record):
             "model": record.get("requested_model"), "effort": record.get("requested_effort"),
             "created": record.get("first_launched_at") or record.get("context_generation_started_at"),
             "busy": is_busy(record), "state": record.get("state"), "owner": record.get("owner"), "labels": labels,
-            "archived": bool(record.get("archived"))}   # a tombstone: trimmed into 📦 History, never resumable
+            "archived": archived or False,   # a tombstone: trimmed into 📦 History, never resumable
+            "native_uuid": record.get("native_uuid"), "generation": record.get("generation"), "cwd": record.get("cwd"),
+            "recency": recency(record), "exit_code": record.get("exit_code"), "close_reason": record.get("close_reason"),
+            "primary_turn_open": record.get("primary_turn_open"),
+            "native_session_state": record.get("native_session_state"),
+            "pending_recovery": record.get("pending_recovery"),
+            "account": {key: account.get(key) for key in _ACCOUNT_KEYS} if isinstance(account, dict) else None,
+            "last_input_uuid": record.get("last_input_uuid"), "last_input_at": record.get("last_input_at"),
+            "context_windows": record.get("context_windows")}
+
+
+# @beacon[
+#   id=opc@rules.socket_core,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A socket handle's identity for list socket narrowing and the card's socket column: the first [ap:CORE] anywhere in the text, else the stripped text; None for a non-text socket.,
+# ]
+def socket_core(value):
+    """A socket handle's identity: its AP core (the first ``[ap:…]`` anywhere in it), else the stripped text; None for
+    anything that is not text, which no socket selection ever matches."""
+    if not isinstance(value, str):
+        return None
+    found = _AP_CORE.search(value)
+    return found.group(1) if found else value.strip()
+
+
+def model_key(model):
+    """The canonical key of a model name, for the card's ``model`` column: the lowercased, stripped name (None for no
+    name). Nothing coarser: ``controls.compare_model`` normalizes exactly this much itself, so applying it to the key
+    answers what it answers for the name; an alias or a ``[1m]`` route is never folded into another key."""
+    return model.strip().lower() if isinstance(model, str) and model.strip() else None
+
+
+def has_fault(record):
+    """A host durability failure on the record (an infrastructure error, or an incident that could not be written):
+    the one reason ``oc_claude.seat_phase`` calls a record ``unknown`` before anything else, shown at any age."""
+    return bool(record.get("infrastructure_error") or record.get("incident_unpersisted"))
+
+
+# @beacon[
+#   id=opc@rules.quota_group,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The quota lane a record's frame belongs to, as canonical JSON: an annual candidate (its whole annual credential binding and its generation's login, frame or not) or a stored-lane frame's account (null for a frame recorded before records named their account); None when the record is neither.,
+# ]
+def quota_group(record):
+    """Canonical JSON naming the login a record's quota evidence belongs to, or None.
+
+    An annual candidate (a non-tombstone generation bound to an annual label and revision, the rows
+    ``oc_backend._generation_binding`` admits) gets ``{"annual": <its whole credential binding>, "account": <its
+    generation's label, epoch and identity>}`` whether or not it carries a frame, so the annual answer can name every
+    binding and every ready candidate. A stored-lane frame (a non-empty ``last_rate_limit_info`` on a record not bound
+    to an annual login) gets ``{"annual": null, "account": <the frame's account, or null before records named it>}``.
+    Groups count logins and their epochs, never sessions."""
+    binding = record.get("credential_binding")
+    from ..accounts import ANNUAL_OAUTH, valid_label
+    if isinstance(binding, dict) and binding.get("mode") == ANNUAL_OAUTH:
+        from ..annual_enrollment import _REVISION
+        account, label, generation = record.get("account"), binding.get("label"), record.get("generation")
+        revision = binding.get("revision")
+        if not (valid_label(label) and isinstance(account, dict) and account.get("label") == label
+                and isinstance(revision, str) and _REVISION.fullmatch(revision) and type(generation) is int
+                and generation >= 1 and isinstance(record.get("execution_id"), str) and not record.get("archived")):
+            return None  # an annual record no annual lane counts, and the stored lane skips every annual record
+        group = {"annual": binding, "account": {key: account.get(key) for key in _ACCOUNT_KEYS}}
+    else:
+        info = record.get("last_rate_limit_info")
+        if not isinstance(info, dict) or not info:
+            return None
+        frame = next((record.get(key) for key in ("last_rate_limit_account", "account")
+                      if isinstance(record.get(key), dict) and record.get(key)), None)
+        group = {"annual": None, "account": None if frame is None else {key: frame.get(key) for key in _ACCOUNT_KEYS}}
+    return json.dumps(group, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+# @beacon[
+#   id=opc@rules.summary_of,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Today's list summary row of one answered row: the row without LIST_SUMMARY_OMITS, marked summary True; the record and live fields otherwise unchanged.,
+# ]
+def summary_of(row):
+    """Today's ``list summary`` row of one answered row (a stored record with its reconnect policy and attention, or a
+    live session's state row): every key but LIST_SUMMARY_OMITS, then ``summary: True``."""
+    return {**{key: value for key, value in row.items() if key not in LIST_SUMMARY_OMITS}, "summary": True}
 
 
 def _owed(name, line):
@@ -156,23 +267,3 @@ def _owed(name, line):
 def start_settled(record):
     """The record-only clauses of ``Host.finished_at_start`` (the card's ``settled``)."""
     _owed('start_settled', 'line A or E')
-
-
-def socket_core(value):
-    """A socket handle's identity: its AP core, else the stripped text (today inline in ``host.list_view``)."""
-    _owed('socket_core', 'line A')
-
-
-def model_key(model):
-    """The canonical key of a model name, for the card's ``model`` column."""
-    _owed('model_key', 'line A')
-
-
-def quota_group(record):
-    """Canonical JSON of the record's quota frame's annual label and revision, account identity, epoch and label."""
-    _owed('quota_group', 'line A')
-
-
-def summary_of(record):
-    """Today's ``list summary`` row of one record (today inline in ``host.list_view``)."""
-    _owed('summary_of', 'line A')

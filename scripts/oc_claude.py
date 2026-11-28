@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from claude_headless.client import list_all
+from claude_headless.catalog.rules import has_fault
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
@@ -121,7 +122,7 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
     with no input yet is `starting` for UNSENT_GRACE seconds after launch (its `start` is still sending), then
     `attention`."""
     owner, state = record.get("owner"), record.get("state")
-    if record.get("infrastructure_error") or record.get("incident_unpersisted"):
+    if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
         return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
                            "inspect the host's private state. Once storage works again: "
                            f"`{HINT} resolve {record.get('execution_id')} --clear-infrastructure --note \"…\"`"]

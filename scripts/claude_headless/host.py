@@ -416,24 +416,11 @@ def fork_call(record):
             'generation': call.get('generation')}
 
 
-LIST_SUMMARY_OMITS = ('launch', 'synthetic_results', 'native_effective_settings', 'tools', 'mcp_servers',
-                      'result_identities')
-"""The bulky detail fields `list(summary=True)` leaves out: launch argv and paths, the native tool and MCP lists
-and effective-settings dumps (result copies no longer live in records: they are rows of their own, Store.results;
-the two names stay for a record an older host wrote). State, settlement, routing, labels, quota, rate-limit and
-context fields all stay; `state` always answers the full record."""
-
-_AP_CORE = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
-
-LIST_WINDOW_DAYS = 14
-"""Dan's ruling ([ap:WPWZ14]): `list` answers sessions whose most recent turn is within the last two weeks, plus
-anything live or busy regardless of age. `all: true` answers everything, `window_days: N` another window, and
-`execution_ids` (asking by id) every named session; `state` always answers any one session."""
-
-
-# The list rules live in catalog/rules.py (contract rev 1 §3: one copy); these names stay as re-exports.
-from .catalog.rules import (LIST_ENDED_STATES, _PROGRAM_CORE, _PROGRAM_HANDLE, is_kept as list_kept_regardless_of_age,  # noqa: E402,F401
-                            is_live as list_live, program_of as list_program, recency as list_recency)
+# The list rules and their constants live in catalog/rules.py (contract rev 1 §3: one copy); these names stay as
+# re-exports (LIST_SUMMARY_OMITS, LIST_WINDOW_DAYS and _AP_CORE moved with summary_of and socket_core, line A).
+from .catalog.rules import (LIST_ENDED_STATES, LIST_SUMMARY_OMITS, LIST_WINDOW_DAYS, _AP_CORE, _PROGRAM_CORE,  # noqa: E402,F401
+                            _PROGRAM_HANDLE, is_kept as list_kept_regardless_of_age, is_live as list_live,
+                            program_of as list_program, recency as list_recency)
 
 
 # Observer publication is background bookkeeping: one pass every OBSERVER_PUBLISH_CADENCE seconds (its own outage retry
@@ -677,6 +664,8 @@ class NativeSession:
     def reset_settlement(self):
         self.work_revision += 1
         self.settled_since = None
+        if getattr(self.host, 'catalog', None) is not None:
+            self.host.catalog.touch(self.sid)  # the card's settled_at, with no record write here (contract rev 1 §2)
 
     # @beacon[
     #   id=opc@NativeSession.close_input,
@@ -4016,7 +4005,7 @@ class Host:
     #   id=opc@Host.release_ended,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=After journaled exit and settled drains, close channel reader descriptors and drop the in-memory owner; state/list/replay/receipts/release/resume then read its stored record, exactly as after a host restart.,
+    #   comment=After journaled exit and settled drains, close channel reader descriptors and drop the in-memory owner (its card no longer resident); state/list/replay/receipts/release/resume then read its stored record, exactly as after a host restart.,
     # ]
     def release_ended(self, session):
         """Host.sessions holds live owners only. A session whose process exited, whose drains settled and whose exit
@@ -4026,6 +4015,8 @@ class Host:
                 or session.infrastructure_error or session.record.get('owner') != 'gone'):
             return
         del self.sessions[session.sid]
+        if self.catalog is not None:
+            self.catalog.touch(session.sid)  # the card is no longer resident (contract rev 1 §2)
         if isinstance(session.process, channels.Process):
             session.process.close_readers()
         for phase in ('silence', 'collection'):
@@ -4362,7 +4353,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. Health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -4372,7 +4363,7 @@ class Host:
                 'health', 'account_status', 'quota_checks', 'watch_status', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
                 'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
-                'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries'}:
+                'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries', *catalog.QUESTIONS}:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
             from .collection import NATIVE_PROOF
@@ -4510,6 +4501,13 @@ class Host:
             return await self.resume_snapshot(**params)
         if method == 'reconnect':
             return await self.reconnect(**params)
+        if method in ('state', 'list', 'program_activity', *catalog.QUESTIONS):
+            # The Catalog answers from its cards once every record has one (contract rev 1 §6 with the Reader off,
+            # §8); until then, and while a batch is open on this core, the old path below is the answer and the oracle.
+            if self.catalog is not None and self.catalog.serving():
+                return self.catalog.answer(method, params)
+            if method in catalog.QUESTIONS:
+                raise RuntimeError('the Catalog is still building its cards: questions are not announced yet')
         if method == 'state':
             record = self.state(**params)
             # The newest background result (a wake-up turn's last word, on no receipt), from its own row.

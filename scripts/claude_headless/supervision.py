@@ -846,8 +846,12 @@ class Supervisor:
         entry = self.attention.get((sid, phase))
         if entry and entry['error'] == name:
             entry.update(last_at=now, count=entry['count'] + 1)
+            if getattr(self.host, 'catalog', None) is not None:
+                self.host.catalog.touch(sid)  # the card's attention: count and last_at, no record write
             return
         self.attention[(sid, phase)] = {'phase': phase, 'error': name, 'first_at': now, 'last_at': now, 'count': 1}
+        if getattr(self.host, 'catalog', None) is not None:
+            self.host.catalog.touch(sid)  # the card's attention (an incident write is not the record's)
         try:
             record = self.store.get('sessions', sid)
             if record:
@@ -860,6 +864,8 @@ class Supervisor:
 
     def session_passed(self, sid, phase):
         if self.attention.pop((sid, phase), None) is not None:
+            if getattr(self.host, 'catalog', None) is not None:
+                self.host.catalog.touch(sid)  # the card's attention clears with no record write
             self.host.changed.set()
 
     def attention_for(self, sid):
