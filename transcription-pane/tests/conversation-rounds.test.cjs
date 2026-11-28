@@ -894,3 +894,234 @@ test('P4.51 an outline that completes without new rows publishes its complete to
   }
   assert.equal(failures.length, 0, failures.join('\n'));
 });
+
+// This repaint case also uses the shipped constructor and state accessor, with no source substitution.
+function p452Function(text, name) {
+  const lines = text.split('\n');
+  const start = lines.findIndex(line => new RegExp(`^    (?:async )?function ${name}\\(`).test(line));
+  assert.ok(start >= 0, 'The shipped shell defines ' + name + '.');
+  if (/}\s*$/.test(lines[start])) return lines[start];
+  const end = lines.findIndex((line, index) => index > start && line === '    }');
+  assert.ok(end > start, 'The shipped function has a complete body: ' + name + '.');
+  return lines.slice(start, end + 1).join('\n');
+}
+
+async function p452Fixture(text) {
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const context = vm.createContext({TextEncoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout});
+  for (const name of ['conversation-reader.js', 'conversation.js', 'conversation-row.js',
+    'seen-latest.js', 'conversation-rounds.js']) {
+    vm.runInContext(staticSource(name), context, {filename: name});
+  }
+  const data = makeScaleFixture({source: 'host-stored', rows: 50, seed: 'P4.52-repaint-notification'});
+  const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
+    sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
+  const page = (events, more = false, eventUpdates = []) => ({schemaVersion: 1, ...binding,
+    events, eventUpdates, summaryUpdates: [], hasMore: more, rowsAhead: more,
+    nextCursor: more ? 'fixture_next' : null});
+  const residentReplies = [], outlineReplies = [], requests = [], patches = [], notices = [];
+  const publications = [], ledgerCalls = [], noticeWaiters = [], trace = [];
+  let held = false, hostCalls = 0, notify;
+  const reader = context.opcConversationReader.createConversationReader({includeEnvelope: true,
+    async fetch(url) {
+      const resident = url === '/fixture/resident', queue = resident ? residentReplies : outlineReplies;
+      requests.push({resident, url});
+      assert.ok(queue.length, 'The real JSON reader has a scripted reply for ' + url + '.');
+      let reply = queue.shift();
+      if (typeof reply === 'function') reply = await reply();
+      return {status: 200, text: async () => JSON.stringify(reply)};
+    }});
+  const model = context.opcConversation.createConversation({
+    reader: {read: request => reader.read({...request, url: '/fixture/resident'})},
+    anchorHost: {defer: () => held}, schedule: async () => {},
+  });
+  const reads = {available: true, gone: () => false, watch() {}, isRead: () => false};
+  const doc = {hidden: false, defaultView: {frameElement: null, IntersectionObserver: class { observe() {} }}};
+  const viewport = {ownerDocument: doc, scrollTop: 0, scrollHeight: 1000, clientHeight: 200, clientWidth: 600,
+    getClientRects: () => [{}], getBoundingClientRect: () => ({top: 0, bottom: 200, height: 200})};
+  const badge = {dataset: {}, hidden: false, textContent: '', offsetWidth: 1,
+    getClientRects: () => [{}], setAttribute() {}};
+  const tracker = context.opcSeenLatest.create(viewport);
+  const state = {session: {...data.descriptor, key: data.sessionKey, realRole: 'manager'},
+    scope: {label: 'main', scopeRef: binding.scopeRef}, liveState: {}, readsRev: 0, cueRev: 0,
+    roundsShown: null, pillUnread: null, rows: new Map()};
+  for (const key of ['epoch', 'next', 'order']) {
+    Object.defineProperty(state, key, {get: () => model.snapshot()[key]});
+  }
+  Object.assign(context, {model, state, doc, views: state.rows, view: {frameElement: null},
+    snapshot: model.snapshot, archived: () => false, isOpenCode: () => false,
+    descriptorOf: () => ({backend: 'claude', history: false}),
+    managerConversation: row => row.realRole === 'manager', conversationKey: () => data.sessionKey,
+    viewBinding: () => binding, conversationReader: () => context.opcConversationReader,
+    async json(url) {
+      const fromSeq = Number(new URL(url, 'http://fixture.invalid').searchParams.get('fromSeq'));
+      return (await reader.read({url, binding, range: {fromSeq}})).envelope;
+    },
+    seen: () => ({rounds(...args) {
+      trace.push('ledger'); ledgerCalls.push(args);
+      return tracker.rounds(...args);
+    }}),
+    opcMarks: {kind: () => reads},
+    $: id => id === 'history-viewport' ? viewport : id === 'history-latest-badge' ? badge : null,
+    paintReads() {}, aimRounds() {}, paintRoundsPanel() {},
+    roundsHost() { hostCalls++; },
+    inventory() { trace.push('inventory'); publications.push(plain(state.pillUnread)); },
+  });
+  const api = context.opcConversationRounds;
+  context.opcConversationRounds = {...api, createConversationRounds(options) {
+    notify = grew => {
+      trace.push('notification'); notices.push(grew);
+      options.host.changed(grew);
+      noticeWaiters.shift()?.resolve();
+    };
+    return api.createConversationRounds({...options, host: {...options.host, changed: notify}});
+  }};
+  const setupStart = text.indexOf('    const roundsOwner=globalThis.opcConversationRounds');
+  const setupEnd = text.indexOf('\n', text.indexOf('    state.outlines=roundsOwner?.outlines', setupStart));
+  assert.ok(setupStart >= 0 && setupEnd > setupStart, 'The shipped owner constructor and state accessor are present.');
+  const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
+  assert.ok(settled, 'The shipped outline gate is present.');
+  vm.runInContext([
+    ...['roundsDescriptor', 'roundsHostFacts', 'address', 'envelope', 'roundReads',
+      'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
+    settled, text.slice(setupStart, setupEnd),
+    'globalThis.p452 = {owner: roundsOwner, badge: latestBadge};',
+  ].join('\n'), context, {filename: 'sessions.js shipped repaint adapters'});
+  const {owner} = context.p452;
+  // The real shell offers loading, rows and idle passes for an ordinary page, but no idle after flushRepaints().
+  const off = model.subscribe(patch => {
+    patches.push({phase: patch.phase, paint: patch.paint, upsert: patch.upsert?.length});
+    if (['loading', 'idle', 'rows', 'repaint'].includes(patch.phase)) context.p452.badge();
+  });
+  const nextNotice = () => {
+    const waiting = p451Deferred();
+    noticeWaiters.push(waiting);
+    return waiting.promise;
+  };
+  const initialNotice = nextNotice();
+  outlineReplies.push(page(data.events));
+  residentReplies.push(page(data.events.slice(0, 10), true));
+  await model.open({at: 0, binding, viewId: data.viewId});
+  await initialNotice;
+  assert.equal(model.snapshot().lastError, null, 'The real parser and model accepted the resident page.');
+  assert.equal(model.snapshot().order.length, 10, 'Only ten of the fifty conversation rows are resident.');
+  assert.equal(owner.total().complete, true);
+  assert.equal(owner.total().unread, 30, 'The real shared engine counts all fifty fixture rows.');
+  assert.deepEqual(plain(state.pillUnread), {key: data.sessionKey, total: 30});
+  assert.ok(hostCalls > 0, 'The badge has layout methods, so latestBadge reaches its final host call.');
+  return {owner, model, state, data, page, requests, patches, notices, publications, ledgerCalls, trace,
+    badge: context.p452.badge, notify: grew => notify(grew),
+    counts: () => ({ledger: ledgerCalls.length, inventory: publications.length, requests: requests.length, trace: trace.length}),
+    async holdReplacement() {
+      held = true;
+      const terminal = p451Deferred(), done = nextNotice();
+      outlineReplies.push(() => terminal.promise);
+      const original = data.events[1];
+      const changed = {...original, text: original.text + '\nThe settled text changed.'};
+      changed.textBytes = Buffer.byteLength(changed.text);
+      residentReplies.push(page([], true, [changed]));
+      await model.readPage('fixture_delta', 'delta');
+      assert.equal(model.snapshot().lastError, null, 'The real reader accepted the parsed replacement.');
+      assert.ok(model.lookupRow(original.recordRef).deferred, 'The selected row keeps its old paint until release.');
+      assert.equal(patches.at(-1).phase, 'idle', 'The ordinary page offers its own idle badge pass.');
+      assert.equal(owner.outline().state, 'reading');
+      assert.equal(state.pillUnread, null, 'The ordinary revalidation withholds its incomplete total.');
+      return {terminal, done};
+    },
+    holdRepaint() {
+      const before = {view: owner.outline().view, items: owner.items(), patches: patches.length};
+      const terminal = p451Deferred(), done = nextNotice();
+      outlineReplies.push(() => terminal.promise);
+      held = false;
+      model.flushRepaints();
+      assert.deepEqual(patches.slice(before.patches).map(patch => patch.phase), ['repaint'],
+        'The real flush publishes a repaint with no synthetic idle patch.');
+      assert.ok(patches.at(-1).paint.length > 0, 'The released row is in the real repaint patch.');
+      assert.notEqual(owner.items(), before.items, 'The owner rebuilt membership for the repaint seam.');
+      assert.equal(owner.outline().state, 'reading');
+      assert.equal(state.pillUnread, null, 'The repaint revalidation withholds its incomplete total.');
+      return {terminal, done, view: before.view};
+    },
+    close() {
+      off(); owner.dispose(); model.close();
+      context.opcSeenLatest.paintBadge(badge, null, 'Rounds');
+    }};
+}
+
+test('P4.52 a revalidation after a repaint publishes its complete total from its own notification', async t => {
+  const text = staticSource('sessions.js'), plain = value => JSON.parse(JSON.stringify(value)), failures = [];
+  const check = (label, assertions) => {
+    try { assertions(); t.diagnostic(label + ' passed.'); }
+    catch (error) { failures.push(error); t.diagnostic(label + ' failed: ' + error.message); }
+  };
+  const f = await p452Fixture(text);
+  try {
+    const ordinaryView = f.owner.outline().view, ordinary = await f.holdReplacement();
+    const idle = f.counts();
+    f.badge();
+    const idleRepeat = {ledger: f.ledgerCalls.length - idle.ledger, requests: f.requests.length - idle.requests};
+    ordinary.terminal.resolve(f.page([]));
+    await ordinary.done;
+    t.diagnostic(JSON.stringify({arm: 'Arm (d)', total: f.owner.total(), pill: f.state.pillUnread, idleRepeat}));
+    check('Arm (d)', () => {
+      assert.equal(idleRepeat.ledger, 0, 'An equal-input call after the ordinary idle pass makes no ledger pass.');
+      assert.equal(idleRepeat.requests, 0, 'An equal-input call after the ordinary idle pass makes no request.');
+      assert.equal(f.owner.outline().view, ordinaryView, 'The ordinary empty terminal page keeps the same outline view.');
+      assert.equal(f.owner.total().complete, true);
+      assert.deepEqual(plain(f.state.pillUnread), {key: f.data.sessionKey, total: 30});
+      const equal = f.counts();
+      f.badge();
+      assert.equal(f.ledgerCalls.length, equal.ledger, 'The ordinary completion also keeps the equal-input ledger skip.');
+      assert.equal(f.requests.length, equal.requests, 'The ordinary completion also keeps the equal-input request skip.');
+    });
+
+    const repaint = f.holdRepaint(), reading = f.counts();
+    repaint.terminal.resolve(f.page([]));
+    await repaint.done;
+    // Inspect after the owner's own changed(false), before any further badge call or notification.
+    const total = plain(f.owner.total()), pill = plain(f.state.pillUnread), completionTrace = f.trace.slice(reading.trace);
+    t.diagnostic(JSON.stringify({arm: 'Arm (a)', total, pill, notices: f.notices,
+      completionLedgerPasses: f.ledgerCalls.length - reading.ledger,
+      completionPublications: f.publications.length - reading.inventory, completionTrace}));
+    check('Arm (a)', () => {
+      assert.deepEqual(total, {key: [f.data.sessionKey, 'live', 'main'], complete: true, unread: 30, reads: true});
+      assert.deepEqual(pill, {key: f.data.sessionKey, total: 30},
+        'The owner completion notification must restore the complete Programs payload itself.');
+      assert.ok(f.publications.length > reading.inventory, 'The completion publishes through inventory().');
+      assert.equal(f.ledgerCalls.length, reading.ledger + 1, 'Exactly one ledger pass follows the completion notification.');
+      assert.equal(completionTrace[0], 'notification');
+      assert.ok(completionTrace.indexOf('ledger') > 0);
+      assert.ok(completionTrace.indexOf('inventory') > completionTrace.indexOf('ledger'));
+      assert.equal(f.owner.outline().view, repaint.view, 'The empty repaint completion keeps the same outline view.');
+      assert.deepEqual(f.notices, [true, false, false], 'The owner itself notifies without growth at both revalidations.');
+    });
+    const equal = f.counts();
+    f.notify(false);
+    t.diagnostic(JSON.stringify({arm: 'Arm (c)', ledgerPasses: f.ledgerCalls.length - equal.ledger,
+      requests: f.requests.length - equal.requests}));
+    check('Arm (c)', () => {
+      assert.equal(f.ledgerCalls.length, equal.ledger, 'An equal-input notification after the repaint completion makes no ledger pass.');
+      assert.equal(f.requests.length, equal.requests, 'An equal-input notification after the repaint completion makes no request.');
+    });
+  } finally { f.close(); }
+
+  // Arm (b) has its own repaint sequence: its badge call must not hide arm (a)'s missed completion.
+  const b = await p452Fixture(text);
+  try {
+    const ordinary = await b.holdReplacement();
+    ordinary.terminal.resolve(b.page([]));
+    await ordinary.done;
+    const repaint = b.holdRepaint(), reading = b.counts();
+    b.badge();
+    t.diagnostic(JSON.stringify({arm: 'Arm (b)', state: b.owner.outline().state,
+      ledgerPasses: b.ledgerCalls.length - reading.ledger, requests: b.requests.length - reading.requests}));
+    check('Arm (b)', () => {
+      assert.equal(b.ledgerCalls.length, reading.ledger,
+        'An equal-input badge call during the repaint read must not make an extra ledger pass.');
+      assert.equal(b.requests.length, reading.requests, 'An equal-input badge call during the repaint read makes no request.');
+    });
+    repaint.terminal.resolve(b.page([]));
+    await repaint.done;
+  } finally { b.close(); }
+  if (failures.length) throw failures[0];
+});
