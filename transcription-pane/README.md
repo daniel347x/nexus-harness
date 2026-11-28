@@ -354,8 +354,9 @@ prose (meta messages, attachments, system records) collapse to a one-line flag w
 disclosure lists their metadata; native task observations (a background command finished) are such
 one-line flags too. A turn's colour comes from its stored facts (its role, and whether it has prose of its own),
 never from the words the page happens to hold, so a message whose body is too large to show keeps its colour beside
-its *Stored body unavailable* line. While a selection holds a row, a newer version that would fold it to a flag or
-hide its words waits for the release, as the words do. A page re-colours only its own rows and their round, from the
+its *Stored body unavailable* line. While a selection holds a row, a newer version that would fold it to a flag,
+hide its words or change its turn's colour and spacing waits for the release, as the words do; its label updates at
+once. A page re-colours only its own rows and their round, from the
 change to the nearest round boundary (your message or a turn's end receipt). Every
 turn's header is always shown (a little fainter on tool and thinking
 turns) with its full **date and time** (`Mon, Dec 4th, 2026 3:07 PM ET`, browser time zone)

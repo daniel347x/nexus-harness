@@ -6268,8 +6268,8 @@
           else if(f.thinking){turn='turn-thinking';label=who+' · thinking';}
           else label=who;
         } else if(f.kind==='task')label='Task observation';
-        for(const name of TURNS)row.node.classList.toggle(name,name===turn);
         if(!held) {
+          for(const name of TURNS)row.node.classList.toggle(name,name===turn);
           row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
           row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
         }
@@ -6282,7 +6282,7 @@
     //   id=opc-pane@classifyClaudeTurns,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Paints turn roles, labels, captions and flags from each row's C2 facts (display.role and prose, never legacy text), only over a page's changed rows and their round: from the nearest boundary before each change (a user message with prose or a result receipt) to the nearest after it, or to the window's edge where no boundary is resident, so the whole window only when one round fills it or the changes span it. A full pass otherwise happens only when no patch was recorded, a change cannot be placed, or the view's subagent or speaker inputs changed. A row whose newer version is held keeps the hiding classes (silent, flagged, quiet) its painted version gave it until release. Rounds membership is the Rounds owner's (conversation-rounds.js), from the same facts.,
+    //   comment=Paints turn roles, labels, captions and flags from each row's C2 facts (display.role and prose, never legacy text), only over a page's changed rows and their round: from the nearest boundary before each change (a user message with prose or a result receipt) to the nearest after it, or to the window's edge where no boundary is resident, so the whole window only when one round fills it or the changes span it. A full pass otherwise happens only when no patch was recorded, a change cannot be placed, or the view's subagent or speaker inputs changed. A row whose newer version is held keeps the turn class and the hiding classes (silent, flagged, quiet) its painted version gave it until release, so a settle never moves selected words; its label and caption follow current facts at once. Rounds membership is the Rounds owner's (conversation-rounds.js), from the same facts.,
     // ]
     function classify() {
       const patch=state.rolePatch;state.rolePatch=null;
