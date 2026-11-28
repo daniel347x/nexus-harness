@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from claude_headless import reader
 from claude_headless.client import Client, required_call
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT, owner_lock, witness
 from claude_headless.store import private_dir
@@ -22,6 +23,8 @@ STATUS_METHODS = frozenset({
     'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
     'observations', 'observer_inventory', 'observer_switch_inventory', 'observer_recoveries',
     'observer_retirement', 'mcp_status', 'quota_checks', 'account_status', 'load',
+    # The six questions (contract rev 1 §4) only read.
+    'session', 'live', 'inventory', 'changes', 'quota', 'seat_facts',
 })
 
 
@@ -29,7 +32,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. Retains operation and start identity before reconstruction and returns start_requested only. The client retains exact read and control admission.,
+#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. serve forks the Reader's fork parent before Host(...) (single-threaded; the child closes the inherited lock FD), so the Reader runs this start's code. Retains operation and start identity before reconstruction and returns start_requested only; reader on|off|status is the operator's Reader switch. The client retains exact read and control admission.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -38,6 +41,8 @@ def main():
     parser.add_argument('--operation-id', default=None, help=argparse.SUPPRESS)
     parser.add_argument('--start-token', default=None, help=argparse.SUPPRESS)
     parser.add_argument('--_host-lock-fd', type=int, default=None, help=argparse.SUPPRESS)
+    # A scratch host's start override of the stored Reader switch (contract rev 1 §6; the operator's is `reader`).
+    parser.add_argument('--_reader', choices=('on', 'off'), default=None, help=argparse.SUPPRESS)
     parser.add_argument('--silence-threshold', type=float, default=600,
                         help='observation seconds only; NEVER interrupts/kills/resends')
     parser.add_argument('--collection-threshold', type=float, default=10800,
@@ -50,10 +55,19 @@ def main():
     call = commands.add_parser('call', help='exact method; JSON params read from private file or stdin')
     call.add_argument('method')
     call.add_argument('--file', type=Path)
+    switch = commands.add_parser('reader', help="the Reader switch: on, off, or status (reads in a separate process)")
+    switch.add_argument('to', choices=('on', 'off', 'status'))
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.command == 'serve':
+            # Before Host(...): still single-threaded, no store, session lock or FIFO open; the fork parent keeps this
+            # start's modules for every Reader and closes the inherited host-lock FD (close, never unlock).
+            try:
+                reader.fork_parent(host_lock_fd=args._host_lock_fd, mode=args._reader)
+            except OSError as error:
+                print(f'Claude host: no Reader this run (fork parent not started: {type(error).__name__}: {error})',
+                      file=sys.stderr, flush=True)
             asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold,
                 collection_threshold=args.collection_threshold, collection_cadence=args.collection_cadence,
                 host_lock_fd=args._host_lock_fd, operation_id=args.operation_id, start_token=args.start_token).serve())
@@ -70,6 +84,7 @@ def main():
                         '--collection-threshold', str(args.collection_threshold),
                         '--collection-cadence', str(args.collection_cadence),
                         '--_host-lock-fd', str(lock_fd),
+                        *(['--_reader', args._reader] if args._reader else []),
                         *(['--operation-id', args.operation_id] if args.operation_id else []),
                         *(['--start-token', args.start_token] if args.start_token else []), 'serve']),
                         pass_fds=(lock_fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -82,6 +97,12 @@ def main():
                               'operation_id': args.operation_id, 'start_token': args.start_token,
                               'receipt': str(root / 'host-start-receipt.json'),
                               'socket_path': str(args.socket_path), 'service_log': str(root / 'service.log')}))
+        elif args.command == 'reader':
+            # The operator's switch (ruling 30): status is one fast read; on/off is a control that waits to connect.
+            client = Client(args.socket_path)
+            answer = (client.call('reader_switch', to='status') if args.to == 'status'
+                      else required_call(client, 'reader_switch', to=args.to))
+            print(json.dumps(answer, ensure_ascii=False))
         else:
             params = json.loads(args.file.read_text(encoding='utf-8') if args.file else sys.stdin.read())
             # §10.3: a status/observer verb keeps its one fast attempt (a restart must not hang `call health`); every
