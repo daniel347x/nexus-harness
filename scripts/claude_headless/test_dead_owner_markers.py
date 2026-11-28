@@ -232,6 +232,9 @@ class FakeEndpoint:
         self.socket_path = "/tmp/opencode/cc-9000/host.sock"
 
     def call(self, method, **params):
+        from claude_headless.client import QUESTIONS, HostError
+        if method in QUESTIONS:  # an older host (clarifications 55, 56): unknown, nothing read or recorded
+            raise HostError('ValueError: unknown method')
         self.calls.append((method, params))
         if method == "list":
             return [dict(row) for row in self.rows]

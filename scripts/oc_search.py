@@ -25,7 +25,8 @@ the same filters, with History's verified reduced copy as fallback, or its verif
 Copies and reduced-copy omissions are named; nothing is restored, extracted, indexed or cached.
 
 Claude Code sessions (`cc-…`: Conductors, seats, quick workers and helpers on the Claude host, Managers too) are
-searched alongside: the host's `list` (one call) gives their titles, agents and times for the same filters, and each
+searched alongside: the host's `list` (one call; for `--sid cc-…` only the sessions that id names) gives their titles,
+agents and times for the same filters, and each
 admitted session's native Claude Code transcript is read through oc_claude_view, in OpenCode's message shapes, so
 `#N` is the same index `oc_peek --sid cc-… --at N` takes. A Claude host that does not answer is said in one line;
 OpenCode's sessions are still searched. `--claude-only` / `--opencode-only` narrow to one backend.
@@ -98,10 +99,17 @@ def session_info(session):
 
 
 def claude_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]:
-    """The Claude host's sessions the same filters admit, in sessions()'s shape (one host `list`, any age)."""
+    """The Claude host's sessions the same filters admit, in sessions()'s shape, and every id read into `_live_ids`.
+
+    `--sid cc-…` (an exact id, or `cc-` and 8 or more hex) asks for just the sessions that id can name (inventory by
+    ids or by prefix): only they can be admitted, and History's copies are narrowed by the same id, so those are all
+    `_live_ids` must hold. Every other filter is a title substring, an agent or an age that no host index answers, and
+    History's copies are then compared with every id the host knows, so it reads every session at any age (one host
+    `list`): an honest full read."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from oc_claude_view import inventory
-    found = inventory()
+    from oc_claude_view import claude_handle, inventory
+    exact, prefix = claude_handle(args.sid) if (args.sid or '').startswith('cc-') else (None, None)
+    found = inventory(ids=[exact]) if exact else inventory(prefixes=[prefix]) if prefix else inventory()
     if found["note"]:
         print(f"(note: {found['note']})")
     since = since_ms(args.since) if args.since else None

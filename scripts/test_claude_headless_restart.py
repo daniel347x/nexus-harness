@@ -21,6 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from claude_headless import restart  # noqa: E402  (path set above)
+from claude_headless.client import QUESTIONS, HostError  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -97,6 +98,10 @@ class FakeClient:
         self.calls = []
 
     def call(self, method, **params):
+        if method in QUESTIONS:
+            # An older host (clarifications 55, 56): the question verbs are unknown, nothing is read or recorded, so
+            # the client helpers take their old way through `list` and every call-sequence assertion stands.
+            raise HostError('ValueError: unknown method')
         self.calls.append((method, params))
         return self.handler(method, params)
 

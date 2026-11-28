@@ -11,7 +11,6 @@ import oc_common
 import oc_launch
 import oc_preflight
 import oc_seal
-import oc_unbog
 from claude_headless.host import list_view
 
 
@@ -47,8 +46,7 @@ class PagedHost:
         return self.call(method, **params)
 
 
-@pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'launch',
-                                      'preflight', 'unbog-snapshot', 'unbog-interrupt', 'unbog-stop-idle'])
+@pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'launch', 'preflight'])
 def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
     rows = [record(n) for n in range(1, 6)]
     target = rows[-1]
@@ -67,14 +65,6 @@ def test_each_script_consumer_reaches_the_last_page(consumer, monkeypatch):
         target.update(native_retry_active=True, owner='host', state='ready')
         registry = [{'number': 1, 'execution': {'backend': 'claude', 'id': target['execution_id']}}]
         assert target['execution_id'] in oc_preflight.other_busy_conductors(registry, None, {}, True, {})[0][0]
-    elif consumer == 'unbog-snapshot':
-        assert len(oc_unbog.snapshot(host)[0]) == len(rows)
-    elif consumer == 'unbog-interrupt':
-        oc_unbog.interrupt(host, [target['execution_id']])
-        assert host.calls[-1][0] == 'interrupt'
-    elif consumer == 'unbog-stop-idle':
-        assert oc_unbog.stop_idle(host, target['execution_id']) == 0
-        assert host.calls[-1][0] == 'close_input'
     assert sum(method == 'list' for method, _ in host.calls) == 3
 
 

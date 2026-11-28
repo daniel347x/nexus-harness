@@ -1,13 +1,17 @@
 """oc_unbog: the operator's by-hand way to see and clear what blocks the guarded Claude host restart."""
 import oc_unbog as U
+from claude_headless.client import QUESTIONS, HostError
 
 
 class FakeClient:
-    """Call-only, like the pane's launch adapter: it has no `.request`, so the shared adapter must preserve its policy."""
+    """Call-only, like the pane's launch adapter: it has no `.request`, so the shared adapter must preserve its policy.
+    An older host: the question verbs are unknown (clarifications 55, 56), so the helpers take their old way."""
     def __init__(self, rows, close_ok=True, interrupt_error=None):
         self.rows, self.close_ok, self.interrupt_error, self.calls = rows, close_ok, interrupt_error, []
 
     def call(self, method, **params):
+        if method in QUESTIONS:
+            raise HostError('ValueError: unknown method')
         self.calls.append((method, params))
         if method == 'list':
             return self.rows
@@ -76,12 +80,13 @@ def test_an_explicit_control_uses_required_call_while_a_status_view_stays_fast(m
     monkeypatch.setattr(U, "required_call", required)
     client = FakeClient([STUCK])
     U.interrupt(client, ['cc-1'])
-    assert used == ['list', 'interrupt']                 # the control's own read and the control itself wait
+    # the control's own read (the question first, then this older host's list) and the control itself wait
+    assert used == ['inventory', 'list', 'interrupt']
     client = FakeClient([STUCK])
     assert U.stop_idle(client, 'cc-1') == 0
-    assert used == ['list', 'interrupt', 'list', 'close_input']
+    assert used == ['inventory', 'list', 'interrupt', 'inventory', 'list', 'close_input']
     U.show(FakeClient([STUCK]))
-    assert used == ['list', 'interrupt', 'list', 'close_input']   # a status view stayed fast
+    assert used == ['inventory', 'list', 'interrupt', 'inventory', 'list', 'close_input']   # a status view stayed fast
 
 
 def test_usage_without_a_verb_exits_2(capsys):

@@ -194,15 +194,31 @@ def program_members(call, core, known=()) -> dict[str, dict]:
 def fault_rows(call) -> list[dict]:
     """The sessions with a host durability failure, at any age, through `inventory by fault` (Conductor ruling 51: line
     A's card fact `fault`, set exactly when oc_claude.seat_phase calls the record `unknown` for its
-    `infrastructure_error`, with its partial index), so a durability failure stays visible however old, as a full read
-    showed it. Until line B's client knows the key (clarification 66: `INVENTORY_KEYS` gains `fault`) the helper
-    refuses it before any byte is sent; that one refusal reads as ruling 51's interim, none read, and a durability
-    failure then shows while its session is inside the window."""
+    `infrastructure_error`, with its partial index), every page, so a durability failure stays visible however old, as
+    a full read showed it.
+
+    A host that does not answer the questions (an older host, or a new one still building its cards: the client
+    helper's old way, clarifications 55 and 88(4)) keeps no fault key, so the helper refuses `by fault` there and the
+    host is sent only the question it could not answer. That one refusal reads as ruling 51's interim, none read, and
+    a durability failure then shows while its session is inside the window. A refusal from a host that answers the
+    question is the host's own and is raised as a HostError, so inventory() reads it as UNKNOWN, never as no
+    failures."""
     from claude_headless.catalog import QuestionRefused
-    from claude_headless.client import ask_inventory
+    from claude_headless.client import HostError, ask_inventory
+    answers: list[Exception] = []
+
+    def asking(method, **params):
+        try:
+            return call(method, **params)
+        except Exception as error:   # remembered, then raised as it came: the helper decides what it means
+            answers.append(error)
+            raise
+
     try:
-        return pages(ask_inventory, call, "fault", fields="summary")
-    except QuestionRefused:
+        return pages(ask_inventory, asking, "fault", fields="summary")
+    except QuestionRefused as refusal:
+        if any("QuestionRefused: " in str(error) for error in answers):
+            raise HostError(f"inventory by fault refused by the host: {refusal}") from refusal
         return []
 
 

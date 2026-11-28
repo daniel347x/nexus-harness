@@ -421,12 +421,46 @@ class PaneQuietToolTests(unittest.TestCase):
         self.assertIn('not answering', note)
         self.assertIn('OSError', note)
 
-    def test_host_is_asked_for_a_summary_list(self):
+    def test_the_live_managers_answer_as_the_whole_window_did(self):
+        """Line C4: on random hosts the reasons from the live Managers equal the reasons from today's whole window."""
+        import random
+        import time
+        from claude_headless.host import list_view
+        now = time.time()
+        for seed in range(6):
+            rng = random.Random(seed)
+            records = []
+            for n in range(60):
+                sid = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+                owner, state = rng.choice([('host', 'ready'), ('owned', 'ready'), ('gone', 'exited'), ('host', 'launching'),
+                                           ('unknown', 'ready'), ('draining', 'exited_draining'), ('gone', 'collected')])
+                records.append({'native_uuid': sid, 'execution_id': 'cc-' + sid, 'owner': owner, 'state': state,
+                                'role': rng.choice(['Manager', 'Manager', 'worker', 'conductor']),
+                                'last_activity_at': now - rng.choice([60, 3 * 86400, 20 * 86400, 90 * 86400]),
+                                'pending_message_uuids': ['m'] if rng.random() < 0.2 else [],
+                                'primary_turn_open': rng.choice([True, False, None]),
+                                'native_session_state': rng.choice(['idle', 'running', 'requires_action']),
+                                'labels': {'title': f'Manager {n}'},
+                                **({'archived': {'at': (now - 86400) * 1000}} if rng.random() < 0.1 else {})})
+                if records[-1]['primary_turn_open'] is None:
+                    del records[-1]['primary_turn_open']
+            answers = []
+            for drop in ((), ('live', 'role')):   # the live Managers, then today's request: the whole window
+                def call(self, method, **params):
+                    return list_view(records, {k: v for k, v in params.items() if k not in drop}, now=now)
+                with patch.object(claude_live.PaneHostClient, 'call', call):
+                    answers.append(pane_quiet.manager_busy())
+            self.assertEqual(answers[0], answers[1])
+            self.assertTrue(answers[0][0] or seed)
+
+    def test_host_is_asked_for_the_live_managers_summaries_alone(self):
+        # The live Managers (v1 live and role), never the host's whole window: every Manager this gate waits for is kept.
         seen = []
         with patch.object(claude_live.PaneHostClient, 'call',
                           lambda self, method, **params: seen.append((method, params)) or []):
             pane_quiet.manager_busy()
-        self.assertEqual(seen, [('list', {'summary': True, 'paged': True, 'cursor': None})])
+        self.assertEqual(seen, [('list', {'live': True, 'role': 'Manager', 'summary': True, 'paged': True,
+                                          'cursor': None})])
 
     def test_pane_busy_404_predates(self):
         error = urllib.error.HTTPError(pane_quiet.PANE + '/api/pane-quiet', 404, 'Not Found', {}, None)

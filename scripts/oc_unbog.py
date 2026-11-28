@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from claude_headless.client import Client, list_all, required_call  # noqa: E402
-from claude_headless.restart import partition_unsettled, session_name  # noqa: E402
+from claude_headless.restart import every_record, named_records, partition_unsettled, session_name  # noqa: E402
 
 AUTHORITY = ('Dan explicit operator interrupt (oc.sh unbog): ending a stuck turn so the guarded host restart '
              'can run')
@@ -76,9 +76,18 @@ def describe(record, reasons):
 
 
 def snapshot(client):
-    rows = list_all(client.call, all=True)
+    """`show`'s whole view: every record the host keeps (the maintenance export, restart.every_record) and the
+    restart's own partition of them. Its header counts every record and every proved-dead record that keeps markers,
+    and its Manager list reaches any age: none of that is one indexed key."""
+    rows = every_record(client.call)
     blocking, historical = partition_unsettled(rows)
     return rows, blocking, historical
+
+
+def blocking_now(client):
+    """What blocks the guarded restart now, from v1 `list live` alone (a kept tombstone included): a blocking record's
+    owner is never proved gone, so it is always kept, and the partition of every record blocks on exactly these."""
+    return partition_unsettled(list_all(client.call, live=True))[0]
 
 
 def show(client):
@@ -103,9 +112,9 @@ def show(client):
 
 def interrupt(client, ids):
     """Host-native interrupt for exact ids. An explicit control (§10.3): a host restart is waited out before it, and
-    its own record read waits too; after a possible write the reply is reported, never resent."""
-    rows = {r.get('execution_id'): r
-            for r in list_all(lambda method, **params: required_call(client, method, **params), all=True)}
+    its own record read (exactly the named sessions, restart.named_records) waits too; after a possible write the
+    reply is reported, never resent."""
+    rows = named_records(lambda method, **params: required_call(client, method, **params), ids)
     for execution_id in ids:
         record = rows.get(execution_id)
         if record is None:
@@ -166,15 +175,11 @@ def stop_idle(client, execution_id):
     conversation's own `claude` process, and its only descendant is the context MCP helper.
     Anything else refuses and changes nothing. An explicit control (§10.3): its
     own record read and `close_input` wait out a host restart; the re-checks and exit polling stay
-    fast observers.
+    fast observers. Every read asks for this one session (restart.named_records), never every record.
     """
     def record_now(required=False):
-        rows = (list_all(lambda method, **params: required_call(client, method, **params), all=True)
-                if required else list_all(client.call, all=True))
-        for row in rows:
-            if row.get('execution_id') == execution_id:
-                return row
-        return None
+        call = (lambda method, **params: required_call(client, method, **params)) if required else client.call
+        return named_records(call, [execution_id]).get(execution_id)
 
     record = record_now(required=True)   # the control's own lookup waits; the proofs below re-read fast
     if record is None:
@@ -229,7 +234,7 @@ def stop_idle(client, execution_id):
 def watch(client, seconds=180, interval=3):
     deadline = time.monotonic() + seconds
     while True:
-        _, blocking, _ = snapshot(client)
+        blocking = blocking_now(client)   # every few seconds: the live set only, never every record
         stamp = time.strftime('%H:%M:%S')
         if not blocking:
             print(f'{stamp} nothing blocks the guarded restart any more.')
@@ -246,7 +251,7 @@ def watch(client, seconds=180, interval=3):
 #   id=oc-unbog@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh unbog show|interrupt|watch|stop-idle`: the operator's by-hand way to see and clear what blocks the guarded Claude host restart (stuck retrying turns, stale markers); host-native interrupt, guarded single-process stop; runbook [ap:D8NOYW]. Its explicit controls wait out a host restart (§10.3) through the shared required_call adapter; show and watch stay fast observers.,
+#   comment=`oc.sh unbog show|interrupt|watch|stop-idle`: the operator's by-hand way to see and clear what blocks the guarded Claude host restart (stuck retrying turns, stale markers); host-native interrupt, guarded single-process stop; runbook [ap:D8NOYW]. show reads every record (the maintenance export), watch the live set, interrupt and stop-idle only the named ids. Its explicit controls wait out a host restart (§10.3) through the shared required_call adapter; show and watch stay fast observers.,
 # ]
 def main(argv):
     if argv and argv[0] == 'stop-idle':

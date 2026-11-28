@@ -513,6 +513,9 @@ async def collect_running(no_workflowy=False, verify_programs=False):
         return {"error": f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}"}
     from oc_view_entries import ViewEntries  # local import: oc_view_entries imports this module
     # The Claude host's live sessions join OpenCode's active ones, with the host's own status (busy · bg-wait · …).
+    # Bare on purpose (every session, any age): ownership walks parent and conductor links of any age, a program's
+    # name is its first Conductor-titled session in this order, --verify-programs scans every session's conductor
+    # links (no host index holds them) and short ids stay unique among every known id.
     from oc_claude_view import inventory as claude_inventory
     claude = claude_inventory()
     notes = [claude["note"]] if claude["note"] else []

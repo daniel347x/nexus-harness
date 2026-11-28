@@ -42,10 +42,14 @@ def pane_busy():
 
 
 def manager_busy():
-    """(reasons, note): live Managers whose reply is still running, from the host's own records."""
+    """(reasons, note): live Managers whose reply is still running, from the host's own records.
+
+    Asks the host for the live Managers alone (v1 `list` with `live` and `role`), never its whole window: a Manager
+    this gate can wait for is ready and owned, so its owner is not proved gone and v1 `live` always holds it. The
+    checks below still re-read every row, so a host that ignores either key answers the same."""
     try:
         from claude_live import PaneHostClient, list_all
-        records = list_all(PaneHostClient().call, summary=True)
+        records = list_all(PaneHostClient().call, live=True, role="Manager", summary=True)
     except Exception as error:  # noqa: BLE001 - no host means no live Manager to cut off
         return [], f"the Claude host is not answering ({type(error).__name__}): no live Manager reply to wait for"
     reasons = []

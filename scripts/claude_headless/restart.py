@@ -219,6 +219,49 @@ def partition_unsettled(rows):
     return blocking, historical
 
 
+# @beacon[
+#   id=opc@claude_restart_every_record,
+#   slice_labels=opc-claude-restart,
+#   kind=ast,
+#   comment=The maintenance tools' one whole-store read: inventory by all with purpose maintenance (the Reader's one bulk worker, contract rev 1 §4), every page as v1 list rows in id order; a host that does not answer the questions gets the helper's old way, today's list all. Only for reads that need every record.,
+# ]
+def every_record(call):
+    """Every session record the host keeps, as v1 ``list`` rows (``fields: record``), in id order: ``inventory by all``
+    with ``purpose: maintenance``, which the Reader answers on its one bulk worker (contract rev 1 §4), every page.
+    On a host that does not answer the questions the client helper takes its old way, today's ``list all``. For the
+    reads that truly need every record (the guarded restart's inspection and final guard, ``oc.sh unbog show``); a
+    poll asks only what can still change its answer. ``call`` keeps the caller's observer or required policy."""
+    from oc_claude_view import pages   # the one pager of the question helpers
+    from .client import ask_inventory
+    return pages(ask_inventory, call, 'all', fields='record', purpose='maintenance')
+
+
+def owners_exit_poll(call, rows, witness_fn):
+    """The guarded restart's owner-exit poll over the inspected ``rows``: a predicate, true once every record's owner
+    is proved dead and no recorded native process still runs, as it is over every record.
+
+    Each pass reads only what can still fail it, in one v1 ``list`` (its selectors are a union): ``live`` (every
+    record whose owner is not proved gone is kept, a kept tombstone included) and, by id, every inspected record that
+    was not proved dead or whose recorded process was still running. Any other record was proved dead with its
+    process gone; a gone process never returns, and a relaunch makes the record live again. The final guard proves
+    every record once more."""
+    watched = sorted({record['execution_id'] for record in rows if isinstance(record.get('execution_id'), str)
+                      and (not owner_proved_dead(record) or pid_witness_alive(record, witness_fn))})
+
+    def owners_proved_gone():
+        current = list_all(call, live=True, execution_ids=watched)
+        return all(owner_proved_dead(record) and not pid_witness_alive(record, witness_fn) for record in current)
+    return owners_proved_gone
+
+
+def named_records(call, ids) -> dict:
+    """{execution_id: v1 ``list`` row} of exactly the named sessions (``inventory by ids``, in batches of 500): what an
+    exact-id lookup in today's whole read finds, so an unknown, malformed or non-``cc-`` id is simply absent."""
+    from oc_claude_view import asked_rows
+    wanted = [value for value in dict.fromkeys(ids or ()) if isinstance(value, str) and value.strip()]
+    return {row['execution_id']: row for row in asked_rows(call, 'ids', wanted, fields='record')} if wanted else {}
+
+
 UNKNOWN_LEVEL = "native background task level is unknown"
 
 
@@ -233,7 +276,7 @@ def session_name(record: dict) -> str:
 #   id=opc@claude_restart_settle_unknown_levels,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit through explicit all-time paged enumerations and re-reads the list. Old hosts retain their one-list answer; never a blind kill.,
+#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit by asking for exactly those sessions (inventory by ids, every page), and the caller re-reads every record. Old hosts get the helper's old way; never a blind kill.,
 # ]
 def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, sleep, interval, lifecycle=None):
     """Ask the host to settle each session whose only hold is the unknown task level.
@@ -265,7 +308,8 @@ def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, slee
         wanted = {record.get("execution_id") for record in stopped}
 
         def stops_proved_gone():
-            current = {row.get("execution_id"): row for row in list_all(client.call, all=True)}
+            # Only the stopped sessions decide this poll: ask for exactly them, never every record each pass.
+            current = named_records(client.call, wanted)
             return all(execution_id in current and owner_proved_dead(current[execution_id])
                        and not pid_witness_alive(current[execution_id], witness_fn)
                        for execution_id in wanted)
@@ -1010,8 +1054,12 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                        notify_manager=None, control=None, operation_id=None, lifecycle=None, initial=None) -> dict:
     """Existing native settlement/old-host stop proof, integrated with the durable lifecycle.
 
-    Each full-record read exhausts the shared paged enumeration (one original array on an old host), including
-    owner-exit polls and the final guard. No settlement predicate or physical-effect ordering changes.
+    The inspection reads and the final guard read every record (:func:`every_record`, the maintenance export, every
+    page; today's ``list all`` on a host that does not answer the questions): the inspection reports every session and
+    every proved-dead record's retained markers and binds every native owner into the recipe, and the final guard
+    proves for every record that no recorded native process still runs (its witness and UUID owner lock: facts of the
+    OS, which no record field selects) and keeps those proofs for an offline recovery. The owner-exit poll asks only
+    what can still fail it. No settlement predicate or physical-effect ordering changes.
 
     ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
     tests; production callers leave them alone. ``starter`` defaults to
@@ -1027,7 +1075,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
     report = lifecycle.report
 
     try:
-        rows = list_all(client.call, all=True)
+        rows = every_record(client.call)
     except Exception as error:  # transport only; nothing has been read or touched yet
         raise RestartRefused(
             f"no reachable host at {socket_path!r}; refusing to start a second host blindly - "
@@ -1053,7 +1101,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 stopped = [row["session"] for row in settled if row["outcome"] == "stopped"]
                 if stopped:
                     report["phases"]["stopped_on_process_tree_proof"] = stopped
-                rows = list_all(client.call, all=True)
+                rows = every_record(client.call)
                 unsettled, historical = partition_unsettled(rows)
         if account is not None and close_idle:
             capabilities = client.call('health') or {}
@@ -1091,7 +1139,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                     return all(row.get('outcome') == 'ended' for row in statuses)
                 poll_until(observer_owners_ended, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
                     error=RestartRefused, message='observer shutdown still pending; real stop receipts retained in recovery index ' + operation_id)
-                rows = list_all(client.call, all=True)
+                rows = every_record(client.call)
                 unsettled, historical = partition_unsettled(rows)
         if unsettled:
             detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
@@ -1151,11 +1199,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
         report["phases"]["closed_idle"] = list(dict.fromkeys([*report['phases'].get('closed_idle', []), *closed]))
 
         if holds:
-            def owners_proved_gone():
-                current = list_all(client.call, all=True)
-                return all(owner_proved_dead(record) and not pid_witness_alive(record, witness_fn)
-                           for record in current)
-
+            owners_proved_gone = owners_exit_poll(client.call, rows, witness_fn)
             poll_until(
                 owners_proved_gone, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
                 error=lambda message: RestartRefused(message, classification='settlement', safe_pre_stop_retry=True),
@@ -1163,8 +1207,8 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                          "was signalled - inspect receipts/state (a drain may still be settling; "
                          "never kill it)"))
 
-        # Final guard: fresh reads immediately before the signal.
-        final_rows = list_all(client.call, all=True)
+        # Final guard: fresh reads immediately before the signal, of every record (the OS proofs below cover each).
+        final_rows = every_record(client.call)
         lifecycle.observe_native_exits(final_rows)
         late_unsettled, late_historical = partition_unsettled(final_rows)
         if late_unsettled:
