@@ -309,7 +309,8 @@ def _file_reader(store):
                 db.close()
         except (sqlite3.Error, OSError):
             reader = None
-    store._rows_file_reader = (inode, reader)
+    # Only an open that worked is kept: a file that could not be read is looked at again on the next call.
+    store._rows_file_reader = (inode, reader) if reader is not None else None
     return reader
 
 
@@ -637,16 +638,18 @@ class _Projector:
 
     # the rows file ------------------------------------------------------------------------------------------------
     def open(self):
-        """Open the rows file, or make it: a file that fails quick_check or names another store is renamed aside
+        """Open the rows file, or make it: a file that fails quick_check, names another store, or recorded another
+        ``meta.store_epoch`` (line R2's crash epoch, [ap:BQKQDF] 77: absent reads as 0) is renamed aside
         (``rows.sqlite3.bad-<unix time>``), never deleted."""
-        identity = self._store_identity()
+        identity, epoch = self._store_identity()
         db = None
         if self.path.exists():
             try:
                 db = self._connect()
                 ok = db.execute('PRAGMA main.quick_check').fetchone()[0] == 'ok'
                 meta = dict(db.execute('SELECT key, value FROM rows_meta').fetchall())
-                if not ok or meta.get('store') != identity or meta.get('schema') != SCHEMA:
+                if (not ok or meta.get('store') != identity or meta.get('schema') != SCHEMA
+                        or meta.get('store_epoch', '0') != epoch):
                     raise sqlite3.DatabaseError('rows file is not this store\'s')
             except sqlite3.Error:
                 if db is not None:
@@ -658,7 +661,7 @@ class _Projector:
                     if aside.exists():
                         aside.rename(self.root / f'{ROWS_FILE}.bad-{stamp}{suffix}')
         if db is None:
-            db = self._make(identity)
+            db = self._make(identity, epoch)
         self.db, self.inode = db, os.stat(self.path).st_ino
         self.store = _stand_in(self.root, db, identity)
         self.shim = _Shim(self.store)
@@ -675,9 +678,12 @@ class _Projector:
         self.sweep = sorted(self.states)
 
     def _store_identity(self):
+        """The store's identity and its store_epoch (absent: '0')."""
         db = sqlite3.connect(f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro', uri=True, timeout=1.0)
         try:
-            return db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+            identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+            epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
+            return identity, str(epoch[0]) if epoch is not None and epoch[0] is not None else '0'
         finally:
             db.close()
 
@@ -693,12 +699,24 @@ class _Projector:
     #   id=opc@projector._Projector._make,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL): the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity, events_through from this start's head, legacy_seen 0).,
+    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL): the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0).,
     # ]
-    def _make(self, identity):
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    def _make(self, identity, epoch='0'):
+        # Built whole under a temporary name, then renamed into place: a reader sees no file or all of it. A stray
+        # -wal or -shm of a removed file is set aside first, never applied to the new one.
+        stamp = int(time.time())
+        for suffix in ('-wal', '-shm'):
+            stray = self.root / f'{ROWS_FILE}{suffix}'
+            if stray.exists():
+                stray.rename(self.root / f'{ROWS_FILE}.bad-{stamp}{suffix}')
+        temp = self.root / f'{ROWS_FILE}.new-{os.getpid()}'
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            Path(f'{temp}{suffix}').unlink(missing_ok=True)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
-        db = self._connect()
+        db = sqlite3.connect(f'file:{quote(str(temp))}', uri=True, timeout=1.0)
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('ATTACH DATABASE ? AS store', (f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro',))
         statements = db.execute(
             "SELECT sql FROM store.sqlite_master WHERE tbl_name IN (%s) AND sql IS NOT NULL "
             "ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name" % ','.join('?' * len(ROW_TABLES)),
@@ -709,9 +727,11 @@ class _Projector:
         db.execute('CREATE TABLE rows_meta(key TEXT PRIMARY KEY, value TEXT)')
         db.executemany('INSERT INTO rows_meta VALUES (?,?)', [
             ('schema', SCHEMA), ('store', identity), ('events_through', str(self.events_from)),
-            ('legacy_seen', '0'), ('seeding', '[]')])
+            ('legacy_seen', '0'), ('seeding', '[]'), ('store_epoch', epoch)])
         db.commit()
-        return db
+        db.close()  # the last connection: its write-ahead log is checkpointed into the file and removed
+        os.rename(temp, self.path)
+        return self._connect()
 
     def replaced(self):
         try:

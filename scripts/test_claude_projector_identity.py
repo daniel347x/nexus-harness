@@ -241,3 +241,28 @@ def test_a_set_that_fails_projection_is_unreadable_and_no_other_set_is_affected(
     finally:
         close(inline)
         close(filed)
+
+
+def test_a_rows_file_from_another_store_epoch_is_renamed_aside_and_made_again(tmp_path):
+    """[ap:BQKQDF] 77 (line R2): after a machine crash the store may lose its last commits, so a rows file whose
+    recorded store_epoch differs from meta.store_epoch is set aside, never deleted; absent on both sides reads as 0."""
+    source = fixture('synthetic')
+    host = host_in(tmp_path, 'file')
+    try:
+        feed(host, source)
+        project(host)
+        assert host.rows('cc-' + SID, limit=1)['as_of'] == len(source.events)
+        project(host)  # no epoch on either side: the same file, kept
+        assert not list(host.root.glob('rows.sqlite3.bad-*'))
+        with host.store.batch():
+            host.store.db.execute("INSERT OR REPLACE INTO meta VALUES ('store_epoch', '2')")
+        project(host)
+        assert [p.name for p in host.root.glob('rows.sqlite3.bad-*') if not p.name.endswith(('-wal', '-shm'))]
+        rows_file = sqlite3.connect(host.root / 'rows.sqlite3')
+        try:
+            assert dict(rows_file.execute('SELECT key, value FROM rows_meta'))['store_epoch'] == '2'
+        finally:
+            rows_file.close()
+        assert host.rows('cc-' + SID, limit=1)['as_of'] == len(source.events)  # projected again from raw
+    finally:
+        close(host)
