@@ -1588,16 +1588,21 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 
 The core's own work grows with what is live, not with what it keeps. **The agenda** (`agenda.py`, table `agenda`,
 contract §9) holds one entry per journal row that still owes the clock or a start something: `recovery` (open
-recoveries), `quota_episode`, `notice` (Conductor notices due), `observer_publish` (reports to publish) and `watch`
-(armed registrations). Each entry is derived from its row by one rule (`agenda.derive`) and written where the row is
-written, in the row's own transaction; rows another process or an older host wrote are found by rowid
-(`meta.agenda_through`) at the next `due`, and a new or dropped table is rebuilt at start. `health` announces
-`agenda: 1`. **The clock passes** (`Supervisor.tick`'s recoveries, `QuotaWake.tick`, `ConductorNotices.tick`,
-`publish_observer_reports`, the watch coordination's registrations) read `agenda.due(now)` and live sessions only;
-the orphan recheck and `resume_forgets` read the cards' `ownership_unknown` and `forget_pending` indexes while the
-Catalog serves. **The start** walks by index while the Catalog serves: every card not settled (`rules.start_settled`,
-the record-only half of `finished_at_start`) plus what the agenda names; otherwise every record, as before
-(`load.startup.walk` says which). `rows_backfill` no longer carries the per-conversation `built_through` map.
+recoveries), `quota_episode`, `notice` (Conductor notices due), `observer_publish` (reports to publish), `watch`
+(armed registrations) and `retirement` (an observer owner's retirement in flight, owed to the start). Each entry is
+derived from its row by one rule (`agenda.derive`) and written where the row is written, in the row's own
+transaction; rows another process or an older host wrote are found by rowid (`meta.agenda_through`) at the next
+`due`, and a new or dropped table is rebuilt at start. `health` announces `agenda: 1`. **The clock passes**
+(`Supervisor.tick`'s recoveries, `QuotaWake.tick`, `ConductorNotices.tick`, `publish_observer_reports`, the watch
+coordination's registrations) read `agenda.due(now)` and live sessions only; the orphan recheck and `resume_forgets`
+read the cards' `ownership_unknown` and `forget_pending` indexes while the Catalog serves, and the watch directory, the
+quota wake's Manager and the switch inventory read by key (the cards' role and unsettled indexes, exact gets).
+**The start** walks by index: every card not settled (`rules.start_settled`, the record-only half of
+`finished_at_start`), what the agenda names, and what another writer touched (the Catalog's pending repair range,
+`Cards.unverified`; a card whose record was rewritten unchanged follows its rowid, so that range is empty after this
+host's own run); during a first build or a restage, or after an older writer, every record, as before
+(`load.startup.walk` says which). A folder removed under a settled record is marked at its next walk or write, not at
+start. `rows_backfill` no longer carries the per-conversation `built_through` map.
 
 ### Line R1 · the row projection
 
