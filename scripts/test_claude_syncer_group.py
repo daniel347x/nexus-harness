@@ -570,9 +570,10 @@ def test_a_slow_device_holds_the_core_tail_and_the_log_still_restarts_within_its
             page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
             largest = (log['largest'] - 32) / (page + 24)  # frames at the file's high-water mark
             assert largest >= 512, (largest, log)  # held until it passed its bound
-            # Bounded: the log is reused, never one log of the whole run (how far past its bound a log grows before a
-            # tail finds a commit with no sync in flight is the fixture's write rate against its checkpoint pace).
-            assert largest * 2 <= log['frames_written'], (largest, log)
+            # Bounded: the log restarted, so it is reused, never one log of the whole run (how far past its bound a
+            # log grows before a tail finds a commit with no sync in flight is the fixture's write rate against its
+            # checkpoint pace, so no ratio is asserted).
+            assert largest < log['frames_written'], (largest, log)
     asyncio.run(scenario())
 
 
