@@ -55,6 +55,28 @@ frame**, 11.7 frames a commit, **WAL 10.8 KB a frame** (4.47 GB in 187 s; 1,096 
 passes), 27.4 KB written a frame in all. B1 p99 3,127 ms, B2 p99 7,926 ms, B6 63 ms in this run. These are R1's
 "before" for its done test (R1.9 item 6: CPU and WAL bytes per frame).
 
+### A read step, F + c × frames (rig `w1 --split`, 2026-11-28 08:04 EST; R2.13, the Conductor's leg-3 request)
+
+The same load for 120 s (276,432 frames, 2,216 a second). Host: commit `f9d31e3b`, tree `c7cac263`. **Machine:**
+load average 17.9 (max 28.4), 3.1% of cores busy, **with R1's own W1 rig running at the same time** (from
+`host-architecture-r1`'s worktree): F and c are thread-CPU figures, so they move little, but the frames per read
+may. A least-squares fit of each read step's thread CPU on the frames it indexed (15,325 read steps, mean 18.0
+frames; 13,708 of them 11–20): **F = 0.241 ms, c = 0.194 ms a frame** (r² 0.17: the reads cluster, so F is the
+weaker figure). **The batch exit timed directly** (records encoded and written, the commit, the cache decoded
+again): **0.578 ms CPU** (1.53 ms wall) a read, an upper bound on F since it holds the commit's per-frame pages;
+computing outside it 0.175 ms a frame. **The record:** the stand-in's 4.2 KB, the live store's 13.7 KB; one encode
+and decode 0.031 ms against 0.110 ms, so F at the live size is about 0.08 ms more (≈ 0.32–0.66 ms). **F + c ≈
+0.44 ms (stand-in) to 0.51 ms (live size); at W1's rate 0.96–1.13, against R2.13's 0.7.**
+
+### Crash and power cut (rig `crash`, `powercut`; R2.10 items 4 and 5)
+
+Toy scale only so far (4 streaming, 2 taking Sends from four threads, the kill 8 s in; machine shared with R1's
+rig), today's host: `crash` · 318 acknowledged Sends, none without a receipt or never delivered, no message UUID or
+callback answer delivered twice, 22 callbacks answered after the kill, none left unanswered, frames indexed equal
+frames written (2,829). `powercut` · every stand-in killed too; nothing cut back (no Syncer: today's files are its
+durable state); `quick_check` ok; 310 acknowledged Sends, none lost; one callback unanswered (its stand-in was
+killed, as a power cut kills the CLI). The full-scale runs (150 streaming) wait for a quiet rig.
+
 **On R1's branch, the same runs are one command each** (from a checkout holding this rig, after `git fetch
 origin`; `CLAUDE_RIG_ROWS=inline` for the back-to-back comparison, `CLAUDE_RIG_READER=on` if its Projector needs it):
 

@@ -82,6 +82,7 @@ class Split:
         self.wall = self.cpu = self.commit_wall = self.commit_cpu = self.sync_wall = 0.0
         self.step_commit_wall = self.step_commit_cpu = self.step_sync_wall = 0.0
         self.step_commits = self.syncs = self.syncs_outside = 0
+        self.by_thread = {}  # thread name -> {fsync, fdatasync, wall_s}: the core's syncs apart from R2's Syncer
         # per bucket: steps, wall, cpu, commit wall, commit cpu, host sync wall
         self.by_bucket = [[0, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(len(self.BUCKETS) + 1)]
         # Read steps (a step that indexed at least one native frame), for R2.13's F + c x frames: sums for the
@@ -161,13 +162,19 @@ class Split:
             return connect(*args, **kwargs)
         sqlite3.connect = timed_connect
 
-        def timed_sync(real):
+        import threading
+
+        def timed_sync(real, name):
             def sync(fd):
                 wall = perf()
                 try:
                     return real(fd)
                 finally:
                     wall = perf() - wall
+                    entry = split.by_thread.setdefault(threading.current_thread().name,
+                                                       {'fsync': 0, 'fdatasync': 0, 'wall_s': 0.0})
+                    entry[name] += 1
+                    entry['wall_s'] += wall
                     split.sync_wall += wall
                     split.syncs += 1
                     if split.active:
@@ -175,7 +182,7 @@ class Split:
                     else:
                         split.syncs_outside += 1
             return sync
-        os.fsync, os.fdatasync = timed_sync(os.fsync), timed_sync(os.fdatasync)
+        os.fsync, os.fdatasync = timed_sync(os.fsync, 'fsync'), timed_sync(os.fdatasync, 'fdatasync')
 
     def instrument_store(self, store_class):
         """Count the native frames each step indexes (``Store.event``) and time each outermost ``Store.batch``
@@ -221,7 +228,9 @@ class Split:
                              'sync_wall_ms': sw} for w, c, cw, cc, n, sw in self.longest],
                 'reads': {key: (round(value, 6) if isinstance(value, float) else value)
                           for key, value in self.reads.items()},
-                'frames_per_read': {str(band): count for band, count in sorted(self.frames_hist.items())}}
+                'frames_per_read': {str(band): count for band, count in sorted(self.frames_hist.items())},
+                'syncs_by_thread': {name: dict(entry, wall_s=round(entry['wall_s'], 6))
+                                    for name, entry in self.by_thread.items()}}
 
 
 class SplitPart:
@@ -247,6 +256,8 @@ def main(argv=None):
     parser.add_argument('--reader', choices=('on', 'off'), default=None)
     parser.add_argument('--rows', choices=('inline', 'file'), default=None,
                         help="R1's rows mode for this scratch host (a tree without R1's projector ignores it)")
+    parser.add_argument('--sync', choices=('inline', 'group'), default=None,
+                        help="R2's sync mode for this scratch host (a tree without R2's syncer ignores it)")
     parser.add_argument('--split', action='store_true', help='time every step and every commit (rig_split)')
     parser.add_argument('--frame-rate', default='15')
     parser.add_argument('--hook-every', default='5')
@@ -270,6 +281,16 @@ def main(argv=None):
             print(json.dumps({'rig_host': 'rows', 'mode': args.rows}), flush=True)
         else:
             print(json.dumps({'rig_host': 'rows', 'mode': None, 'why': 'this tree has no projector'}), flush=True)
+    if args.sync:
+        # R2.2: a scratch host's sync mode, through syncer.start_override and the environment form.
+        os.environ['CLAUDE_HOST_SYNC'] = args.sync
+        import importlib.util
+        if importlib.util.find_spec('claude_headless.syncer') is not None:
+            from claude_headless import syncer
+            syncer.start_override(args.sync)
+            print(json.dumps({'rig_host': 'sync', 'mode': args.sync}), flush=True)
+        else:
+            print(json.dumps({'rig_host': 'sync', 'mode': None, 'why': 'this tree has no syncer'}), flush=True)
     from claude_headless import reader
     from claude_headless.host import Host
     from claude_headless.store import Store, private_file

@@ -220,14 +220,39 @@ def control(event):
         os._exit(0)
 
 
+def stdin_log():
+    """Every stdin line this stand-in receives, one compact JSON line each, appended and flushed (never fsynced: a
+    killed process keeps what it wrote), so the rig can count a message UUID or a callback answer delivered twice,
+    or an acknowledged Send never delivered (R2.10 items 4 and 5)."""
+    if not report_dir:
+        return None
+    return open(os.path.join(report_dir, session + '.stdin.jsonl'), 'a', buffering=1)
+
+
+def log_line(log, event):
+    if log is None:
+        return
+    kind = event.get('type')
+    entry = {'t': round(time.time(), 6), 'type': kind}
+    if kind == 'user':
+        entry['uuid'] = event.get('uuid')
+    elif kind == 'control_response':
+        entry['request_id'] = (event.get('response') or {}).get('request_id')
+    elif kind == 'control_request':
+        entry['request_id'], entry['subtype'] = event.get('request_id'), (event.get('request') or {}).get('subtype')
+    log.write(json.dumps(entry) + '\n')
+
+
 def main():
     threading.Thread(target=streamer, daemon=True).start()
     threading.Thread(target=reporter, daemon=True).start()
+    log = stdin_log()
     for line in sys.stdin.buffer:
         try:
             event = json.loads(line)
         except ValueError:
             continue
+        log_line(log, event)
         kind = event.get('type')
         if kind == 'control_request':
             control(event)

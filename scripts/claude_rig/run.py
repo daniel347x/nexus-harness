@@ -172,6 +172,7 @@ class Rig:
                 *(['--reader', self.args.reader] if getattr(self.args, 'reader', None) else []),
                 *(['--rows', self.args.rows] if getattr(self.args, 'rows', None) else []),
                 *(['--split'] if getattr(self.args, 'split', False) else []),
+                *(['--sync', self.args.sync] if getattr(self.args, 'sync', None) else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every)]
         started = time.monotonic()
@@ -475,6 +476,9 @@ def split_view(before, after, seconds, frames, threads_before, threads_after, pi
         buckets.append({key: round(row[key] - (old.get(key) or 0), 3) for key in row})
     reads = read_fit(b.get('reads') or {}, a.get('reads') or {}, frames / seconds if seconds else None)
     reads['frames_per_read'] = a.get('frames_per_read')
+    by_thread = {name: {key: round(value - ((b.get('syncs_by_thread') or {}).get(name) or {}).get(key, 0), 6)
+                        for key, value in entry.items()}
+                 for name, entry in (a.get('syncs_by_thread') or {}).items()}
     main_before, main_after = threads_before.get(str(pid)) or {}, threads_after.get(str(pid)) or {}
     main = {key: main_after.get(key, 0) - main_before.get(key, 0)
             for key in ('on_cpu_ns', 'runqueue_ns', 'slices', 'voluntary', 'involuntary')}
@@ -493,7 +497,7 @@ def split_view(before, after, seconds, frames, threads_before, threads_after, pi
                             'voluntary_switches': main['voluntary'], 'involuntary_switches': main['involuntary']},
             'other_threads': {tid: {'comm': stats['comm'], 'on_cpu_s': round(stats.get('on_cpu_ns', 0) / 1e9, 3)}
                               for tid, stats in others.items() if stats.get('on_cpu_ns', 0) > 0},
-            'reads': reads, 'by_bucket': buckets, 'buckets_ms': a.get('buckets_ms'),
+            'reads': reads, 'syncs_by_thread': by_thread, 'by_bucket': buckets, 'buckets_ms': a.get('buckets_ms'),
             'longest': (a.get('longest') or [])[:10]}
 
 
@@ -644,6 +648,8 @@ def w1(rig):
                                      rig.host.pid)
     if rig.result['split'] is not None:
         rig.result['split']['record_cost'] = record_cost(rig.root)
+    if window_health.get('sync') is not None:  # R2's own account (mode, cycles, log and raw syncs, lag), R2.10 item 6
+        rig.result['sync'] = {'start': before.get('sync'), 'end': window_health['sync']}
     if window_health.get('rows_projection') is not None:  # R1's own account (mode, Projector, lag), R1.9 item 6
         rig.result['rows_projection'] = {'start': before.get('rows_projection'), 'end': window_health['rows_projection']}
     steps = after.get('slow_steps') or {}
@@ -730,6 +736,10 @@ def report(result):
                      f"· thread on a CPU {main.get('on_cpu_share')} of the window, runnable but waiting "
                      f"{main.get('runqueue_s')} s, switches {main.get('voluntary_switches')} voluntary / "
                      f"{main.get('involuntary_switches')} involuntary")
+        lines.append(f"- host syncs by thread in the window (os.fsync / os.fdatasync; SQLite's own are inside the "
+                     f"commits): {json.dumps(split.get('syncs_by_thread'))}")
+        if result.get('sync'):
+            lines.append(f"- sync (R2): {json.dumps(result['sync'].get('end'))}")
         fit, cost = split.get('reads') or {}, split.get('record_cost') or {}
         lines.append(f"- a read step (R2.13): F {fit.get('F_ms')} ms + c {fit.get('c_ms')} ms a frame (fit over "
                      f"{fit.get('read_steps')} read steps, r² {fit.get('r2')}, {fit.get('frames_per_read_mean')} frames "
@@ -739,6 +749,152 @@ def report(result):
                      f"{cost.get('stand_in_encode_decode_ms')} ms, live-shaped {cost.get('live_bytes')} B "
                      f"{cost.get('live_encode_decode_ms')} ms")
     return '\n'.join(lines) + '\n'
+
+
+# --- crash and powercut (R2.10 items 4 and 5) ------------------------------------------------------------------------
+def stdin_logs(reports):
+    """Every stand-in's received stdin lines (agent.py's ``<session>.stdin.jsonl``): session -> entries."""
+    logs = {}
+    for path in Path(reports).glob('*.stdin.jsonl'):
+        entries = []
+        for line in path.read_text().splitlines():
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                pass
+        logs[path.name[:-len('.stdin.jsonl')]] = entries
+    return logs
+
+
+def cut_back(rig, cycle):
+    """A machine crash imitated: the log and every raw file cut back to the lengths R2's Syncer had made durable at
+    its last completed cycle. R2 plugs in here: ``cycle`` is the last ``health.sync`` seen before the kill, and the
+    lengths come from its ``durable`` map ({path: length}, the Syncer's own record) when R2 announces one. Today's
+    host (no Syncer) syncs every commit and raw append inline before acknowledging, so its files on disk already are
+    its durable state: nothing is cut, and the result says so."""
+    lengths = (cycle or {}).get('durable') if isinstance(cycle, dict) else None
+    if not isinstance(lengths, dict):
+        return {'cut': 0, 'why': 'no Syncer record of durable lengths on this host: its files are its durable state'}
+    cut = 0
+    for name, length in lengths.items():
+        path = (rig.root / name).resolve()
+        if rig.root.resolve() not in path.parents or not path.is_file():
+            continue  # only this rig's own scratch files, never a path outside its root
+        if path.stat().st_size > int(length):
+            os.truncate(path, int(length))
+            cut += 1
+    return {'cut': cut, 'files': len(lengths)}
+
+
+def crash(rig, power=False):
+    """``crash``: W1's streaming with callbacks and Sends in flight, the host killed with SIGKILL mid-stream, then a
+    host started on the same root; ``powercut`` also kills every stand-in and cuts the files back (``cut_back``).
+    Counted after the restart, from the stand-ins' stdin logs and the scratch store read-only: Sends acknowledged
+    without a receipt, message UUIDs and callback answers delivered twice, acknowledged Sends never delivered,
+    callbacks left unanswered, and frames indexed against frames written (crash) or the store's integrity (powercut)."""
+    args, result = rig.args, rig.result
+    rig.start_host()
+    streaming, _ = rig.launch(args.streaming, 'stream')
+    idle, _ = rig.launch(args.idle, 'idle')
+    stream_sends, result['streams_started'] = start_streams(rig, streaming, args.seconds)
+    acknowledged, refused, stop, health_seen = [], [], threading.Event(), {}
+
+    def sender(index):
+        while not stop.is_set():
+            eid, generation = idle[index % len(idle)]
+            mid = str(uuid.uuid4())
+            try:
+                rig.call('send', execution_id=eid, generation=generation, mid=mid, submitted='rig:ping',
+                         original='rig:ping')
+                acknowledged.append((eid, mid))
+            except (OSError, HostError) as error:
+                refused.append(type(error).__name__)
+            index += 1
+
+    def watch():
+        while not stop.is_set():
+            try:
+                health_seen['sync'] = rig.call('health').get('sync')
+            except (OSError, HostError):
+                pass
+            stop.wait(1)
+    workers = [threading.Thread(target=sender, args=(i,), daemon=True) for i in range(4)]
+    workers.append(threading.Thread(target=watch, daemon=True))
+    for worker in workers:
+        worker.start()
+    time.sleep(args.kill_after)
+    killed_at, pid = time.time(), rig.host.pid
+    os.kill(pid, signal.SIGKILL)  # the exact PID of this rig's own host
+    rig.host.wait(60)
+    stop.set()
+    for worker in workers:
+        worker.join(15)
+    result['kill'] = {'at': killed_at, 'after_s': args.kill_after, 'pid': pid, 'acknowledged_before': len(acknowledged),
+                      'refused': len(refused)}
+    if power:
+        pids = []
+        for path in rig.reports.glob('*.json'):
+            try:
+                pids.append(json.loads(path.read_text())['pid'])
+            except (OSError, ValueError, KeyError):
+                pass
+        for agent_pid in pids:  # exact PIDs this rig's own stand-ins reported, and only if still a stand-in
+            cmdline = Path(f'/proc/{agent_pid}/cmdline')
+            if cmdline.exists() and b'agent.py' in cmdline.read_bytes():
+                os.kill(agent_pid, signal.SIGKILL)
+        result['cut_back'] = cut_back(rig, health_seen.get('sync'))
+        result['sessions'] = list(rig.sessions)
+        rig.sessions = []  # the stand-ins are gone; close() has nothing to end
+    start_s, health = rig.start_host()
+    result['restart'] = {'start_s': start_s, 'found': {k: len(v) for k, v in (health.get('warm') or {}).items()},
+                         'startup': (health.get('load') or {}).get('startup')}
+    if not power:
+        remaining = max(0.0, args.seconds - (time.time() - killed_at)) + 10
+        time.sleep(remaining)  # the streams run to their end through the restart, then their results land
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline and rig.indexed_frames() < rig.agent_reports()['lines']:
+            time.sleep(2)
+    time.sleep(6)  # the agents rewrite their reports every 5 s
+    result['verdict'] = crash_verdict(rig, acknowledged, killed_at, power)
+
+
+def crash_verdict(rig, acknowledged, killed_at, power):
+    logs, reports = stdin_logs(rig.reports), {}
+    for path in rig.reports.glob('*.json'):
+        try:
+            reports[path.stem] = json.loads(path.read_text())
+        except (OSError, ValueError):
+            pass
+    double_messages = double_answers = answers_after = 0
+    delivered = set()
+    for entries in logs.values():
+        uuids = [e.get('uuid') for e in entries if e.get('type') == 'user' and e.get('uuid')]
+        answers = [e.get('request_id') for e in entries if e.get('type') == 'control_response' and e.get('request_id')]
+        double_messages += len(uuids) - len(set(uuids))
+        double_answers += len(answers) - len(set(answers))
+        answers_after += sum(1 for e in entries if e.get('type') == 'control_response' and e.get('t', 0) > killed_at)
+        delivered.update(uuids)
+    db = sqlite3.connect(f'file:{rig.root / "host.sqlite3"}?mode=ro', uri=True, timeout=30)
+    try:
+        missing_receipt = sum(1 for eid, mid in acknowledged if db.execute(
+            'SELECT 1 FROM receipts WHERE sid=? AND mid=?', (eid[3:], mid)).fetchone() is None)
+        integrity = db.execute('PRAGMA quick_check').fetchone()[0] if power else None
+        epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
+        indexed = db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
+    finally:
+        db.close()
+    written = sum(r.get('lines', 0) for r in reports.values())
+    out = {'acknowledged_sends': len(acknowledged), 'acknowledged_without_receipt': missing_receipt,
+           'acknowledged_never_delivered': sum(1 for _, mid in acknowledged if mid not in delivered),
+           'message_uuids_delivered_twice': double_messages, 'callback_answers_delivered_twice': double_answers,
+           'callback_answers_after_the_kill': answers_after,
+           'callbacks_unanswered_at_the_end': sum(r.get('unanswered', 0) for r in reports.values()),
+           'stdin_logs': len(logs), 'store_epoch': epoch[0] if epoch else None}
+    if power:
+        out['quick_check'] = integrity
+    else:
+        out.update(frames_written=written, frames_indexed=indexed, frames_equal=indexed >= written)
+    return out
 
 
 # --- the full rig (B4, B7, B9, with B1-B6 under the whole load) -----------------------------------------------------
@@ -988,7 +1144,7 @@ def report_full(result):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('w1', 'full'))
+    parser.add_argument('mode', choices=('w1', 'full', 'crash', 'powercut'))
     parser.add_argument('--out', required=True)
     parser.add_argument('--streaming', type=int, default=150)
     parser.add_argument('--idle', type=int, default=10)
@@ -1005,13 +1161,15 @@ def main(argv=None):
     parser.add_argument('--callers', type=int, default=200, help="full: callers replaying today's mix")
     parser.add_argument('--rss-cap-mb', type=float, default=24000, help="full: stop the storm if the host's RSS passes this")
     parser.add_argument('--rows', choices=('inline', 'file'), default=None, help="R1's rows mode for the scratch host")
+    parser.add_argument('--sync', choices=('inline', 'group'), default=None, help="R2's sync mode for the scratch host")
+    parser.add_argument('--kill-after', type=float, default=20, help='crash, powercut: seconds of streaming before the kill')
     parser.add_argument('--split', action='store_true', help="time every core step and commit (CPU and off-CPU)")
     args = parser.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rig = Rig(args)
     try:
-        {'w1': w1, 'full': full}[args.mode](rig)
+        {'w1': w1, 'full': full, 'crash': crash, 'powercut': lambda rig: crash(rig, power=True)}[args.mode](rig)
     except BaseException as error:
         rig.result['error'] = f'{type(error).__name__}: {error}'
         raise
@@ -1020,6 +1178,11 @@ def main(argv=None):
         (out / f'{args.mode}.json').write_text(json.dumps(rig.result, indent=1, default=str))
         if 'budgets' in rig.result:
             (out / f'{args.mode}.md').write_text((report_full if args.mode == 'full' else report)(rig.result))
+        elif 'verdict' in rig.result:
+            (out / f'{args.mode}.md').write_text(f"# Rig {args.mode}\n\n- host: {rig.result.get('host_tree')}\n- kill: "
+                                                 f"{rig.result.get('kill')}\n- restart: {rig.result.get('restart')}\n"
+                                                 f"- cut back: {rig.result.get('cut_back')}\n- verdict: "
+                                                 f"{json.dumps(rig.result['verdict'])}\n")
         (out / 'host.log').write_bytes((rig.scratch / 'host.log').read_bytes()[-200000:])
     return 0
 

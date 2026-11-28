@@ -10,7 +10,8 @@ stand-ins, the quiet probes, a five-minute storm, a warm restart). The ordinary 
 ``CLAUDE_RIG_HOST_REF`` (the git ref whose host is measured, default ``HEAD``: e.g. ``origin/host-architecture-r1``
 after a ``git fetch``), ``CLAUDE_RIG_HOST_SCRIPTS`` (a checkout's ``scripts`` folder as it is on disk, instead of a
 ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host) and ``CLAUDE_RIG_ROWS``
-(``inline``/``file``: R1's rows mode for it). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
+(``inline``/``file``: R1's rows mode for it), ``CLAUDE_RIG_SYNC`` (``inline``/``group``: R2's sync mode, which
+sets ``CLAUDE_HOST_SYNC`` for the rig's host). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
 time (the commit/sync split in ``split``).
 """
 import os
@@ -20,18 +21,20 @@ from pathlib import Path
 import pytest
 
 MODE = os.environ.get('CLAUDE_RIG')
-pytestmark = pytest.mark.skipif(MODE not in ('w1', 'full'), reason='the rig runs only when CLAUDE_RIG names a mode')
+pytestmark = pytest.mark.skipif(MODE not in ('w1', 'full', 'crash', 'powercut'),
+                                reason='the rig runs only when CLAUDE_RIG names a mode')
 
 
 def options():
     out = os.environ.get('CLAUDE_RIG_OUT') or str(Path(os.environ.get('TMPDIR', '/tmp')) / 'rig-out')
     argv = ['--out', out, '--streaming', os.environ.get('CLAUDE_RIG_STREAMING', '150'),
             '--idle', os.environ.get('CLAUDE_RIG_IDLE', '10'),
-            '--seconds', os.environ.get('CLAUDE_RIG_SECONDS', '600' if MODE == 'w1' else '300')]
+            '--seconds', os.environ.get('CLAUDE_RIG_SECONDS', {'w1': '600', 'full': '300'}.get(MODE, '60'))]
     for env, flag in (('CLAUDE_RIG_HOST_REF', '--host-ref'), ('CLAUDE_RIG_HOST_SCRIPTS', '--host-scripts'),
                       ('CLAUDE_RIG_READER', '--reader'), ('CLAUDE_RIG_RECORDS', '--records'),
                       ('CLAUDE_RIG_SMALL', '--small'), ('CLAUDE_RIG_LIVE', '--live'),
-                      ('CLAUDE_RIG_CALLERS', '--callers'), ('CLAUDE_RIG_ROWS', '--rows')):
+                      ('CLAUDE_RIG_CALLERS', '--callers'), ('CLAUDE_RIG_ROWS', '--rows'),
+                      ('CLAUDE_RIG_SYNC', '--sync'), ('CLAUDE_RIG_KILL_AFTER', '--kill-after')):
         if os.environ.get(env):
             argv += [flag, os.environ[env]]
     if os.environ.get('CLAUDE_RIG_SPLIT'):
