@@ -370,9 +370,85 @@ def test_no_answer_is_written_while_the_syncer_is_held(tmp_path, mode):
             await asyncio.sleep(2.0)
             assert answers(session) == before and len(asked(session)) > asked_before  # requests came, none answered
             assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
+            released = host.syncer.written_in_release
             host.syncer.hold.clear()
             await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
             await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            # Clarification 121: the writer that waited had its answer written by the barrier's own release.
+            assert host.syncer.written_in_release > released
+    asyncio.run(scenario())
+
+
+def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_back_errors(tmp_path, mode):
+    """Clarification 121: a waiter's write is made by the release under exactly the condition that resolves it (its
+    commit durable and its channel needs met), never for a cancelled writer, in the order the waiters came, and a
+    write's error is handed back as the future's result; met at the call, the answer is None and the caller writes."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync, made, loop = host.syncer, [], asyncio.get_running_loop()
+            sync.hold.set()  # no round of the Syncer's own releases these
+            await until(lambda: not sync.in_cycle)
+
+            def waiter(seq, name, needs=(), fail=None):
+                future = loop.create_future()
+
+                def write():
+                    if fail is not None:
+                        raise fail
+                    made.append(name)
+                sync.waiters.append((seq, future, time.monotonic(), needs, write))
+                return future
+            durable = sync.durable_seq
+            later = waiter(durable + 1, 'later')                                    # its commit not yet durable
+            blocked = waiter(durable, 'blocked', (('nowhere/stdout.bin', Path('/nonexistent'), 1),))  # its bytes not
+            cancelled = waiter(durable, 'cancelled')
+            cancelled.cancel()                                                      # its writer went away
+            first, second = waiter(durable, 'first'), waiter(durable, 'second')
+            broken = waiter(durable, 'broken', fail=BrokenPipeError(32, 'Broken pipe'))
+            before = sync.written_in_release
+            sync._release(durable)
+            assert made == ['first', 'second'] and first.result() == second.result() == 'written'
+            assert isinstance(broken.result(), BrokenPipeError) and sync.written_in_release == before + 2
+            assert not later.done() and not blocked.done()
+            sync._release(durable + 1)  # the round that makes its commit durable
+            assert made == ['first', 'second', 'later'] and later.result() == 'written' and not blocked.done()
+            sync.waiters = [entry for entry in sync.waiters if entry[1] is not blocked]
+            blocked.cancel()
+            met = sync.met_at_call
+            assert await sync.durable(seq=durable, write=lambda: made.append('caller')) is None
+            assert made[-1] == 'later' and sync.met_at_call == met + 1  # met at the call: the caller writes
+            sync.hold.clear()
+    asyncio.run(scenario())
+
+
+def test_a_write_error_in_the_barrier_release_is_the_writer_s_stdin_uncertain(tmp_path, mode, monkeypatch):
+    """Clarification 121: a release whose write failed (the CLI's stdin gone) hands its writer that error, which the
+    writer journals as it would its own write's: stdin_uncertain, never a withheld input or a storage failure."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync, real = host.syncer, host.syncer.durable
+
+            async def failing(seq=None, session=None, intent=None, write=None):
+                if intent is not None:  # an answer's barrier: its release's write fails
+                    row = host.store.db.execute('SELECT detail FROM events WHERE seq=?',
+                                                (host.store.parse_cursor(intent),)).fetchone()
+                    if row and json.loads(row[0]).get('intent_kind') == 'permission':
+                        return BrokenPipeError(32, 'Broken pipe')
+                return await real(seq, session, intent, write)
+            monkeypatch.setattr(sync, 'durable', failing)
+            await send(session, 'script 1', done=False)  # a hook request, its answer awaited by the stand-in
+
+            def uncertain():
+                return [json.loads(row[0]) for row in host.store.db.execute(
+                    "SELECT detail FROM events WHERE sid=? AND kind='stdin_uncertain'", (session.sid,))]
+            await until(lambda: any(item.get('intent_kind') == 'permission' for item in uncertain()))
+            assert session.infrastructure_error is None and not session.withheld
+            assert not answers(session)  # nothing reached the stand-in
     asyncio.run(scenario())
 
 
@@ -584,17 +660,21 @@ def test_a_slow_device_holds_the_core_tail_and_the_log_still_restarts_within_its
 
 def test_reads_make_no_sync_and_a_barrier_syncs_what_its_session_read(tmp_path, mode, monkeypatch):
     """A channel file is read past what is known durable with no sync on the read path; a barrier acting for a session
-    returns only once that session's channel files are synced through everything its readers had read at the call."""
+    returns only once that session's channel files are synced through the bytes its input was decided from: what its
+    readers had read when the input was decided (clarification 121), or at the call for a barrier with no input."""
     mode('group')
     checks, real = [], syncer.Syncer.durable
 
-    async def checked(self, seq=None, session=None):
+    async def checked(self, seq=None, session=None, intent=None, write=None):
         reader = getattr(getattr(session, 'process', None), 'stdout', None)
         entry = self.entries.get(id(reader)) if reader is not None else None
-        read = reader.offset if entry is not None else None
-        await real(self, seq, session)
+        kept = self.intents.get(intent) if intent is not None else None  # decision time (prepare, at enqueue)
+        read = (None if entry is None else reader.offset if kept is None else
+                max((offset for key, _, offset in kept if key == entry.key), default=0))
+        outcome = await real(self, seq, session, intent, write)
         if entry is not None:
             checks.append(self.durable_files.get(entry.key, 0) >= read)
+        return outcome  # 'written' (the release wrote) or None (the caller writes)
     monkeypatch.setattr(syncer.Syncer, 'durable', checked)
 
     async def scenario():

@@ -79,6 +79,7 @@ PEEK_BYTES = 1 << 20            # the most new bytes the tail reads to look for 
 SWITCH_SECONDS = 0.0
 FIRST_SYNCS = 16                # owed channel files (adopted of unknown durability, retired unsynced) synced a cycle
 LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at least this often
+INTENTS_KEPT = 4096             # clarification 121: decision-time needs kept for their writers' barriers (oldest dropped)
 BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)
 RESTART_FRAMES = 4096           # a log this long is finished by the core, so that it restarts (item 94(a))
 TAIL_FRAMES = 256               # ... when at most this many frames are left to copy
@@ -569,7 +570,12 @@ class Syncer:
         self.wal_durable = (None, 0)        # (the log's generation, its synced length)
         self.wal_path = 'host.sqlite3-wal'
         self.durable_seq = self.store.commit_seq
-        self.waiters = []                   # (seq, future, started, needs): the loop's only; needs: (key, path, offset)
+        self.waiters = []                   # (seq, future, started, needs, write): the loop's; needs: (key, path, offset)
+        # Clarification 121: the channel needs each input was decided from, by its stdin_intent cursor (prepare, inside
+        # the read's batch; its writer's barrier pops them); the needs and the commit the next round syncs with no
+        # waiter yet, so the sync runs while the writer is on its way; and how the writers' barriers ended.
+        self.intents, self.prepared, self.wanted, self.kick_after = {}, [], 0, False
+        self.met_at_call = self.written_in_release = self.prepares = 0
         self.loop = self.thread = self.checkpointer = self.tick_handle = self.flush_handle = None
         self.stopping = False
         self.hold = threading.Event()       # tests only: a held Syncer completes no cycle and no channel sync
@@ -743,15 +749,38 @@ class Syncer:
     def _met(self, needs):
         return all(key in self.gone or self.durable_files.get(key, 0) >= offset for key, _, offset in needs)
 
-    def _unmet(self, waiters):
-        """The channel files waiting barriers need synced: ``(key, path)`` pairs, each once."""
+    def _unmet(self, waiters, prepared=()):
+        """The channel files waiting barriers need synced, and the ones decided inputs will need (``prepared``,
+        clarification 121): ``(key, path)`` pairs, each once."""
         unmet = {}
         with self.lock:
-            for _, _, _, needs in waiters:
+            for needs in [waiter[3] for waiter in waiters] + [prepared]:
                 for key, path, offset in needs:
                     if key not in self.gone and self.durable_files.get(key, 0) < offset:
                         unmet[key] = path
         return list(unmet.items())
+
+    def prepare(self, session, intent):
+        """Clarification 121, NativeSession.enqueue's word on the loop's thread, as an input is decided (inside its
+        read's batch, or just after its own commit): the channel bytes it was decided from are what its session's
+        readers have read now. They are kept for its writer's barrier, by the intent's cursor, and synced by the round
+        that the deciding commit kicks (_sync_hook), so that sync and the log's run while the writer is on its way
+        instead of starting only at its barrier."""
+        if self.state != 'running':
+            return
+        needs = self._needs(session)
+        if len(self.intents) >= INTENTS_KEPT:
+            self.intents.pop(next(iter(self.intents)))  # its barrier then takes the needs at its call, as before
+        self.intents[intent] = needs
+        self.prepares += 1
+        if needs:
+            with self.lock:
+                self.prepared.extend(needs)
+        if self.store.depth:
+            self.kick_after = True          # inside the read's batch: its commit kicks the round
+        else:
+            self.wanted = max(self.wanted, self.store.commit_seq)
+            self._kick()
 
     def _kick(self):
         if self.kick_w is None:
@@ -777,6 +806,10 @@ class Syncer:
             self._inline(_site())
         if self.state == 'running':
             self._finish_log()
+            if self.kick_after:             # clarification 121: this commit decided an input; its round starts now
+                self.kick_after = False
+                self.wanted = max(self.wanted, self.store.commit_seq)
+                self._kick()
 
     def _core_sync(self, site, count):
         self.core_sync_count += count
@@ -872,39 +905,59 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq) is done and, with a session, that session's channel files are synced through everything its readers have read (clarification 105: whatever was decided from them is on disk before it is acknowledged), never given up on a timer; kicks the log round; a fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
     # ]
-    async def durable(self, seq=None, session=None):
+    async def durable(self, seq=None, session=None, intent=None, write=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now) is on disk and, with a
-        ``session``, its channel files through everything its readers have read (clarification 105)."""
+        ``session``, its channel files through the bytes its input was decided from: the needs :meth:`prepare` kept
+        for ``intent`` (its stdin_intent cursor; clarification 121), else everything its readers have read now
+        (clarification 105). ``write``, the writer's stdin write, is made by :meth:`_release` the moment both hold, on
+        the loop's thread, before the waiter resumes: the answer is then ``'written'`` or the write's own exception
+        (returned, never raised, so a broken pipe stays the writer's stdin_uncertain, never a fall back's withheld).
+        Met at the call (or outside a run) the answer is None and the caller writes, as before."""
         target = self.store.commit_seq if seq is None else seq
-        needs = self._needs(session)
+        kept = self.intents.pop(intent, None) if intent is not None else None
+        needs = self._needs(session) if kept is None else tuple(need for need in kept if not self._met((need,)))
         if target <= self.durable_seq and not needs:
-            return
+            if write is not None:
+                self.met_at_call += 1
+            return None
         if self.state == 'fallen_back':
             if not self.cover_ok:
                 raise OSError('group sync fell back before these commits were synced')
             if needs:
                 self._inline('barrier after a fall back', needs)
-            return
+            return None
         if self.state != 'running':
             self._inline('barrier outside a run', needs)
-            return
+            return None
         future = self.loop.create_future()
-        self.waiters.append((target, future, time.monotonic(), needs))
+        self.waiters.append((target, future, time.monotonic(), needs, write))
         self._kick()
-        await future
+        return await future
 
     def _release(self, durable):
         """Every barrier waiter whose commits are durable through ``durable`` and whose channel files are synced
-        through what its session had read goes on; the loop's thread."""
+        through the bytes its input was decided from goes on; the loop's thread. A waiter that brought its write
+        (clarification 121) has it made here, under exactly that condition and before its future resolves, so the
+        bytes reach the CLI in this callback and the writer resumes only to drain and journal them; waiters are
+        released in the order they came (one session's writer holds one at a time). A cancelled writer's waiter is
+        skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain."""
         now, keep = time.monotonic(), []
         for waiter in self.waiters:
-            seq, future, started, needs = waiter
+            seq, future, started, needs, write = waiter
             if future.done():
                 continue
             if seq <= durable and self._met(needs):
-                future.set_result(None)
+                outcome = None
+                if write is not None:
+                    try:
+                        write()
+                        outcome = 'written'
+                        self.written_in_release += 1
+                    except Exception as error:  # e.g. BrokenPipeError: the writer journals it as it would its own
+                        outcome = error
+                future.set_result(outcome)
                 self.barrier_ms.add((now - started) * 1000)
             else:
                 keep.append(waiter)
@@ -991,9 +1044,9 @@ class Syncer:
             if handle is not None:
                 handle.cancel()
         waiters, self.waiters = self.waiters, []
-        for _, future, _, _ in waiters:
-            if not future.done():
-                future.set_exception(OSError('group sync fell back to inline: ' + reason))
+        for waiter in waiters:              # none of their writes is made: each writer withholds its input
+            if not waiter[1].done():
+                waiter[1].set_exception(OSError('group sync fell back to inline: ' + reason))
         self._restore_pragmas()
         with self.lock:
             entries = list(self.entries.values())
@@ -1122,6 +1175,8 @@ class Syncer:
                 'machine_crash_at_start': self.crashed, 'cycles': self.cycles, 'log_syncs': self.log_syncs,
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
+                'barrier': {'met_at_call': self.met_at_call, 'written_in_release': self.written_in_release,
+                            'prepared': self.prepares, 'intents_kept': len(self.intents)},
                 'channels': {'synced_for_barriers': self.channel_syncs, 'synced_owed': self.first_syncs,
                              'synced_at_stop': self.stop_syncs, 'sync_ms': self.channel_ms.view(),
                              'wakes': {'by_watch': self.wakes_by_watch, 'by_sweep': self.wakes_by_sweep},
@@ -1317,9 +1372,12 @@ class Syncer:
         frames, _, page, change, salt = self._shm()
         pending = self.store.commit_seq > self.durable_seq or (change is not None and change != self.synced_change)
         waiters = list(self.waiters)
-        unmet = self._unmet(waiters)
-        # A waiter the last log sync already covered is only waiting for the loop's wake: no second sync for it.
-        waiting = bool(unmet) or max((seq for seq, _, _, _ in waiters), default=0) > self.durable_seq
+        with self.lock:
+            prepared, self.prepared = self.prepared, []
+        unmet = self._unmet(waiters, prepared)
+        # A waiter the last log sync already covered is only waiting for the loop's wake: no second sync for it. A
+        # decided input's commit (wanted, clarification 121) is synced now, before its writer's barrier asks.
+        waiting = bool(unmet) or max(max((waiter[0] for waiter in waiters), default=0), self.wanted) > self.durable_seq
         synced = False
         if waiting or (pending and now - self.last_log >= LOG_IDLE_SECONDS):
             self._log_round(unmet)

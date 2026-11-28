@@ -869,6 +869,9 @@ class NativeSession:
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
     def enqueue(self, data, kind, detail=None):
+        """Journal one stdin input (its bytes in stdin.bin, its stdin_intent in the caller's transaction) and queue it for
+        the writer; under group sync the Syncer also keeps the channel bytes it was decided from and starts their sync
+        with the deciding commit (line R2, clarification 121). Answers the intent's cursor."""
         draining_close = (kind == 'control' and self.record.get('state') == 'input_closing'
             and self.tasks and asyncio.current_task() is self.tasks[0])
         if self.host.stopping and not draining_close:
@@ -878,10 +881,16 @@ class NativeSession:
         offset = self.store.append_bytes(self.sid, self.generation, 'stdin', data)
         cursor = self.event('stdin_intent', {'intent_kind': kind, **(detail or {})},
                             stream='stdin', offset=offset, length=len(data))
+        barrier = getattr(self.host, 'syncer', None)
+        if barrier is not None:
+            barrier.prepare(self, cursor)  # line R2 (clarification 121): decision-time channel needs; its sync starts now
         self.writes.put_nowait((data, cursor, kind, detail or {}))
         return cursor
 
     async def writer(self):
+        """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
+        only once the sync covering its intent and the channel bytes it was decided from holds, by the barrier's own
+        release when it has to wait (line R2, clarification 121); then drained, and its evidence journaled."""
         if getattr(self, 'on_channels', False):
             try:
                 await self.process.connect()
@@ -933,17 +942,23 @@ class NativeSession:
                                                                  if rid != detail['request_id']])
                             self.event('observer_stop_withheld', {'request_id': detail['request_id'], 'reason': control['reason']})
                             continue
-                barrier = getattr(self.host, 'syncer', None)
+                barrier, outcome = getattr(self.host, 'syncer', None), None
                 if barrier is not None:
                     # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit,
-                    # nor before this session's channel bytes it was decided from are synced (clarification 105).
+                    # nor before this session's channel bytes it was decided from are synced (clarification 105, as
+                    # kept at decision time: 121). Waiting, the barrier's release writes the bytes itself the moment
+                    # both hold (one crossing of the loop fewer) and answers 'written' or the write's own error.
                     try:
-                        await barrier.durable(session=self)
+                        outcome = await barrier.durable(session=self, intent=cursor,
+                                                        write=lambda: self.process.stdin.write(data))
                     except OSError:
                         if kind == 'user':
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
                         raise
-                self.process.stdin.write(data)
+                if isinstance(outcome, BaseException):
+                    raise outcome  # the release's write failed as this one would have: stdin_uncertain below
+                if outcome != 'written':
+                    self.process.stdin.write(data)
                 await self.process.stdin.drain()  # no control/send deadline
                 with self.store.batch(defer_sync=True):  # the write's evidence is one transaction (line R2: deferred)
                     self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
