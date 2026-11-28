@@ -164,7 +164,8 @@ def test_check_pages_all_recorded_rules_and_does_not_edit():
 def test_posture_uses_busy_evidence_not_registry_group_and_dormant_done_skips_drift(tmp_path):
     conn = f3_ledger(tmp_path / "usage.sqlite")
     view = {"[ap:ZN65YR]": {"group": "running", "in_flight": 0},
-            "[ap:BUSY01]": {"group": "running", "in_flight": 1, "kind": "quick"}}
+            "[ap:BUSY01]": {"group": "finished", "in_flight": 0, "kind": "quick",
+                            "busy_sessions": ["cc-observed-busy"]}}
     cards = {"[ap:MDQ6N8]": {"kind": "full", "result": {"state": "done", "at": M1 - HOUR}},
              "[ap:6MU3WV]": {"kind": "full", "result": {"state": "done", "at": M1 - HOUR}}}
     report = posture.build_posture(conn, now=M1, replay=False, queue=posture.parse_queue(QUEUE),
@@ -175,6 +176,59 @@ def test_posture_uses_busy_evidence_not_registry_group_and_dormant_done_skips_dr
     assert rows["[ap:BUSY01]"]["rank"] > max(e["rank"] for e in report["programs"] if e["listed"])
     assert rows["[ap:6MU3WV]"]["dormant"] and not any("6MU3WV" in line for line in report["drift"])
     assert rows["[ap:MDQ6N8]"]["running"]  # calls still in the 15-minute live window
+    conn.close()
+
+
+@pytest.mark.parametrize("done", [False, True])
+def test_stale_group_and_in_flight_count_without_observed_busy_are_not_running(tmp_path, done):
+    import usage_db_store
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    handle = "[ap:STALE1]"
+    view = {handle: {"group": "running", "in_flight": 11, "kind": "full", "busy_sessions": []}}
+    cards = {handle: {"result": {"state": "done", "at": M1 - HOUR}}} if done else {}
+    report = posture.build_posture(conn, now=M1, replay=False, queue=None, queue_source="none", queue_error=None,
+                                   view=view, view_error=None, cards=cards)
+    [row] = report["programs"]
+    assert row["last_call"] is None and row["spend"] is None
+    assert not row["running"] and not row["governed"] and not report["drift"]
+    assert row["dormant"] is done
+    assert row["governance"] == ("done, dormant" if done else "not governed")
+    assert " · running" not in posture.render(report)
+    conn.close()
+
+
+@pytest.mark.parametrize("seconds_ago,running", [(899, True), (900, True), (901, False)])
+def test_only_calls_inside_the_activity_window_count_without_busy_evidence(tmp_path, seconds_ago, running):
+    import usage_db_store
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    handle = "[ap:CALL01]"
+    seed_session(conn, "ses_call", handle, name="⚡ Scratch quick program")
+    seed_calls(conn, "ses_call", "openai", "work", [(M1 - seconds_ago, 1)])
+    conn.commit()
+    report = posture.build_posture(conn, now=M1, replay=False, queue=None, queue_source="none", queue_error=None,
+                                   view={handle: {"group": "running", "in_flight": 99, "busy_sessions": []}},
+                                   view_error=None)
+    [row] = report["programs"]
+    assert row["running"] is running and row["governed"] is running
+    conn.close()
+
+
+def test_quiet_drift_uses_the_last_real_call_not_a_recent_view_update(tmp_path):
+    import usage_db_store
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    handle, last = "[ap:QUIET1]", M1 - 25 * HOUR
+    seed_session(conn, "ses_quiet", handle, name="PROGRAM · Scratch quiet program")
+    seed_calls(conn, "ses_quiet", "openai", "work", [(last, 1)])
+    conn.commit()
+    overlay = posture.parse_queue('```yaml\nallocator_queue:\n  - program: "[ap:QUIET1]"\n'
+                                  '    words: Scratch quiet program\n```')
+    report = posture.build_posture(conn, now=M1, replay=False, queue=overlay, queue_source="scratch",
+                                   queue_error=None, view={handle: {"group": "running", "in_flight": 7,
+                                                                   "busy_sessions": [], "updated_at": M1}},
+                                   view_error=None)
+    [row] = report["programs"]
+    assert row["last_call"] == last and not row["running"] and not row["governed"]
+    assert any("no calls for 24 h and no hold" in line for line in report["drift"])
     conn.close()
 
 

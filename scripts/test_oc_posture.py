@@ -126,6 +126,32 @@ def program(report, handle):
     return next(p for p in report["programs"] if p["program"] == handle)
 
 
+def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    import oc_view_now as boom
+
+    # Keep the old reader offline too, so this regression can demonstrate its failure.
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=json.dumps({
+        "entries": [{"kind": "program", "handle": "[ap:STALE1]", "group": "running", "busyCount": 5},
+                    {"kind": "program", "handle": "[ap:LIVE01]", "group": "finished", "busyCount": 0}]})))
+    statuses = {"ses_busy": "busy", "cc_waiting": "bg-wait", "cc_unknown": "unknown",
+                "cc_starting": "starting", "cc_recovering": "recovering", "ses_idle": "idle"}
+    window = SimpleNamespace(status=statuses, notes=["Scratch observation coverage is partial"])
+    monkeypatch.setattr(boom, "window_inventory", lambda *a, **kw: window)
+    rows = []
+    for handle, members in (("[ap:STALE1]", ["cc_unknown", "cc_starting", "cc_recovering", "ses_idle"]),
+                            ("[ap:LIVE01]", ["ses_busy", "cc_waiting", "cc_unknown"])):
+        rows.append(SimpleNamespace(kind="program", handle=handle, group="running", reason="Scratch row",
+                                    busy=members, sealed=None, program_kind="quick", title="Scratch program",
+                                    entry=SimpleNamespace(members=[{"id": sid} for sid in members])))
+    monkeypatch.setattr(boom, "program_rows", lambda observed: rows)
+    states, error = posture.read_view()
+    assert states["[ap:STALE1]"]["busy_sessions"] == []
+    assert states["[ap:LIVE01]"]["busy_sessions"] == ["ses_busy", "cc_waiting"]
+    assert "partial" in error  # Partial coverage does not erase concrete observations from another source.
+
+
 # --------------------------------------------------------------------------- W1: role groups
 
 @pytest.mark.parametrize("code,role,agent,expected", [

@@ -25,7 +25,6 @@ import math
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 from contextlib import closing
@@ -547,21 +546,33 @@ def read_seals(now: float) -> set[str]:
     return {handle for handle, row in latest.items() if row.get("state") != "reopened"}
 
 
+# @beacon[
+#   id=oc-posture@read_view,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Read the boom's shared live session inventory and name only members observed busy or bg-wait. Keep groups and aggregate counts as diagnostics, never running evidence; partial coverage warns without erasing concrete observations.,
+# ]
 def read_view() -> tuple[dict[str, dict], str | None]:
-    """Live program state from `oc.sh view --json` (handle → group, reason, in flight, sealed)."""
+    """Program metadata plus live busy-session witnesses from the shared runtime inventory.
+
+    Unknown, starting and recovering states are not an observed busy turn or own
+    shell. A boom group or aggregate in-flight count never supplies that evidence.
+    """
+    from oc_view_now import WINDOW, program_kind, program_rows, window_inventory, window_seconds
+
     try:
-        done = subprocess.run(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "view", "--json"],
-                              capture_output=True, text=True, timeout=90, check=False)
-        data = json.loads(done.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        return {}, f"oc.sh view --json unreadable: {exc}"
-    states = {}
-    for entry in data.get("entries") or []:
-        if entry.get("kind") == "program" and entry.get("handle"):
-            states[entry["handle"]] = {"group": entry.get("group"), "reason": entry.get("reason") or None,
-                                       "in_flight": entry.get("busyCount"), "sealed": entry.get("sealed"),
-                                       "kind": entry.get("programKind"), "words": entry.get("title")}
-    return states, None
+        window = window_inventory((time.time() - window_seconds(WINDOW)) * 1000)
+        states = {}
+        for row in program_rows(window):
+            if row.kind == "program":
+                busy = [s["id"] for s in row.entry.members if window.status.get(s["id"]) in ("busy", "bg-wait")]
+                states[row.handle] = {"group": row.group, "reason": row.reason or None,
+                                      "in_flight": len(row.busy), "busy_sessions": busy, "sealed": row.sealed,
+                                      "kind": row.program_kind or program_kind(row.card, entry=row.entry),
+                                      "words": row.title}
+        return states, "; ".join(window.notes) or None
+    except Exception as exc:  # an unreadable observation is unknown, never evidence of running
+        return {}, f"live session inventory unreadable: {exc}"
 
 
 # ----------------------------------------------------------------------------- the posture
@@ -827,13 +838,14 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble measured family and program burn with all running programs governed beneath Dan's overlay. Use calls or busy sessions for liveness, dormant done cards, unlined entries and dated hold releases for drift, and name the contributors to measured one-hour runaways. Historical replay excludes today's cards liveness and sign-ins.,
+#   comment=Assemble measured burn and govern programs with a recent call or a named live busy-session witness, never a boom group or aggregate count. Preserve dormant done cards unlined entries dated hold releases quiet drift and measured runaway contributors. Historical replay excludes today's cards liveness and sign-ins.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
                   db_path: Path | None = None, claude_logins=(), cards=None) -> dict:
+    """Join measured calls with live busy witnesses; display metadata never proves running."""
     until = now  # every read stops at the moment: readings at or before it, calls before it
     queue = queue or {"entries": [], "spikes": [], "warnings": []}
     entries = queue["entries"]
@@ -896,7 +908,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         handle, live = program["program"], view.get(program["program"])
         last = program["last_call"]
         active = last is not None and last >= now - LANDED_AFTER
-        program["running"] = active or bool(live and (live.get("in_flight") or 0) > 0)
+        program["running"] = active or bool(live and live.get("busy_sessions"))
         program["view"] = live if live else ("not replayable" if replay else None)
         program["sealed"] = handle in seals or bool(live and live.get("sealed"))
         name = str((program.get("spend") or {}).get("name") or "")
@@ -965,7 +977,8 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
             "released_holds": released_holds, "runaways": runaways,
             "queue": {"source": queue_source, "entries": len(entries), "error": queue_error,
                       "current_page": True},
-            "liveness": "oc.sh view and calls" if not replay else "calls before --at (oc.sh view is not replayable)",
+            "liveness": "live busy-session observations and calls" if not replay else
+                        "calls before --at (live session inventory is not replayable)",
             "warnings": warnings}
 
 
@@ -1028,6 +1041,7 @@ def _f(value, digits=1) -> str:
 
 
 def render(report: dict) -> str:
+    """Print evidence-based running state, without promoting a diagnostic boom group to running."""
     out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
            f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
@@ -1083,10 +1097,11 @@ def render(report: dict) -> str:
             tags.append(f"release {program.get('release')} · {program['release_status']}"
                         + (" · RELEASE MET" if program["hold_released"] else ""))
         live = program["view"] if isinstance(program["view"], dict) else None
-        if live:
-            state = str(live.get("group")) + (f" ({live['reason']})" if live.get("reason") else "")
-        else:
-            state = ("running" if program["running"] else "idle") + (" (from calls)" if report["replay"] else "")
+        state = "running" if program["running"] else "done, dormant" if program["dormant"] else "idle"
+        if program["running"]:
+            state += " (live busy session)" if live and live.get("busy_sessions") else " (recent call)"
+        elif live and live.get("reason"):
+            state += f" ({live['reason']})"
         spends = []
         for family, fam in sorted(((program.get("spend") or {}).get("families") or {}).items()):
             groups = " · ".join(f"{g} {_f(v['points']) if v['points'] is not None else '$' + _f(v['usd'], 2)}"
@@ -1120,9 +1135,10 @@ def render(report: dict) -> str:
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read measured posture with current cards, busy-session evidence, hold releases and runaway contributors. Keep separate monthly and annual login evidence; historical replay imports none of today's cards bindings sign-ins or liveness.,
+#   comment=Read measured posture with current cards and positively observed live busy sessions, never aggregate view counts, plus hold releases and runaway contributors. Keep separate monthly and annual login evidence; replay imports none of today's cards bindings sign-ins or liveness.,
 # ]
 def main(argv=None) -> int:
+    """Read one ledger snapshot with live session evidence, or replay calls without live reads."""
     parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
     parser.add_argument("--json", action="store_true", help="print JSON")
     parser.add_argument("--at", help="replay this past UTC moment (ISO); nothing after it is read")
@@ -1130,7 +1146,7 @@ def main(argv=None) -> int:
     parser.add_argument("--queue", default=QUEUE_PAGE, help="the status page handle")
     parser.add_argument("--queue-file", help="read the status page note from this file instead")
     parser.add_argument("--no-queue", action="store_true", help="read no status page")
-    parser.add_argument("--no-view", action="store_true", help="skip oc.sh view (liveness from calls only)")
+    parser.add_argument("--no-view", action="store_true", help="skip live session inventory (liveness from calls only)")
     parser.add_argument("--aim", type=float, default=AIM, help="percent each login aims for at its reset")
     parser.add_argument("--buffer", type=float, default=BUFFER_POINTS_A_DAY,
                         help="Dan's Claude buffer, points a day")
