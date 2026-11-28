@@ -43,6 +43,7 @@ from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_st
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
 from claude_headless.host import list_program, list_recency  # noqa: E402
+from claude_headless.catalog.rules import in_window as host_in_window  # noqa: E402
 from claude_headless.client import HostNotSent, connect_host_socket, list_all  # noqa: E402
 from oc_backend import seat_busy  # noqa: E402
 from universe import UniverseEvidence, session_key  # noqa: E402
@@ -73,7 +74,7 @@ RECONNECT_OBSERVER_BUDGET = 60.0
 HOST_GAP_PAUSE_SECONDS = 0.25
 
 # Host rows per sidebar inventory page (each row is a cheap summary; no history read).
-HOST_INVENTORY_PAGE = 64
+HOST_INVENTORY_PAGE = 100
 
 # Identical broad inventory walks share one host walk: a request arriving while one runs waits
 # for its answer, and a walk slower than INVENTORY_REUSE_AFTER_SECONDS (load, not a normal read)
@@ -96,6 +97,193 @@ class _InventoryFlight:
         return (self.landed is not None and self.error is None and
                 self.landed - self.started >= INVENTORY_REUSE_AFTER_SECONDS and
                 now - self.landed <= INVENTORY_REUSE_SECONDS)
+
+
+# Held rows (HeldRows): a fresh or reset mirror takes its first ``since`` from ``changes`` asked beyond the head, which
+# answers no rows, ``has_more`` false and the store's own version: complete through it ([ap:BQKQDF] items 43, 102).
+HELD_PROBE_SINCE = 1 << 62
+# A window or program core no Programs request asked for in this long is let go, with the rows only it held (looked
+# at once a minute); asked again, it is read whole through v1 once more.
+HELD_IDLE_SECONDS = 600.0
+HELD_SWEEP_SECONDS = 60.0
+
+
+# @beacon[
+#   id=opc-pane@HeldRows,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The Programs list's mirror of the host's rows (DECISION [ap:VHLWIW]): per request the live set fresh (and any held row the core still holds live), then changes since the held version to its end, every row replacing the held one by id; the window and program members answer from the held rows by the host's own rules (rules.in_window, program_of), a window or program core not yet held read whole through v1 once, after the version it follows from is taken. Exact because every finished record's write moves its card's version; a failed read is the request's 502; a new store token, a version that went back or a new host process drops everything and refills; no questions in health: no mirror (today's walk).,
+# ]
+class HeldRows:
+    """The Programs list's mirror of the host's rows (DECISION [ap:VHLWIW]; [ap:BQKQDF] 97, 102; design note
+    [ap:QC0SU7] §2): the pane keeps the rows it has read and asks the host only for what changed.
+
+    A finished session's row is a fact, a live one's a measurement. One :meth:`begin` per Programs request, under
+    ``lock`` (one follow at a time; held across that follow's own host reads, never by anything else): the live set
+    fresh (v1 ``list live``, the read the 3 s poll makes, with any held row whose card the core still holds live),
+    then ``changes(since=V, fields='summary')`` to its end, each row replacing the held one by id; a live row yields
+    to a changes row of the same id, which was read after it. The
+    request's :class:`HeldRead` then answers the window and the program members from the held rows by the host's own
+    rules (``rules.in_window``, ``rules.program_of``), in the host's order (by id); a window or program core not yet
+    held is first read whole through v1, once, after the version it is followed from was taken, so whatever is written
+    during that read comes back in the next ``changes``.
+
+    It never answers from stale rows: every write of a finished record moves its card's version ([ap:BQKQDF] 97(1)),
+    and live rows are read fresh. A failed read is the request's 502 with nothing answered (what was applied before
+    it stays applied: complete through its version). A ``store`` token other than the held one, a ``version`` below
+    the ``since`` it answers (items 42-43), or a new host process (``health``'s ``process_witness``: a warm restart's
+    new code can render rows anew with no card write) drops everything and refills. A host whose ``health`` announces
+    no ``questions`` gets no mirror, and the caller keeps today's walk."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self._reset()
+
+    def _reset(self):
+        self.identity = None   # (store token, host process) the held rows belong to
+        self.version = None    # the card version they are complete through: the next changes' since
+        self.rows = {}         # execution id -> the host's summary row, as last answered
+        self.cores = {}        # execution id -> its program core (rules.program_of), for held rows with one
+        self.members = {}      # program core -> the execution ids held in it
+        self.windows = {}      # window days read whole -> when a request last asked (the pane's clock)
+        self.programs = {}     # program cores read whole -> when a request last asked
+        self.swept = None
+
+    def begin(self, read, health, now):
+        """Bring the held rows to the host's present for one Programs request. ``read(method, **params)`` is the
+        request's own host read (list pages exhausted; a failure raises ReaderError, never answered from what is
+        held); ``now`` the pane's clock. Answers the request's :class:`HeldRead`, or None when the host does not follow
+        ``changes`` (no ``questions`` in ``health``, or no ``store`` token in its answer): today's walk."""
+        if not isinstance(health, dict) or health.get('questions') != 1:
+            return None
+        process = json.dumps(health.get('process_witness') or health.get('host_pid'), sort_keys=True, default=repr)
+        with self.lock:
+            live = read('list', summary=True, live=True)  # first: a row written after it comes back in changes
+            fresh = {row.get('execution_id') for row in live if isinstance(row, dict)}
+            # A held row the core still holds live (no longer kept, its process not yet released) carries a settled
+            # age, a measurement: it is read again with the live set, exactly.
+            measured = sorted(execution for execution, row in self.rows.items()
+                              if execution not in fresh and 'collection_check_in_progress' in row)
+            if measured:
+                live = [*live, *read('list', summary=True, execution_ids=measured)]
+            touched = self._follow(read, process)
+            if touched is None:
+                self._reset()
+                return None
+            for row in live:
+                if isinstance(row, dict) and row.get('execution_id') not in touched:
+                    self._hold(row)
+            self._sweep(now)
+        return HeldRead(self, read, now)
+
+    def _follow(self, read, process):
+        """``changes`` to its end from the held version: the ids it named, or None when the host gives no store
+        token. A new host process, another store token or a version below the since drops everything and takes the
+        store's present version (HELD_PROBE_SINCE, never judged by the since it asks), so what is held next is read
+        whole after it."""
+        if self.identity is not None and self.identity[1] == process:
+            touched, since = set(), self.version
+            while True:
+                answer = read('changes', since=since, fields='summary')
+                version = answer.get('version') if isinstance(answer, dict) else None
+                if (not isinstance(answer, dict) or answer.get('store') != self.identity[0]
+                        or type(version) is not int or version < since):
+                    break  # another store, or one restored from an older copy: nothing held is trusted
+                for row in answer.get('rows') or ():
+                    if self._hold(row):
+                        touched.add(row['execution_id'])
+                self.version = since = version
+                if not answer.get('has_more'):
+                    return touched
+        self._reset()
+        answer = read('changes', since=HELD_PROBE_SINCE, fields='card', limit=1)
+        store = answer.get('store') if isinstance(answer, dict) else None
+        version = answer.get('version') if isinstance(answer, dict) else None
+        if store is None or type(version) is not int:
+            return None
+        self.identity, self.version = (store, process), version
+        return set()
+
+    def _hold(self, row):
+        execution = row.get('execution_id') if isinstance(row, dict) else None
+        if not isinstance(execution, str):
+            return False
+        self.rows[execution] = row
+        core, old = list_program(row), self.cores.get(execution)
+        if core != old:
+            if old is not None:
+                self._leave(old, execution)
+            if core is None:
+                del self.cores[execution]
+            else:
+                self.cores[execution] = core
+                self.members.setdefault(core, set()).add(execution)
+        return True
+
+    def _leave(self, core, execution):
+        members = self.members.get(core)
+        if members is not None:
+            members.discard(execution)
+            if not members:
+                del self.members[core]
+
+    def _drop(self, execution):
+        self.rows.pop(execution, None)
+        core = self.cores.pop(execution, None)
+        if core is not None:
+            self._leave(core, execution)
+
+    def _sweep(self, now):
+        """Once a minute: let go of the windows and program cores no request asked for in HELD_IDLE_SECONDS, then of
+        every row that no window or program core still held selects."""
+        if self.swept is not None and now - self.swept < HELD_SWEEP_SECONDS:
+            return
+        self.swept = now
+        idle = now - HELD_IDLE_SECONDS
+        self.windows = {days: asked for days, asked in self.windows.items() if asked >= idle}
+        self.programs = {core: asked for core, asked in self.programs.items() if asked >= idle}
+        widest = max(self.windows, default=None)
+        cutoff = None if widest is None else now - widest * 86400
+        for execution, row in list(self.rows.items()):
+            if not (self.cores.get(execution) in self.programs
+                    or (cutoff is not None and host_in_window(row, cutoff))):
+                self._drop(execution)
+
+
+class HeldRead:
+    """One Programs request's selections from :class:`HeldRows`, after its ``begin``: shallow copies (callers add
+    display keys), in the host's order (by id), exactly what the same v1 read would answer now."""
+
+    def __init__(self, held, read, now):
+        self.held, self.read, self.now = held, read, now
+
+    def window(self, days):
+        """Every held row a window of ``days`` selects (``rules.in_window`` at this request's clock). A window wider
+        than any held is read whole through v1 first, once."""
+        held = self.held
+        with held.lock:
+            if not any(have >= days for have in held.windows):
+                for row in self.read('list', summary=True, window_days=days):
+                    held._hold(row)
+            held.windows[days] = self.now
+            cutoff = self.now - days * 86400
+            return [dict(held.rows[execution]) for execution in sorted(held.rows)
+                    if host_in_window(held.rows[execution], cutoff)]
+
+    def programs(self, cores):
+        """Every held member of these program cores, at any age (``rules.program_of``, as v1's ``programs``
+        selects). Cores not yet held are read whole through v1 first, once."""
+        held, wanted = self.held, {core for core in cores if isinstance(core, str)}
+        with held.lock:
+            missing = sorted(wanted - held.programs.keys())
+            if missing:
+                for row in self.read('list', summary=True, programs=missing):
+                    held._hold(row)
+            for core in wanted:
+                held.programs[core] = self.now
+            found = set().union(*(held.members.get(core, ()) for core in wanted))
+            return [dict(held.rows[execution]) for execution in sorted(found)]
+
 
 # Replay diagnostic that is a receipt observation, not a damaged row.
 RESULT_RECEIPT_DIAGNOSTIC = 'result-receipt; task acceptance unjudged'
@@ -158,12 +346,13 @@ def host_row_fields(record) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only local host IPC with a per-call observer deadline and a fresh socket: one connect attempt per call (HostNotSent when no byte left), the live path by default and an injected one for scratch; wait_for_host is the connect-only wait required callers take outside any deadline. A ReaderUnavailable reply is a HostGap (required callers wait it out, observers see it unavailable), never a refusal or an empty answer. Raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
+#   comment=Read-only local host IPC with a per-call observer deadline and a fresh socket: one connect attempt per call (HostNotSent when no byte left), the live path by default and an injected one for scratch; wait_for_host is the connect-only wait required callers take outside any deadline. A ReaderUnavailable reply is a HostGap (required callers wait it out, observers see it unavailable), never a refusal or an empty answer. Raw-frame batches, program_activity and changes (the held rows' follow) stay read-only and an observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
     METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
-                         'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
+                         'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
+                         'changes'))
 
     def __init__(self, socket_path=None):
         self.socket_path = socket_path
@@ -539,6 +728,8 @@ class ClaudeFacade:
         self.activity_unsupported = False
         # Shared inventory walks (_inventory_call), keyed by their exact selection; never held over IPC.
         self.inventory_lock, self.inventory_flights = threading.Lock(), {}
+        # The Programs list's held rows: what the host answered, followed by changes (HeldRows).
+        self.held_rows = HeldRows()
         # Lock order: control -> history (native validate_target only) -> maps.
         # History never takes control; maps never covers IPC or a ClaudeReader call.
         self.history_lock = history.lock
@@ -1037,11 +1228,13 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._inventory_call,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Every host inventory read of the facade (the Programs list, the Manager list, the live poll). Identical broad list walks share ONE host walk: a request arriving meanwhile waits for its answer, and a walk slower than a second also answers identical requests for three seconds after it lands; each caller gets its own row dicts. Exact selectors and other methods always read the host themselves. Never under the facade lock.,
+    #   comment=Every host inventory read of the facade (the Programs list, the Manager list, the live poll). Given the request's HeldRead, the Programs list's window and program members answer from the held rows (execution_ids still read exactly). Otherwise identical broad list walks share ONE host walk: a request arriving meanwhile waits for its answer, and a walk slower than a second also answers identical requests for three seconds after it lands; each caller gets its own row dicts. Exact selectors and other methods always read the host themselves. Never under the facade lock.,
     # ]
-    def _inventory_call(self, method, *, all_records=False, **params):
+    def _inventory_call(self, method, *, all_records=False, held=None, **params):
         """Exhaust the exact list selection without the facade lock; each page owns its existing 12 s budget.
 
+        ``held`` (the Programs request's HeldRead, from _held_read) answers the Programs list's two broad selections,
+        a window and program members, from the held rows (_held_answer); every other read goes to the host.
         Identical broad ``list`` walks share one host walk (INVENTORY_REUSE_*), so a browser's retry after
         an abort, and several tabs or devices polling the same view, cost one walk instead of stacking
         walks on the host. Each caller gets shallow copies of the rows: callers add display keys.
@@ -1049,6 +1242,10 @@ class ClaudeFacade:
         if all_records:
             params['all'] = True
         client = self._source_client()
+        if held is not None and method == 'list':
+            rows = self._held_answer(held, client, params)
+            if rows is not None:
+                return rows
         if method != 'list' or 'execution_ids' in params or 'programs' in params:
             return self._inventory_read(client, method, params)
         key = json.dumps(params, sort_keys=True, default=repr)
@@ -1082,8 +1279,9 @@ class ClaudeFacade:
                 raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
         return [dict(row) if isinstance(row, dict) else row for row in flight.value]
 
-    def _inventory_read(self, client, method, params):
-        """One unshared host read: list pages exhausted, launch names attached, failures as ReaderError."""
+    def _inventory_read(self, client, method, params, *, names=True):
+        """One unshared host read: list pages exhausted, launch names attached (``names``: never on rows the
+        held mirror keeps, which get them per answer), failures as ReaderError."""
         try:
             def call(method, **request):
                 return self._client_call(client, method, deadline=time.monotonic() + 12, **request)
@@ -1091,13 +1289,47 @@ class ClaudeFacade:
             if method == 'list':
                 if not isinstance(value, list):
                     raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
-                if self.names is not None:
+                if names and self.names is not None:
                     self._attach_names(value)
             return value
         except ReaderError:
             raise
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+
+    def _held_read(self, health):
+        """This Programs request's held rows (HeldRows.begin: the live set, then changes to its end), or None for
+        today's walk: a host that does not follow changes, or a client that may not ask it."""
+        client = self._source_client()
+        if 'changes' not in getattr(client, 'METHODS', ('changes',)):
+            return None
+        def read(method, **params):
+            return self._inventory_read(client, method, params, names=False)
+        return self.held_rows.begin(read, health, self.clock())
+
+    def _held_answer(self, held, client, params):
+        """A Programs selection answered from the held rows, exactly as v1 ``list`` answers it (selectors replace the
+        window; ``execution_ids`` read exactly, as always), with launch names; None for a read they do not answer."""
+        if params.get('summary') is not True or set(params) - {'summary', 'window_days', 'programs', 'execution_ids'}:
+            return None
+        programs, wanted = params.get('programs'), params.get('execution_ids')
+        if programs is None and wanted is None:
+            days = params.get('window_days')
+            if not (type(days) in (int, float) and math.isfinite(days) and days > 0):
+                return None
+            rows = held.window(days)
+        elif programs is not None and not isinstance(programs, list):
+            return None
+        else:
+            found = {row['execution_id']: row for row in held.programs(programs or ())}
+            if wanted is not None:  # read now, after the held rows: the newer row of an id both select
+                found.update((row.get('execution_id'), row) for row in
+                             self._inventory_read(client, 'list', {'summary': True, 'execution_ids': wanted},
+                                                  names=False))
+            rows = [found[execution] for execution in sorted(found, key=str)]
+        if self.names is not None:
+            self._attach_names(rows)
+        return rows
 
     def _universe_rows(self, records):
         """Only normalize evidence; the existing ended/busy and program rules remain owners."""
@@ -1184,14 +1416,15 @@ class ClaudeFacade:
         the original single array from an old host remains complete, with the same selection parameters.
         The Manager list passes ``role`` so the host completes only Manager rows (one page, not every
         windowed record); an older host ignores it and _sessions re-filters by role either way.
+        Week and month answer their window and program members from the held rows (HeldRows) when the host
+        follows changes, read before the window from health; otherwise, and for all, the host walks them.
         """
         if live or role == 'Manager':
             return self._inventory_call('list', summary=True, **({'live': True} if live else {}),
                                         **({'role': role} if role else {}))
         settings = self.universe.settings
         window = settings.view_wide_window_days if view == 'month' else settings.view_window_days
-        records = self._inventory_call('list', summary=True, all_records=view == 'all',
-                                       **({} if view == 'all' else {'window_days': window}))
+        observed, supported = None, False
         try:
             observed = self._inventory_call('health')
             if isinstance(observed, dict) and health is not None:
@@ -1199,6 +1432,9 @@ class ClaudeFacade:
             supported = 'program_activity' in observed.get('implemented', ()) and not self.activity_unsupported
         except (ReaderError, AttributeError, TypeError):
             supported = False
+        held = None if view == 'all' else self._held_read(observed)
+        records = self._inventory_call('list', summary=True, all_records=view == 'all', held=held,
+                                       **({} if view == 'all' else {'window_days': window}))
         if view == 'all':
             self.universe.publish('claude', self._universe_rows(records))
             return records
@@ -1221,7 +1457,7 @@ class ClaudeFacade:
             if supported and cores - requested:
                 params['programs'] = sorted(cores - requested)
                 requested.update(cores)
-            extra = self._inventory_call('list', summary=True, **params)
+            extra = self._inventory_call('list', summary=True, held=held, **params)
             by_id.update((r['execution_id'], r) for r in extra)
             evidence = self._universe_rows(by_id.values())
             selected, assignment = self.universe.project(view, self.clock() * 1000, claude=evidence)
