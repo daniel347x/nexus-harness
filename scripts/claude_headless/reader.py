@@ -74,7 +74,7 @@ CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 QUEUE_MAX = 256            # connections waiting for a worker; beyond it the Reader answers ReaderUnavailable: busy
 # §6 as amended (DECISION [ap:SH1LT7]): no two query workers share an interpreter. N query processes of one worker
 # each, N sized by line F's sweep at the B10 mix (health.reader.query_processes); the bulk worker alone in its own.
-QUERY_PROCESSES = 4
+QUERY_PROCESSES = 4        # line F's reader sweep (leg 3): per-answer CPU flat 1 to 50 callers; 8 gained nothing
 QUERY_WORKERS, BULK_WORKERS = 1, 1   # per query process, and the one bulk process: never two in one interpreter
 QUERIES_ENV = 'CLAUDE_HOST_READER_QUERIES'   # a scratch host's (the rig's) N, read once when the fork parent forks
 QUERIES_MAX = 64
@@ -1319,6 +1319,7 @@ class _Reader:
         self.wake_due = False     # a wake to give the next idle query process, ahead of the queue
         self.last_wake = 0.0
         self.last_status = 0.0
+        self.last_tick = None
         self.status_dirty = True
 
     async def main(self):
@@ -1776,6 +1777,14 @@ class _Reader:
     # the clock -----------------------------------------------------------------------------------------------------
     def _tick(self):
         now = time.monotonic()
+        gap = now - (self.last_tick or now) - STATUS_EVERY
+        self.last_tick = now
+        if gap > 1.0:  # this loop itself was stopped (frozen, or the machine was): not its workers' or callers' time
+            for worker in self.workers.values():
+                if worker.job is not None:
+                    worker.job.given += gap
+            for conn in (*self.sending.values(), *self.after.values()):
+                conn.progress += gap
         for conn in list(self.sending.values()):
             if now - conn.progress >= SLOW_CALLER:
                 self.counts['dropped_slow'] += 1
