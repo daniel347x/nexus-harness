@@ -4753,7 +4753,7 @@ class Host:
     # ]
     async def serve(self):
         for part in self.serve_parts:
-            await part.start()  # attached modules (contract rev 1 §10), before anything else runs on this loop
+            await part.start()  # attached modules (contract rev 1 §10): before the public socket binds ([ap:BQKQDF] 20)
         adoption.start(self)
         await asyncio.sleep(0)  # each adopted catch-up holds its Send gate before any client can connect
         private_dir(self.socket_path.parent)
@@ -4796,7 +4796,7 @@ class Host:
             if handles_term:
                 loop.remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, prior_term)
-            await asyncio.gather(*(part.stop() for part in reversed(self.serve_parts)), return_exceptions=True)
+            await asyncio.gather(*(part.stop() for part in reversed(self.serve_parts)), return_exceptions=True)  # socket closed
             self.channel_tail_task.cancel()
             await asyncio.gather(self.channel_tail_task, return_exceptions=True)
             if self.forget_task:

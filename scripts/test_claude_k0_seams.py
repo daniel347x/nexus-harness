@@ -263,3 +263,27 @@ def test_client_question_helpers_answer_the_old_way():
 def test_client_question_helpers_refuse_what_the_question_refuses(ask, args, kwargs):
     with pytest.raises(QuestionRefused):
         ask(lambda method, **params: pytest.fail('a refusal reads nothing'), *args, **kwargs)
+
+
+def test_serve_parts_start_before_the_socket_binds_and_stop_after_it_closes(tmp_path):
+    """Clarification 20 of [ap:BQKQDF]: the Reader must already answer when the start's readiness proof asks `list`."""
+    seen = []
+
+    class Part:
+        def __init__(self, host):
+            self.host = host
+
+        async def start(self):
+            seen.append(('start', self.host.server is None and not self.host.socket_path.exists()))
+
+        async def stop(self):
+            seen.append(('stop', self.host.server is not None and not self.host.server.is_serving()))
+
+    def attach(host):
+        host.serve_parts.append(Part(host))
+
+    async def run():
+        host, task = await serving(tmp_path, attach)
+        await stop(host, task)
+    asyncio.run(run())
+    assert ('start', True) in seen and ('stop', True) in seen
