@@ -136,24 +136,24 @@ def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkey
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=json.dumps({
         "entries": [{"kind": "program", "handle": "[ap:STALE1]", "group": "running", "busyCount": 5},
                     {"kind": "program", "handle": "[ap:LIVE01]", "group": "finished", "busyCount": 0}]})))
-    statuses = {"ses_busy": "busy", "cc_waiting": "bg-wait", "cc_unknown": "unknown",
-                "cc_starting": "starting", "cc_recovering": "recovering", "ses_idle": "idle",
-                "cc_gone": "busy", "cc_draining": "bg-wait"}
-    owners = {"cc_waiting": "host", "cc_gone": "gone", "cc_draining": "draining"}
+    statuses = {"ses_busy": "busy", "cc-waiting": "bg-wait", "cc-unknown": "unknown",
+                "cc-starting": "starting", "cc-recovering": "recovering", "ses_idle": "idle",
+                "cc-gone": "busy", "cc-draining": "bg-wait"}
+    owners = {"cc-waiting": "host", "cc-gone": "gone", "cc-draining": "draining"}
     monkeypatch.setattr(claude, "host_record", lambda sid: {"owner": owners.get(sid, "unknown")})
     window = SimpleNamespace(status=statuses, notes=["Scratch observation coverage is partial"])
     monkeypatch.setattr(boom, "window_inventory", lambda *a, **kw: window)
     rows = []
-    for handle, members in (("[ap:STALE1]", ["cc_unknown", "cc_starting", "cc_recovering", "ses_idle",
-                                          "cc_gone", "cc_draining"]),
-                            ("[ap:LIVE01]", ["ses_busy", "cc_waiting", "cc_unknown"])):
+    for handle, members in (("[ap:STALE1]", ["cc-unknown", "cc-starting", "cc-recovering", "ses_idle",
+                                          "cc-gone", "cc-draining"]),
+                            ("[ap:LIVE01]", ["ses_busy", "cc-waiting", "cc-unknown"])):
         rows.append(SimpleNamespace(kind="program", handle=handle, group="running", reason="Scratch row",
                                     busy=members, sealed=None, program_kind="quick", title="Scratch program",
                                     entry=SimpleNamespace(members=[{"id": sid} for sid in members])))
     monkeypatch.setattr(boom, "program_rows", lambda observed: rows)
     states, error = posture.read_view()
     assert states["[ap:STALE1]"]["busy_sessions"] == []
-    assert states["[ap:LIVE01]"]["busy_sessions"] == ["ses_busy", "cc_waiting"]
+    assert states["[ap:LIVE01]"]["busy_sessions"] == ["ses_busy", "cc-waiting"]
     assert "partial" in error  # Partial coverage does not erase concrete observations from another source.
 
 
