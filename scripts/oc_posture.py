@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import sqlite3
@@ -972,10 +973,11 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
 #   id=oc-posture@hold_release,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Report only the hold's named release evidence: a card resume strictly after held_at, the named blocker sealed, or the stated clock reached. Missing legacy dates and unknown forms remain visible with the command that clears them; running alone proves no resume.,
+#   comment=Report only the hold's named release evidence: a card resume in a later whole second than held_at, the named blocker sealed, or the stated clock reached. Missing legacy dates and unknown forms remain visible with the command that clears them; running alone proves no resume.,
 # ]
 def hold_release(entry, card, seals, now):
-    """Only the named event releases a hold; running is never resume evidence."""
+    """Only the named event releases a hold; running is never resume evidence. Both moments compare in whole
+    seconds, so a hold re-dated after the card's stamp (a keep-hold resume) never reads as released by it."""
     if not entry.get("held"):
         return False, None
     release = entry.get("release") or "resume"
@@ -984,7 +986,8 @@ def hold_release(entry, card, seals, now):
             held_at = parse_moment(entry.get("held_at"))
             if held_at is None:
                 return False, "no held_at: lifted by the next resume, or allocator_queue lift"
-            return bool((card.get("resumed_at") or 0) > held_at), "resume must be later than held_at"
+            resumed = float(card.get("resumed_at") or 0)
+            return math.floor(resumed) > math.floor(held_at), "resume must be later than held_at"
         if release == "dan":
             return False, "Dan lifts this hold with allocator_queue lift"
         if release.startswith("sealed "):

@@ -2646,7 +2646,7 @@ def _native(text: str, runtime: str, *, tools: bool = True) -> str:
 #   id=oc-seat@launch_doctrine,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork is the Manager for each program it launches (seed step, the programs' own records, launch lines, a full program's Board row and status entry, Purpose), and under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
+#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork is the Manager for each program it launches (seed step, the programs' own records, launch lines with Dan's queue words, a full program's Board row, Purpose), and under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
 # ]
 def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell: str,
                     runtime: str = "claude") -> str:
@@ -2680,9 +2680,11 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
         "the cast and the lines into the job (a full program: its Brief), choosing each seat (the Conductor and the "
         "worker too) from the seat ladders' rungs the posture leaves open; `oc.sh quick` prints the same check at "
         "launch. When unsure, you may ask the allocator (`oc.sh ask ‹its id› --when-idle 300 --max 540`; its id is "
-        "on the `Allocator:` line of `oc.sh managers`, in this group); you never have to. A full program also gets "
-        "its entry on the status page [ap:153CP4] (read it live before that edit); a quick one only when Dan said "
-        "something that changes its treatment. A real blocker means do not launch that program: say why in your "
+        "on the `Allocator:` line of `oc.sh managers`, in this group); you never have to. A full program's launch "
+        "writes its own entry on the status page [ap:153CP4]; a quick one gets an entry only through the queue flags. "
+        "Dan's words on priority, speed, cost or care go in `--queue-note \"‹his words, quoted›\"` on the launch line, "
+        "with `--queue-class`, `--queue-care` or `--queue-hold` as he gave them; none is required, and a full launch "
+        "with no note only warns. A real blocker means do not launch that program: say why in your "
         "report. Minor issues and soft signals are not a launch gate; mention them in your final message.\n\n"
         "You write each program's own records (a quick program's job note; a full program's root, SkyView, "
         "StageConfiguration, Brief and Board row) exactly as the Manager would, under this session's Dock, the one "
@@ -2690,16 +2692,17 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
         "they differ, the Dock this conversation uses and its number win). New Anchor Points beyond those records "
         "are allowed, slightly discouraged but encouraged when of clear value: only local Anchor Points in this "
         f"session's Dock. Each opens with `{fork_receipt_stub(title, sid, forklift)}` so curation picks it up; your "
-        "result lists them. Edit no other existing Anchor Point: your writes remain your programs' own records, "
-        "their status-page entries when the seed step calls for one and, for a full program, its one Board-row "
-        "insert. Residue, curation, other steering and the rest of the Board stay the primary Manager's.\n\n"
+        "result lists them. Edit no other existing Anchor Point: your writes remain your programs' own records and, "
+        "for a full program, its one Board-row insert (the launch commands write the status-page entries). "
+        "Residue, curation, other steering and the rest of the Board stay the primary Manager's.\n\n"
         "Launch each program once, in the foreground. For a quick program, write its job file and launch it in one "
         "Bash call (a quoted heredoc into "
         "`/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/jobs/quick-‹slug›.md`, then the launch "
-        "on that file): `oc.sh quick … --parent \"‹that Dock›\" --session ‹its number› --row ‹CODE› --purpose \"…\"` "
-        "(Bash `timeout` 300000; --row is the job's codebook row, e.g. RESEARCH.measure or IMPL.primary, every code "
-        "in this group). For a full program: its seed under that Dock, `oc.sh preflight`, then `oc.sh launch … "
-        "--seeded --purpose \"…\"`. A good Purpose says for Dan what the program is for, why he wants it, his words "
+        "on that file): `oc.sh quick … --parent \"‹that Dock›\" --session ‹its number› --row ‹CODE› --purpose \"…\" "
+        "[--queue-note \"…\"]` (Bash `timeout` 300000; --row is the job's codebook row, e.g. RESEARCH.measure or "
+        "IMPL.primary, every code in this group). For a full program: its seed under that Dock, `oc.sh preflight`, "
+        "then `oc.sh launch … --seeded --purpose \"…\" [--queue-note \"…\"]`. A good Purpose says for Dan what the "
+        "program is for, why he wants it, his words "
         "where they carry it and what he said he would do with the result: one paragraph, two at most. Write that "
         "paragraph once into `--purpose` and repeat it in your report immediately after its `Worker:` line, one per "
         "program you launched. Skip QUICK PROGRAM's background launch and its doorbell step: you answer no one, and "

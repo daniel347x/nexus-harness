@@ -131,6 +131,26 @@ def test_resume_lifts_only_resume_releases_and_keep_hold_wins(page, release, lif
     assert entry(page)["held"] != lifted
 
 
+def test_keep_hold_redates_a_resume_hold_after_the_card_stamp(page, monkeypatch, capsys):
+    monkeypatch.setattr(queue.time, "time", lambda: M1)
+    run(page, "hold", "[ap:MDQ6N8]", "--why", "Dan: wait")
+    stamped = M1 + 120.25  # the card's resume stamp, made just before the queue event
+    monkeypatch.setattr(queue.time, "time", lambda: stamped + 0.5)
+    asyncio.run(queue.lifecycle(page, "[ap:MDQ6N8]", SimpleNamespace(keep_hold=True), resume=True,
+                                fact="steer to cc-x", page="[ap:SCRTCH]"))
+    kept = entry(page)
+    assert kept["held"] and kept["release"] == "resume" and posture.parse_moment(kept["held_at"]) >= stamped
+    assert "kept on resume: held_at re-dated" in capsys.readouterr().out
+    assert posture.hold_release(kept, {"resumed_at": stamped}, set(), stamped + 60)[0] is False
+    assert posture.hold_release(kept, {"resumed_at": stamped + 5}, set(), stamped + 60)[0] is True
+
+
+def test_hold_release_compares_whole_seconds():
+    held = {"held": True, "release": "resume", "held_at": "2026-11-18T05:00:19Z"}  # M1
+    assert posture.hold_release(held, {"resumed_at": M1 + 0.9}, set(), M1 + 60)[0] is False
+    assert posture.hold_release(held, {"resumed_at": M1 + 1.0}, set(), M1 + 60)[0] is True
+
+
 def test_check_pages_all_recorded_rules_and_does_not_edit():
     class Steers:
         async def call(self, family, verb, params):

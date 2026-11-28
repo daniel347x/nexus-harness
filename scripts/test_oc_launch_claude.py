@@ -893,6 +893,41 @@ def test_self_resume_keeps_hold_and_card_stamp_while_real_resume_releases_both(e
         assert page.edits  # The real lifecycle writer lifted the hold, not just a mocked hook.
 
 
+def test_keep_hold_resume_keeps_the_hold_and_the_backstop_agrees(env, tmp_path, monkeypatch):
+    import time
+    import oc_allocator_queue as queue
+    import oc_card
+    import oc_posture as posture
+    import program_cards as pc
+    from test_oc_allocator_queue import Page
+
+    assert launch()[0] == 0
+    current = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    env.host.records[current].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
+                                     native_state_required=True, native_session_state="idle", primary_turn_open=False)
+    now = time.time()  # the card's clock; the writer re-dates the hold after this stamp
+    cards = pc.ProgramCards(tmp_path / "cards", tmp_path / "card-locks", clock=lambda: now)
+    parts = pc.replace_parts({}, by="Scratch fixture", at=now - 7200, purpose="Scratch purpose",
+                             result="Completed scratch work", state="done", owed=[])
+    cards._save({"schemaVersion": pc.SCHEMA_VERSION, "core": "PROG01", "root": PROG, "card": "scratch-card",
+                 "title": "Scratch program", "kind": "full", **parts, "resumed_at": now - 86400,
+                 "written_at": now - 7200})
+    page = Page('```yaml\nallocator_queue:\n  - program: "[ap:PROG01]"\n    words: Scratch program\n'
+                '    hold: Scratch hold\n    release: resume\n'
+                f'    held_at: "{posture.iso(now - 3600)}"\n```\n')
+    monkeypatch.setattr(oc_card, "ProgramCards", lambda: cards)
+
+    async def event(program, args, **kwargs):
+        await queue.lifecycle(page, program, args, page="[ap:SCRTCH]", **kwargs)
+
+    monkeypatch.setattr(queue, "event", event)
+    assert launch(keep_hold=True)[0] == 0
+    kept, card = posture.parse_queue(page.note)["entries"][0], cards.load(PROG)
+    assert kept["held"] and card["resumed_at"] == now
+    assert posture.parse_moment(kept["held_at"]) >= now
+    assert posture.hold_release(kept, card, set(), now + 60)[0] is False
+
+
 def test_bound_full_launch_ensures_queue_and_carries_resume_flags(env, monkeypatch):
     import oc_allocator_queue
     events = []

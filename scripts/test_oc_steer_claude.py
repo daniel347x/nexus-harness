@@ -97,6 +97,26 @@ def test_confirmed_resume_line_carries_queue_words_and_record_prints_entry(steer
     assert steer_env.resumed[-1][1] == {"halted_only": False}
 
 
+def test_keep_hold_follow_up_keeps_the_hold_and_redates_it_after_the_card_stamp(steer_env, monkeypatch):
+    import time
+    import oc_allocator_queue
+    import oc_posture as posture
+    from test_oc_allocator_queue import Page
+    conductor(steer_env)
+    steer_env.steer_file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    before = time.time()
+    page = Page('```yaml\nallocator_queue:\n  - program: "[ap:PROG01]"\n    words: Scratch program\n'
+                '    hold: Scratch hold\n    release: resume\n'
+                f'    held_at: "{posture.iso(before - 3600)}"\n```\n')
+    async def event(program, args=None, **kw):
+        await oc_allocator_queue.lifecycle(page, program, args, page="[ap:SCRTCH]", **kw)
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    assert steer(steer_env, keep_hold=True)[0] == 0
+    kept = posture.parse_queue(page.note)["entries"][0]
+    assert steer_env.resumed[-1][1] == {"halted_only": False}  # the card is stamped before the queue event
+    assert kept["held"] and posture.parse_moment(kept["held_at"]) >= before
+
+
 @pytest.mark.parametrize("mid_turn", [False, True])
 @pytest.mark.parametrize("caller_kind", ["unknown", "conductor", "manager"])
 def test_allocator_claude_delivery_keeps_its_label_and_stamp(steer_env, monkeypatch, mid_turn, caller_kind):

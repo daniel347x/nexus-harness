@@ -234,7 +234,7 @@ def card_done(program):
 #   id=oc-allocator-queue@lifecycle,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Best-effort lifecycle overlay updates: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases unless keep-hold, and seals or quick done remove entries. Automatic output is factual.,
+#   comment=Best-effort lifecycle overlay updates: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. Automatic output is factual.,
 # ]
 async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=False, remove=False,
                     fact=None, page=QUEUE_PAGE, show_rules=False):
@@ -253,10 +253,19 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
                 if "hold" in changes:
                     changes.update(release="resume", held_at=iso(time.time()))
                 await edit(wf, program, changes, page=page)
-            if resume and entry and entry["held"] and entry.get("release", "resume") == "resume" \
-                    and not getattr(args, "keep_hold", False) and "hold" not in changes:
+            held_resume = (resume and entry and entry["held"] and entry.get("release", "resume") == "resume"
+                           and "hold" not in changes)
+            if held_resume and not getattr(args, "keep_hold", False):
                 if await edit(wf, program, {"hold": False}, page=page, resume_only=True):
                     print(f"🎛️ {program}: lifted on resume, {iso(time.time())}" + (f", {fact}" if fact else ""))
+            elif held_resume:
+                # Kept: date the hold after the card's resume stamp, so posture's backstop sees no later resume.
+                stamp = datetime.fromtimestamp(time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
+                if await edit(wf, program, {"held_at": stamp}, page=page, resume_only=True):
+                    print(f"🎛️ {program}: kept on resume: held_at re-dated {stamp}" + (f", {fact}" if fact else ""))
+                else:
+                    warn(f"{program}: kept on resume, but held_at was not re-dated; posture may report this hold "
+                         "released")
             if show_rules and entry:
                 print(f"🎛️ {program}: {json.dumps(entry, ensure_ascii=False, default=str)}")
                 command = "lift" if entry["held"] else "set"
