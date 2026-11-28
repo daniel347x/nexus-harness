@@ -1449,12 +1449,6 @@ async def run(args: argparse.Namespace) -> int:
 
 
 # @beacon[
-#   id=oc-view@run_selected,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=One inventory and selector pass. Named programs add kind from the already read root or local evidence and Eastern activity from sessions and History, beside the existing reports and telemetry. Lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
-# ]
-# @beacon[
 #   id=oc-view@classic_claude_selection,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
@@ -1478,6 +1472,12 @@ def classic_claude_selection(args, program_infos) -> dict:
             "prefixes": prefixes, "families": seeds or True}
 
 
+# @beacon[
+#   id=oc-view@run_selected,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs add kind from the already read root or local evidence and Eastern activity from sessions and History, beside the existing reports and telemetry. Lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
+# ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
 
