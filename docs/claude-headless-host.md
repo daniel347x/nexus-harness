@@ -1521,6 +1521,43 @@ Live-store check, read-only: `python3 scripts/claude_catalog_compare.py --scratc
 
 ### Line B · the Reader
 
+Reads run in a separate process, so a read cannot stall an agent (`scripts/claude_headless/reader.py`,
+`frontdoor.py`, `catalog/waits.py`; tests `scripts/test_claude_reader_*.py`).
+
+- **Three processes, one command line.** The core (the only writer), the fork parent (`comm` `claude-forker`) and the
+  Reader (`claude-reader`); both children's pids are in `health.reader`. `claude_host.py serve` forks the fork parent
+  before `Host(...)`, while the process is single-threaded: it keeps the modules imported by then (the running host's
+  own code; the Reader never reads a module from disk) and holds only its stdio and control socket (the inherited
+  host-lock descriptor is closed, never unlocked). Both children end on end-of-file from the core, a warm restart's
+  `os._exit` included; stop a scratch one only by those pids.
+- **The switch.** `claude_host.sh reader on|off|status` (verb `reader_switch`), answered inside the core and stored
+  through the Catalog; nothing switches by itself and there is no fallback onto the core. Off is every host's state
+  until the operator turns it on; a scratch host's hidden `--_reader on|off` overrides it at start. An in-process
+  `Host(...)` (no fork parent) attaches no front door, no Reader and no `health` key.
+- **The hand-off.** With the Reader on, the front door hands every Reader verb of the contract's table (§6) to the
+  Reader with one non-blocking `send_fds` and returns; it never waits. When the Reader cannot take it (starting,
+  restarting, frozen, gone) the caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first
+  packet get `one request per connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader
+  verb or a core verb alike, gets `one request per connection` and the connection is closed.
+- **The Reader.** 16 query workers and 1 bulk worker (`inventory by all`), each with its own read-only, query-only,
+  autocommit connection. Each verb runs the core's own function in one short read transaction, ended before a byte is
+  sent. A statement is cut at 200 ms of its worker's CPU (`StatementCut`); 256 waiting connections, then
+  `ReaderUnavailable: busy`. Replies go out through a non-blocking sender; a caller that stops reading, or sits idle
+  after its reply, is dropped after 30 s. Restarted with backoff from 1 s doubling to 30 s; `start` waits at most 5 s
+  for it before the public socket binds, and the host starts either way.
+- **Held callers.** `subscribe`, and the contract's §7 `since`/`wait` on `session`, `changes` and `rows_changed` (V is
+  the session's card version, the store's card version for the keyed question, the rows' own `changed` stamp), hold a
+  connection only: one `PRAGMA data_version` watcher every 20 ms, re-asked at most 20 times a second; a caller that
+  hangs up is dropped at once. Found: the ordinary answer; at the end of `wait` (at most 60 s): `{changed: false,
+  version}`. At most 1,024 held (`subscribe` beyond: `busy`; `wait` beyond: answered at once). `since_wait: 1` is
+  announced only while the Reader is on; with it off both are refused.
+- **In `health`:** `reader_handoff: 1`; `reader` (`mode`, `state`, `pid`, `fork_parent_pid`, `restarts`, `queued`,
+  `held`, `running`, `sending`, `in_flight`, `handed_off`, `refused`, `answered`, `busy`, `dropped`, `later_refused`);
+  `since_wait`. A request the front door takes never reaches the metrics timer: these are its counts.
+- **The client.** `client.ReaderUnavailable` (a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
+  call (`connect_wait`) asks again under the connect-wait rules, an observer makes one attempt. The question helpers ask
+  the question first and answer the old way only on an older host's exact `unknown method` refusal.
+
 ### Line C1 · seats
 
 ### Line C2 · views and tools

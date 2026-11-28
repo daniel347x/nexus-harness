@@ -138,3 +138,7 @@ def state_v1(db, params, **context):
 def program_activity_v1(db, params, **context):
     from .v1 import program_activity_v1
     return program_activity_v1(db, params, **context)
+
+
+# Line B's holds (§7; ruling 34): pure functions of one read-only connection; only the Reader holds a caller.
+from .waits import hold_ready, hold_terms  # noqa: E402,F401

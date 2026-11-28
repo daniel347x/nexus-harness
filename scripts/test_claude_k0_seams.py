@@ -192,6 +192,8 @@ def fake_host(records):
             return [{'recovery_id': 'r1', 'status': 'scheduled'}]
         if method == 'receipt':
             return {'mid': params['message_uuid'], 'status': 'accepted'}
+        if method in client.QUESTIONS:
+            raise client.HostError('ValueError: unknown method')  # an old host's exact refusal (ruling 56)
         raise AssertionError(method)
     return call
 
@@ -256,8 +258,12 @@ def test_client_question_helpers_answer_the_old_way():
     (client.ask_seat_facts, ('',), {}),
 ])
 def test_client_question_helpers_refuse_what_the_question_refuses(ask, args, kwargs):
+    def old_host(method, **params):  # an old host refuses the question verb itself (ruling 56); no v1 read happens
+        if method in client.QUESTIONS:
+            raise client.HostError('ValueError: unknown method')
+        pytest.fail('a refusal reads nothing')
     with pytest.raises(QuestionRefused):
-        ask(lambda method, **params: pytest.fail('a refusal reads nothing'), *args, **kwargs)
+        ask(old_host, *args, **kwargs)
 
 
 def test_serve_parts_start_before_the_socket_binds_and_stop_after_it_closes(tmp_path):

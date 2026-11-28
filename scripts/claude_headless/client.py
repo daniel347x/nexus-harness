@@ -26,10 +26,22 @@ class HostReplyLost(HostError):
     """A request may have been written. Query its original receipt/UUID; never resend."""
 
 
+class ReaderUnavailable(HostReplyLost):
+    """The host's read process could not take this read now (stopped, starting, frozen or busy): the host answered
+    ``{"ok": false, "error": "ReaderUnavailable"}`` and read nothing (contract rev 1 §6). A required call
+    (``connect_wait=True``) waits and asks again under the connect-wait rules; an observer makes one attempt and reports
+    it as a host gap. A HostReplyLost, so a caller not yet taught this name already reports UNKNOWN, never an error."""
+
+
 def host_wait_notice(path, waited):
     print(f"⏳ Claude host unavailable at {path}; waiting ({waited:.0f}s, nothing sent). "
           "Ctrl-C stops waiting. Start: `bash scripts/claude_host.sh start`; "
           "recorded restart: `bash scripts/claude_restart.sh --recover OPERATION_ID`.", file=sys.stderr)
+
+
+def reader_wait_notice(path, waited):
+    print(f"⏳ Claude host at {path}: its read process is not taking reads; asking again ({waited:.0f}s, nothing "
+          "read). Ctrl-C stops waiting. Status: `bash scripts/claude_host.sh reader status`.", file=sys.stderr)
 
 
 # @beacon[
@@ -76,11 +88,21 @@ def connect_host_socket(socket_path, *, wait=False, deadline=None, timeout=None,
             raise
 
 
+def reader_unavailable(response):
+    """Exactly the well-formed refusal ``{"ok": false, "error": "ReaderUnavailable"[, "message": text]}``; nothing
+    else (a malformed reply is never taken for "nothing happened")."""
+    return (isinstance(response, dict) and response.get('ok') is False
+            and response.get('error') == 'ReaderUnavailable' and set(response) <= {'ok', 'error', 'message'}
+            and isinstance(response.get('message', ''), str))
+
+
 def unpack(response):
     if (not isinstance(response, dict) or type(response.get('ok')) is not bool
             or (response['ok'] and 'result' not in response)
             or (not response['ok'] and not isinstance(response.get('error'), str))):
         raise HostReplyLost('IPC response lost: invalid host envelope; query exact receipt, never resend')
+    if reader_unavailable(response):
+        raise ReaderUnavailable(f"ReaderUnavailable: {response.get('message') or 'the read process is not running'}")
     if not response.get('ok'):
         raise HostError(f"{response.get('error')}: {response.get('message')}")
     return response['result']
@@ -171,12 +193,36 @@ class Client:
     def call(self, method, **params):
         return self.request(method, **params)
 
+    # @beacon[
+    #   id=opc@Client.request,
+    #   slice_labels=opc-claude-restart,opc-claude-seats,
+    #   kind=ast,
+    #   comment=One packet after connect; a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, asks again under the connect-wait rules (0.25 s to 2 s apart, a notice from 5 s, the caller's deadline); an observer makes one attempt. Never a resend after a possible write.,
+    # ]
     def request(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
         """One packet after connect. A gap callback may refresh capabilities before that packet.
 
         Transport options never enter host params. With no deadline, there is no read or
-        execution cutoff; an observer may supply its own pre-existing deadline.
+        execution cutoff; an observer may supply its own pre-existing deadline. A required call
+        (``connect_wait``) refused ReaderUnavailable, which read nothing, waits and asks again.
         """
+        started, notice, pause = time.monotonic(), 5.0, 0.25
+        while True:
+            try:
+                return self._request_once(method, connect_wait=connect_wait, deadline=deadline,
+                                          on_reconnect=on_reconnect, **params)
+            except ReaderUnavailable:
+                now = time.monotonic()
+                if not connect_wait or (deadline is not None and now + pause >= deadline):
+                    raise
+                waited = now - started
+                if waited >= notice:
+                    reader_wait_notice(self.socket_path, waited)
+                    notice = 5.0 + (int((waited - 5.0) // 30) + 1) * 30
+                time.sleep(pause)
+                pause = min(pause * 2, 2.0)
+
+    def _request_once(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
         data = json.dumps({'method': method, 'params': params}, ensure_ascii=False).encode('utf-8')
         if len(data) > IPC_LIMIT:
             raise ValueError('IPC request exceeds 64 MiB')
@@ -260,6 +306,30 @@ INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title',
 CHANGE_KEYS = ('role', 'program', 'socket', 'parent', 'ids')
 SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
 _FALLBACK = {'version': None, 'fallback': True}
+QUESTIONS = ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts')
+_OLD_HOST = object()
+
+
+# @beacon[
+#   id=opc@client._ask,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=The question helpers' fast path (ruling 55): ask the question verb first, no health call and no cache; only an older host's exact unknown-method refusal sends the helper to its old way (list_all, version None, fallback True). A new host's QuestionRefused is raised as one, a ReaderUnavailable as it came; store and version pass through unchanged.,
+# ]
+def _ask(call, question, **params):
+    """The question itself, first (§4, ruling 55): its answer unchanged, or ``_OLD_HOST`` on an older host's exact
+    ``unknown method`` refusal. A new host's refusal is raised as QuestionRefused; anything else (ReaderUnavailable
+    included) is raised as it came, never turned into the old way."""
+    try:
+        return call(question, **{key: value for key, value in params.items() if value is not None})
+    except Exception as error:
+        text = str(error)
+        if text.endswith('ValueError: unknown method'):
+            return _OLD_HOST
+        if 'QuestionRefused: ' in text and not isinstance(error, ReaderUnavailable):
+            from .catalog import QuestionRefused
+            raise QuestionRefused(text.split('QuestionRefused: ', 1)[1]) from None
+        raise
 
 
 def _refuse(message):
@@ -311,6 +381,10 @@ def _label(row, key):
 # ]
 def ask_session(call, id, *, fields='card', include=(), window_for=None):
     """``session``: ``{row, version, [recovery], [last_receipt], [synthetic], [window]}``; an unknown id is row None."""
+    answer = _ask(call, 'session', id=id, fields=fields, include=list(include) if include else None,
+                  window_for=window_for)
+    if answer is not _OLD_HOST:
+        return answer
     eid, fields = _eid(id), _fields(fields)
     include = tuple(include or ())
     if set(include) - set(SESSION_INCLUDES):
@@ -354,6 +428,9 @@ def ask_session(call, id, *, fields='card', include=(), window_for=None):
 
 def ask_live(call, *, fields='card', role=None, cursor=None, limit=None):
     """``live``: every live record (v1 ``live: true``), optionally of one ``role``, as one page."""
+    answer = _ask(call, 'live', fields=fields, role=role, cursor=cursor, limit=limit)
+    if answer is not _OLD_HOST:
+        return answer
     fields = _fields(fields)
     if role is not None and (not isinstance(role, str) or not role):
         _refuse('role is a launch role name')
@@ -366,6 +443,10 @@ def ask_live(call, *, fields='card', role=None, cursor=None, limit=None):
 
 def ask_inventory(call, by, value=None, *, fields='card', cursor=None, limit=None, newest=None, purpose=None):
     """``inventory``: the sessions one key selects (§4), as one page (``newest: N``: the N most recently active)."""
+    answer = _ask(call, 'inventory', by=by, value=value, fields=fields, cursor=cursor, limit=limit, newest=newest,
+                  purpose=purpose)
+    if answer is not _OLD_HOST:
+        return answer
     from .catalog import rules
     fields = _fields(fields)
     if by not in INVENTORY_KEYS:
@@ -417,6 +498,9 @@ def ask_inventory(call, by, value=None, *, fields='card', cursor=None, limit=Non
 
 def ask_changes(call, since, *, fields='card', limit=None, **key):
     """``changes``: an old host keeps no change number, so every selected session is answered (a full resync)."""
+    answer = _ask(call, 'changes', since=since, fields=fields, limit=limit, **key)
+    if answer is not _OLD_HOST:
+        return answer
     fields = _fields(fields)
     if type(since) is not int or since < 0:
         _refuse('since is a card version (an integer from an earlier answer, 0 at first)')
@@ -435,6 +519,9 @@ def ask_changes(call, since, *, fields='card', limit=None, **key):
 def ask_quota(call, *, identity=None, annual=None):
     """``quota``: on an old host, the records today's quota readers read (the default window, full records) as the
     candidates; the choosing rule stays where it is (oc_backend.quota_snapshot, its annual lane), fed these."""
+    answer = _ask(call, 'quota', identity=identity, annual=annual)
+    if answer is not _OLD_HOST:
+        return answer
     if identity is not None and not isinstance(identity, str):
         _refuse('identity is an account identity')
     if annual is not None and not (isinstance(annual, dict) and set(annual) == {'label', 'revision'}):
@@ -446,6 +533,9 @@ def ask_quota(call, *, identity=None, annual=None):
 def ask_seat_facts(call, socket, *, title=None):
     """``seat_facts``: what a seat start asks (§4, §5), the way it asks today: busy non-Manager sessions on the
     socket and the busy seat count from the default window, a title clash at any age (at most 4), and the quota."""
+    answer = _ask(call, 'seat_facts', socket=socket, title=title)
+    if answer is not _OLD_HOST:
+        return answer
     from .catalog import rules
     if not isinstance(socket, str) or not socket.strip():
         _refuse('seat_facts needs a socket')
