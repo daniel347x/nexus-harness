@@ -4411,8 +4411,11 @@ class Host:
             to = params.get('to', 'status')
             if set(params) - {'to'} or to not in ('inline', 'file', 'status'):
                 raise ValueError('rows_switch takes to: inline | file | status')
-            if to == 'file' and os.path.realpath(self.root) == os.path.realpath(STATE_ROOT):
-                raise ValueError('file mode on the live state root needs the fork parent (line B) to start the Projector')
+            if (to == 'file' and os.path.realpath(self.root) == os.path.realpath(STATE_ROOT)
+                    and not isinstance(self.reader, reader.ReaderLink)):
+                # The live root's Projector is forked from the core's code by the fork parent, never from disk.
+                raise ValueError('file mode on the live state root needs the fork parent (line B) to start the '
+                                 'Projector, and this core has none')
             if to != 'status':
                 with self.store.batch():
                     self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('rows_projection', to))

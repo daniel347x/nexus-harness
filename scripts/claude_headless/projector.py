@@ -33,6 +33,8 @@ import sys
 import time
 from urllib.parse import quote
 
+from . import catalog
+from . import reader as _reader  # line B's seams (item 69): child, watch_file, StatementBudget
 from .rows import ROW_PAGE_EVENTS, SqliteRows, backfill_rows_page
 from .store import Store
 
@@ -326,6 +328,7 @@ def _file_reader(store):
             owner = db.execute("SELECT value FROM rows_meta WHERE key='store'").fetchone()
             if owner is not None and owner[0] == store.identity:
                 reader = _stand_in(store.root, db, store.identity)
+                reader.rows_cut = _reader.StatementBudget(db)  # §6's 200 ms cut on this connection too (item 69, 4)
             else:
                 db.close()
         except (sqlite3.Error, OSError):
@@ -350,20 +353,29 @@ def _legacy_reader(store):
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=1')
         reader = _stand_in(store.root, db, store.identity)
+        reader.rows_cut = _reader.StatementBudget(db)
     store._rows_legacy_reader = reader
     return reader
 
 
-def _snapshot(db, read):
-    """``read()`` in one explicit read transaction, ended before returning; inside the caller's when it holds one."""
-    if db.in_transaction:
-        return read()
-    db.execute('BEGIN')
+def _snapshot(db, read, cut=None):
+    """``read()`` in one explicit read transaction, ended before returning; inside the caller's when it holds one.
+    ``cut`` (a ``reader.StatementBudget`` on ``db``) is armed first, and a statement it interrupted is StatementCut."""
+    if cut is not None:
+        cut.arm()
     try:
-        return read()
-    finally:
         if db.in_transaction:
-            db.execute('ROLLBACK')
+            return read()
+        db.execute('BEGIN')
+        try:
+            return read()
+        finally:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+    except sqlite3.OperationalError as error:
+        if cut is not None:
+            cut.check(error)
+        raise
 
 
 def _set_reader(store, sid):
@@ -397,16 +409,19 @@ def answer(store, method, params):
     now = time.time()
     reader = _file_reader(store)
     if reader is not None:
-        db = reader.db
-        db.execute('BEGIN')
-        try:
-            if db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is not None:
-                return verb(reader, now, **params)
-        finally:
-            if db.in_transaction:
-                db.execute('ROLLBACK')
+        def from_file():
+            if reader.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is None:
+                return _ABSENT
+            return verb(reader, now, **params)
+        value = _snapshot(reader.db, from_file, getattr(reader, 'rows_cut', None))
+        if value is not _ABSENT:
+            return value
     legacy = _legacy_reader(store)
-    return _snapshot(legacy.db, lambda: verb(legacy, now, **params))
+    # A Reader worker's own connection carries line B's cut already (armed by its snapshot): never a second one.
+    return _snapshot(legacy.db, lambda: verb(legacy, now, **params), getattr(legacy, 'rows_cut', None))
+
+
+_ABSENT = object()
 
 
 def ready(store, params, since):
@@ -420,14 +435,22 @@ def ready(store, params, since):
     if _running(store) != 'file':
         return store.db.execute(sql, args).fetchone() is not None
     reader = _set_reader(store, sid)
-    return _snapshot(reader.db, lambda: reader.db.execute(sql, args).fetchone() is not None)
+    return _snapshot(reader.db, lambda: reader.db.execute(sql, args).fetchone() is not None,
+                     getattr(reader, 'rows_cut', None))
+
+
+# Item 69, 2 and 72b: a held rows_changed asks ready() with the Reader worker's store stand-in. Installed when this
+# module is imported, as line B asks: every host module is imported before the fork parent is forked, so the fork
+# parent and every Reader inherit it. Inline, ready() is today's read.
+catalog.set_rows_ready(ready)
 
 
 # ------------------------------------------------------------------------------------------ the core's link
 
 def _child_from_disk(sock, config):
-    """Scratch hosts only, until line B's fork parent forks the Projector from the core's own code: a fresh Python
-    running this module from the scripts on disk, handed its end of the link."""
+    """A core with no fork parent only (an in-process scratch Host; never the live root): a fresh Python running this
+    module from the scripts on disk, handed its end of the link. A core with a fork parent forks the Projector from
+    its own code instead (line B's ``reader.child``)."""
     scripts = str(Path(__file__).resolve().parent.parent)
     env = dict(os.environ)
     env['PYTHONPATH'] = scripts + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
@@ -436,24 +459,84 @@ def _child_from_disk(sock, config):
                             cwd=scripts, env=env, pass_fds=(fd,), stdin=subprocess.DEVNULL, close_fds=True)
 
 
+COMM = 'claude-projecto'  # the Projector's comm: the kernel keeps 15 bytes, so 'claude-projector' reads as this
+
+
+# @beacon[
+#   id=opc@projector._Link,
+#   slice_labels=opc-rows,opc-claude-restart,
+#   kind=ast,
+#   comment=The core's side of the Projector, never waited on: forget's one request and its 30 s confirmation, the Projector's numbers from its status messages, and its life. With a fork parent it is line B's second kind of child (reader.child: forked from the core's own code, the Reader's backoff, health.reader.children) and the rows file is named to the Reader's watcher; a fork parent that could not fork says failed with its error; with none (an in-process scratch Host) it is started from disk, never on the live root.,
+# ]
 class _Link:
-    """The core's side of the Projector: started by serve before the public socket binds, restarted with 1 s doubling
-    to 30 s on its end-of-file, its numbers read from status messages without waiting, and forget's one request. The
-    core never waits on it; only the forget worker awaits a confirmation, at most 30 s."""
+    """The core's side of the Projector. The core never waits on it; only the forget worker awaits a confirmation, at
+    most 30 s.
+
+    - **A core with a fork parent** (``claude_host.py serve``, the rig): the Projector is line B's second kind of
+      child (``reader.child``, item 69, 1), forked from the core's own code with the Reader's descriptor hygiene,
+      restarted with the Reader's backoff (1 s doubling to 30 s), listed in ``health.reader.children``; this link
+      names the rows file to the Reader's watcher (item 69, 3) and reads the child's messages.
+    - **A fork parent that could not fork**: no Projector this run; ``health`` says ``failed`` with its error, as the
+      Reader's link does (item 73(3)), never an absent key; answers fall back to legacy rows and ``queued``.
+    - **No fork parent** (an in-process scratch Host): started from disk and restarted here with the same backoff;
+      the live root never starts one from disk (``unavailable``)."""
 
     def __init__(self, host, stored):
         self.host, self.next = host, stored
         # Events after this start's head are file mode's: a new rows file discovers from here.
         self.events_from = host.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
-        self.state, self.pid, self.restarts, self.backoff = 'off', None, 0, BACKOFF_FIRST
+        self._state, self._pid, self._restarts, self.backoff = 'off', None, 0, BACKOFF_FIRST
         self.loop = self.sock = self.proc = self.restart_handle = self.serving_since = self.ready = None
         self.status, self.status_at = {}, None
         self.token, self.waiting = 0, {}
         self.stopped = False
+        self.failed = None
+        self.child = _reader.child(host, 'projector', f'{__name__}:main', comm=COMM, config=self._config,
+                                   on_message=self._heard)
+        line_b = getattr(host, 'reader', None)
+        if self.child is None and line_b is not None and callable(getattr(line_b, 'describe', None)):
+            described = line_b.describe()
+            if described.get('state') == 'failed':
+                self.failed = described.get('error') or 'the fork parent could not be forked'
+        watch = getattr(line_b, 'watch_file', None)
+        if watch is not None:
+            watch(str(_rows_path(host.root)))  # a rows-file commit re-asks the Reader's held callers
+
+    # what the core reads of it: the child's own account when line B's fork parent keeps it
+    @property
+    def state(self):
+        if self.child is not None:
+            return self.child.describe()['state']
+        return 'failed' if self.failed is not None else self._state
+
+    @state.setter
+    def state(self, value):
+        self._state = value
+
+    @property
+    def pid(self):
+        return self.child.describe()['pid'] if self.child is not None else self._pid
+
+    @pid.setter
+    def pid(self, value):
+        self._pid = value
+
+    @property
+    def restarts(self):
+        return self.child.describe()['restarts'] if self.child is not None else self._restarts
+
+    @restarts.setter
+    def restarts(self, value):
+        self._restarts = value
+
+    def _config(self):
+        return {'root': str(self.host.root), 'events_from': self.events_from, 'core_pid': os.getpid()}
 
     async def start(self):
         self.loop = asyncio.get_running_loop()
         self.ready = asyncio.Event()
+        if self.child is not None or self.failed is not None:
+            return  # line B's child is a serve part of its own and starts itself; a failed fork parent starts nothing
         self._spawn()
         if self.sock is not None:
             try:
@@ -463,6 +546,9 @@ class _Link:
 
     async def stop(self):
         self.stopped = True
+        self._fail_waiting()
+        if self.child is not None:
+            return  # stopped with the fork parent, by its own serve part
         if self.restart_handle is not None:
             self.restart_handle.cancel()
             self.restart_handle = None
@@ -475,16 +561,44 @@ class _Link:
                 proc.kill()  # the one we started, by its own handle
                 await self.loop.run_in_executor(None, proc.wait)
 
+    def _heard(self, message):
+        """One message from the Projector: status, a forget's confirmation, or why it could not open."""
+        op = message.get('op')
+        if op == 'status':
+            self.status, self.status_at = message, time.monotonic()
+        elif op == 'forgot':
+            future = self.waiting.get(message.get('token'))
+            if future is not None and not future.done():
+                future.set_result(True)
+        elif op == 'failed':
+            self.status = {**self.status, 'error': message.get('error')}
+
+    def _send(self, data):
+        if self.child is not None:
+            return self.child.send(data)
+        if self.sock is None:
+            return False
+        try:
+            self.sock.send(data)
+        except OSError:
+            return False
+        return True
+
+    def _fail_waiting(self):
+        for future in self.waiting.values():
+            if not future.done():
+                future.set_exception(RuntimeError('the Projector stopped before confirming'))
+
+    # the disk start, for a core with no fork parent ------------------------------------------------------------------
     def _spawn(self):
         if self.stopped:
             return
         if _live_root(self.host.root):
-            self.state = 'unavailable'  # the live host forks it from the core's code (line B's fork parent), never from disk
+            self.state = 'unavailable'  # the live host forks it from the core's code (the fork parent), never from disk
             return
         core_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        config = {'root': str(self.host.root), 'events_from': self.events_from, 'core_pid': os.getpid()}
         try:
-            self.proc = _child_from_disk(child_sock, config)
+            self.proc = _child_from_disk(child_sock, self._config())
         except OSError:
             core_sock.close()
             self.state = 'restarting'
@@ -512,16 +626,12 @@ class _Link:
                 message = json.loads(data)
             except ValueError:
                 continue
-            op = message.get('op') if isinstance(message, dict) else None
-            if op == 'ready':
+            if not isinstance(message, dict):
+                continue
+            if message.get('op') == 'ready':
                 self.state, self.serving_since = 'serving', time.monotonic()
                 self.ready.set()
-            elif op == 'status':
-                self.status, self.status_at = message, time.monotonic()
-            elif op == 'forgot':
-                future = self.waiting.get(message.get('token'))
-                if future is not None and not future.done():
-                    future.set_result(True)
+            self._heard(message)
 
     def _gone(self):
         if self.serving_since is not None and time.monotonic() - self.serving_since >= BACKOFF_RESET:
@@ -543,9 +653,7 @@ class _Link:
             except (ValueError, OSError):
                 pass
             sock.close()  # the Projector's end-of-file: it exits
-        for future in self.waiting.values():
-            if not future.done():
-                future.set_exception(RuntimeError('the Projector stopped before confirming'))
+        self._fail_waiting()
         self.state = state
 
     def _schedule_restart(self):
@@ -564,42 +672,52 @@ class _Link:
     #   id=opc@projector._Link.forget,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=File mode's first forget step, from the forget worker only: ask the Projector to delete this conversation's set from the rows file and await its confirmation (sent after its commit) for at most 30 s; a stopped, frozen or silent Projector fails the forget as today, so the marker stays for the next start.,
+    #   comment=File mode's first forget step, from the forget worker only: ask the Projector to delete this conversation's set from the rows file and await its confirmation (sent after its commit) for at most 30 s; a Projector that stops or is replaced before confirming fails it at once, a frozen or silent one at the deadline (TimeoutError), so the marker stays for the next start.,
     # ]
     async def forget(self, sid):
         deadline = time.monotonic() + FORGET_WAIT
-        while self.state != 'serving' or self.sock is None:
+        while self.state != 'serving':
             if time.monotonic() >= deadline or self.stopped:
                 raise RuntimeError('the Projector is not running; the forget stays pending')
             await asyncio.sleep(.05)
         self.token += 1
-        token, future = self.token, self.loop.create_future()
+        token, pid = self.token, self.pid
+        future = asyncio.get_running_loop().create_future()
         self.waiting[token] = future
         try:
-            try:
-                self.sock.send(json.dumps({'op': 'forget', 'sid': sid, 'token': token}).encode())
-            except OSError as error:
-                raise RuntimeError('the Projector is not taking requests') from error
-            await asyncio.wait_for(future, max(0.0, deadline - time.monotonic()))
+            if not self._send(json.dumps({'op': 'forget', 'sid': sid, 'token': token}).encode()):
+                raise RuntimeError('the Projector is not taking requests')
+            while not future.done():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError('the Projector did not confirm in time; the forget stays pending')
+                if self.state != 'serving' or self.pid != pid:
+                    raise RuntimeError('the Projector stopped before confirming')
+                await asyncio.wait({future}, timeout=min(.05, left))
+            future.result()
         finally:
             self.waiting.pop(token, None)
 
     def health_part(self):
         status = self.status
-        return {'rows_projection': {'mode': 'file', 'next': self.next, 'projector': {
-            'state': self.state, 'pid': self.pid, 'restarts': self.restarts, 'lag_ms': status.get('lag_ms'),
-            'lag_ms_max': status.get('lag_ms_max'), 'behind_sets': status.get('behind_sets'),
-            'unreadable': status.get('unreadable'), 'events_through': status.get('events_through'),
-            'passes': status.get('passes'), 'max_pass_ms': status.get('max_pass_ms'),
-            'left_complete': status.get('left_complete'),
-            'status_age_s': round(time.monotonic() - self.status_at, 3) if self.status_at is not None else None}}}
+        part = {'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
+                'by': 'fork_parent' if self.child is not None else None if self.failed is not None else 'disk',
+                'lag_ms': status.get('lag_ms'), 'lag_ms_max': status.get('lag_ms_max'),
+                'behind_sets': status.get('behind_sets'), 'unreadable': status.get('unreadable'),
+                'events_through': status.get('events_through'), 'passes': status.get('passes'),
+                'max_pass_ms': status.get('max_pass_ms'), 'max_work_ms': status.get('max_work_ms'),
+                'max_commit_ms': status.get('max_commit_ms'), 'left_complete': status.get('left_complete'),
+                'status_age_s': round(time.monotonic() - self.status_at, 3) if self.status_at is not None else None}
+        if self.failed is not None:
+            part['error'] = self.failed
+        return {'rows_projection': {'mode': 'file', 'next': self.next, 'projector': part}}
 
     def health(self):
         """The row facts line E's rows_health and load_health take in file mode ([ap:8QQOSQ] R1.10, line E 2),
         under today's key names, from the Projector's last status (unknown until its first)."""
         status = self.status
         return {'status': status.get('backfill', 'running' if self.state == 'serving' else self.state),
-                'error': status.get('error'), 'remaining_sessions': status.get('remaining_sessions'),
+                'error': self.failed or status.get('error'), 'remaining_sessions': status.get('remaining_sessions'),
                 'unreadable': status.get('unreadable_ids'), 'behind_sets': status.get('behind_sets'),
                 'behind_events': status.get('behind_events')}
 
@@ -665,7 +783,7 @@ class _Projector:
         self.states = {}         # sid -> status of every rows-file set
         self.lags = deque()
         self.passes = self.left_complete = 0
-        self.max_pass_ms = 0.0
+        self.max_pass_ms = self.max_work_ms = self.max_commit_ms = 0.0
         self.error = None
         self.data_version = None
 
@@ -881,7 +999,12 @@ class _Projector:
                 ('events_through', str(self.events_through)), ('legacy_seen', str(self.legacy_seen)),
                 ('seeding', json.dumps(sorted(self.seeding)))])
             changed = set(self.store.rows_changed)
-        committed = time.time()
+            worked = now()
+        committed, finished = time.time(), now()
+        # The pass's own work, and beside it its commit (with any checkpoint the commit runs), as ruling 75 reports a
+        # step's sync beside its work: the store snapshot is held for the work, never for the checkpoint.
+        self.max_work_ms = max(self.max_work_ms, (worked - started) * 1000)
+        self.max_commit_ms = max(self.max_commit_ms, (finished - worked) * 1000)
         for sid in changed:
             row = self.db.execute("SELECT json_extract(body,'$.status') FROM main.row_sets WHERE sid=?", (sid,)).fetchone()
             previous = self.states.get(sid)
@@ -1040,7 +1163,9 @@ class _Projector:
                 'unreadable_ids': unreadable,
                 'remaining_sessions': sum(status != 'complete' for status in self.states.values()),
                 'backfill': 'running' if behind else 'complete', 'error': self.error,
-                'passes': self.passes, 'max_pass_ms': round(self.max_pass_ms, 3), 'left_complete': self.left_complete}
+                'passes': self.passes, 'max_pass_ms': round(self.max_pass_ms, 3),
+                'max_work_ms': round(self.max_work_ms, 3), 'max_commit_ms': round(self.max_commit_ms, 3),
+                'left_complete': self.left_complete}
 
     def changed(self):
         """Whether the store committed since the last look (one PRAGMA, no transaction held)."""
@@ -1063,12 +1188,13 @@ def _send(sock, message):
 #   id=opc@projector.main,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The Projector's whole life on its link: comm claude-projector, open or make the rows file, then passes whenever the store's data_version moves or work remains, status every 250 ms, forget requests deleted and confirmed after their commit; exits on the core's end-of-file. With until_idle (tests, scratch) it runs passes until caught up and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
+#   comment=The Projector's whole life on its link (line B's child entry, called as main(sock, config) in a fork of the fork parent, or from disk with a descriptor): comm claude-projector, open or make the rows file, then passes whenever the store's data_version moves or work remains, status every 250 ms, forget requests deleted and confirmed after their commit; exits on the core's end-of-file. With until_idle (tests, scratch) it runs passes until caught up and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
 # ]
 def main(fd=None, config=None):
-    """Run one Projector. ``fd`` is its end of the core's link (``None`` with ``config['until_idle']``). Config:
-    ``root``, ``events_from``, ``core_pid``; scratch only ``until_idle``, ``rows_path`` and ``sessions``
-    (:class:`_Projector`)."""
+    """Run one Projector. ``fd`` is its end of the core's link: the socket line B's fork parent hands its child
+    (``reader.child`` calls ``main(sock, config)``), or a descriptor from the disk start; ``None`` with
+    ``config['until_idle']``. Config: ``root``, ``events_from``, ``core_pid``; scratch only ``until_idle``,
+    ``rows_path`` and ``sessions`` (:class:`_Projector`)."""
     if fd is None and config is None:
         fd, config = int(sys.argv[1]), json.loads(sys.argv[2])
     config = config or {}
@@ -1080,7 +1206,7 @@ def main(fd=None, config=None):
             if not more:
                 return projector.numbers()
     _set_comm('claude-projector')
-    sock = socket.socket(fileno=fd)
+    sock = fd if isinstance(fd, socket.socket) else socket.socket(fileno=fd)
     sock.setblocking(False)
     try:
         projector.open()
