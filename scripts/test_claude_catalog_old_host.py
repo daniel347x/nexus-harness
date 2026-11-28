@@ -92,7 +92,8 @@ def yesterday(tmp_path_factory):
 def test_yesterdays_host_starts_on_this_branchs_store_and_the_new_host_repairs_its_writes(tmp_path, yesterday):
     host, rng, records = base.build(tmp_path, 21, n=60)
     base.residents(host, rng, records, count=4)  # live fields on cards
-    value = dict(records[0], state='exited', owner='gone')
+    # A live record, so its activity-only stage is deferred (coalescing is for live records only, [ap:BQKQDF] 97(1)).
+    value = dict(records[0], state='ready', owner='host', exit_code=None, archived=None)
     host.store.put('sessions', value['native_uuid'], value)
     host.monotonic.value += 0.2
     host.store.put('sessions', value['native_uuid'], dict(value, last_activity_at=base.NOW + 5))  # deferred

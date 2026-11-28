@@ -279,7 +279,8 @@ def test_a_record_write_gains_no_commit(tmp_path):
 def test_coalescing_defers_activity_only_stages_without_a_timer(tmp_path):
     host, rng, records = build(tmp_path, 11, n=10)
     try:
-        value, mono = dict(records[0], state='exited', owner='gone'), host.monotonic
+        # A live record: coalescing is for live records only ([ap:BQKQDF] 97(1); a finished one is always written).
+        value, mono = dict(records[0], state='ready', owner='host', exit_code=None, archived=None), host.monotonic
         host.store.put('sessions', value['native_uuid'], value)
         version = catalog.session(host.store.db, id=value['execution_id'])['version']
         for step, moved in ((0.4, False), (0.4, False), (0.3, True)):  # 0.4 s, 0.8 s, then 1.1 s after the write

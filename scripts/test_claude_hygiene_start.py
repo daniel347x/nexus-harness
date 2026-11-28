@@ -135,7 +135,7 @@ def test_a_finished_record_written_again_moves_its_version_into_changes(tmp_path
         host.store.put('sessions', record['native_uuid'], record)  # equal card bytes
         assert host.catalog.version == before + 1
         answer = asyncio.run(host.dispatch({'method': 'changes', 'params': {'since': before}}))
-        assert [row['execution_id'] for row in answer['rows']] == [record['execution_id']]
+        assert [row['id'] for row in answer['rows']] == [record['execution_id']]  # a card body's id
         host.store.put('sessions', live['native_uuid'], live)  # a live record's equal rewrite: skipped, as before
         assert host.catalog.version == before + 1
     finally:
