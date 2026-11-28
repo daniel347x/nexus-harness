@@ -9,18 +9,34 @@ own ``slow_steps``), its busy fraction, memory and CPU; and whether the write pa
 against frames the host indexed, and the backlog when streaming stops). Results land in ``--out`` as ``w1.json`` and
 ``w1.md``.
 
+The streams start together: every stream's Send goes out at once, one thread each, so full load holds for the whole
+window.
+
+**Which host is measured.** ``--host-ref REF`` (default ``HEAD``) extracts that commit's ``scripts``, ``config``,
+``agents`` and ``packages`` with ``git archive`` into the run's scratch folder and runs the host from there, so a run
+names exactly the bytes it measured (commit and tree hash in the result) and later edits cannot reach it; another
+branch's host (R1's, line B's) is measured by naming its ref. ``--host-scripts DIR`` runs a checkout's ``scripts``
+folder as it is on disk instead. The rig's own stand-in and host wrapper are copied into the scratch folder at start.
+``--reader on|off`` is the scratch host's start override of line B's Reader switch (a tree without the Reader
+ignores it).
+
 The rig never opens the live socket and never writes the live store: its host runs on a scratch root under
 ``$TMPDIR`` (ext4 through ``scripts/run_tests.sh``), refuses the live root, and every stand-in is one of its own
-children, closed through the host's own ``close_input`` and, if one outlives that, ended by its exact PID.
+children, closed through the host's own ``close_input`` and, if one outlives that, ended by its exact PID. Every
+result carries the machine's load beside its numbers (load average and the share of all cores busy, sampled with
+the host), since the rig shares the workstation.
 """
 import argparse
+import io
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -29,11 +45,65 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 
 from claude_headless.client import Client, HostError  # noqa: E402
 
 BUDGET_MS = 50
+TREE_PARTS = ('scripts', 'config', 'agents', 'packages')  # what a host reads from its repository at run time
+
+
+def git(*argv):
+    return subprocess.run(['git', '-C', str(REPO), *argv], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def host_tree(scratch, ref=None, scripts=None):
+    """The ``scripts`` folder the rig's host runs from, and what it is: a git ref's extract (default), or a folder."""
+    if scripts:
+        folder = Path(scripts).resolve()
+        try:
+            commit = subprocess.run(['git', '-C', str(folder), 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                                    check=True).stdout.strip()
+            dirty = bool(subprocess.run(['git', '-C', str(folder), 'status', '--porcelain', '--', '.'],
+                                        capture_output=True, text=True, check=True).stdout.strip())
+        except (OSError, subprocess.CalledProcessError):
+            commit, dirty = None, None
+        return folder, {'scripts': str(folder), 'commit': commit, 'dirty': dirty}
+    ref = ref or 'HEAD'
+    commit = git('rev-parse', '--verify', f'{ref}^{{commit}}')
+    parts = [part for part in TREE_PARTS
+             if subprocess.run(['git', '-C', str(REPO), 'cat-file', '-e', f'{commit}:{part}'],
+                               capture_output=True).returncode == 0]
+    archive = subprocess.run(['git', '-C', str(REPO), 'archive', '--format=tar', commit, *parts],
+                             capture_output=True, check=True).stdout
+    target = scratch / 'tree'
+    target.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(target, filter='data')
+    return target / 'scripts', {'ref': ref, 'commit': commit, 'tree': git('rev-parse', f'{commit}^{{tree}}'),
+                                'parts': parts, 'scripts': str(target / 'scripts')}
+
+
+_CPU = {}
+
+
+def machine():
+    """The workstation's load beside every number: load average and the share of all cores busy since the last
+    sample (``/proc/stat``)."""
+    entry = {'t': time.time()}
+    try:
+        entry['loadavg'] = [round(value, 2) for value in os.getloadavg()]
+        fields = [int(value) for value in Path('/proc/stat').read_text().split('\n', 1)[0].split()[1:]]
+        idle, total = fields[3] + fields[4], sum(fields[:8])
+        if _CPU:
+            span = total - _CPU['total']
+            entry['cores_busy'] = round(1 - (idle - _CPU['idle']) / span, 3) if span > 0 else None
+        _CPU.update(idle=idle, total=total)
+        entry['cores'] = os.cpu_count()
+    except OSError:
+        pass
+    return entry
 
 
 def pct(values, fraction):
@@ -74,14 +144,24 @@ class Rig:
         self.host = None
         self.log = open(self.scratch / 'host.log', 'ab')
         self.sessions = []   # (execution_id, generation)
-        self.result = {'mode': args.mode, 'started_at': time.time(), 'args': vars(args), 'budget_ms': BUDGET_MS}
+        self.result = {'mode': args.mode, 'started_at': time.time(), 'args': vars(args), 'budget_ms': BUDGET_MS,
+                       'machine_at_start': machine()}
+        # This run's own copies: an edit to the rig or the host during a run never reaches it.
+        self.rig_dir = self.scratch / 'rig'
+        self.rig_dir.mkdir()
+        for name in ('agent.py', 'host_main.py'):
+            shutil.copy2(HERE / name, self.rig_dir / name)
+        self.host_scripts, self.result['host_tree'] = host_tree(self.scratch, getattr(args, 'host_ref', None),
+                                                                getattr(args, 'host_scripts', None))
 
     def call(self, method, **params):
         return self.client.call(method, **params)
 
     def start_host(self):
-        argv = [sys.executable, '-X', 'utf8', str(HERE / 'host_main.py'), '--state-root', str(self.root),
+        argv = [sys.executable, '-X', 'utf8', str(self.rig_dir / 'host_main.py'), '--state-root', str(self.root),
                 '--socket-path', str(self.socket), '--reports', str(self.reports),
+                '--host-scripts', str(self.host_scripts),
+                *(['--reader', self.args.reader] if getattr(self.args, 'reader', None) else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every)]
         started = time.monotonic()
@@ -191,6 +271,35 @@ class Rig:
                 self.host.kill()
 
 
+def start_streams(rig, streaming, seconds):
+    """Every stream's Send at once, one thread each, released together by a barrier: the full streaming load starts
+    at one moment instead of one stream at a time behind a saturated loop. Answers each Send's acceptance time and
+    when the first and the last stream were accepted."""
+    barrier = threading.Barrier(max(1, len(streaming)))
+    accepted = []
+    started = time.monotonic()
+
+    def one(entry):
+        barrier.wait()
+        ms = rig.send(entry[0], entry[1], f'rig:stream {seconds}')
+        accepted.append(time.monotonic() - started)
+        return ms
+    with ThreadPoolExecutor(max(1, len(streaming))) as pool:
+        sends = list(pool.map(one, streaming))
+    return sends, {'count': len(accepted), 'first_accepted_s': round(min(accepted), 3) if accepted else None,
+                   'last_accepted_s': round(max(accepted), 3) if accepted else None}
+
+
+def load_note(samples):
+    """The machine's load over a run's samples: load average and the share of all cores busy (mean and max)."""
+    loads = [s['machine']['loadavg'][0] for s in samples if (s.get('machine') or {}).get('loadavg')]
+    busy = [s['machine']['cores_busy'] for s in samples if (s.get('machine') or {}).get('cores_busy') is not None]
+    return {'loadavg1_mean': round(statistics.fmean(loads), 1) if loads else None,
+            'loadavg1_max': max(loads) if loads else None,
+            'cores_busy_mean': round(statistics.fmean(busy), 3) if busy else None,
+            'cores_busy_max': max(busy) if busy else None, 'cores': os.cpu_count()}
+
+
 def w1(rig):
     args = rig.args
     start_s, health = rig.start_host()
@@ -200,14 +309,12 @@ def w1(rig):
     rig.result['launch_s'] = {'streaming': streaming_s, 'idle': idle_s}
     before = rig.call('health')
     window_start = time.time()
-    sends = []
-    for eid, generation in streaming:
-        sends.append(rig.send(eid, generation, f'rig:stream {args.seconds}'))
+    sends, rig.result['streams_started'] = start_streams(rig, streaming, args.seconds)
     samples, pings, stop = [], [], threading.Event()
 
     def sample():
         while not stop.is_set():
-            entry = {'t': time.time(), **(proc(rig.host.pid) or {})}
+            entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
             try:
                 entry['indexed'] = rig.indexed_frames()
             except sqlite3.Error:
@@ -255,7 +362,7 @@ def w1(rig):
                                        / max(1e-9, samples[-1]['t'] - samples[0]['t']), 3) if len(samples) > 1 else None},
         'slow_steps': after.get('slow_steps'), 'verbs': after.get('verbs'),
         'loop_lag_ms_max_60s': (after.get('load') or {}).get('loop_lag_ms_max_60s'),
-        'decision_ms': rig.decision_ms(), 'timeline': samples})
+        'decision_ms': rig.decision_ms(), 'machine': load_note(samples), 'timeline': samples})
     rig.result['window'] = window(before, window_health, window_start)
     steps = after.get('slow_steps') or {}
     longest = rig.result['window']['longest_step_ms']
@@ -292,9 +399,16 @@ def window(before, after, start):
 
 def report(result):
     budgets = result.get('budgets') or {}
+    tree, load, started = result.get('host_tree') or {}, result.get('machine') or {}, result.get('streams_started') or {}
     lines = [f"# Rig {result['mode']} · {time.strftime('%Y-%m-%d %H:%M', time.localtime(result['started_at']))}", '',
+             f"- host measured: {tree.get('ref') or tree.get('scripts')} · commit {tree.get('commit')} · tree "
+             f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')}",
+             f"- machine while measuring: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · "
+             f"all cores busy {load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}",
              f"- streaming {result['args'].get('streaming')} × {result['args'].get('frame_rate')} frames/s for "
-             f"{result.get('streamed_s')} s; idle {result['args'].get('idle')}",
+             f"{result.get('streamed_s')} s; idle {result['args'].get('idle')}; streams started together: "
+             f"{started.get('count')} accepted between {started.get('first_accepted_s')} s and "
+             f"{started.get('last_accepted_s')} s",
              f"- frames written {result.get('frames_written_at_end')} ({result.get('frames_per_s_written')}/s) · "
              f"indexed by the end {result.get('frames_indexed_at_end')} ({result.get('frames_per_s_indexed')}/s) · "
              f"catch-up after streaming stopped {result.get('catch_up_s')} s",
@@ -322,6 +436,9 @@ def main(argv=None):
     parser.add_argument('--frame-rate', type=float, default=15)
     parser.add_argument('--hook-every', type=float, default=5)
     parser.add_argument('--permission-every', type=float, default=10)
+    parser.add_argument('--host-ref', default=None, help='the git ref whose host is measured (default HEAD)')
+    parser.add_argument('--host-scripts', default=None, help="a checkout's scripts folder, as it is on disk")
+    parser.add_argument('--reader', choices=('on', 'off'), default=None)
     args = parser.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
