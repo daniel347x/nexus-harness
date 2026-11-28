@@ -667,10 +667,11 @@ class Syncer:
         self.checkpoint_ms, self.tail_ms, self.log_round_ms = _Hist(), _Hist(), _Hist()
         self.inline_sites, self.core_sites = {}, {}
         self.barrier_ms, self.raw_lag_ms, self.channel_ms = _Hist(), _Hist(), _Hist()
-        # Clarification 123(1): each waiter's time by part (_Split), against a ring of the cycles' start and end; the
-        # Syncer thread's syscalls by wall time (a cheap one's is mostly the wait for the interpreter lock back); a
-        # log round's time by phase (opening the host files, their syncs, the channel files', the log's).
-        self.split, self.ring = _Split(), [None] * RING
+        # Clarification 123(1): each waiter's time by part (_Split), apart for a writer's barrier (B1's), a Send's (B2's)
+        # and any other, against a ring of the cycles' start and end; the Syncer thread's syscalls by wall time (a cheap
+        # one's is mostly the wait for the interpreter lock back); a log round's time by phase (opening the host files,
+        # their syncs, the channel files', the log's).
+        self.split, self.ring = {kind: _Split() for kind in ('writer', 'send', 'other')}, [None] * RING
         self.cheap_call_ms, self.fsync_call_ms = _Hist(CALL_BUCKETS_MS), _Hist(CALL_BUCKETS_MS)
         self.calls = [0, 0.0, 0.0, 0, 0.0]  # this cycle's: cheap calls, their ms, the longest; fsyncs, their ms
         self.round_parts = [0, 0.0, 0.0, 0.0, 0.0]  # log rounds; ms opening, host-file syncs, channel syncs, log sync
@@ -1005,8 +1006,9 @@ class Syncer:
             self._inline('barrier outside a run', needs)
             return None
         future = self.loop.create_future()
-        # The sixth field is the split's (clarification 123(1)): the cycles completed, and whether one is running.
-        self.waiters.append((target, future, time.monotonic(), needs, write, (self.cycles, self.in_cycle)))
+        # The sixth field is the split's (clarification 123(1)): the cycles completed, whether one is running, the kind.
+        kind = 'writer' if write is not None else 'send' if session is not None else 'other'
+        self.waiters.append((target, future, time.monotonic(), needs, write, (self.cycles, self.in_cycle, kind)))
         self._kick()
         return await future
 
@@ -1034,7 +1036,8 @@ class Syncer:
                         outcome = error
                 future.set_result(outcome)
                 self.barrier_ms.add((now - started) * 1000)
-                self.split.add(started, waiter[5] if len(waiter) > 5 else None, info, now, self.ring)
+                context = waiter[5] if len(waiter) > 5 else None
+                self.split[context[2] if context else 'other'].add(started, context, info, now, self.ring)
             else:
                 keep.append(waiter)
         self.waiters = keep
@@ -1274,7 +1277,7 @@ class Syncer:
                 'log_round_ms': self.log_round_ms.view(),
                 # Clarification 123(1): each barrier waiter's time by part; the Syncer thread's syscalls by wall time;
                 # the log rounds' summed milliseconds by phase.
-                'barrier_split': self.split.view(),
+                'barrier_split': {kind: split.view() for kind, split in self.split.items()},
                 'syscalls_ms': {'cheap': self.cheap_call_ms.view(), 'fsync': self.fsync_call_ms.view()},
                 'log_round_parts_ms': dict(zip(('rounds', 'opening', 'host_files', 'channels', 'log'),
                                                [self.round_parts[0], *(round(ms, 1) for ms in self.round_parts[1:])])),
