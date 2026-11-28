@@ -3,7 +3,7 @@
 launch's barrier and the fall back. Every budget here is the fixture's own."""
 import asyncio
 from bisect import bisect_right
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import errno
 import json
 import os
@@ -665,6 +665,44 @@ def test_the_subagent_cursor_from_none_writes_at_once_and_between_cursors_is_hel
     assert records('s', {**base, 'last_subagent_cursor': 'i:3'}) is True  # nothing to compare against: written
 
 
+def test_a_record_flush_step_writes_at_most_its_limit_and_the_oldest_first():
+    """Clarification 104 (B6): one flush step writes at most FLUSH_LIMIT held records, the oldest first; a step that
+    stops there leaves due_left, so the next step comes at once; a record not yet due waits; a clean stop writes all."""
+    batches = []
+
+    class Store:
+        session_cache, depth = {}, 0
+
+        @contextmanager
+        def batch(self, defer_sync=False):
+            assert defer_sync  # the Syncer's next cycle syncs it
+            batches.append([])
+            yield
+
+        def put(self, table, sid, record):
+            assert table == 'sessions'
+            batches[-1].append(sid)
+
+    class Session:
+        def __init__(self, sid):
+            self.record = {'native_uuid': sid}
+    records, limit = syncer._Records(Store()), syncer.FLUSH_LIMIT
+    sessions = {f's{n:03d}': Session(f's{n:03d}') for n in range(2 * limit + 5)}
+    due = time.monotonic() - syncer.FLUSH_SECONDS
+    for n, (sid, session) in enumerate(sessions.items()):
+        records.held[sid] = (due + n * 1e-6, session.record)  # held in order of first hold, as hold() keeps them
+    sessions['young'] = Session('young')
+    records.hold('young', sessions['young'].record)           # held just now: not due
+    names = sorted(sid for sid in sessions if sid != 'young')
+    assert records.flush(sessions) == limit and records.due_left and batches[-1] == names[:limit]
+    assert records.flush(sessions) == limit and records.due_left and batches[-1] == names[limit:2 * limit]
+    assert records.flush(sessions) == 5 and not records.due_left and batches[-1] == names[2 * limit:]
+    assert list(records.held) == ['young'] and records.flush(sessions) == 0 and not records.due_left
+    assert records.flush(sessions, everything=True) == 1 and batches[-1] == ['young'] and not records.held
+    view = records.view()
+    assert (view['flushed'], view['flushes'], view['capped'], view['flush_limit']) == (2 * limit + 6, 4, 2, limit)
+
+
 def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_path, mode, monkeypatch):
     mode('group')
     # The fixture's scale: its stream forces a real write at every fifth frame (a hook), so a held record is flushed
@@ -675,6 +713,7 @@ def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_
 
     def checked(self, sessions, everything=False):
         count = flush(self, sessions, everything)
+        assert everything or count <= syncer.FLUSH_LIMIT  # one step writes at most its limit (clarification 104)
         if count and not self.store.depth:
             for sid, session in sessions.items():
                 if sid not in self.held:  # at every flush the stored record equals memory

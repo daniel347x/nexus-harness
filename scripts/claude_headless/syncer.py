@@ -22,8 +22,9 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   copies the few frames left itself (one PASSIVE checkpoint that never waits on a lock: two syncs), so its next write
   transaction restarts the log (SQLite syncs the log's header then). Each is counted by site.
 - **R2.13's second slice:** ``Store.batch`` writes a session record only when it changed beyond the volatile keys
-  since its last write (:class:`_Records`); a held record is written within 250 ms, by its next real change, or at a
-  clean stop, and :func:`rederive` restores those keys from committed events after a crash or a rolled-back read.
+  since its last write (:class:`_Records`); a held record is written within 250 ms (at most ``FLUSH_LIMIT`` a flush
+  step, clarification 104), by its next real change, or at a clean stop, and :func:`rederive` restores those keys from
+  committed events after a crash or a rolled-back read.
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
 a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one, the next event's seq jumps
@@ -69,6 +70,7 @@ SEQ_FLOOR_GAP = 1_000_000
 TICK_SECONDS = .25              # the loop's own pass: the stall watch and retiring readers no session holds
 FLUSH_SECONDS = .25             # R2.13: a held record is written at most this long after its first held change
 FLUSH_STEP = .05                # the loop's flush pass
+FLUSH_LIMIT = 16                # records one flush step writes (clarification 104, B6); the rest go in the next step
 RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
 URGENT_FIRST = True             # helpers take first a file whose unsynced bytes hold a control request (a peek;
 PEEK_BYTES = 256 * 1024         # clarification 100): read past the mark only to order the queue, never parsed or acted on
@@ -307,7 +309,7 @@ def _volatile_only(record, last):
 #   id=opc@syncer._Records,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, a flush at most 250 ms later, or at a clean stop; record_hook and the cache follow the write.,
+#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, a flush at most 250 ms later (at most FLUSH_LIMIT records a flush step, oldest first: clarification 104), or at a clean stop; record_hook and the cache follow the write.,
 # ]
 class _Records:
     """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
@@ -320,9 +322,11 @@ class _Records:
 
     def __init__(self, store):
         self.store = store
-        self.held = {}          # sid -> (monotonic first held, the record object held)
+        self.held = {}          # sid -> (monotonic first held, the record object held): in order of first hold
         self.forcing = None     # the sids a flush writes as they are
         self.written = self.skipped = self.flushed = self.flushes = self.dropped = self.errors = 0
+        self.capped = 0         # flush steps that stopped at FLUSH_LIMIT with due records left for the next step
+        self.due_left = False   # the last flush step left due records: the next comes at once
         self.flush_ms = _Hist()
         self.oldest_ms = 0.0    # the longest a record stayed held before its write
 
@@ -346,20 +350,29 @@ class _Records:
         self.held[sid] = (entry[0] if entry is not None else time.monotonic(), record)
 
     def flush(self, sessions, everything=False):
-        """Write the records held for a flush period (``everything``: all of them), one deferred batch, on the loop's
-        thread. A record whose session is gone or replaced is dropped: its own writes stand."""
+        """Write the records held for a flush period, oldest first and at most ``FLUSH_LIMIT`` of them, so one flush
+        step stays short (clarification 104, for B6); ``due_left`` then says the next step comes at once.
+        ``everything`` (a clean stop, a fall back) writes all of them. One deferred batch, on the loop's thread. A
+        record whose session is gone or replaced is dropped: its own writes stand."""
+        self.due_left = False
         if not self.held or self.store.depth:
             return 0
         now = time.monotonic()
         due = []
         for sid, (since, record) in list(self.held.items()):
-            if everything or now - since >= FLUSH_SECONDS - FLUSH_STEP:
-                del self.held[sid]
-                session = sessions.get(sid)
-                if session is not None and session.record is record:
-                    due.append((sid, record, since))
-                else:
-                    self.dropped += 1
+            if not everything:
+                if now - since < FLUSH_SECONDS - FLUSH_STEP:
+                    continue
+                if len(due) >= FLUSH_LIMIT:
+                    self.due_left = True
+                    self.capped += 1
+                    break
+            del self.held[sid]
+            session = sessions.get(sid)
+            if session is not None and session.record is record:
+                due.append((sid, record, since))
+            else:
+                self.dropped += 1
         if not due:
             return 0
         started = time.monotonic()
@@ -386,8 +399,9 @@ class _Records:
 
     def view(self):
         return {'written': self.written, 'held_writes': self.skipped, 'held_now': len(self.held),
-                'flushed': self.flushed, 'flushes': self.flushes, 'dropped': self.dropped, 'errors': self.errors,
-                'flush_ms': self.flush_ms.view(), 'longest_held_ms': round(self.oldest_ms, 3)}
+                'flushed': self.flushed, 'flushes': self.flushes, 'flush_limit': FLUSH_LIMIT, 'capped': self.capped,
+                'dropped': self.dropped, 'errors': self.errors, 'flush_ms': self.flush_ms.view(),
+                'longest_held_ms': round(self.oldest_ms, 3)}
 
 
 class _Hist:
@@ -897,11 +911,15 @@ class Syncer:
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
 
     def _flush_tick(self):
-        """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms)."""
+        """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms), at
+        most ``FLUSH_LIMIT`` a step (clarification 104); while due records remain, the next step comes at once."""
         if self.state != 'running':
             return
         self.records.flush(self.host.sessions)
-        self.flush_handle = self.loop.call_later(FLUSH_STEP, self._flush_tick)
+        if self.records.due_left:
+            self.flush_handle = self.loop.call_soon(self._flush_tick)  # its own step: other work runs in between
+        else:
+            self.flush_handle = self.loop.call_later(FLUSH_STEP, self._flush_tick)
 
     def _retire(self, entry):
         """Its duplicate closed and its watch removed, on the loop's thread, once nothing uses it (lock held)."""
