@@ -2,20 +2,32 @@
 agent. It is forked from the core's own code, holds no session, lock or write, and can die, freeze or drown without
 the core noticing more than a refused hand-off.
 
-Three processes share the host's command line, each with its own ``comm``:
+The processes share the host's command line, each with its own ``comm``:
 
 - **the core** (``claude_host.py serve``), the only writer. Its front door (``frontdoor.py``) hands a Reader verb's
   connection here with one non-blocking ``send_fds`` and never waits on it (:class:`ReaderLink`);
 - **the fork parent** (``claude-forker``), forked by :func:`fork_parent` in ``claude_host.py serve`` before
   ``Host(...)``, while the process is single-threaded and holds no store, session lock or FIFO. It keeps the modules
   imported by then, which are the core's code as it started (scripts on disk move ahead of a running host), and forks
-  one Reader on request (:func:`_fork_parent_loop`);
-- **the Reader** (``claude-reader``): 16 query workers and 1 bulk worker, each with its own read-only connection and a
-  200 ms cut per statement; one loop for hand-offs, non-blocking senders, held callers and its status messages to the
-  core (:class:`_Reader`). It answers every verb by the core's own functions (``Host.dispatch`` and the row pages,
-  ``Store``'s reads, the Catalog's questions) on a read-only stand-in, never by a copy of them.
+  every Reader process on the core's request (:func:`_fork_parent_loop`);
+- **the Reader**, several processes, because no two query workers may share an interpreter (contract §6 as amended by
+  DECISION [ap:SH1LT7]: 16 query threads in one process convoyed on the interpreter lock row by row):
 
-Both children exit on end-of-file from the core, never on a signal: a warm restart ends in ``os._exit`` and never runs
+  - **the front** (``claude-reader``, ``health.reader.pid``): one thread, one loop, no reads of its own. It takes the
+    hand-offs and keeps every caller's connection: the queue of 256 and its ``busy``, the non-blocking senders, the
+    held callers and the one ``data_version`` watcher, its status messages to the core (:class:`_Reader`);
+  - **N query processes** (``claude-rq-0`` …; ``QUERY_PROCESSES``, 4, a scratch host's from
+    ``CLAUDE_HOST_READER_QUERIES``) and **the bulk process** (``claude-rbulk``, ``inventory by all``): each exactly one
+    worker, single-threaded, with its own read-only, autocommit, ``query_only`` connection and the 200 ms
+    ``StatementBudget`` cut (:func:`_worker_main`). The front gives each one request at a time over its own socket
+    pair, which the core hands both ends of (:meth:`ReaderLink.broker`), and sends the bytes it answers.
+
+  Every one answers by the core's own functions (``Host.dispatch`` and the row pages, ``Store``'s reads, the
+  Catalog's questions) on a read-only stand-in, never by a copy of them. Each is the core's child link
+  (:class:`ChildLink`), restarted with its own backoff; a query process that stops, freezes or crashes costs only the
+  request it holds (``ReaderUnavailable`` to that caller), never the others or the core.
+
+Every child exits on end-of-file from the core, never on a signal: a warm restart ends in ``os._exit`` and never runs
 ``serve``'s stops. A host built in-process with no fork parent (most of the test suite) attaches nothing: no front
 door, no Reader, no ``health`` key; it behaves exactly as before. A fork parent that could not be forked leaves the
 host running without a Reader, and ``health.reader`` says ``failed`` with the error, never an absent key.
@@ -32,10 +44,11 @@ import json
 import os
 from pathlib import Path
 import pkgutil
-import queue
+import selectors
 import signal
 import socket
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -59,7 +72,12 @@ READER_VERBS = QUESTIONS | frozenset((
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 
 QUEUE_MAX = 256            # connections waiting for a worker; beyond it the Reader answers ReaderUnavailable: busy
-QUERY_WORKERS, BULK_WORKERS = 16, 1
+# §6 as amended (DECISION [ap:SH1LT7]): no two query workers share an interpreter. N query processes of one worker
+# each, N sized by line F's sweep at the B10 mix (health.reader.query_processes); the bulk worker alone in its own.
+QUERY_PROCESSES = 4
+QUERY_WORKERS, BULK_WORKERS = 1, 1   # per query process, and the one bulk process: never two in one interpreter
+QUERIES_ENV = 'CLAUDE_HOST_READER_QUERIES'   # a scratch host's (the rig's) N, read once when the fork parent forks
+QUERIES_MAX = 64
 HELD_MAX = 1024            # callers held at once (subscribe beyond it: busy; wait beyond it: answered at once)
 # §6's cut, on every worker: 200 ms of one statement's own SQLite work: measured here at about 34,000 VM steps per ms on the unindexed sort the
 # questions refuse to run (row_diagnostics over 300,000 rows), so the cut is 7 million steps; an indexed page of 500
@@ -75,6 +93,8 @@ START_BOUND = 5.0          # serve's start waits at most this long for a Reader 
 BACKOFF_FIRST, BACKOFF_MAX, BACKOFF_RESET = 1.0, 30.0, 60.0
 EXIT_GRACE = 1.0           # on the core's end-of-file: in-flight answers get this long, held callers are dropped
 STATUS_EVERY = 0.25
+WORKER_STATUS_EVERY = 1.0  # a query process's own numbers (answered, CPU, memory) to the core
+WAKE_STALE = 1.0           # a wake its query process has not answered by then is given to another one
 READ_BUSY_TIMEOUT = 0.05   # SQLite busy wait inside a statement: never longer than its cut
 
 ONE_REQUEST = {'ok': False, 'error': 'ValueError', 'message': 'one request per connection'}
@@ -130,6 +150,50 @@ def reply_bytes(response):
         return frame(OVERSIZE)
 
 
+def _pack(header, payload=b''):
+    """One message between the front and a query process: a JSON header and raw payload bytes (a request's text, or
+    a reply's frame), inline in one datagram, or in a memfd beside it when larger than a datagram carries."""
+    head = json.dumps(header, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+    if 5 + len(head) + len(payload) <= INLINE_MAX:
+        return b'I' + struct.pack('!I', len(head)) + head + payload, []
+    memfd = os.memfd_create('claude-reader-message', os.MFD_CLOEXEC)
+    try:
+        for part in (struct.pack('!I', len(head)), head, payload):
+            view = memoryview(part)
+            while view:
+                view = view[os.write(memfd, view):]
+        os.lseek(memfd, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(memfd)
+        raise
+    return b'F', [memfd]
+
+
+def _unpack(data, fds):
+    """``(header, payload)`` of one :func:`_pack` message; every descriptor that came with it is closed."""
+    try:
+        if data[:1] == b'F' and fds:
+            with os.fdopen(fds.pop(0), 'rb') as body:
+                data = b'F' + body.read()
+    finally:
+        for fd in fds:
+            os.close(fd)
+    view = memoryview(data)[1:]
+    length = struct.unpack('!I', view[:4])[0]
+    return json.loads(bytes(view[4:4 + length])), view[4 + length:]
+
+
+def _usage():
+    """This process's own CPU seconds (every thread) and resident memory, for its status to the core."""
+    try:
+        with open('/proc/self/statm') as statm:
+            resident = int(statm.read().split()[1])
+        rss = round(resident * os.sysconf('SC_PAGE_SIZE') / 1048576, 1)
+    except (OSError, ValueError, IndexError):
+        rss = None
+    return {'cpu_s': round(time.process_time(), 3), 'rss_mb': rss}
+
+
 def _report(what):
     try:
         print(f'{time.strftime("%Y-%m-%dT%H:%M:%S%z")} Claude host Reader: {what} (pid {os.getpid()})\n'
@@ -162,10 +226,11 @@ def _keep_only(keep):
 # ------------------------------------------------------------------------------------------------- the fork parent
 
 class _ForkParent:
-    """The core's handle on its fork parent: pid, the core's end of the control socket, the start override, and the
-    children it keeps (the Reader, and item 69's second kind): each reply reaches the asking link by its token."""
-    def __init__(self, pid, control, mode):
-        self.pid, self.control, self.mode = pid, control, mode
+    """The core's handle on its fork parent: pid, the core's end of the control socket, the start override, the
+    Reader's number of query processes, and the children it keeps (the Reader's processes, and item 69's second
+    kind): each reply reaches the asking link by its token."""
+    def __init__(self, pid, control, mode, queries=QUERY_PROCESSES):
+        self.pid, self.control, self.mode, self.queries = pid, control, mode, queries
         self.claimed, self.alive = False, True
         self.loop, self.token, self.waiting, self.children = None, 0, {}, set()
 
@@ -230,8 +295,9 @@ class _FailedFork:
     ``health.reader`` says ``failed`` with this error rather than reading like an older host (ruling 73.3)."""
     alive = False
 
-    def __init__(self, error, mode):
+    def __init__(self, error, mode, queries=QUERY_PROCESSES):
         self.error, self.mode, self.claimed = f'{type(error).__name__}: {error}', mode, False
+        self.queries = queries
 
 
 _REGISTERED = None
@@ -256,26 +322,28 @@ def _preload():
 #   id=opc@reader.fork_parent,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Fork the Reader's single-threaded fork parent before Host(...): every host module imported first, stdio flushed, the inherited host-lock descriptor and every other one closed in the child (never unlocked). The parent registers it for reader.attach; a fork that fails (OSError) is registered as failed, so health.reader says failed with the error; an in-process Host without either attaches no Reader.,
+#   comment=Fork the Reader's single-threaded fork parent before Host(...): every host module imported first, stdio flushed, the inherited host-lock descriptor and every other one closed in the child (never unlocked). It forks every Reader process later (the front, N query processes, the bulk one; N from queries= or CLAUDE_HOST_READER_QUERIES, default QUERY_PROCESSES). The parent registers it for reader.attach; a fork that fails (OSError) is registered as failed, so health.reader says failed with the error; an in-process Host without either attaches no Reader.,
 # ]
-def fork_parent(*, host_lock_fd=None, mode=None):
+def fork_parent(*, host_lock_fd=None, mode=None, queries=None):
     """Fork the fork parent now, before ``Host(...)`` opens the store, adopts locks or starts any thread.
 
     ``host_lock_fd`` is the inherited host lock the child closes first; ``mode`` (``'on'``/``'off'``) is a scratch
-    host's start override of the stored Reader switch. Answers the fork parent's pid. An OSError (no socket pair, no
-    fork) is raised after it is registered as a failure: the host then starts without a Reader and says so."""
+    host's start override of the stored Reader switch; ``queries`` is the Reader's number of query processes (else
+    ``CLAUDE_HOST_READER_QUERIES``, else ``QUERY_PROCESSES``). Answers the fork parent's pid. An OSError (no socket
+    pair, no fork) is raised after it is registered as a failure: the host then starts without a Reader and says so."""
     global _REGISTERED
     if _REGISTERED is not None:
         raise RuntimeError('this process already started its fork parent')
     if mode not in (None, 'on', 'off'):
         raise ValueError("the Reader's start override is 'on' or 'off'")
+    queries = _query_processes(queries)
     if threading.active_count() != 1:
         raise RuntimeError('the fork parent is forked only while the process is single-threaded')
     _preload()
     try:
         core_end, parent_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     except OSError as error:
-        _REGISTERED = _FailedFork(error, mode)
+        _REGISTERED = _FailedFork(error, mode, queries)
         raise
     sys.stdout.flush()
     sys.stderr.flush()  # never written twice
@@ -284,7 +352,7 @@ def fork_parent(*, host_lock_fd=None, mode=None):
     except OSError as error:
         core_end.close()
         parent_end.close()
-        _REGISTERED = _FailedFork(error, mode)
+        _REGISTERED = _FailedFork(error, mode, queries)
         raise
     if pid == 0:
         try:
@@ -302,8 +370,29 @@ def fork_parent(*, host_lock_fd=None, mode=None):
             os._exit(0)
     parent_end.close()
     core_end.setblocking(False)
-    _REGISTERED = _ForkParent(pid, core_end, mode)
+    _REGISTERED = _ForkParent(pid, core_end, mode, queries)
     return pid
+
+
+def _query_processes(queries):
+    """The Reader's N: ``queries`` as given (1 to 64, else ValueError), else a scratch host's
+    ``CLAUDE_HOST_READER_QUERIES`` (unreadable: the default, reported, and the host still starts), else
+    ``QUERY_PROCESSES``."""
+    if queries is not None:
+        if type(queries) is not int or not 1 <= queries <= QUERIES_MAX:
+            raise ValueError(f'the Reader takes 1 to {QUERIES_MAX} query processes')
+        return queries
+    given = os.environ.get(QUERIES_ENV)
+    if given:
+        try:
+            value = int(given)
+            if 1 <= value <= QUERIES_MAX:
+                return value
+        except ValueError:
+            pass
+        print(f'Claude host Reader: {QUERIES_ENV}={given!r} is not 1 to {QUERIES_MAX}; '
+              f'{QUERY_PROCESSES} query processes', file=sys.stderr, flush=True)
+    return QUERY_PROCESSES
 
 
 def _fork_parent_loop(control):
@@ -416,14 +505,15 @@ def _handoff_message(packet, context=None):
 #   id=opc@reader.ChildLink,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=A child of the fork parent the core keeps alive (the Reader, and item 69's second kind: R1's projector.main): forked on request running an entry already in memory, its own comm, one socket pair, ended by the core's end-of-file, restarted with 1 s to 30 s backoff, its messages read without waiting. start() waits a bounded time for its ready; send() never blocks.,
+#   comment=A child of the fork parent the core keeps alive (each Reader process: the front, every query process, the bulk one; and item 69's second kind: R1's projector.main): forked on request running an entry already in memory, its own comm, one socket pair, ended by the core's end-of-file, restarted with its own 1 s to 30 s backoff, its messages read without waiting. start() waits a bounded time for its ready; send() never blocks.,
 # ]
 class ChildLink:
     """One child of the fork parent, kept alive by the core: forked on request running ``entry`` (``'reader'``, or a
     ``'module:function'`` the fork parent already holds, called as ``function(sock, config)``), with the Reader's
     descriptor hygiene and its own ``comm``, one SEQPACKET socket pair to the core, ended by the core's end-of-file and
-    restarted with backoff from 1 s doubling to 30 s. The child says ``{"op": "ready"}`` when it serves; every message
-    either way is one JSON datagram (``send`` may add descriptors). Registered in ``host.serve_parts``."""
+    restarted with backoff from 1 s doubling to 30 s, each child on its own. The child says ``{"op": "ready"}`` when
+    it serves; every message either way is one JSON datagram (``send`` may add descriptors). Registered in
+    ``host.serve_parts`` (the Reader's own processes through its link)."""
 
     def __init__(self, host, fork, name, entry, comm, *, config=None, on_message=None, wanted=None):
         self.host, self.fork, self.name, self.entry, self.comm = host, fork, name, entry, comm
@@ -436,10 +526,12 @@ class ChildLink:
         self.counts = collections.Counter()
         fork.children.add(self)
 
+    def prepare(self, loop):
+        self.loop, self.ready = loop, asyncio.Event()
+        self.fork.listen(loop)
+
     async def start(self):
-        self.loop = asyncio.get_running_loop()
-        self.ready = asyncio.Event()
-        self.fork.listen(self.loop)
+        self.prepare(asyncio.get_running_loop())
         if self.wanted():
             self._spawn()
             try:
@@ -569,10 +661,11 @@ class ChildLink:
 #   id=opc@reader.ReaderLink,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=The core's side of the Reader, a ChildLink: started by serve before the public socket binds while the switch is on, its numbers read from status messages without waiting; hand_off is one non-blocking send_fds, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
+#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process and the bulk one (each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker hands each worker and the current front the two ends of one socket pair, never waiting; numbers read from status messages without waiting; hand_off is one non-blocking send_fds, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
 # ]
 class ReaderLink(ChildLink):
-    """The core's side of the Reader: its switch, its numbers and the one non-blocking hand-off."""
+    """The core's side of the Reader: its switch, its numbers and the one non-blocking hand-off to its front, and the
+    life of every Reader process (``self.workers``: the N query processes, then the bulk one)."""
 
     def __init__(self, host, fork):
         super().__init__(host, fork, 'reader', 'reader', 'claude-reader', config=self._config,
@@ -581,6 +674,10 @@ class ReaderLink(ChildLink):
         self.handed = self.taken = 0  # this Reader's hand-offs, and how many of them it has taken off its socket
         self.status = {}
         self.watch_files = []
+        self.epoch = 0                # fronts started by this core: a worker's channel belongs to one of them
+        self.ended_cpu = 0.0          # CPU seconds of fronts that ended (each process's own, as it last said)
+        queries = getattr(fork, 'queries', QUERY_PROCESSES)
+        self.workers = [_WorkerLink(self, 'query', slot) for slot in range(queries)] + [_WorkerLink(self, 'bulk', 0)]
 
     def _config(self):
         return {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
@@ -592,40 +689,83 @@ class ReaderLink(ChildLink):
         if str(path) not in self.watch_files:
             self.watch_files.append(str(path))
 
+    def links(self):
+        return (self, *self.workers)
+
     async def start(self):
-        """Read the switch and, when on, return only once a Reader takes hand-offs (or the bound passed: the host still
-        starts and ``health.reader.state`` says so). Runs before the public socket binds."""
+        """Read the switch and, when on, start the front and every worker and return only once all of them serve,
+        each worker attached to the front (or the bound passed: the host still starts and ``health.reader`` says so).
+        Runs before the public socket binds."""
         self.mode = self.fork.mode or _stored_mode(self.host)
-        await super().start()
+        loop = asyncio.get_running_loop()
+        for link in self.links():
+            link.prepare(loop)
+        if self.wanted():
+            for link in self.links():
+                link._spawn()
+            try:
+                await asyncio.wait_for(asyncio.gather(*(link.ready.wait() for link in self.links())), START_BOUND)
+            except asyncio.TimeoutError:
+                pass  # the host still starts; describe() says what is not serving
 
     async def stop(self):
         self.mode = 'off'
+        for worker in self.workers:
+            worker._cancel_restart()
+            worker._close('off')
         await super().stop()
 
     def spawned(self):
+        self.ended_cpu += float(self.status.get('cpu_s') or 0)
         self.handed = self.taken = 0
         self.status = {}
+        self.epoch += 1  # a new front: every worker is handed a fresh channel to it once it serves
 
     def heard(self, message):
         self.status = message
         self.taken = max(self.taken, int(message.get('taken') or 0))
         super().heard(message)
+        if self.state == 'serving':
+            for worker in self.workers:  # a worker whose last broker could not be sent is tried again here
+                self.broker(worker)
+
+    def broker(self, worker):
+        """Hand ``worker`` and this core's current front the two ends of one fresh socket pair, the worker's own
+        channel to the front (two non-blocking sends; nothing waits, and nothing of either side is read). Once per
+        pair of incarnations; a send that cannot go now is tried again at the front's next status message."""
+        if (self.state != 'serving' or self.sock is None or worker.state != 'serving' or worker.sock is None
+                or worker.epoch == self.epoch):
+            return
+        try:
+            front_end, worker_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except OSError:
+            return
+        try:
+            told = {'op': 'worker', 'role': worker.role, 'slot': worker.slot, 'pid': worker.pid}
+            if (worker.send(json.dumps({'op': 'front', 'epoch': self.epoch}).encode(), [worker_end.fileno()])
+                    and self.send(b'W' + json.dumps(told).encode(), [front_end.fileno()])):
+                worker.epoch = self.epoch
+        finally:
+            front_end.close()  # only the two processes keep their ends: either one's exit is the other's EOF
+            worker_end.close()
 
     # the switch ----------------------------------------------------------------------------------------------------
     def switch(self, to):
-        """``reader_switch``: ``status``, or ``on``/``off`` stored through the Catalog and applied at once."""
+        """``reader_switch``: ``status``, or ``on``/``off`` stored through the Catalog and applied at once, to the
+        front and every worker."""
         if to == 'status':
             return self.describe()
         if to not in ('on', 'off'):
             raise ValueError("reader_switch takes to: on | off | status")
         stored = _store_mode(self.host, to)
         self.mode = to
-        if to == 'off':
-            self._cancel_restart()
-            self._close('off')
-        elif self.sock is None and self.restart_handle is None:
-            self.backoff = BACKOFF_FIRST
-            self._spawn()
+        for link in self.links():
+            if to == 'off':
+                link._cancel_restart()
+                link._close('off')
+            elif link.sock is None and link.restart_handle is None:
+                link.backoff = BACKOFF_FIRST
+                link._spawn()
         return {**self.describe(), 'stored': stored}
 
     def handing_off(self):
@@ -663,9 +803,20 @@ class ReaderLink(ChildLink):
 
     # health_parts --------------------------------------------------------------------------------------------------
     def describe(self):
+        """``health.reader``: the front's numbers (``pid`` is the front's, the process that holds the callers), the
+        core's hand-off counts, and ``processes``, one row per Reader process (the front, each query process, the bulk
+        one: role, slot, state, pid, restarts, whether attached to the front, answered, CPU seconds and memory as the
+        process last said); ``cpu_s`` (every Reader process since this core started) and ``rss_mb`` (now) sum them."""
         status = self.status if self.state == 'serving' else {}
+        front = {'role': 'front', 'slot': 0, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
+                 'attached': None, 'busy': None, 'answered': status.get('answered', 0), 'cpu_s': self.status.get('cpu_s'),
+                 'rss_mb': status.get('rss_mb')}
+        processes = [front, *(worker.describe() for worker in self.workers)]
+        cpu = self.ended_cpu + sum(worker.ended_cpu for worker in self.workers) + sum(
+            row['cpu_s'] or 0 for row in processes)
         return {'mode': self.mode, 'state': self.state, 'pid': self.pid, 'fork_parent_pid': self.fork.pid,
                 'fork_parent': 'alive' if self.fork.alive else 'gone', 'restarts': self.restarts,
+                'query_processes': sum(worker.role == 'query' for worker in self.workers),
                 'queued': status.get('queued', 0), 'held': status.get('held', 0),
                 'running': status.get('running', 0), 'sending': status.get('sending', 0),
                 'in_flight': self.handed - self.taken if self.state == 'serving' else 0,
@@ -674,17 +825,61 @@ class ReaderLink(ChildLink):
                             'not_answering': self.counts['refused_not_answering'],
                             'one_request': self.counts['refused_one_request']},
                 'answered': status.get('answered', 0), 'busy': status.get('busy', 0), 'cut': status.get('cut', 0),
+                'lost': status.get('lost', 0), 'stuck': status.get('stuck', 0),
                 'dropped': {'slow': status.get('dropped_slow', 0), 'gone': status.get('dropped_gone', 0),
                             'idle': status.get('dropped_idle', 0)},
                 'later_refused': status.get('later_refused', 0), 'held_peak': status.get('held_peak', 0),
-                'spawn_failed': self.counts['spawn_failed'],
-                'children': {link.name: link.describe() for link in self.fork.children if link is not self}}
+                'spawn_failed': self.counts['spawn_failed'] + sum(w.counts['spawn_failed'] for w in self.workers),
+                'processes': processes, 'cpu_s': round(cpu, 3),
+                'rss_mb': round(sum(row['rss_mb'] or 0 for row in processes), 1),
+                'children': {link.name: link.describe() for link in self.fork.children
+                             if link is not self and not isinstance(link, _WorkerLink)}}
 
     def health(self):
         answer = {'reader_handoff': 1, 'reader': self.describe()}
         if self.mode == 'on' and catalog_waits() is not None:
             answer['since_wait'] = 1
         return answer
+
+
+class _WorkerLink(ChildLink):
+    """The core's link to one Reader worker process (a query process, or the bulk one): its life and backoff are its
+    own, it is on exactly while the Reader is, and once it serves the core brokers its channel to the current front.
+    Its numbers come from its own status messages (``answered``, ``cpu_s``, ``rss_mb``), read without waiting."""
+
+    def __init__(self, front, role, slot):
+        name, comm = (f'reader-query-{slot}', f'claude-rq-{slot}') if role == 'query' else ('reader-bulk',
+                                                                                             'claude-rbulk')
+        super().__init__(front.host, front.fork, name, f'{__name__}:_worker_main', comm, config=self._config,
+                         wanted=lambda: front.mode == 'on')
+        self.front, self.role, self.slot = front, role, slot
+        self.epoch = None      # the front whose channel it holds (ReaderLink.epoch at the broker)
+        self.numbers = {}
+        self.ended_cpu = 0.0
+
+    def _config(self):
+        return {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
+                'core_pid': os.getpid(), 'role': self.role, 'slot': self.slot}
+
+    def spawned(self):
+        self.ended_cpu += float(self.numbers.get('cpu_s') or 0)
+        self.numbers, self.epoch = {}, None
+
+    def heard(self, message):
+        if message.get('op') in ('ready', 'status'):
+            self.numbers = {**self.numbers, **message}
+        super().heard(message)
+        if self.state == 'serving':
+            self.front.broker(self)
+
+    def describe(self):
+        numbers = self.numbers if self.state == 'serving' else {}
+        attached = self.state == 'serving' and self.front.state == 'serving' and self.epoch == self.front.epoch
+        return {'role': self.role, 'slot': self.slot, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
+                'attached': attached,  # busy: the front has given it a request it has not answered yet
+                'busy': attached and f'{self.role}-{self.slot}' in (self.front.status.get('busy') or ()),
+                'answered': numbers.get('answered', 0), 'cpu_s': self.numbers.get('cpu_s'),  # its last word, kept
+                'rss_mb': numbers.get('rss_mb')}                                            # until the next one starts
 
 
 # @beacon[
@@ -753,7 +948,8 @@ class _FailedLink:
 
     def describe(self):
         return {'mode': self.mode, 'state': 'failed', 'error': self.fork.error, 'pid': None, 'fork_parent_pid': None,
-                'fork_parent': 'failed', 'restarts': 0, 'queued': 0, 'held': 0, 'handed_off': 0}
+                'fork_parent': 'failed', 'restarts': 0, 'query_processes': self.fork.queries, 'processes': [],
+                'queued': 0, 'held': 0, 'handed_off': 0}
 
     def switch(self, to):
         if to == 'status':
@@ -779,6 +975,7 @@ class _NoDiskImport:
 
 
 def _reader_main(fd, config):
+    """The Reader's front, in a fresh fork of the fork parent: one thread and its loop (:class:`_Reader`)."""
     _set_comm('claude-reader')
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     sys.meta_path.insert(0, _NoDiskImport())
@@ -986,11 +1183,13 @@ HOLD_METHODS = frozenset(('session', 'changes', 'rows_changed'))
 
 class _Job:
     """A connection's request for a worker: answer it, or hold it while nothing is there yet (subscribe; §7's since
-    and wait)."""
-    __slots__ = ('conn',)
+    and wait). In the front ``conn`` is the caller's :class:`_Conn`; in a query process it is the :class:`_Request`
+    the front sent (the packet, the context for this look, whether its wait ran out)."""
+    __slots__ = ('conn', 'id', 'given', 'abandoned')
 
     def __init__(self, conn):
         self.conn = conn
+        self.id, self.given, self.abandoned = None, None, False
 
     def run(self, reads):
         packet = self.conn.packet()
@@ -1047,11 +1246,13 @@ def _subscribe(reads, packet):
 
 
 class _Wake:
-    """One re-ask of every held caller, in one snapshot: which of them now has something to answer."""
-    __slots__ = ('entries',)
+    """One re-ask of every held caller, in one snapshot: which of them now has something to answer. The front gives
+    one to an idle query process, ahead of the queue, with every caller held at that moment."""
+    __slots__ = ('entries', 'id', 'given', 'abandoned')
 
     def __init__(self, entries):
         self.entries = entries
+        self.id, self.given, self.abandoned = None, None, False
 
     def run(self, reads):
         waits = catalog_waits()
@@ -1089,19 +1290,22 @@ class _Wake:
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The read process's loop: takes hand-offs off its socket (overflow past 256 answered ReaderUnavailable busy), runs each on a query or the bulk worker in one snapshot, writes replies with a non-blocking sender (a caller that stops reading is dropped after 30 s), holds subscribe callers on one data_version watcher and drops a hung-up one at once; on the core's end-of-file finishes within the cut and exits.,
+#   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket (overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; on the core's end-of-file finishes within the cut and exits.,
 # ]
 class _Reader:
-    """The read process: one loop for hand-offs, senders, holds and status; workers in threads."""
+    """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds and status. It
+    reads nothing itself but the watcher's ``PRAGMA data_version``: every answer comes from a worker process."""
 
     def __init__(self, sock, config):
         self.sock = sock
         self.sock.setblocking(False)
         self.config, self.root = config, Path(config.get('root') or '.')
-        self.query_jobs, self.bulk_jobs = queue.Queue(), queue.Queue()
+        self.query_jobs, self.bulk_jobs = collections.deque(), collections.deque()
+        self.workers = {}       # (role, slot) -> _Worker: each query process's (and the bulk one's) channel
         self.counts = collections.Counter()
         self.taken = 0
-        self.pending = 0        # jobs given to a worker and not yet finished (this loop's own count)
+        self.pending = 0        # requests queued or on a worker and not yet finished (this loop's own count)
+        self.next_id = 0
         self.held = {}          # key -> _Conn whose request waits for a change
         self.sending = {}       # key -> _Conn with reply bytes still to write
         self.after = {}         # key -> _Conn after its reply: a later packet is refused, an idle one dropped
@@ -1109,63 +1313,181 @@ class _Reader:
         self.loop = self.done = self.watch_db = None
         self.data_version = None
         self.extra_paths, self.extra = list(config.get('watch') or []), {}  # item 69, 3: path -> (inode, db, version)
-        self.watching = self.waking = False
+        self.watching = False
+        self.wake = None          # the _Wake a worker holds now
+        self.wake_wanted = False  # a change seen that no wake has looked at yet (never lost to a wake in flight)
+        self.wake_due = False     # a wake to give the next idle query process, ahead of the queue
         self.last_wake = 0.0
         self.last_status = 0.0
         self.status_dirty = True
-        self.workers_ready = 0
-        self.failed = None
 
     async def main(self):
         self.loop = asyncio.get_running_loop()
         self.done = self.loop.create_future()
-        workers = [(self.query_jobs, f'query-{n}') for n in range(QUERY_WORKERS)]
-        workers += [(self.bulk_jobs, f'bulk-{n}') for n in range(BULK_WORKERS)]
-        for jobs, name in workers:
-            threading.Thread(target=self._worker, args=(jobs,), name=name, daemon=True).start()
         try:
             self.watch_db = _connect(self.root)
+            self.watch_db.execute('PRAGMA data_version').fetchone()  # the watcher's store files open from the start
         except Exception:
             _report('cannot open the store read-only')
-            return
-        while self.workers_ready < len(workers) and self.failed is None:
-            await asyncio.sleep(.005)
-        if self.failed is not None:
-            _report(f'a worker cannot read the store: {self.failed}')
             return
         self.loop.add_reader(self.sock.fileno(), self._from_core)
         self._status('ready')
         self.loop.call_later(STATUS_EVERY, self._tick)
         await self.done
 
-    # workers (threads) -------------------------------------------------------------------------------------------
-    def _worker(self, jobs):
+    # the workers ---------------------------------------------------------------------------------------------------
+    def _worker_channel(self, data, fds):
+        """The core's broker: one worker's end of a fresh channel (a new worker, or this new front)."""
         try:
-            reads = _Reads(self.root, self.config)
-        except Exception as error:
-            self.loop.call_soon_threadsafe(self._worker_failed, f'{type(error).__name__}: {error}')
+            told = json.loads(data[1:])
+        except ValueError:
+            told = None
+        if not isinstance(told, dict) or not fds or told.get('role') not in ('query', 'bulk') or self.closing:
+            for fd in fds:
+                os.close(fd)
             return
-        self.loop.call_soon_threadsafe(self._worker_started)
-        while True:
-            job = jobs.get()
+        for fd in fds[1:]:
+            os.close(fd)
+        try:
+            sock = socket.socket(fileno=fds[0])
+        except OSError:
+            os.close(fds[0])
+            return
+        sock.setblocking(False)
+        old = self.workers.get((told['role'], told.get('slot')))
+        if old is not None:
+            self._detach(old)  # that slot's process restarted: what its old one held ended with it
+        worker = _Worker(sock, told['role'], told.get('slot'), told.get('pid'))
+        self.workers[(worker.role, worker.slot)] = worker
+        self.loop.add_reader(worker.fd, self._from_worker, worker)
+        self.status_dirty = True
+        self._dispatch()
+
+    def _detach(self, worker):
+        """A worker's channel ended (its process exited, or its slot's next process replaced it): what it held is
+        answered ReaderUnavailable (a wake is given again), never run again here."""
+        if self.workers.get((worker.role, worker.slot)) is worker:
+            del self.workers[(worker.role, worker.slot)]
+        try:
+            self.loop.remove_reader(worker.fd)
+        except (ValueError, OSError):
+            pass
+        try:
+            worker.sock.close()
+        except OSError:
+            pass
+        job, worker.job = worker.job, None
+        if job is not None:
+            self._unanswered(job, 'lost', 'the read process answering this request ended')
+        self.status_dirty = True
+
+    def _unanswered(self, job, counter, message):
+        """``job`` will get no answer from its worker: a wake is given again; a request is told ReaderUnavailable
+        (nothing more of it runs here; a required caller asks again, as for any read the Reader could not take)."""
+        if isinstance(job, _Wake):
+            if self.wake is job:
+                self.wake, self.wake_wanted = None, True
+            return
+        if job.abandoned:
+            return
+        job.abandoned = True
+        self.pending -= 1
+        self.counts[counter] += 1
+        self._send(job.conn, reply_bytes(unavailable(message)))
+        self._maybe_exit()
+
+    def _dispatch(self):
+        """Give each idle worker one request: a due wake first, ahead of the queue (with every caller held now), then
+        the queue in order; the bulk process takes only the bulk queue."""
+        for worker in list(self.workers.values()):
+            while worker.job is None and not self.closing and self.workers.get((worker.role, worker.slot)) is worker:
+                if worker.role == 'query' and self.wake_due:
+                    self.wake_due = False
+                    if not self.held:
+                        continue
+                    job = self.wake = _Wake([(key, conn.hold) for key, conn in self.held.items()])
+                elif worker.role == 'query' and self.query_jobs:
+                    job = self.query_jobs.popleft()
+                elif worker.role == 'bulk' and self.bulk_jobs:
+                    job = self.bulk_jobs.popleft()
+                else:
+                    break
+                if not self._give(worker, job):
+                    break
+
+    def _give(self, worker, job):
+        """One request to one idle worker, never waiting: a wake with its held callers, or a caller's request with
+        the context for this look. A channel that cannot take it now leaves it first in line again."""
+        self.next_id += 1
+        job.id, fds, looked = self.next_id, [], None
+        try:
+            if isinstance(job, _Wake):
+                data, fds = _pack({'op': 'wake', 'id': job.id, 'entries': job.entries})
+            else:
+                looked = job.conn.looked
+                data, fds = _pack({'op': 'job', 'id': job.id, 'context': job.conn.context(),
+                                   'expired': job.conn.expired}, job.conn.text)
+            if fds:
+                socket.send_fds(worker.sock, [data], fds, socket.MSG_DONTWAIT)
+            else:
+                worker.sock.send(data, socket.MSG_DONTWAIT)
+        except OSError as error:
+            if isinstance(job, _Wake):
+                self.wake, self.wake_due = None, True
+            else:
+                job.conn.looked = looked
+                (self.bulk_jobs if worker.role == 'bulk' else self.query_jobs).appendleft(job)
+            if not isinstance(error, (BlockingIOError, InterruptedError)):
+                self._detach(worker)  # its channel is broken: its process is gone, or going
+            return False
+        finally:
+            for fd in fds:
+                os.close(fd)
+        worker.job, job.given = job, time.monotonic()
+        if isinstance(job, _Job):
+            job.conn.phase = 'running'
+        self.status_dirty = True
+        return True
+
+    def _from_worker(self, worker):
+        while self.workers.get((worker.role, worker.slot)) is worker:
             try:
-                outcome = job.run(reads)
-            except BaseException:
-                outcome = ('close', None)  # one request never takes its worker down
-            self.loop.call_soon_threadsafe(self._finished, job, outcome)
-
-    def _worker_started(self):
-        self.workers_ready += 1
-
-    def _worker_failed(self, why):
-        self.failed = self.failed or why
+                data, fds, flags, _ = socket.recv_fds(worker.sock, INLINE_MAX + 64, 1, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                data, fds, flags = b'', [], 0
+            if not data and not fds:
+                self._detach(worker)  # the worker exited: the core restarts it, and brokers its next channel
+                self._dispatch()
+                return
+            job = worker.job
+            try:
+                if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                    for fd in fds:
+                        os.close(fd)
+                    raise ValueError('a worker message was cut short')
+                header, payload = _unpack(data, fds)  # closes every descriptor that came with it
+            except (OSError, ValueError, struct.error):
+                worker.job = None
+                if job is not None:
+                    self._unanswered(job, 'lost', 'the read process answering this request ended')
+                self._dispatch()
+                continue
+            if job is None or header.get('id') not in (job.id, None):
+                continue  # not the request it holds (never sent twice): nothing to answer; None: it could not read it
+            worker.job, self.status_dirty = None, True
+            kind = header.get('kind')
+            self._finished(job, (kind, payload if kind == 'reply' else header.get('value')))
+            self._dispatch()
 
     def _put(self, jobs, job):
         self.pending += 1
-        jobs.put(job)
+        jobs.append(job)
+        self._dispatch()
 
     def _queued(self):
-        return self.query_jobs.qsize() + self.bulk_jobs.qsize()
+        return len(self.query_jobs) + len(self.bulk_jobs)
 
     # hand-offs ---------------------------------------------------------------------------------------------------
     def _from_core(self):
@@ -1180,6 +1502,9 @@ class _Reader:
             if not data and not fds:
                 self._core_gone()
                 break
+            if data[:1] == b'W':
+                self._worker_channel(data, fds)  # the core's broker, never a hand-off
+                continue
             taken += 1
             self.taken += 1
             self._admit(data, fds, flags)
@@ -1234,11 +1559,17 @@ class _Reader:
         return self.query_jobs
 
     def _finished(self, job, outcome):
-        self.pending -= 1
         kind, value = outcome
-        if kind == 'woke':
-            self._woke(value)
-        elif kind == 'reply':
+        if isinstance(job, _Wake):
+            if self.wake is job:
+                self.wake = None
+            if not job.abandoned and kind == 'woke':
+                self._woke(value)
+            return
+        if job.abandoned:
+            return  # already told ReaderUnavailable (its worker went silent): this late answer is not sent
+        self.pending -= 1
+        if kind == 'reply':
             self.counts['answered'] += 1
             self._send(job.conn, value)
         elif kind == 'hold':
@@ -1309,6 +1640,9 @@ class _Reader:
             self.status_dirty = True
 
     def _watch(self):
+        """The one watcher: ``PRAGMA data_version`` (and each extra database's) every 20 ms while anyone is held. A
+        change is remembered until a wake looks at it, and at most 20 wakes a second go out, each to an idle query
+        process ahead of the queue; a wake its process leaves unanswered for 1 s is given to another one."""
         if not self.held or self.closing:
             self.watching = False
             return
@@ -1318,10 +1652,14 @@ class _Reader:
             version = None
         changed = version is None or version != self.data_version
         self.data_version = version
-        changed = self._extra_moved() or changed
-        if changed and not self.waking and time.monotonic() - self.last_wake >= REASK_EVERY:
-            self.waking, self.last_wake = True, time.monotonic()
-            self._put(self.query_jobs, _Wake([(key, conn.hold) for key, conn in self.held.items()]))
+        if self._extra_moved() or changed:
+            self.wake_wanted = True
+        now = time.monotonic()
+        if self.wake is not None and now - self.wake.given >= WAKE_STALE:
+            self.wake.abandoned, self.wake, self.wake_wanted = True, None, True  # its process stopped or stuck
+        if self.wake_wanted and self.wake is None and not self.wake_due and now - self.last_wake >= REASK_EVERY:
+            self.wake_wanted, self.wake_due, self.last_wake = False, True, now
+            self._dispatch()
         self.loop.call_later(WATCH_EVERY, self._watch)
 
     def _extra_moved(self):
@@ -1354,7 +1692,6 @@ class _Reader:
         return moved
 
     def _woke(self, keys):
-        self.waking = False
         for key in keys:
             conn = self.held.get(key)
             if conn is not None:
@@ -1388,6 +1725,7 @@ class _Reader:
             self.counts['dropped_gone'] += 1
             self._close(conn)
             return
+        conn.out = None
         self._stop_sending(conn)
         if conn.phase == 'last' or self.closing:
             self._close(conn)
@@ -1429,7 +1767,7 @@ class _Reader:
         self._stop_sending(conn)
         self._end_after(conn)
         self._unhold(conn)
-        conn.phase = 'closed'
+        conn.phase, conn.out = 'closed', None
         try:
             conn.sock.close()
         except OSError:
@@ -1446,6 +1784,10 @@ class _Reader:
             if now - conn.progress >= SLOW_CALLER:
                 self.counts['dropped_idle'] += 1
                 self._close(conn)
+        for worker in list(self.workers.values()):  # a stopped or stuck worker keeps its request, never the caller
+            job = worker.job
+            if isinstance(job, _Job) and not job.abandoned and now - job.given >= SLOW_CALLER:
+                self._unanswered(job, 'stuck', 'the read process answering this request is not answering')
         self._status()
         if not self.closing:
             self.loop.call_later(STATUS_EVERY, self._tick)
@@ -1456,7 +1798,9 @@ class _Reader:
         queued = self._queued()
         message = {'op': op, 'pid': os.getpid(), 'taken': self.taken, 'queued': queued,
                    'running': max(0, self.pending - queued), 'held': len(self.held), 'sending': len(self.sending),
-                   **self.counts}
+                   'workers': len(self.workers),
+                   'busy': sorted(f'{w.role}-{w.slot}' for w in self.workers.values() if w.job is not None),
+                   **_usage(), **self.counts}
         try:
             self.sock.send(json.dumps(message).encode(), socket.MSG_DONTWAIT)
         except OSError:
@@ -1465,8 +1809,9 @@ class _Reader:
 
     # the core's exit -----------------------------------------------------------------------------------------------
     def _core_gone(self):
-        """The core is gone (or turned us off): no more hand-offs, held callers dropped, in-flight answers get the
-        grace (each statement is cut at 200 ms anyway), then the process ends."""
+        """The core is gone (or turned us off): no more hand-offs, held callers dropped, requests still queued told
+        ReaderUnavailable (no worker outlives the core to run them), in-flight answers get the grace (each statement
+        is cut at 200 ms anyway), then the process ends."""
         if self.closing:
             return
         self.closing = True
@@ -1478,6 +1823,10 @@ class _Reader:
             self._close(conn)
         for conn in list(self.after.values()):
             self._close(conn)
+        self.wake_due = False
+        for jobs in (self.query_jobs, self.bulk_jobs):
+            while jobs:
+                self._unanswered(jobs.popleft(), 'lost', 'the read process is stopping')
         self.loop.call_later(EXIT_GRACE, self._exit)
         self._maybe_exit()
 
@@ -1488,3 +1837,184 @@ class _Reader:
     def _exit(self):
         if not self.done.done():
             self.done.set_result(None)
+
+
+class _Worker:
+    """The front's record of one worker process's channel: at most one request on it at a time."""
+    __slots__ = ('sock', 'fd', 'role', 'slot', 'pid', 'job')
+
+    def __init__(self, sock, role, slot, pid):
+        self.sock, self.fd, self.role, self.slot, self.pid, self.job = sock, sock.fileno(), role, slot, pid, None
+
+
+# ------------------------------------------------------------------------------- a Reader worker process (one worker)
+
+class _Request:
+    """A request as a worker process gets it from the front: the hand-off's text, the context for this look (the
+    core's Catalog context, its clocks advanced for a held request's later looks: the front computes it), and whether
+    its wait has run out. :class:`_Job` runs it exactly as it would the front's own connection."""
+    __slots__ = ('text', 'given', 'expired')
+
+    def __init__(self, text, given, expired):
+        self.text, self.given, self.expired = text, given if isinstance(given, dict) else None, bool(expired)
+
+    def packet(self):
+        return json.loads(self.text)['packet']
+
+    def context(self):
+        return self.given
+
+
+# @beacon[
+#   id=opc@reader._worker_main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One Reader worker process (a query process, or the bulk one), forked from the fork parent: exactly one worker in its interpreter (§6 as amended, DECISION [ap:SH1LT7]), with its own read-only autocommit query_only connection and the 200 ms StatementBudget cut; takes one request at a time from the front over the channel the core brokers, runs it in one snapshot ended before its reply is built (_Job.run and _Wake.run: the core's own code), sends the bytes back without blocking, reports its numbers to the core; exits on the core's end-of-file, outlives a front that goes and takes the next front's channel.,
+# ]
+def _worker_main(sock, config):
+    """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any
+    ``reader.child``): exactly one worker, alone in its interpreter. A store it cannot open ends it, and the core
+    restarts it with its backoff."""
+    try:
+        reads = _Reads(Path(config.get('root') or '.'), config)
+    except Exception:
+        _report('a Reader worker cannot read the store')
+        return
+    _WorkerProcess(sock, reads).run()
+
+
+class _WorkerProcess:
+    """A worker process's one thread: a selector over the core's socket (its life: end-of-file ends it; a channel to
+    each new front arrives on it) and its channel to the front (one request in, its reply out, never two at once)."""
+
+    def __init__(self, core, reads):
+        self.core, self.reads = core, reads
+        self.core.setblocking(False)
+        self.front = self.out = None
+        self.writing = False
+        self.answered, self.last_status = 0, 0.0
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.core, selectors.EVENT_READ, 'core')
+
+    def run(self):
+        self._tell('ready')
+        while True:
+            for key, mask in self.selector.select(WORKER_STATUS_EVERY):
+                if key.data == 'core':
+                    if not self._from_core():
+                        return  # the core is gone: so is every Reader process
+                elif key.fileobj is self.front:
+                    if mask & selectors.EVENT_WRITE and self.out is not None:
+                        self._flush()
+                    if mask & selectors.EVENT_READ and self.front is not None and self.out is None:
+                        self._request()
+            if time.monotonic() - self.last_status >= WORKER_STATUS_EVERY:
+                self._tell('status')
+
+    def _from_core(self):
+        while True:
+            try:
+                data, fds, _, _ = socket.recv_fds(self.core, 4096, 1, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                return True
+            except OSError:
+                return False
+            if not data and not fds:
+                return False
+            try:
+                message = json.loads(data)
+            except ValueError:
+                message = None
+            if isinstance(message, dict) and message.get('op') == 'front' and fds:
+                self._take_front(fds.pop(0))
+            for fd in fds:
+                os.close(fd)
+
+    def _take_front(self, fd):
+        self._drop_front()
+        self.front = socket.socket(fileno=fd)
+        self.front.setblocking(False)
+        self.selector.register(self.front, selectors.EVENT_READ, 'front')
+
+    def _drop_front(self):
+        """The front is gone (or replaced): its callers went with it, so does the reply it never took."""
+        if self.front is not None:
+            try:
+                self.selector.unregister(self.front)
+            except (KeyError, ValueError):
+                pass
+            self.front.close()
+            self.front = None
+        if self.out is not None:
+            for fd in self.out[1]:
+                os.close(fd)
+            self.out = None
+        self.writing = False
+
+    def _request(self):
+        try:
+            data, fds, flags, _ = socket.recv_fds(self.front, INLINE_MAX + 64, 1, socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            data, fds, flags = b'', [], 0
+        if not data and not fds:
+            self._drop_front()  # the next front's channel comes from the core
+            return
+        try:
+            if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                for fd in fds:
+                    os.close(fd)
+                raise ValueError('a request was cut short')
+            header, payload = _unpack(data, fds)  # closes every descriptor that came with it
+        except (OSError, ValueError, struct.error):
+            header, payload = {}, b''  # unreadable: answered 'close' for whatever the front holds on this channel
+        try:
+            if header.get('op') == 'wake':
+                kind, value = _Wake(header.get('entries') or []).run(self.reads)
+            elif header.get('op') == 'job':
+                kind, value = _Job(_Request(bytes(payload), header.get('context'), header.get('expired'))).run(
+                    self.reads)
+            else:
+                kind, value = 'close', None
+        except BaseException:
+            kind, value = 'close', None  # one request never takes its worker down
+        reply = {'op': 'done', 'id': header.get('id'), 'kind': kind}
+        if kind in ('hold', 'woke'):
+            reply['value'] = value
+        try:
+            self.out = _pack(reply, value if kind == 'reply' else b'')
+        except (OSError, ValueError, TypeError):
+            self.out = _pack({'op': 'done', 'id': header.get('id'), 'kind': 'close'})
+        self.answered += kind == 'reply'
+        self._flush()
+
+    def _flush(self):
+        data, fds = self.out
+        try:
+            if fds:
+                socket.send_fds(self.front, [data], fds, socket.MSG_DONTWAIT)
+            else:
+                self.front.send(data, socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            if not self.writing:  # a frozen front: wait for it, still watching the core's end-of-file
+                self.writing = True
+                self.selector.modify(self.front, selectors.EVENT_READ | selectors.EVENT_WRITE, 'front')
+            return
+        except OSError:
+            self._drop_front()
+            return
+        for fd in fds:
+            os.close(fd)
+        self.out = None
+        if self.writing:
+            self.writing = False
+            self.selector.modify(self.front, selectors.EVENT_READ, 'front')
+
+    def _tell(self, op):
+        message = {'op': op, 'pid': os.getpid(), 'answered': self.answered, **_usage()}
+        try:
+            self.core.send(json.dumps(message).encode(), socket.MSG_DONTWAIT)
+        except OSError:
+            pass  # the core reads our numbers when it can; it is never waited for
+        self.last_status = time.monotonic()

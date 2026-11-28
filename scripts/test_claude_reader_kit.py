@@ -155,13 +155,25 @@ def until(predicate, timeout=30.0, every=0.02, why=None):
         time.sleep(every)
 
 
-def start_host(root, socket_path, reader='on', timeout=60.0):
+def serving(link):
+    """A Reader whose every process serves and whose workers are attached to its front (health.reader)."""
+    link = link or {}
+    return link.get('state') == 'serving' and all(
+        row['state'] == 'serving' and (row['role'] == 'front' or row['attached']) for row in link.get('processes') or ())
+
+
+def start_host(root, socket_path, reader='on', timeout=60.0, queries=None):
     """``claude_host.py start`` on a scratch root and socket; answers its first health once it answers (and, with the
-    Reader on, once the Reader serves)."""
+    Reader on, once every Reader process serves). ``queries`` is the Reader's number of query processes
+    (``CLAUDE_HOST_READER_QUERIES``)."""
     argv = [sys.executable, str(CLAUDE_HOST), '--socket-path', str(socket_path), '--state-root', str(root)]
     if reader is not None:
         argv += ['--_reader', reader]
-    started = subprocess.run(argv + ['start'], capture_output=True, text=True, timeout=timeout)
+    env = dict(os.environ)
+    env.pop('CLAUDE_HOST_READER_QUERIES', None)
+    if queries is not None:
+        env['CLAUDE_HOST_READER_QUERIES'] = str(queries)
+    started = subprocess.run(argv + ['start'], capture_output=True, text=True, timeout=timeout, env=env)
     assert started.returncode == 0, started.stderr
     pid = json.loads(started.stdout)['host_pid']
 
@@ -169,10 +181,17 @@ def start_host(root, socket_path, reader='on', timeout=60.0):
         answer = health(socket_path)
         if answer['host_pid'] != pid:
             return None
-        if reader == 'on' and answer.get('reader', {}).get('state') != 'serving':
+        if reader == 'on' and not serving(answer.get('reader')):
             return None
         return answer
     return until(ready, timeout)
+
+
+def reader_pids(link):
+    """Every Reader process's pid in one health.reader: the front first, then each worker (query, then bulk)."""
+    link = link or {}
+    return [row['pid'] for row in link.get('processes') or () if row.get('pid')] or (
+        [link['pid']] if link.get('pid') else [])
 
 
 def alive(pid):
@@ -206,14 +225,19 @@ def descriptors(pid):
 
 def stop_host(socket_path, timeout=30.0):
     """SIGTERM the exact core its health names (a warm stop: drain, then os._exit) and wait for the core, its fork
-    parent and its Reader to be gone. Answers the pids it stopped."""
+    parent and every Reader process to be gone. Answers the pids it stopped."""
     try:
         answer = health(socket_path)
     except (OSError, RuntimeError):
         return []
-    pids = [answer['host_pid'], (answer.get('reader') or {}).get('fork_parent_pid'),
-            (answer.get('reader') or {}).get('pid')]
+    link = answer.get('reader') or {}
+    pids = [answer['host_pid'], link.get('fork_parent_pid'), *reader_pids(link)]
     pids = [pid for pid in pids if pid]
+    for pid in pids[1:]:  # a Reader process a case left frozen still ends on the core's end-of-file
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
     os.kill(answer['host_pid'], signal.SIGTERM)
     until(lambda: not any(alive(pid) for pid in pids), timeout)
     return pids
@@ -269,28 +293,56 @@ def loop_lag(socket_path):
 
 
 # The four failure cases of B10, as functions line F's rig calls against a running scratch host (ruling 36). Each acts
-# only on the exact Reader pid that host's health names, and answers what it did.
+# only on the exact Reader pids that host's health names, and answers what it did. "The Reader" is every Reader
+# process (its front, each query process, the bulk one: §6 as amended), stopped or frozen together.
 
 def case_stopped(socket_path):
-    """The Reader killed (SIGKILL) and restarted by the core with its backoff."""
+    """The whole Reader killed (SIGKILL, every process at once) and restarted by the core, each process with its own
+    backoff; answers once every process serves again, each worker attached to the new front."""
     before = health(socket_path)['reader']
-    os.kill(before['pid'], signal.SIGKILL)
+    pids = reader_pids(before)
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
     killed = time.monotonic()
-    after = until(lambda: (lambda r: r if r['pid'] != before['pid'] and r['state'] == 'serving' else None)(
-        health(socket_path)['reader']), timeout=60)
-    return {'killed_pid': before['pid'], 'new_pid': after['pid'], 'back_after_s': round(time.monotonic() - killed, 3)}
+
+    def back():
+        link = health(socket_path)['reader']
+        return link if serving(link) and not set(reader_pids(link)) & set(pids) else None
+    after = until(back, timeout=60)
+    return {'killed_pid': before['pid'], 'new_pid': after['pid'], 'killed_pids': pids, 'new_pids': reader_pids(after),
+            'back_after_s': round(time.monotonic() - killed, 3)}
 
 
 def case_frozen(socket_path, seconds=60.0, during=None):
-    """The Reader frozen (SIGSTOP) for ``seconds``, then let go (SIGCONT); ``during`` runs while it is frozen."""
-    pid = health(socket_path)['reader']['pid']
-    os.kill(pid, signal.SIGSTOP)
+    """The whole Reader frozen (SIGSTOP, every process) for ``seconds``, then let go (SIGCONT); ``during`` runs while
+    it is frozen."""
+    link = health(socket_path)['reader']
+    pids = reader_pids(link)
+    for pid in pids:
+        os.kill(pid, signal.SIGSTOP)
     measured = None
     try:
         measured = during() if during is not None else time.sleep(seconds)
     finally:
-        os.kill(pid, signal.SIGCONT)
-    return {'frozen_pid': pid, 'seconds': seconds, 'during': measured}
+        for pid in pids:
+            os.kill(pid, signal.SIGCONT)
+    return {'frozen_pid': link['pid'], 'frozen_pids': pids, 'seconds': seconds, 'during': measured}
+
+
+def case_query_killed(socket_path, slot=0):
+    """One query process killed (SIGKILL at its exact pid) while the rest of the Reader runs: answers its pid, the
+    pid that replaced it, and how long until it served again, attached to the front."""
+    before = health(socket_path)['reader']
+    row = next(row for row in before['processes'] if row['role'] == 'query' and row['slot'] == slot)
+    os.kill(row['pid'], signal.SIGKILL)
+    killed = time.monotonic()
+
+    def back():
+        link = health(socket_path)['reader']
+        now = next(found for found in link['processes'] if found['role'] == 'query' and found['slot'] == slot)
+        return now if now['state'] == 'serving' and now['attached'] and now['pid'] != row['pid'] else None
+    after = until(back, timeout=60)
+    return {'killed_pid': row['pid'], 'new_pid': after['pid'], 'back_after_s': round(time.monotonic() - killed, 3)}
 
 
 def case_flooded(socket_path, packet, callers=600):

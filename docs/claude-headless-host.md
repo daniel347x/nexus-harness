@@ -1531,12 +1531,13 @@ Live-store check, read-only: `python3 scripts/claude_catalog_compare.py --scratc
 Reads run in a separate process, so a read cannot stall an agent (`scripts/claude_headless/reader.py`,
 `frontdoor.py`, `catalog/waits.py`; tests `scripts/test_claude_reader_*.py`).
 
-- **Three processes, one command line.** The core (the only writer), the fork parent (`comm` `claude-forker`) and the
-  Reader (`claude-reader`); both children's pids are in `health.reader`. `claude_host.py serve` forks the fork parent
-  before `Host(...)`, while the process is single-threaded: it keeps the modules imported by then (the running host's
-  own code; the Reader never reads a module from disk) and holds only its stdio and control socket (the inherited
-  host-lock descriptor is closed, never unlocked). Both children end on end-of-file from the core, a warm restart's
-  `os._exit` included; stop a scratch one only by those pids.
+- **The processes, one command line.** The core (the only writer), the fork parent (`comm` `claude-forker`) and the
+  Reader's processes, all the fork parent's children: its front (`claude-reader`), N query processes (`claude-rq-0`
+  …) and one bulk process (`claude-rbulk`); every pid is in `health.reader`. `claude_host.py serve` forks the fork
+  parent before `Host(...)`, while the process is single-threaded: it keeps the modules imported by then (the running
+  host's own code; no Reader process reads a module from disk) and holds only its stdio and control socket (the
+  inherited host-lock descriptor is closed, never unlocked). Every child ends on end-of-file from the core, a warm
+  restart's `os._exit` included; stop a scratch one only by those pids.
 - **The switch.** `claude_host.sh reader on|off|status` (verb `reader_switch`), answered inside the core, stored in
   `catalog_meta.reader` (`catalog.set_reader_mode`), applied at once and read at the next start
   (`catalog.reader_mode`); nothing switches by itself and there is no fallback onto the core. Off is every host's
@@ -1553,25 +1554,34 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first packet get `one request per
   connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader verb or a core verb alike,
   gets `one request per connection` and the connection is closed.
-- **The Reader.** 16 query workers and 1 bulk worker (`inventory by all`), each with its own read-only, query-only,
-  autocommit connection. Each verb runs the core's own function in one short read transaction, ended before a byte is
-  sent. A statement is cut after 200 ms of its own SQLite work (7 million steps, counted, never a clock that
-  other workers' turns would fill: `StatementCut`); 256 waiting connections, then
-  `ReaderUnavailable: busy`. Replies go out through a non-blocking sender; a caller that stops reading, or sits idle
-  after its reply, is dropped after 30 s. Restarted with backoff from 1 s doubling to 30 s; `start` waits at most 5 s
-  for it before the public socket binds, and the host starts either way.
+- **The Reader.** No two query workers share an interpreter (the contract's §6 as amended, DECISION [ap:SH1LT7]: 16
+  threads in one process convoyed on the interpreter lock). The front is one thread and one loop and reads nothing
+  itself: it takes the hand-offs, queues them (256 waiting, then `ReaderUnavailable: busy`), gives each to an idle
+  query process (`inventory by all` to the bulk one) over that process's own socket pair, whose two ends the core
+  hands out when either side starts, and sends the bytes it answers. Each query process (N, `QUERY_PROCESSES` 4; a
+  scratch host's from `CLAUDE_HOST_READER_QUERIES`) and the bulk one is exactly one single-threaded worker with its own
+  read-only, query-only, autocommit connection. Each verb runs the core's own function in one short read transaction,
+  ended before a byte is sent. A statement is cut after 200 ms of its own SQLite work (7 million steps, counted, never a
+  clock: `StatementCut`). Replies go out through the front's non-blocking sender; a caller that stops reading, or sits
+  idle after its reply, is dropped after 30 s. A query process that crashes mid-answer costs that one caller
+  `ReaderUnavailable` (`the read process answering this request ended`), one silent for 30 s the same (`… is not
+  answering`); nobody else notices. Each process is restarted on its own backoff from 1 s doubling to 30 s; `start`
+  waits at most 5 s for all of them before the public socket binds, and the host starts either way.
 - **Held callers.** `subscribe`, and the contract's §7 `since`/`wait` on `session`, `changes` and `rows_changed` (V is
   the session's card version, the store's card version for the keyed question, the rows' own `changed` stamp), hold a
-  connection only: one `PRAGMA data_version` watcher every 20 ms, re-asked at most 20 times a second; a caller that
+  connection only, in the front: one `PRAGMA data_version` watcher every 20 ms, re-asked at most 20 times a second by
+  a wake given to an idle query process ahead of the queue (one left unanswered for 1 s goes to another); a caller that
   hangs up is dropped at once. The first look runs the ordinary answer, so a malformed hold is refused at once, never
   held. Found: the ordinary answer; at the end of `wait` (at most 60 s): `{changed: false, version}` (the version
   the question's answer is complete through: the caller's next `since`). A keyed `changes` wakes only for a card
   matching its key. At most 1,024 held (`subscribe` beyond: `busy`; `wait` beyond: answered at once). `since_wait: 1`
   is announced only while the Reader is on; with it off both are refused.
-- **In `health`:** `reader_handoff: 1`; `reader` (`mode`, `state`, `pid`, `fork_parent_pid`, `restarts`, `queued`,
-  `held`, `running`, `sending`, `in_flight`, `handed_off`, `refused`, `answered`, `busy`, `dropped`, `later_refused`;
-  `state: failed` with `error` when the fork parent could not be forked); `since_wait`. A request the front door takes
-  never reaches the metrics timer: these are its counts.
+- **In `health`:** `reader_handoff: 1`; `reader` (`mode`, `state`, `pid` (the front's), `fork_parent_pid`,
+  `restarts`, `query_processes` (N), `queued`, `held`, `running`, `sending`, `in_flight`, `handed_off`, `refused`,
+  `answered`, `busy`, `lost`, `stuck`, `dropped`, `later_refused`; `processes`, one row per Reader process (`role`,
+  `slot`, `state`, `pid`, `restarts`, `attached`, `busy`, `answered`, `cpu_s`, `rss_mb`), and `cpu_s` / `rss_mb`
+  summed over them; `state: failed` with `error` when the fork parent could not be forked); `since_wait`. A request the
+  front door takes never reaches the metrics timer: these are its counts.
 - **Seams for line R1** (its contract's R1.10): `reader.child(host, name, 'module:function', comm=…)` keeps a second
   kind of child of the fork parent alive with the Reader's life (its `describe()` is `{state, pid, restarts}`, also
   under `health.reader.children`); `catalog.set_rows_ready(fn)` makes a held `rows_changed` ask `fn(store, params,

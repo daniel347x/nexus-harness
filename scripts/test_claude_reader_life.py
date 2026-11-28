@@ -1,6 +1,7 @@
-"""The Reader's life (line B, contract rev 1 §6, slice 1): a fork parent made before Host(...), descriptors closed
-in both children, the Reader started before the public socket binds, restarted with backoff, switched by the
-operator, gone with the core, visible in health. An in-process Host with no fork parent attaches nothing.
+"""The Reader's life (line B, contract rev 1 §6, slice 1; §6 as amended: the front and its worker processes): a fork
+parent made before Host(...), descriptors closed in every child, the Reader started before the public socket binds,
+restarted with backoff, switched by the operator, gone with the core, visible in health. An in-process Host with no
+fork parent attaches nothing.
 
 Scratch hosts run on their own socket and ext4 state root, started the real way and stopped by exact pid.
 """
@@ -16,7 +17,7 @@ import pytest
 from claude_headless import frontdoor, reader
 from claude_headless.host import Host
 from test_claude_reader_kit import (alive, call, comm, descriptors, exchange, framed, health, parent, read_reply,
-                                    start_host, stop_host, until)
+                                    reader_pids, start_host, stop_host, until)
 
 
 async def _auth():
@@ -73,18 +74,26 @@ def test_fork_parent_and_reader_hold_no_lock_and_end_with_a_killed_core(tmp_path
     first = start_host(root, sock)
     core, link = first['host_pid'], first['reader']
     forker, read_pid = link['fork_parent_pid'], link['pid']
+    pids = reader_pids(link)
     try:
         assert first['reader_handoff'] == 1 and link['mode'] == 'on' and link['state'] == 'serving'
         assert link['restarts'] == 0 and link['queued'] == 0 and link['held'] == 0
+        assert link['query_processes'] == reader.QUERY_PROCESSES and pids[0] == read_pid
+        assert [row['role'] for row in link['processes']] == ['front'] + ['query'] * reader.QUERY_PROCESSES + ['bulk']
         assert (comm(forker), parent(forker)) == ('claude-forker', core)
-        assert (comm(read_pid), parent(read_pid)) == ('claude-reader', forker)
+        # Every Reader process is the fork parent's child, each with its own name.
+        names = ['claude-reader', *(f'claude-rq-{slot}' for slot in range(reader.QUERY_PROCESSES)), 'claude-rbulk']
+        assert [(comm(pid), parent(pid)) for pid in pids] == [(name, forker) for name in names]
         # The fork parent: its stdio and its control socket, nothing else (no host.lock, no store, no FIFO).
         held = descriptors(forker)
         assert sorted(held) == [0, 1, 2, max(held)] and held[max(held)].startswith('socket:')
-        # The Reader: stdio, its socket, its loop's own descriptors and its read-only store files; never host.lock.
-        mine = descriptors(read_pid)
-        assert _owned(root, mine) == ['host.sqlite3', 'host.sqlite3-shm', 'host.sqlite3-wal', 'service.log']
-        assert not any(target.endswith('host.lock') for target in mine.values())
+        # Each Reader process: stdio, its sockets (the front's loop its own too) and its read-only store files (the
+        # front's are its watcher's, each worker's its one connection); never host.lock.
+        for pid in pids:
+            mine = descriptors(pid)
+            assert _owned(root, mine) == ['host.sqlite3', 'host.sqlite3-shm', 'host.sqlite3-wal', 'service.log'], (
+                comm(pid), mine)
+            assert not any(target.endswith('host.lock') for target in mine.values())
         assert 'host.lock' in _owned(root, descriptors(core))
         # A burst of reads in flight on the Reader, and the core killed with SIGKILL at its exact pid.
         stop = threading.Event()
@@ -101,7 +110,7 @@ def test_fork_parent_and_reader_hold_no_lock_and_end_with_a_killed_core(tmp_path
         time.sleep(.3)
         os.kill(core, signal.SIGKILL)
         killed = time.monotonic()
-        until(lambda: not alive(forker) and not alive(read_pid), timeout=2.0)
+        until(lambda: not alive(forker) and not any(alive(pid) for pid in pids), timeout=2.0)
         assert time.monotonic() - killed < 2.0
         stop.set()
         for worker in workers:
@@ -110,6 +119,7 @@ def test_fork_parent_and_reader_hold_no_lock_and_end_with_a_killed_core(tmp_path
         second = start_host(root, sock)
         assert second['host_pid'] != core and second['reader']['state'] == 'serving'
         assert second['reader']['pid'] not in (read_pid, forker)
+        assert not set(reader_pids(second['reader'])) & {forker, *pids}
     finally:
         stop_host(sock)
 
@@ -128,10 +138,12 @@ def test_a_killed_reader_restarts_with_backoff_and_the_operator_switches_it(tmp_
             delays.append(time.monotonic() - gone)
             assert after['pid'] != before['pid'] and not alive(before['pid'])
         assert 0.9 <= delays[0] < 3.0 and delays[1] >= 1.9  # 1 s, then 2 s
+        assert reader_pids(after)[1:] == reader_pids(before)[1:]  # the front's restarts left every worker running
         # While it is down, a Reader verb is refused at once: never answered by the core.
         switched = call(sock, 'reader_switch', to='off')
         assert switched['mode'] == 'off' and switched['state'] == 'off'
-        assert not alive(after['pid']) or until(lambda: not alive(after['pid']), timeout=3)
+        assert all(row['state'] == 'off' for row in switched['processes'])
+        until(lambda: not any(alive(pid) for pid in reader_pids(after)), timeout=3)  # the switch ends every process
         handed = health(sock)['reader']['handed_off']
         assert call(sock, 'replay', limit=1)['events'] == []          # answered by the core itself
         assert health(sock)['reader']['handed_off'] == handed
@@ -148,12 +160,13 @@ def test_a_killed_reader_restarts_with_backoff_and_the_operator_switches_it(tmp_
         stop_host(sock)
 
 
-def test_a_warm_stop_ends_all_three_processes(tmp_path):
+def test_a_warm_stop_ends_every_process(tmp_path):
     root, sock = tmp_path / 'state', tmp_path / 'h.sock'
     first = start_host(root, sock)
     started = time.monotonic()
     pids = stop_host(sock, timeout=10)
-    assert len(pids) == 3 and first['host_pid'] in pids
+    # the core, the fork parent, the front, every query process and the bulk one
+    assert len(pids) == 4 + first['reader']['query_processes'] and first['host_pid'] in pids
     assert time.monotonic() - started < 10
     # The next start finds the lock free and the socket refusing, exactly as after any warm stop.
     second = start_host(root, sock, reader='off')
