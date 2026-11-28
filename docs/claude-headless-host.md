@@ -1606,9 +1606,13 @@ read the cards' `ownership_unknown` and `forget_pending` indexes while the Catal
 quota wake's Manager and the switch inventory read by key (the cards' role and unsettled indexes, exact gets).
 **The start** walks by index: every card not settled (`rules.start_settled`, the record-only half of
 `finished_at_start`), what the agenda names, and what another writer touched (the Catalog's pending repair range,
-`Cards.unverified`; a card whose record was rewritten unchanged follows its rowid, so that range is empty after this
-host's own run); during a first build or a restage, or after an older writer, every record, as before
-(`load.startup.walk` says which), each record read by its key and kept nowhere. A folder removed under a settled record
+`Cards.start_basis`; a card whose record was rewritten unchanged follows its rowid, so that range is empty after this
+host's own run). A restage for a line A body or derivation bump walks by index too: line E's stamp
+(`catalog_meta.start_settled_stamp`, the derivation the cards were completed under and `rules.START_SETTLED_VERSION`,
+written once the cards are complete) says `start_settled` did not change. During a first build, a restage whose
+`start_settled` changed (the stamp is then dropped until the restage completes) or that nothing vouches for (a forced
+rebuild, another host's unfinished restage, records rewritten in place), or after an older writer, every record, as
+before (`load.startup.walk` says which), each record read by its key and kept nowhere. A folder removed under a settled record
 is marked at its next walk or write, not at start. `rows_backfill` no longer carries the per-conversation
 `built_through` map. **Memory holds what is live:** no record is held at open, and nothing in production reads the
 whole store. While the Catalog builds or repairs its cards, v1 `list` and `program_activity` wait for it

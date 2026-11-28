@@ -428,6 +428,10 @@ from .catalog.rules import start_settled  # noqa: E402  (line E: the card's sett
 START_BY_INDEX = True
 """Line E's start by index (``Host.walk_at_start``): a start reads the unsettled cards, what the agenda names and what
 another writer touched, never every record; False restores the whole walk (a test's comparison)."""
+START_SETTLED_STAMP = 'start_settled_stamp'
+"""Line E's key in catalog_meta ([ap:BQKQDF] 99(4)(b), 114(1); ``Host.settled_stamp``): ``[derivation,
+rules.START_SETTLED_VERSION]``, the derivation every card was last completed under and the version of the rule that
+judged its ``settled``; a restage from that derivation under the same version walks by index."""
 CATALOG_WAIT_SECONDS = 0.02
 """How often a v1 ``list`` or ``program_activity`` waiting for the Catalog's build looks again (``Host.catalog_built``)."""
 
@@ -2286,7 +2290,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. No record is held at open: the walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched), else, during a first build or a restage or after an older writer, every record, each read by its key and kept nowhere (that whole walk notes the sids each card selection picks, cards_where's answer while no card does); tombstones and finished records (finished_at_start) are skipped and counted in startup, undecodable ones named; the start's retained heap is frozen once the start is done, in both rows modes (StartHeapFrozen, a serve part). Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. No record is held at open: the walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched; a restage for a line A body or derivation bump too, under line E's settled stamp), else, during a first build, a restage whose start_settled changed or that nothing vouches for, or after an older writer, every record, each read by its key and kept nowhere (that whole walk notes the sids each card selection picks, cards_where's answer while no card does); tombstones and finished records (finished_at_start) are skipped and counted in startup, undecodable ones named; the start's retained heap is frozen once the start is done, in both rows modes (StartHeapFrozen, a serve part). Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2391,12 +2395,15 @@ class Host:
         # separate reconstruction_failed marker; the next record never shares that transaction.
         # Tombstones and finished records are skipped (read, never changed): reconstruction would leave them exactly as
         # they are. A settled card the Catalog vouches for is not even read (walk_at_start), so startup does not
-        # grow with history; during a first build or a restage, or after an older writer, every record is judged.
+        # grow with history, a restage for a line A body or derivation bump included (line E's settled stamp); during a
+        # first build, a restage whose start_settled changed (or that nothing vouches for), or after an older writer,
+        # every record is judged.
         # Each walked record is read by its key when its turn comes and kept nowhere (line E, slice 6).
         # The rows this walk adds to stream_ends (it only adds: each new row takes the highest rowid plus one), counted by
         # two primary-key reads, never a count of every stream (line E, slice 7).
         stream_ends_before = self.store.db.execute('SELECT COALESCE(MAX(rowid), 0) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
+        self.settled_stamped = False  # set by settled_stamp once line E's stamp names today's cards (99(4)(b))
         unsettled = self.unsettled_at_start()
         wanted = self.walk_at_start(unsettled)  # by index: the sids the start owes (line E); None: every record
         self.startup['walk'] = 'whole' if wanted is None else 'index'
@@ -2946,25 +2953,57 @@ class Host:
     #   id=opc@Host.walk_at_start,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The start by index: the sids of every card not settled and not a tombstone, every conversation the agenda names (open recoveries, armed watches) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.unverified: what another writer touched); None (walk every record) while a first build or a restage is pending, after an older writer, or with the start's facts unknown. Never reads history; the caller reads each record by its key.,
+    #   comment=The start by index: the sids of every card not settled and not a tombstone, every conversation the agenda names (open recoveries, armed watches) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.start_basis: what another writer touched); a restage for a line A body or derivation bump too, when line E's stamp (settled_stamp) says start_settled did not change. None (walk every record) while a first build is pending or nothing vouches for the cards, while a restage is pending whose start_settled changed, after an older writer, or with the start's facts unknown. Never reads history; the caller reads each record by its key.,
     # ]
     def walk_at_start(self, unsettled):
         """The sids this start walks (the caller reads each by its key, in table order): every card not settled and
         not a tombstone, every conversation ``unsettled`` names, and every record the Catalog cannot vouch for yet (a
-        pending repair's records whose card is missing or behind: what another writer touched, [ap:BQKQDF] 95). None,
-        and the caller walks every record, while a first build or a restage is pending (no card can be trusted), after
-        an older writer, or with ``unsettled`` unknown."""
+        pending repair's records whose card is missing or behind: what another writer touched, [ap:BQKQDF] 95). A
+        restage for a line A body or derivation bump walks by index too: the cards' ``settled`` still stands when line
+        E's stamp says ``rules.start_settled`` is the version that judged it (:meth:`settled_stamp`, 99(4)(b)). None,
+        and the caller walks every record: while a first build is pending or nothing vouches for the cards
+        (``Cards.start_basis``), while a restage is pending whose ``start_settled`` changed, after an older writer, or
+        with ``unsettled`` unknown."""
         catalog_ = getattr(self, 'catalog', None)
         if (not START_BY_INDEX or unsettled is None or catalog_ is None
                 or getattr(self.store, 'older_writer', False)):
             return None
-        unverified = catalog_.unverified()
-        if unverified is None:
+        basis = catalog_.start_basis()
+        if basis is None or not self.settled_stamp(basis[0]):
             return None
         sids, watched = unsettled
-        wanted = set(self.card_sids("settled=0 AND phase!='tombstone'")) | set(sids) | set(unverified)
+        wanted = set(self.card_sids("settled=0 AND phase!='tombstone'")) | set(sids) | set(basis[1])
         wanted |= {execution[3:] for execution, _ in watched if isinstance(execution, str) and execution.startswith('cc-')}
         return wanted
+
+    def settled_stamp(self, restaging_from):
+        """Line E's stamp in catalog_meta (``START_SETTLED_STAMP``, [ap:BQKQDF] 99(4)(b), 114(1)): whether the cards'
+        ``settled`` was judged by today's ``rules.start_settled``. ``restaging_from`` None (every card complete under
+        today's derivation: a start that owes no build or restage, or the Catalog once it has finished one) stamps
+        ``[derivation, START_SETTLED_VERSION]`` and vouches. A restage from a derivation vouches when the stamp names
+        that derivation and today's version (a line A body or derivation bump); otherwise ``start_settled`` changed (or
+        no stamp vouches) and the stamp is dropped, so no start trusts a card's ``settled`` until the restage is done
+        and stamped again. One deferred commit when the stamp changes (it acknowledges nothing outside the store);
+        none in steady state."""
+        from .catalog import cards, rules, schema
+        db = self.store.db
+        held = schema.meta_get(db, START_SETTLED_STAMP)
+        today = json.dumps([cards.DERIVATION, rules.START_SETTLED_VERSION])
+        if restaging_from is None:
+            stamp = today
+        elif held == json.dumps([restaging_from, rules.START_SETTLED_VERSION]):
+            stamp = held  # the cards not yet restaged were judged by today's rule: their settled stands
+        else:
+            stamp = None
+        if stamp != held:
+            with self.store.deferred():
+                if stamp is None:
+                    db.execute('DELETE FROM catalog_meta WHERE key=?', (START_SETTLED_STAMP,))
+                else:
+                    schema.meta_set(db, START_SETTLED_STAMP, stamp)
+                self.store.commit()
+        self.settled_stamped = stamp == today
+        return stamp is not None
 
     CARD_SELECTIONS = {"state='ownership_unknown'": lambda record: record.get('state') == 'ownership_unknown',
                        'forget_pending=1': lambda record: bool(record.get('forget_pending')),
@@ -2996,17 +3035,19 @@ class Host:
 
     def cards_where(self, condition):
         """The sids one of the cards' indexes selects (CARD_SELECTIONS), from the cards whenever they can answer: while
-        the Catalog serves, its index alone; while it repairs (another writer's records, a failed card), its index for
-        every card it vouches for and the rule over each record it cannot (``Cards.unverified``, each read by its key);
-        the open batch's records always by the rule. During a first build or a restage (item 89's window, [ap:BQKQDF]
-        95, 116) the cards that follow their record's present row, plus what the start's whole walk noted for the rest
-        (a record without a present card was not written since that walk, so the walk's reading of it stands): never
-        the whole store. A stand-in host with no Catalog reads the old path's inventory."""
+        the Catalog serves, its index alone; while it repairs (another writer's records, a failed card), a derivation
+        restage beside it or not, its index for every card it vouches for and the rule over each record it cannot
+        (``Cards.start_basis``'s doubts, each read by its key); the open batch's records always by the rule. During a
+        first build, or a restage nothing vouches for (item 89's window, [ap:BQKQDF] 95, 116), the cards that follow
+        their record's present row, plus what the start's whole walk noted for the rest (a record without a present
+        card was not written since that walk, so the walk's reading of it stands): never the whole store. A stand-in
+        host with no Catalog reads the old path's inventory."""
         catalog_ = getattr(self, 'catalog', None)
         rule = self.CARD_SELECTIONS[condition]
         if catalog_ is None:
             return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
-        doubt = () if catalog_.ready else catalog_.unverified()
+        basis = None if catalog_.ready else catalog_.start_basis()
+        doubt = () if catalog_.ready else (None if basis is None else basis[1])
         if doubt is None:
             chosen = set(self.card_sids(condition, current=True))
             noted = (getattr(self, 'start_noted', None) or {}).get(condition)
@@ -4080,19 +4121,25 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the start's selection notes (and any old-path inventory) are let go, with one malloc_trim, once the Catalog serves with no build or restage owed, and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
+    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the start's selection notes (and any old-path inventory) are let go, with one malloc_trim, once the Catalog serves with no build or restage owed, which is also when the cards' settled is stamped once for the start by index (settled_stamp), and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
             return
         # Line E (slice 6, [ap:BQKQDF] 89, 95 and 116): the start's notes (and an old-path inventory a test or stand-in
         # filled) live only while the Catalog cannot answer; once it serves with no build or restage owed they go, and
-        # the heap pages they freed go back to the system once. The store keeps the live sessions' last writes only.
-        if ((self.store.inventory is not None or getattr(self, 'start_noted', None) is not None)
-                and self.catalog is not None and self.catalog.serving() and self.catalog.unverified() is not None):
-            self.store.drop_inventory()
-            self.start_noted = None
-            malloc_trim()
+        # the heap pages they freed go back to the system once. That same moment stamps the cards' settled as judged by
+        # today's start_settled (settled_stamp, 99(4)(b)), once. The store keeps the live sessions' last writes only.
+        window = self.store.inventory is not None or getattr(self, 'start_noted', None) is not None
+        unstamped = not getattr(self, 'settled_stamped', True)
+        if ((window or unstamped) and self.catalog is not None and self.catalog.serving()
+                and self.catalog.unverified() is not None):
+            if unstamped:
+                self.settled_stamp(None)
+            if window:
+                self.store.drop_inventory()
+                self.start_noted = None
+                malloc_trim()
         self.store.keep_live()
         self.channel_storage_tick()
         now = self.monotonic()

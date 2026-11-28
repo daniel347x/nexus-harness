@@ -23,6 +23,14 @@ RULES_VERSION = 2
 """The version of the rules a card is derived with (catalog_meta's ``rules_version``); bump it with any rule change
 (2: ``start_settled`` gives every card its real ``settled``, line E)."""
 
+START_SETTLED_VERSION = 1
+"""The version of ``start_settled`` alone, the rule behind the card's ``settled`` (line E, [ap:BQKQDF] 99(4)(b),
+114(1)): bump it, with ``RULES_VERSION``, whenever that answer can change (its clauses, ``START_UNSETTLED_FIELDS``, or
+the two rules it calls, ``settlement.owner_proved_gone`` and ``supervision.quota_halt_active``). A restage for any
+other rule or card change keeps the start by index, since line E's stamp in catalog_meta names this version; a bump
+makes the next start walk every record until the restage completes. ``scripts/test_claude_hygiene_basis.py`` pins it
+to the rule's code."""
+
 LIST_ENDED_STATES = ('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected')
 """The states the pane's ClaudeFacade._ended calls ended (beside an owner gone or draining, or an exit code)."""
 

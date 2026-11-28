@@ -623,19 +623,42 @@ class Cards:
         open on the core (a test can await inside one; production never does, and the old path is its oracle)."""
         return self.ready and not self.store.depth
 
+    def start_basis(self):
+        """What the cards can answer for at a start (line E's start by index, [ap:BQKQDF] 95, 99(4)(b), 114(1)).
+
+        None while no card can be trusted: a first build is pending, or a restage that is not a derivation change (a
+        forced ``rebuild(all=True)``, another host's unfinished restage, or records ``Store.migrate`` rewrote in place,
+        which keep their rowids). Otherwise ``(restaging_from, doubts)``: ``restaging_from`` is None when no restage is
+        owed, else the derivation every card not yet restaged was completed under (``rules_version``), against which
+        line E's own stamp says whether ``rules.start_settled`` changed with it; ``doubts`` are the sids in a pending
+        repair's range whose card is missing or behind its record, and every stale card. Read-only, bounded by what was
+        written since the last verified pass (a restage's range is never read)."""
+        kinds = {work['kind'] for work in self.work}
+        if 'build' in kinds:
+            return None
+        restaging_from = None
+        if 'restage' in kinds:
+            restaging_from = schema.meta_get(self.db, 'rules_version')
+            if (restaging_from in (None, DERIVATION)
+                    or schema.meta_get(self.db, 'migration_unit2_seen') != self.migration_stamp()):
+                return None
+        sids = set(self.stale)
+        for work in self.work:
+            if work['kind'] == 'repair':
+                sids.update(sid for (sid,) in self.db.execute(
+                    'SELECT s.sid FROM sessions s LEFT JOIN cards c ON c.sid = s.sid WHERE s.rowid > ? '
+                    'AND s.rowid <= ? AND (c.sid IS NULL OR c.record_rowid != s.rowid)',
+                    (work['position'], work['through'])))
+        return restaging_from, sorted(sids)
+
     def unverified(self):
         """The records a start cannot judge from their cards (line E's start by index, [ap:BQKQDF] 95): None while a
         first build or a restage is pending (every card is in question); otherwise the sids in a pending repair's
         range whose card is missing or behind its record, exactly what that repair will restage (empty when the
-        Catalog serves). Read-only, bounded by what was written since the last verified pass."""
+        Catalog serves): :meth:`start_basis`'s doubts when no build or restage is owed."""
         if any(work['kind'] in ('build', 'restage') for work in self.work):
             return None
-        sids = set(self.stale)
-        for work in self.work:
-            sids.update(sid for (sid,) in self.db.execute(
-                'SELECT s.sid FROM sessions s LEFT JOIN cards c ON c.sid = s.sid WHERE s.rowid > ? AND s.rowid <= ? '
-                'AND (c.sid IS NULL OR c.record_rowid != s.rowid)', (work['position'], work['through'])))
-        return sorted(sids)
+        return self.start_basis()[1]
 
 
 class _Runner:
