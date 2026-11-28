@@ -130,17 +130,22 @@ def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkey
     import subprocess
     from types import SimpleNamespace
     import oc_view_now as boom
+    import oc_claude_view as claude
 
     # Keep the old reader offline too, so this regression can demonstrate its failure.
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=json.dumps({
         "entries": [{"kind": "program", "handle": "[ap:STALE1]", "group": "running", "busyCount": 5},
                     {"kind": "program", "handle": "[ap:LIVE01]", "group": "finished", "busyCount": 0}]})))
     statuses = {"ses_busy": "busy", "cc_waiting": "bg-wait", "cc_unknown": "unknown",
-                "cc_starting": "starting", "cc_recovering": "recovering", "ses_idle": "idle"}
+                "cc_starting": "starting", "cc_recovering": "recovering", "ses_idle": "idle",
+                "cc_gone": "busy", "cc_draining": "bg-wait"}
+    owners = {"cc_waiting": "host", "cc_gone": "gone", "cc_draining": "draining"}
+    monkeypatch.setattr(claude, "host_record", lambda sid: {"owner": owners.get(sid, "unknown")})
     window = SimpleNamespace(status=statuses, notes=["Scratch observation coverage is partial"])
     monkeypatch.setattr(boom, "window_inventory", lambda *a, **kw: window)
     rows = []
-    for handle, members in (("[ap:STALE1]", ["cc_unknown", "cc_starting", "cc_recovering", "ses_idle"]),
+    for handle, members in (("[ap:STALE1]", ["cc_unknown", "cc_starting", "cc_recovering", "ses_idle",
+                                          "cc_gone", "cc_draining"]),
                             ("[ap:LIVE01]", ["ses_busy", "cc_waiting", "cc_unknown"])):
         rows.append(SimpleNamespace(kind="program", handle=handle, group="running", reason="Scratch row",
                                     busy=members, sealed=None, program_kind="quick", title="Scratch program",

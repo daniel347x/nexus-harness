@@ -550,22 +550,26 @@ def read_seals(now: float) -> set[str]:
 #   id=oc-posture@read_view,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read the boom's shared live session inventory and name only members observed busy or bg-wait. Keep groups and aggregate counts as diagnostics, never running evidence; partial coverage warns without erasing concrete observations.,
+#   comment=Read the shared live session inventory and name members observed busy or bg-wait, with Claude processes still owned by the host. Exited processes with unfinished receipts, groups and aggregate counts never prove running; partial coverage preserves concrete observations.,
 # ]
 def read_view() -> tuple[dict[str, dict], str | None]:
     """Program metadata plus live busy-session witnesses from the shared runtime inventory.
 
     Unknown, starting and recovering states are not an observed busy turn or own
-    shell. A boom group or aggregate in-flight count never supplies that evidence.
+    shell. Claude also needs current host ownership: an exited process can retain
+    a running phase from an unfinished receipt. Groups and counts prove neither.
     """
     from oc_view_now import WINDOW, program_kind, program_rows, window_inventory, window_seconds
+    from oc_claude_view import host_record
 
     try:
         window = window_inventory((time.time() - window_seconds(WINDOW)) * 1000)
         states = {}
         for row in program_rows(window):
             if row.kind == "program":
-                busy = [s["id"] for s in row.entry.members if window.status.get(s["id"]) in ("busy", "bg-wait")]
+                busy = [s["id"] for s in row.entry.members
+                        if window.status.get(s["id"]) in ("busy", "bg-wait")
+                        and (not s["id"].startswith("cc-") or (host_record(s["id"]) or {}).get("owner") == "host")]
                 states[row.handle] = {"group": row.group, "reason": row.reason or None,
                                       "in_flight": len(row.busy), "busy_sessions": busy, "sealed": row.sealed,
                                       "kind": row.program_kind or program_kind(row.card, entry=row.entry),

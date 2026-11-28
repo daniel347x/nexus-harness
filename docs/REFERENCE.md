@@ -1617,6 +1617,7 @@ Posture reports released holds for the allocator to `lift`, and measured one-hou
 Every running, non-held program is governed unless `unlined: true`; unlisted programs use `important, flexible`
 below Dan's listed order. Running needs an attributed call in the last 15 minutes or a live session observed busy;
 registry rows, boom groups and aggregate in-flight counts alone are not running evidence.
+An exited Claude process is not live, even when an unfinished input receipt still gives it a running phase.
 `check` prompts when a note's cited Manager Session lags a recorded `Dan rules:` steer; it edits nothing.
 
 ## Quick-run model selection
