@@ -21,7 +21,6 @@ INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title',
 CHANGE_KEYS = ('role', 'program', 'socket', 'parent', 'ids')
 SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
 PAGE = {'card': 500, 'summary': 100, 'record': 100}
-GROUP_LIMIT = 64
 QUOTA_FIELDS = ('execution_id', 'native_uuid', 'generation', 'state', 'archived', 'account', 'credential_binding',
                 'last_rate_limit_info', 'last_rate_limit_at', 'last_rate_limit_cursor', 'last_rate_limit_account',
                 'last_rate_limit_generation')
@@ -353,9 +352,9 @@ def changes(db, **params):
 # ----------------------------------------------------------------------------------------------------- quota
 
 def _groups(db):
-    """The distinct quota groups, by index hops (logins and their epochs, never sessions); at most 65."""
+    """The distinct quota groups, by index hops (logins and their epochs, never sessions)."""
     found, key = [], ''
-    while len(found) <= GROUP_LIMIT:
+    while True:
         row = db.execute('SELECT quota_group FROM cards INDEXED BY cards_by_quota WHERE quota_at IS NOT NULL '
                          'AND quota_group > ? ORDER BY quota_group LIMIT 1', (key,)).fetchone()
         if row is None:
@@ -388,10 +387,13 @@ def _quota_rows(context, sids):
 
 
 def quota(db, **params):
-    """Quota candidates (§4): ``stored``, the 4 newest frame rows of each stored-lane group (only that identity's,
-    and the legacy unattributed group, when ``identity`` is given); ``annual`` for ``{label, revision}``: the distinct
-    whole bindings of that revision's candidates, whether any is ready or carries its own frame, and the 4 newest
-    such frames. The choosing rule stays in ``oc_backend.quota_snapshot``; these rows are what it chooses from."""
+    """Quota candidates (§4, [ap:BQKQDF] item 78): ``stored``, by login: for each login identity the 4 newest frame
+    rows across all its epochs' groups, and for each identity-less group, and the legacy unattributed one, its own
+    4 newest (only that identity's, and the legacy group, when ``identity`` is given). That is exactly the set
+    ``oc_backend.quota_snapshot`` can choose from for any account (``_frame_belongs_to``: an identity decides by itself,
+    at any epoch), so the answer is bounded by logins, never by epochs, and never refused for group count. ``annual``
+    for ``{label, revision}``: the distinct whole bindings of that revision's candidates, whether any is ready or
+    carries its own frame, and the 4 newest such frames. The choosing rule stays where it is."""
     _only(params, ('identity', 'annual'))
     context = _context(db)
     identity, annual = params.get('identity'), params.get('annual')
@@ -400,14 +402,17 @@ def quota(db, **params):
     if annual is not None and not (isinstance(annual, dict) and set(annual) == {'label', 'revision'}):
         _refuse('annual is {label, revision}')
     groups = _groups(context.db)
-    if len(groups) > GROUP_LIMIT and identity is None and annual is None:
-        _refuse(f'over {GROUP_LIMIT} quota groups: name an identity or an annual revision')
-    stored = []
+    logins = {}
     for key, group in groups:
-        if group['annual'] is None and (identity is None or group['account'] is None
-                                        or group['account'].get('identity') == identity):
-            # Timed frames only: a frame with no time is never a candidate ([ap:BQKQDF] item 58).
-            stored.extend(_top4(_newest(context.db, key, 0, finite=True) + _newest(context.db, key, 1, finite=True)))
+        account = group['account']
+        if group['annual'] is not None or (identity is not None and account is not None
+                                           and account.get('identity') != identity):
+            continue
+        login = ('identity', account['identity']) if account and account.get('identity') else ('group', key)
+        # Timed frames only: a frame with no time is never a candidate ([ap:BQKQDF] item 58).
+        logins.setdefault(login, []).extend(_newest(context.db, key, 0, finite=True)
+                                            + _newest(context.db, key, 1, finite=True))
+    stored = [row for rows in logins.values() for row in _top4(rows)]
     answer = {'stored': _quota_rows(context, [row[0] for row in stored]), 'annual': None, **_head(context)}
     if annual is not None:
         mine = [(key, group) for key, group in groups if group['annual'] is not None

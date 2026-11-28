@@ -89,7 +89,7 @@ def set_reader_mode(host, mode):
     if host.store.depth or db.in_transaction:
         raise RuntimeError('the store has an open transaction; set the reader mode again shortly')
     schema.meta_set(db, 'reader', mode)
-    db.commit()
+    host.store.commit()  # the operator's switch: a commit whose loss would matter, through the store (item 77)
     return mode
 
 

@@ -193,12 +193,17 @@ class Cards:
         if schema.meta_get(self.db, 'reader') is None:
             schema.meta_set(self.db, 'reader', 'off')
         schema.meta_set(self.db, 'collection_threshold', json.dumps(host.collection_threshold))
+        epoch = self.db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
+        epoch = '0' if epoch is None or epoch[0] is None else str(epoch[0])
+        if (schema.meta_get(self.db, 'store_epoch') or '0') != epoch:
+            schema.new_store(self.db)  # the store's epoch moved (a machine crash, R2): every follower resyncs once
+        schema.meta_set(self.db, 'store_epoch', epoch)
         schema.meta_set(self.db, 'clock_anchor', json.dumps([self.anchor_wall, self.anchor_mono]))
         self.version = int(schema.meta_get(self.db, 'version'))
         self.lively = set()
         self.unlive()
         self.ready = self.plan_start(created)
-        self.db.commit()
+        self.store.commit()  # it may carry a new store token: a commit whose loss would matter (item 77)
         self.store.record_hook, self.store.commit_hook = self.record_hook, self.commit_hook
         host.health_parts.append(self.health)
         host.serve_parts.append(_Runner(self))
@@ -587,8 +592,8 @@ class Cards:
             position = int(schema.meta_get(self.db, 'repaired_through') or 0)
             self.work.append({'kind': 'repair', 'position': position, 'through': through, 'force': False})
             self.ready = False
-        if not self.store.depth and self.db.in_transaction:
-            self.db.commit()
+        if self.db.in_transaction:
+            self.store.commit()  # a new store token when ``all``: through the store's own commit (item 77)
         self.kick()
 
     # ----------------------------------------------------------------------------------------------- health

@@ -1503,6 +1503,9 @@ the store token, the rules version, the rowid watermark and the rollout switch (
 coalesced: written with the next other change, or by the first write a second or more later. The live fields
 `Host.state` adds ride on the card and are touched when they change with no record write. They are one core's memory: a
 restarted core clears the ones its predecessor left (listed in `catalog_meta`, never a scan) and restages what it adopts.
+The store token is issued again when the store's own `meta.store_epoch` has moved since the Catalog recorded it (after
+a machine crash every follower resyncs once), and the token and the reader switch are committed through `Store.commit()`
+while derived card writes commit directly ([ap:BQKQDF] 77).
 
 A first build, a repair after another writer (rows past the watermark), and a restage after a rules change run in
 background steps of about 12 ms, never at start-up. Until every record has its card, `health` does not announce
@@ -1511,7 +1514,9 @@ background steps of about 12 ms, never at start-up. Until every record has its c
 
 From cards: v1 `list` (today's rows, paging and cursors; a window walks a cached plan from four index probes), `state`,
 `program_activity`, and the six questions (§4 of contract [ap:HHYXMF], with rulings [ap:BQKQDF] 38–52). A window, the
-`fault` set and quota candidates are answered from their indexes, never by a scan. Proofs: `scripts/test_claude_catalog_*.py`.
+`fault` set and quota candidates are answered from their indexes, never by a scan. `quota` answers by login: for each
+login identity its 4 newest frames across all its epochs, for each identity-less group and the legacy group its own 4,
+bounded by logins and never refused for group count ([ap:BQKQDF] 78). Proofs: `scripts/test_claude_catalog_*.py`.
 Live-store check, read-only: `python3 scripts/claude_catalog_compare.py --scratch ‹empty ext4 folder›`.
 
 ### Line B · the Reader

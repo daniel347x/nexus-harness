@@ -332,3 +332,39 @@ def test_a_rebuilt_or_dropped_catalog_answers_with_a_new_store_token(tmp_path, m
         assert same(plain(dropped)['row'], plain(rebuilt)['row'])
     finally:
         close(again)
+
+
+def test_a_new_store_epoch_reissues_the_store_token(tmp_path, monkeypatch):
+    """Item 77: attach re-issues the store token when the store's epoch (``meta.store_epoch``, absent = 0) has moved
+    since the Catalog last recorded it, so after a machine crash every follower resyncs in full once; the same epoch
+    keeps the token. The reader switch is committed through the store."""
+    host, rng, records, held = store(tmp_path, 2, monkeypatch)
+    sid = records[4]['execution_id']
+    first = asked(host, 'session', id=sid)['store']
+    close(host)
+
+    def reopen(name):
+        again = base.Host(tmp_path / 'state', tmp_path / name, launch_builder=base.builder, auth_check=base.auth,
+                          clock=base.Clock(NOW), monotonic=base.Clock(base.MONO))
+        assert again.catalog.run_pending() and again.catalog.serving()
+        return again
+    again = reopen('h2.sock')
+    kept = asked(again, 'session', id=sid)['store']
+    close(again)
+    db = sqlite3.connect(tmp_path / 'state' / 'host.sqlite3')
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('store_epoch', '1')")
+    db.commit()
+    db.close()
+    third = reopen('h3.sock')
+    try:
+        moved = asked(third, 'session', id=sid)['store']
+        assert kept == first and moved != first
+        assert catalog.set_reader_mode(third, 'on') == 'on' and catalog.reader_mode(third) == 'on'
+        assert not third.store.db.in_transaction  # committed, not left open
+    finally:
+        close(third)
+    fourth = reopen('h4.sock')
+    try:
+        assert asked(fourth, 'session', id=sid)['store'] == moved  # the epoch recorded: no second resync
+    finally:
+        close(fourth)

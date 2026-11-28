@@ -20,8 +20,8 @@ are counted.
   list is empty until line F's leg 2 is on this branch (``WINDOW_STORE``).
 - **A record write** adds the same few steps at every size and no commit. **The first full build at 100,000** runs in
   bounded background steps (B6), and its attach does no build on the start-up path (B7).
-- **Item 65** ([ap:BQKQDF] 65): the ``quota`` and ``seat_facts`` answers' bytes and cost at 28, 64 and 500 quota
-  groups, and which narrowing of the groups leaves ``oc_backend.quota_snapshot``'s answer unchanged.
+- **Item 78** ([ap:BQKQDF] 65, 78): ``quota`` answers by login, never refused; its bytes and cost at 28, 64 and 500
+  quota groups, and ``oc_backend.quota_snapshot``'s answer unchanged on every selection.
 
 **How another line runs these cases.** Each case is ``ask(t) -> answer`` on a target with ``t.ro`` (any read-only
 connection on the fixture store), ``t.fx`` (line F's ``Fixture``) and ``t.head`` (the store's card version, for
@@ -546,7 +546,7 @@ def test_the_first_full_build_at_100000_runs_in_bounded_background_steps(tmp_pat
         store.db.close()
 
 
-# ------------------------------------------------------------------------------------------------------- item 65
+# ------------------------------------------------------------------------------------------------------- item 78
 
 LOGINS = (('personal', '2d6902ef'), ('third', 'bdf51fd6'), ('work', '451788ce'))
 FRAMES = 6  # framed records per group
@@ -611,10 +611,30 @@ def per_login(stored):
         reverse=True)[:4]]
 
 
-def test_item_65_quota_bytes_and_cost_by_group_count(tmp_path_factory, monkeypatch):
-    """Item 65's measurement, not a design: the quota and seat_facts answers at 28, 64 and 500 groups (today's
-    refusal over 64 included); (a) the whole stored answer, never refused; (c) narrowed to the newest epochs, which
-    changes an answer; and the per-login narrowing, which never does (proven on every selection here)."""
+def group_rows(records):
+    """Every stored-lane group's 4 newest timed frames, read from the records themselves (the per-group answer item
+    78 replaced), as quota rows: the independent oracle for the per-login answer."""
+    import oc_backend
+    from claude_headless.catalog import rules
+    by_group = {}
+    for record in records:
+        group = rules.quota_group(record)
+        at = record.get('last_rate_limit_at')
+        if group is None or json.loads(group)['annual'] is not None or type(at) not in (int, float) \
+                or not math.isfinite(at):
+            continue
+        by_group.setdefault(group, []).append(record)
+    return [{key: r[key] for key in questions.QUOTA_FIELDS if key in r} for rows in by_group.values() for r in sorted(
+        rows, key=lambda r: (r['last_rate_limit_at'], oc_backend.cursor_seq(r.get('last_rate_limit_cursor'))),
+        reverse=True)[:4]]
+
+
+def test_item_78_quota_answers_by_login_and_is_never_refused(tmp_path_factory):
+    """Item 78 (§4's quota row, item 65's c-prime): for each login identity the 4 newest frames across all its epochs'
+    groups, each identity-less group and the legacy one its own 4 newest; never refused for group count, and
+    seat_facts embeds it unchanged. At 28, 64 and 500 groups: its bytes and cost; its rows are exactly the per-login
+    narrowing of every group's 4 newest (read from the records); quota_snapshot answers on it as on every record for
+    every selection, identity-scoped too; and narrowing by newest epoch instead (item 65's c) would change answers."""
     import oc_backend
     found = {}
     for groups in (28, 64, 500):
@@ -624,47 +644,42 @@ def test_item_65_quota_bytes_and_cost_by_group_count(tmp_path_factory, monkeypat
         fx.live_ids = fx.all_ids[:cost.LIVE]
         t = Reader(fx)
         try:
-            result = {'groups': groups, 'records': len(records)}
-            for name, call in (('quota', lambda: catalog.quota(asked(t))),
-                               ('seat_facts', lambda: catalog.seat_facts(asked(t), socket='[ap:S00000]'))):
-                try:
-                    answer, work = t.meter.measure(call)
-                    result[name] = {'bytes': answer_bytes(answer), 'rows': len((answer.get('quota') or answer)
-                                                                               ['stored']), **work}
-                except catalog.QuestionRefused as refused:
-                    _, work = t.meter.measure(lambda: pytest.raises(catalog.QuestionRefused, call))
-                    result[name] = {'refused': str(refused), **work}
-            with monkeypatch.context() as patch:
-                patch.setattr(questions, 'GROUP_LIMIT', 10 ** 9)  # option (a): the whole stored answer, never refused
-                whole, work = t.meter.measure(lambda: catalog.quota(asked(t)))
-            result['a: whole stored answer'] = {'bytes': answer_bytes(whole), 'rows': len(whole['stored']), **work}
-            narrowed = per_login(whole['stored'])
-            top = {}  # option (c) as asked: each login's newest epoch only (identity-less groups kept)
-            for row in whole['stored']:
+            answer, work = t.meter.measure(lambda: catalog.quota(asked(t)))
+            facts, facts_work = t.meter.measure(lambda: catalog.seat_facts(asked(t), socket='[ap:S00000]'))
+            assert facts['quota'] == answer  # embedded unchanged
+            every = [Store.decode_session(raw) for (raw,) in t.ro.execute('SELECT CAST(record AS BLOB) FROM sessions')]
+            per_group = group_rows(every)
+            expected = per_login(per_group)
+            assert sorted(r['native_uuid'] for r in answer['stored']) == sorted(r['native_uuid'] for r in expected)
+            assert len(answer['stored']) <= 4 * (len(LOGINS) + 1)  # bounded by logins, never by epochs
+            top = {}  # item 65's option (c): each login's newest epoch only (identity-less groups kept)
+            for row in per_group:
                 account = oc_backend._frame_account(row) or {}
                 if account.get('identity'):
                     top[account['identity']] = max(top.get(account['identity'], -1), account['epoch'])
-            epochs_only = [row for row in whole['stored']
-                           if not (oc_backend._frame_account(row) or {}).get('identity')
+            epochs_only = [row for row in per_group if not (oc_backend._frame_account(row) or {}).get('identity')
                            or oc_backend._frame_account(row)['epoch'] == top[oc_backend._frame_account(row)['identity']]]
-            result['per-login narrowing'] = {'bytes': answer_bytes({'stored': narrowed}), 'rows': len(narrowed)}
-            every = [Store.decode_session(raw) for (raw,) in t.ro.execute('SELECT CAST(record AS BLOB) FROM sessions')]
             selections = [dict(oc_backend.DEFAULT_ACCOUNT)] + [account for account in accounts if account] + [
                 {'label': 'personal', 'epoch': 3, 'identity': None, 'config_dir': '/home/rig/personal'}]
-            changed = {'a': 0, 'per-login': 0, 'c: newest epochs only': 0}
+            scoped = {identity: catalog.quota(asked(t), identity=identity)['stored']
+                      for identity in {a['identity'] for a in selections if a.get('identity')}}
+            changed = {'quota': 0, 'identity-scoped': 0, 'c: newest epochs only': 0}
             for selection in selections:
                 def snap(rows):
                     return oc_backend.quota_snapshot(rows, now=NOW, login_at=0, account=selection)
                 truth = snap(every)
-                changed['a'] += snap(whole['stored']) != truth
-                changed['per-login'] += snap(narrowed) != truth
+                changed['quota'] += snap(answer['stored']) != truth
+                if selection.get('identity'):
+                    changed['identity-scoped'] += snap(scoped[selection['identity']]) != truth
                 changed['c: newest epochs only'] += snap(epochs_only) != truth
-            result['selections'] = len(selections)
-            result['answers changed'] = changed
-            found[groups] = result
-            assert changed['a'] == 0 and changed['per-login'] == 0, result
-            assert changed['c: newest epochs only'] > 0, result  # an older epoch's freshest frame decides personal's
-            assert ('refused' in result['quota']) == (groups > questions.GROUP_LIMIT), result
+            found[groups] = {'groups': groups, 'records': len(records), 'selections': len(selections),
+                             'quota': {'bytes': answer_bytes(answer), 'rows': len(answer['stored']), **work},
+                             'seat_facts': {'bytes': answer_bytes(facts), **facts_work},
+                             'per-group answer before item 78': {'bytes': answer_bytes({'stored': per_group}),
+                                                                 'rows': len(per_group)},
+                             'answers changed': changed}
+            assert changed['quota'] == 0 and changed['identity-scoped'] == 0, found[groups]
+            assert changed['c: newest epochs only'] > 0, found[groups]  # an older epoch's freshest frame decides
         finally:
             t.close()
-    note('item 65: quota by group count', found)
+    note('item 78: quota by login', found)
