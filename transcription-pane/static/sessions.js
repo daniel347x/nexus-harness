@@ -6176,7 +6176,7 @@
     //   id=opc-pane@renderSubagentActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Renders the conversation-only subagentActivity store between primary turns: tiny colored groups, expanded by default or header-only when hidden, after the turn and folded records; entries Inspect their call and nodes move only when misplaced.,
+    //   comment=Renders the conversation-only subagentActivity store between primary turns: tiny colored groups, expanded by default or header-only when hidden, after the turn and folded records; entries Inspect their call and nodes move only when misplaced. Each run finds its turn by the model position, as roleChanges does, and scans the resident order only when that position does not hold the turn; a run's placement is read from its own siblings.,
     // ]
     function renderActivity() {
       const host=$('history-events');if(!host)return;
@@ -6186,7 +6186,7 @@
       for(const [after,entries] of runs) {
         let refNode=null;
         if(after) {
-          const at=order.indexOf(model.lookupRow(after)?.key);if(at<0)continue;
+          const record=model.lookupRow(after),pos=record?.seq-coverage.lo,at=Number.isSafeInteger(pos) && order[pos]===record.key?pos:order.indexOf(record?.key);if(at<0)continue;
           let j=at+1;while(j<order.length && !turnRow(rowView(order[j])))j++;
           refNode=j<order.length?rowView(order[j]).node:null;
         } else {
@@ -6201,8 +6201,7 @@
         const nodes=[...byAgent].map(([agent,list])=>renderGroup(run,after,agent,list));
         for(const agent of [...run.groups.keys()])if(!byAgent.has(agent))run.groups.delete(agent);
         if(run.node.children.length!==nodes.length || nodes.some((n,i)=>run.node.children[i]!==n))run.node.replaceChildren(...nodes);
-        const kids=host.children,at=Array.prototype.indexOf.call(kids,run.node);
-        const placed=at>=0 && (refNode?kids[at+1]===refNode:at===kids.length-1);
+        const placed=run.node.parentNode===host && run.node.nextElementSibling===(refNode || null);
         if(!placed){if(refNode && host.insertBefore)host.insertBefore(run.node,refNode);else host.append(run.node);}
       }
       for(const [after,run] of state.runs)if(!keep.has(after)){run.node.remove();state.runs.delete(after);}
@@ -6440,8 +6439,9 @@
       classify();if(phase==='rows')renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=tail.length;
       // Read dots are row layout (U25 P2-C2): paint this patch's own rows from the current shared read index before the
-      // one geometry step, so restoreAnchor/stickToLatest and the samples see their final heads. controls() below still
-      // recounts and repaints every row; for these rows it changes nothing unless their read state itself changed.
+      // one geometry step, so restoreAnchor/stickToLatest and the samples see their final heads. controls() below walks
+      // no row itself; through ribbon() and U26's keyed latestBadge(), paintReads repaints only rows whose dot inputs
+      // moved, so for these rows it changes nothing unless those inputs changed.
       for(const row of [...above,...touched])if(rowView(row.key)===row)paintRead(row);
       attachRows(above);attachRows(touched);  // write phase done: sentinels last before the one geometry step; trackRows then only reads
       if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor,navIntent);
