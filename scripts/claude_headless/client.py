@@ -246,3 +246,218 @@ def required_call(client, method, **params):
     if isinstance(client, Client):
         return client.request(method, connect_wait=True, **params)
     return client.call(method, **params)
+
+
+# ---------------------------------------------------------------------------------------------- the six questions
+# Contract rev 1 [ap:HHYXMF] §4 and §10. K0: each helper answers the old way, through v1 (`state`, `list` by
+# list_all, `recoveries`, `receipt`), in its question's answer shape, with `version: None` and `fallback: True`
+# (an old host has no change number: a caller following `changes` treats such an answer as a full resync). Line B adds
+# the fast path (the question itself, on a host whose health announces `questions`). The parameters follow §4's
+# refusal rule: an unlisted parameter, a missing required one or a malformed value is refused (QuestionRefused).
+
+QUESTION_FIELDS = ('card', 'summary', 'record')
+INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title', 'ids', 'prefix', 'window', 'all')
+CHANGE_KEYS = ('role', 'program', 'socket', 'parent', 'ids')
+SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
+_FALLBACK = {'version': None, 'fallback': True}
+
+
+def _refuse(message):
+    from .catalog import QuestionRefused
+    raise QuestionRefused(message)
+
+
+def _fields(fields):
+    if fields not in QUESTION_FIELDS:
+        _refuse(f"fields must be one of {', '.join(QUESTION_FIELDS)}")
+    return fields
+
+
+def _eid(value):
+    if not isinstance(value, str) or not value.strip():
+        _refuse('a session id (cc-… or the exact uuid) is required')
+    value = value.strip()
+    return value if value.startswith('cc-') else 'cc-' + value
+
+
+def _card(record):
+    from .catalog import rules
+    return rules.card_of(record)
+
+
+def _selected(call, fields, keep=None, **selection):
+    """One v1 selection through list_all, kept by ``keep`` (a rule over the fetched row), rendered as ``fields``."""
+    rows = list_all(call, **({**selection, 'summary': True} if fields == 'summary' else selection))
+    if keep is not None:
+        rows = [row for row in rows if keep(row)]
+    return rows if fields != 'card' else [_card(row) for row in rows]
+
+
+def _page(rows):
+    return {'rows': sorted(rows, key=lambda row: str(row.get('execution_id') or row.get('id') or '')),
+            'cursor': None, 'has_more': False, **_FALLBACK}
+
+
+def _label(row, key):
+    labels = row.get('labels') if isinstance(row.get('labels'), dict) else {}
+    return labels.get(key)
+
+
+# @beacon[
+#   id=opc@ask_session,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The session question for callers (contract rev 1 §4): one session's row as card, summary or record, with its pending recovery, last receipt and newest background result on request and a model's measured window; K0 answers through state, recoveries, receipt and list_all (version None, fallback True); line B adds the fast path.,
+# ]
+def ask_session(call, id, *, fields='card', include=(), window_for=None):
+    """``session``: ``{row, version, [recovery], [last_receipt], [synthetic], [window]}``; an unknown id is row None."""
+    eid, fields = _eid(id), _fields(fields)
+    include = tuple(include or ())
+    if set(include) - set(SESSION_INCLUDES):
+        _refuse(f"include takes only {', '.join(SESSION_INCLUDES)}")
+    if window_for is not None and (not isinstance(window_for, str) or not window_for.strip()):
+        _refuse('window_for names a model')
+    try:
+        record = call('state', execution_id=eid)
+    except HostError as error:
+        if 'unknown exact execution ID' not in str(error):
+            raise
+        record = None
+    answer = {'row': None, **_FALLBACK}
+    if record is not None:
+        if fields == 'record':
+            answer['row'] = record
+        elif fields == 'summary':
+            answer['row'] = next(iter(list_all(call, execution_ids=[eid], summary=True)), None)
+        else:
+            answer['row'] = _card(record)
+    if 'recovery' in include:
+        rid = (record or {}).get('pending_recovery')
+        answer['recovery'] = next((r for r in call('recoveries', execution_id=eid) or []
+                                   if r.get('recovery_id') == rid), None) if rid else None
+    if 'last_receipt' in include:
+        mid = (record or {}).get('last_input_uuid')
+        answer['last_receipt'] = call('receipt', execution_id=eid, message_uuid=mid) if mid else None
+    if 'synthetic' in include:
+        answer['synthetic'] = (record or {}).get('last_synthetic_result')
+    if window_for is not None:
+        from .controls import compare_model
+        answer['window'] = None
+        for row in [record or {}] + list_all(call, all=True):
+            found = next((window for name, window in ((row or {}).get('context_windows') or {}).items()
+                          if type(window) is int and window > 0 and compare_model(window_for, name) == 'match'), None)
+            if found is not None:
+                answer['window'] = found
+                break
+    return answer
+
+
+def ask_live(call, *, fields='card', role=None, cursor=None, limit=None):
+    """``live``: every live record (v1 ``live: true``), optionally of one ``role``, as one page."""
+    fields = _fields(fields)
+    if role is not None and (not isinstance(role, str) or not role):
+        _refuse('role is a launch role name')
+    if cursor is not None:
+        _refuse('this host answers live in one page: no cursor to continue')
+    if limit is not None and (type(limit) is not int or limit < 1):
+        _refuse('limit is a positive integer')
+    return _page(_selected(call, fields, live=True, **({'role': role} if role else {})))
+
+
+def ask_inventory(call, by, value=None, *, fields='card', cursor=None, limit=None, newest=None, purpose=None):
+    """``inventory``: the sessions one key selects (§4), as one page (``newest: N``: the N most recently active)."""
+    from .catalog import rules
+    fields = _fields(fields)
+    if by not in INVENTORY_KEYS:
+        _refuse(f"inventory is by exactly one of {', '.join(INVENTORY_KEYS)}")
+    if cursor is not None:
+        _refuse('this host answers an inventory in one page: no cursor to continue')
+    if limit is not None and (type(limit) is not int or limit < 1):
+        _refuse('limit is a positive integer')
+    if newest is not None and (type(newest) is not int or not 1 <= newest <= 500):
+        _refuse('newest is an integer 1..500')
+    if by == 'all':
+        if purpose != 'maintenance' or value is not None:
+            _refuse("inventory by all is the maintenance export: purpose 'maintenance', no value")
+    elif purpose is not None:
+        _refuse('purpose belongs to inventory by all')
+    if by in ('role', 'program', 'socket', 'parent', 'launched_by', 'title') and (not isinstance(value, str) or not value):
+        _refuse(f'inventory by {by} needs a text value')
+    if by == 'ids' and not (isinstance(value, list) and 0 < len(value) <= 500 and all(isinstance(v, str) for v in value)):
+        _refuse('inventory by ids takes a list of 1..500 ids')
+    if by == 'prefix' and not (isinstance(value, str) and len(value) >= 8
+                               and all(c in '0123456789abcdef' for c in value.lower())):
+        _refuse('inventory by prefix takes 8 or more hex digits')
+    if by == 'window' and not (type(value) in (int, float) and value > 0):
+        _refuse('inventory by window takes seconds back, above 0')
+    if by == 'role':
+        rows = _selected(call, fields, all=True, role=value)
+    elif by == 'program':
+        rows = _selected(call, fields, programs=[value])
+    elif by == 'socket':
+        rows = _selected(call, fields, all=True, socket=value)
+    elif by == 'ids':
+        rows = _selected(call, fields, execution_ids=[_eid(v) for v in value])
+    elif by == 'prefix':
+        rows = _selected(call, fields, lambda row: str(row.get('native_uuid') or '').startswith(value.lower()), all=True)
+    elif by == 'window':
+        cutoff = time.time() - value
+        rows = _selected(call, fields, lambda row: not row.get('archived') and (rules.recency(row) or 0) >= cutoff,
+                         window_days=value / 86400)
+    elif by == 'all':
+        rows = _selected(call, fields, all=True)
+    else:
+        rows = _selected(call, fields, (lambda row: row.get('parent') == value) if by == 'parent'
+                         else (lambda row: _label(row, by) == value), all=True)
+    if newest is not None:
+        return {'rows': sorted(rows, key=lambda row: rules.recency(row) or 0, reverse=True)[:newest],
+                'cursor': None, 'has_more': False, **_FALLBACK}
+    return _page(rows)
+
+
+def ask_changes(call, since, *, fields='card', limit=None, **key):
+    """``changes``: an old host keeps no change number, so every selected session is answered (a full resync)."""
+    fields = _fields(fields)
+    if type(since) is not int or since < 0:
+        _refuse('since is a card version (an integer from an earlier answer, 0 at first)')
+    if set(key) - set(CHANGE_KEYS) or len(key) > 1:
+        _refuse(f"changes takes at most one of {', '.join(CHANGE_KEYS)}")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        _refuse('limit is a positive integer')
+    if not key:
+        rows = _selected(call, fields, all=True)
+    else:
+        (by, value), = key.items()
+        rows = ask_inventory(call, by, value, fields=fields)['rows']
+    return {'rows': rows, 'has_more': False, **_FALLBACK}
+
+
+def ask_quota(call, *, identity=None, annual=None):
+    """``quota``: on an old host, the records today's quota readers read (the default window, full records) as the
+    candidates; the choosing rule stays where it is (oc_backend.quota_snapshot, its annual lane), fed these."""
+    if identity is not None and not isinstance(identity, str):
+        _refuse('identity is an account identity')
+    if annual is not None and not (isinstance(annual, dict) and set(annual) == {'label', 'revision'}):
+        _refuse('annual is {label, revision}')
+    records = list_all(call)
+    return {'stored': records, 'annual': {'records': records} if annual is not None else None, **_FALLBACK}
+
+
+def ask_seat_facts(call, socket, *, title=None):
+    """``seat_facts``: what a seat start asks (§4, §5), the way it asks today: busy non-Manager sessions on the
+    socket and the busy seat count from the default window, a title clash at any age (at most 4), and the quota."""
+    from .catalog import rules
+    if not isinstance(socket, str) or not socket.strip():
+        _refuse('seat_facts needs a socket')
+    if title is not None and (not isinstance(title, str) or not title):
+        _refuse('title is text')
+    records = list_all(call)
+    on_socket = {row.get('execution_id') for row in list_all(call, socket=socket)}
+    busy = [row for row in records if rules.is_busy(row)]
+    answer = {'busy_on_socket': [_card(row) for row in busy
+                                 if row.get('execution_id') in on_socket and row.get('role') != 'Manager'],
+              'seats_busy': sum(1 for row in busy if row.get('role') in ('worker', 'helper', 'base')),
+              'title_taken': [_card(row) for row in list_all(call, all=True) if _label(row, 'title') == title][:4]
+              if title is not None else [],
+              'quota': ask_quota(call), **_FALLBACK}
+    return answer

@@ -34,6 +34,7 @@ from .delete_guard import check as check_delete
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
 from . import adoption, channels
+from . import agenda, catalog, frontdoor, metrics, reader  # contract rev 1 §10's seams
 from .call_timing import CallTimings
 from .stdio_probe import probe as stdio_probe_check, PROBE_BUDGET_SECONDS as STDIO_PROBE_BUDGET_SECONDS
 
@@ -430,46 +431,9 @@ anything live or busy regardless of age. `all: true` answers everything, `window
 `execution_ids` (asking by id) every named session; `state` always answers any one session."""
 
 
-def list_recency(record):
-    """The newest moment the record knows of: its last output, input, generation start or first launch (None = no
-    timestamp at all, which is never taken for old)."""
-    stamps = [record.get(key) for key in ('last_activity_at', 'last_input_at', 'context_generation_started_at',
-                                          'first_launched_at')]
-    stamps = [value for value in stamps if type(value) in (int, float) and math.isfinite(value)]
-    return max(stamps) if stamps else None
-
-
-def list_kept_regardless_of_age(record):
-    """Live or busy: an owner not proved gone, an input awaiting its result, or a pending recovery."""
-    from .settlement import owner_proved_gone
-    return bool(not owner_proved_gone(record) or record.get('pending_message_uuids') or record.get('pending_recovery'))
-
-
-LIST_ENDED_STATES = ('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected')
-"""The states the pane's ClaudeFacade._ended calls ended (beside an owner gone or draining, or an exit code)."""
-
-
-def list_live(record):
-    """``list(live=True)``'s rule: every record the pane does not call ended (ClaudeFacade._ended: an ended state, an
-    owner gone or draining, or an exit code), plus every one :func:`list_kept_regardless_of_age` keeps. A superset of
-    the pane's live rows, never a subset: the pane re-filters, and a subset would hide a row."""
-    ended = (record.get('state') in LIST_ENDED_STATES or record.get('owner') in ('gone', 'draining')
-             or record.get('exit_code') is not None)
-    return not ended or list_kept_regardless_of_age(record)
-
-
-_PROGRAM_HANDLE = re.compile(r'\[ap:([A-Z0-9]{6})\]')
-_PROGRAM_CORE = re.compile(r'[A-Z0-9]{6}')
-
-
-def list_program(record):
-    """The record's program core by the pane's own rule (ClaudeFacade._lineage): ``program`` that is exactly
-    ``[ap:CORE]`` (six capitals or digits), else the launch label ``program_core``; None when neither is a core."""
-    labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
-    program = record.get('program') if isinstance(record.get('program'), str) else ''
-    found = _PROGRAM_HANDLE.fullmatch(program.strip())
-    core = found.group(1) if found else labels.get('program_core')
-    return core if isinstance(core, str) and _PROGRAM_CORE.fullmatch(core) else None
+# The list rules live in catalog/rules.py (contract rev 1 §3: one copy); these names stay as re-exports.
+from .catalog.rules import (LIST_ENDED_STATES, _PROGRAM_CORE, _PROGRAM_HANDLE, is_kept as list_kept_regardless_of_age,  # noqa: E402,F401
+                            is_live as list_live, program_of as list_program, recency as list_recency)
 
 
 # Observer publication is background bookkeeping: one pass every OBSERVER_PUBLISH_CADENCE seconds (its own outage retry
@@ -2266,7 +2230,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership, skipping tombstones and finished records (finished_at_start) and counting both in startup. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership, skipping tombstones and finished records (finished_at_start) and counting both in startup; attach the Catalog, metrics, front door, Reader and agenda (contract rev 1 §10: each None until its line lands) before reconstruction. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2339,6 +2303,14 @@ class Host:
         self.observer_recovery = ObserverRecovery(self.store)
         self.observer_switch = None
         self.observer_publications = {}
+        # Contract rev 1 §10's seams: what attached modules add to health and run with serve; each attach answers None
+        # (nothing attached) or its module's object, attached before reconstruction so its record writes are seen.
+        self.health_parts, self.serve_parts = [], []
+        self.catalog = catalog.attach(self)
+        self.metrics = metrics.attach(self)
+        self.frontdoor = frontdoor.attach(self)
+        self.reader = reader.attach(self)
+        self.agenda = agenda.attach(self)
         self.supervisor_task = None
         self.rows_backfill_task = None
         self.forget_task = None
@@ -3338,12 +3310,12 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Consume the existing UUID ticket once. Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged.,
+    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
                      workflowy_url=None, owning_conductor=None, context_target=None, labels=None,
-                     fork_from=None, fork_self_binding=None, admission_id=None, login=None):
+                     fork_from=None, fork_self_binding=None, admission_id=None, login=None, preconditions=None):
         """``fork_from`` (a ``cc-`` id) launches a fork of that base: a new session with the base's whole
         conversation (``--resume BASE --fork-session --session-id NEW``), built from the base's stored
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
@@ -3388,6 +3360,8 @@ class Host:
             raise ValueError('account admission must name this exact launch UUID')
         account, fork_login, recovery_id, credential, monthly_expected, monthly_binding, warned = admitted[1:]
         async with self.launch_lock, launch_gate(self.root):
+            catalog.check_launch(self, {'native_uuid': sid, 'role': role, 'socket_handle': socket_handle, 'resume': resume,
+                                        'fork_from': fork_from, 'preconditions': preconditions})  # contract rev 1 §5
             old = self.store.get('sessions', sid)
             if recovery_id:
                 self.check_expiry_admission(sid, recovery_id, old, resume, account)
@@ -4388,7 +4362,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. Health advertises the supervision-owned bridge and its inbox capability; after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. Health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -4402,7 +4376,7 @@ class Host:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
             from .collection import NATIVE_PROOF
-            return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
+            answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
@@ -4483,6 +4457,9 @@ class Host:
                     # first_launched_at and last_input_uuid on records.
                     'seat_interface': 1,
                     'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
+            for part in self.health_parts:
+                answer.update(part())  # attached modules' health (contract rev 1 §6, §10)
+            return answer
         if method == 'launch':
             return await self.launch(**params)
         if method == 'use_account':
@@ -4670,6 +4647,9 @@ class Host:
                 return
             while True:
                 packet = await read_packet(reader)
+                if self.frontdoor is not None and self.frontdoor.take(packet, reader, writer):
+                    return  # the front door took it: handed to the Reader, or answered (contract rev 1 §6)
+                timing = self.metrics.begin(packet) if self.metrics is not None else None
                 try:
                     if packet.get('method') == 'subscribe':
                         work = asyncio.create_task(self.dispatch(packet))
@@ -4691,14 +4671,21 @@ class Host:
                     response = {'ok': False, 'error': type(error).__name__,
                                 'message': str(error) if isinstance(error, (ValueError, RuntimeError))
                                 else 'infrastructure failure; inspect state/private records'}
+                reply, ok = None, response['ok']
                 try:
-                    await write_packet(writer, response)  # only this client waits on its own socket
+                    reply = await write_packet(writer, response)  # only this client waits on its own socket
                 except ValueError:
-                    await write_packet(writer, {'ok': False, 'error': 'oversize_response',
+                    ok = False
+                    reply = await write_packet(writer, {'ok': False, 'error': 'oversize_response',
                         'message': 'response exceeds 64 MiB; read raw records in slices'})
+                finally:
+                    if timing is not None:
+                        self.metrics.end(timing, reply, ok)
         except (asyncio.IncompleteReadError, ConnectionError, ValueError, OSError):
             pass
         finally:
+            if self.metrics is not None:
+                self.metrics.release()
             writer.close()
             try:
                 await writer.wait_closed()
@@ -4762,9 +4749,11 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Start adopted catch-up, then own the bound channel, readiness, supervision and row lifecycle. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
+    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel, readiness, supervision and row lifecycle; the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
     # ]
     async def serve(self):
+        for part in self.serve_parts:
+            await part.start()  # attached modules (contract rev 1 §10), before anything else runs on this loop
         adoption.start(self)
         await asyncio.sleep(0)  # each adopted catch-up holds its Send gate before any client can connect
         private_dir(self.socket_path.parent)
@@ -4807,6 +4796,7 @@ class Host:
             if handles_term:
                 loop.remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, prior_term)
+            await asyncio.gather(*(part.stop() for part in reversed(self.serve_parts)), return_exceptions=True)
             self.channel_tail_task.cancel()
             await asyncio.gather(self.channel_tail_task, return_exceptions=True)
             if self.forget_task:

@@ -462,28 +462,8 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
 
 # ------------------------------------------------------------------------------------ busy and quota (D5)
 
-# @beacon[
-#   id=oc-backend@seat_busy,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=Whether one host record is live work: launching, accepted input, a native turn, background tasks or retry, a scheduled recovery (it will wake the seat) or unknown ownership; the socket guard and the seat cap both use it.,
-# ]
-def seat_busy(record: dict) -> bool:
-    """True while a host record may still do work. Unknown ownership counts as busy; so does a pending recovery,
-    which will wake the seat later (the fallback trap, recon §5)."""
-    if record.get("owner") == "unknown" or record.get("state") == "ownership_unknown":
-        return True
-    if record.get("state") in ("launching", "initializing"):
-        return True
-    if record.get("pending_message_uuids") or record.get("pending_recovery"):
-        return True
-    if record.get("owner") in ("host", "draining"):
-        if record.get("native_session_state") in ("running", "requires_action"):
-            return True
-        if (record.get("background_unsettled") or record.get("background_tasks") or record.get("native_retry_active")
-                or record.get("native_queued_turns") or record.get("native_wake_pending")):
-            return True
-    return False
+# The busy rule lives in claude_headless/catalog/rules.py (contract rev 1 §3: one copy); the name stays here.
+from claude_headless.catalog.rules import is_busy as seat_busy  # noqa: E402,F401
 
 
 QUOTA_ALLOWED_STATUSES = ("allowed", "allowed_warning")

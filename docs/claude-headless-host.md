@@ -1484,6 +1484,26 @@ then end that host using its verified PID/start witness. There is no automatic s
 or safe "kill everything" command. Stopping a host with live CLI processes can leave uncertain
 ownership/effects; never treat a disappearing pane/socket/PID alone as permission to replace them.
 
+## Catalog, questions and the Reader
+
+The host's read side, built on branch `host-architecture` to contract rev 1 (Workflowy [ap:HHYXMF]); each line fills its own sub-heading when it lands.
+
+### Line F · rig and guards
+
+### Line A · store and cards
+
+### Line B · the Reader
+
+### Line C1 · seats
+
+### Line C2 · views and tools
+
+### Line C3 · History and usage
+
+### Line D · the App
+
+### Line E · core hygiene
+
 ## Seats through the oc_* scripts
 
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,

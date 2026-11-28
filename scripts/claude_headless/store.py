@@ -231,6 +231,11 @@ class Store:
         self.seq_floor = 0      # after a rolled-back batch: no later event reuses a seq it handed out
         self.synced = set()     # raw files whose directory entry this process has fsynced
         self.rows_writer = None  # the host installs its synchronous append hook, never a second connection
+        # The Catalog's seams (contract rev 1 §2, §10; None until a Catalog attaches): record_hook(sid, record, text) runs
+        # inside the record's own transaction at both record-write points; commit_hook(committed) after the commit,
+        # or with False when the write failed or rolled back. Neither may raise.
+        self.record_hook = None
+        self.commit_hook = None
         self._rows_counters = None
         self.rows_changed, self.rows_deleted = set(), {}  # touched sids / pending events deleted in this batch
         # sid -> (record, its committed JSON) in table order: the session records as the table holds them, filled by
@@ -330,7 +335,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session; only a successful outer commit publishes session-record and row-health caches, rollback discards row touches and drops the record cache, and no later event reuses a rolled-back cursor.,
+    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session, each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes session-record and row-health caches (commit_hook True), rollback discards row touches, drops the record cache and calls commit_hook False, and no later event reuses a rolled-back cursor.,
     # ]
     @contextmanager
     def batch(self):
@@ -359,6 +364,8 @@ class Store:
             for sid, record in self.dirty.items():
                 text = json.dumps(record, ensure_ascii=False)
                 self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, text))
+                if self.record_hook is not None:
+                    self.record_hook(sid, record, text)  # the Catalog's card, in this same transaction
                 written.append((sid, text))
             self.db.commit()
         except BaseException:
@@ -368,8 +375,12 @@ class Store:
                 self.db.rollback()
             except sqlite3.Error:
                 pass
+            if self.commit_hook is not None:
+                self.commit_hook(False)
             raise
         else:
+            if self.commit_hook is not None:
+                self.commit_hook(True)
             self.cache_sessions(written)
             if self._rows_counters is not None:
                 try:
@@ -453,10 +464,16 @@ class Store:
             return
         try:
             self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
+            if self.record_hook is not None:
+                self.record_hook(sid, body, data)  # the Catalog's card, in this same transaction
             self.commit()
         except BaseException:
             self.session_cache = None  # what the table holds now is unknown here: the next read decodes it again
+            if self.commit_hook is not None:
+                self.commit_hook(False)
             raise
+        if self.commit_hook is not None:
+            self.commit_hook(True)
         self.cache_sessions([(sid, data)])
 
     @staticmethod

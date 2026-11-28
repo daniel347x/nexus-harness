@@ -1476,17 +1476,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
 
 # ------------------------------------------------------------------------------------ sockets
 
-def session_row(record: dict) -> dict:
-    """One host record in the shape the oc_* listings use (an OpenCode session dict's useful fields)."""
-    labels = record.get("labels") or {}
-    return {"id": record.get("execution_id"), "backend": "claude", "title": labels.get("title") or "",
-            "kind": labels.get("kind") or record.get("role"), "quick": bool(labels.get("quick")),
-            "role": record.get("role"), "agent": record.get("agent"), "program": record.get("program"),
-            "socket": record.get("socket"), "parent": record.get("parent"),
-            "model": record.get("requested_model"), "effort": record.get("requested_effort"),
-            "created": record.get("first_launched_at") or record.get("context_generation_started_at"),
-            "busy": seat_busy(record), "state": record.get("state"), "owner": record.get("owner"), "labels": labels,
-            "archived": bool(record.get("archived"))}   # a tombstone: trimmed into 📦 History, never resumable
+# The card body's base rule lives in claude_headless/catalog/rules.py (contract rev 1 §2, §3: one copy).
+from claude_headless.catalog.rules import card_of as session_row  # noqa: E402,F401
 
 
 # @beacon[

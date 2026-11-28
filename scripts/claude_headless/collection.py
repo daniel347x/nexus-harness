@@ -7,6 +7,7 @@ that one process (logged), never a whole version, and never closes it.
 import asyncio
 import re
 
+from .catalog import rules
 from .settlement import settlement_blockers
 
 READBACK_FRESH_SECONDS = 30.0  # certificate validity only, never a native execution deadline
@@ -30,54 +31,9 @@ def well_formed_version(value):
     return isinstance(value, str) and _VERSION.fullmatch(value) is not None
 
 
-# @beacon[
-#   id=opc@collection_refusal,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Version-independent collector admission: the plain reason this one process may not be collected (a missing or malformed native capability signal), or None.,
-# ]
 def collection_refusal(session):
-    """Why this process may not be collected, or None: its own native capability evidence.
-
-    Never a version check. Every signal is read from this generation's own native output, so a
-    Claude Code release that drops or renames one refuses exactly the processes that lack it.
-    """
-    record = session.record
-    launch = record.get('launch') or {}
-    if not isinstance(launch, dict):
-        return 'launch record malformed'
-    envelope = launch.get('collector_envelope') or {}
-    if not isinstance(envelope, dict) or envelope.get('eligible') is not True:
-        return 'launch envelope not collectable: ' + '; '.join(
-            (envelope.get('reasons') if isinstance(envelope, dict) else None) or ['no qualified envelope'])
-    settings = record.get('native_effective_settings')
-    if not isinstance(settings, dict) or record.get('native_effective_settings_generation') != session.generation:
-        return 'no native effective-settings readback for this generation'
-    for key in ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode'):
-        if settings.get(key) is not False:
-            return f'native effective setting {key} is not reported false'
-    if settings.get('hooks'):
-        return 'native effective settings carry hooks'
-    for key, value in settings.items():
-        feature = ''.join(character.lower() for character in key if character.isalnum())
-        if any(part in feature for part in ('suggestion', 'progresssummar', 'sidequestion', 'observer', 'monitor', 'cron')):
-            if value not in (None, False, 0, '', '0', 'false'):
-                return f'native effective setting {key} enables an auxiliary feature'
-    env = settings.get('env')
-    if not isinstance(env, dict):
-        return 'native effective settings report no env block'
-    if env.get('DISABLE_CRON') != '1':
-        return 'native effective env does not report DISABLE_CRON=1'
-    if not any(env.get(name) == '1' for name in
-               ('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS', 'CLAUDE_CODE_SDK_READS_SESSION_STATE')):
-        return 'native effective env does not report session-state events on'
-    turned = any(record.get(key) is not None for key in
-                 ('primary_turn_cursor', 'last_result_cursor', 'last_assistant_cursor'))
-    if turned and record.get('native_state_push_cursor') is None:
-        return 'ran a turn but never pushed session_state_changed (session-state events missing)'
-    if record.get('unknown_system_subtypes'):
-        return 'unrecognised native system subtype(s): ' + ', '.join(record['unknown_system_subtypes'])
-    return None
+    """One live session's collector refusal: the pure rule moved to catalog/rules.py (contract rev 1 §3)."""
+    return rules.collection_refusal(session.record, session.generation)
 
 
 def eligible(session):

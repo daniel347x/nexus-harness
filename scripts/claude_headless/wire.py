@@ -81,9 +81,11 @@ async def read_packet(reader):
 
 
 async def write_packet(writer, value):
+    """Write one framed packet; answers its payload size in bytes (the core's metrics hook reads it)."""
     payload = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     if len(payload) > IPC_LIMIT:
         raise ValueError('IPC response exceeds 64 MiB; use raw slice reads')
     writer.write(struct.pack('!Q', len(payload)))
     writer.write(payload)
     await writer.drain()
+    return len(payload)
