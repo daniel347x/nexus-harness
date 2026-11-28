@@ -261,6 +261,51 @@ def exact_cut(host, path):
     return True
 
 
+# @beacon[
+#   id=opc@rig.GcPauses,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The rig host's garbage-collection recorder (gc.callbacks, the core's own process only, installed after the Reader's fork parent is forked): collections and milliseconds by generation and the last 256 collections of 20 ms or more with their end time, as the health part rig_gc, so a long step on the core can be told apart from a stop-the-world collection inside it.,
+# ]
+class GcPauses:
+    """Every garbage collection in this process (``gc.callbacks``), as the health part ``rig_gc``: collections and
+    milliseconds by generation, and the last 256 collections of ``LONG_MS`` or more (``at`` their end, wall clock, as
+    a slow step's ``at`` is), so the rig can say whether a long step on the core held a collection. A collection stops
+    every Python thread whichever thread starts it, so all of them count."""
+
+    LONG_MS = 20.0
+
+    def __init__(self):
+        import collections
+        self.began = None
+        self.count, self.ms = [0, 0, 0], [0.0, 0.0, 0.0]
+        self.long = collections.deque(maxlen=256)
+
+    def callback(self, phase, info):
+        if phase == 'start':
+            self.began = time.perf_counter()
+            return
+        if self.began is None:
+            return
+        ms, self.began = (time.perf_counter() - self.began) * 1000, None
+        generation = min(2, max(0, int(info.get('generation') or 0)))
+        self.count[generation] += 1
+        self.ms[generation] += ms
+        if ms >= self.LONG_MS:
+            self.long.append({'at': round(time.time(), 3), 'ms': round(ms, 3), 'generation': generation,
+                              'collected': info.get('collected')})
+
+    def install(self):
+        import gc
+        gc.callbacks.append(self.callback)
+        return self
+
+    def view(self):
+        import gc
+        return {'collections': list(self.count), 'ms': [round(value, 1) for value in self.ms], 'long': list(self.long),
+                'long_ms': self.LONG_MS, 'thresholds': list(gc.get_threshold()), 'frozen': gc.get_freeze_count()}
+
+
 class SplitPart:
     """K0's serve part: time only the serving loop."""
 
@@ -354,9 +399,12 @@ def main(argv=None):
                               'pid': reader.fork_parent(host_lock_fd=None, mode=args.reader)}), flush=True)
         except (OSError, RuntimeError) as error:
             print(json.dumps({'rig_host': 'no_reader', 'error': f'{type(error).__name__}: {error}'}), flush=True)
+    pauses = GcPauses().install()  # after the fork parent: the core's own collections, not its children's
     started = time.monotonic()
     host = Host(root, socket_path, launch_builder=builder, auth_check=auth,
                 stdio_proof={'ok': True, 'reason': 'rig stand-in agents'})
+    if getattr(host, 'health_parts', None) is not None:  # K0's hook; a tree before K0 reports no rig_gc
+        host.health_parts.append(lambda: {'rig_gc': pauses.view()})
     if split is not None:
         host.health_parts.append(lambda: {'rig_split': split.view()})
         host.serve_parts.insert(0, SplitPart(split))

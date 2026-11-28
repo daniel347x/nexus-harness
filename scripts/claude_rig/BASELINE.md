@@ -259,6 +259,58 @@ and B5's page p99 is 60 ms. Evidence: `oc-scratch/opencode-companion/host-archit
 (`b10.json`, `b10.md`). Command: `CLAUDE_RIG=b10 CLAUDE_RIG_OUT=/abs/out bash scripts/run_tests.sh
 scripts/claude_rig/test_rig.py` (background, about 13 minutes).
 
+## B10 at the mix after line C (rig `b10`, leg 6, 2026-11-28 13:09 EST)
+
+The branch's head `52302577` (tree `cbb16671`: K0, F, A and A2, B, C1–C4, R1, D2) with the Reader on, **rows in file
+mode** (R1's projector) and sync inline; the machine to this run alone (load average 6.7, max 8.2; 3% of 192 cores
+busy; no other rig, no Conversation view lane). 100,000 records (cold start 32.7 s; the Catalog's first build 40.6 s,
+awaited); 500 stand-ins; 150 streaming for 435 s; the 200 callers of **`callers.MIX` after line C** (each converted
+caller asks its question, each row's source in the docstring; the App's rows, line D's, still v1); one Send a second
+from the probe. Against leg 4 two things changed: the mix and the rows mode. p99 ms:
+
+| phase | s | B1 hook | B2 Send (host) | B6 longest | busy | B3 state · seat_facts · quota | B3 session (probe) | B4 cards · walk | B5 list · question page | callers failed | Reader: handed / refused / busy | CPU core / Reader |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| baseline | 62 | 1,735 | 3,714 (≤ 10) | 81 | 99.9% | 6,178 · 5,667 · 6,246 | 5,725 | 11,156 · 31,117 | 9,189 · 8,078 | 46 of 2,006 | 1,726 / 0 / 0 | 0.33 / 1.75 |
+| stopped (back after 10.1 s) | 43 | 4,717 | 6,401 (≤ 10) | **3,011** | 99.9% | 5,792 · 4,416 · 5,999 | 6,797 | 8,680 · 24,809 | 7,890 · 7,290 | 370 of 1,582 | 1,038 / 143 / 0 | 0.40 / — |
+| frozen 60 s | 64 | 1,907 | 4,450 (≤ 20) | < 50 | 99.9% | 8,891 · — · 9,625 | none answered | none | 10,154 · — | 2,276 of 2,976 | 305 / 924 / 0 | 0.33 / 0.22 |
+| recovered | 25 | 1,856 | 3,762 (≤ 20) | 180 | 99.9% | none | none | none | none | 471 of 661 | 308 / 0 / 40 | 0.36 / 2.14 |
+| flooded (600 at once) | 31 | 1,860 | 5,391 (≤ 20) | < 50 | 99.9% | none | none | none | none | 800 of 1,040 | 884 / 44 / 490 | 0.34 / 2.05 |
+| slow and abandoned (16, 64) | 41 | 1,866 | 4,521 (≤ 20) | 67 | 99.9% | none | none | none | none | 1,028 of 1,390 | 653 / 0 / 219 | 0.34 / 2.03 |
+| tail | 104 | 1,885 | 4,272 (≤ 20) | 105 | 99.9% | 11,953 · — · — | none | none | none | 2,024 of 2,893 | 1,118 / 0 / 5 | 0.31 / 1.86 |
+| readers only | 61 | (stragglers) | p50 11.6, max 3,031 (≤ 50) | < 50 | 13.9% | 11,767 · 10,751 · 7,802 | 10,306 | 11,732 · 47,352 | 11,909 · 10,779 | **240 of 1,455** | 1,012 / **0 / 0** | 0.07 / 1.77 |
+
+- **B1, B2 and B6 fail in every streaming phase.** The core is 99.9% busy in all of them although the row projection
+  runs in its own process: inline sync keeps W1's write path on the core's thread (R2's group mode, still being
+  tuned, is the next measurement). Against leg 4 B1 and B2 are about halved (1.7–1.9 s against 3.0–3.8 s; 3.7–6.4 s
+  against 5.9–17.5 s) and the longest steps are mostly lower (`NativeSession.stdout` batches, 66–180 ms), but for one
+  **3,011 ms step in `BaseSelectorEventLoop._accept_connection` while the Reader was stopped** (once; the cause is
+  not identified here; the front door's).
+- **The flood** raises B2 1.45 times (5.4 s against 3.7 s; leg 4: 2 times); 251 connects found the listen backlog
+  full (`HostNotSent`), and the Reader refused 452 of the 600 as busy.
+- **The Reader at the mix after line C, with the core idle** (`readers_only`, item 73): it **refuses nothing** (0 of
+  1,012 hand-offs; leg 4 at today's mix: 2,460 refusals, 89% of calls failed) but **serves nothing within budget**:
+  every verb's p99 is 7.8–11.9 s at the callers and 10.3–11.7 s at the probe, 240 of 1,455 calls (16%) passed their
+  12 s deadline (`HostReplyLost`: no reply in time), 135 requests were queued at the end, and the Reader answered
+  16.5 a second at 1.77 cores: about 107 ms of its CPU per answer, against 27 ms for a quiet list page. So it is
+  capacity, as at today's mix, now as queueing rather than refusal. By count × quiet cost, **73% of its work is the
+  App's rows** (line D's, not converted yet: the live set 38%, Programs 30%, Managers 6%), wait loops 8.5%, views and
+  tools 7% (`view --running`'s whole read never got its first page inside 12 s), seat starts 6%.
+- **The write-ahead log**: 8 MB at the start, 2.0 GB at the end of the freeze (13,392 of 484,841 frames checkpointed:
+  the frozen Reader's snapshot pins it), 7.25 GB at most; 20 s and 30 s after the run every one of 1,759,226 frames
+  was checkpointed and the log still (item 33 **passes**). The file keeps its 7.25 GB.
+- Throughput holds: 1,000,490 frames written and indexed, caught up 0.34 s after. The core's memory 6,883 MB at most
+  (B9 unchanged).
+
+Quiet, the Reader on, each read alone with 500 stand-ins idle (p50 / p99 ms): `state` 0.7 / 1.2, `session` 1.3 /
+3.7, `seat_facts` 3.0 / 4.1, `quota` 3.1 / 3.5, `live` as cards (500) 9.9 / 10.3, `health` 0.9 / 1.6, a v1 `list`
+page 27 / 53, a question page 18 / 26; whole selections: `inventory by socket` as cards 0.9 (one page), `by fault`
+1.3, `by role` Manager as summaries 703 (37 pages, 3,645 rows), the NOW window 1.2 s (48 pages), the 7-day window
+1.6 s (61 pages), the 14-day full-record walk 3.0 s, every record as summaries 31.1 s (1,005 pages). Quiet B3 and B4
+hold; a question page holds B5, a v1 page is just over (53 ms). Evidence:
+`oc-scratch/opencode-companion/host-architecture-f/b10-postc/` (`b10.json`, `b10.md`), log `b10-postc.log`; the toy
+smoke `smoke-b10-postc/`. Command: `CLAUDE_RIG=b10 CLAUDE_RIG_ROWS=file CLAUDE_RIG_HOST_REF=<sha>
+CLAUDE_RIG_OUT=/abs/out bash scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 13 minutes).
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |

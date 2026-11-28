@@ -696,11 +696,17 @@ def w1(rig):
 
 
 def window(before, after, start):
-    """The streaming window alone, from two health answers: steps over 50 ms, the longest, the thread's busy share,
-    and each verb's count and bucketed p99 in the window (the host's own clock)."""
+    """The streaming window alone, from two health answers: steps over 50 ms, the longest (each marked with the
+    milliseconds of garbage collection inside it, ``gc_ms``), the thread's busy share, each verb's count and bucketed
+    p99 in the window (the host's own clock), and the core's collections in it (``gc``, from the rig host's
+    ``rig_gc``)."""
     from claude_headless.metrics import BUCKETS_MS, bucket_p
     b, a = before.get('slow_steps') or {}, after.get('slow_steps') or {}
     inside = [entry for entry in a.get('recent') or [] if entry.get('at', 0) >= start]
+    collected = gc_window(before, after, start)
+    every = [entry for entry in (after.get('rig_gc') or {}).get('long') or [] if entry.get('at', 0) >= start]
+    for entry in inside:
+        entry['gc_ms'] = gc_inside(every, entry['at'] - entry['ms'] / 1000, entry['at'])
     verbs_before = {row['verb']: row for row in (before.get('verbs') or {}).get('rows', [])}
     verbs = {}
     for row in (after.get('verbs') or {}).get('rows', []):
@@ -718,7 +724,40 @@ def window(before, after, start):
             'longest_steps': sorted(inside, key=lambda entry: -entry['ms'])[:10],
             'recent_covers_window': stalls <= len(inside),
             'busy_fraction': round(((a.get('busy_s') or 0) - (b.get('busy_s') or 0)) / elapsed, 4) if elapsed else None,
-            'verbs': verbs, 'send_p99_ms_host': (verbs.get('send') or {}).get('p99_ms'), 'buckets_ms': list(BUCKETS_MS)}
+            'verbs': verbs, 'send_p99_ms_host': (verbs.get('send') or {}).get('p99_ms'), 'buckets_ms': list(BUCKETS_MS),
+            'gc': collected}
+
+
+def gc_window(before, after, start):
+    """The core's garbage collections between two health answers (the rig host's ``rig_gc``): collections and
+    milliseconds by generation, and every collection of 20 ms or more that ended in the window; None from a host
+    without the recorder."""
+    b, a = before.get('rig_gc'), after.get('rig_gc')
+    if not a:
+        return None
+    b = b or {'collections': [0, 0, 0], 'ms': [0.0, 0.0, 0.0]}
+    long = [entry for entry in a.get('long') or [] if entry.get('at', 0) >= start]
+    return {'collections': [x - y for x, y in zip(a['collections'], b['collections'])],
+            'ms': [round(x - y, 1) for x, y in zip(a['ms'], b['ms'])],
+            'max_ms': max((entry['ms'] for entry in long), default=0), 'over_50ms': sum(e['ms'] >= 50 for e in long),
+            'long': sorted(long, key=lambda entry: -entry['ms'])[:10], 'long_ms': a.get('long_ms')}
+
+
+def gc_line(collected):
+    """One report line of a window's collections: by generation, the longest, how many of 50 ms or more."""
+    if not collected:
+        return 'not recorded (a host without the rig recorder)'
+    return (f"{collected['collections']} collections by generation, {collected['ms']} ms; longest "
+            f"{collected['max_ms']} ms, {collected['over_50ms']} of 50 ms or more")
+
+
+def gc_inside(long, began, ended):
+    """Milliseconds of these long collections that fell inside one step (``[began, ended]``, wall clock)."""
+    total = 0.0
+    for entry in long:
+        start = entry['at'] - entry['ms'] / 1000
+        total += max(0.0, min(ended, entry['at']) - max(began, start)) * 1000
+    return round(total, 1)
 
 
 def report(result):
@@ -744,6 +783,7 @@ def report(result):
              f"in the window {(result.get('window') or {}).get('stalls_over_50ms')} · thread busy in the window "
              f"{(result.get('window') or {}).get('busy_fraction')} · whole run incl. launches: longest "
              f"{budgets.get('B6_longest_step_ms_whole_run')} ms · loop lag 60 s {result.get('loop_lag_ms_max_60s')}",
+             f"- the core's garbage collections in the window: {gc_line((result.get('window') or {}).get('gc'))}",
              f"- host-side Send p99 in the window {budgets.get('B2_send_p99_ms_host')} ms (bucket bound)",
              f"- host memory max {result['host'].get('rss_mb_max')} MB · CPU {result['host'].get('cpu_fraction')} of a core",
              f"- pass: {budgets.get('pass')}"]
@@ -1201,7 +1241,8 @@ def full_budgets(result):
                'question_page_p99_ms_quiet': p99(q, 'quiet inventory'),
                'question_page_p99_ms_storm': p99(verbs, 'inventory')},
         'B6': {'longest_step_ms_storm': window_.get('longest_step_ms'), 'steps_over_50ms_storm': window_.get('stalls_over_50ms'),
-               'busy_fraction_storm': window_.get('busy_fraction')},
+               'busy_fraction_storm': window_.get('busy_fraction'), 'gc_storm': gc_line(window_.get('gc')),
+               'longest_step_gc_ms_storm': ((window_.get('longest_steps') or [{}])[0]).get('gc_ms')},
         'B7': {'start_s_small_cold': (result.get('small') or {}).get('start_s'),
                'start_s_cold': (result.get('cold') or {}).get('start_s'), 'start_s_warm_500_live': w.get('start_s'),
                'adopted_at_start': (w.get('found_at_start') or {}).get('adopted')},
@@ -1399,7 +1440,8 @@ def b10_numbers(phase, answers, probed, calls):
         'B4': {'live_cards_ms': probe['live'], 'live_walk_ms_callers': verbs.get('walk:live')},
         'B5': {'list_page_ms_callers': verbs.get('list'), 'question_page_ms_callers': verbs.get('inventory')},
         'B6': {'longest_step_ms': longest, 'steps_over_50ms': window_.get('stalls_over_50ms'),
-               'busy_fraction': window_.get('busy_fraction'), 'loop_lag_ms_60s': phase.get('loop_lag_ms')},
+               'busy_fraction': window_.get('busy_fraction'), 'loop_lag_ms_60s': phase.get('loop_lag_ms'),
+               'longest_step_gc_ms': ((window_.get('longest_steps') or [{}])[0]).get('gc_ms'), 'gc': window_.get('gc')},
         'callers': {'calls': len(mine), 'failed': sum(not entry['ok'] for entry in mine),
                     'errors': tally(entry.get('error') for entry in mine if not entry['ok'])},
         'reader': {'state': after.get('state'), 'pid': after.get('pid'), 'restarted': restarted, **link, **reader,
@@ -1597,10 +1639,11 @@ def report_b10(result):
              f"- write-ahead log: {json.dumps(storm.get('wal'))}",
              f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}", '',
              '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
-             '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest | >50 ms | busy | B3 session | '
-             'B3 state | B3 seat_facts · quota | B4 live cards | B4 live walk | B5 list page | B5 question page | '
-             'callers failed | Reader handed / refused / busy | CPU core / Reader / rig | B\'s probe p99 | case |',
-             '|' + '---|' * 22]
+             '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest (its GC) | >50 ms | busy | '
+             'GC longest · ≥ 50 ms | B3 session | B3 state | B3 seat_facts · quota | B4 live cards | B4 live walk | '
+             'B5 list page | B5 question page | callers failed | Reader handed / refused / busy | '
+             'CPU core / Reader / rig | B\'s probe p99 | case |',
+             '|' + '---|' * 23]
 
     def p(value):
         return '' if not value else value.get('p99')
@@ -1614,8 +1657,11 @@ def report_b10(result):
         lines.append(
             f"| {phase['name']} | {phase['seconds']} | {phase.get('streams')} | {p(b1.get('hook_ms'))} | "
             f"{p(b1.get('permission_ms'))} | "
-            f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms') or '<50'} | "
-            f"{b6.get('steps_over_50ms')} | {b6.get('busy_fraction')} | {p(b3.get('session_ms'))} | "
+            f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms') or '<50'}"
+            f"{'' if not b6.get('longest_step_ms') or b6.get('longest_step_gc_ms') is None else ' (' + str(b6['longest_step_gc_ms']) + ')'} | "
+            f"{b6.get('steps_over_50ms')} | {b6.get('busy_fraction')} | "
+            f"{'' if not b6.get('gc') else str(b6['gc']['max_ms']) + ' · ' + str(b6['gc']['over_50ms'])} | "
+            f"{p(b3.get('session_ms'))} | "
             f"{p(b3.get('state_ms_callers'))} | {p(b3.get('seat_facts_ms_callers'))} · {p(b3.get('quota_ms_callers'))} | "
             f"{p(b4.get('live_cards_ms'))} | {p(b4.get('live_walk_ms_callers'))} | "
             f"{p(b5.get('list_page_ms_callers'))} | {p(b5.get('question_page_ms_callers'))} | "
