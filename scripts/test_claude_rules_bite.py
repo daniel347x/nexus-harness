@@ -5,6 +5,9 @@ planted violation, and passes again once the plant is gone.
   no module may define a rule or an old rule name except as the re-export the move left behind.
 - **A read costs what it returns.** ``test_claude_cost_reads.check`` refuses a read whose work grows with the records
   kept, and accepts one whose work follows the rows it returns.
+- **A walk costs what it selects** (§8's sparse window and large selection). ``test_claude_cost_reads.check_walk``
+  refuses a first page that scans the store, a later page that rebuilds the selection, a walk over ``c·W`` and a walk
+  that loses rows, and accepts one that gathers and sorts once and then slices.
 """
 import ast
 import shutil
@@ -105,6 +108,24 @@ def test_a_read_that_scans_fails_its_bound():
     problems = cost.check(case, scanning)                          # fails: the same answer costs what is kept
     assert any('sql_steps' in problem for problem in problems) and any('wall' in problem for problem in problems)
     assert cost.check(case, flat) == []                            # passes again
+
+
+def test_a_walk_that_scans_fails_its_bounds():
+    case = cost.Walk('planted', first=None, follow=None, selected=None)
+
+    def page(steps, events, ms):
+        return {'sql_steps': steps, 'py_events': events, 'wall_ms': ms}
+    W = 50_010  # a large selection: one plan on the first page, then 500 slices
+    good = [(100, page(900_000, 800_000, 40.0))] + [(100, page(2_000, 9_000, 2.0))] * 499 + [(10, page(500, 1_000, 1.0))]
+    assert cost.check_walk(case, W, good, True) == []              # passes: gather and sort once, then slice
+    rebuilds = good[:1] + [(100, page(900_000, 800_000, 40.0))] * 499 + good[-1:]
+    problems = cost.check_walk(case, W, rebuilds, True)            # fails: every later page rebuilds the selection
+    assert any(p.startswith('page 2:') for p in problems) and any(p.startswith('whole walk') for p in problems)
+    scanning = [(10, page(5_000_000, 3_500_000, 2_700.0))]         # fails: a sparse window's first page scans
+    problems = cost.check_walk(case, 10, scanning, True)
+    assert any('first page: sql_steps' in p for p in problems) and any('first page: wall' in p for p in problems)
+    assert any('returned 50000 rows of 50010' in p for p in cost.check_walk(case, W, good[:-1], True))  # loses rows
+    assert cost.check_walk(case, W, good, True) == []              # passes again
 
 
 def test_rules_import_without_the_host():

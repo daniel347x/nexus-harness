@@ -1,5 +1,15 @@
 """The scale rig's driver (contract rev 1 [ap:HHYXMF] §11): a scratch host, stand-in agents, measurements.
 
+``full`` is the whole rig, today's host as the "before" column: a history of ``--records`` (100,000) cloned from the
+live store's record shape (``clone.py``: read-only, inert copies) and a small one of ``--small`` (1,000), so start
+and memory are measured flat against history; ``--live`` (500) stand-ins in today's live role mix; each read alone
+first (the quiet probes: B3, B4, B5 before load); then **the storm** for ``--seconds``: ``--streaming`` sessions
+streaming (started together), ``--idle`` sessions taking one Send a second, and ``--callers`` (200) callers
+replaying today's mix of reads (``callers.MIX``), with B1, B2, B4, B5 and B6 measured under all of it; then a warm
+restart with every stand-in running (B7: drain, start to accepting requests, what the new host adopted, one Send),
+and the host's memory at every stage (B9). Results land in ``--out`` as ``full.json`` and ``full.md``. B8 (each
+clock pass at 1,000 and 100,000 finished records) is measured in-process by ``scripts/test_claude_cost_passes.py``.
+
 ``w1`` is the write-capacity run: ``--streaming`` sessions (150) streaming today's measured mix at about 15 frames a
 second each for ``--seconds`` (600), each sending a hook callback every few seconds and a permission request about
 half as often, while ``--idle`` sessions (10) take one Send a second. It measures what B1, B2 and B6 bound: every
@@ -30,6 +40,7 @@ import argparse
 import io
 import json
 import os
+import random
 import shutil
 import signal
 import sqlite3
@@ -48,7 +59,10 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 
+sys.path.insert(0, str(HERE))
+
 from claude_headless.client import Client, HostError  # noqa: E402
+from callers import MIX, Callers, by_verb, spread, summarize  # noqa: E402
 
 BUDGET_MS = 50
 TREE_PARTS = ('scripts', 'config', 'agents', 'packages')  # what a host reads from its repository at run time
@@ -106,18 +120,6 @@ def machine():
     return entry
 
 
-def pct(values, fraction):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return round(ordered[min(len(ordered) - 1, int(fraction * len(ordered)))], 3)
-
-
-def spread(values):
-    return {'n': len(values), 'p50': pct(values, .5), 'p99': pct(values, .99), 'max': round(max(values), 3)
-            if values else None, 'mean': round(statistics.fmean(values), 3) if values else None}
-
-
 def proc(pid):
     """RSS, high-water RSS (MB) and CPU seconds of one process, from /proc."""
     try:
@@ -149,7 +151,7 @@ class Rig:
         # This run's own copies: an edit to the rig or the host during a run never reaches it.
         self.rig_dir = self.scratch / 'rig'
         self.rig_dir.mkdir()
-        for name in ('agent.py', 'host_main.py'):
+        for name in ('agent.py', 'host_main.py', 'clone.py'):
             shutil.copy2(HERE / name, self.rig_dir / name)
         self.host_scripts, self.result['host_tree'] = host_tree(self.scratch, getattr(args, 'host_ref', None),
                                                                 getattr(args, 'host_scripts', None))
@@ -157,30 +159,61 @@ class Rig:
     def call(self, method, **params):
         return self.client.call(method, **params)
 
-    def start_host(self):
-        argv = [sys.executable, '-X', 'utf8', str(self.rig_dir / 'host_main.py'), '--state-root', str(self.root),
-                '--socket-path', str(self.socket), '--reports', str(self.reports),
+    def start_host(self, root=None, socket_path=None, limit=1800):
+        """Start a scratch host and answer ``(seconds from spawn to its first health answer, that health)``: start
+        to accepting requests (B7)."""
+        root, socket_path = root or self.root, socket_path or self.socket
+        argv = [sys.executable, '-X', 'utf8', str(self.rig_dir / 'host_main.py'), '--state-root', str(root),
+                '--socket-path', str(socket_path), '--reports', str(self.reports),
                 '--host-scripts', str(self.host_scripts),
                 *(['--reader', self.args.reader] if getattr(self.args, 'reader', None) else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every)]
         started = time.monotonic()
         self.host = subprocess.Popen(argv, stdout=self.log, stderr=self.log, start_new_session=True)
+        client = Client(socket_path)
         while True:
             if self.host.poll() is not None:
                 raise RuntimeError(f'rig host exited {self.host.returncode}; see {self.scratch / "host.log"}')
+            if time.monotonic() - started > limit:
+                raise RuntimeError(f'rig host not accepting after {limit} s')
             try:
-                health = self.call('health')
+                health = client.call('health')
                 break
             except (OSError, HostError):
                 time.sleep(.02)
         return round(time.monotonic() - started, 3), health
 
-    def launch(self, count, label):
+    def stop_host(self, limit=900):
+        """SIGTERM, the host's own drain-and-exit (its stand-ins keep running: a warm restart's first half)."""
+        started = time.monotonic()
+        if self.host and self.host.poll() is None:
+            self.host.send_signal(signal.SIGTERM)
+            try:
+                self.host.wait(limit)
+            except subprocess.TimeoutExpired:
+                self.host.kill()
+                self.host.wait(60)
+        return round(time.monotonic() - started, 3)
+
+    def clone(self, root, count):
+        """``count`` inert history records cloned from the live store's shape into ``root``, written by the measured
+        tree's own Store (``clone.py``; the live store is only read, read-only)."""
+        done = subprocess.run([sys.executable, '-I', str(self.rig_dir / 'clone.py'), 'write', '--scripts',
+                               str(self.host_scripts), '--root', str(root), '--count', str(count),
+                               '--seed', str(count)], capture_output=True, text=True, timeout=3600)
+        if done.returncode:
+            raise RuntimeError(f'clone failed: {done.stderr[-2000:]}')
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    def launch(self, count, label, plan=None):
+        """``count`` stand-ins through the host's ordinary launch path; ``plan(index)`` gives each its launch
+        fields (role, program, socket); answers once every one is ready."""
         def one(index):
             sid = str(uuid.uuid4())
+            fields = plan(index) if plan else {'role': 'worker'}
             row = self.call('launch', native_uuid=sid, cwd=str(self.cwd), model='haiku', effort='low',
-                            system_prompt='rig stand-in', role='worker', labels={'title': f'rig {label} {index}'})
+                            system_prompt='rig stand-in', labels={'title': f'rig {label} {index}'}, **fields)
             return row['execution_id'], row['generation']
         started = time.monotonic()
         with ThreadPoolExecutor(16) as pool:
@@ -426,9 +459,248 @@ def report(result):
     return '\n'.join(lines) + '\n'
 
 
+# --- the full rig (B4, B7, B9, with B1-B6 under the whole load) -----------------------------------------------------
+LIVE_ROLES = (('worker', 116), ('helper', 83), ('conductor', 31), ('Manager', 3))  # the 233 live of 2026-11-28 04:00
+
+
+def live_plan(total):
+    """Today's live role mix scaled to ``total`` stand-ins, Managers last (never a streamer); each non-Manager in one
+    of ``total // 12`` programs, every one on its own socket."""
+    whole = sum(count for _, count in LIVE_ROLES)
+    roles = [role for role, count in LIVE_ROLES[:-1] for _ in range(round(count * total / whole))]
+    managers = max(1, round(LIVE_ROLES[-1][1] * total / whole))
+    roles = (roles + ['worker'] * total)[:total - managers] + ['Manager'] * managers
+    programs = max(1, total // 12)
+
+    def plan(index):
+        role = roles[index]
+        return {'role': role, 'socket_handle': f'[ap:K{index:05d}]',
+                **({} if role == 'Manager' else {'program': f'[ap:L{index % programs:05d}]'})}
+    return plan, roles
+
+
+def sampler(rig, samples, stop, every=5):
+    def run():
+        while not stop.is_set():
+            entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
+            try:
+                entry['indexed'] = rig.indexed_frames()
+            except sqlite3.Error:
+                pass
+            samples.append(entry)
+            stop.wait(every)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def settle(rig, seconds=5, socket_path=None):
+    """Memory and start facts of the running host after ``seconds`` idle."""
+    time.sleep(seconds)
+    health = Client(socket_path or rig.socket).call('health')
+    return {'rss': proc(rig.host.pid), 'startup': (health.get('load') or {}).get('startup'),
+            'warm': {key: len(value) for key, value in (health.get('warm') or {}).items()}}
+
+
+def quiet(rig, ctx):
+    """Each read alone, one at a time, with 500 stand-ins idle: what each costs before any load (B3, B4, B5)."""
+    probe = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
+                    programs=ctx['programs'])
+    client = Client(rig.socket)
+    rng = random.Random(3)
+
+    def attempt(work):
+        try:
+            work()
+        except (OSError, HostError, TimeoutError, ValueError):
+            pass  # recorded by the probe
+    for _ in range(20):
+        eid, generation = ctx['sessions'][rng.randrange(len(ctx['sessions']))]
+        streamer = ctx['streaming'][rng.randrange(len(ctx['streaming']))]
+        attempt(lambda: probe.call(client, 'quiet', 'state', execution_id=eid))
+        attempt(lambda: probe.call(client, 'quiet', 'get_context_usage', execution_id=streamer[0],
+                                   generation=streamer[1]))
+        attempt(lambda: probe.call(client, 'quiet', 'rows_changed', execution_id=streamer[0], scope='main',
+                                   since_changed=0, after_seq=-1, limit=100))
+    for _ in range(3):
+        attempt(lambda: probe.walk(client, 'quiet', 'live', summary=True, live=True))
+        attempt(lambda: probe.walk(client, 'quiet', 'managers', summary=True, role='Manager'))
+        attempt(lambda: probe.call(client, 'quiet', 'program_activity', since=int((time.time() - 7 * 86400) * 1000)))
+    for _ in range(2):
+        attempt(lambda: probe.walk(client, 'quiet', 'window7', summary=True, window_days=7))
+        attempt(lambda: probe.walk(client, 'quiet', 'quota14full'))
+    attempt(lambda: probe.walk(client, 'quiet', 'run_number_all', summary=True, all=True))
+    return summarize(probe.calls), probe.calls
+
+
+def storm(rig, ctx):
+    """The whole load at once for ``--seconds``: ``--streaming`` sessions streaming (started together), ``--idle``
+    sessions taking one Send a second, and the 200 callers (callers.MIX)."""
+    args = rig.args
+    callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
+                      programs=ctx['programs'], scale=args.callers / 200)
+    before = rig.call('health')
+    window_start = time.time()
+    samples, stop = [], threading.Event()
+    sampling = sampler(rig, samples, stop)
+    stream_sends, started = start_streams(rig, ctx['streaming'], args.seconds)
+    callers.start()
+    pings, began, index = [], time.monotonic(), 0
+    while time.monotonic() - began < args.seconds:
+        if samples and samples[-1].get('rss_mb', 0) > args.rss_cap_mb:
+            rig.result['stopped_early'] = f"host RSS {samples[-1]['rss_mb']:.0f} MB over the rig's cap"
+            break
+        eid, generation = ctx['idle'][index % len(ctx['idle'])]
+        try:
+            pings.append(rig.send(eid, generation, 'rig:ping'))
+        except HostError as error:
+            pings.append(None)
+            rig.result.setdefault('send_errors', []).append(str(error)[:200])
+        index += 1
+        time.sleep(1)
+    window_end = time.time()
+    still = callers.stop()
+    window_health = rig.call('health')
+    time.sleep(6)  # the agents rewrite their reports every 5 s
+    reports = rig.agent_reports()
+    catch_up = time.monotonic()
+    while time.monotonic() - catch_up < 600 and rig.indexed_frames() < rig.agent_reports()['lines']:
+        time.sleep(1)
+    stop.set()
+    sampling.join(10)
+    return {'seconds': round(window_end - window_start, 1), 'callers': callers.counts(), 'callers_still_in_a_call': still,
+            'mix': [{'kind': kind, 'callers': count, 'every_s': every, 'what': what} for kind, count, every, what in MIX],
+            'streams_started': started, 'stream_sends_ms': spread(stream_sends),
+            'send_ms': spread([p for p in pings if p is not None]), 'send_failures': sum(p is None for p in pings),
+            'agents': reports, 'catch_up_s': round(time.monotonic() - catch_up, 3),
+            'window': window(before, window_health, window_start), 'by_kind': summarize(callers.calls, until=window_end),
+            'by_verb': by_verb(callers.calls, until=window_end), 'machine': load_note(samples),
+            'rss_mb_max': max((s.get('rss_mb', 0) for s in samples), default=None),
+            'cpu_fraction': round((samples[-1].get('cpu_s', 0) - samples[0].get('cpu_s', 0))
+                                  / max(1e-9, samples[-1]['t'] - samples[0]['t']), 3) if len(samples) > 1 else None,
+            'timeline': samples}
+
+
+def warm_restart(rig, ctx):
+    """The host replaced while every stand-in keeps running: drain (SIGTERM), a new host on the same root and
+    socket, start to accepting requests (B7), what it adopted, and one Send to an adopted session."""
+    rss_before = proc(rig.host.pid)
+    drain_s = rig.stop_host()
+    start_s, health = rig.start_host()
+    found = {key: len(value) for key, value in (health.get('warm') or {}).items()}
+    eid, generation = ctx['idle'][0]
+    try:
+        send_ms = round(rig.send(eid, generation, 'rig:ping'), 3)
+    except HostError as error:
+        send_ms = f'failed: {str(error)[:200]}'
+    after = settle(rig, 10)
+    return {'drain_s': drain_s, 'start_s': start_s, 'found_at_start': found, 'first_send_ms': send_ms,
+            'startup': (health.get('load') or {}).get('startup'), 'rss_before_mb': (rss_before or {}).get('rss_mb'),
+            'after_10s': after}
+
+
+def full(rig):
+    """The full rig (contract rev 1 §11): history cloned from the live store's shape, 500 stand-ins, 200 callers."""
+    args, result = rig.args, rig.result
+    small_root, small_socket = rig.scratch / 'small-state', rig.scratch / 's.sock'
+    result['clone_small'] = rig.clone(small_root, args.small)
+    start_s, health = rig.start_host(small_root, small_socket)
+    result['small'] = {'records': args.small, 'live': 0, 'start_s': start_s, **settle(rig, socket_path=small_socket)}
+    result['small']['stop_s'] = rig.stop_host()
+    result['clone'] = rig.clone(rig.root, args.records)
+    start_s, health = rig.start_host()
+    result['cold'] = {'records': args.records, 'live': 0, 'start_s': start_s, **settle(rig)}
+    plan, roles = live_plan(args.live)
+    sessions, launch_s = rig.launch(args.live, 'live', plan)
+    managers = [s for s, role in zip(sessions, roles) if role == 'Manager']
+    others = [s for s, role in zip(sessions, roles) if role != 'Manager']
+    ctx = {'sessions': sessions, 'managers': managers, 'streaming': others[:args.streaming],
+           'idle': others[args.streaming:args.streaming + args.idle] or others[-1:],
+           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)})}
+    result['live'] = {'count': len(sessions), 'roles': {role: roles.count(role) for role in set(roles)},
+                      'launch_s': launch_s, **settle(rig)}
+    result['quiet'], calls = quiet(rig, ctx)
+    result['quiet_calls'] = len(calls)
+    result['storm'] = storm(rig, ctx)
+    result['warm_restart'] = warm_restart(rig, ctx)
+    result['budgets'] = full_budgets(result)
+
+
+def full_budgets(result):
+    """Each budget's measured value from one full run (p99 unless said otherwise)."""
+    s, q, w = result.get('storm') or {}, result.get('quiet') or {}, result.get('warm_restart') or {}
+    verbs, window_ = s.get('by_verb') or {}, s.get('window') or {}
+
+    def p99(table, key):
+        return (table.get(key) or {}).get('p99')
+    out = {
+        'B1': {'hook_p99_ms_agent': ((s.get('agents') or {}).get('hook_ms') or {}).get('p99'),
+               'permission_p99_ms_agent': ((s.get('agents') or {}).get('permission_ms') or {}).get('p99')},
+        'B2': {'send_p99_ms_caller': (s.get('send_ms') or {}).get('p99'), 'send_p99_ms_host': window_.get('send_p99_ms_host')},
+        'B3': {'state_p99_ms_quiet': p99(q, 'quiet state'), 'state_p99_ms_storm': p99(verbs, 'state'),
+               'count_or_newest_quiet_ms': p99(q, 'quiet walk:quota14full')},
+        'B4': {'live_walk_p99_ms_quiet': p99(q, 'quiet walk:live'), 'live_walk_p99_ms_storm': p99(verbs, 'walk:live'),
+               'live_walks_complete_storm': f"{(s.get('by_kind') or {}).get('app_live walk:live', {}).get('complete')} of "
+                                            f"{(s.get('by_kind') or {}).get('app_live walk:live', {}).get('count')}"},
+        'B5': {'list_page_p99_ms_quiet': p99(q, 'quiet list'), 'list_page_p99_ms_storm': p99(verbs, 'list'),
+               'list_page_p99_ms_host_storm': (window_.get('verbs') or {}).get('list', {}).get('p99_ms')},
+        'B6': {'longest_step_ms_storm': window_.get('longest_step_ms'), 'steps_over_50ms_storm': window_.get('stalls_over_50ms'),
+               'busy_fraction_storm': window_.get('busy_fraction')},
+        'B7': {'start_s_small_cold': (result.get('small') or {}).get('start_s'),
+               'start_s_cold': (result.get('cold') or {}).get('start_s'), 'start_s_warm_500_live': w.get('start_s'),
+               'adopted_at_start': (w.get('found_at_start') or {}).get('adopted')},
+        'B9': {'rss_mb_small': ((result.get('small') or {}).get('rss') or {}).get('rss_mb'),
+               'rss_mb_cold': ((result.get('cold') or {}).get('rss') or {}).get('rss_mb'),
+               'rss_mb_500_live': ((result.get('live') or {}).get('rss') or {}).get('rss_mb'),
+               'rss_mb_storm_max': s.get('rss_mb_max'),
+               'rss_mb_after_warm_restart': (((w.get('after_10s') or {}).get('rss')) or {}).get('rss_mb')},
+    }
+    return out
+
+
+def report_full(result):
+    tree, budgets = result.get('host_tree') or {}, result.get('budgets') or {}
+    s, census = result.get('storm') or {}, (result.get('clone') or {}).get('census') or {}
+    load = s.get('machine') or {}
+    lines = [f"# Rig full · {time.strftime('%Y-%m-%d %H:%M', time.localtime(result['started_at']))}", '',
+             f"- host measured: {tree.get('ref') or tree.get('scripts')} · commit {tree.get('commit')} · tree "
+             f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')}",
+             f"- history: {result.get('clone', {}).get('written')} records cloned from the live store's shape "
+             f"(read-only census: {census.get('records')} records, {census.get('tombstones')} tombstones, "
+             f"{census.get('finished')} finished; clone mean {result.get('clone', {}).get('mean_bytes')} B, written in "
+             f"{result.get('clone', {}).get('write_s')} s); small store {result.get('clone_small', {}).get('written')}",
+             f"- live: {(result.get('live') or {}).get('count')} stand-ins {(result.get('live') or {}).get('roles')}, "
+             f"launched in {(result.get('live') or {}).get('launch_s')} s",
+             f"- storm: {s.get('seconds')} s; {result['args'].get('streaming')} streaming (started together: "
+             f"{(s.get('streams_started') or {}).get('first_accepted_s')}–{(s.get('streams_started') or {}).get('last_accepted_s')} s), "
+             f"{result['args'].get('idle')} taking a Send a second, callers {s.get('callers')}",
+             f"- machine during the storm: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · all "
+             f"cores busy {load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}",
+             f"- frames written {(s.get('agents') or {}).get('lines')} · catch-up after the storm {s.get('catch_up_s')} s",
+             '', '## Budgets', '']
+    for key, value in budgets.items():
+        lines.append(f'- **{key}** {json.dumps(value)}')
+    lines += ['', '## Quiet: each read alone, 500 stand-ins idle', '', '| read | n | failed | p50 ms | p99 ms | max ms |',
+              '|---|---|---|---|---|---|']
+    for key, row in (result.get('quiet') or {}).items():
+        lines.append(f"| {key} | {row['count']} | {row['failed']} | {row.get('p50')} | {row.get('p99')} | {row.get('max')} |")
+    lines += ['', '## The storm, by caller', '', '| caller · call | n | failed | p50 ms | p99 ms | max ms | walks complete |',
+              '|---|---|---|---|---|---|---|']
+    for key, row in (s.get('by_kind') or {}).items():
+        lines.append(f"| {key} | {row['count']} | {row['failed']} | {row.get('p50')} | {row.get('p99')} | {row.get('max')} "
+                     f"| {row.get('complete', '')} |")
+    w = result.get('warm_restart') or {}
+    lines += ['', '## Warm restart with every stand-in running', '',
+              f"- drain {w.get('drain_s')} s · start to accepting {w.get('start_s')} s · found at start {w.get('found_at_start')} · "
+              f"first Send to an adopted session {w.get('first_send_ms')} ms · startup {w.get('startup')}"]
+    if result.get('stopped_early'):
+        lines.append(f"\n**Stopped early:** {result['stopped_early']}")
+    return '\n'.join(lines) + '\n'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('w1',))
+    parser.add_argument('mode', choices=('w1', 'full'))
     parser.add_argument('--out', required=True)
     parser.add_argument('--streaming', type=int, default=150)
     parser.add_argument('--idle', type=int, default=10)
@@ -439,12 +711,17 @@ def main(argv=None):
     parser.add_argument('--host-ref', default=None, help='the git ref whose host is measured (default HEAD)')
     parser.add_argument('--host-scripts', default=None, help="a checkout's scripts folder, as it is on disk")
     parser.add_argument('--reader', choices=('on', 'off'), default=None)
+    parser.add_argument('--records', type=int, default=100000, help='full: history records cloned (B7, B9)')
+    parser.add_argument('--small', type=int, default=1000, help='full: the small store, for flat start and memory')
+    parser.add_argument('--live', type=int, default=500, help='full: stand-ins launched')
+    parser.add_argument('--callers', type=int, default=200, help="full: callers replaying today's mix")
+    parser.add_argument('--rss-cap-mb', type=float, default=24000, help="full: stop the storm if the host's RSS passes this")
     args = parser.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rig = Rig(args)
     try:
-        w1(rig)
+        {'w1': w1, 'full': full}[args.mode](rig)
     except BaseException as error:
         rig.result['error'] = f'{type(error).__name__}: {error}'
         raise
@@ -452,7 +729,7 @@ def main(argv=None):
         rig.close()
         (out / f'{args.mode}.json').write_text(json.dumps(rig.result, indent=1, default=str))
         if 'budgets' in rig.result:
-            (out / f'{args.mode}.md').write_text(report(rig.result))
+            (out / f'{args.mode}.md').write_text((report_full if args.mode == 'full' else report)(rig.result))
         (out / 'host.log').write_bytes((rig.scratch / 'host.log').read_bytes()[-200000:])
     return 0
 
