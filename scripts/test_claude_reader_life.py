@@ -34,7 +34,9 @@ def test_an_in_process_host_attaches_no_front_door_reader_or_health_key(tmp_path
         host = Host(tmp_path / 'state', tmp_path / 'h.sock', launch_builder=_builder, auth_check=_auth)
         try:
             assert host.frontdoor is None and host.reader is None
-            assert host.serve_parts == [] and host.health_parts == []
+            assert not any(isinstance(part, reader.ChildLink) for part in host.serve_parts)  # other lines' parts stay
+            assert not any(getattr(part, '__self__', None) is not None and isinstance(part.__self__, reader.ChildLink)
+                           for part in host.health_parts)
             answer = await host.dispatch({'method': 'health', 'params': {}})
             assert not {'reader_handoff', 'reader', 'since_wait'} & set(answer)
             with pytest.raises(ValueError, match='unknown method'):

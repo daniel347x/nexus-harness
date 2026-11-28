@@ -2,6 +2,7 @@
 import asyncio
 import errno
 import json
+import math
 import socket
 import struct
 import sys
@@ -298,8 +299,8 @@ def required_call(client, method, **params):
 # Contract rev 1 [ap:HHYXMF] §4 and §10. K0: each helper answers the old way, through v1 (`state`, `list` by
 # list_all, `recoveries`, `receipt`), in its question's answer shape, with `version: None` and `fallback: True`
 # (an old host has no change number: a caller following `changes` treats such an answer as a full resync). Line B adds
-# the fast path (the question itself, on a host whose health announces `questions`). The parameters follow §4's
-# refusal rule: an unlisted parameter, a missing required one or a malformed value is refused (QuestionRefused).
+# the fast path (the question itself, asked first: ruling 55). The parameters follow §4's refusal rule: an unlisted
+# parameter, a missing required one or a malformed value is refused (QuestionRefused).
 
 QUESTION_FIELDS = ('card', 'summary', 'record')
 INVENTORY_KEYS = ('role', 'program', 'socket', 'parent', 'launched_by', 'title', 'ids', 'prefix', 'window', 'all',
@@ -309,23 +310,29 @@ SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
 _FALLBACK = {'version': None, 'fallback': True}
 QUESTIONS = ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts')
 _OLD_HOST = object()
+# The two exact refusals of a host that does not answer the questions now: an older host's unknown verb, and a new
+# host whose Catalog has not yet given every record its card (its first build; it announces no `questions` until then,
+# [ap:BQKQDF] item 24). Either sends a helper the old way; nothing else does.
+_NOT_ANSWERING = ('ValueError: unknown method',
+                  'RuntimeError: the Catalog is still building its cards: questions are not announced yet')
 
 
 # @beacon[
 #   id=opc@client._ask,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=The question helpers' fast path (ruling 55): ask the question verb first, no health call and no cache; only an older host's exact unknown-method refusal sends the helper to its old way (list_all, version None, fallback True). A new host's QuestionRefused is raised as one, a ReaderUnavailable as it came; store and version pass through unchanged.,
+#   comment=The question helpers' fast path (ruling 55): ask the question verb first, no health call and no cache; only a host that does not answer the questions now (an older host's exact unknown-method refusal, or a new host still building its cards, item 24) sends the helper to its old way (list_all, version None, fallback True). A new host's QuestionRefused is raised as one, a ReaderUnavailable as it came; store and version pass through unchanged.,
 # ]
 def _ask(call, question, **params):
-    """The question itself, first (§4, ruling 55): its answer unchanged, or ``_OLD_HOST`` on an older host's exact
-    ``unknown method`` refusal. A new host's refusal is raised as QuestionRefused; anything else (ReaderUnavailable
-    included) is raised as it came, never turned into the old way."""
+    """The question itself, first (§4, ruling 55): its answer unchanged, or ``_OLD_HOST`` on a host that does not
+    answer the questions now (an older host's exact ``unknown method``; a new host still building its cards, item 24).
+    A new host's refusal is raised as QuestionRefused; anything else (ReaderUnavailable included) is raised as it
+    came, never turned into the old way."""
     try:
         return call(question, **{key: value for key, value in params.items() if value is not None})
     except Exception as error:
         text = str(error)
-        if text.endswith('ValueError: unknown method'):
+        if text.endswith(_NOT_ANSWERING) and not isinstance(error, ReaderUnavailable):
             return _OLD_HOST
         if 'QuestionRefused: ' in text and not isinstance(error, ReaderUnavailable):
             from .catalog import QuestionRefused
@@ -356,11 +363,16 @@ def _card(record):
     return rules.card_of(record)
 
 
-def _selected(call, fields, keep=None, **selection):
-    """One v1 selection through list_all, kept by ``keep`` (a rule over the fetched row), rendered as ``fields``."""
+def _selected(call, fields, keep=None, newest=None, **selection):
+    """One v1 selection through list_all, kept by ``keep`` (a rule over the fetched row), ``newest`` the N most recently
+    active (by ``rules.recency`` of the fetched record, which is the card's own ``recency`` column; ties by id, as the
+    question orders them), rendered as ``fields`` last: a card body carries only one of the stamps recency reads."""
     rows = list_all(call, **({**selection, 'summary': True} if fields == 'summary' else selection))
     if keep is not None:
         rows = [row for row in rows if keep(row)]
+    if newest is not None:
+        from .catalog import rules
+        rows = sorted(rows, key=lambda row: (-(rules.recency(row) or 0), str(row.get('native_uuid') or '')))[:newest]
     return rows if fields != 'card' else [_card(row) for row in rows]
 
 
@@ -475,27 +487,27 @@ def ask_inventory(call, by, value=None, *, fields='card', cursor=None, limit=Non
     if by == 'window' and not (type(value) in (int, float) and value > 0):
         _refuse('inventory by window takes seconds back, above 0')
     if by == 'role':
-        rows = _selected(call, fields, all=True, role=value)
+        rows = _selected(call, fields, newest=newest, all=True, role=value)
     elif by == 'program':
-        rows = _selected(call, fields, programs=[value])
+        rows = _selected(call, fields, newest=newest, programs=[value])
     elif by == 'socket':
-        rows = _selected(call, fields, all=True, socket=value)
+        rows = _selected(call, fields, newest=newest, all=True, socket=value)
     elif by == 'ids':
-        rows = _selected(call, fields, execution_ids=[_eid(v) for v in value])
+        rows = _selected(call, fields, newest=newest, execution_ids=[_eid(v) for v in value])
     elif by == 'prefix':
-        rows = _selected(call, fields, lambda row: str(row.get('native_uuid') or '').startswith(value.lower()), all=True)
+        rows = _selected(call, fields, lambda row: str(row.get('native_uuid') or '').startswith(value.lower()),
+                         newest=newest, all=True)
     elif by == 'window':
         cutoff = time.time() - value
         rows = _selected(call, fields, lambda row: not row.get('archived') and (rules.recency(row) or 0) >= cutoff,
-                         window_days=value / 86400)
+                         newest=newest, window_days=value / 86400)
     elif by == 'all':
-        rows = _selected(call, fields, all=True)
+        rows = _selected(call, fields, newest=newest, all=True)
     else:
         rows = _selected(call, fields, (lambda row: row.get('parent') == value) if by == 'parent'
-                         else (lambda row: _label(row, by) == value), all=True)
-    if newest is not None:
-        return {'rows': sorted(rows, key=lambda row: rules.recency(row) or 0, reverse=True)[:newest],
-                'cursor': None, 'has_more': False, **_FALLBACK}
+                         else (lambda row: _label(row, by) == value), newest=newest, all=True)
+    if newest is not None:  # already the N most recently active, in that order (_selected)
+        return {'rows': rows, 'cursor': None, 'has_more': False, **_FALLBACK}
     return _page(rows)
 
 
@@ -521,7 +533,8 @@ def ask_changes(call, since, *, fields='card', limit=None, **key):
 
 def ask_quota(call, *, identity=None, annual=None):
     """``quota``: on an old host, the records today's quota readers read (the default window, full records) as the
-    candidates; the choosing rule stays where it is (oc_backend.quota_snapshot, its annual lane), fed these."""
+    candidates, and the annual lane in §4's shape from the same records (``_annual_lane``); the choosing rule stays
+    where it is (oc_backend.quota_snapshot, its annual lane), fed these."""
     answer = _ask(call, 'quota', identity=identity, annual=annual)
     if answer is not _OLD_HOST:
         return answer
@@ -530,7 +543,30 @@ def ask_quota(call, *, identity=None, annual=None):
     if annual is not None and not (isinstance(annual, dict) and set(annual) == {'label', 'revision'}):
         _refuse('annual is {label, revision}')
     records = list_all(call)
-    return {'stored': records, 'annual': {'records': records} if annual is not None else None, **_FALLBACK}
+    return {'stored': records, 'annual': _annual_lane(records, annual) if annual is not None else None, **_FALLBACK}
+
+
+def _annual_lane(records, annual):
+    """§4's annual answer for ``{label, revision}``, from an old host's records by the cards' own derivation
+    (``rules.quota_group``, ``cards.quota_columns``: one copy of each): ``bindings``, the distinct credential bindings
+    of that lane's candidates; ``any_ready``, whether one carries its own frame or is live and ready; ``frames``, the 4
+    newest own-generation frames (full records, in id order, as the question orders them)."""
+    from .catalog import rules
+    from .catalog.cards import quota_columns
+    mine = []
+    for row in records:
+        key = rules.quota_group(row)
+        group = json.loads(key) if key else {}
+        lane = group.get('annual')
+        if (isinstance(lane, dict) and lane.get('label') == annual['label']
+                and lane.get('revision') == annual['revision'] and (group.get('account') or {}).get('label') == annual['label']):
+            mine.append((row, lane, quota_columns(row, key)))
+    own = [(at, -math.inf if seq is None else seq, row) for row, _, (at, seq, ok) in mine if ok and math.isfinite(at)]
+    newest = sorted(own, key=lambda item: item[:2], reverse=True)[:4]
+    return {'bindings': [json.loads(text) for text in sorted({json.dumps(lane, sort_keys=True) for _, lane, _ in mine})],
+            'any_ready': bool(newest) or any(ok for _, _, (_, _, ok) in mine)
+            or any(rules.is_live(row) and row.get('state') == 'ready' for row, _, _ in mine),
+            'frames': sorted((row for _, _, row in newest), key=lambda row: str(row.get('native_uuid') or ''))}
 
 
 def ask_seat_facts(call, socket, *, title=None):

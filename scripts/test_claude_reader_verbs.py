@@ -108,12 +108,15 @@ def test_core_verbs_never_leave_the_core(tmp_path):
                                ('get_context_usage', {}), ('observer_recoveries', {}), ('no-such-verb', {})]:
             exchange(sock, {'method': method, 'params': params})
         assert health(sock)['reader']['handed_off'] == handed
-        # With no Catalog attached (before line A), list, state, program_activity and the questions stay the core's:
-        # the restart's readiness proof (health, then one list page) is answered with the Reader on.
+        # The Catalog serves at once on an empty store: list, program_activity and the six questions go to the Reader,
+        # so the restart's readiness proof (health, then one list page) is the Reader's answer, never a refusal.
+        assert health(sock)['questions'] == 1
         page = call(sock, 'list', all=True, summary=True, paged=True, limit=1)
-        assert page['records'] == [] and call(sock, 'program_activity') is not None
-        for method in ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'):
-            assert json.loads(exchange(sock, {'method': method, 'params': {}}))['message'] == 'unknown method'
-        assert health(sock)['reader']['handed_off'] == handed
+        assert page['records'] == [] and call(sock, 'program_activity')['programs'] == []
+        answers = {method: json.loads(exchange(sock, {'method': method, 'params': {}}))
+                   for method in ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts')}
+        assert {method for method, answer in answers.items() if answer['ok']} == {'live', 'quota'}
+        assert {answer['error'] for answer in answers.values() if not answer['ok']} == {'QuestionRefused'}
+        assert health(sock)['reader']['handed_off'] == handed + 2 + 6
     finally:
         stop_host(sock)

@@ -32,7 +32,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. serve, run as the program, forks the Reader's fork parent before Host(...) (single-threaded; the child closes the inherited lock FD), so the Reader runs this start's code; an in-process main() forks nothing. Retains operation and start identity before reconstruction and returns start_requested only; reader on|off|status is the operator's Reader switch. The client retains exact read and control admission.,
+#   comment=Holds the existing host lock across a spawn that leaves the tools slice before the host exec, keeping the lock FD and PID. serve, run as the program, forks the Reader's fork parent before Host(...) (single-threaded; the child closes the inherited lock FD), so the Reader runs this start's code; a fork that fails leaves the host running without a Reader, logged, and health.reader says failed; an in-process main() forks nothing. Retains operation and start identity before reconstruction and returns start_requested only; reader on|off|status is the operator's Reader switch. The client retains exact read and control admission.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;
@@ -68,7 +68,7 @@ def main(*, fork_parent=False):
             if fork_parent:
                 try:
                     reader.fork_parent(host_lock_fd=args._host_lock_fd, mode=args._reader)
-                except OSError as error:
+                except OSError as error:  # health.reader then says failed, with this error (ruling 73.3)
                     print(f'Claude host: no Reader this run (fork parent not started: {type(error).__name__}: '
                           f'{error})', file=sys.stderr, flush=True)
             asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold,

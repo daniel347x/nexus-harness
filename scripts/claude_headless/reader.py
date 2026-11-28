@@ -17,7 +17,13 @@ Three processes share the host's command line, each with its own ``comm``:
 
 Both children exit on end-of-file from the core, never on a signal: a warm restart ends in ``os._exit`` and never runs
 ``serve``'s stops. A host built in-process with no fork parent (most of the test suite) attaches nothing: no front
-door, no Reader, no ``health`` key; it behaves exactly as before.
+door, no Reader, no ``health`` key; it behaves exactly as before. A fork parent that could not be forked leaves the
+host running without a Reader, and ``health.reader`` says ``failed`` with the error, never an absent key.
+
+The Catalog's verbs (``list``, ``state``, ``program_activity``, the six questions) are handed off only while the core's
+Catalog serves (every record has its card), with the core's own ``Cards.context()`` at that moment: its wall clock,
+its settled-age clock and its cursor scope. The Reader answers them by ``Cards.answer`` itself on its read-only
+connection, so its bytes are the core's.
 """
 import asyncio
 import collections
@@ -38,6 +44,7 @@ from urllib.parse import quote
 
 from . import catalog
 from . import host as _host  # host.py imports this module; Host is read at run time, never at import
+from .catalog.cards import Cards
 from .store import Store
 from .wire import write_packet
 
@@ -218,11 +225,21 @@ class _ForkParent:
             link.parent_gone()
 
 
+class _FailedFork:
+    """A fork parent that could not be forked this run (no socket pair, no fork): the host runs without a Reader, and
+    ``health.reader`` says ``failed`` with this error rather than reading like an older host (ruling 73.3)."""
+    alive = False
+
+    def __init__(self, error, mode):
+        self.error, self.mode, self.claimed = f'{type(error).__name__}: {error}', mode, False
+
+
 _REGISTERED = None
 
 
 def registered():
-    """Whether this process started a fork parent no Host has claimed yet (``claude_host.py serve`` and the rig)."""
+    """Whether this process started (or tried to start) a fork parent no Host has claimed yet (``claude_host.py
+    serve`` and the rig)."""
     return _REGISTERED is not None and not _REGISTERED.claimed
 
 
@@ -239,13 +256,14 @@ def _preload():
 #   id=opc@reader.fork_parent,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Fork the Reader's single-threaded fork parent before Host(...): every host module imported first, stdio flushed, the inherited host-lock descriptor and every other one closed in the child (never unlocked). The parent registers it for reader.attach; an in-process Host without it attaches no Reader.,
+#   comment=Fork the Reader's single-threaded fork parent before Host(...): every host module imported first, stdio flushed, the inherited host-lock descriptor and every other one closed in the child (never unlocked). The parent registers it for reader.attach; a fork that fails (OSError) is registered as failed, so health.reader says failed with the error; an in-process Host without either attaches no Reader.,
 # ]
 def fork_parent(*, host_lock_fd=None, mode=None):
     """Fork the fork parent now, before ``Host(...)`` opens the store, adopts locks or starts any thread.
 
     ``host_lock_fd`` is the inherited host lock the child closes first; ``mode`` (``'on'``/``'off'``) is a scratch
-    host's start override of the stored Reader switch. Answers the fork parent's pid."""
+    host's start override of the stored Reader switch. Answers the fork parent's pid. An OSError (no socket pair, no
+    fork) is raised after it is registered as a failure: the host then starts without a Reader and says so."""
     global _REGISTERED
     if _REGISTERED is not None:
         raise RuntimeError('this process already started its fork parent')
@@ -254,10 +272,20 @@ def fork_parent(*, host_lock_fd=None, mode=None):
     if threading.active_count() != 1:
         raise RuntimeError('the fork parent is forked only while the process is single-threaded')
     _preload()
-    core_end, parent_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        core_end, parent_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    except OSError as error:
+        _REGISTERED = _FailedFork(error, mode)
+        raise
     sys.stdout.flush()
     sys.stderr.flush()  # never written twice
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError as error:
+        core_end.close()
+        parent_end.close()
+        _REGISTERED = _FailedFork(error, mode)
+        raise
     if pid == 0:
         try:
             core_end.close()
@@ -347,32 +375,29 @@ def _tell(sock, message):
 # ---------------------------------------------------------------------------------------- the core's side: the link
 
 def _stored_mode(host):
-    """``catalog.reader_mode(host)`` (line A's entry point, ruling 30), or ``off`` until it exists."""
-    read = getattr(catalog, 'reader_mode', None)
-    if read is None:
-        return 'off'
+    """The operator's stored switch, ``catalog.reader_mode(host)`` (``catalog_meta.reader``, line A's entry point,
+    ruling 30), read once at start. Unreadable: the Reader stays off this run, and the host still starts."""
     try:
-        mode = read(host)
-    except NotImplementedError:
+        mode = catalog.reader_mode(host)
+    except Exception:
+        _report('the stored Reader switch could not be read; the Reader stays off this run')
         return 'off'
     return mode if mode in ('on', 'off') else 'off'
 
 
 def _store_mode(host, mode):
-    """``catalog.set_reader_mode(host, mode)``; until line A's entry point exists the switch lasts this run only."""
-    write = getattr(catalog, 'set_reader_mode', None)
-    if write is None:
-        return False
-    try:
-        write(host, mode)
-    except NotImplementedError:
-        return False
+    """``catalog.set_reader_mode(host, mode)``: committed at once, so the next start reads it (raises when the store
+    cannot take it now; the switch is then left as it was)."""
+    catalog.set_reader_mode(host, mode)
     return True
 
 
-def _handoff_message(packet):
-    """The packet as the Reader reads it back: inline JSON, or a memfd beside the connection when it is large."""
-    text = json.dumps(packet, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+def _handoff_message(packet, context=None):
+    """The request as the Reader reads it back: inline JSON, or a memfd beside the connection when it is large. It
+    carries the packet, the core's Catalog context for a Catalog verb (None for the others) and the core's monotonic
+    clock at the hand-off (one machine clock: a held request's later looks advance the context by the time since)."""
+    request = {'packet': packet, 'context': context, 'at': time.monotonic()}
+    text = json.dumps(request, ensure_ascii=True, separators=(',', ':')).encode('ascii')
     if len(text) <= INLINE_MAX:
         return b'H' + text, []
     memfd = os.memfd_create('claude-reader-request', os.MFD_CLOEXEC)
@@ -607,9 +632,10 @@ class ReaderLink(ChildLink):
         return self.mode == 'on'
 
     # the hand-off --------------------------------------------------------------------------------------------------
-    def hand_off(self, packet, fd):
-        """One non-blocking ``send_fds`` of the packet and a duplicate of the connection; answers None when sent, else
-        the ``ReaderUnavailable`` message the front door writes at once. Never waits, never runs the verb."""
+    def hand_off(self, packet, fd, context=None):
+        """One non-blocking ``send_fds`` of the packet (with ``context``, the core's Catalog context for a Catalog verb)
+        and a duplicate of the connection; answers None when sent, else the ``ReaderUnavailable`` message the front
+        door writes at once. Never waits, never runs the verb."""
         if self.state != 'serving' or self.sock is None:
             self.counts['refused_not_running'] += 1
             return 'the read process is not running'
@@ -617,7 +643,7 @@ class ReaderLink(ChildLink):
             self.counts['refused_not_answering'] += 1
             return 'the read process is not taking requests'
         try:
-            data, extra = _handoff_message(packet)
+            data, extra = _handoff_message(packet, context)
         except (OSError, ValueError, TypeError):
             self.counts['refused_not_answering'] += 1
             return 'the read process is not taking requests'
@@ -694,18 +720,52 @@ def catalog_waits():
 #   id=opc@reader.attach,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Host.__init__'s seam: claim the fork parent this process started (claude_host.py serve, the rig) and register the ReaderLink in serve_parts and health_parts; without one answer None, so an in-process Host behaves exactly as before.,
+#   comment=Host.__init__'s seam: claim the fork parent this process started (claude_host.py serve, the rig) and register the ReaderLink in serve_parts and health_parts; a fork parent that failed to fork gets a link that says failed in health and answers the switch; without either answer None, so an in-process Host behaves exactly as before.,
 # ]
 def attach(host):
-    """Answer the core's :class:`ReaderLink` when this process started a fork parent, else None (nothing attached)."""
+    """Answer the core's :class:`ReaderLink` when this process started a fork parent (a :class:`_FailedLink` when it
+    could not), else None (nothing attached)."""
     fork = _REGISTERED
     if fork is None or fork.claimed:
         return None
     fork.claimed = True
-    link = ReaderLink(host, fork)
-    host.serve_parts.append(link)
+    if isinstance(fork, _FailedFork):
+        link = _FailedLink(host, fork)
+    else:
+        link = ReaderLink(host, fork)
+        host.serve_parts.append(link)
     host.health_parts.append(link.health)
     return link
+
+
+class _FailedLink:
+    """``host.reader`` for a core whose fork parent could not be forked (ruling 73.3): no Reader this run, nothing is
+    handed off, every verb is the core's as with the switch off; ``health.reader`` says ``failed`` with the error,
+    never an absent key (which reads like an older host). The switch is still stored, for the next start."""
+
+    def __init__(self, host, fork):
+        self.host, self.fork = host, fork
+        self.mode = fork.mode or _stored_mode(host)
+        self.counts = collections.Counter()
+
+    def handing_off(self):
+        return False
+
+    def describe(self):
+        return {'mode': self.mode, 'state': 'failed', 'error': self.fork.error, 'pid': None, 'fork_parent_pid': None,
+                'fork_parent': 'failed', 'restarts': 0, 'queued': 0, 'held': 0, 'handed_off': 0}
+
+    def switch(self, to):
+        if to == 'status':
+            return self.describe()
+        if to not in ('on', 'off'):
+            raise ValueError("reader_switch takes to: on | off | status")
+        stored = _store_mode(self.host, to)
+        self.mode = to
+        return {**self.describe(), 'stored': stored}
+
+    def health(self):
+        return {'reader_handoff': 1, 'reader': self.describe()}
 
 
 # --------------------------------------------------------------------------------------------- the Reader process
@@ -757,9 +817,33 @@ class _NoWake:
         return None
 
 
+class _ReadCatalog:
+    """``host.catalog`` for the Reader: the core's own ``Cards.answer`` (its v1 ``list``, ``state``,
+    ``program_activity`` and question dispatch, unchanged) bound to this worker's read-only connection. ``context()``
+    is the core's own ``Cards.context()`` taken at the hand-off (its wall clock, settled-age clock and cursor scope), so
+    the answer is the one the core would give. The front door hands a Catalog verb off only while the core's Catalog
+    serves, and writes the core's pending touches first; the Reader has nothing to flush and writes nothing."""
+    answer = Cards.answer
+
+    def __init__(self, db, cursor_scope):
+        self.db, self.cursor_scope, self.given = db, cursor_scope, None
+
+    def serving(self):
+        return True
+
+    def flush(self):
+        return None
+
+    def context(self):
+        # No context handed over (never for a Catalog verb): the Catalog's own reading for a Reader, its clocks from
+        # this machine and catalog_meta's clock anchor (v1.Context).
+        return self.given if self.given is not None else {'cursor_scope': self.cursor_scope}
+
+
 def read_host(store, config):
-    """The core's own read methods over the read-only store: ``Host.dispatch`` and the row pages, unbound, so every
-    Reader verb runs exactly the core's code (its parameter handling and its errors included)."""
+    """The core's own read methods over the read-only store: ``Host.dispatch``, the row pages and the Catalog's
+    ``answer``, unbound, so every Reader verb runs exactly the core's code (its parameter handling and its errors
+    included)."""
     Host = _host.Host
 
     class ReadHost:
@@ -774,6 +858,7 @@ def read_host(store, config):
     shim = ReadHost()
     shim.store, shim.changed = store, _NoWake()
     shim.list_cursor_scope = config.get('cursor_scope')
+    shim.catalog = _ReadCatalog(store.db, config.get('cursor_scope'))
     return shim
 
 
@@ -842,26 +927,58 @@ class _Reads:
             if self.db.in_transaction:
                 self.db.execute('ROLLBACK')
 
-    def answer(self, packet):
-        """The core's reply to ``packet``, as ``Host.connection`` would build it: result or error envelope."""
+    def answer(self, packet, context=None):
+        """The core's reply to ``packet``, as ``Host.connection`` would build it: result or error envelope.
+        ``context`` is the core's Catalog context for a Catalog verb (its clocks and cursor scope at the hand-off)."""
+        self.host.catalog.given = context
         try:
             return {'ok': True, 'result': self.snapshot(lambda: complete(self.host.dispatch(packet)))}
         except Exception as error:
             return envelope(error)
 
+    def look(self, packet, ready, since, context=None):
+        """One snapshot for a held request: its ordinary answer (so its own refusals come at once, never after a
+        wait) and whether it already has something past ``since`` (``catalog.hold_ready``). Raises what dispatch
+        raises."""
+        self.host.catalog.given = context
+        method, params = packet['method'], packet.get('params', {})
+
+        def read():
+            result = complete(self.host.dispatch(json.loads(json.dumps(packet))))  # dispatch consumes its params
+            return result, bool(ready(self.db, method, json.loads(json.dumps(params)), since, store=self.store))
+        return self.snapshot(read)
+
 
 class _Conn:
-    """One handed-off connection in the Reader: its request, its reply in flight, its hold."""
+    """One handed-off connection in the Reader: its request (the packet, the core's Catalog context and the core's
+    monotonic clock at the hand-off), its reply in flight, its hold."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
-                 'expired', 'timer')
+                 'expired', 'timer', 'given', 'at', 'looked')
 
-    def __init__(self, sock, text, method):
+    def __init__(self, sock, text, method, given=None, at=None):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
         self.out, self.progress, self.phase = None, time.monotonic(), 'queued'
         self.hold = self.deadline = self.timer = None
-        self.expired = False
+        self.expired = self.looked = False
         self.arrived = time.monotonic()
+        self.given, self.at = given, at if type(at) in (int, float) else self.arrived
         self.key = id(self)
+
+    def packet(self):
+        """A fresh copy of the request's packet each run (dispatch consumes its params)."""
+        return json.loads(self.text)['packet']
+
+    def context(self):
+        """The core's Catalog context for this look: exactly as handed off for the first look (the core's answer at
+        that moment); a held request's later looks advance its two clocks by the time since the hand-off (the core's
+        clocks are this machine's: they move together)."""
+        given, first = self.given, not self.looked
+        self.looked = True
+        if given is None or first:
+            return given
+        elapsed = max(0.0, time.monotonic() - self.at)
+        return {**given, **{key: given[key] + elapsed for key in ('now', 'settled_now')
+                            if type(given.get(key)) in (int, float)}}
 
 
 HOLD_METHODS = frozenset(('session', 'changes', 'rows_changed'))
@@ -876,18 +993,19 @@ class _Job:
         self.conn = conn
 
     def run(self, reads):
-        packet = json.loads(self.conn.text)  # a fresh copy each run: dispatch consumes its params
+        packet = self.conn.packet()
         method = packet.get('method')
         if method == 'subscribe':
             return _subscribe(reads, packet)
         if method in HOLD_METHODS and catalog_waits() is not None:
             return _since(reads, packet, self.conn)
-        return 'reply', reply_bytes(reads.answer(packet))
+        return 'reply', reply_bytes(reads.answer(packet, self.conn.context()))
 
 
 def _since(reads, packet, conn):
-    """§7: ``since`` and ``wait`` split out by ``catalog.hold_terms``; the ordinary answer once ``catalog.hold_ready``
-    finds something past V, else a hold until the wait ends, then ``{changed: false, version}``."""
+    """§7: ``since`` and ``wait`` split out by ``catalog.hold_terms``; one look (the ordinary answer and
+    ``catalog.hold_ready`` in one snapshot): the ordinary answer when something is past V, else a hold until the wait
+    ends, then ``{changed: false, version}``. A malformed request is refused at once, never held."""
     terms, ready = catalog_waits()
     method, params = packet['method'], packet.get('params', {})
     try:
@@ -895,28 +1013,26 @@ def _since(reads, packet, conn):
     except Exception as error:
         return 'reply', reply_bytes(envelope(error))
     ordinary = {**packet, 'params': params}
+    context = conn.context()
     if since is None:
-        return 'reply', reply_bytes(reads.answer(ordinary))
+        return 'reply', reply_bytes(reads.answer(ordinary, context))
     try:
-        found = reads.snapshot(lambda: ready(reads.db, method, json.loads(json.dumps(params)), since, store=reads.store))
+        result, found = reads.look(ordinary, ready, since, context)
     except Exception as error:
         return 'reply', reply_bytes(envelope(error))
     if found:
-        return 'reply', reply_bytes(reads.answer(ordinary))
+        return 'reply', reply_bytes({'ok': True, 'result': result})
     if not wait or conn.expired:
-        return 'reply', reply_bytes(_unchanged(reads, method, ordinary, since))
+        return 'reply', reply_bytes(_unchanged(method, result, since))
     return 'hold', ('since', method, params, since, wait)
 
 
-def _unchanged(reads, method, ordinary, since):
-    """The deadline answer ``{changed: false, version}``: for a question, the version its ordinary answer is complete
-    through (the caller's next ``since``); for ``rows_changed``, the rows' stamp it waited past."""
-    if method == 'rows_changed':
-        return {'ok': True, 'result': {'changed': False, 'version': since}}
-    answer = reads.answer(ordinary)
-    if not answer['ok']:
-        return answer
-    return {'ok': True, 'result': {'changed': False, 'version': answer['result'].get('version')}}
+def _unchanged(method, result, since):
+    """The deadline answer ``{changed: false, version}``: for a question, the version its ordinary answer (taken in
+    the same look) is complete through, the caller's next ``since``; for ``rows_changed``, the rows' stamp it waited
+    past."""
+    version = since if method == 'rows_changed' else result.get('version') if isinstance(result, dict) else None
+    return {'ok': True, 'result': {'changed': False, 'version': version}}
 
 
 def _subscribe(reads, packet):
@@ -1092,10 +1208,11 @@ class _Reader:
             return
         sock.setblocking(False)
         try:
-            method = json.loads(text).get('method')
-        except (ValueError, AttributeError):
-            method = None
-        conn = _Conn(sock, text, method)
+            request = json.loads(text)
+            method, given, at = request['packet'].get('method'), request.get('context'), request.get('at')
+        except (ValueError, AttributeError, KeyError, TypeError):
+            method, given, at = None, None, None
+        conn = _Conn(sock, text, method, given if isinstance(given, dict) else None, at)
         if method not in READER_VERBS:
             self._send(conn, reply_bytes({'ok': False, 'error': 'ValueError', 'message': 'not a Reader verb'}))
             return
@@ -1109,8 +1226,8 @@ class _Reader:
     def _jobs_for(self, conn):
         if conn.method == 'inventory':
             try:
-                params = json.loads(conn.text).get('params') or {}
-            except (ValueError, AttributeError):
+                params = conn.packet().get('params') or {}
+            except (ValueError, AttributeError, KeyError, TypeError):
                 params = {}
             if isinstance(params, dict) and params.get('by') == 'all':
                 return self.bulk_jobs
