@@ -576,7 +576,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit marks alone determine unread positions and controls follow the represented reply. Exact repeats regroup nothing. An ascending patch seam reads only its previous-group-to-next-boundary regions; persistent row summaries reuse the rest, with indexed run-close, task-wake and shared-entry refreshes and removed-entry cleanup. Join transitions, live joins, new outlines, changed task or History modes and unusable seams regroup fully. Every nonrepeat advances version; repeats advance it only when the listed read state or live round changes.,
+    //   comment=The one message-round ledger for desktop and phone, live and History. Explicit marks alone determine unread positions and controls follow the represented reply. Exact repeats regroup nothing. An ascending patch seam reads only its previous-group-to-next-boundary regions; persistent row summaries reuse the rest, with indexed run-close, task-wake and shared-entry refreshes. Cleanup reaches removed carriers and retained entries at newly present positions through the ledger's epoch and position index. Join transitions, live joins, new outlines, changed task or History modes and unusable seams regroup fully. Every nonrepeat advances version; repeats advance it only when the listed read state or live round changes.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -618,12 +618,24 @@
           }
         }
         if (history && ledger.historyEpoch !== epoch) {
-          ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
+          ledger.entries.clear(); ledger.at = new Map(); ledger.historyEpoch = epoch; ledger.historyExact = false;
         }
         if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
         for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
           ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
-        ledger.orders ||= new WeakMap(); ledger.nextOrder ||= 0;
+        ledger.orders ||= new WeakMap(); ledger.nextOrder ||= 0; ledger.at ||= new Map();
+        // Every info write and deletion keeps the retained population indexed by epoch and position, in both paths.
+        const placeKey = entry => entry.info.epoch + ':' + entry.info.seq;
+        const place = entry => {
+          const key = placeKey(entry); let entries = ledger.at.get(key);
+          if (!entries) ledger.at.set(key, entries = new Set());
+          entries.add(entry);
+        };
+        const unplace = entry => {
+          if (!entry?.info) return;
+          const key = placeKey(entry), entries = ledger.at.get(key);
+          entries?.delete(entry); if (entries && !entries.size) ledger.at.delete(key);
+        };
         const entryFor = id => {
           let entry = ledger.entries.get(id);
           if (!entry) {
@@ -634,9 +646,12 @@
         };
         const write = group => {
           const facts = group.facts, entry = entryFor(group.id);
-          if (!entry.info || group.whole || !entry.info.whole)
+          if (!entry.info || group.whole || !entry.info.whole) {
+            unplace(entry);
             entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.reply?.star || null,
               seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
+            place(entry);
+          }
           entry.node = group.node; entry.nodes = group.nodes;
           // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
           for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
@@ -664,7 +679,7 @@
             all = [...outlineRows.filter(item => item.seq < lo || item.seq > hi), ...windowRows].sort((a, b) => a.seq - b.seq);
           }
           const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
-          if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
+          if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.at = new Map(); ledger.historyExact = true; }
           const tree = makeTree(all, history, exact), window = makeTree(windowRows, history, exact);
           addTasks(tree);
           const groups = groupsOf(tree).map(group => prepareGroup(group, ledger, history, epoch));
@@ -674,7 +689,7 @@
           const loaded = new Set(), present = new Set(all.map(item => item.seq));
           for (const group of groups) { indexGroup(memo, group, true); loaded.add(write(group)); }
           for (const [id, entry] of ledger.entries) if (!loaded.has(entry)) {
-            if (entry.info.epoch === epoch && present.has(entry.info.seq)) ledger.entries.delete(id);
+            if (entry.info.epoch === epoch && present.has(entry.info.seq)) { unplace(entry); ledger.entries.delete(id); }
             else { entry.node = null; entry.nodes = []; }
           }
           list = [...ledger.entries.values()].filter(entry => entry.info).sort(compare);
@@ -732,11 +747,22 @@
             if (carriers.length) for (const group of carriers) write(group);
             else if (was) {
               const at = rankOf(plan.tree, was.info.seq);
-              if (was.info.epoch === epoch && atTree(plan.tree, at)?.seq === was.info.seq) ledger.entries.delete(id);
+              if (was.info.epoch === epoch && atTree(plan.tree, at)?.seq === was.info.seq) { unplace(was); ledger.entries.delete(id); }
               else { was.node = null; was.nodes = []; }
             }
             const entry = ledger.entries.get(id);
             if (entry?.info) list.splice(position(entry), 0, entry);
+          }
+          // Invariant I already excludes unproduced entries at positions in the memo's all. Set (B) therefore
+          // probes only changed-stretch positions newly in all, reaching retained entries with no former carrier.
+          for (const stretch of seam.stretches) for (let at = stretch.start; at < stretch.end; at++) {
+            const seq = atTree(plan.window, at)?.seq;
+            if (!Number.isSafeInteger(seq) || atTree(prior.tree, rankOf(prior.tree, seq))?.seq === seq) continue;
+            for (const entry of [...(ledger.at.get(epoch + ':' + seq) || [])]) {
+              if (touched.has(entry.id) || memo.carriers.get(entry.id)?.size) continue;
+              const index = position(entry); if (list[index] === entry) list.splice(index, 1);
+              unplace(entry); ledger.entries.delete(entry.id);
+            }
           }
         }
         const tailRange = tailOf(memo.tree), tailTree = sliceTree(memo.tree, tailRange.from, sizeOf(memo.tree));
