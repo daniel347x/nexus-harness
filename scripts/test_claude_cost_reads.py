@@ -30,7 +30,8 @@ archived an hour after their last activity. With W the rows a walk's selection h
 - **every later page** at most ``page_a * rows + page_b`` (the fixed page bound: a slice, never a rebuild);
 - **the whole walk** at most ``c * W + c_b``, every selected row returned (one walk returns W rows);
 - in wall time (least of 3) each page within ``page_ms`` (50, B5) and the first within ``first_ms`` if a case states
-  one (``a_ms * W * log2(W) + page_ms`` otherwise).
+  one (``a_ms * W * log2(W) + page_ms`` otherwise). The first page is timed uncached: each run builds its walk plan,
+  as a caller's own first page does (``uncached_plans``); its cached wall is recorded beside it.
 
 A **sparse window** is a walk whose W is 10 (its first page is its whole walk); a **large selection** is one whose W is
 50,010. **Line A registers its §8 cases in ``WALKS``, one line each**, beside today's baselines::
@@ -82,10 +83,13 @@ class Meter:
     def __init__(self, connections):
         self.connections = connections
 
-    def measure(self, call, walls=3):
+    def measure(self, call, walls=3, before=None):
         """``(answer, work)``: the metered run's steps and events, and the least wall time of ``walls`` more runs (with
-        ``walls=0``, the metered run's own wall, monitoring included: enough for a known failure)."""
+        ``walls=0``, the metered run's own wall, monitoring included: enough for a known failure). ``before()`` runs
+        ahead of the metered run and of each timed run, outside the timer (a walk's first page: ``uncached_plans``)."""
         steps, events = [0], [0]
+        if before is not None:
+            before()
 
         def progress():
             steps[0] += 1
@@ -115,6 +119,8 @@ class Meter:
                 db.set_progress_handler(None, 0)
         timed = []
         for _ in range(walls):
+            if before is not None:
+                before()
             started = time.perf_counter()
             call()
             timed.append(time.perf_counter() - started)
@@ -434,12 +440,24 @@ def test_read_costs_what_it_returns(case, targets, record_property):
     assert not problems, f'{case.name}: ' + '; '.join(problems)
 
 
+def uncached_plans():
+    """Drop line A's cached walk plans (``catalog.v1``'s 64-plan cache), so the next first page builds its plan as a
+    caller's own first page does. Without it the timed repeats of a first page reuse the plan the metered run cached
+    under the stand-in's frozen clock, and its wall reads low (leg 4's caveat)."""
+    from claude_headless.catalog import v1
+    with v1._plans_lock:
+        v1._plans.clear()
+
+
 def walk(case, target):
-    """Meter a walk page by page: ``(W, pages, complete)``. It stops at the first later page over the fixed page
-    bound (the walk has failed; measuring the rest would only repeat it), or after W + 2 pages (a cursor that never
-    ends)."""
+    """Meter a walk page by page: ``(W, pages, complete)``. The first page is metered and timed uncached (each run
+    builds its plan: ``uncached_plans``), its cached wall kept beside it (``wall_cached_ms``); every later page
+    slices the plan the walk cached. It stops at the first later page over the fixed page bound (the walk has failed;
+    measuring the rest would only repeat it), or after W + 2 pages (a cursor that never ends)."""
     selected, pages, walls = case.selected(target), [], 0 if case.known else 3
-    answer, work = target.meter.measure(lambda: case.first(target), walls=walls)
+    answer, work = target.meter.measure(lambda: case.first(target), walls=walls, before=uncached_plans)
+    if walls:
+        work['wall_cached_ms'] = target.meter.measure(lambda: case.first(target), walls=walls)[1]['wall_ms']
     pages.append((case.rows(answer), work))
     while len(pages) < selected + 2:
         previous = answer
