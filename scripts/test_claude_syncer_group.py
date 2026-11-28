@@ -498,7 +498,7 @@ def test_a_channel_file_is_synced_when_its_reader_reaches_its_mark(tmp_path, mod
             sync = host.syncer
             session = await launch(host, tmp_path)
             helpers = [thread for thread in threading.enumerate() if thread.name.startswith('claude-sync-')]
-            assert len(helpers) == syncer.HELPERS == 4
+            assert len(helpers) == syncer.HELPERS
             mid, _ = await send(session, 'stream 400 200', done=False)
             await until(lambda: written(session) > 20)
             before, frames = sync.raw_syncs, written(session)
@@ -551,12 +551,51 @@ def test_helpers_take_urgent_requests_first_and_a_promoted_request_once(tmp_path
     fd = os.open(path, os.O_RDONLY)
     try:
         entry, end = Entry('peek', fd), path.stat().st_size
-        assert syncer.Syncer._peek(None, entry, 0, end) is False  # off by default: no byte past a mark is read
+        monkeypatch.setattr(syncer, 'URGENT_FIRST', False)
+        assert syncer.Syncer._peek(None, entry, 0, end) is False  # switched off: no byte past a mark is read
         monkeypatch.setattr(syncer, 'URGENT_FIRST', True)
         assert syncer.Syncer._peek(None, entry, 24, end) is True
         assert syncer.Syncer._peek(None, entry, 0, 24) is False
     finally:
         os.close(fd)
+
+
+def test_a_control_request_past_the_mark_waits_for_its_sync_and_its_file_goes_first(tmp_path, mode, monkeypatch):
+    """Clarification 100: a control request planted past its file's durable mark is not answered before that file's
+    sync covers it, and that file is synced ahead of the requests queued before it (one helper, held meanwhile)."""
+    mode('group')
+    monkeypatch.setattr(syncer, 'HELPERS', 1)
+    gate, order, real = threading.Event(), [], syncer.Syncer._raw_sync
+
+    def held(self, entry):
+        order.append((entry.key, gate.is_set()))
+        gate.wait(30)
+        return real(self, entry)
+    monkeypatch.setattr(syncer.Syncer, '_raw_sync', held)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            gate.set()
+            a, b, c = [await launch(host, tmp_path) for _ in range(3)]
+            gate.clear()  # the one helper holds the next sync it takes; the rest queue behind it
+            await send(b, 'deltas 40 100', done=False)
+            await send(c, 'deltas 40 100', done=False)
+            await until(lambda: any(not released for _, released in order) and host.syncer.helpers.queue)
+            await send(a, 'stream 5 100', done=False)  # four deltas, then a hook callback: the planted request
+            await until(lambda: len(asked(a)) == 1)
+            rid, stdout = asked(a)[0]['request_id'], Path(a.record['run_dir']) / 'stdout.bin'
+            await asyncio.sleep(.3)  # the sweep finds it in bytes past the mark while A's sync waits
+            assert answers(a).get(rid) is None  # past its mark: not parsed, not answered
+            assert a.process.stdout.mark < stdout.stat().st_size
+            assert host.syncer.helpers.urgent  # A's request goes first
+            gate.set()
+            await until(lambda: answers(a).get(rid) == 1)
+            released = [key for key, after in order if after]
+            assert released and released[0] == str(stdout.relative_to(host.store.root)), released[:4]
+            for session in (a, b, c):
+                await until(lambda: indexed(host.store, session.sid) == written(session))
+            assert host.syncer.health()['raw']['urgent_wait_ms']['count'] >= 1
+    asyncio.run(scenario())
 
 
 # --------------------------------------------------------------- item 94(c): the collector's commits are deferred
@@ -754,6 +793,13 @@ def cli(run):
             time.sleep(1 / rate)
         result(mid)
 
+    def deltas(mid, count, rate):  # a stream with no control request in it
+        rng = random.Random()
+        for n in range(count):
+            output(delta(rng, n))
+            time.sleep(1 / rate)
+        result(mid)
+
     def script(mid, number):
         rng = random.Random(number)
         for n, (frames, kind) in enumerate(((6, 'hook'), (6, 'permission'), (3, None))):
@@ -795,6 +841,8 @@ def cli(run):
                 threading.Thread(target=stream, args=(mid, int(words[1]), float(words[2])), daemon=True).start()
             elif words[0] == 'script':
                 threading.Thread(target=script, args=(mid, int(words[1])), daemon=True).start()
+            elif words[0] == 'deltas':
+                threading.Thread(target=deltas, args=(mid, int(words[1]), float(words[2])), daemon=True).start()
             else:
                 result(mid)
                 if words[0] == 'exit':

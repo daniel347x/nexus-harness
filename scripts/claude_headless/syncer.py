@@ -58,7 +58,7 @@ ENV_KEY = 'CLAUDE_HOST_SYNC'    # scratch hosts built with a test launch_builder
 SWEEP_SECONDS = .05             # every watched channel file at least this often (inotify finds growth at once)
 POLL_SECONDS = .005             # with no inotify: every file this often
 CYCLE_SECONDS = .001            # the Syncer thread's shortest cycle: a burst of inotify wakes is one cycle
-HELPERS = 4                     # channel-file syncs at once (item 94(b))
+HELPERS = 16                    # channel-file syncs at once (item 94(b); up to 16 by clarification 100)
 LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at least this often
 BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)
 RESTART_FRAMES = 4096           # a log this long is finished by the core, so that it restarts (item 94(a))
@@ -70,8 +70,8 @@ TICK_SECONDS = .25              # the loop's own pass: the stall watch and retir
 FLUSH_SECONDS = .25             # R2.13: a held record is written at most this long after its first held change
 FLUSH_STEP = .05                # the loop's flush pass
 RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
-URGENT_FIRST = False            # helpers take first a file whose unsynced bytes hold a control request (a peek)
-PEEK_BYTES = 256 * 1024         # ... read past the mark only to order the queue, never parsed or acted on
+URGENT_FIRST = True             # helpers take first a file whose unsynced bytes hold a control request (a peek;
+PEEK_BYTES = 256 * 1024         # clarification 100): read past the mark only to order the queue, never parsed or acted on
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
 # R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
@@ -567,6 +567,7 @@ class Syncer:
         self.checkpoint_ms, self.tail_ms = _Hist(), _Hist()
         self.inline_sites, self.core_sites = {}, {}
         self.barrier_ms, self.raw_lag_ms, self.raw_wait_ms = _Hist(), _Hist(), _Hist()
+        self.urgent_wait_ms, self.normal_wait_ms = _Hist(), _Hist()  # a control request's file against the others
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -699,17 +700,20 @@ class Syncer:
         """Marks forward, on the loop's thread: each reader whose file a helper synced reads on to the new mark."""
         with self.lock:
             done, self.done = self.done, []
+            urgent = [entry.urgent for entry, _, _ in done]
             for entry, _, _ in done:
                 entry.queued = entry.want = entry.urgent = False
         if self.state != 'running':
             return
         now = time.monotonic()
-        for entry, size, sampled in done:
+        for (entry, size, sampled), first in zip(done, urgent):
             reader = entry.reader
             if reader.mark is not None and size > reader.mark:
                 reader.mark = size
             reader.wake.set()
-            self.raw_wait_ms.add((now - entry.asked) * 1000)  # its sync, asked to done
+            wait = (now - entry.asked) * 1000  # its sync, asked to done
+            self.raw_wait_ms.add(wait)
+            (self.urgent_wait_ms if first else self.normal_wait_ms).add(wait)
             self.raw_lag_ms.add((now - entry.base) * 1000)    # bound: from the last moment nothing lay past the mark
             entry.base = sampled
 
@@ -1052,7 +1056,8 @@ class Syncer:
                 'raw_wait_ms': self.raw_wait_ms.view(),
                 'raw': {'helpers': HELPERS, 'asked_by_reader': self.requests_by_reader,
                         'asked_by_watch': self.requests_by_watch, 'queued': queued, 'urgent_first': URGENT_FIRST,
-                        'promoted': self.promoted},
+                        'promoted': self.promoted, 'urgent_wait_ms': self.urgent_wait_ms.view(),
+                        'normal_wait_ms': self.normal_wait_ms.view()},
                 'inline_syncs': {'count': self.inline_count, 'by_site': {site: {'count': n, 'fsyncs': f}
                                  for site, (n, f) in sorted(self.inline_sites.items(), key=lambda item: -item[1][0])}},
                 'core_syncs': {'count': self.core_sync_count, 'by_site': dict(sorted(
