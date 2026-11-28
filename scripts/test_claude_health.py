@@ -274,7 +274,8 @@ def test_startup_names_first_stream_end_seed_and_ordinary_second_start(tmp_path)
         host = host_at(tmp_path)
         second = host.load_health()['startup']
         assert second['stream_ends_seeded'] == 0
-        assert (second['reconstructed'], second['finished_skipped']) == (0, 1)  # proved gone by its walk: finished
+        # Proved gone by its walk: settled, so the start by index does not even read it (line E, [ap:BQKQDF] 95).
+        assert (second['reconstructed'], second['finished_skipped'], second['walk']) == (0, 0, 'index')
         assert all(second[key] >= 0 for key in ('store_open_ms', 'migrate_ms', 'reconstruct_ms'))
         assert_counters(host)
     finally:

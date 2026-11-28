@@ -424,9 +424,9 @@ from .catalog.rules import (LIST_ENDED_STATES, LIST_SUMMARY_OMITS, LIST_WINDOW_D
                             program_of as list_program, recency as list_recency)
 from .catalog.rules import start_settled  # noqa: E402  (line E: the card's settled, finished_at_start's record half)
 
-START_BY_INDEX = False
-"""Line E's start by index (``Host.walk_at_start``): off in leg 1, so every start walks every record as before; leg 2
-turns it on once the start tests are reconciled with it (a third start in its own test fell back to the whole walk)."""
+START_BY_INDEX = True
+"""Line E's start by index (``Host.walk_at_start``): a start reads the unsettled cards, what the agenda names and what
+another writer touched, never every record; False restores the whole walk (a test's comparison)."""
 
 
 # Observer publication is background bookkeeping: one pass every OBSERVER_PUBLISH_CADENCE seconds (its own outage retry
@@ -2225,7 +2225,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. The walk goes by index while the Catalog serves (walk_at_start: unsettled cards plus what the agenda names), else every record; tombstones and finished records (finished_at_start) are skipped and counted in startup. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. The walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched), else, during a first build or a restage or after an older writer, every record; tombstones and finished records (finished_at_start) are skipped and counted in startup. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2326,8 +2326,8 @@ class Host:
         # reconstruct owns one batch per record. Its failure has already rolled back before the
         # separate reconstruction_failed marker; the next record never shares that transaction.
         # Tombstones and finished records are skipped (read, never changed): reconstruction would leave them exactly as
-        # they are. While the Catalog serves, a settled card is not even read (walk_at_start), so startup stops
-        # growing with history; otherwise every record is judged, from the record cache's own objects.
+        # they are. A settled card the Catalog vouches for is not even read (walk_at_start), so startup does not
+        # grow with history; during a first build or a restage, or after an older writer, every record is judged.
         stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
         for sid, error in self.store.unreadable_sessions.items():
@@ -2876,47 +2876,82 @@ class Host:
             return None
         return sids, watched
 
+    # @beacon[
+    #   id=opc@Host.walk_at_start,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=The start by index: every card not settled and not a tombstone, every conversation the agenda names (open recoveries, armed watches) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.unverified: what another writer touched); None (walk every record) while a first build or a restage is pending, after an older writer, or with the start's facts unknown. Never reads history.,
+    # ]
     def walk_at_start(self, unsettled):
-        """The records this start walks, as ``(stored record, its text)``: by index when the Catalog serves (every card
-        not settled and not a tombstone, plus every conversation ``unsettled`` names), in table order; otherwise None,
-        and the caller walks every record. A start after an older writer, or with ``unsettled`` unknown, is never by
-        index: the cards may not hold what it wrote."""
+        """The records this start walks, as ``(stored record, its text)``, in table order: every card not settled and
+        not a tombstone, every conversation ``unsettled`` names, and every record the Catalog cannot vouch for yet (a
+        pending repair's records whose card is missing or behind: what another writer touched, [ap:BQKQDF] 95). None,
+        and the caller walks every record, while a first build or a restage is pending (no card can be trusted), after
+        an older writer, or with ``unsettled`` unknown."""
         catalog_ = getattr(self, 'catalog', None)
-        if (not START_BY_INDEX or unsettled is None or catalog_ is None or not catalog_.serving()
+        if (not START_BY_INDEX or unsettled is None or catalog_ is None
                 or getattr(self.store, 'older_writer', False)):
             return None
+        unverified = catalog_.unverified()
+        if unverified is None:
+            return None
         sids, watched = unsettled
-        wanted = {sid for (sid,) in self.store.db.execute(
-            "SELECT sid FROM cards WHERE settled=0 AND phase!='tombstone'")}  # the cards' partial index
-        wanted |= set(sids)
+        wanted = set(self.card_sids("settled=0 AND phase!='tombstone'")) | set(sids) | set(unverified)
         wanted |= {execution[3:] for execution, _ in watched if isinstance(execution, str) and execution.startswith('cc-')}
-        found, chosen = sorted(wanted), []
+        return [(record, text) for _, record, text in self.stored(wanted)]
+
+    CARD_SELECTIONS = {"state='ownership_unknown'": lambda record: record.get('state') == 'ownership_unknown',
+                       'forget_pending=1': lambda record: bool(record.get('forget_pending')),
+                       "role='Manager'": lambda record: record.get('role') == 'Manager',
+                       "settled=0 AND phase!='tombstone'": lambda record: (not record.get('archived')
+                                                                           and not start_settled(record))}
+    """The cards' indexes line E reads (contract rev 1 §2, §10), each with the record rule it indexes."""
+
+    def card_sids(self, condition):
+        """The sids one of the cards' indexes (CARD_SELECTIONS) selects, read from the cards: the one place line E's
+        code reads the cards table."""
+        if condition not in self.CARD_SELECTIONS:
+            raise ValueError('not a cards selection line E reads: ' + str(condition))
+        return [sid for (sid,) in self.store.db.execute(f'SELECT sid FROM cards WHERE {condition}')]
+
+    def cards_where(self, condition):
+        """The sids one of the cards' indexes selects (CARD_SELECTIONS) while the Catalog serves; otherwise (a first
+        build, a restage, a repair after another writer: item 89's window) the same rule over the record cache."""
+        catalog_ = getattr(self, 'catalog', None)
+        if catalog_ is not None and catalog_.serving():
+            return self.card_sids(condition)
+        rule = self.CARD_SELECTIONS[condition]
+        return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
+
+    def records_where(self, condition):
+        """``{sid: its stored record}`` (fresh objects, in table order) for one cards selection (:meth:`cards_where`):
+        each record read by its key, so a reader decodes what it selects, never every record."""
+        return {sid: record for sid, record, _ in self.stored(self.cards_where(condition))}
+
+    def stored(self, sids):
+        """``[(sid, record, text)]``: these sids' stored records read by their keys, fresh, in table order as
+        ``Store.cached_sessions`` lists them (the open batch's record as ``Store.get`` gives it, its text None). A
+        missing record is skipped, and so is an undecodable one (``Store.session_records`` names it)."""
+        found, chosen = sorted(set(sids)), []
         for start in range(0, len(found), 500):
             part = found[start:start + 500]
             chosen.extend(tuple(row) for row in self.store.db.execute(
                 f"SELECT rowid, sid FROM sessions WHERE sid IN ({','.join('?' * len(part))})", part))
-        walked = []
-        for _, sid in sorted(chosen):
+        dirty, rows = self.store.dirty, []
+        ordered = [sid for _, sid in sorted(chosen)]
+        listed = set(ordered)
+        ordered += [sid for sid in found if sid in dirty and sid not in listed]  # new in the open batch
+        for sid in ordered:
+            if sid in dirty:
+                rows.append((sid, self.store.get('sessions', sid), None))
+                continue
             row = self.store.db.execute('SELECT CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
             try:
                 text = row[0].decode('utf-8')
-                walked.append((self.store.decode_session(text), text))
+                rows.append((sid, self.store.decode_session(text), text))
             except (ValueError, TypeError, AttributeError, RecursionError):
-                continue  # undecodable: named by the inventory's own incident (unreadable_sessions), never walked
-        return walked
-
-    CARD_SELECTIONS = {"state='ownership_unknown'": lambda record: record.get('state') == 'ownership_unknown',
-                       'forget_pending=1': lambda record: bool(record.get('forget_pending'))}
-    """The cards' partial indexes line E reads (contract rev 1 §2, §10), each with the record rule it indexes."""
-
-    def cards_where(self, condition):
-        """The sids one of the cards' partial indexes selects (CARD_SELECTIONS) while the Catalog serves; otherwise the
-        same rule over the record cache, as before the Catalog."""
-        catalog_ = getattr(self, 'catalog', None)
-        if catalog_ is not None and catalog_.serving():
-            return [sid for (sid,) in self.store.db.execute(f'SELECT sid FROM cards WHERE {condition}')]
-        rule = self.CARD_SELECTIONS[condition]
-        return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
+                continue
+        return rows
 
     # @beacon[
     #   id=opc@Host.finished_at_start,

@@ -106,13 +106,10 @@ def test_the_agenda_is_kept_at_the_write_point_repaired_by_rowid_and_rebuilt_whe
         close(host)
 
 
-def test_a_start_by_index_walks_only_unsettled_cards_and_what_the_agenda_names(tmp_path, monkeypatch):
-    from claude_headless import host as host_module
-    monkeypatch.setattr(host_module, 'START_BY_INDEX', True)  # off in leg 1 (host.START_BY_INDEX); proven here
+def test_a_start_by_index_walks_only_unsettled_cards_and_what_the_agenda_names(tmp_path):
     host = host_at(tmp_path)
     try:
-        for _ in range(4):
-            ended(host)  # finished: settled cards, never read by the next start
+        settled = [ended(host)['native_uuid'] for _ in range(4)]  # finished: settled cards, never read by a start
         unproved = ended(host, owner='unknown', state='ownership_unknown')
         named = ended(host)
         host.store.put('watch_coverage', '', {'session': 'cc-p', 'phase': 'armed', 'conversation': named['execution_id'],
@@ -127,5 +124,76 @@ def test_a_start_by_index_walks_only_unsettled_cards_and_what_the_agenda_names(t
         assert host.store.get('sessions', unproved['native_uuid'])['owner'] == 'gone'  # walked: proved gone
         host.store.older_writer = True  # an older writer's start is never by index
         assert host.walk_at_start(host.unsettled_at_start()) is None
+        host.store.older_writer = False
+        close(host)
+        # The third start: the second rewrote both walked records, one with no card change; its card followed the
+        # record's rowid ([ap:BQKQDF] 95 (ii)), so the Catalog serves at once and nothing is owed (the watch closed).
+        host = host_at(tmp_path)
+        startup = host.load_health()['startup']
+        assert host.catalog.serving() and host.catalog.unverified() == []
+        assert (startup['walk'], startup['reconstructed'], startup['finished_skipped']) == ('index', 0, 0), startup
+        close(host)
+        # Another writer (no hooks: yesterday's host) rewrites a settled record: the next start reads exactly that one,
+        # by the Catalog's pending repair range (95 (i)), judges it finished, and reads no other record.
+        other = sqlite3.connect(tmp_path / 'state' / 'host.sqlite3')
+        text = other.execute('SELECT record FROM sessions WHERE sid=?', (settled[0],)).fetchone()[0]
+        other.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (settled[0], text))
+        other.commit()
+        other.close()
+        host = host_at(tmp_path)
+        startup = host.load_health()['startup']
+        assert not host.catalog.serving()  # its repair is pending: the cards cannot vouch for that record yet
+        assert (startup['walk'], startup['reconstructed'], startup['finished_skipped']) == ('index', 0, 1), startup
+        host.catalog.run_pending(budget=60)
+        assert host.catalog.serving() and host.catalog.unverified() == []
+    finally:
+        close(host)
+
+
+def test_the_retirement_kind_names_only_retirements_in_flight_and_the_start_reads_no_other_observation(tmp_path,
+                                                                                                    monkeypatch):
+    d = agenda_module.derive
+    assert all(d('observations', {'retirement': {'phase': phase}}) == {'retirement': None}
+               for phase in agenda_module.RETIREMENT_PHASES)
+    for body in ({'retirement': {'phase': 'owner_exited'}}, {'retirement': None}, {'status': 'armed'}, None):
+        assert d('observations', body) == {}, body
+    host = host_at(tmp_path)
+    try:
+        def observation(oid, phase=None):
+            row = {'observation_id': oid, 'owner': {'session': 'cc-' + str(uuid.uuid4()), 'generation': 1},
+                   'status': 'armed'}
+            if phase:
+                row['retirement'] = {'phase': phase, 'operation_id': 'op'}
+            host.store.put('observations', '', row, oid)
+            return row
+        for n in range(50):
+            observation(f'plain-{n}')  # the history the start never reads
+        observation('flying', 'shutdown_issued')
+        observation('done', 'intended')
+        observation('done', 'owner_exited')  # its retirement ended: the entry leaves with it
+        assert [e for e in entries(host) if e[0] == 'retirement'] == [('retirement', '', 'flying', None)]
+        assert host.agenda.due(9e9) == []  # owed to the start, never to a clock pass
+        # Another writer's in-flight row is found by rowid; a dropped table is rebuilt from $.retirement.phase alone.
+        other = sqlite3.connect(tmp_path / 'state' / 'host.sqlite3')
+        other.execute("INSERT OR REPLACE INTO observations VALUES ('', 'foreign', ?)", (json.dumps(
+            {'observation_id': 'foreign', 'owner': {'session': 'cc-' + str(uuid.uuid4()), 'generation': 1},
+             'retirement': {'phase': 'frozen'}}),))
+        other.execute("INSERT OR REPLACE INTO observations VALUES ('', 'broken', 'not json')")
+        other.commit()
+        other.close()
+        assert sorted(rid for sid, rid, _ in host.agenda.entries('retirement')) == ['flying', 'foreign']
+        incremental = entries(host)
+        host.agenda.rebuild()
+        assert entries(host) == incremental
+        # recover_frozen_retirements reads the entries' rows by key and no other observation.
+        read = []
+        monkeypatch.setattr(host.store, 'records', lambda table, *a, **k: (_ for _ in ()).throw(
+            AssertionError('a whole-table read: ' + table)) if table == 'observations' else [])
+        original_get = host.store.get
+        monkeypatch.setattr(host.store, 'get', lambda table, sid, key=None: (
+            read.append(key) if table == 'observations' else None) or original_get(table, sid, key))
+        assert sorted(row['observation_id'] for row in host.observations.in_flight_retirements()) == ['flying', 'foreign']
+        host.observations.recover_frozen_retirements()  # no frozen owner process to finish: nothing is signalled
+        assert set(read) <= {'flying', 'foreign'}
     finally:
         close(host)

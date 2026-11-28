@@ -7,6 +7,7 @@ only the execution adapter below is Claude-specific. A stop reply is not settlem
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -350,6 +351,33 @@ def ownership(record, sessions):
     return chain, None
 
 
+class Owners:
+    """``ownership``'s lookup by execution id: a live session's own record, else the stored record read by its key,
+    never every record. An OpenCode id, a missing or an undecodable record answers None, as the record cache did."""
+
+    def __init__(self, host):
+        self.host, self.found = host, {}
+
+    def get(self, execution_id):
+        if execution_id not in self.found:
+            record = None
+            if isinstance(execution_id, str) and execution_id.startswith('cc-'):
+                live = self.host.sessions.get(execution_id[3:])
+                try:
+                    record = live.record if live is not None else self.host.store.get('sessions', execution_id[3:])
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    record = None
+                if record is not None and record.get('execution_id') != execution_id:
+                    record = None
+            self.found[execution_id] = record
+        return self.found[execution_id]
+
+
+AUTHORIZED = "CASE WHEN json_valid(body) THEN json_extract(body, '$.retirement.signal_authorized') END IS NOT NULL"
+"""The observations whose retirement carries a signal authorization (switch_inventory's reconcile), selected in SQLite
+so no other observation is decoded."""
+
+
 def watched_snapshot(host, target):
     """Use already-owned backend evidence only; a foreign/socket read never holds switching."""
     answer = {'target': target, 'execution_action': 'none; watched work left untouched',
@@ -378,7 +406,7 @@ def watched_snapshot(host, target):
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership and switch inventories read cached session records without decoding all records; terminal/readback receipts survive lost replies and restart.,
+#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; terminal/readback receipts survive lost replies and restart.,
 # ]
 class ObservationLedger:
     def __init__(self, host):
@@ -399,8 +427,7 @@ class ObservationLedger:
 
     def inventory(self):
         rows = []
-        sessions = {record['execution_id']: record for _, record, _ in self.store.cached_sessions()}
-        sessions.update({s.record['execution_id']: s.record for s in self.host.sessions.values()})
+        sessions = Owners(self.host)  # each ownership chain's records by key, never every record
         for session in self.host.sessions.values():
             for task_id, task in (session.record.get('background_tasks') or {}).items():
                 run = task.get('run_id')
@@ -455,9 +482,30 @@ class ObservationLedger:
         assistant = record.get('last_assistant_cursor')
         if assistant and self.store.parse_cursor(assistant) > self.store.parse_cursor(cursor):
             return []  # new model/tool work after that observer is genuine executing work
-        return [row for row in self.store.records('observations') if row['owner']['session'] == record['execution_id']
+        task = self.wake_task(cursor)
+        if task is None:
+            candidates = self.store.records('observations')  # the wake's frame unreadable: every row, as before
+        else:
+            found = self.get(identity('claude', record['execution_id'], session.generation, *task)) if task else None
+            candidates = [found] if found else []
+        return [row for row in candidates if row['owner']['session'] == record['execution_id']
                 and row['owner']['generation'] == session.generation and row.get('detachable') and
                 any(t['cursor'] == cursor for t in row.get('terminal_evidence') or [])]
+
+    def wake_task(self, cursor):
+        """``(task_id, run_id)`` of the task frame a wake cursor names. ``task_event`` records a terminal frame's
+        cursor on exactly that task run's observation (``identity``), so the one row that can carry it is read by its
+        key, never by a scan of every observation (all are stored under sid ''). ``()``: the frame names no task run,
+        so no row carries it; None: its bytes cannot be read (the caller scans, as before)."""
+        try:
+            page = self.store.raw(cursor, 0, 4 * 1024 * 1024)
+            if page.get('has_more'):
+                return None
+            event = json.loads(base64.b64decode(page['base64']))
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        task, run = (event.get('task_id'), event.get('run_id')) if isinstance(event, dict) else (None, None)
+        return (task, run) if isinstance(task, str) and isinstance(run, str) else ()
 
     def task_event(self, session, event, cursor):
         """Retain terminals even if native projection already removed the task from its level."""
@@ -642,7 +690,7 @@ class ObservationLedger:
         from .settlement import settlement_blockers
         # Reconcile already-authorized retirements after a host restart before treating an
         # expired old owner as an obstacle; the same inherited UUID-lock proof still applies.
-        for row in self.store.records('observations'):
+        for row in self.store.records('observations', where=AUTHORIZED):
             if row.get('retirement', {}).get('signal_authorized'):
                 self.reconcile(row)
         rows = self.inventory()
@@ -662,8 +710,13 @@ class ObservationLedger:
                         'purpose': r.get('purpose'), 'reason': r.get('reason')} for r in own]})
             else:
                 candidates.append({'execution_id': session.record['execution_id'], 'generation': session.generation})
-        # A stored unknown/draining owner is not absent merely because no writer object exists.
-        for _, record, _ in self.store.cached_sessions():
+        # A stored unknown/draining owner is not absent merely because no writer object exists. Such a record is never
+        # settled (rules.start_settled needs an owner proved gone), and a tombstone's owner is gone (forget archives
+        # only a proved-gone owner): the cards' unsettled index selects every one, each read by its key.
+        records_where = getattr(self.host, 'records_where', None)
+        stored = (records_where("settled=0 AND phase!='tombstone'").values() if records_where is not None
+                  else [record for _, record, _ in self.store.cached_sessions()])
+        for record in stored:
             if record['native_uuid'] in self.host.sessions or record.get('owner') == 'gone':
                 continue
             holds = settlement_blockers(record, automatic=False)
@@ -856,6 +909,24 @@ class ObservationLedger:
                     session.update(observation_transition=None, **({'state': 'ready', 'close_reason': None}
                         if session.record.get('state') == 'input_closing' and session.process.returncode is None else {}))
 
+    def in_flight_retirements(self):
+        """Every observation whose owner retirement is in flight (``agenda.RETIREMENT_PHASES``): the agenda's
+        ``retirement`` entries, each row read by its key, so a start reads none of the others ([ap:BQKQDF] 95). A
+        stand-in host with no agenda reads the table, as before."""
+        from .agenda import RETIREMENT_PHASES
+        agenda = getattr(self.host, 'agenda', None)
+        if agenda is None:
+            rows = self.store.records('observations')
+        else:
+            rows = []
+            for sid, rid, _ in agenda.entries('retirement'):
+                row = self.store.get('observations', sid, rid)
+                if row is None:
+                    agenda.cancel('retirement', sid, rid)  # gone since (a forget): it owes nothing
+                else:
+                    rows.append(row)
+        return [row for row in rows if (row.get('retirement') or {}).get('phase') in RETIREMENT_PHASES]
+
     def recover_frozen_retirements(self):
         """Finish an admitted exact frozen-owner shutdown after host death, never a new kill.
 
@@ -865,10 +936,8 @@ class ObservationLedger:
         from .host import native_id, witness
         from .collection import context_helper
         groups = {}
-        for row in self.store.records('observations'):
-            retirement = row.get('retirement') or {}
-            if retirement.get('phase') in ('intended', 'frozen', 'shutdown_authorized', 'shutdown_issued', 'uncertain', 'recovery_shutdown_authorized'):
-                groups.setdefault((row['owner']['session'], row['owner']['generation']), []).append(row)
+        for row in self.in_flight_retirements():
+            groups.setdefault((row['owner']['session'], row['owner']['generation']), []).append(row)
         for (execution_id, generation), rows in groups.items():
             if native_id(execution_id) in self.host.sessions:
                 continue

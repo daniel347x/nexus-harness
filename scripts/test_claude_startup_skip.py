@@ -15,10 +15,15 @@ DEAD = {'pid': 2 ** 30 + 7, 'start_ticks': '1', 'boot_id': 'not-this-boot'}  # n
 
 def snapshot(store):
     """Every table but meta and the Catalog's own attach bookkeeping (catalog_meta: its clock anchor moves at every
-    attach), order-free: what a walk could have written."""
+    attach), order-free: what a walk could have written. A card's record_rowid is left out as a record's own rowid is
+    (SELECT * omits it): a record rewritten unchanged takes a new rowid, and its card follows it ([ap:BQKQDF] 95)."""
     tables = [r[0] for r in store.db.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta','sqlite_sequence','catalog_meta')")]
-    return {t: sorted(repr(tuple(row)) for row in store.db.execute(f'SELECT * FROM {t}')) for t in tables}
+
+    def columns(table):
+        return ', '.join(r[1] for r in store.db.execute(f'PRAGMA table_info({table})')
+                         if not (table == 'cards' and r[1] == 'record_rowid'))
+    return {t: sorted(repr(tuple(row)) for row in store.db.execute(f'SELECT {columns(t)} FROM {t}')) for t in tables}
 
 
 def finished_shapes(host):
@@ -49,7 +54,8 @@ def finished_shapes(host):
     return sids
 
 
-def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(tmp_path):
+def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(tmp_path, monkeypatch):
+    from claude_headless import host as host_module
     host = host_at(tmp_path)
     try:
         sids = finished_shapes(host)
@@ -65,10 +71,17 @@ def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(
         assert snapshot(host.store) == before  # nothing written: no event, incident, recovery, receipt or record change
         texts = {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')}
         close(host)
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', False)  # the whole walk judges every one, and skips each
         host = host_at(tmp_path)
         assert host.startup['reconstructed'] == 0
         assert host.startup['finished_skipped'] == len(sids)
         assert host.startup['stream_ends_seeded'] == 0
+        assert snapshot(host.store) == before
+        assert {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')} == texts
+        close(host)
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)  # by index: settled cards are not even read
+        host = host_at(tmp_path)
+        assert (host.startup['walk'], host.startup['reconstructed'], host.startup['finished_skipped']) == ('index', 0, 0)
         assert snapshot(host.store) == before
         assert {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')} == texts
     finally:
@@ -107,7 +120,7 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
         }
         walked = {name: record['native_uuid'] for name, record in walked.items()}
         # Line E ([ap:BQKQDF] 90(1)): a receipt outside its record's pending list gates no input, so it owes no walk.
-        walked.update(watched=watched, open_recovery=open_recovery, unmarked_missing=unmarked)
+        walked.update(watched=watched, open_recovery=open_recovery)
         finished['open_input'] = open_input
         close(host)
         calls = []
@@ -117,12 +130,23 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
             return original(self, record)
         monkeypatch.setattr(Host, 'reconstruct', spy)
         host = host_at(tmp_path)
+        # By index: the unsettled cards and what the agenda names; a settled card is not even read (finished_skipped 0).
         assert sorted(calls) == sorted(walked.values())
-        assert host.startup['reconstructed'] == len(walked)
-        assert host.startup['finished_skipped'] == len(finished)
+        assert (host.startup['walk'], host.startup['reconstructed'], host.startup['finished_skipped']) == (
+            'index', len(walked), 0)
+        # 90(2): no stat per settled record at start (B7), so a folder removed under a settled record is marked at its
+        # next walk or write, not at this start.
+        assert 'session_directory_missing' not in host.store.get('sessions', unmarked)
+        close(host)
+        calls.clear()
+        from claude_headless import host as host_module
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', False)  # its next walk: the whole one judges and marks it
+        host = host_at(tmp_path)
+        assert unmarked in calls and not set(calls) & set(finished.values())
         assert host.store.get('sessions', unmarked)['session_directory_missing'] is True
         close(host)
         calls.clear()
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)
         host = host_at(tmp_path)
         assert unmarked not in calls  # marked by its walk, finished from then on
         assert not set(calls) & set(finished.values())
@@ -154,7 +178,7 @@ def test_an_unreadable_store_fact_walks_every_record_and_a_strange_record_still_
         host.store.db.commit()
         close(host)
         host = host_at(tmp_path)
-        assert host.startup['finished_skipped'] == len(sids)
+        assert host.startup['finished_skipped'] == 0  # by index: the settled cards are not even read
         assert host.startup['reconstructed'] == 1  # the strange record, walked (and marked) again
     finally:
         close(host)

@@ -363,11 +363,15 @@ class Cards:
         if not force:
             last = self.last_written(sid)
             if last is not None and last[0] == mark:
-                if last[1] == columns['recency']:
-                    return False  # nothing a reader sees changed
-                if now - last[2] < COALESCE_SECONDS:
-                    self.deferred += 1
-                    return False  # activity only: written by the next other change or a stage 1 s on
+                deferred = last[1] != columns['recency']
+                if not deferred or now - last[2] < COALESCE_SECONDS:
+                    # Nothing a reader sees changed, or activity only (written by the next other change or a stage
+                    # 1 s on). The record still took a new rowid: the card follows it, with no version, so that a
+                    # card behind its record means another writer only (line E, [ap:BQKQDF] 95).
+                    self.db.execute('UPDATE cards SET record_rowid=? WHERE sid=? AND record_rowid IS NOT ?',
+                                    (rowid, sid, rowid))
+                    self.deferred += deferred
+                    return False
         self.write(sid, rowid, columns, body)
         self.txn[sid] = (mark, columns['recency'], now)
         return True
@@ -621,6 +625,20 @@ class Cards:
         """Whether v1 and the questions answer from cards now: every record has its current card and no batch is
         open on the core (a test can await inside one; production never does, and the old path is its oracle)."""
         return self.ready and not self.store.depth
+
+    def unverified(self):
+        """The records a start cannot judge from their cards (line E's start by index, [ap:BQKQDF] 95): None while a
+        first build or a restage is pending (every card is in question); otherwise the sids in a pending repair's
+        range whose card is missing or behind its record, exactly what that repair will restage (empty when the
+        Catalog serves). Read-only, bounded by what was written since the last verified pass."""
+        if any(work['kind'] in ('build', 'restage') for work in self.work):
+            return None
+        sids = set(self.stale)
+        for work in self.work:
+            sids.update(sid for (sid,) in self.db.execute(
+                'SELECT s.sid FROM sessions s LEFT JOIN cards c ON c.sid = s.sid WHERE s.rowid > ? AND s.rowid <= ? '
+                'AND (c.sid IS NULL OR c.record_rowid != s.rowid)', (work['position'], work['through'])))
+        return sorted(sids)
 
 
 class _Runner:

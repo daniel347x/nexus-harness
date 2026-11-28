@@ -18,12 +18,15 @@ session). The kinds, each from its journal table:
   ``next_attempt_at`` (``ConductorNotices.tick``).
 - ``watch`` (``watch_coverage``): a registration armed, checking or starting: due on every coverage observation, and
   what a start's walk must reach (``Host.unsettled_at_start``'s ``watched``).
+- ``retirement`` (``observations``, [ap:BQKQDF] 95): an observer owner's retirement in flight (``RETIREMENT_PHASES``),
+  ``NULL``: owed to the start (``ObservationLedger.recover_frozen_retirements``), never to a clock pass. Its rows are
+  read for ``$.retirement.phase`` alone, never decoded whole.
 
 Every pass still reads each row it is handed and applies today's exact checks to it: the agenda only narrows which
 rows a pass reads, never what it decides. A row the agenda names but no longer exists (deleted by a forget, or by an
 older host) is cancelled when a pass meets it.
 
-**Kept current.** :class:`Agenda` installs itself at ``Store.put``, the one write point of these four tables (until
+**Kept current.** :class:`Agenda` installs itself at ``Store.put``, the one write point of these five tables (until
 line E's store slice makes it a guarded hook inside ``Store.put``, beside ``record_hook``): the row and its entry
 commit together, in one ``store.batch()``. A failing agenda write rolls back its savepoint alone and never fails the
 row's own write. Writes that bypass this process's ``put`` (another process's ``Store``, yesterday's host) are found
@@ -35,9 +38,10 @@ failed agenda write, is rebuilt in full.
 import json
 import math
 
-KINDS = ('recovery', 'quota_episode', 'notice', 'watch', 'observer_publish')
+KINDS = ('recovery', 'quota_episode', 'notice', 'watch', 'observer_publish', 'retirement')
 TABLES = {'recoveries': ('recovery',), 'quota_checks': ('quota_episode',),
-          'observer_recoveries': ('observer_publish', 'notice'), 'watch_coverage': ('watch',)}
+          'observer_recoveries': ('observer_publish', 'notice'), 'watch_coverage': ('watch',),
+          'observations': ('retirement',)}
 """The journal tables the agenda is derived from, and the kinds each one feeds."""
 THROUGH = 'agenda_through'
 """``meta`` key: ``{table: the highest rowid the agenda has derived}`` ([ap:BQKQDF] 87(3))."""
@@ -50,6 +54,9 @@ OPEN_NOTICES = ('due', 'sending')                                       # conduc
 OPEN_WATCH = ('armed', 'checking', 'starting')
 CLOSED_RECOVERY = ('completed', 'blocked', 'cancelled')
 PUBLISH_RETRY = 30  # Host.publish_observer_reports: the notice queue's outage retry cadence
+RETIREMENT_PHASES = ('intended', 'frozen', 'shutdown_authorized', 'shutdown_issued', 'uncertain',
+                     'recovery_shutdown_authorized')
+"""An observer owner's retirement still in flight: what ObservationLedger.recover_frozen_retirements finishes."""
 
 
 def _number(value, default=0.0):
@@ -98,15 +105,21 @@ def _watch(body):
     return {'watch': 0.0} if body.get('phase') in OPEN_WATCH and body.get('session') else {}
 
 
+def _retirement(body):
+    retirement = body.get('retirement')
+    phase = retirement.get('phase') if isinstance(retirement, dict) else None
+    return {'retirement': None} if phase in RETIREMENT_PHASES else {}
+
+
 _DERIVE = {'recoveries': _recovery, 'quota_checks': _quota_episode, 'observer_recoveries': _observer,
-           'watch_coverage': _watch}
+           'watch_coverage': _watch, 'observations': _retirement}
 
 
 # @beacon[
 #   id=opc@agenda.derive,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The agenda's one rule: a journal row's body to its entries ({kind: due_at}, NULL for open but no clock pass's) for the five kinds; pure, and a body it cannot read owes nothing.,
+#   comment=The agenda's one rule: a journal row's body to its entries ({kind: due_at}, NULL for open but no clock pass's) for the six kinds (retirement: [ap:BQKQDF] 95); pure, and a body it cannot read owes nothing.,
 # ]
 def derive(table, body):
     """``{kind: due_at}``: the entries one journal row owes (none: it owes the clock nothing). Pure. A recovery row that
@@ -259,19 +272,28 @@ class Agenda:
                 self.db.execute('DELETE FROM agenda WHERE kind=? AND sid=? AND rid=?', (kind, sid, rid))
 
     def rows(self, table, after, through):
-        """``(rowid, sid, rid, body)`` written in ``(after, through]``. An operation row's megabytes of evidence are
-        never decoded: SQLite extracts the few keys the rule reads."""
+        """``(rowid, sid, rid, body)`` written in ``(after, through]``. An operation row's megabytes of evidence, and
+        an observation's, are never decoded: SQLite extracts the few keys the rule reads (a body that is not JSON
+        owes nothing)."""
+        def key(path, fn='json_extract'):
+            return f"CASE WHEN json_valid(body) THEN {fn}(body, '{path}') END"
         if table == 'observer_recoveries':
-            for rowid, sid, rid, enabled_type, enabled, status, last, notices in self.db.execute(
-                    "SELECT rowid, sid, rid, json_type(body, '$.publication_enabled'), "
-                    "json_extract(body, '$.publication_enabled'), json_extract(body, '$.publication.status'), "
-                    "json_extract(body, '$.publication.last_attempt_at'), json_extract(body, '$.conductor_notices') "
+            for rowid, sid, rid, valid, enabled_type, enabled, status, last, notices in self.db.execute(
+                    f"SELECT rowid, sid, rid, json_valid(body), {key('$.publication_enabled', 'json_type')}, "
+                    f"{key('$.publication_enabled')}, {key('$.publication.status')}, "
+                    f"{key('$.publication.last_attempt_at')}, {key('$.conductor_notices')} "
                     'FROM observer_recoveries WHERE rowid > ? AND rowid <= ? ORDER BY rowid', (after, through)).fetchall():
                 body = {'publication_enabled': (False if enabled_type == 'false' else True if enabled_type == 'true'
                                                 else enabled),
                         'publication': {'status': status, 'last_attempt_at': last},
                         'conductor_notices': json.loads(notices) if isinstance(notices, str) else None}
-                yield rowid, sid, rid, body
+                yield rowid, sid, rid, body if valid else None
+            return
+        if table == 'observations':
+            for rowid, sid, rid, valid, phase in self.db.execute(
+                    f"SELECT rowid, sid, rid, json_valid(body), {key('$.retirement.phase')} "
+                    'FROM observations WHERE rowid > ? AND rowid <= ? ORDER BY rowid', (after, through)).fetchall():
+                yield rowid, sid, rid, {'retirement': {'phase': phase}} if valid else None
             return
         for rowid, sid, rid, raw in self.db.execute(
                 f'SELECT rowid, sid, rid, body FROM {table} WHERE rowid > ? AND rowid <= ? ORDER BY rowid',

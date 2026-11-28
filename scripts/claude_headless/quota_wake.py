@@ -219,9 +219,13 @@ class QuotaWake:
                 and episode.get('due_at') is not None and self.clock() >= episode['due_at'])
 
     def current_manager(self):
-        # Chosen on the record cache: a stored winner is answered as a fresh copy, a live one as its own record.
-        stored = {r['native_uuid']: (r, text) for _, r, text in self.store.cached_sessions()
-                  if r.get('role') == 'Manager'}
+        # Chosen among the Managers alone, each read by its key off the cards' role index (Host.records_where), never
+        # every record (a stand-in host: the record cache): a stored winner is answered as a fresh copy, a live one as
+        # its own record.
+        records_where = getattr(self.host, 'records_where', None)
+        stored = ({r['native_uuid']: (r, None) for r in records_where("role='Manager'").values()}
+                  if records_where is not None else
+                  {r['native_uuid']: (r, text) for _, r, text in self.store.cached_sessions() if r.get('role') == 'Manager'})
         records = {sid: r for sid, (r, _) in stored.items()}
         records.update({sid: s.record for sid, s in self.host.sessions.items() if s.record.get('role') == 'Manager'})
         def recency(r):

@@ -118,8 +118,13 @@ class WatchCoordination:
         # A fixture host has no real directory to consult, just as it has no real CLI to probe.
         if getattr(self.host, 'launch_builder', None) is not None:
             raise RuntimeError('a stand-in host needs an injected watch directory')
-        records = {sid: self.store.fresh(r, text) for sid, r, text in self.store.cached_sessions()}
-        records.update({sid: json.loads(json.dumps(s.record)) for sid, s in self.host.sessions.items()})
+        # read_conversations keeps the Managers alone (oc_doorbells.manager_scopes; line C2's own read asks inventory
+        # by role): only they are read, each by its key off the cards' role index, never every record.
+        records_where = getattr(self.host, 'records_where', None)
+        records = (records_where("role='Manager'") if records_where is not None
+                   else {sid: self.store.fresh(r, text) for sid, r, text in self.store.cached_sessions()})
+        records.update({sid: json.loads(json.dumps(s.record)) for sid, s in self.host.sessions.items()
+                        if s.record.get('role') == 'Manager'})
         (newest, pages), (convs, ok, notes), inbox = await asyncio.wait_for(asyncio.gather(
             managers.read_pages(), asyncio.to_thread(managers.read_conversations, list(records.values())),
             asyncio.to_thread(read_inbox)), 35)
