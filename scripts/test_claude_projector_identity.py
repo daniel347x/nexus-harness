@@ -107,6 +107,27 @@ def test_four_verbs_equal_inline_on_the_golden_fixtures(tmp_path, case):
         close(filed)
 
 
+def test_every_page_cut_by_the_pass_budget_still_equals_inline_and_never_leaves_complete(tmp_path, monkeypatch):
+    """R1.4's bound, enforced inside a first page too: with no budget at all every append is cut after one event, the
+    set stays complete a few events behind and its conversation is read again next pass. The rows still equal inline
+    byte for byte, every pass progresses, and no set ever left complete."""
+    source = fixture('synthetic')
+    inline, filed = host_in(tmp_path / 'inline', 'inline'), host_in(tmp_path / 'file', 'file')
+    try:
+        for host in (inline, filed):
+            feed(host, source)
+            other(host, 9)
+        monkeypatch.setattr(projector, 'PASS_SECONDS', projector.COMMIT_HEADROOM)  # every deadline already passed
+        numbers = project(filed)
+        assert numbers['left_complete'] == 0 and numbers['behind_sets'] == 0 and numbers['unreadable'] == 0
+        assert numbers['passes'] >= len(source.events)  # one event a pass: every page was cut, every pass progressed
+        for sid in (SID, SID2):
+            assert without(walk(filed, sid), 'epoch') == without(walk(inline, sid), 'epoch')
+    finally:
+        close(inline)
+        close(filed)
+
+
 def test_rows_file_schema_is_read_from_the_stores_own_sqlite_master(tmp_path):
     host = host_in(tmp_path, 'file')
     try:

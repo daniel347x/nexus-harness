@@ -2421,10 +2421,13 @@ class Host:
     #   id=opc@Host.append_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Atomic bounded append projection: an index range of at most 251 events admits one 250-event page, otherwise queue and wake background catch-up; a SAVEPOINT rolls failed derived work back, reloads its cache and persists unreadable while raw events commit. Inline it runs in each read's batch; file mode (line R1) only in the Projector's pass, unbound on its stand-in store.,
+    #   comment=Atomic bounded append projection: an index range of at most 251 events admits one 250-event page, otherwise queue and wake background catch-up; a SAVEPOINT rolls failed derived work back, reloads its cache and persists unreadable while raw events commit. Inline it runs in each read's batch; file mode (line R1) only in the Projector's pass, unbound on its stand-in store, where the pass's stop cuts a long first page at an event boundary and queues the rest.,
     # ]
-    def append_rows(self, sid, frames=None):
-        """Project at most one page in the append batch; queued history never delays raw evidence."""
+    def append_rows(self, sid, frames=None, stop=None):
+        """Project at most one page in the append batch; queued history never delays raw evidence. ``stop`` (line R1's
+        Projector only; inline never passes one) ends the page at an event boundary once its pass budget is spent,
+        after at least one event; the set stays as it was (``complete``, a few events behind) and the answer is False,
+        True for a finished page, so the Projector continues it."""
         if not sid:
             # A host-wide event (sid '', e.g. a quota-check deferral) has no conversation rows. A row set
             # for '' would replay EVERY session's events, since replay treats an empty sid as "all".
@@ -2442,8 +2445,13 @@ class Host:
                 self.rows_backfill_wake.set()
                 return
             self.store.db.execute('SAVEPOINT rows_append')
+            finished = None
             try:
-                project_through(RowsSource(self.store), sid, RowProjector(backend), frames, limit=ROW_PAGE_EVENTS)
+                if stop is None:
+                    project_through(RowsSource(self.store), sid, RowProjector(backend), frames, limit=ROW_PAGE_EVENTS)
+                else:
+                    finished = project_through(RowsSource(self.store), sid, RowProjector(backend), frames,
+                                               limit=ROW_PAGE_EVENTS, stop=stop, ensure_progress=True)
             except Exception as error:
                 try:
                     self.store.db.execute('ROLLBACK TO rows_append')
@@ -2456,6 +2464,7 @@ class Host:
                     raise
             else:
                 self.store.db.execute('RELEASE rows_append')
+                return finished
         # An already queued/running set is owned by the worker. Its raw appends must not trigger another inventory.
 
     # @beacon[

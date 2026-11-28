@@ -803,12 +803,13 @@ class _Projector:
     #   id=opc@projector._Projector.run_pass,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=One pass = one rows-file transaction within 50 ms: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued); queued sets continued live first by backfill_rows_page; legacy debt and the start sweep; events_through and legacy_seen written; confirmations only after the commit. The read-only live proof's pass takes its named conversations instead, each from an empty set, with no debt or sweep.,
+    #   comment=One pass = one rows-file transaction within 50 ms, every projection under its stop: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued; a page the budget cuts stays complete and its conversation is read again next pass); queued sets continued live first by backfill_rows_page; legacy debt and the start sweep; events_through and legacy_seen written; confirmations only after the commit. The read-only live proof's pass takes its named conversations instead, each from an empty set, with no debt or sweep.,
     # ]
     def run_pass(self, now=time.monotonic):
         from .host import Host
         started = now()
         deadline = started + PASS_SECONDS - COMMIT_HEADROOM
+        stop = lambda event: now() >= deadline  # noqa: E731 - every projection in the pass shares its budget
         self.passes += 1
         done_forgets, touched, handled = [], {}, set()
         with self.store.batch():
@@ -830,11 +831,13 @@ class _Projector:
             if self.only is not None:
                 first = dict.fromkeys(self.only_pending)  # the read-only proof's named conversations, not yet started
             through = last_seq
+            attempted = False
             for sid, seq in first.items():
-                if now() >= deadline:
+                if now() >= deadline and attempted:  # every pass takes at least one conversation: it always progresses
                     if seq is not None:
                         through = seq - 1  # this conversation and the ones after it are read again next pass
                     break
+                attempted = True
                 if self.only is not None:
                     self.only_pending.remove(sid)
                 self.recent[sid] = self.passes
@@ -844,13 +847,20 @@ class _Projector:
                     continue  # continued below, from its own built_through
                 if not self.has_set(sid) and not self.seed(sid, deadline):
                     continue  # its copy continues next pass; projected from its own built_through when whole
-                self.append(Host, sid)
+                if not self.append(Host, sid, stop, queue_cut=False):
+                    # Cut by the budget: the set stays complete a few events behind, and this conversation and the
+                    # ones after it are read again next pass, each projected from its own built_through.
+                    if seq is not None:
+                        through = seq - 1
+                    else:
+                        self.only_pending.insert(0, sid)
+                    break
                 handled.add(sid)
             for sid in list(self.seeding):
                 if now() >= deadline:
                     break
                 if self.seed(sid, deadline):
-                    self.append(Host, sid)
+                    self.append(Host, sid, stop)
             order = sorted(self.queued, key=lambda sid: -self.recent.get(sid, 0))
             for sid in order:
                 if now() >= deadline:
@@ -858,14 +868,13 @@ class _Projector:
                 if self.tombstone(sid):
                     self.queued.pop(sid, None)
                     continue
-                backend = backfill_rows_page(self.store, sid, self.queued[sid] or self.backend(sid),
-                                             stop=lambda event: now() >= deadline)
+                backend = backfill_rows_page(self.store, sid, self.queued[sid] or self.backend(sid), stop=stop)
                 if backend.data['status'] in ('queued', 'running') and backend.cache_tag is not None:
                     self.queued[sid] = backend
                 else:
                     self.queued.pop(sid, None)
             if self.only is None:
-                self.legacy_debt(deadline, now)
+                self.legacy_debt(deadline, now, stop)
                 self.sweep_sets(deadline, now)
             self.events_through = max(self.events_through, through)
             self.db.executemany('INSERT OR REPLACE INTO main.rows_meta VALUES (?,?)', [
@@ -894,12 +903,19 @@ class _Projector:
         return done_forgets, bool(events) or bool(self.queued) or bool(self.seeding) or bool(self.deleting) \
             or self.sweep is not None or bool(first)
 
-    def append(self, Host, sid):
-        """``Host.append_rows`` itself, unbound on the stand-in: at most one 250-event page, else the set is queued."""
-        Host.append_rows(self.shim, sid)
+    def append(self, Host, sid, stop=None, queue_cut=True):
+        """``Host.append_rows`` itself, unbound on the stand-in: at most one 250-event page, else the set is queued. The
+        pass's ``stop`` cuts a long page at an event boundary, so no pass outgrows its budget; answers False for a cut
+        page. A cut set stays ``complete``, a few events behind, for the caller to read again (the first-event path),
+        or with ``queue_cut`` is queued for the catch-up (seeding and legacy debt, whose events are not read again)."""
+        finished = Host.append_rows(self.shim, sid, None, stop=stop)
         backend = self.backend(sid)
+        if finished is False and queue_cut and backend.data['status'] == 'complete':
+            backend.data['status'] = 'queued'
+            backend.save()
         if backend.data['status'] in ('queued', 'running'):
             self.queued[sid] = backend
+        return finished is not False
 
     # @beacon[
     #   id=opc@projector._Projector.seed,
@@ -960,7 +976,7 @@ class _Projector:
         self.store.rows_changed.add(sid)
         return True
 
-    def legacy_debt(self, deadline, now):
+    def legacy_debt(self, deadline, now, stop=None):
         """A legacy set an inline writer left queued, running or behind its events is seeded and finished here; found
         by row_sets rowid above legacy_seen (INSERT OR REPLACE always takes a new rowid), so nothing rescans history."""
         while now() < deadline:
@@ -984,7 +1000,7 @@ class _Projector:
                         continue
                 if self.seed(sid, deadline, now):
                     from .host import Host
-                    self.append(Host, sid)
+                    self.append(Host, sid, stop)
                 if now() >= deadline:
                     return
 
