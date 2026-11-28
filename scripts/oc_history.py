@@ -789,10 +789,11 @@ class Sources:
     #   id=opc@history_host_list,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=History's one host reader, as summary rows and always fast (no wait on a host restart, even on a supplied required connection; no health probe): one id through the host's session question, several through inventory by ids, each program through inventory by program, and every record (all=True) from History's own remembered rows brought current by the changes question (RememberedHostRows), never a whole-inventory list. An unreadable host raises, so callers record a source failure, never an empty set. Retains per-selection timing and metrics.,
+    #   comment=History's one host reader, as summary rows and always fast (no wait on a host restart, even on a supplied required connection; no health probe): one id through the host's session question, several through inventory by ids, each program through inventory by program, and every record (all=True) as trim rows (the keys the trim rules read) from History's own remembered rows brought current by the changes question (RememberedHostRows), never a whole-inventory list. An unreadable host raises, so callers record a source failure, never an empty set. Retains per-selection timing and metrics.,
     # ]
     def host_list(self, **selector):
-        """The selected host records as summary rows: ``execution_ids=[…]``, ``programs=[…]`` (cores) or ``all=True``.
+        """The selected host records: ``execution_ids=[…]`` or ``programs=[…]`` (CORE or [ap:CORE]) as summary rows,
+        ``all=True`` as trim rows (trim_record: the keys the trim rules read).
 
         Each selection is the host question that answers it (contract rev 1 §4): one id ``session``, several
         ``inventory by ids`` (at most 500 a question), each program ``inventory by program``, and every record History's
