@@ -33,7 +33,7 @@ class QuestionRefused(ValueError):
 #   id=opc@catalog.attach,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attach the Catalog to one core: create its tables, clear the live fields the last core left on its cards (a listed set, no scan), plan what this start owes (a first build, a repair after another writer, a rules restage: background steps only), install the store's record and commit hooks, the health part and the serve part; a stand-in host with no store attaches nothing.,
+#   comment=Attach the Catalog to one core: create its tables, issue a new store token when the store's epoch moved (a machine crash), clear the live fields the last core left on its cards (a listed set, no scan), plan what this start owes (a first build, a repair after another writer, a rules restage: background steps only), install the store's record and commit hooks, the health part and the serve part; a stand-in host with no store attaches nothing.,
 # ]
 def attach(host):
     """Attach the Catalog to one core and answer it (``host.catalog``); a stand-in with no store answers None."""
