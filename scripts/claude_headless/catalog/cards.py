@@ -116,13 +116,7 @@ def quota_columns(record, group):
     return quota_at, _cursor_seq(record.get('last_rate_limit_cursor')), int(ok)
 
 
-def archived_at(archived):
-    """The tombstone's archive time in ms, as ``list_view`` reads it (``.get('at', 0)``); None for no tombstone."""
-    if not archived:
-        return None
-    if not isinstance(archived, dict):
-        return None  # a shape the old window cannot read (it raises); never selected by this clause
-    return _real(archived.get('at', 0))
+archived_at = rules.archived_ms  # the tombstone's archive time in ms as the window reads it: one copy, in rules
 
 
 def derive(record, live):

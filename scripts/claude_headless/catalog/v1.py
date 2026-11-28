@@ -158,11 +158,9 @@ class Selection:
             if not ((self.programs is not None and entry['program'] in self.programs) or (self.live and entry['kept'])
                     or (self.wanted is not None and json.loads(entry['card']).get('id') in self.wanted)):
                 return False
-        elif self.windowed:
-            archived = entry['archived_at'] if entry['archived_at'] is not None else 0
-            if not (entry['kept'] or entry['recency'] is None or entry['recency'] >= self.cutoff
-                    or archived >= self.cutoff * 1000):
-                return False
+        elif self.windowed and not rules.window_admits(entry['kept'], entry['recency'], entry['archived_at'],
+                                                       self.cutoff):
+            return False
         return self.socket is None or entry['socket'] == self.socket
 
 

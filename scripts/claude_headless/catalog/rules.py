@@ -10,8 +10,10 @@ anywhere is a bug (``scripts/test_claude_rules_bite.py`` fails on one).
 K0 moved the rules that existed as functions; line A moved ``socket_core`` and ``summary_of`` (``host.list_view``
 keeps its inline copies only while it is the frozen oracle, contract clarification [ap:BQKQDF] 8) and wrote
 ``model_key``, ``quota_group`` and ``has_fault`` with the cards; line E moved ``start_settled`` (the record-only
-clauses of ``Host.finished_at_start``). ``RULES_VERSION`` names this file's card-derived rules: any change to one of
-them bumps it, and the Catalog restages every card once, in bounded batches.
+clauses of ``Host.finished_at_start``); line D moved the window rule out of ``list_v1`` (``window_admits``, and
+``in_window`` for a record or summary row, which the Manager App's held rows select by) and the tombstone's archive
+time out of the card writer (``archived_ms``). ``RULES_VERSION`` names this file's card-derived rules: any change to
+one of them bumps it, and the Catalog restages every card once, in bounded batches.
 """
 import json
 import math
@@ -64,6 +66,38 @@ def is_live(record):
     ended = (record.get('state') in LIST_ENDED_STATES or record.get('owner') in ('gone', 'draining')
              or record.get('exit_code') is not None)
     return not ended or is_kept(record)
+
+
+def archived_ms(archived):
+    """A tombstone's archive time in ms as the window reads it (the card's ``archived_at`` column): None for no
+    tombstone, a shape the window cannot read, or a time that is not a number."""
+    if not archived or not isinstance(archived, dict):
+        return None
+    at = archived.get('at', 0)
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or math.isnan(at):
+        return None
+    return float(at)
+
+
+def window_admits(kept, moment, archived_at, cutoff):
+    """The v1 window rule (contract rev 1 §8, ``list_view``'s clause for clause) on a record's three window facts as its
+    card stores them: kept regardless of age, no moment at all (never taken for old), active at or after ``cutoff``
+    (epoch seconds), or a tombstone archived (ms) at or after it. ``list_v1`` asks it of each card's columns."""
+    return (bool(kept) or moment is None or moment >= cutoff
+            or (archived_at if archived_at is not None else 0) >= cutoff * 1000)
+
+
+# @beacon[
+#   id=opc@rules.in_window,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Whether a v1 window of cutoff (epoch seconds) selects one record or summary row: window_admits on the facts its card stores (is_kept, recency, archived_ms). The Manager App selects its held rows with it; list_v1 asks window_admits of the stored columns. One copy of the window rule.,
+# ]
+def in_window(record, cutoff):
+    """Whether a window of ``cutoff`` (epoch seconds) selects this record or ``list summary`` row: :func:`window_admits`
+    on the facts its card stores (:func:`is_kept`, :func:`recency`, :func:`archived_ms`). The Manager App selects its
+    held rows with it ([ap:BQKQDF] 97(3)); ``list_v1`` asks :func:`window_admits` of the same facts stored on the card."""
+    return window_admits(is_kept(record), recency(record), archived_ms(record.get('archived')), cutoff)
 
 
 def program_of(record):
