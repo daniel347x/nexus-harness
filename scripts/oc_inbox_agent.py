@@ -89,7 +89,7 @@ ARROW = r"(?:→|->|⟶|=>)"
 REPLY_LINE = re.compile(
     rf"^[\s>*•`-]*(?P<batch>B\d{{4,}})(?:\.(?P<item>\d+))?[*`]*\s*(?:"
     rf"{ARROW}\s*(?P<target>\[ap:[A-Za-z0-9]+\])\s*"
-    r"(?:\((?P<auth>rules,? under \[ap:[A-Za-z0-9]+\]|[Dd]an rules)\))?"
+    r"(?:\((?P<auth>rules,? under \[ap:[A-Za-z0-9]+\]|[Dd]an rules|[Aa]dds)\))?"
     r"\s*:\s*(?P<text>\S.*?)|\((?P<settle>noted|no reply|done|hold)\))[\s`*]*$")
 
 
@@ -796,7 +796,9 @@ def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, u
     lines += ["", f"Reply in your own chat, one line per item: `{batch_id}.N → [ap:TARGET]: your words` (use the program "
                   "root or standing agent's current page; after the "
                   "handle, `(rules, under [ap:X])` for your ruling under that delegation, `(Dan rules)` for Dan's "
-                  f"own), `{batch_id}.N (noted)` to settle it with no message, `{batch_id} (hold)` to keep them all. "
+                  "own: his words, quoted, and at most one plain sentence of what they decide; anything you add goes "
+                  "on a second line for the item with `(adds)`, sent in the same message as yours), "
+                  f"`{batch_id}.N (noted)` to settle it with no message, `{batch_id} (hold)` to keep them all. "
                   "I send only those lines, each under your own label; I ignore the rest."]
     if details or hints:
         from oc_steer import INBOX_CAP
@@ -813,10 +815,13 @@ def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, u
 #   id=oc-inbox-agent@parse_reply,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The guard on the primary's batch reply: only lines that echo this batch's id in the format count (`B0007.N → [ap:PROG] [(rules, under [ap:X]) | (Dan rules)]: text`, `B0007.N (noted)`, `B0007 (hold)`), each on its own line; every other line of the reply is ignored, and a line naming an item the batch does not have is reported, never sent.,
+#   comment=The guard on the primary's batch reply: only lines that echo this batch's id in the format count (`B0007.N → [ap:PROG] [(rules, under [ap:X]) | (Dan rules) | (adds)]: text`, `B0007.N (noted)`, `B0007 (hold)`), each on its own line; every other line of the reply is ignored, and a line naming an item the batch does not have is reported, never sent. An (adds) line joins the (Dan rules) line of its item and target as the primary's own reading; with none it is the primary's own message.,
 # ]
 def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[str]]:
-    """→ (the batch's answer lines, the ignored lines that looked like answers but did not fit)."""
+    """→ (the batch's answer lines, the ignored lines that looked like answers but did not fit). An `(adds)` line is
+    the primary's own reading of Dan's ruling: it rides the `(Dan rules)` line of the same item and target as its
+    `adds` (sent below his words in one message, oc_steer --adds-file), and with no such line it is sent as the
+    primary's own words."""
     lines, odd = [], []
     for raw in (text or "").splitlines():
         m = REPLY_LINE.match(raw)
@@ -836,12 +841,21 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
                 continue
             lines.append({"item": item, "settle": "hold" if m.group("settle") == "hold" else "noted"})
             continue
-        auth = m.group("auth")
-        kind = "dan" if auth and auth.lower() == "dan rules" else "rules" if auth else "writes"
-        under = re.search(r"\[ap:[A-Za-z0-9]+\]", auth).group(0) if kind == "rules" else None
+        auth = (m.group("auth") or "").lower()
+        kind = "dan" if auth == "dan rules" else "adds" if auth == "adds" else "rules" if auth else "writes"
+        under = re.search(r"\[ap:[A-Za-z0-9]+\]", m.group("auth")).group(0) if kind == "rules" else None
         lines.append({"item": item, "target": m.group("target"), "kind": kind, "under": under,
                       "text": m.group("text").strip()})
-    return lines, odd
+    rulings = {(line["item"], ap_core(line["target"])): line for line in lines if line.get("kind") == "dan"}
+    kept = []
+    for line in lines:
+        if line.get("kind") != "adds":
+            kept.append(line)
+        elif (ruling := rulings.get((line["item"], ap_core(line["target"])))) is not None:
+            ruling["adds"] = f"{ruling['adds']}\n\n{line['text']}" if ruling.get("adds") else line["text"]
+        else:
+            kept.append({**line, "kind": "writes"})
+    return kept, odd
 
 
 def ap_core(handle) -> str | None:
@@ -874,11 +888,14 @@ def wait_reply(conversation: str, message_id: str, *, deadline: float) -> tuple[
 
 
 def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str | None, number: str, via: str,
-               state_dir=None) -> tuple[int, str]:
+               state_dir=None, adds: str | None = None) -> tuple[int, str]:
     """One answer line to its program (or the asking worker), under the primary's own label: `Manager-Session-NNN
-    writes:` / `rules, under [ap:X]:` / `Dan rules:`, its tail naming the inbox (`via Inbox-NNN`)."""
+    writes:` / `rules, under [ap:X]:` / `Dan rules:`, its tail naming the inbox (`via Inbox-NNN`). `adds` (a `Dan rules`
+    line's `(adds)` lines) goes below his words in the same message, labelled as the primary's own reading."""
     argv = [target, "--record", "--file", str(_tmp(state_dir, "relay", text))] + (["--sid", sid] if sid else [])
     argv += ["--asks"] if kind == "writes" else ["--rules"] + (["--under", under] if under else [])
+    if adds and kind == "dan":
+        argv += ["--adds-file", str(_tmp(state_dir, "adds", adds))]
     return steer(argv, relay={"number": number, "via": via, "dan": kind == "dan", "under": under})
 
 
@@ -886,7 +903,7 @@ def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str
 #   id=oc-inbox-agent@settle,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Fans out the primary's lines through steer by program, explicit worker route or standing agent page. Logs delivery diagnostics on failed relays. Noted settles an item without sending; unanswered items ride the next batch.,
+#   comment=Fans out the primary's lines through steer by program, explicit worker route or standing agent page; a Dan rules line carries its (adds) lines below his words in the same message. Logs delivery diagnostics on failed relays. Noted settles an item without sending; unanswered items ride the next batch.,
 # ]
 def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = None, state_dir=None) -> dict:
     now = time.time() if now is None else now
@@ -905,7 +922,9 @@ def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = 
             continue
         n = numbers[line["item"] - 1] if line["item"] else None
         item = items.get(n) or {}
-        key = f"{line['item'] or 0}:{hashlib.sha1(line['text'].encode('utf-8')).hexdigest()[:12]}"
+        adds = {"adds": line["adds"]} if line.get("adds") else {}
+        sent_text = line["text"] + (f"\n\n{adds['adds']}" if adds else "")
+        key = f"{line['item'] or 0}:{hashlib.sha1(sent_text.encode('utf-8')).hexdigest()[:12]}"
         if key in done_keys:
             if n:
                 answered.add(n)
@@ -913,9 +932,10 @@ def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = 
         program, sid = route_of(item) if item else (None, None)
         sid = sid if program and ap_core(program) == ap_core(line["target"]) else None
         rc, out = (relay or relay_send)(target=line["target"], sid=sid, text=line["text"], kind=line["kind"],
-                                       under=line.get("under"), number=batch["number"], via=via, state_dir=state_dir)
+                                       under=line.get("under"), number=batch["number"], via=via, state_dir=state_dir,
+                                       **adds)
         entry = {"item": n, "target": line["target"], "sid": sid, "kind": line["kind"], "under": line.get("under"),
-                 "text": line["text"], "rc": rc, "at": now, "record": record_handle(out)}
+                 "text": line["text"], **adds, "rc": rc, "at": now, "record": record_handle(out)}
         if rc != 0:
             entry["output"] = out[-1500:].strip()
         log_event("relayed", state_dir=state_dir, now=now, batch=batch_id, **entry)
@@ -1104,7 +1124,8 @@ def collect(batch_id: str, *, max_s: float = TICK_MAX, state_dir=None, clock=tim
             + (" (held by the primary)" if result["hold"] else ""))
         for entry in result["sent"]:
             out(f"   ➜ {entry['target']}{' (' + entry['sid'] + ')' if entry['sid'] else ''} · {entry['kind']}"
-                f"{' under ' + entry['under'] if entry['under'] else ''} · {entry['text'][:100]}"
+                f"{' under ' + entry['under'] if entry['under'] else ''}{' + adds' if entry.get('adds') else ''}"
+                f" · {entry['text'][:100]}"
                 + (f" · {entry['record']}" if entry["record"] else ""))
         for entry in result["failed"]:
             out(f"   ❌ {entry['target']} (exit {entry['rc']}): {entry['output'][-300:]}")
@@ -2222,7 +2243,8 @@ def render_event(e: dict) -> str:
             if e.get("output"):
                 failure += f" · {clip(e['output'].splitlines()[-1], 320)}"
         return (f"{t} ➜ {e.get('batch')} → {e.get('target')} · {e.get('kind')}"
-                f"{' under ' + e['under'] if e.get('under') else ''} · {clip(e.get('text'))}{failure}")
+                f"{' under ' + e['under'] if e.get('under') else ''} · {clip(e.get('text'))}"
+                f"{' · the primary adds: ' + clip(e['adds']) if e.get('adds') else ''}{failure}")
     if ev == "noted":
         return f"{t} ✓ {e.get('n')} noted by the primary ({e.get('batch')})"
     if ev in ("asked-again", "unanswered", "unsent"):

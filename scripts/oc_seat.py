@@ -2646,7 +2646,7 @@ def _native(text: str, runtime: str, *, tools: bool = True) -> str:
 #   id=oc-seat@launch_doctrine,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork is the Manager for each program it launches (seed step, the programs' own records, launch lines with Dan's queue words, a full program's Board row, Purpose), and under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
+#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork is the Manager for each program it launches (seed step, the programs' own records with a quick job's Readings block of the Manager's and the fork's own readings, launch lines with Dan's queue words, a full program's Board row, Purpose), and under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
 # ]
 def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell: str,
                     runtime: str = "claude") -> str:
@@ -2689,7 +2689,11 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
         "You write each program's own records (a quick program's job note; a full program's root, SkyView, "
         "StageConfiguration, Brief and Board row) exactly as the Manager would, under this session's Dock, the one "
         f"this conversation captures into, with that session's number (it is {session} by the shared stamp; where "
-        "they differ, the Dock this conversation uses and its number win). New Anchor Points beyond those records "
+        "they differ, the Dock this conversation uses and its number win). A quick program's job carries the "
+        "template's `## Readings (the Manager's or the fork's, not Dan's)` block: every reading of his words, default "
+        "or choice, the Manager's or yours, that the job rests on, one line each and attributed, so none of them "
+        "reaches the program as his (a full program's Brief marks its own sentences the same way, [ap:O2QNOF] §6b). "
+        "New Anchor Points beyond those records "
         "are allowed, slightly discouraged but encouraged when of clear value: only local Anchor Points in this "
         f"session's Dock. Each opens with `{fork_receipt_stub(title, sid, forklift)}` so curation picks it up; your "
         "result lists them. Edit no other existing Anchor Point: your writes remain your programs' own records and, "

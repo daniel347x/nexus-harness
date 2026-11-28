@@ -318,3 +318,87 @@ def test_the_usage_ledger_reads_the_inbox_agent_as_its_own_sender():
     import usage_db_turns
     assert usage_db_turns._sender_kind("Inbox-001") == "inbox"
     assert usage_db_turns.LABEL_RX.match(f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan)")["sender"] == "Inbox-001"
+
+
+# ------------------------------------------------------------------------------------ Dan's words, the Manager's reading
+
+ADDS = 'I read "the second wave" as units 4 to 6 only; the audit itself goes on.'
+
+
+def test_the_managers_reading_rides_below_dans_words_under_its_own_label():
+    v = oc_steer.voice(MANAGER, True, "261")
+    assert oc_steer.compose(TEXT, True, "261", sender=v["sender"], reply=v["reply"], adds=ADDS) == (
+        f"Dan rules: {TEXT}\n\nManager-Session-261 adds (its reading, not Dan's): {ADDS}\n\n"
+        "(relayed by Manager-Session-261)")
+    assert oc_steer.compose_manager(TEXT, True, "260-a", adds=ADDS) == (
+        f"Dan rules: {TEXT}\n\nManager-Session-260-a adds (its reading, not Dan's): {ADDS}\n\n"
+        "(relayed by Manager-Session-260-a; reply with oc.sh steer --manager 260-a)")
+    assert oc_steer.compose(TEXT, True, "261", adds="  \n") == f"Dan rules: {TEXT} (relayed by Manager-Session-261)"
+    own = oc_steer.compose(TEXT, True, None, sender="Conductor -020 of [ap:PROG01]", adds=ADDS)
+    assert own == f"Conductor -020 of [ap:PROG01] rules: {TEXT}\n\n{ADDS}\n\n(from Conductor -020 of [ap:PROG01], not Dan)"
+
+
+def relayed_with_adds(to_worker=False):
+    """A primary's `(Dan rules)` batch line with its `(adds)` line, as the inbox agent fans it out."""
+    relay = {"number": "306", "via": "Inbox-001", "dan": True, "under": None}
+    v = oc_steer.voice(INBOX_WHO, True, "306", None, to_worker=to_worker, relay=relay)
+    return oc_steer.compose(TEXT, True, "306", worker_reminder=to_worker, sender=v["sender"], under=v["under"],
+                            reply=v["reply"], reminder=v["reminder"], via=v.get("via"), adds=ADDS)
+
+
+@pytest.mark.parametrize("message, relay", [
+    (oc_steer.compose(TEXT, True, "261", adds=ADDS), "Manager-Session-261"),
+    (oc_steer.compose_manager(TEXT, True, "260", adds=ADDS), "Manager-Session-260"),
+    (relayed_with_adds(), "Manager-Session-306"),
+    (relayed_with_adds(to_worker=True), "Manager-Session-306"),
+])
+def test_a_ruling_with_the_managers_reading_round_trips_every_parser(message, relay):
+    import oc_ask
+    import oc_history
+    import usage_db_turns
+    head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+    assert (head["sender"], head["dan"], tail["relay"]) == (None, "rules", relay), message
+    body = message[head.end():tail.start()]
+    assert body.index(TEXT) < body.index(f"{relay} adds (its reading, not Dan's): ") < body.index(ADDS)
+    record = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": message}}
+    assert oc_history.queued_message(record) == oc_claude_view.queued_message(record) == {
+        "text": message, "origin": "steer", "source_uuid": None}
+    assert oc_claude_view.STEER_HEAD.match(message) and message.startswith(oc_claude_view.STEER_PREFIXES)
+    assert usage_db_turns.LABEL_RX.match(message)["dan"] == "rules"
+    assert usage_db_turns.RELAY_TAIL.search(message).group(1) == relay
+    assert oc_ask.question_of(message) == message
+    assert oc_steer.STEER_KINDS[head["dan"]] == "relay"
+
+
+@pytest.mark.parametrize("text", ['Dan, 14:02: "hold the second wave": it waits.', "*“Hold it until Monday.”*",
+                                  "> Hold the second wave.\nIt waits for the audit.", "«Hold it»"])
+def test_a_ruling_that_quotes_dan_draws_no_warning(text):
+    assert oc_steer.unquoted_rules_warning(text) is None
+
+
+@pytest.mark.parametrize("text", [TEXT, "So: anything starred stays.", "It's Dan's call.", 'An empty "" pair.'])
+def test_a_ruling_that_quotes_nothing_is_warned_about_never_refused(text):
+    assert oc_steer.unquoted_rules_warning(text) == oc_steer.UNQUOTED_RULES
+    assert "Not refused" in oc_steer.UNQUOTED_RULES and "--adds-file" in oc_steer.UNQUOTED_RULES
+
+
+@pytest.mark.parametrize("flags", [["--asks"], ["--rules", "--under", "[ap:9YT8P2]"], ["--rules", "--allocator"]])
+def test_adds_go_with_rules_alone_and_are_refused_before_anything_is_read(monkeypatch, capsys, flags):
+    import sys
+    monkeypatch.setattr(sys, "argv", ["oc.sh steer", "[ap:PROG01]", *flags, "--adds-file", "adds.md", "--file",
+                                      "steer.md"])
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *_: pytest.fail("must refuse before reading input"))
+    monkeypatch.setattr(oc_steer, "identify", lambda: pytest.fail("must refuse before caller lookup"))
+    with pytest.raises(SystemExit) as error:
+        oc_steer.main()
+    assert error.value.code == 1
+    out = capsys.readouterr().out
+    assert out.startswith("REFUSED: --") and "Nothing sent." in out
+
+
+def test_adds_and_the_ruling_cannot_both_read_stdin(monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, "argv", ["oc.sh steer", "[ap:PROG01]", "--rules", "--adds-file", "-", "--file", "-"])
+    with pytest.raises(SystemExit) as error:
+        oc_steer.main()
+    assert error.value.code == 2

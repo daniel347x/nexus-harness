@@ -1273,3 +1273,61 @@ def test_a_conductor_start_registers_its_program_while_the_inbox_covers_and_prin
     assert (w["program"], w["conductor"], w["by"], w["state"]) == ("[ap:PROGQ1]", True, "oc.sh quick", "open")
     resumed = oc_launch.inbox_watch(COND2, "[ap:PROGQ1]", SimpleNamespace(self_resume=True, quick=False))
     assert resumed and inbox.load(tmp_path)["watches"][COND]["target"] == COND2   # one watch, retargeted
+
+
+# ------------------------------------------------------------------------------------ Dan's words, the primary's reading
+
+def test_an_adds_line_rides_its_dan_rules_line_and_alone_is_the_primarys_own():
+    reply = "\n".join([
+        'B0007.1 → [ap:PROGA1] (Dan rules): *"Hold until morning."* (Dan, 02:10)',
+        "B0007.1 → [ap:PROGA1] (adds): I read morning as 09:00 UTC.",
+        "B0007.1 → [ap:proga1] (Adds): The audit goes on meanwhile.",
+        "B0007.2 → [ap:PROGB2] (adds): No ruling of his here, only my note.",
+    ])
+    lines, odd = inbox.parse_reply(reply, "B0007", 3)
+    assert lines == [
+        {"item": 1, "target": "[ap:PROGA1]", "kind": "dan", "under": None,
+         "text": '*"Hold until morning."* (Dan, 02:10)',
+         "adds": "I read morning as 09:00 UTC.\n\nThe audit goes on meanwhile."},
+        {"item": 2, "target": "[ap:PROGB2]", "kind": "writes", "under": None,
+         "text": "No ruling of his here, only my note."}]
+    assert odd == []
+
+
+def test_the_batch_tells_the_primary_how_to_keep_dans_words_apart_from_its_own(tmp_path):
+    held_batch(tmp_path)
+    text = inbox.compose_batch("B0007", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0)
+    assert "`(Dan rules)` for Dan's own: his words, quoted" in text and "with `(adds)`" in text
+
+
+def test_a_dan_rules_line_and_its_adds_go_out_as_one_relay_once(tmp_path):
+    held_batch(tmp_path)
+    answer = ('B0001.1 → [ap:PROGA1] (Dan rules): *"Hold until morning."* (Dan, 02:10)\n'
+              "B0001.1 → [ap:PROGA1] (adds): I read morning as 09:00 UTC.\n"
+              "B0001.2 (noted)\nB0001.3 (noted)")
+    primary, relays = Primary(("answered", answer)), Relays()
+    code, out = run_tick(tmp_path, primary, relays)
+    assert code == 0, out
+    call, = relays.calls
+    assert (call["kind"], call["text"], call["adds"]) == (
+        "dan", '*"Hold until morning."* (Dan, 02:10)', "I read morning as 09:00 UTC.")
+    assert "· dan + adds ·" in out
+    assert "the primary adds: I read morning as 09:00 UTC." in inbox.render_log(inbox.read_log(tmp_path))
+    assert inbox.collect("B0001", state_dir=tmp_path, relay=relays, out=lambda *_: None) == 0
+    assert len(relays.calls) == 1
+
+
+def test_relay_send_hands_the_adds_to_oc_steer_only_below_a_dan_rules_line(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_steer(argv, *, relay=None, **_):
+        seen.append((argv, relay))
+        return 0, ""
+    monkeypatch.setattr(inbox, "steer", fake_steer)
+    common = dict(target="[ap:PROGA1]", sid=None, text="x", under=None, number="306", via="Inbox-001",
+                  state_dir=tmp_path, adds="my reading")
+    inbox.relay_send(kind="dan", **common)
+    inbox.relay_send(kind="writes", **common)
+    (dan, relay), (writes, _) = seen
+    assert "--rules" in dan and Path(dan[dan.index("--adds-file") + 1]).read_text(encoding="utf-8") == "my reading"
+    assert relay["dan"] is True and "--adds-file" not in writes and "--asks" in writes

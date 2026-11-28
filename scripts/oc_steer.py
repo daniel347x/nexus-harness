@@ -2,7 +2,7 @@
 """oc_steer.py — send a message into a program's live Conductor or worker session, or into a Manager session,
 labelled with its true sender: Dan's ruling relayed by the Manager, the Manager's own words, a Conductor's, a worker's.
 
-    oc.sh steer "[ap:PROG]" --file steer.md (--rules [--under "[ap:X]"] | --asks)
+    oc.sh steer "[ap:PROG]" --file steer.md (--rules [--under "[ap:X]" | --adds-file adds.md] | --asks)
                                [--allocator] [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
     oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current | primary] --file steer.md (--asks | --rules [--under …])
@@ -17,7 +17,12 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
   4. composes the message in the label grammar (LABEL_HEAD … LABEL_TAIL; the sender from the caller's own session,
      oc_managers.caller_identity, except --allocator's fixed identity). `rules` carries authority; `writes` (--asks) is any other
      message, assuming nothing about it (a question, information, an answer, an acknowledgement):
-       a Manager --rules             `Dan rules: ‹text› (relayed by Manager-Session-NNN)`  (an actual ruling of Dan's)
+       a Manager --rules             `Dan rules: ‹text› (relayed by Manager-Session-NNN)`  (an actual ruling of Dan's:
+                                     his words, quoted, and at most one plain sentence of what they decide; a text
+                                     that quotes nothing is warned about, never refused)
+         … --adds-file F             the Manager's own reading below his words, in the same message and labelled by
+                                     this script: `Dan rules: ‹text›\n\nManager-Session-NNN adds (its reading, not
+                                     Dan's): ‹F›\n\n(relayed by Manager-Session-NNN)`
        a Manager --rules --under X   `Manager-Session-NNN rules, under [ap:X]: ‹text› (from Manager-Session-NNN, not
                                      Dan; reply with oc.sh steer --manager NNN)`  (its own, under that delegation)
        a Manager --asks              `Manager-Session-NNN writes: ‹text› (from Manager-Session-NNN, not Dan; reply …)`
@@ -213,6 +218,19 @@ LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?)(?: via (?P<via>Inbox-\d{3,}))?
                         r"|relayed by (?P<relay>Manager-Session-\d{3,4}(?:-[a-z])?)(?: via (?P<rvia>Inbox-\d{3,}))?)"
                         r"(?:; reply with (?P<reply>[^)]*))?\)\s*$")
 WORKING_NOTES_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
+# Dan's relayed ruling carries his words only; what the relaying Manager adds sits below them in the same message,
+# under this label (--adds-file; the inbox agent's `(adds)` line), so each part's authority is recorded separately.
+ADDS_LABEL = "Manager-Session-{nnn} adds (its reading, not Dan's): "
+QUOTED = re.compile(r'"[^"\n]{2,}"|“[^”]{2,}”|«[^»]{2,}»|^[ \t]*>[ \t]*\S', re.MULTILINE)
+UNQUOTED_RULES = ("⚠️  This --rules text quotes nothing. A `Dan rules:` steer carries Dan's own words, quoted, and "
+                  "at most one plain sentence of what they decide; anything you add goes in --adds-file (labelled as "
+                  "yours) or in a separate --asks. Not refused: it is sent as written.")
+
+
+def unquoted_rules_warning(text: str) -> str | None:
+    """The warning for a relay of Dan's ruling whose text quotes nothing ("…", “…”, «…» or a > line), else None.
+    A warning, never a refusal: the text may still be his, and the Manager decides."""
+    return None if QUOTED.search(text or "") else UNQUOTED_RULES
 
 
 def manager_session_number(args: argparse.Namespace) -> str:
@@ -272,15 +290,20 @@ def close_relayed_ask(text: str) -> str:
 #   id=oc_steer@compose,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. `via` keeps the primary's own head and names the inbox in the tail. A worker reminder sits just before the suffix.,
+#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. `via` keeps the primary's own head and names the inbox in the tail. `adds` puts the relaying Manager's own reading below Dan's words under ADDS_LABEL. A worker reminder sits just before the suffix.,
 # ]
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
             under: str | None = None, reply: str | None = None, reminder: str | None = None,
-            via: str | None = None) -> str:
+            via: str | None = None, adds: str | None = None) -> str:
     """One message in the label grammar. `sender` None: Dan's word relayed by Manager-Session-`nnn`; else that sender's
     own (`under`: the delegation a Manager rules under). `rules` False: WRITES, a message of any kind (a question,
     information, an answer), never a ruling. `reply`: the oc.sh line that reaches the sender, when known.
-    `via`: the inbox agent that relays these words unchanged."""
+    `via`: the inbox agent that relays these words unchanged. `adds`: what the relaying Manager adds to Dan's words,
+    below them under ADDS_LABEL, inside the same head and tail; from a sender speaking for itself it is one more
+    paragraph of that sender's own message."""
+    if adds and adds.strip():
+        label = ADDS_LABEL.format(nnn=nnn) if sender is None else ""
+        text = f"{text.rstrip()}\n\n{label}{adds.strip()}"
     verb = "rules" if rules else WRITES
     route = f"; reply with {reply}" if reply else ""
     through = f" via {via}" if via else ""
@@ -299,18 +322,18 @@ def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = Fal
 
 
 def compose_manager(text: str, rules: bool, sender: str | None, reopen: str | None = None, *, label: str | None = None,
-                    reply: str | None = None, under: str | None = None) -> str:
+                    reply: str | None = None, under: str | None = None, adds: str | None = None) -> str:
     """A steer to a Manager session, labelled as the sender's and never as Dan's; a Manager's --rules relays an actual
-    ruling of Dan's (--under: its own, under that delegation). `reopen` prepends a target status line or the current
-    primary's instruction to reopen a closed page; the suffix says how to reply. `label`/`reply`: a non-Manager
-    sender's (oc_managers.identity_of), which never rules."""
+    ruling of Dan's (--under: its own, under that delegation), with `adds` (its own reading) below his words.
+    `reopen` prepends a target status line or the current primary's instruction to reopen a closed page; the suffix
+    says how to reply. `label`/`reply`: a non-Manager sender's (oc_managers.identity_of), which never rules."""
     body = f"{reopen}\n\n{text}" if reopen else text
     if label:
-        return compose(body, False, None, sender=label, reply=reply)
+        return compose(body, False, None, sender=label, reply=reply, adds=adds)
     route = f"oc.sh steer --manager {sender}"
     if rules and not under:
-        return compose(body, True, sender, reply=route)
-    return compose(body, rules, sender, sender=f"Manager-Session-{sender}", under=under, reply=route)
+        return compose(body, True, sender, reply=route, adds=adds)
+    return compose(body, rules, sender, sender=f"Manager-Session-{sender}", under=under, reply=route, adds=adds)
 
 
 def identify() -> dict:
@@ -896,7 +919,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"))
+                                                         reminder=v["reminder"], via=v.get("via"),
+                                                         adds=getattr(args, "adds", None))
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
@@ -1220,7 +1244,7 @@ def standing_session_for_page(page: str) -> str | None:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve a program, explicit session or current standing agent page and send on either backend. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. Manager targets retain run_manager routing and outcome-first queue notices.,
+#   comment=Resolve a program, explicit session or current standing agent page and send on either backend. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
@@ -1238,12 +1262,22 @@ async def run(args: argparse.Namespace) -> int:
     if switching and args.sid and not is_claude_handle(args.sid):
         print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
         return 1
+    adds_file = getattr(args, "adds_file", None)
+    if adds_file and (not args.rules or getattr(args, "under", None) or allocator):
+        print("REFUSED: --adds-file goes with --rules alone: it puts your own reading below Dan's relayed ruling, "
+              "labelled as yours (with --asks or --under the whole message is already yours). Nothing sent.")
+        return 1
     text = read_text_source(args.file)
+    args.adds = read_text_source(adds_file) if adds_file else None
     if getattr(args, "manager", None):
         return await run_manager(args, text, args.manager)
     who = identify()
     kind = oc_managers.kind_of(who)
     under = getattr(args, "under", None)
+    relays_dan = args.rules and not under and (bool(relay.get("dan")) if relay else not allocator and (
+        kind in ("manager", "unknown") or (kind == "session" and bool(who.get("fork")))))
+    if relays_dan and (warning := unquoted_rules_warning(text)):
+        print(warning)
     if under and kind not in ("manager", "inbox") and not relay:
         print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
               f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
@@ -1354,6 +1388,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         if not stamp:
             _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here
         sender, note = oc_managers.sender_identity(state, nnn, source)
+        if args.rules and not under and (warning := unquoted_rules_warning(text)):
+            print(warning)
     if current or primary or inbox:
         duty = (oc_managers.inbox_target(state) if inbox else
                 oc_managers.current_target(state, manager=not non, primary=primary, allocator=allocator))
@@ -1430,7 +1466,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
     else:
-        message = compose_manager(text, args.rules, sender, target_note, under=under)
+        message = compose_manager(text, args.rules, sender, target_note, under=under, adds=getattr(args, "adds", None))
         kind = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
                 f" · from Manager-Session-{sender}")
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
@@ -1514,7 +1550,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
         message = compose_manager(body, False, None, label=label, reply=reply_route)
         kind_line = f"{label} {WRITES} · its own, not Dan's"
     else:
-        message = compose_manager(body, args.rules, sender, None, under=under)
+        message = compose_manager(body, args.rules, sender, None, under=under, adds=getattr(args, "adds", None))
         kind_line = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
                      f" · from Manager-Session-{sender}")
     header = [f"Inbox: {agent['title']} ({agent['session']}, {agent['status']}) ← {label}",
@@ -1606,7 +1642,8 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     message = manager["message"] if manager else compose(text, args.rules, nnn,
                                                          worker_reminder=is_worker and not args.no_reminder,
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"))
+                                                         reminder=v["reminder"], via=v.get("via"),
+                                                         adds=getattr(args, "adds", None))
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=md.get("program"),
         target_parent=md.get("parent_seat") or session.get("parentID"), under=getattr(args, "under", None))
@@ -1736,6 +1773,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
                            "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
                             "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
+    ap.add_argument("--adds-file", metavar="F",
+                    help="with --rules alone (Dan's ruling relayed): UTF-8 file holding your own reading of it, sent "
+                         "below his words in the same message under 'Manager-Session-‹yours› adds (its reading, not "
+                         "Dan's):'; '-' = stdin when --file is a file")
     ap.add_argument("--allocator", action="store_true",
                     help="speak as Seat allocator, not Dan, from any caller; never with --rules")
     ap.add_argument("--tripwire", action="store_true",
@@ -1779,6 +1820,8 @@ def main() -> None:
         ap.error("give a program root, or --manager (not both)")
     if args.manager and args.sid:
         ap.error("--manager names its own target: drop --sid")
+    if args.adds_file and args.adds_file == args.file == "-":
+        ap.error("--file and --adds-file cannot both read stdin: give one of them a file")
     if args.under:
         if not args.rules:
             ap.error("--under goes with --rules: a ruling under the delegation it names")

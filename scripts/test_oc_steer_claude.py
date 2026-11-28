@@ -957,3 +957,27 @@ def test_the_hosts_sendbusy_reply_is_seatbusy_and_every_other_busy_stays_a_seate
     with pytest.raises(oc_backend.SeatError) as caught:
         plain.call("send", execution_id="cc-1")
     assert not isinstance(caught.value, oc_backend.SeatBusy) and caught.value.exit_code == oc_backend.EXIT_ERROR
+
+
+# ------------------------------------------------------------------------------------ Dan's words, the Manager's reading
+
+def test_dans_words_and_the_managers_reading_arrive_in_one_message_each_labelled(steer_env, tmp_path):
+    conductor(steer_env)
+    steer_env.steer_file.write_text('*"Hold the second wave until the audit lands."* (Dan, 14:02)', encoding="utf-8")
+    adds = tmp_path / "adds.md"
+    adds.write_text("I read the second wave as units 4 to 6 only.\n", encoding="utf-8")
+    code, out = steer(steer_env, adds_file=str(adds))
+    assert code == 0, out
+    assert steer_env.host.sent == [
+        'Dan rules: *"Hold the second wave until the audit lands."* (Dan, 14:02)\n\n'
+        "Manager-Session-183 adds (its reading, not Dan's): I read the second wave as units 4 to 6 only.\n\n"
+        "(relayed by Manager-Session-183)"]
+    assert oc_steer.UNQUOTED_RULES not in out
+
+
+def test_a_ruling_that_quotes_nothing_is_sent_as_written_with_a_warning(steer_env, monkeypatch):
+    conductor(steer_env)
+    code, out = steer(steer_env)
+    assert code == 0 and steer_env.host.sent == [MESSAGE] and oc_steer.UNQUOTED_RULES in out
+    code, out = steer(steer_env, rules=False, asks=True, dry_run=True)       # not a ruling: no warning
+    assert code == 0 and "Dan writes: " in out and oc_steer.UNQUOTED_RULES not in out

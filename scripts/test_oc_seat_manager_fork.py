@@ -327,7 +327,9 @@ def test_the_launch_doctrine_lives_in_the_launch_group_for_each_program_launched
                   "repeat it in your report immediately after its `Worker:` line, one per program you launched",
                   "Skip QUICK PROGRAM's background launch and its doorbell step", "writes its own card, not a Board row",
                   "one `node.edit` search/replace into `## Programs` of the Board ([ap:QHUADA])",
-                  "never run it again", "its `- created` line"):
+                  "never run it again", "its `- created` line",
+                  "`## Readings (the Manager's or the fork's, not Dan's)` block",
+                  "so none of them reaches the program as his"):
         assert words in doctrine, words
         assert words not in first, words
     assert f'Each opens with `{oc_seat.fork_receipt_stub("X", NEW, forklift)}` so curation picks it up' in doctrine
