@@ -55,7 +55,7 @@ def copies(archive_env, monkeypatch):
     e.con.execute('UPDATE sessions SET pruned_at=?', (MS,))
     e.path.unlink()
     e.record = {**e.sources.records[0], 'archived': {'at': MS}}
-    e.inventory = lambda: {'ok': True, 'note': '', 'sessions': [C.session_of(e.record)], 'status': {}}
+    e.inventory = lambda *a, **k: {'ok': True, 'note': '', 'sessions': [C.session_of(e.record)], 'status': {}}
     monkeypatch.setattr(C, '_record', lambda sid: e.record)
     monkeypatch.setattr(C, 'PROJECTS', e.tmp / 'absent-projects')
     monkeypatch.setattr(C, 'inventory', e.inventory)
@@ -279,7 +279,7 @@ def test_f13_server_unavailable_still_reads_history(copies, monkeypatch, capsys)
 
 
 def test_f14_host_unavailable_resolves_history_and_finds_live_transcript(copies, monkeypatch, capsys):
-    missing = lambda: {'sessions': [], 'status': {}, 'ok': False, 'note': 'Claude host unavailable'}
+    missing = lambda *a, **k: {'sessions': [], 'status': {}, 'ok': False, 'note': 'Claude host unavailable'}
     monkeypatch.setattr(C, 'inventory', missing)
     monkeypatch.setattr(peek, 'claude_inventory', missing)
     assert asyncio.run(peek.run(peek_args())) == 0

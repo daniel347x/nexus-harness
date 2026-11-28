@@ -537,7 +537,7 @@ def parse_since(spec: str) -> float:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's). Unavailable OpenCode and unreadable selections do not hide readable copies.,
+#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's); an exact cc- id asks the host for that one session (inventory by ids). Unavailable OpenCode and unreadable selections do not hide readable copies.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -559,7 +559,12 @@ async def run(args: argparse.Namespace) -> int:
         print(f"  (note: OpenCode unavailable: {e})")
         sessions = []
     status_ok, status = (True, {}) if claude_only else oc_status()
-    claude = {"sessions": [], "status": {}, "note": ""} if opencode_only else claude_inventory()
+    # An exact cc- id needs that one session (inventory by ids); a prefix, a bare program or its workers still need
+    # every listed Claude session to resolve against (oc_claude_view.resolve_claude_session, pick_workers).
+    exact = "cc-" + args.sid[3:].lower() if args.sid and args.sid.startswith("cc-") and re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", args.sid[3:]) else None
+    claude = ({"sessions": [], "status": {}, "note": ""} if opencode_only
+              else claude_inventory(ids=[exact]) if exact else claude_inventory())
     if claude["note"]:
         print(f"  (note: {claude['note']})")
     sessions = sessions + claude["sessions"]

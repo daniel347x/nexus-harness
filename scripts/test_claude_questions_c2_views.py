@@ -58,8 +58,8 @@ def records(seed, n=36):
             r["pending_message_uuids"] = ["m1"]
         if rnd.random() < 0.12 and r["owner"] == "gone":
             r["archived"] = {"at": (r["last_activity_at"] + 7.5 * 86400) * 1000, "key": "k", "by": "trim"}
-        if rnd.random() < 0.15:
-            r["labels"]["title"] = f"[ap:{rnd.choice(CORES)}]-00{i % 9} · PROGRAM · fixture"
+        if rnd.random() < 0.3 and rules.program_of(r):   # a title names its own program (the live store: no other)
+            r["labels"]["title"] = f"[ap:{rules.program_of(r)}]-00{i % 9} · PROGRAM · fixture"
         if rnd.random() < 0.06:
             r["infrastructure_error"] = "FileNotFoundError"
         if rnd.random() < 0.15 and r["role"] == "conductor" and rows:
@@ -191,6 +191,55 @@ def test_every_page_of_a_question_is_read():
     got = C.inventory(host, programs=["PROGAA"])
     assert {s["id"] for s in got["sessions"]} == {r["execution_id"] for r in rows if rules.program_of(r) == "PROGAA"}
     assert sum(m == "list" for m, _ in host.calls) > 2
+
+
+# ------------------------------------------------------------------------------------ the NOW window
+
+@pytest.mark.parametrize("seed", range(5))
+def test_the_now_window_and_its_readers_show_todays_claude_rows(seed, monkeypatch, asked):
+    """window_inventory and Window.claude_for over the questions give today's rows: the window's sessions and status,
+    a named program's any-age sessions, another program's sessions asked on demand, the sessions since an older
+    moment; the durability failures outside the window are ruling 51's interim gap, and only they differ."""
+    import oc_client
+    import oc_view_now as N
+    rows = records(seed)
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: [])
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {})
+    cut_ms, older_ms = (NOW - 2 * 86400) * 1000, (NOW - 9 * 86400) * 1000
+    faults = {r["execution_id"] for r in rows if r.get("infrastructure_error") and not rules.is_live(r)}
+    seen = []
+    for everything in (True, False):
+        host = Host(rows, everything=everything)
+        if not everything:
+            asked(rows)
+        monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: host)
+        w = N.window_inventory(cut_ms, programs=["[ap:PROGBB]"])
+        def ids(sessions):
+            return sorted(s["id"] for s in sessions if s["id"] not in faults)
+        named = ids(N.program_sessions(["[ap:PROGBB]"], w.claude))
+        other = ids(N.program_sessions(["[ap:PROGAA]"], w.claude_for(programs=["[ap:PROGAA]"])))
+        since = ids(s for s in w.claude_for(since_ms=older_ms) if (s.get("time") or {}).get("updated", 0) >= older_ms)
+        seen.append((ids(w.sessions), {k: v for k, v in w.status.items() if k not in faults}, named, other, since))
+        assert w.source_status["claude"] == "ok"
+        assert everything or not whole_reads(host)
+    assert seen[0] == seen[1]
+
+
+def test_a_window_built_whole_never_asks_again(monkeypatch):
+    import oc_view_now as N
+    monkeypatch.setattr(oc_backend, "connect", absent)
+    w = N.Window(sessions=[], status={}, status_ok=True, claude=[{"id": "cc-x", "title": "[ap:PROGAA]-001 · P"}])
+    assert w.claude_for(programs=["[ap:PROGAA]"], since_ms=0) == [{"id": "cc-x", "title": "[ap:PROGAA]-001 · P"}]
+    assert w.source_status["claude"] == "ok"
+
+
+def test_a_widening_read_that_fails_marks_claude_unavailable(monkeypatch):
+    import oc_view_now as N
+    w = N.Window(sessions=[], status={}, status_ok=True, claude=[], claude_asked={"programs": set(), "since_ms": NOW})
+    monkeypatch.setattr(oc_backend, "connect", absent)
+    assert w.claude_for(programs=["[ap:PROGAA]"]) == []
+    assert w.source_status["claude"] == "unavailable" and "Claude sessions UNKNOWN" in w.notes[0]
 
 
 # ------------------------------------------------------------------------------------ seal and freeze

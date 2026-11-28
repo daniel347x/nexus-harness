@@ -5,7 +5,9 @@ The observers read three things from OpenCode's server: the session list, the li
 message history. This module gives them the same three for Claude Code sessions (`cc-…`, run by the local headless
 host on Dan's Max subscription), in OpenCode's own shapes, so one renderer serves both backends:
 
-  inventory()          every host record (one `list` call) as an OpenCode-shaped session dict: title, agent, model,
+  inventory()          the host records asked for (bare: every one, today's any-age read; with selectors only the live set,
+                       a v1 window, programs, ids or the durability failures, through the contract's questions) as
+                       OpenCode-shaped session dicts: title, agent, model,
                        times and metadata from the host's immutable launch labels (program, socket, kind, quick,
                        parent_seat, conductor_sid …), plus the status of the live ones, computed by oc_claude.seat_phase
                        from the same record: busy · bg-wait (only background tasks, or a wake-up turn due) · starting ·
@@ -188,11 +190,21 @@ def program_members(call, core, known=()) -> dict[str, dict]:
     return mine
 
 
-def selected_rows(call, *, live=False, window_days=None, programs=(), ids=()) -> list[dict]:
+def fault_rows(call) -> list[dict]:
+    """The sessions with a host durability failure (oc_claude.seat_phase's `unknown` from `infrastructure_error`), at any
+    age: they stay visible however old (Conductor ruling 51). Line A gives them a card fact, `fault`, and the question
+    `inventory by fault`; until it merges no question selects them, so none is read here and a durability failure shows
+    while its session is inside the window, as any other session does (ruling 51's interim (a)). The switch, once line
+    A is merged and proven on the live store copy, is this one line:
+    `return pages(ask_inventory, call, "fault", fields="summary")`."""
+    return []
+
+
+def selected_rows(call, *, live=False, window_days=None, programs=(), ids=(), faults=False) -> list[dict]:
     """The summary rows the selectors name, their union in id order: `live` v1 `list live` (every record v1 calls live,
     a kept tombstone included: Conductor ruling 39), `window_days` v1's window (recency since then, plus kept records
     and tombstones archived inside it: ruling 46; callers re-filter it to what they show), `programs` every session of
-    those program cores at any age, `ids` exactly those sessions."""
+    those program cores at any age, `ids` exactly those sessions, `faults` every durability failure (fault_rows)."""
     from claude_headless.client import list_all
     rows: dict[str, dict] = {}
 
@@ -209,6 +221,8 @@ def selected_rows(call, *, live=False, window_days=None, programs=(), ids=()) ->
         add(list_all(call, window_days=window_days, summary=True))
     add(asked_rows(call, "program", [c for c in map(program_core, programs or ()) if c]))
     add(asked_rows(call, "ids", [i for i in ids or () if is_claude_id(i)]))
+    if faults:
+        add(fault_rows(call))
     return [rows[eid] for eid in sorted(rows)]
 
 
@@ -218,11 +232,11 @@ def selected_rows(call, *, live=False, window_days=None, programs=(), ids=()) ->
 #   kind=ast,
 #   comment=Claude sessions as OpenCode-shaped sessions plus the live-status map of those same records. Bare it keeps today's any-age read (v1 list all) for the callers no line owns; with selectors it asks only what they name (v1 live, v1 window_days, inventory by program, inventory by ids). An unreachable or missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
 # ]
-def inventory(host=None, *, live=False, window_days=None, programs=(), ids=()) -> dict:
+def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), faults=False) -> dict:
     """{"ok", "sessions", "status", "note"} for the Claude sessions asked for.
 
     Called bare: every Claude session the host knows (any age), today's meaning. With selectors, only the sessions they
-    name (selected_rows: `live`, `window_days`, `programs`, `ids`, their union). ok False = the host did not answer: its
+    name (selected_rows: `live`, `window_days`, `programs`, `ids`, `faults`, their union). ok False = the host did not answer: its
     sessions are UNKNOWN, not absent. That holds for a missing socket too — a live generation can outlive its host
     (§10.3). Each session dict also carries `claude: {phase, reasons}`; host_record() keeps each row read."""
     import oc_backend
@@ -230,8 +244,8 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=()) -
     try:
         host = host or oc_backend.connect(require_seats=False, wait=False)   # a view: one fast attempt, never a wait
         call = observer_call(host)
-        if live or window_days is not None or programs or ids:
-            rows = selected_rows(call, live=live, window_days=window_days, programs=programs, ids=ids)
+        if live or window_days is not None or programs or ids or faults:
+            rows = selected_rows(call, live=live, window_days=window_days, programs=programs, ids=ids, faults=faults)
         else:
             rows = list_all(call, all=True, summary=True)
     except (oc_backend.SeatError, HostError) as e:

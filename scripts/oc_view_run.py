@@ -1706,7 +1706,7 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
 def _members_now(members):
     """The program's sessions as the request's row holds them (other_sources' Part B), each given its liveness read
     now, at build time, since the row is minutes old: OpenCode's from /api/session/active (absent is idle), Claude's
-    from the host's inventory (absent is idle). A backend that does not answer leaves its sessions without a status
+    from the host's answer for those sessions (inventory by ids; absent is idle). A backend that does not answer leaves its sessions without a status
     (the index then says live, or reads a Claude session's phase)."""
     members = [dict(member) for member in members or [] if isinstance(member, dict)]
     claude = [member for member in members if str(member.get("id") or "").startswith("cc-")]
@@ -1719,9 +1719,9 @@ def _members_now(members):
         except Exception:  # noqa: BLE001 - liveness is a hint for the agents, never a build failure
             states["opencode"] = None
     if claude:
-        try:
+        try:   # those sessions only (inventory by ids), never every record
             from oc_claude_view import inventory
-            listed = inventory()
+            listed = inventory(ids=[str(member.get("id")) for member in claude])
             states["claude"] = dict(listed.get("status") or {}) if listed.get("ok") else None
         except Exception:  # noqa: BLE001
             states["claude"] = None

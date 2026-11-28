@@ -172,13 +172,39 @@ class Window:
     status_ok: bool
     notes: list = field(default_factory=list)
     source: str = "database"
-    claude: list = field(default_factory=list)   # every Claude session the host listed, any age (program_sessions)
+    claude: list = field(default_factory=list)   # the Claude sessions read (claude_asked says for what; claude_for widens)
     source_status: dict = field(default_factory=dict)
     history: dict = field(default_factory=dict)  # History's program units, once read (history_rows → program_reach)
+    claude_asked: dict | None = None  # {programs, since_ms} window_inventory read; None: `claude` is every Claude session
 
     def __post_init__(self):
         if not self.source_status:
             self.source_status = {"opencode": "ok" if self.status_ok else "unavailable", "claude": "ok"}
+
+    def claude_for(self, programs=(), since_ms=None) -> list:
+        """`claude`, first widened to the named programs' sessions of any age and to every session active since
+        `since_ms`, each asked once (oc_claude_view.inventory: inventory by program, v1's window), unless it already
+        holds every Claude session (a Window built whole). A read that fails marks Claude's coverage unavailable,
+        with its note: never a shorter list taken for the whole."""
+        asked = self.claude_asked
+        if asked is None:
+            return self.claude
+        from oc_claude_view import inventory, program_core
+        cores = [c for c in dict.fromkeys(map(program_core, programs or ())) if c and c not in asked["programs"]]
+        since = since_ms if isinstance(since_ms, (int, float)) and since_ms < asked["since_ms"] else None
+        if cores or since is not None:
+            window = {"window_days": (time.time() * 1000 - since) / 86_400_000 + 60 / 86400} if since is not None else {}
+            got = inventory(programs=cores, **window)
+            asked["programs"].update(cores)
+            if since is not None:
+                asked["since_ms"] = since
+            if not got["ok"]:
+                self.source_status["claude"] = "unavailable"
+                if got["note"] and got["note"] not in self.notes:
+                    self.notes.append(got["note"])
+            known = {s.get("id") for s in self.claude}
+            self.claude.extend(s for s in got["sessions"] if s.get("id") not in known)
+        return self.claude
 
 
 def session_status(window: Window, sid: str) -> str | None:
@@ -220,13 +246,17 @@ def program_sessions(handles, claude=(), *, window=None, failed=None) -> list[di
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus Claude inventory foreground status and one shared loaded-location shell read; idle shell owners join as bg-wait. Retain per-backend coverage and unreadable busy rows so text and JSON never infer idle from an unavailable source.,
+#   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus the Claude sessions asked for, never every record (v1's window back to the cut with its kept and archived-inside records, the named programs at any age, the durability failures; Window.claude_for widens it on demand) and their live status; one shared loaded-location shell read; idle shell owners join as bg-wait. Retain per-backend coverage and unreadable busy rows so text and JSON never infer idle from an unavailable source.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
     """Every session updated since cut_ms on both backends, plus anything busy now, plus (for named programs) the
     program's sessions of any age. Idle owners of running own shells are bg-wait; each backend's inventory/status
-    coverage is explicit, including unreadable shell coverage, which is not idle."""
+    coverage is explicit, including unreadable shell coverage, which is not idle. The Claude half asks only for that
+    (contract rev 1 §4, Conductor rulings 39, 46, 51): v1's window back to the cut (recency since then, kept records and
+    tombstones archived inside it; v1 live when the cut is now), the named programs at any age and the durability
+    failures, then keeps today's `updated >= cut or live status` rows; the Window's readers widen it (claude_for)."""
     from oc_claude_view import inventory as claude_inventory
+    from oc_claude_view import program_core
     from oc_client import oc_running_shells, oc_session, oc_status
     notes, source, inventory_ok = [], "database", True
     sessions = db_sessions("time_updated >= ?", (int(cut_ms),))
@@ -248,7 +278,9 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
     except Exception as error:  # noqa: BLE001 — shell coverage is unknown, never an idle or live claim
         shells_ok = False
         notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
-    claude = claude_inventory()
+    days = (time.time() * 1000 - cut_ms) / 86_400_000
+    claude = claude_inventory(**({"window_days": days + 60 / 86400} if days > 0 else {"live": True}),
+                              programs=list(programs or ()), faults=True)
     if claude["note"]:
         notes.append(claude["note"])
     for s in claude["sessions"]:
@@ -258,7 +290,9 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
     status = {**status, **claude["status"]}
     window = Window(sessions, status, status_ok, notes, source, claude["sessions"],
                     {"opencode": "ok" if inventory_ok and status_ok and shells_ok else "unavailable",
-                     "claude": "ok" if claude["ok"] else "unavailable"})
+                     "claude": "ok" if claude["ok"] else "unavailable"},
+                    claude_asked={"programs": {c for c in map(program_core, programs or ()) if c},
+                                  "since_ms": cut_ms if days > 0 else time.time() * 1000})
     sessions += program_sessions(programs, claude["sessions"], window=window)
     known = {s.get("id") for s in sessions}
     for sid in [sid for sid in status if sid not in known and not sid.startswith("cc-")]:
@@ -385,7 +419,11 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
         seals = {}
     inventory = ViewEntries(window.sessions)
     status = {sid: state for sid, state in window.status.items() if window.status_ok or sid.startswith("cc-")}
-    launched = launchers([*window.sessions, *window.claude])
+    # A Conductor a job's lead launched is newer than that lead: the window back to the oldest lead holds them all.
+    leads = [((e.leads or e.members)[0].get("time") or {}).get("created")
+             for e in inventory.job_recent if e.key[0] == "job" and (e.leads or e.members)]
+    launched = launchers([*window.sessions, *window.claude_for(
+        since_ms=min((t for t in leads if isinstance(t, (int, float)) and t > 0), default=None))])
     rows = []
     for e in inventory.job_recent:
         busy = [s for s in e.members if _busy(status.get(s["id"]))]
@@ -431,7 +469,7 @@ def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=Fa
     reads: an idle Conductor older than the window, or a previous one, is still found. Other rows are unchanged."""
     chained = [r.handle for r in rows if r.kind == "program" and (r.busy or (verbose and (r.group != "finished" or show_all)))]
     known = {s.get("id") for s in window.sessions}
-    extra = {s["id"]: s for s in program_sessions(chained, window.claude, window=window)
+    extra = {s["id"]: s for s in program_sessions(chained, window.claude_for(programs=chained), window=window)
              if isinstance(s, dict) and s.get("id") and s["id"] not in known}
     if not extra:
         return rows
@@ -977,7 +1015,8 @@ def program_reach(rows: list[Row], window: Window) -> None:
     if not programs:
         return
     failed = []
-    older = program_sessions([r.handle for r in programs], window.claude, failed=failed)
+    older = program_sessions([r.handle for r in programs], window.claude_for(programs=[r.handle for r in programs]),
+                             failed=failed)
     pool = {}
     for s in [*window.sessions, *older]:
         if isinstance(s, dict) and s.get("id"):

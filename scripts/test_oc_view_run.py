@@ -2512,12 +2512,12 @@ def test_members_get_their_liveness_at_build_time(monkeypatch):
     import oc_claude_view
     import oc_client
     monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {"ses_busy": "busy"}))
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "status": {"cc-busy": "busy"}})
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": True, "status": {"cc-busy": "busy"}})
     members = [{"id": "ses_busy"}, {"id": "ses_idle"}, {"id": "cc-busy"}, {"id": "cc-idle"}]
     assert [m["status"] for m in R._members_now(members)] == ["busy", "idle", "busy", "idle"]
     assert "status" not in members[0]  # the request's row is left as it was
     monkeypatch.setattr(oc_client, "oc_status", lambda: (False, {}))
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda: (_ for _ in ()).throw(RuntimeError("no host")))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no host")))
     assert all("status" not in m for m in R._members_now(members))  # unknown stays unknown, never idle
 
 

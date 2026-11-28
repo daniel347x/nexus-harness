@@ -110,7 +110,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_client, "oc_status", lambda: (data.status_ok, dict(data.status)))
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: copy.deepcopy(data.shells))
     monkeypatch.setattr(oc_client, "oc_session", lambda sid: next(copy.deepcopy(s) for s in data.sessions if s["id"] == sid))
-    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": data.claude_ok, "sessions": copy.deepcopy(data.claude),
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": data.claude_ok, "sessions": copy.deepcopy(data.claude),
                                                            "status": dict(data.claude_status),
                                                            "note": "" if data.claude_ok else "Claude sessions UNKNOWN: fixture host unavailable"})
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: Cards(data.cards))
