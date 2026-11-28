@@ -658,6 +658,28 @@ def test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it(
     asyncio.run(scenario())
 
 
+def test_group_sync_shortens_the_interpreter_switch_interval_while_it_runs(tmp_path, mode):
+    """While group sync runs the interpreter's switch interval is SWITCH_SECONDS (the Syncer's thread gets the lock
+    back soon after each sync); a clean stop restores it, and inline never touches it."""
+    before = sys.getswitchinterval()
+    assert syncer.SWITCH_SECONDS < before
+
+    async def scenario(which):
+        mode(which)
+        async with hosted(tmp_path / which) as host:
+            if which == 'inline':
+                assert host.syncer is None and sys.getswitchinterval() == before
+                return
+            assert sys.getswitchinterval() == syncer.SWITCH_SECONDS
+            assert host.syncer.health()['switch_interval_s'] == syncer.SWITCH_SECONDS
+            session = await launch(host, tmp_path)
+            await send(session, 'hello')
+    for which in ('inline', 'group'):
+        (tmp_path / which).mkdir()
+        asyncio.run(scenario(which))
+        assert sys.getswitchinterval() == before  # restored at the clean stop
+
+
 # --------------------------------------------------------------- item 94(c): the collector's commits are deferred
 
 def test_the_collectors_commits_are_deferred(tmp_path, mode, monkeypatch):

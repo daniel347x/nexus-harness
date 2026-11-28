@@ -10,7 +10,8 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   (clarification 105): the :class:`Syncer`'s thread is the tail (a one-shot watch on each reader that has caught up,
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame, so one read pays its fixed cost for several frames: clarification
-  110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
+  110(5); while it runs the interpreter's switch interval is ``SWITCH_SECONDS``, so the Syncer's thread gets the
+  interpreter lock back soon after each sync) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
   so far and the channel files a waiting barrier needs, then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
@@ -72,6 +73,9 @@ CYCLE_SECONDS = .001            # the Syncer thread's shortest cycle: a burst of
 COALESCE_SECONDS = .1           # clarification 110(5): a waiting reader's new bytes gather this long before its wake ...
 CONTROL_FRAME = b'"control_'    # ... unless they hold a control frame (request, response, cancel): woken at once
 PEEK_BYTES = 1 << 20            # the most new bytes the tail reads to look for one; more than this wakes at once
+# While group sync runs, the interpreter's thread switch interval (Python's default is 5 ms): the Syncer's thread needs
+# the interpreter lock back after every sync it makes and at every wake, and waits for the loop's thread to give it up.
+SWITCH_SECONDS = .001
 FIRST_SYNCS = 16                # owed channel files (adopted of unknown durability, retired unsynced) synced a cycle
 LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at least this often
 BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)
@@ -136,18 +140,19 @@ def _start_mode(host):
     return stored, stored
 
 
-def _coalesce_seconds(host):
-    """The read-coalescing window (clarification 110(5)): ``COALESCE_SECONDS``, or for a scratch host where
-    ``CLAUDE_HOST_SYNC`` is honoured, ``CLAUDE_HOST_SYNC_COALESCE_MS`` (a smoke's choice; never on the live root)."""
+def _scratch_seconds(host, name, default):
+    """A group-sync timing in seconds: ``default``, or for a scratch host where ``CLAUDE_HOST_SYNC`` is honoured, the
+    milliseconds in ``CLAUDE_HOST_SYNC_<name>_MS`` (a smoke's choice: ``COALESCE``, the read-coalescing window of
+    clarification 110(5); ``SWITCH``, the interpreter's switch interval). Never on the live root."""
     from .host import STATE_ROOT
-    text = os.environ.get(ENV_KEY + '_COALESCE_MS')
+    text = os.environ.get(f'{ENV_KEY}_{name}_MS')
     if text is None or os.path.realpath(host.root) == os.path.realpath(STATE_ROOT) or not (
             getattr(host, 'launch_builder', None) is not None or getattr(host, 'auth_check', None) is not None):
-        return COALESCE_SECONDS
+        return default
     try:
         return max(0.0, float(text) / 1000)
     except ValueError:
-        return COALESCE_SECONDS
+        return default
 
 
 def _boot_id():
@@ -577,7 +582,8 @@ class Syncer:
         # loop found as its watch was armed, or one after a peek), and how the windows ended.
         self.recheck, self.windowed, self.next_window = [], set(), None
         self.windows = self.woken_by_control = self.woken_by_window = self.peeked_bytes = 0
-        self.coalesce = _coalesce_seconds(host)
+        self.coalesce = _scratch_seconds(host, 'COALESCE', COALESCE_SECONDS)
+        self.switch, self.switch_was = _scratch_seconds(host, 'SWITCH', SWITCH_SECONDS), None
         self.channel_syncs = self.first_syncs = self.stop_syncs = 0  # channel files synced: for barriers, owed, at stop
         self.log_frames_written = self.core_frames = 0  # the log's frames across its restarts, as the core saw them
         self.tail_checkpoints = self.tail_skipped = self.core_sync_count = 0
@@ -965,7 +971,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._fall_back,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
+    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -973,6 +979,7 @@ class Syncer:
         self.mode, self.state, self.reason = 'inline', 'fallen_back', reason
         self.cover_ok = False
         self.stopping = True
+        self._restore_switch()
         self._kick()
         self.hold.clear()
         _active.pop(str(self.root), None)
@@ -1005,6 +1012,12 @@ class Syncer:
             print(f'claude host group sync: fall back incident unrecorded ({type(error).__name__})', file=sys.stderr,
                   flush=True)
 
+    def _restore_switch(self):
+        """The interpreter's switch interval as it was before group sync ran (a stop, a fall back)."""
+        if self.switch_was is not None:
+            sys.setswitchinterval(self.switch_was)
+            self.switch_was = None
+
     def _restore_pragmas(self):
         db = self.store.db
         if db.in_transaction:
@@ -1023,6 +1036,9 @@ class Syncer:
         self.loop = asyncio.get_running_loop()
         self.state = 'running'
         self.last_cycle = time.monotonic()
+        self.switch_was = sys.getswitchinterval()
+        if 0 < self.switch < self.switch_was:
+            sys.setswitchinterval(self.switch)  # the Syncer's thread gets the lock back soon after each sync
         self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
         self.checkpointer = threading.Thread(target=self._checkpoints, name='claude-checkpoint', daemon=True)
         self.thread.start()
@@ -1048,6 +1064,7 @@ class Syncer:
             pass
         self.stopping = True
         self.hold.clear()
+        self._restore_switch()
         self._kick()
         for handle in (self.tick_handle, self.flush_handle):
             if handle is not None:
@@ -1131,7 +1148,7 @@ class Syncer:
                 'watched': watched, 'dirty_files': dirty, 'waiters': len(self.waiters), 'inotify': self.inotify is not None,
                 'inotify_overflows': self.overflows, 'commit_seq': self.store.commit_seq, 'durable_seq': self.durable_seq,
                 'pragmas': {'synchronous': self.pragmas[0], 'wal_autocheckpoint': self.pragmas[1]},
-                'thread_cpu_s': round(self.cpu, 3),
+                'thread_cpu_s': round(self.cpu, 3), 'switch_interval_s': sys.getswitchinterval(),
                 'thread': 'claude-syncer', 'durable': self._durable()}
 
     def _key(self, path):
