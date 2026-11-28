@@ -9,6 +9,7 @@ const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:
 const envelope=t=>({...t,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:t});
 const response=(data,status=200)=>({ok:status<400,status,text:async()=>JSON.stringify(data)});
 const row=t=>({...t,state:'ready',scopes:[{label:'main',scopeRef:t.scopeRef}]});
+const MANAGERS='/api/claude/sessions?details=0&native=0&role=Manager';
 
 test('host selection/reload binds session identity despite leaf replacement and transcript growth',async()=>{
   const f=pane(),old=target(),next={...old,leafRef:ref('F'),leafUuid:'22222222-2222-4222-8222-222222222222'};
@@ -71,8 +72,9 @@ test('stale generation stays blocked and one click reselects only the same ready
   f.api.state.backend='claude';f.api.state.claudeTargetHint=old;f.box.value='unsaved dictation 😀';
   f.api.state.claudeSend={target:old,uncertain:true,messageUuid:'retained-operation'};
   const calls=[];f.ctx.fetch=async url=>{calls.push(url);
-    if(url==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',sessions:[{...row(fresh),executionId:'cc-other',uuid:'other'}],hasMore:true,nextCursor:ref('C')});
-    if(url.startsWith('/api/claude/sessions?'))return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});
+    // Recovery pages the light Manager list (the Manager list's own read), never the whole inventory.
+    if(url===MANAGERS)return response({schemaVersion:1,backend:'claude',sessions:[{...row(fresh),executionId:'cc-other',uuid:'other'}],hasMore:true,nextCursor:ref('C')});
+    if(url===MANAGERS+'&cursor='+ref('C'))return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});
     if(url.startsWith('/api/claude/target?sessionRef='))return response(envelope(fresh)); // authority, never a history page
     if(url==='/api/claude/target?targetRef='+fresh.targetRef)return response(envelope(fresh));
     throw new Error('unexpected '+url);
@@ -225,4 +227,42 @@ test('U11: the same pinned envelopes decide the same way on the desktop and the 
       assert.equal(phone.original,'raw words',name);
       assert.equal(phone.stored,'raw words',name); }
   }
+});
+
+// Dan, 2026-11-28: after a pane-server restart every Refine said "host handle expired; reselect" and nothing repaired it.
+// A Refine meeting the dead handle now starts a Send's recovery (block, then rediscover through the light Manager list,
+// then rebind), says so in plain words with the text kept, and never re-runs itself.
+test('a Refine meeting its Manager\'s expired handle (pane-server restart) starts the recovery a Send starts, text kept, no retry',async()=>{
+  const f=pane(),old=target(),fresh={...old,targetRef:ref('N'),sessionRef:ref('K'),scopeRef:ref('P')};
+  f.api.state.backend='claude';f.api.state.claudeTarget=old;f.api.state.claudeTargetHint=old;f.box.value='dictated words to refine';
+  let open;const gate=new Promise(r=>open=r),calls=[];
+  f.ctx.fetch=async url=>{calls.push(url);
+    if(url.includes('targetRef='+old.targetRef))return response({schemaVersion:1,backend:'claude',status:'stale',error:'host handle expired; reselect'},409);
+    if(url===MANAGERS){await gate;return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false,status:'complete'});}
+    if(url.startsWith('/api/claude/target?sessionRef='+fresh.sessionRef)||url==='/api/claude/target?targetRef='+fresh.targetRef)return response(authority(fresh));
+    throw new Error('unexpected '+url);};
+  assert.equal(await f.api.refine(),'failed');
+  // Plain words, the text kept, and the selection blocked (no Send to the dead handle) while it reconnects.
+  assert.match(f.el('status').textContent,/Refine stopped: the Manager’s handle expired after a server restart · reconnecting to it now · Refine again in a moment · text retained/);
+  assert.equal(f.box.value,'dictated words to refine');
+  assert.equal(f.api.state.claudeTargetError,'host handle expired; reselect');assert.equal(f.el('send-btn').disabled,true);
+  open();
+  for(let i=0;i<200&&f.api.state.claudeTarget?.targetRef!==fresh.targetRef;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(f.api.state.claudeTarget.targetRef,fresh.targetRef,'rebound to the same Manager\'s fresh handle');
+  assert.equal(f.api.state.claudeTarget.executionId,old.executionId);assert.equal(f.api.state.claudeTargetError,null);
+  assert.match(f.el('status').textContent,/Ready: sending to Manager/);assert.equal(f.el('send-btn').disabled,false);
+  assert.equal(f.box.value,'dictated words to refine');
+  // One context read and no provider call: the Refine was not retried by itself.
+  assert.equal(calls.filter(u=>u.startsWith('/api/claude/context?')).length,1);assert.ok(calls.every(u=>!u.startsWith('https://')));
+  // The walk read the Manager rows alone, never the whole inventory.
+  assert.ok(calls.some(u=>u===MANAGERS));assert.ok(calls.filter(u=>u.startsWith('/api/claude/sessions')).every(u=>u===MANAGERS),calls.join('\n'));
+});
+test('a Claude read\'s refusal never passes for the provider rejecting the Refine key',async()=>{
+  const f=pane(),t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;f.box.value='words';
+  f.ctx.fetch=async url=>{if(url.startsWith('/api/claude/context?'))return response({schemaVersion:1,backend:'claude',status:'origin',error:'same-origin request only'},403);
+    throw new Error('unexpected '+url);};
+  assert.equal(await f.api.refine(),'failed');
+  assert.equal(f.storage.get('refine_anthropic_api_key'),'offline-fixture-not-a-key');
+  assert.match(f.el('status').textContent,/refine failed: same-origin request only/);
+  assert.equal(f.api.state.claudeTargetError,null,'not a lost target: no recovery');
 });

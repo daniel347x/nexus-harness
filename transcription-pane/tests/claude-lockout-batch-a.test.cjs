@@ -11,7 +11,7 @@ function expose(f) {vm.runInContext('this.extra={main,loadSessions,recoverClaude
 test('Dan: pane reconstruction reselects the exact live Manager automatically after handle expiry, with no native intent',async()=>{
   const f=pane(),old=target(),fresh={...old,targetRef:ref('N'),sessionRef:ref('n')};f.storage.set(f.api.K.backend,'claude');f.storage.set(f.api.K.claudeTarget,JSON.stringify(old));f.box.value='dictation retained';const calls=[];
   f.ctx.fetch=async url=>{calls.push(url);if(url.includes('targetRef='+old.targetRef))return response({error:'host handle expired; reselect'},409);
-    if(url==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});return response(env(fresh));};
+    if(url==='/api/claude/sessions?details=0&native=0&role=Manager')return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});return response(env(fresh));};
   await f.api.initializeTargetState();assert.equal(f.api.state.claudeTarget.executionId,old.executionId);assert.equal(f.api.state.claudeTarget.targetRef,fresh.targetRef);
   assert.equal(f.api.state.claudeTargetError,null);assert.equal(f.el('send-btn').disabled,false);assert.equal(f.box.value,'dictation retained');assert.match(f.el('status').textContent,/Ready: sending/);assert.notEqual(f.el('status').className,'status err');
   assert.ok(calls.every(url=>!url.includes('/send')&&!url.includes('/control')&&!url.startsWith('/oc')));

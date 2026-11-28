@@ -567,8 +567,8 @@ health reply; Everything live also makes this optional health read, while the fa
 stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
 An older host/server without load simply shows no caption. Host and pane activate independently:
 a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-Under host load the inventory stays one walk: the Manager lists (desktop and phone) ask the host for `role=Manager`
-only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
+Under host load the inventory stays one walk: the Manager lists (desktop and phone) and the editor's target
+recovery ask the host for `role=Manager` only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
 arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
 The Programs and Manager list reads (and the phone's session finder) wait up to 45 s in the browser
 (`INVENTORY_BUDGET_MS`; `m.js` passes `budget:45000`), not 12 s, so a slow walk finishes instead of aborting and retrying.
@@ -1878,6 +1878,10 @@ read mints `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks rea
 (`_frozen_changes` still refuses a rewritten message). After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
 rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.
+A Refine (main box, session-start box or structure pass) whose Claude read meets an expired handle or a
+replaced generation starts this same recovery at once and says so (*the Manager's handle expired after a
+server restart · reconnecting… · Refine again in a moment*), text retained; it never re-runs itself. The
+rediscovery reads the light Manager list (`details=0&native=0&role=Manager`), never the whole inventory.
 A selection during initialization is polled until writable. An ended or **sleeping** Manager
 stays selectable as a Send target with a named live successor offered explicitly; it can
 separately supply archived Refine context. No automatic recovery picks another execution,

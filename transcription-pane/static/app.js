@@ -524,8 +524,14 @@ async function fetchClaudeTarget(ref, signal, pin = null, history = false) {
   const text = await resp.text();
   if (utf8len(text) > 8 * 1024 * 1024) throw new Error('native target response exceeds limit');
   const data = JSON.parse(text);
-  if (!resp.ok) throw new Error(data.message || data.error || ('HTTP ' + resp.status));
+  if (!resp.ok) throw claudeReadError(resp, data, data.message || data.error || ('HTTP ' + resp.status));
   return validatedClaudeTarget(data, ref); // Do not retain event/prose/tool bodies.
+}
+// A Claude read's refusal with its HTTP status and the server's own status word (409 'stale': a handle this pane
+// server no longer knows, as after its restart), so a Refine can recognise a dead target (refineTargetLost).
+// claudeRead keeps it apart from a provider's refusal: a Claude 401/403 never clears the Refine key.
+function claudeReadError(resp, data, message) {
+  return Object.assign(new Error(message), {status: resp.status, code: typeof data?.status === 'string' ? data.status : null, claudeRead: true});
 }
 
 function hostSessionMatches(a, b) {
@@ -533,11 +539,18 @@ function hostSessionMatches(a, b) {
     ['executionId','generation','uuid','role','scope'].every(k=>a[k] === b[k]) &&
     ['nativeInput','controls'].every(k=>a.capabilities?.[k] === b.capabilities?.[k]);
 }
+// @beacon[
+//   id=opc-pane@currentManagerRow,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Recovery's rediscovery of the same registered Manager (blockClaudeTarget, recoverClaudeTarget, reselectCurrentManager): pages the light Manager list (details=0&native=0&role=Manager, the desktop Manager list's own read, so the server shares one walk), never the whole inventory, and returns its ready row, or its collected/ended row as a reconnectable target; otherwise null, noting a same-workspace successor. Its row checks are unchanged.,
+// ]
 async function currentManagerRow(hint, current) {
   if (hint?.source !== 'host' || hint.role !== 'Manager' || hint.executionId !== 'cc-'+hint.uuid) return null;
   const seen = new Set(), candidates = []; let cursor = null;
   do {
-    const data = await claudeRequest('/api/claude/sessions'+(cursor ? '?cursor='+encodeURIComponent(cursor) : ''));
+    // The Manager rows alone, as the Manager list reads them: the same fields, a few KB, no native history pages.
+    const data = await claudeRequest('/api/claude/sessions?details=0&native=0&role=Manager'+(cursor ? '&cursor='+encodeURIComponent(cursor) : ''));
     if (!current()) return null;
     if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('Manager inventory schema invalid');
     candidates.push(...data.sessions.filter(r=>r.source==='host' && r.role==='Manager' && r.executionId==='cc-'+r.uuid && r.state==='ready' && r.capabilities?.nativeInput===true && r.capabilities?.controls===true && targetRefValid(r.sessionRef) && targetRefValid(r.scopes?.find(s=>s.label==='main')?.scopeRef)));
@@ -608,6 +621,26 @@ async function recoverClaudeTarget() {
     status(state.nativeTargetStatus,isClaudeManager(state.claudeTarget) ? 'ok' : 'info');
   } catch (_) { /* Next modest poll retries discovery. No execution or blind resend. */ }
   finally { state.claudeRecovering = false; }
+}
+// The server's words for a Claude target that is gone rather than busy: its handle expired (every pane-server restart
+// re-issues handles), its generation moved (a host restart), or its live session ended. A replay still catching up, a
+// rewritten message or an outage is not the target's fault and starts no recovery.
+const CLAUDE_TARGET_LOST = new Set(['stale', 'stale-generation', 'generation', 'exit']);
+// @beacon[
+//   id=opc-pane@refineTargetLost,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=A Refine (main box, session-start box or structure pass) whose Claude read met a dead host target starts the recovery a failed Send starts: blockClaudeTarget, then recoverClaudeTarget at once rather than at the next poll (never awaited, so the Refine's own finally runs first). Only the selection's own target is blocked, once; one already blocked gets another recovery attempt. It never retries the Refine (its frozen witness stays frozen) and returns the plain cause for its status, or null when the error is not a lost target.,
+// ]
+function refineTargetLost(frozen, error) {
+  const t = frozen?.target;
+  if (frozen?.backend !== 'claude' || frozen.noContext || !t || t.backend === 'opencode' || t.source !== 'host' || !error ||
+      !(error.targetValidation === true || (error.claudeRead && error.status === 409 && CLAUDE_TARGET_LOST.has(error.code)))) return null;
+  if (selectedNow(frozen) && state.claudeTarget?.targetRef === t.targetRef) {
+    if (!state.claudeTargetError) void blockClaudeTarget(error).then(() => recoverClaudeTarget());
+    else setTimeout(() => recoverClaudeTarget(), 0);
+  }
+  return error.code === 'stale' ? 'the Manager’s handle expired after a server restart' : 'the Manager changed (' + error.message + ')';
 }
 // @beacon[
 //   id=opc-pane@reselectCurrentManager,
@@ -1239,7 +1272,7 @@ function contextMessageId(m, ordinal) {
 //   id=opc-pane@buildContext,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze genuine Refine prose independently of Send authority: either-device OpenCode Managers use the guarded server paged context; native Claude and legacy desktop OpenCode retain whole/budgeted reads and UTF16 boundaries.,
+//   comment=Freeze genuine Refine prose independently of Send authority: either-device OpenCode Managers use the guarded server paged context; native Claude and legacy desktop OpenCode retain whole/budgeted reads and UTF16 boundaries. A Claude refusal carries its HTTP status and server word (claudeReadError), so a dead handle is recognisable (refineTargetLost).,
 // ]
 async function buildContext(sid, signal) {
   const mode = refineHistoryMode(), whole = mode === 'whole';
@@ -1265,7 +1298,7 @@ async function buildContext(sid, signal) {
       if (ctrl.signal.aborted) throw new Error('Claude context read timed out');
       if (utf8len(wire) > 8*1024*1024) throw new Error('Claude context response exceeds limit; not cropped');
       const ctx = JSON.parse(wire);
-      if (!resp.ok) throw new Error(ctx.error || 'Claude context HTTP ' + resp.status);
+      if (!resp.ok) throw claudeReadError(resp, ctx, ctx.error || 'Claude context HTTP ' + resp.status);
       if (ctx.schemaVersion === 1 && ctx.historyMode !== undefined && ctx.historyMode !== mode)
         throw new Error('Claude context history mode mismatch (' + ctx.historyMode + ' while ' + mode + ' was requested); original retained');
       if (ctx.schemaVersion !== 1 || ctx.backend !== 'claude' || ctx.status !== 'stored' ||
@@ -1529,7 +1562,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background, bound to its starting Manager. Complete plain Refine output also lands after edits elsewhere when its exact submitted passage (at least 80 characters and 12 words) occurs once in the current box or stored draft; target and frozen-context revalidation still precede that synchronous replacement. It waits out IME composition, keeps focus and maps the caret/selection and scroll without highlighting the result; Undo Refine keeps the entire text just before apply, including later edits. A missing, repeated or short passage, or an invalid target/pin, parks the result as Use Refine result. RA&S (mode 'send') still requires an unchanged draft and sends nothing after an edit. Requests use refineRequest and the shared provider core, Anthropic text-block caching, selection-side context bounds, original recovery and the existing Cancel/+30s deadline (2/4/6 min); costs and cache figures are provider-reported. An applied region Refine schedules desktopStructure. A chain's captured focus/origin stays on chainFocus so its Send never steals a newer editor. Resolves applied, cancelled, discarded or failed (undefined when refused before running); routine progress and clean success are quiet Status messages.,
+//   comment=PC Refine adapter, one per draft in the background, bound to its starting Manager. Complete plain Refine output also lands after edits elsewhere when its exact submitted passage (at least 80 characters and 12 words) occurs once in the current box or stored draft; target and frozen-context revalidation still precede that synchronous replacement. It waits out IME composition, keeps focus and maps the caret/selection and scroll without highlighting the result; Undo Refine keeps the entire text just before apply, including later edits. A missing, repeated or short passage, or an invalid target/pin, parks the result as Use Refine result. RA&S (mode 'send') still requires an unchanged draft and sends nothing after an edit. Requests use refineRequest and the shared provider core, Anthropic text-block caching, selection-side context bounds, original recovery and the existing Cancel/+30s deadline (2/4/6 min); costs and cache figures are provider-reported. An applied region Refine schedules desktopStructure. A chain's captured focus/origin stays on chainFocus so its Send never steals a newer editor. A read that meets a dead Manager handle (a server restart) starts a Send's recovery through refineTargetLost and says so, text retained, never retrying; a Claude read's 401/403 never clears the provider key. Resolves applied, cancelled, discarded or failed (undefined when refused before running); routine progress and clean success are quiet Status messages.,
 // ]
 async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1657,10 +1690,13 @@ async function refine(mode, passage, chainFocus) {
       doneLabel = sinceBreak ? '✓ Refined after ---' : usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
     }
   } catch (err) {
+    // A dead Manager handle (a server restart) starts recovery; the text stays and Dan runs Refine again, never automatically.
+    const lost = err.userCanceled ? null : refineTargetLost(frozen, err);
     if (err.userCanceled) { status(who() + 'refine canceled' + unsent, 'info'); doneLabel = '✓ Canceled'; outcome = 'cancelled'; }
-    else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it' + unsent, 'err'); }
+    else if (lost) { status(who() + 'Refine stopped: ' + lost + ' · reconnecting to it now · Refine again in a moment · text retained' + unsent, 'err'); doneLabel = '⟳ Reconnecting'; }
+    else if (!err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it' + unsent, 'err'); }
     else { status(who() + 'refine failed: ' + err.message + unsent, 'err'); doneLabel = '✗ Failed'; }
-    if (drafts && outcome !== 'cancelled') drafts.mark(id, 'failed', 'Refine stopped: ' + err.message);
+    if (drafts && outcome !== 'cancelled') drafts.mark(id, 'failed', 'Refine stopped: ' + (lost ? lost + '; Refine again in a moment' : err.message));
   } finally {
     if (drafts) {
       jobs.delete(id); if (drafts.get(id)?.mark === 'refining') drafts.mark(id, null);
@@ -1684,7 +1720,7 @@ let structure = null, sendGate = null;
 //   id=opc-pane@desktopStructure,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop's 🧱 background structure pass on the main box's drafts (structure-pass.js opcStructure.lane and gate, as /m's phoneStructure; Leg 10): a pass follows a region Refine (a selection or After ---) that applied, about 9 s later once nothing runs on that draft (busy: its Refine, a Send in flight, a bound or Reply Send waiting, or a receipt awaited); a whole-box Refine triggers none. Its request is the main Refine's own: provider, model, parts (a saved system prompt included) and the same conversation context (buildContext, never refreshContext, which repaints the context line), then STRUCTURE MODE, with its own deadline and its cost in the Refine total. An applied pass keeps the caret, flashes the box and offers ↶ in #structure; Send (its button and keys) and RA&S's Send wait there for a pass running on their draft, with Send now and ✕ Cancel send. startStructure(clock) builds the lane and the gate (a test passes its clock).,
+//   comment=The desktop's 🧱 background structure pass on the main box's drafts (structure-pass.js opcStructure.lane and gate, as /m's phoneStructure; Leg 10): a pass follows a region Refine (a selection or After ---) that applied, about 9 s later once nothing runs on that draft (busy: its Refine, a Send in flight, a bound or Reply Send waiting, or a receipt awaited); a whole-box Refine triggers none. Its request is the main Refine's own: provider, model, parts (a saved system prompt included) and the same conversation context (buildContext, never refreshContext, which repaints the context line; a dead Manager handle there starts recovery, refineTargetLost, and the pass runs without context), then STRUCTURE MODE, with its own deadline and its cost in the Refine total. An applied pass keeps the caret, flashes the box and offers ↶ in #structure; Send (its button and keys) and RA&S's Send wait there for a pass running on their draft, with Send now and ✕ Cancel send. startStructure(clock) builds the lane and the gate (a test passes its clock).,
 // ]
 function startStructure(clock = {}) {
   structure = globalThis.opcStructure && globalThis.opcRefineCore ? opcStructure.lane({ active: () => drafts ? drafts.activeId() : null,
@@ -1701,7 +1737,8 @@ async function structureRequest(id, text, signal) {
   const p = getProvider(), model = getModel(p), apiKey = ls.get(K.key[p]) || '';
   if (!apiKey) throw new Error('no Refine key in this browser');
   const frozen = freezeRefineTarget(id, true);
-  const ctx = frozen.backend === 'claude' ? (frozen.noContext || !frozen.target ? null : await buildContext(frozen, signal).catch(() => null))
+  // A failed context read still runs the pass without it, as before; a dead Manager handle also starts recovery.
+  const ctx = frozen.backend === 'claude' ? (frozen.noContext || !frozen.target ? null : await buildContext(frozen, signal).catch(e => { refineTargetLost(frozen, e); return null; }))
     : frozen.target ? await buildContext(frozen.target.id).catch(() => null) : null;
   const request = opcStructure.request({ parts: Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)])), draft: text,
     history: ctx && ctx.text.trim() ? ctx.text : '', historyBoundaries: ctx && Array.isArray(ctx.historyBoundaries) ? ctx.historyBoundaries : [] });
@@ -2509,7 +2546,7 @@ function addedSpent(res) {
 //   id=opc-pane@refineAdded,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'manager'), one more ordinary host of the main box's Refine: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), this editor's frozen Send/Refine target (origin-bound: selecting another Manager meanwhile neither stops nor retargets it) and its context read (buildContext, the explicit no-context choice and the main box's refusals), revalidateRefineTarget without the main draft, refineRequest and the page's callWithRetry with a deadline of its own, the cost onto the grand total. The first message never goes to Refine; the main draft, its jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine, and in ↩ Originals), else it waits as ⋯ → Use Refine result. Its status goes to the form's own line; the pressed button reads Cancel (a second press cancels). chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
+//   comment=Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'manager'), one more ordinary host of the main box's Refine: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), this editor's frozen Send/Refine target (origin-bound: selecting another Manager meanwhile neither stops nor retargets it) and its context read (buildContext, the explicit no-context choice and the main box's refusals), revalidateRefineTarget without the main draft, refineRequest and the page's callWithRetry with a deadline of its own, the cost onto the grand total. The first message never goes to Refine; the main draft, its jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine, and in ↩ Originals), else it waits as ⋯ → Use Refine result. Its status goes to the form's own line; the pressed button reads Cancel (a second press cancels). A dead Manager handle starts a Send's recovery (refineTargetLost) and says so, never retrying. chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
 // ]
 async function refineAdded(which, mode = 'refine', chained = false) {
   const host = ADDED[which], box = addedNode(which, 'added'); if (!host || !box) return 'refused';
@@ -2565,8 +2602,10 @@ async function refineAdded(which, mode = 'refine', chained = false) {
     const warn = opcRefineCore.thinkingReminder(think), line = nm('claude-new-status');
     if (warn && typeof line?.ownerDocument?.createElement === 'function') { const note = line.ownerDocument.createElement('span'); note.className = 'think-warn'; note.textContent = warn; line.append(note); }
   } catch (err) {
+    const lost = err.userCanceled || ctrl.signal.aborted ? null : refineTargetLost(frozen, err);
     if (err.userCanceled || ctrl.signal.aborted) { newManagerStatus(lead + 'Refine cancelled · your words are kept' + (chained ? '. Nothing started.' : '.')); outcome = 'cancelled'; }
-    else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
+    else if (lost) newManagerStatus(stopped + 'Refine stopped: ' + lost + ' · reconnecting to it now · Refine again in a moment · your words are kept' + (chained ? '. Nothing started.' : '.'), true);
+    else if (!err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
     else newManagerStatus(stated(stopped + 'Refine failed: ' + err.message + ' · your words are kept' + (chained ? '. Nothing started.' : '.')), true);
   } finally {
     addedRuns.delete(which); renderNewManager();
