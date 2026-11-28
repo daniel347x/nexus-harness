@@ -4504,8 +4504,9 @@ class Host:
         if method in ('state', 'list', 'program_activity', *catalog.QUESTIONS):
             # The Catalog answers from its cards once every record has one (contract rev 1 §6 with the Reader off,
             # §8); until then, and while a batch is open on this core, the old path below is the answer and the oracle.
-            if self.catalog is not None and self.catalog.serving():
-                return self.catalog.answer(method, params)
+            attached = getattr(self, 'catalog', None)  # a stand-in host (line F's cost stub) has none: the old path
+            if attached is not None and attached.serving():
+                return attached.answer(method, params)
             if method in catalog.QUESTIONS:
                 raise RuntimeError('the Catalog is still building its cards: questions are not announced yet')
         if method == 'state':
