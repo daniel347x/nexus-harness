@@ -329,8 +329,12 @@ def test_the_switch_is_stored_read_at_start_and_applied_at_once(tmp_path):
         core.stop()
     core = Core(tmp_path, 'stored')
     try:
-        link = until(lambda: (lambda r: r if r['state'] == 'serving' else None)(health(core.sock)['reader']), 20)
-        assert link['mode'] == 'on'                                       # read at start
+        # Read at start, and up before the public socket bound: the very first health that answers already shows the
+        # Reader serving, so the restart's readiness pair (health, then one list page; restart.py asks it once, with
+        # no retry) gets the Reader's answer, never ReaderUnavailable.
+        assert core.health['reader']['mode'] == 'on' and core.health['reader']['state'] == 'serving'
+        page = call(core.sock, 'list', all=True, summary=True, paged=True, limit=1)
+        assert page['records'] and health(core.sock)['reader']['handed_off'] == 1
         _switch(core.sock, 'off')
         assert _stored_switch(root) == 'off'
     finally:
