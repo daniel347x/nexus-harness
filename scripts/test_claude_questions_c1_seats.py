@@ -744,7 +744,7 @@ def test_reader_unavailable_is_waited_out_by_a_required_read_and_unknown_to_an_o
             observer = backend.HostConnection(path2)
             with pytest.raises(backend.SeatError) as unknown:
                 observer.call("list", wait=False, paged=True)
-            assert unknown.value.exit_code == backend.EXIT_NO_HOST and not unknown.value.lost
+            assert unknown.value.exit_code == backend.EXIT_UNKNOWN and not unknown.value.lost
             assert "Reader is unavailable" in str(unknown.value) and len(served2) == 1
         finally:
             close2()

@@ -326,7 +326,7 @@ def host_socket(environ: dict | None = None) -> Path:
 #   id=oc-backend@HostConnection,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; a ReaderUnavailable answer (a read never run) is waited out by a required call and is UNKNOWN to an observer; transport flags never enter host params and no possibly written request is retried.,
+#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; a ReaderUnavailable answer (a read never run) is waited out by a required call and is UNKNOWN (never no host, never lost) to an observer; transport flags never enter host params and no possibly written request is retried.,
 # ]
 class HostConnection:
     """One endpoint with an explicit required/observer policy, never a post-write retry.
@@ -393,7 +393,7 @@ class HostConnection:
             except _ReaderGap as gap:
                 if not policy:
                     raise SeatError(f"❌ Claude host {method}: its Reader is unavailable ({gap}); nothing was read",
-                                    EXIT_NO_HOST) from None
+                                    EXIT_UNKNOWN, lost=False) from None   # item 92: unknown, never no host
                 waited = time.monotonic() - started
                 if waited >= notice:
                     host_wait_notice(self.socket_path, waited)

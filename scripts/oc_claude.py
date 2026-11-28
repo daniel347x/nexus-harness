@@ -318,7 +318,7 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
         try:
             record = host.call("state", execution_id=eid, wait=False)
         except SeatError as error:
-            if error.exit_code != EXIT_NO_HOST and not error.lost:
+            if error.exit_code not in (EXIT_NO_HOST, EXIT_UNKNOWN) and not error.lost:   # a host or Reader gap waits
                 raise
             waited = clock() - t0
             if waited >= budget:
@@ -1376,7 +1376,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
         try:
             record = host.call("state", execution_id=eid, wait=False)
         except SeatError as error:
-            if error.exit_code != EXIT_NO_HOST and not error.lost:
+            if error.exit_code not in (EXIT_NO_HOST, EXIT_UNKNOWN) and not error.lost:   # a host or Reader gap waits
                 raise
             if clock() - t0 >= budget:
                 raise SeatError(f"❓ {eid}: Claude host UNKNOWN while observing process close; "
