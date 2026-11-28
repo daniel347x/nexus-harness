@@ -422,7 +422,12 @@ def test_old_writer_growth_is_requeued_on_open_with_epoch_and_positions_preserve
         append(host, sid, assistant('before'))
         epoch = SqliteRows(host.store, sid).data['epoch']
         host.store.rows_writer = None  # the older host does not know about rows
+        # ...nor about the stream-end watermark (it came with the rows): its events leave it behind, which is how an open
+        # tells an older writer (line E, [ap:BQKQDF] 87(6): the requeue runs after one, never at an ordinary open).
+        watermark = host.store.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone()[0]
         append(host, sid, assistant('old-writer'))
+        host.store.db.execute("UPDATE meta SET value=? WHERE key='stream_ends_through'", (watermark,))
+        host.store.db.commit()
         root = host.store.root
         close(host)
         capfd.readouterr()

@@ -559,6 +559,9 @@ def test_requeue_isolates_unusable_row_sets_as_durable_unreadable(tmp_path, body
         store.put('sessions', sid, {'native_uuid': sid})
         store.event(sid, 1, 'fixture')
     store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('bad', body))
+    # Written as an older writer writes (line E, [ap:BQKQDF] 87(6): the startup requeue runs after one): its events leave
+    # the stream-end watermark behind.
+    store.db.execute("UPDATE meta SET value='0' WHERE key='stream_ends_through'")
     store.db.commit()
     store.db.close()
     store = Store(root)  # startup migration, not a caller that first repairs the malformed body
@@ -627,6 +630,9 @@ def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfil
             store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
             store.event(sid, 1, 'fixture')
         store.db.execute('INSERT INTO row_sets VALUES (?,?)', (bad, '{broken'))
+        # Written as an older writer writes (line E, [ap:BQKQDF] 87(6): the startup requeue, which seeds good's set, runs
+        # after one): its events leave the stream-end watermark behind.
+        store.db.execute("UPDATE meta SET value='0' WHERE key='stream_ends_through'")
         store.db.commit()
         store.db.close()
         visited = []

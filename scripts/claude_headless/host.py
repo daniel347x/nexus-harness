@@ -2354,7 +2354,9 @@ class Host:
         # they are. A settled card the Catalog vouches for is not even read (walk_at_start), so startup does not
         # grow with history; during a first build or a restage, or after an older writer, every record is judged.
         # Each walked record is read by its key when its turn comes and kept nowhere (line E, slice 6).
-        stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
+        # The rows this walk adds to stream_ends (it only adds: each new row takes the highest rowid plus one), counted by
+        # two primary-key reads, never a count of every stream (line E, slice 7).
+        stream_ends_before = self.store.db.execute('SELECT COALESCE(MAX(rowid), 0) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
         unsettled = self.unsettled_at_start()
         wanted = self.walk_at_start(unsettled)  # by index: the sids the start owes (line E); None: every record
@@ -2382,7 +2384,7 @@ class Host:
                     'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
         self.startup['reconstruct_ms'] = round((time.monotonic() - reconstruct_at) * 1000, 3)
         self.startup['stream_ends_seeded'] = self.store.db.execute(
-            'SELECT COUNT(*) FROM stream_ends').fetchone()[0] - stream_ends_before
+            'SELECT COALESCE(MAX(rowid), 0) FROM stream_ends').fetchone()[0] - stream_ends_before
         self.observations.recover_frozen_retirements()
 
     # @beacon[

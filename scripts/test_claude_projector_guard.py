@@ -16,8 +16,8 @@ ALLOWED = {
     'Store.forget_batch': 'forget',                  # forget's legacy deletions: for good
     'NativeSession.__init__': 'session_start',      # one row_sets read per session start: for good
     'takeover': 'adoption',                          # adoption's requeue: for good
-    'RowSetCounters.update': 'counters',             # each commit's counter update: until line E merges
-    'RowSetCounters.__init__': 'counters',           # the health rebuild: until line E merges
+    # RowSetCounters.update and RowSetCounters.__init__ are gone ([ap:BQKQDF] 72(c)): in file mode the store loads no
+    # row counters and tracks no row touches (line E, R1.10's first request), so neither runs here.
 }
 
 

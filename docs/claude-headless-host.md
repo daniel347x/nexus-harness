@@ -1607,8 +1607,16 @@ quota wake's Manager and the switch inventory read by key (the cards' role and u
 `finished_at_start`), what the agenda names, and what another writer touched (the Catalog's pending repair range,
 `Cards.unverified`; a card whose record was rewritten unchanged follows its rowid, so that range is empty after this
 host's own run); during a first build or a restage, or after an older writer, every record, as before
-(`load.startup.walk` says which). A folder removed under a settled record is marked at its next walk or write, not at
-start. `rows_backfill` no longer carries the per-conversation `built_through` map.
+(`load.startup.walk` says which), each record read by its key and kept nowhere. A folder removed under a settled record
+is marked at its next walk or write, not at start. `rows_backfill` no longer carries the per-conversation
+`built_through` map. **Memory holds what is live:** no record is held at open. The old list path's whole-store
+inventory (`Store.cached_sessions`, the oracle's) is filled only by its first reader while the Catalog is not serving (a
+first build, a repair after another writer) and let go once it serves; under group sync the store keeps each live
+session's last write (`session_cache`, line R2's record filter) and no other. **The open reads no history:** the
+result-copy scan runs once per store (`meta.migration_unit2_scanned`), the legacy row sets are requeued only inline at
+their first registration, after an older writer or after a file-mode run, and file mode keeps no row counters. The
+agenda's hook is `Store.journal_hook`, inside `Store.put`; its own commits, and the watch coverage's unchanged
+refresh, are deferred under group sync.
 
 ### Line R1 · the row projection
 

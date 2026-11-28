@@ -26,10 +26,11 @@ Every pass still reads each row it is handed and applies today's exact checks to
 rows a pass reads, never what it decides. A row the agenda names but no longer exists (deleted by a forget, or by an
 older host) is cancelled when a pass meets it.
 
-**Kept current.** :class:`Agenda` installs itself at ``Store.put``, the one write point of these five tables (until
-line E's store slice makes it a guarded hook inside ``Store.put``, beside ``record_hook``): the row and its entry
-commit together, in one ``store.batch()``. A failing agenda write rolls back its savepoint alone and never fails the
-row's own write. Writes that bypass this process's ``put`` (another process's ``Store``, yesterday's host) are found
+**Kept current.** :class:`Agenda` installs its hook in ``Store.put`` (``Store.journal_hook``, beside ``record_hook``),
+the one write point of these five tables: the row and its entry are written in the row's own transaction. A failing
+agenda write rolls back its savepoint alone and never fails the row's own write. The agenda's own commits (a repair, a
+cancel, a rebuild) are derived and acknowledge nothing, so under group sync they are deferred to the Syncer's cycle
+([ap:GVRRGJ] R2.11). Writes that bypass this process's ``put`` (another process's ``Store``, yesterday's host) are found
 by rowid: ``INSERT OR REPLACE`` always takes a new, higher rowid, so the rows past each table's remembered highest
 rowid (``meta.agenda_through``, [ap:BQKQDF] 87(3)) are exactly the rows another writer touched. ``due`` repairs from
 them first (one ``MAX(rowid)`` a table when nothing moved), and so does every start. A new or dropped table, or a
@@ -136,7 +137,7 @@ def derive(table, body):
 #   id=opc@agenda.attach,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Host.__init__'s seam, before the start walk: create the agenda table, rebuild it when it is new and repair it by rowid from the rows other writers touched since the last start, install it at the journal tables' write point (Store.put) and announce agenda: 1; a stand-in host with no store attaches nothing.,
+#   comment=Host.__init__'s seam, before the start walk: create the agenda table, rebuild it when it is new and repair it by rowid from the rows other writers touched since the last start (deferred commits: derived, acknowledging nothing), install its hook at the journal tables' write point (Store.journal_hook, inside Store.put) and announce agenda: 1; a stand-in host with no store attaches nothing.,
 # ]
 def attach(host):
     """Attach the agenda to one core (``host.agenda``); a stand-in with no store answers None."""
@@ -155,15 +156,7 @@ class Agenda:
         self.failures = 0
         self.through = None
         created = self.ensure()
-        put = self.store.put
-
-        def keeping_put(table, sid, body, key=None):
-            if table not in TABLES:
-                return put(table, sid, body, key)
-            with self.store.batch():
-                put(table, sid, body, key)
-                self.keep(table, sid, key, body, self.db.execute('SELECT last_insert_rowid()').fetchone()[0])
-        self.store.put = keeping_put
+        self.store.journal_hook = self.journal_hook  # Store.put's seam: each journal row's entry in its own transaction
         if created or self.through is None:
             self.rebuild()
         else:
@@ -180,7 +173,7 @@ class Agenda:
         """Create the table (as the Catalog makes its own) and load the remembered rowids. Answers whether it is new."""
         exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agenda'").fetchone()
         if not exists:
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):  # derived, acknowledging nothing (R2.11)
                 self.create()
         row = self.db.execute('SELECT value FROM meta WHERE key=?', (THROUGH,)).fetchone()
         try:
@@ -205,14 +198,16 @@ class Agenda:
     # ------------------------------------------------------------------------------------------- §9's three calls
 
     def schedule(self, kind, sid, rid, due_at):
-        """Name one row's entry (inside the open transaction, or its own commit)."""
+        """Name one row's entry (inside the open transaction, or its own commit, deferred: R2.11)."""
         if kind not in KINDS:
             raise ValueError('unknown agenda kind: ' + str(kind))
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             self.db.execute('INSERT OR REPLACE INTO agenda VALUES (?,?,?,?)', (kind, sid or '', rid or '', due_at))
 
     def cancel(self, kind, sid, rid):
-        with self.store.batch():
+        """Drop one entry (a pass met a row that is gone): derived, acknowledging nothing, so its commit is deferred
+        under group sync ([ap:GVRRGJ] R2.11, line E 3); a lost cancel is cancelled again by the next pass that meets it."""
+        with self.store.batch(defer_sync=True):
             self.db.execute('DELETE FROM agenda WHERE kind=? AND sid=? AND rid=?', (kind, sid or '', rid or ''))
 
     # @beacon[
@@ -237,6 +232,11 @@ class Agenda:
         return [tuple(row) for row in self.db.execute('SELECT sid, rid, due_at FROM agenda WHERE kind=?', (kind,))]
 
     # ------------------------------------------------------------------------------------------------ upkeep
+
+    def journal_hook(self, table, sid, rid, body, rowid):
+        """``Store.put``'s journal seam: a row of one of the agenda's tables was just written, in its own transaction."""
+        if table in TABLES:
+            self.keep(table, sid, rid, body, rowid)
 
     def keep(self, table, sid, rid, body, rowid=None):
         """One journal row written: its entries, inside the row's own transaction. Never raises into the write."""
@@ -313,7 +313,9 @@ class Agenda:
         heads = self.heads()
         if all(heads[table] <= self.through[table] for table in TABLES):
             return
-        with self.store.batch():
+        # Derived, acknowledging nothing: deferred under group sync (R2.11). A machine crash loses the entries and
+        # meta.agenda_through together, so the next catch-up derives the same rows again.
+        with self.store.batch(defer_sync=True):
             for table in TABLES:
                 if heads[table] <= self.through[table]:
                     continue
@@ -332,7 +334,7 @@ class Agenda:
     def rebuild(self):
         """Every entry from the journal tables, in one transaction (a new or dropped table, or a failed write)."""
         exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agenda'").fetchone()
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):  # derived, acknowledging nothing (R2.11)
             if not exists:
                 self.create()
             heads = self.heads()

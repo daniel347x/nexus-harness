@@ -405,7 +405,13 @@ class WatchCoordination:
                  'next_wake_at': (r or {}).get('next_wake_at'), 'observed_at': now, 'obligation': obligation,
                  'had_watch': bool(counted or previous.get('had_watch')), 'notice_floor': floor}
         self.error = None
-        self.save('watch_coverage', 'state', value)
+        if changed:
+            self.save('watch_coverage', 'state', value)
+        else:
+            # The minute's refresh with nothing changed (no new revision, no new obligation) acknowledges nothing outside
+            # the store: deferred under group sync, so the clock passes' steady state makes no inline sync (R2.11).
+            with self.store.deferred():
+                self.save('watch_coverage', 'state', value)
         return self.status()
 
     async def advance(self):

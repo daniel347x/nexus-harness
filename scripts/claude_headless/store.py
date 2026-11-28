@@ -83,11 +83,29 @@ class RowSetCounters:
         self.store = store
         self.states, self.built_through, self.unreadable = {}, {}, {}
         self.remaining_sessions = self.behind_sets = self.behind_events = 0
-        for sid, body in store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''"):
-            state = json.loads(body)
-            built = state['built_through']
+        for sid, body in store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''").fetchall():
+            try:
+                state = json.loads(body)
+                status, built = state['status'], state['built_through']
+                if type(built) is not int:
+                    raise TypeError('row-set watermark is not an integer')
+            except (ValueError, TypeError, KeyError, RecursionError):
+                state = self.isolate(sid)
+                if state is None:
+                    continue
+                status, built = state['status'], state['built_through']
             head = self.head(sid)
-            self.replace(sid, (state['status'], built, self.count(sid, built), head))
+            self.replace(sid, (status, built, self.count(sid, built), head))
+
+    def isolate(self, sid):
+        """A set whose metadata this load cannot read, damaged since the requeue last ran (the open-time requeue runs
+        only when sets can be behind, [ap:BQKQDF] 87(6)): ``SqliteRows.requeue`` for that set alone makes it the
+        persisted unreadable fact the requeue makes of unusable metadata, never a failed open (line E, slice 8)."""
+        from .rows import SqliteRows
+        with self.store.batch():
+            SqliteRows.requeue(self.store, sid)
+        row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def head(self, sid):
         return self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
@@ -156,9 +174,12 @@ class Store:
     raw_hook = None
     defer = 0
     record_filter = None
-    # Line E's two record holders (slice 6), the same defaults __init__ sets: no inventory, no kept last writes.
+    # Line E's two record holders (slice 6), the same defaults __init__ sets: no inventory, no kept last writes; and the
+    # rows mode an open could know (slice 8): a Store built without __init__ keeps today's inline row work.
     inventory = None
     keep_record = None
+    rows_open_mode = 'inline'
+    journal_hook = None
 
     def __init__(self, root):
         opened_at = time.monotonic()
@@ -248,6 +269,10 @@ class Store:
         # or with False when the write failed or rolled back. Neither may raise.
         self.record_hook = None
         self.commit_hook = None
+        # Line E's seam (slice 9, contract rev 1 §9; None until the agenda attaches): journal_hook(table, sid, key, body,
+        # rowid) runs inside a non-session row's own transaction, right after its write in put, the one write point of
+        # the journal tables the agenda derives from. It never raises.
+        self.journal_hook = None
         # Line R2's seams (contract [ap:GVRRGJ] R2.3; None until syncer.attach installs group sync): commit_seq counts
         # the commits of the two funnels (batch, commit); sync_hook(deferred) runs after each, and raw_hook(path, stream)
         # returning True replaces append_bytes' fsync. defer > 0 is an open deferred() scope. record_filter(sid, record)
@@ -274,15 +299,20 @@ class Store:
         self.inventory = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
         self.older_writer = False  # set by migrate_rows when it distrusts the stream-end cache: startup walks every record
+        self.rows_open_mode = self.open_rows_mode()  # this start's rows mode, as far as an open can know it (line E)
         migrate_at = time.monotonic()
         self.migrate(indexing)
         migrate_ms = (time.monotonic() - migrate_at) * 1000
-        self.row_counters()  # one committed metadata/pending-range recount after startup requeue
+        if self.rows_open_mode != 'file':
+            self.row_counters()  # inline: one committed metadata/pending-range recount after startup requeue
+        # File mode (line R1, R1.10's first request): the legacy row tables are frozen and the Projector reports the
+        # rows, so the store keeps no row counters and tracks no row touches.
         self.startup_timings = {'store_open_ms': round((time.monotonic() - opened_at) * 1000 - migrate_ms, 3),
                                 'migrate_ms': round(migrate_ms, 3)}
 
     def row_counters(self):
-        """The committed row-health projection, filled at open or after a failed cache update."""
+        """The committed row-health projection, filled at an inline open or after a failed cache update (file mode
+        fills none: ``Host.rows_health`` reads the Projector's report)."""
         if self._rows_counters is None:
             self._rows_counters = RowSetCounters(self)
         return self._rows_counters
@@ -291,14 +321,20 @@ class Store:
     #   id=opc@Store.migrate,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-time store upgrade on open, journaled in existing meta and the service log: index and old result copies move to their rows; invalid UTF-8, JSON or non-object records are read as bytes and left untouched, never a failed start.,
+    #   comment=One-time store upgrade on open, journaled in existing meta and the service log: index and old result copies move to their rows; invalid UTF-8, JSON or non-object records are read as bytes and left untouched, never a failed start. The result-copy scan reads every record once per store (meta.migration_unit2_scanned marks it done), again only after an older writer: never at an ordinary open.,
     # ]
     def migrate(self, indexing):
         """One-time store upgrades, journaled in ``meta`` and the service log: the events index (built on first open)
         and the result copies a session record used to carry (``result_identities``, ``synthetic_results``), moved
         into their own rows. On a copy of the live store (787K events, 72 records): about 0.6 s for the index, 16 ms
-        for the result copies; a second open finds nothing to do."""
+        for the result copies. The copies' scan reads every record, so it runs once per store: its completion is
+        marked in ``meta`` (``migration_unit2_scanned``, a key of its own: the Catalog watches ``migration_unit2``,
+        which names records rewritten in place), and only an older writer (``older_writer``) makes it run again
+        (line E, slice 7: no history scan at an ordinary open; no host since the move writes a copy)."""
         self.migrate_rows()
+        scanned = self.db.execute("SELECT 1 FROM meta WHERE key='migration_unit2_scanned'").fetchone()
+        if scanned is not None and indexing is None and not self.older_writer:
+            return
         started, moved = time.monotonic(), 0
         rows = self.db.execute("SELECT sid, CAST(record AS BLOB) FROM sessions WHERE record LIKE '%\"result_identities\"%' "
                                "OR record LIKE '%\"synthetic_results\"%'").fetchall()
@@ -320,7 +356,10 @@ class Store:
                 continue  # a record this cannot read stays as it is (reconstruction marks it); never a failed start
             self.db.execute('UPDATE sessions SET record=? WHERE sid=?', (json.dumps(record, ensure_ascii=False), sid))
             moved += 1
+        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('migration_unit2_scanned', json.dumps(
+            {'at': time.time(), 'moved': moved, 'seconds': round(time.monotonic() - started, 3)})))
         if not moved and indexing is None:
+            self.commit()  # the scan's done mark alone (line E): the next open reads no record for it
             return
         done = {'at': time.time(), 'events_index_seconds': indexing, 'result_copies_moved_from_records': moved,
                 'result_copies_seconds': round(time.monotonic() - started, 3)}
@@ -332,19 +371,27 @@ class Store:
     #   id=opc@Store.migrate_rows,
     #   slice_labels=opc-rows,opc-basic,
     #   kind=ast,
-    #   comment=Startup metadata only: one indexed head per known sid requeues rows and isolates unusable sets; a primary-key event watermark detects older writers and invalidates only the derived stream-end cache before its lazy per-stream seed, and marks older_writer so that start walks every record (no finished skip).,
+    #   comment=Startup metadata only: a primary-key event watermark detects older writers and invalidates only the derived stream-end cache before its lazy per-stream seed, and marks older_writer so that start walks every record (no finished skip). The legacy row sets are requeued (one indexed head per known sid, unusable sets isolated) only when they can be behind: inline, at the rows schema's first registration, after an older writer or after a file-mode run ([ap:BQKQDF] 87(6)); never in file mode (R1.10), never at an ordinary open.,
     # ]
     def migrate_rows(self):
-        """Requeue known logs without a history scan; distrust stream ends after an older writer.
+        """Distrust stream ends after an older writer; requeue the legacy row sets only when they can be behind.
 
         Every event from this version advances stream_ends_through in its own transaction. A larger
         event head therefore proves a writer that did not maintain the cache. Drop only those derived
         ends, never evidence: index_raw_gaps will seed each missing stream once. Deletion can lower the
         event head, so a watermark beyond it is still valid (SQLite never reuses committed event seqs).
+
+        The requeue reads every known sid and one body each, so it runs only when a set can be behind its events
+        (line E, slice 8): inline, at the rows schema's first registration (the seed), after an older writer, or when
+        the previous run was in file mode (``meta.rows_projection_running``: its events never reached the legacy
+        sets), which keeps R1.6's way back to inline ([ap:BQKQDF] 87(6)). An inline run projects every event in its
+        own transaction, so after one nothing is behind. In file mode never (R1.10's first request): the legacy
+        tables are frozen and the Projector's legacy-debt pass reads them.
         """
         from .rows import SqliteRows
         started = time.monotonic()
         registered = self.db.execute("SELECT value FROM meta WHERE key='row_schema'").fetchone()
+        previous = self.db.execute("SELECT value FROM meta WHERE key='rows_projection_running'").fetchone()
         with self.batch():
             newest = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
             through = self.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone()
@@ -352,14 +399,37 @@ class Store:
                 self.older_writer = True
                 self.db.execute('DELETE FROM stream_ends')
                 self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('stream_ends_through', str(newest)))
-            queued = SqliteRows.requeue(self)
-            if registered is None:
+            seeding = registered is None and self.rows_open_mode != 'file'
+            if self.rows_open_mode != 'file' and (seeding or self.older_writer
+                                                  or (previous is not None and previous[0] == 'file')):
+                queued = SqliteRows.requeue(self)
+            else:
+                queued = 0
+            if seeding:
                 done = {'at': time.time(), 'queued_sessions': queued,
                         'seed_seconds': round(time.monotonic() - started, 6)}
                 self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('row_schema', '1'))
                 self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('migration_rows', json.dumps(done)))
-        if registered is None:
+        if seeding:
             print(f'claude host store: rows migration {json.dumps(done)}', file=sys.stderr, flush=True)
+
+    def open_rows_mode(self):
+        """This start's rows mode as an open can know it, before any attach ([ap:BQKQDF] 85(4), 87(9)): line R1's
+        scratch start override where ``projector.current_override()`` reports one, else ``meta.rows_projection``
+        (absent: ``inline``). ``CLAUDE_HOST_ROWS`` is honoured only through that override; R1's rule for the mode stays
+        in R1's file. A process that never imported the projector has set no override."""
+        projector = sys.modules.get(__name__.rpartition('.')[0] + '.projector')
+        override = projector.current_override() if projector is not None else None
+        if override in ('inline', 'file'):
+            return override
+        row = self.db.execute("SELECT value FROM meta WHERE key='rows_projection'").fetchone()
+        return row[0] if row is not None and row[0] in ('inline', 'file') else 'inline'
+
+    def rows_in_file(self):
+        """Whether this run's rows are the Projector's (line R1's file mode): the mode its attach set on this store, or
+        before that the one this open read. Then the store tracks no row touches (R1.10's first request)."""
+        mode = getattr(self, 'rows_projection', None)
+        return (self.rows_open_mode if mode is None else mode) == 'file'
 
     # @beacon[
     #   id=opc@Store.batch,
@@ -487,7 +557,7 @@ class Store:
                         self.rows_deleted[sid] = self.rows_deleted.get(sid, 0) + sum(r[0] > previous[1] for r in removed)
                 changed = self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
                     f'(SELECT rowid FROM {table} WHERE sid=? LIMIT ?)', (sid, step)).rowcount
-                if sid and table in ('events', 'row_sets') and changed:
+                if sid and table in ('events', 'row_sets') and changed and not self.rows_in_file():
                     self.rows_changed.add(sid)
                 deleted += changed
                 if changed < step or time.monotonic() - started >= .002:
@@ -514,7 +584,9 @@ class Store:
             return
         data = json.dumps(body, ensure_ascii=False)
         if table != 'sessions':
-            self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
+            written = self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
+            if self.journal_hook is not None:
+                self.journal_hook(table, sid, key, body, written.lastrowid)  # the agenda's entry, in this transaction
             self.commit()
             return
         try:
@@ -877,7 +949,7 @@ class Store:
     #   id=opc@Store.event,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The one event insert: stream end, writer watermark and rows hook share the caller's batch and rollback; a row-health touch publishes exact per-session event debt only after commit, and a rolled-back cursor is never reused.,
+    #   comment=The one event insert: stream end, writer watermark and rows hook share the caller's batch and rollback; inline, a row-health touch publishes exact per-session event debt only after commit (file mode tracks none: R1.10), and a rolled-back cursor is never reused.,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None, _task_frame=None):
@@ -897,7 +969,7 @@ class Store:
             cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
                                      'VALUES (?,?,?,?,?,?,?,?,?)', (seq, *values))
             self.batch_high = max(self.batch_high, cursor.lastrowid)
-            if sid:
+            if sid and not self.rows_in_file():  # file mode: no row counter reads a touch (R1.10, line E)
                 self.rows_changed.add(sid)
             if stream is not None and offset is not None and length is not None:
                 self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?) '
