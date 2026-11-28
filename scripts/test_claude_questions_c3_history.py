@@ -1,11 +1,12 @@
-"""Line C3 · History and usage (contract rev 1 [ap:HHYXMF] §4; [ap:BQKQDF] items 15, 17 and 42-46).
+"""Line C3 · History and usage (contract rev 1 [ap:HHYXMF] §4; [ap:BQKQDF] items 15, 17, 42-46 and 55).
 
 History's host reads are the host's questions, and its one whole-inventory read is gone: trim_plan's every-record
 listing is History's remembered host rows brought current through ``changes``. oc_usage and the boom's quota check
 take their rows from the one row source, ``oc_backend.quota_rows``. Each proof stages records, asks through the changed
 function and compares with the same fact computed from every record: History's reader before C3 stays here as the
-oracle (``old_host_list``). A versioned fixture store stands in for the helpers' fast path (``VersionedHost.changes``,
-the answer shape of items 42-44); K0's own fallback bodies answer everything else. No live host; no test reads `cards`.
+oracle (``old_host_list``). The fixture store answers the question verbs as a new host does (``questions=True``: the
+helpers' own fast path, item 55, with each answer's ``store`` and complete-through ``version``, items 42-44) or refuses
+them exactly as an older host does (the helpers' old way). No live host; no test reads `cards`.
 """
 import copy
 import json
@@ -20,6 +21,7 @@ import oc_history as h
 import oc_usage
 import oc_view_summary
 from claude_headless import client
+from claude_headless.catalog import rules
 from claude_headless.host import list_view
 from test_oc_history import (MS, FakeSources, archive_and_export, archive_env, isolated_settings,  # noqa: F401
                              loose_claude, trim_env, trim_rows)
@@ -29,13 +31,15 @@ UNSEALED = {'UNS001': {'name': 'Unsealed fixture', 'names': [], 'sockets': {}, '
 
 
 class VersionedHost:
-    """One fixture store behind History's reader: v1 ``list`` and ``state`` over the very records the archive fixture
-    reads (``list_view``, the host's own selection code), and ``changes`` as the helpers' fast path answers it: the rows
-    whose card version moved since V, in version order, ``page`` a page, each answer complete through its ``version``,
-    the store's token on every answer. Every change to a record goes through ``touch``."""
+    """One fixture store behind History's reader, over the very records the archive fixture reads: v1 ``list`` and
+    ``state`` (``list_view``, the host's own selection code) and, with ``questions``, the question verbs as a new host
+    answers them: ``changes`` the rows whose card version moved since V, in version order, ``page`` a page, each answer
+    complete through its ``version``; ``session`` one row; ``inventory`` by ids or program, ``page`` a page by id with a
+    cursor; the store's token on every answer. Without ``questions`` a question verb gets an older host's exact
+    refusal, so the helpers answer the old way. Every change to a record goes through ``touch``."""
 
-    def __init__(self, records, token='store-1', page=2):
-        self.records, self.token, self.page = records, token, page
+    def __init__(self, records, token='store-1', page=2, questions=True):
+        self.records, self.token, self.page, self.questions = records, token, page, questions
         self.version, self.versions, self.calls = 0, {}, []
         for record in records:
             self.touch(record)
@@ -53,6 +57,10 @@ class VersionedHost:
     def call(self, method, *, wait=None, **params):
         assert wait is False and 'wait' not in params   # History's reads never wait on a host restart
         self.calls.append((method, params))
+        if method in client.QUESTIONS:
+            if not self.questions:
+                raise client.HostError('ValueError: unknown method')
+            return getattr(self, 'answer_' + method)(**params)
         if method == 'list':
             return list_view(copy.deepcopy(self.records), params, now=MS / 1000)
         if method == 'state':
@@ -62,14 +70,33 @@ class VersionedHost:
             return copy.deepcopy(found)
         raise AssertionError('History asked the host ' + method)
 
-    def changes(self, call, since, *, fields='card', limit=None, **key):
-        assert fields == 'summary' and limit is None and not key
-        self.calls.append(('changes', {'since': since}))
+    def summary(self, sid):
+        record = next(r for r in self.records if r['execution_id'] == sid)
+        return list_view([copy.deepcopy(record)], {'all': True, 'summary': True})[0]
+
+    def answer(self, **body):
+        return {**body, 'version': self.version, 'store': self.token}
+
+    def answer_changes(self, since, fields='card', **key):
+        assert fields == 'summary' and not key       # never a limit, a key or a wait
         moved = sorted((version, sid) for sid, version in self.versions.items() if version > since)
         page, more = moved[:self.page], len(moved) > self.page
-        rows = [list_view([copy.deepcopy(r)], {'all': True, 'summary': True})[0]
-                for _version, sid in page for r in self.records if r['execution_id'] == sid]
-        return {'rows': rows, 'has_more': more, 'version': page[-1][0] if more else self.version, 'store': self.token}
+        return {'rows': [self.summary(sid) for _version, sid in page], 'has_more': more,
+                'version': page[-1][0] if more else self.version, 'store': self.token}
+
+    def answer_session(self, id, fields='card'):
+        assert fields == 'summary'
+        known = any(r['execution_id'] == id for r in self.records)
+        return self.answer(row=self.summary(id) if known else None)
+
+    def answer_inventory(self, by, value=None, fields='card', cursor=None):
+        assert fields == 'summary' and by in ('ids', 'program')
+        chosen = sorted(r['execution_id'] for r in self.records
+                        if (r['execution_id'] in value if by == 'ids' else rules.program_of(r) == value))
+        start = chosen.index(cursor) + 1 if cursor else 0
+        page = chosen[start:start + self.page]
+        more = start + self.page < len(chosen)
+        return self.answer(rows=[self.summary(sid) for sid in page], cursor=page[-1] if more else None, has_more=more)
 
     def sinces(self):
         return [params['since'] for method, params in self.calls if method == 'changes']
@@ -137,7 +164,6 @@ def test_trim_plan_through_changes_equals_the_whole_inventory_plan_as_records_mo
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
     ids = stage(e)
     host = VersionedHost(e.sources.records)
-    monkeypatch.setattr(client, 'ask_changes', host.changes)
 
     first = plan(e, reader(e, OldSources, host))
     assert plan(e, reader(e, NewSources, host)) == first
@@ -187,7 +213,6 @@ def test_a_store_that_is_not_the_remembered_one_starts_again_from_the_beginning(
     host = VersionedHost(e.sources.records)
     for _ in range(5):                                  # History remembers a version past the store's backup point
         host.touch(e.sources.records[0])
-    monkeypatch.setattr(client, 'ask_changes', host.changes)
     assert plan(e, reader(e, NewSources, host)) == plan(e, reader(e, OldSources, host))
     by_id(e, ids['idle'])['program'] = '[ap:UNS001]'    # a change the other store holds and the remembered rows do not
     if change == 'another-store':
@@ -214,9 +239,10 @@ def test_the_old_way_is_answered_as_it_is_and_nothing_is_remembered(trim_env, mo
     e = trim_env
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
     stage(e)
-    host = VersionedHost(e.sources.records)
+    host = VersionedHost(e.sources.records, questions=False)
     assert plan(e, reader(e, NewSources, host)) == plan(e, reader(e, OldSources, host))
     assert any(method == 'list' and params.get('all') is True for method, params in host.calls)
+    assert ('changes', {'since': 0, 'fields': 'summary'}) in host.calls   # asked first, refused, answered the old way
     assert not (e.tmp / 'remembered' / 'host-rows.sqlite3').exists()
 
 
@@ -227,7 +253,6 @@ def test_remembered_rows_hold_only_the_trim_keys_and_the_trim_reads_no_other_key
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
     ids = stage(e)
     host = VersionedHost(e.sources.records)
-    monkeypatch.setattr(client, 'ask_changes', host.changes)
     e.sources.records[0].setdefault('labels', {})['seat_base'] = ids['base']
     by_id(e, ids['recent']).update(pending_recovery='r1', run_dir='/fixture/run/x', labels={'title': 't', 'pre_pass': 1})
     seen, labels_seen = set(), set()
@@ -288,12 +313,14 @@ def test_a_page_that_makes_no_progress_is_a_failure_never_a_loop(tmp_path, monke
         h.RememberedHostRows(tmp_path / 'host-rows.sqlite3').read(lambda method, **params: None)
 
 
-def test_selected_reads_ask_session_and_inventory_and_equal_the_old_reads(trim_env, monkeypatch):
+@pytest.mark.parametrize('questions', [True, False], ids=['new-host', 'old-host'])
+def test_selected_reads_ask_session_and_inventory_and_equal_the_old_reads(trim_env, monkeypatch, questions):
     """One id asks ``session``, several ``inventory by ids`` (500 a question), each program ``inventory by program``;
-    every answer equals the old v1 read row for row; no read widens to every record, waits or asks health."""
+    every answer equals the old v1 read row for row, on a host answering the questions (pages followed by cursor) and
+    on an older one (the helpers' old way); no read widens to every record, waits or asks health."""
     e = trim_env
     ids = stage(e)
-    host = VersionedHost(e.sources.records)
+    host = VersionedHost(e.sources.records, questions=questions)
     asked = []
     for name in ('ask_session', 'ask_inventory'):
         real = getattr(client, name)
@@ -305,10 +332,14 @@ def test_selected_reads_ask_session_and_inventory_and_equal_the_old_reads(trim_e
                      {'programs': ['[ap:UNS001]']}, {'programs': ['NONE01']}):
         assert new.host_list(**selector) == old.host_list(**selector), selector
     names = [name for name, _args, _kw in asked]
-    assert names.count('ask_session') == 2 and names.count('ask_inventory') == 1 + 1 + 2 + 1 + 1
+    assert names.count('ask_session') == 2
+    assert {(args[0], json.dumps(args[1])) for name, args, _kw in asked if name == 'ask_inventory'} == {
+        ('ids', json.dumps(every)), ('program', '"UNS001"'), ('program', '"ABC123"'), ('program', '"NONE01"')}
     assert ('ask_inventory', ('program', 'UNS001'), {'fields': 'summary', 'cursor': None}) in asked
     assert all(kw.get('fields') == 'summary' for _name, _args, kw in asked)
     assert not any(params.get('all') for method, params in host.calls if method == 'list')
+    assert not any(method in ('health', 'changes') for method, _params in host.calls)
+    assert any(method == 'inventory' and params.get('cursor') for method, params in host.calls) == questions
     monkeypatch.setattr(h, 'INVENTORY_IDS', 3)
     assert new.host_list(execution_ids=every) == old.host_list(execution_ids=every)
     with pytest.raises(ValueError, match='History reads the host'):

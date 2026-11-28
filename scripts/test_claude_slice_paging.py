@@ -8,7 +8,7 @@ import oc_claude
 import oc_history
 import oc_steer
 import oc_usage
-from claude_headless.client import alist_all, list_all
+from claude_headless.client import QUESTIONS, HostError, alist_all, list_all
 from claude_headless.host import list_view
 from test_claude_list_paging import packet_size, record
 from test_oc_backend import NOW, PERSONAL, S, frame
@@ -80,6 +80,8 @@ class SliceHost:
         self.rows, self.calls, self.pages, self.legacy = rows, [], [], legacy
 
     def call(self, method, **params):
+        if method in QUESTIONS:  # an older host refuses the question verbs ([ap:BQKQDF] 55-56): the helpers read today's way
+            raise HostError('ValueError: unknown method')
         assert method == 'list'
         self.calls.append(params)
         assert 'all' not in params  # These consumers retain the host's default window or exact selector.
