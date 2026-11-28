@@ -878,6 +878,21 @@ def test_a_queue_lap_is_one_fast_attempt_and_a_gap_ends_unknown_not_a_turn():
     assert any("UNKNOWN" in line and "held HERE" in line for line in out)
 
 
+def test_a_reader_gap_on_a_queue_lap_is_a_gap_never_a_verdict_or_a_resend():
+    """Items 92-93: an observer's ReaderUnavailable (UNKNOWN, not lost: a read never ran) is a host gap here."""
+    reader_gap = oc_backend.SeatError("❌ Claude host state: its Reader is unavailable (ReaderUnavailable: busy); "
+                                      "nothing was read", oc_backend.EXIT_UNKNOWN, lost=False)
+    assert oc_steer._host_gap(reader_gap)
+    host = QueueHost([reader_gap])
+    out = []
+    got = oc_steer.claude_queue(host, live(1)["execution_id"], deadline=0.0, out=out.append, sleep=lambda s: None)
+    assert got[0] == "unknown" and "Reader is unavailable" in got[1] and got[2] == {}
+    assert [method for method, _ in host.calls] == ["state"]
+    host = QueueHost([reader_gap, turn(False)])
+    got = oc_steer.claude_queue(host, live(1)["execution_id"], deadline=1e12, out=out.append, sleep=lambda s: None)
+    assert got[0] == "open" and [method for method, _ in host.calls] == ["state", "state"]
+
+
 def test_a_queue_watch_crosses_a_host_restart_inside_its_own_max():
     host = QueueHost([host_gap(), turn(True), turn(False)])
     out = []

@@ -767,8 +767,9 @@ def claude_waiting_in_background(record: dict) -> bool:
 
 def _host_gap(e: oc_backend.SeatError) -> bool:
     """A Claude host gap (a restart, not a refusal about the session): there is no host to connect to, or a reply was
-    lost after a possible write. A gap is UNKNOWN — never a verdict about the worker and never a resend."""
-    return e.exit_code == oc_backend.EXIT_NO_HOST or (e.exit_code == oc_backend.EXIT_UNKNOWN and e.lost)
+    lost after a possible write, or a read the Reader could not take (an observer's ReaderUnavailable: UNKNOWN, not
+    lost, [ap:BQKQDF] items 92-93). A gap is UNKNOWN — never a verdict about the worker and never a resend."""
+    return e.exit_code == oc_backend.EXIT_NO_HOST or e.exit_code == oc_backend.EXIT_UNKNOWN
 
 
 # @beacon[
