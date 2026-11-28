@@ -1490,6 +1490,10 @@ The host's read side, built on branch `host-architecture` to contract rev 1 (Wor
 
 ### Line F · rig and guards
 
+- **What the host's thread spends its time on** (`claude_headless/metrics.py`, attached through K0's hooks): `health` carries `verbs` (per verb since start: requests, errors, lost replies, total and largest time from the parsed request to the written reply, latency buckets with p50/p99, largest and total reply size) and `slow_steps` (every event-loop step that held the thread 50 ms or more, named by coroutine, by the verb its connection was answering and where it suspended; the thread's busy fraction). `oc.sh claude health` prints them as a table (`--json` for the raw fields). Observation only; cheap enough to leave on.
+- **The scale rig** (`scripts/claude_rig/`): a scratch host on its own state root and socket under `$TMPDIR`, isolated from everything live as the suite's `conftest.py` is, launching stand-in agents (`agent.py`) through the ordinary launch path on the channels transport; they replay today's measured frame mix and send hook and permission callbacks. `CLAUDE_RIG=w1 CLAUDE_RIG_OUT=/abs/dir bash scripts/run_tests.sh scripts/claude_rig/test_rig.py` runs W1 (150 streaming for 10 minutes) in the background and writes `w1.json` / `w1.md`; the ordinary suite skips it. Results: `scripts/claude_rig/BASELINE.md`.
+- **The clock-free cost test** (`scripts/test_claude_cost_reads.py`, in the ordinary suite): reads on synthetic stores of 5,000, 100,000 and 500,000 records, counted in SQLite VM steps and the host code's own Python events; a case is one line in `CASES`; today's scanning reads are strict known failures. `scripts/test_claude_rules_bite.py` proves the guards bite (one copy of every rule; the cost bound).
+
 ### Line A · store and cards
 
 ### Line B · the Reader
