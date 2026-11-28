@@ -70,8 +70,10 @@ TICK_SECONDS = .25              # the loop's own pass: the stall watch and retir
 FLUSH_SECONDS = .25             # R2.13: a held record is written at most this long after its first held change
 FLUSH_STEP = .05                # the loop's flush pass
 RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
+URGENT_FIRST = False            # helpers take first a file whose unsynced bytes hold a control request (a peek)
+PEEK_BYTES = 256 * 1024         # ... read past the mark only to order the queue, never parsed or acted on
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
-IN_MODIFY, IN_Q_OVERFLOW = 0x2, 0x4000
+IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
 # R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
 # rederive restores them. last_subagent_cursor is volatile only between two non-null values: its one reader
 # (settlement's never_tasked) decides None against not-None, so None to a cursor (or back) always writes.
@@ -419,13 +421,16 @@ class _Hist:
 class _Entry:
     """One watched channel file: the reader the loop owns, the Syncer's own duplicate of its descriptor, and its
     on-demand sync's state (``want``: its reader waits at the mark for growth; ``queued``: a sync asked or running)."""
-    __slots__ = ('reader', 'fd', 'wd', 'key', 'mark', 'base', 'asked', 'born', 'busy', 'dead', 'want', 'queued')
+    __slots__ = ('reader', 'fd', 'wd', 'key', 'mark', 'base', 'asked', 'asked_size', 'born', 'busy', 'dead', 'want',
+                 'queued', 'urgent', 'ticket', 'taken')
 
     def __init__(self, reader, fd, wd, key):
         self.reader, self.fd, self.wd, self.key = reader, fd, wd, key
         self.mark = reader.mark          # the Syncer's copy: the length known to be on disk
         self.base = self.asked = self.born = time.monotonic()
-        self.busy = self.dead = self.queued = False
+        self.asked_size = self.mark
+        self.busy = self.dead = self.queued = self.urgent = False
+        self.ticket = self.taken = 0     # one per request: a promoted request is taken once
         self.want = True                 # its reader starts at the committed checkpoint: whatever lies past it is due
 
 
@@ -443,8 +448,8 @@ class _Inotify:
         if self.fd < 0:
             raise OSError(ctypes.get_errno(), 'inotify_init1 failed')
 
-    def watch(self, path):
-        wd = self._add(self.fd, os.fsencode(path), IN_MODIFY)
+    def watch(self, path, oneshot=False):
+        wd = self._add(self.fd, os.fsencode(path), IN_MODIFY | (IN_ONESHOT if oneshot else 0))
         if wd < 0:
             raise OSError(self.ctypes.get_errno(), 'inotify_add_watch failed')
         return wd
@@ -480,24 +485,29 @@ class _Helpers:
     def __init__(self, syncer, size):
         self.syncer = syncer
         self.cond = threading.Condition()
-        self.queue, self.closed, self.cpu, self.running = deque(), False, 0.0, 0
+        self.queue, self.urgent, self.closed, self.cpu, self.running = deque(), deque(), False, 0.0, 0
         self.threads = [threading.Thread(target=self.worker, name=f'claude-sync-{n}', daemon=True) for n in range(size)]
         for thread in self.threads:
             thread.start()
 
-    def submit(self, entries):
+    def submit(self, requests, urgent=False):
+        """``requests``: (entry, ticket) pairs; urgent ones are taken first (``URGENT_FIRST``)."""
         with self.cond:
-            self.queue.extend(entries)
-            self.cond.notify(min(len(entries), len(self.threads)))
+            (self.urgent if urgent else self.queue).extend(requests)
+            self.cond.notify(min(len(requests), len(self.threads)))
 
     def worker(self):
         while True:
             with self.cond:
-                while not self.queue and not self.closed:
-                    self.cond.wait()
-                if self.closed:
-                    return
-                entry = self.queue.popleft()
+                while True:
+                    while not self.urgent and not self.queue and not self.closed:
+                        self.cond.wait()
+                    if self.closed:
+                        return
+                    entry, ticket = (self.urgent or self.queue).popleft()
+                    if entry.taken != ticket:  # a promoted request sits in both queues: the first pop takes it
+                        entry.taken = ticket
+                        break
                 self.running += 1
             started = time.thread_time()
             try:
@@ -513,6 +523,7 @@ class _Helpers:
         with self.cond:
             self.closed = True
             self.queue.clear()
+            self.urgent.clear()
             self.cond.notify_all()
 
 
@@ -550,7 +561,8 @@ class Syncer:
         self.cover_ok = True                # after a fall back: a FULL commit has covered every earlier one
         self.cycles = self.log_syncs = self.raw_syncs = self.file_syncs = self.inline_count = 0
         self.checkpoints = self.checkpoint_frames = self.log_restarts = self.overflows = self.sweeps = 0
-        self.requests_by_reader = self.requests_by_watch = self.rederived = 0
+        self.requests_by_reader = self.requests_by_watch = self.rederived = self.promoted = 0
+        self.log_frames_written = self.core_frames = 0  # the log's frames across its restarts, as the core saw them
         self.tail_checkpoints = self.tail_skipped = self.core_sync_count = 0
         self.checkpoint_ms, self.tail_ms = _Hist(), _Hist()
         self.inline_sites, self.core_sites = {}, {}
@@ -588,27 +600,51 @@ class Syncer:
         if self.state not in ('starting', 'running') or not reader.path.is_relative_to(self.root):
             return False
         fd = os.dup(reader.fd)
-        try:
-            wd = self.inotify.watch(reader.path) if self.inotify is not None else None
-        except OSError:
-            wd = None                       # this file falls to the 50 ms sweep
         reader.mark = reader.offset         # the committed checkpoint
         reader.at_mark = self.want
-        entry = _Entry(reader, fd, wd, self._key(reader.path))
+        entry = _Entry(reader, fd, None, self._key(reader.path))  # watched only while its reader waits (_arm)
         with self.lock:
             self.entries[id(reader)] = entry
             self.durable_files[entry.key] = max(self.durable_files.get(entry.key, 0), reader.offset)
-            if wd is not None:
-                self.by_wd.setdefault(wd, []).append(entry)
             self.fresh.append(entry)        # its first check at once: bytes may already lie past the checkpoint
         self._kick()
         return True
+
+    def _arm(self, entry):
+        """A one-shot watch on a waiting reader's file: the Syncer hears of its next write, and of nothing else."""
+        if self.inotify is None:
+            return
+        with self.lock:
+            if entry.wd is not None or entry.dead:
+                return
+        try:
+            wd = self.inotify.watch(entry.reader.path, oneshot=True)
+        except OSError:
+            return                          # the 50 ms sweep finds its growth
+        with self.lock:
+            entry.wd = wd
+            self.by_wd.setdefault(wd, []).append(entry)
+
+    def _peek(self, entry, start, end):
+        """``URGENT_FIRST``: do the bytes past the mark hold a control request? Only the queue's order reads them."""
+        if not URGENT_FIRST or end <= start or entry.fd is None:
+            return False
+        try:
+            return b'control_request' in os.pread(entry.fd, min(end - start, PEEK_BYTES), start)
+        except OSError:
+            return False
+
+    def _request(self, entry, size, now, urgent):
+        """One sync asked of a waiting reader's file (lock held): its ticket."""
+        entry.queued, entry.asked, entry.asked_size, entry.urgent = True, now, size, urgent
+        entry.ticket += 1
+        return entry, entry.ticket
 
     # @beacon[
     #   id=opc@syncer.Syncer.want,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=Item 94(b), Reader.read's word on the loop's thread: this reader has read everything below its durable mark. A file already longer gets its sync now (one of at most four helpers samples its length, fsyncs it and moves the mark there); otherwise the Syncer's watch asks for that sync as soon as the file grows. One sync covers whatever the reader finds there; nothing past a mark is read.,
+    #   comment=Item 94(b), Reader.read's word on the loop's thread: this reader has read everything below its durable mark. A file already longer gets its sync now (one of at most HELPERS helpers samples its length, fsyncs it and moves the mark there); otherwise a one-shot watch is armed and the Syncer asks for that sync as soon as the file grows. One sync covers whatever the reader finds there; nothing past a mark is parsed or acted on.,
     # ]
     def want(self, reader, size):
         entry = self.entries.get(id(reader))
@@ -622,16 +658,18 @@ class Syncer:
             if watched:
                 entry.want, entry.base = True, now  # nothing past the mark: its growth is the watch's to find
         if watched:
+            self._arm(entry)
             try:
-                size = os.fstat(entry.fd).st_size  # a write the watch saw before this reader waited is found here
+                size = os.fstat(entry.fd).st_size  # a write before the watch was armed is found here
             except OSError:
                 return
+        urgent = self._peek(entry, reader.mark, size)
         with self.lock:
             if entry.queued or entry.dead or reader.mark is None or size <= reader.mark:
                 return
-            entry.queued, entry.asked = True, now
+            request = self._request(entry, size, now, urgent)
             self.requests_by_reader += 1
-        self.helpers.submit((entry,))
+        self.helpers.submit((request,), urgent)
 
     def _raw_sync(self, entry):
         """One channel file synced on a helper's thread: its length sampled, then its fsync; held while the Syncer is."""
@@ -662,7 +700,7 @@ class Syncer:
         with self.lock:
             done, self.done = self.done, []
             for entry, _, _ in done:
-                entry.queued = entry.want = False
+                entry.queued = entry.want = entry.urgent = False
         if self.state != 'running':
             return
         now = time.monotonic()
@@ -715,7 +753,9 @@ class Syncer:
         if salt is not None and salt != self.core_salt:
             if self.core_salt is not None:  # a commit since the last restarted the log: SQLite synced its header here
                 self._core_sync('log header (restart) < ' + _site(), 1)
+                self.log_frames_written += self.core_frames
             self.core_salt = salt
+        self.core_frames = frames or 0
         if frames is None or frames < RESTART_FRAMES or not 0 < frames - backfill <= TAIL_FRAMES:
             return
         if not self.checkpoint_lock.acquire(blocking=False):
@@ -1011,7 +1051,8 @@ class Syncer:
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
                 'raw_wait_ms': self.raw_wait_ms.view(),
                 'raw': {'helpers': HELPERS, 'asked_by_reader': self.requests_by_reader,
-                        'asked_by_watch': self.requests_by_watch, 'queued': queued},
+                        'asked_by_watch': self.requests_by_watch, 'queued': queued, 'urgent_first': URGENT_FIRST,
+                        'promoted': self.promoted},
                 'inline_syncs': {'count': self.inline_count, 'by_site': {site: {'count': n, 'fsyncs': f}
                                  for site, (n, f) in sorted(self.inline_sites.items(), key=lambda item: -item[1][0])}},
                 'core_syncs': {'count': self.core_sync_count, 'by_site': dict(sorted(
@@ -1021,6 +1062,7 @@ class Syncer:
                                 'tail': {'count': self.tail_checkpoints, 'skipped': self.tail_skipped,
                                          'ms': self.tail_ms.view()}},
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
+                              'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
                               if frames is not None and backfill is not None else None,
                               'restarts': self.log_restarts},
@@ -1109,7 +1151,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread: a waiting reader's file that inotify (or the 50 ms sweep) found grown goes to the helpers (item 94(b)); then, at once when a barrier waits or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files synced, then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
+    #   comment=One cycle on the Syncer's thread: a waiting reader's file that its one-shot watch (or the 50 ms sweep) found grown goes to the helpers (item 94(b); with URGENT_FIRST a file whose unsynced bytes hold a control request goes first); then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files synced, then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
     # ]
     def _cycle(self):
         self.in_cycle = True
@@ -1125,37 +1167,61 @@ class Syncer:
         self.overflows += overflow
         with self.lock:
             fresh, self.fresh = self.fresh, []
-            if sweep:
-                due = [entry for entry in self.entries.values() if not entry.dead]
+            fired = []
+            for wd in written:              # one-shot: each watch is spent by the write it reports
+                for entry in self.by_wd.pop(wd, ()):
+                    entry.wd = None
+                    fired.append(entry)
+            if sweep:                       # every waiting reader's file; with URGENT_FIRST, a queued one's new bytes
+                due = [entry for entry in self.entries.values() if not entry.dead and (
+                    entry.want or (URGENT_FIRST and entry.queued and not entry.urgent))]
             else:
-                due = {id(entry): entry for wd in written for entry in self.by_wd.get(wd, ())
-                       if not entry.dead and entry.want and not entry.queued}
-                due.update((id(entry), entry) for entry in fresh if not entry.dead)
-                due = list(due.values())
+                due = list({id(entry): entry for entry in fired + fresh if not entry.dead}.values())
             for entry in due:
                 entry.busy = True
         if sweep:
             self.last_sweep, self.sweeps = now, self.sweeps + 1
-        shrunk, asked = [], []
+        shrunk, asked, urgent, promoted, rearm = [], [], [], [], []
         try:
             sizes = [(entry, os.fstat(entry.fd).st_size) for entry in due]
+            peeks = {id(entry): self._peek(entry, entry.asked_size if entry.queued else entry.mark, size)
+                     for entry, size in sizes} if URGENT_FIRST else {}
             with self.lock:
                 for entry, size in sizes:
                     if size < entry.mark:
                         shrunk.append(entry)
-                    elif not entry.want or entry.queued:
+                    elif entry.queued:      # URGENT_FIRST: a control request came while its sync waited
+                        if peeks.get(id(entry)) and not entry.urgent:
+                            entry.urgent = True
+                            promoted.append((entry, entry.ticket))
+                        entry.asked_size = max(entry.asked_size, size)
+                    elif not entry.want:
                         continue
                     elif size > entry.mark:
-                        entry.queued, entry.asked = True, now
-                        asked.append(entry)
+                        request = self._request(entry, size, now, bool(peeks.get(id(entry))))
+                        (urgent if entry.urgent else asked).append(request)
                     else:
                         entry.base = now    # nothing past its mark at this check
+                        if entry.wd is None:
+                            rearm.append(entry)
         finally:
             with self.lock:
                 for entry in due:
                     entry.busy = False
+        for entry in rearm:                 # a spent watch whose write added nothing past the mark: armed again
+            self._arm(entry)
+            try:
+                size = os.fstat(entry.fd).st_size if entry.fd is not None else 0
+            except OSError:
+                continue
+            with self.lock:
+                if entry.want and not entry.queued and not entry.dead and size > entry.mark:
+                    asked.append(self._request(entry, size, now, False))
+        self.requests_by_watch += len(asked) + len(urgent)
+        self.promoted += len(promoted)
+        if urgent or promoted:
+            self.helpers.submit(urgent + promoted, True)
         if asked:
-            self.requests_by_watch += len(asked)
             self.helpers.submit(asked)
         frames, _, page, change, salt = self._shm()
         pending = self.store.commit_seq > self.durable_seq or (change is not None and change != self.synced_change)

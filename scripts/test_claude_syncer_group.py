@@ -482,8 +482,9 @@ def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mo
             assert any(site.startswith('log header (restart)') for site in sites)
             assert tail['ms']['max'] < 250, tail  # two syncs: a short step (B6 itself is the rig's, on a quiet disk)
             page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
-            largest = health['log_bytes']['largest']  # bounded by the restart rule, never the whole run's log
-            assert largest <= 32 + 600 * (page + 24), (largest, health['log_bytes'], health['checkpoints'])
+            largest = (health['log_bytes']['largest'] - 32) / (page + 24)  # frames at the file's high-water mark
+            written = health['log_bytes']['frames_written']
+            assert largest * 2 <= written, (largest, health['log_bytes'])  # reused: never one log of the whole run
     asyncio.run(scenario())
 
 
@@ -514,6 +515,48 @@ def test_a_channel_file_is_synced_when_its_reader_reaches_its_mark(tmp_path, mod
             stdout = Path(session.record['run_dir']) / 'stdout.bin'
             assert session.process.stdout.mark == stdout.stat().st_size  # every byte read lies below its mark
     asyncio.run(scenario())
+
+
+def test_helpers_take_urgent_requests_first_and_a_promoted_request_once(tmp_path, monkeypatch):
+    order, gate = [], threading.Event()
+
+    class Stub:
+        def _raw_sync(self, entry):
+            gate.wait(5)
+            order.append(entry.name)
+
+        def _failed(self, reason):
+            raise AssertionError(reason)
+
+    class Entry:
+        def __init__(self, name, fd=None):
+            self.name, self.taken, self.fd = name, 0, fd
+    helpers = syncer._Helpers(Stub(), 1)
+    try:
+        helpers.submit([(Entry('busy'), 1)])  # the one helper is taken
+        time.sleep(.05)
+        a, b, c = Entry('a'), Entry('b'), Entry('c')
+        helpers.submit([(a, 1), (b, 1)])
+        helpers.submit([(c, 1), (b, 1)], True)  # c asked urgent, b promoted while it waited
+        gate.set()
+        deadline = time.monotonic() + 5
+        while len(order) < 4 and time.monotonic() < deadline:
+            time.sleep(.01)
+        time.sleep(.05)
+        assert order == ['busy', 'c', 'b', 'a']  # urgent first; the promoted b synced once
+    finally:
+        helpers.close()
+    path = tmp_path / 'stdout.bin'
+    path.write_bytes(b'{"type":"stream_event"}\n{"type": "control_request", "request_id": "r"}\n')
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        entry, end = Entry('peek', fd), path.stat().st_size
+        assert syncer.Syncer._peek(None, entry, 0, end) is False  # off by default: no byte past a mark is read
+        monkeypatch.setattr(syncer, 'URGENT_FIRST', True)
+        assert syncer.Syncer._peek(None, entry, 24, end) is True
+        assert syncer.Syncer._peek(None, entry, 0, 24) is False
+    finally:
+        os.close(fd)
 
 
 # --------------------------------------------------------------- item 94(c): the collector's commits are deferred
