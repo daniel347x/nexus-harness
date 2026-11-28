@@ -68,9 +68,13 @@ def records(seed, n=36):
     return rows
 
 
+QUESTIONS = ("session", "live", "inventory", "changes", "quota", "seat_facts")
+
+
 class Host:
     """The fixture host behind HostConnection's call shape. EXACT answers each v1 selection as list_view does;
-    EVERYTHING answers every record to every list call. Only reads; every list paged, every read one fast attempt."""
+    EVERYTHING answers every record to every list call. Only reads; every list paged, every read one fast attempt. The
+    question verbs it answers as an older host does (items 55-56), so the client helpers take their old way."""
     socket_path = "/no-live-host/c2-fixture.sock"
 
     def __init__(self, rows, *, everything=False, limit=3):
@@ -90,6 +94,8 @@ class Host:
             return next(dict(r) for r in self.rows if r["execution_id"] == params["execution_id"])
         if method == "incident":
             return None
+        if method in QUESTIONS:
+            raise client.HostError("ValueError: unknown method")
         raise AssertionError(f"not a read: {method}")
 
 
@@ -416,7 +422,7 @@ def test_the_live_checker_asks_for_one_id_never_the_whole_inventory(monkeypatch)
     gone = "cc-" + str(uuid.UUID(int=12345))
     assert checker(rows[-1]["execution_id"]) and not checker(gone)
     assert checker(rows[-1]["execution_id"])          # cached: no second read for the same id
-    assert [p.get("execution_ids") for m, p in host.calls] == [[rows[-1]["execution_id"]], [gone]]
+    assert [p.get("execution_ids") for m, p in host.calls if m == "list"] == [[rows[-1]["execution_id"]], [gone]]
     assert not whole_reads(host)
     monkeypatch.setattr(oc_claude, "connect", absent)
     unknown = oc_common.claude_live_checker()
@@ -654,11 +660,11 @@ def test_peeks_prefix_and_program_inputs_equal_todays(seed, asked):
 
 
 def test_fault_rows_reads_the_fault_question_and_keeps_the_interim_until_the_client_knows_the_key(asked):
-    """Through the question (the double answers it as line A's card does) every durability failure at any age; with
-    K0's client, which does not know the key yet (clarification 66), the refusal comes before any byte: none read."""
+    """Through the question (the double answers it as line A's card does) every durability failure at any age; an
+    older host cannot answer it (the client's old way refuses `fault`, item 66): none read, and no v1 read (item 56)."""
     rows = records(1) + [dict(records(2)[0], infrastructure_error="FileNotFoundError", owner="gone", state="exited")]
     host = Host(rows)
-    assert C.fault_rows(C.observer_call(host)) == [] and host.calls == []       # K0's client refuses `fault`
+    assert C.fault_rows(C.observer_call(host)) == [] and [m for m, _ in host.calls] == ["inventory"]
     asked(rows)
     want = sorted(r["execution_id"] for r in rows if rules.has_fault(r) and oc_claude.seat_phase(r)[0] == "unknown")
     assert want and sorted(r["execution_id"] for r in C.fault_rows(C.observer_call(host))) == want

@@ -74,7 +74,12 @@ class Host:
         self.rows, self.snapshot, self.calls = list(rows), snapshot, []
 
     def call(self, method, *, wait=None, **params):
-        # Any accidental launch, observer_inventory (which writes), register, send, or control fails.
+        # Any accidental launch, observer_inventory (which writes), register, send, or control fails. The question
+        # verbs are answered as an older host does (items 55-56), so the client helpers take their old way.
+        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):
+            assert wait is False
+            from claude_headless.client import HostError
+            raise HostError("ValueError: unknown method")
         assert method in ("list", "state", "tool_snapshot", "health")
         if method in ("list", "tool_snapshot"):
             assert wait is False          # read-only inventory calls: one fast attempt, never a host restart's wait
