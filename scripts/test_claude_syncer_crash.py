@@ -192,7 +192,7 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
                 sync = harness.call('health')['sync']
                 raise AssertionError(json.dumps({'unanswered': unanswered(), 'state': sync['state'],
                                                  'reason': sync['reason'], 'raw': {
-                    key: value for key, value in sync['raw'].items() if not key.endswith('_ms')},
+                    key: sync.get(key) for key in ('cycles', 'raw_syncs', 'log_syncs', 'records', 'channels')},
                     'waiters': sync['waiters'], 'commit_seq': sync['commit_seq'], 'durable_seq': sync['durable_seq'],
                     'states': {eid[:8]: harness.call('state', execution_id=eid).get('pending_native_requests')
                                for eid, _, _ in harness.streaming}}, default=str)[:3000])
