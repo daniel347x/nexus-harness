@@ -417,6 +417,7 @@ class ReaderLink:
         reader = {'mode': self.mode, 'state': self.state, 'pid': self.reader_pid, 'fork_parent_pid': self.fork.pid,
                   'fork_parent': 'alive' if self.parent_alive else 'gone', 'restarts': self.restarts,
                   'queued': status.get('queued', 0), 'held': status.get('held', 0),
+                  'running': status.get('running', 0), 'sending': status.get('sending', 0),
                   'in_flight': self.handed - self.taken if self.state == 'serving' else 0,
                   'handed_off': self.counts['handed_off'],
                   'refused': {'not_running': self.counts['refused_not_running'],
@@ -660,18 +661,20 @@ class _Reads:
 
     def __init__(self, root, config):
         self.db = _connect(root)
-        self.started, self.cut = time.monotonic(), False
+        self.started, self.cut = time.thread_time(), False
         self.db.set_trace_callback(self._statement)
         self.db.set_progress_handler(self._progress, PROGRESS_STEPS)
         self.store = read_store(root, self.db)
         self.host = read_host(self.store, config)
         self.config = config
 
+    # The cut is 200 ms of this worker's own CPU per statement: wall time would cut a statement for its neighbours'
+    # work while it waits on the interpreter lock, which a storm of callers always makes it do.
     def _statement(self, _sql):
-        self.started = time.monotonic()  # each statement's own clock: the cut is never per conversation
+        self.started = time.thread_time()  # each statement's own clock: the cut is never per conversation
 
     def _progress(self):
-        if time.monotonic() - self.started > STATEMENT_CUT:
+        if time.thread_time() - self.started > STATEMENT_CUT:
             self.cut = True
             return 1
         return 0
@@ -702,18 +705,24 @@ class _Reads:
 
 class _Conn:
     """One handed-off connection in the Reader: its request, its reply in flight, its hold."""
-    __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key')
+    __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
+                 'expired', 'timer')
 
     def __init__(self, sock, text, method):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
         self.out, self.progress, self.phase = None, time.monotonic(), 'queued'
-        self.hold = self.deadline = None
+        self.hold = self.deadline = self.timer = None
+        self.expired = False
         self.arrived = time.monotonic()
         self.key = id(self)
 
 
+HOLD_METHODS = frozenset(('session', 'changes', 'rows_changed'))
+
+
 class _Job:
-    """A connection's request for a worker: answer it, or (subscribe) hold it while nothing is there yet."""
+    """A connection's request for a worker: answer it, or hold it while nothing is there yet (subscribe; §7's since
+    and wait)."""
     __slots__ = ('conn',)
 
     def __init__(self, conn):
@@ -721,9 +730,46 @@ class _Job:
 
     def run(self, reads):
         packet = json.loads(self.conn.text)  # a fresh copy each run: dispatch consumes its params
-        if packet.get('method') == 'subscribe':
+        method = packet.get('method')
+        if method == 'subscribe':
             return _subscribe(reads, packet)
+        if method in HOLD_METHODS and catalog_waits() is not None:
+            return _since(reads, packet, self.conn)
         return 'reply', reply_bytes(reads.answer(packet))
+
+
+def _since(reads, packet, conn):
+    """§7: ``since`` and ``wait`` split out by ``catalog.hold_terms``; the ordinary answer once ``catalog.hold_ready``
+    finds something past V, else a hold until the wait ends, then ``{changed: false, version}``."""
+    terms, ready = catalog_waits()
+    method, params = packet['method'], packet.get('params', {})
+    try:
+        params, since, wait = terms(method, params)
+    except Exception as error:
+        return 'reply', reply_bytes(envelope(error))
+    ordinary = {**packet, 'params': params}
+    if since is None:
+        return 'reply', reply_bytes(reads.answer(ordinary))
+    try:
+        found = reads.snapshot(lambda: ready(reads.db, method, json.loads(json.dumps(params)), since))
+    except Exception as error:
+        return 'reply', reply_bytes(envelope(error))
+    if found:
+        return 'reply', reply_bytes(reads.answer(ordinary))
+    if not wait or conn.expired:
+        return 'reply', reply_bytes(_unchanged(reads, method, ordinary, since))
+    return 'hold', ('since', method, params, since, wait)
+
+
+def _unchanged(reads, method, ordinary, since):
+    """The deadline answer ``{changed: false, version}``: for a question, the version its ordinary answer is complete
+    through (the caller's next ``since``); for ``rows_changed``, the rows' stamp it waited past."""
+    if method == 'rows_changed':
+        return {'ok': True, 'result': {'changed': False, 'version': since}}
+    answer = reads.answer(ordinary)
+    if not answer['ok']:
+        return answer
+    return {'ok': True, 'result': {'changed': False, 'version': answer['result'].get('version')}}
 
 
 def _subscribe(reads, packet):
@@ -745,8 +791,10 @@ class _Wake:
         self.entries = entries
 
     def run(self, reads):
+        waits = catalog_waits()
+
         def ready():
-            heads, found = {}, []
+            heads, asked, found = {}, {}, []
             for key, hold in self.entries:
                 if hold[0] == 'subscribe':
                     _, sid, after = hold
@@ -756,6 +804,16 @@ class _Wake:
                             sql, args = sql + ' WHERE sid=?', (sid,)
                         heads[sid] = reads.db.execute(sql, args).fetchone()[0]
                     if heads[sid] > after:
+                        found.append(key)
+                elif waits is not None:
+                    _, method, params, since, _ = hold
+                    same = (method, json.dumps(params, sort_keys=True), since)  # one look per distinct question
+                    if same not in asked:
+                        try:
+                            asked[same] = waits[1](reads.db, method, json.loads(same[1]), since)
+                        except Exception:
+                            asked[same] = True  # its own run answers its own error
+                    if asked[same]:
                         found.append(key)
             return found
         try:
@@ -930,10 +988,18 @@ class _Reader:
             self._close(conn)
             return
         if len(self.held) >= HELD_MAX:
-            self.counts['busy'] += 1
-            self._send(conn, reply_bytes(unavailable('busy')))
+            if hold[0] == 'subscribe':
+                self.counts['busy'] += 1
+                self._send(conn, reply_bytes(unavailable('busy')))  # ruling 32: never an empty page
+            else:
+                conn.expired = True  # §6: beyond 1,024 held, wait answers at once
+                self._put(self.query_jobs, _Job(conn))
             return
         conn.hold, conn.phase = hold, 'held'
+        if hold[0] == 'since':
+            if conn.deadline is None:
+                conn.deadline = conn.arrived + hold[4]
+            conn.timer = self.loop.call_later(max(0.0, conn.deadline - time.monotonic()), self._expire, conn)
         self.held[conn.key] = conn
         self.counts['held_peak'] = max(self.counts['held_peak'], len(self.held))
         self.loop.add_reader(conn.fd, self._held_input, conn)
@@ -942,6 +1008,14 @@ class _Reader:
             self.watching = True
             self.data_version = None
             self.loop.call_later(WATCH_EVERY, self._watch)
+
+    def _expire(self, conn):
+        """A wait ran out: one last look, then the deadline answer (``{changed: false, version}``)."""
+        conn.timer = None
+        if self.held.get(conn.key) is conn:
+            self._unhold(conn)
+            conn.expired, conn.phase = True, 'queued'
+            self._put(self.query_jobs, _Job(conn))
 
     def _held_input(self, conn):
         try:
@@ -959,6 +1033,9 @@ class _Reader:
             self._send(conn, reply_bytes(ONE_REQUEST), last=True)
 
     def _unhold(self, conn):
+        if conn.timer is not None:
+            conn.timer.cancel()
+            conn.timer = None
         if self.held.pop(conn.key, None) is not None:
             try:
                 self.loop.remove_reader(conn.fd)
