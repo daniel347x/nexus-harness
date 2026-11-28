@@ -1,21 +1,60 @@
-"""The rig's 200 callers: today's mix of reads, replayed against the scratch host (contract rev 1 §11).
+"""The rig's 200 callers: the mix of reads after line C, replayed against the scratch host (contract rev 1 §11).
 
-Each row of ``MIX`` is one kind of caller today: how many run at once on the rig, how often each asks, and what it
-asks: the exact v1 calls its code makes today, from the problem statement's caller table ([ap:ZEQ6GN] §2) and the
-code (``transcription-pane/claude_live.py`` ``_host_list``, ``oc_seat``/``oc_claude``/``oc_backend``, the views).
-The counts are today's mix scaled to the 200 concurrent callers §7 targets. Every caller is closed-loop (one request
-at a time, then its cadence with ±20% jitter, starts spread over its first cadence), so what it offers is bounded by
-what the host answers. A **walk** (every page of one selection, as ``list_all`` reads it) gives each page the App's
-12 s and the whole walk ``WALK_DEADLINE``; past it the walk is abandoned and recorded so, never retried at once.
-``agent_context`` asks ``get_context_usage`` (the path an agent's ``context_status`` takes to its live process,
-without the launch binding a stand-in does not hold). When a line converts a caller to a question (line C), that
-caller's row here changes to the question.
+Each row of ``MIX`` is one kind of caller: how many run at once on the rig, how often each asks, and what it asks:
+the calls its code makes on ``host-architecture`` once lines C1-C4 moved the scripts onto the six questions (§4). The
+kinds and the counts are the problem statement's caller table ([ap:ZEQ6GN] §2) scaled to the 200 concurrent callers
+§7 targets, as before line C; only what each asks changed. Each row's source:
+
+- ``app_*``: the Manager App (``transcription-pane/claude_live.py``: ``_host_list``, ``health``, ``rows_changed``,
+  ``state``). Line D's, not converted yet, so today's v1 calls.
+- ``wait_loop``: ``oc_claude.wait`` (``oc_seat wait``). A wait opens one connection (``oc_backend.connect``: one
+  ``health``); each lap asks ``state``, then ``recoveries`` only for a pending recovery and ``receipt`` only once the
+  session is not busy (``_recovery``, ``_receipt``: unchanged, line C1 left the one ``ask_session(include)`` read
+  undone, [ap:P8HB3H]); the wait ends (``QUOTA_EVERY`` laps here) with ``_quota``: ``oc_backend.quota_rows``, the
+  ``quota`` question (C1 [ap:P8HB3H]).
+- ``seat_start``: ``oc_seat.start_quick_claude`` (C1 [ap:P8HB3H] [ap:USP9M4]). ``SocketRunNumber`` →
+  ``oc_claude.sessions_on_socket``: ``inventory by socket`` as cards, every page; ``guard_socket`` →
+  ``oc_claude.busy_on_socket``: ``seat_facts`` on the socket. Neither refuses a start (the number is decoration, an
+  unreadable guard is UNKNOWN). Then ``oc_claude.start`` → ``oc_backend.quota_guard``: the ``quota`` question
+  (``quota_rows``) and the cap's population (``busy_sessions``: v1 ``list live`` as summaries, every page; the
+  ``live`` question drops kept tombstones, [ap:BQKQDF] item 40, so no converted caller asks it). Each of the three
+  opens its own connection: three ``health``.
+- ``view_tool``, one script run a turn, each with its own connection (one ``health``):
+  - ``oc.sh view``: the NOW view (``oc_view_now.window_inventory`` → ``oc_claude_view.inventory``: v1 ``list
+    window_days`` over its 48 hours and a minute as summaries, every page, and ``inventory by fault`` as summaries,
+    C2 [ap:N2LA8W] [ap:CES698]), and on every other view turn ``oc.sh view --running``
+    (``oc_running.collect_running``, a whole read kept on purpose by C4 [ap:UBT590]: v1 ``list all`` as summaries,
+    every page; the allocator loop and workers' ``view --running --records`` read it too). Before line C both read
+    every record, so the old row did not tell them apart; the even split is the rig's choice.
+  - ``oc.sh managers``: ``oc_managers.read_conversations``, ``inventory by role`` Manager as summaries (C2).
+  - ``oc.sh usage``: ``oc_usage._claude_host_rows`` → ``quota_rows(host)`` for every login: the ``quota`` question
+    once per enrolled annual login, three as on the live machine (C1 [ap:P8HB3H]; C3 [ap:RTGGW2]).
+  - the App's ``program_activity`` over 7 days (``claude_live.py``): unchanged, and no connection of its own.
+- ``timer_bell``: one session's ``state`` by exact id (timers, the inbox bell, doorbells' waits). Line C converted no
+  exact ``state`` read; the Catalog answers it (``state_v1``).
+- ``agent_context``: ``get_context_usage`` (the path an agent's ``context_status`` takes to its live process,
+  without the launch binding a stand-in does not hold): a core verb.
+
+Not in the mix, as before line C: History's capture and sweep (``changes`` from its remembered version, C3), seal,
+freeze, the doorbells' listing, the restart inspection (``restart.every_record``: ``inventory by all`` for
+maintenance, once per restart, C4) and ``oc.sh search`` by substring (a whole read on purpose, C4): per run, by hand
+or on slow timers. The rig keeps no annual enrolment: each ``quota_rows`` ask is a plain ``quota`` question (an
+annual lane adds a few index rows; the stored lane every answer carries is the same).
+
+Every caller is closed-loop (one unit of work at a time, then its cadence with ±20% jitter, starts spread over its
+first cadence), so what it offers is bounded by what the host answers. A **walk** (every page of one selection, as
+``list_all`` or ``oc_backend.question_pages`` reads it) gives each page the App's 12 s and the whole walk
+``WALK_DEADLINE``; past it the walk is abandoned and recorded so, never retried at once. Each call is one attempt, as
+the converted observers make it (a ``ReaderUnavailable`` is UNKNOWN to them, items 92-93); a failed call ends its
+unit, except where its source goes on (a seat start's run number and socket guard). When a line converts another
+caller, its row here changes to its question.
 """
 import random
 import statistics
 import threading
 import time
 
+from claude_headless.catalog import rules
 from claude_headless.client import Client, HostError
 
 
@@ -34,20 +73,23 @@ def spread(values):
 PAGE_DEADLINE = 12.0          # the App's budget per host call
 WALK_DEADLINE = 60.0          # the rig's budget for one whole walk (today's scripts wait without one)
 QUOTA_EVERY = 24              # a wait loop's quota read: once per 24 polls (a two-minute wait)
+NOW_DAYS = 2 + 60 / 86400     # oc_view_now.WINDOW (48h) and the minute window_inventory adds to it
+ANNUAL_LOGINS = 3             # quota_rows(host) for every login asks once per enrolled annual login (live: 3)
 
 MIX = (
-    # kind, callers, every (s), what it replays
+    # kind, callers, every (s), what it replays (each row's source: the module docstring)
     ('app_live', 8, 3.0, 'the App, each visible tab: the live set as summaries, every page'),
     ('app_programs', 8, 10.0, 'the App: the Programs inventory (7-day window), health, then those programs by core'),
     ('app_managers', 4, 30.0, 'the App: the Manager list (role Manager, summaries)'),
     ('app_conversation', 8, 0.6, "the App: the open conversation's new rows (rows_changed)"),
     ('app_state', 4, 2.0, "the App: the open session's state"),
-    ('wait_loop', 75, 5.0, "oc_seat wait: state, recoveries and the last receipt; at a wait's end the quota read "
-                           '(14 days, full records)'),
-    ('seat_start', 10, 120.0, 'a seat start: busy on the socket (14 days), the quota guard (14 days, full records), '
-                              'the next run number (all time)'),
-    ('view_tool', 8, 60.0, 'views and tools in turn: oc.sh view (all time), managers (all time, full records), '
-                           'usage (14 days), program activity (7 days)'),
+    ('wait_loop', 75, 5.0, 'oc_seat wait: health as it connects; a lap is state, recoveries for a pending recovery and '
+                           'the last receipt once not busy; a wait ends with the quota question'),
+    ('seat_start', 10, 120.0, "a seat start: its socket's inventory as cards (the run number), seat_facts on the "
+                              'socket, the quota question and the live set as summaries (the cap); three health'),
+    ('view_tool', 8, 60.0, 'views and tools in turn, health each: oc.sh view (the 48-hour window and inventory by '
+                           'fault; every other time --running, every record), managers (inventory by role), usage '
+                           '(the quota question per annual login), the App\'s program activity (7 days)'),
     ('timer_bell', 25, 5.0, "timers, the inbox bell and doorbells: one session's state"),
     ('agent_context', 50, 10.0, "an agent's own context reading from its live process"),
 )
@@ -57,18 +99,19 @@ MIX = (
 #   id=opc@rig.Callers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The rig's callers replaying today's mix of reads (MIX: the App's live set, Programs, Managers, open conversation and state; wait loops and their quota read; seat starts; views and tools; timers; agents' context readings), closed-loop threads with walks bounded at 60 s, every host call and walk recorded; a line that converts a caller to a question changes its row.,
+#   comment=The rig's callers replaying the mix of reads after line C (MIX: the App's live set, Programs, Managers, open conversation and state, still v1; wait loops with their quota question; seat starts asking inventory by socket, seat_facts, quota and the live set; views and tools asking the NOW window, inventory by fault and by role, quota, or every record for view --running; timers; agents' context readings), closed-loop threads with walks of v1 pages or question pages bounded at 60 s, every host call and walk recorded; a line that converts a caller to a question changes its row.,
 # ]
 class Callers:
     """The mix's threads over one rig: ``start()``, ``stop()``; ``calls`` holds one entry per host call and one per
     walk: ``{kind, verb, at, ms, ok, rows?, pages?, complete?, error?}``."""
 
-    def __init__(self, socket_path, sessions, *, streaming, managers, programs, scale=1.0, seed=7):
+    def __init__(self, socket_path, sessions, *, streaming, managers, programs, sockets=(), scale=1.0, seed=7):
         self.socket_path = socket_path
         self.sessions = list(sessions)            # (execution_id, generation) of every live stand-in
         self.streaming = list(streaming) or self.sessions
         self.managers = list(managers)
         self.programs = list(programs)
+        self.sockets = list(sockets) or ['[ap:RIGSKT]']   # a seat start's socket: a live stand-in's, at random
         self.scale = scale
         self.rng = random.Random(seed)
         self.stop_event = threading.Event()
@@ -126,28 +169,33 @@ class Callers:
         self.note(kind, method, began, True)
         return answer
 
-    def walk(self, client, kind, label, **params):
-        """Every page of one ``list`` selection, as ``list_all`` reads it; abandoned after WALK_DEADLINE."""
+    def walk(self, client, kind, label, method='list', **params):
+        """Every page of one selection, abandoned after WALK_DEADLINE: a v1 ``list`` selection as ``list_all`` reads
+        it (``paged``, its ``records``), or a ``live``/``inventory`` question as ``oc_backend.question_pages`` reads
+        it (its ``rows``, the cursor sent only to continue, as the client's helpers send it)."""
         began = time.monotonic()
         deadline = began + WALK_DEADLINE
         cursor, rows, pages = None, [], 0
+        key = 'records' if method == 'list' else 'rows'
         while True:
             if time.monotonic() >= deadline or self.stop_event.is_set():
                 self.note(kind, 'walk:' + label, began, False, rows=len(rows), pages=pages, complete=False,
                           error='abandoned' if time.monotonic() >= deadline else 'stopped')
                 return rows
             page_began = time.monotonic()
+            paging = ({'paged': True, 'cursor': cursor} if method == 'list'
+                      else {'cursor': cursor} if cursor is not None else {})
             try:
-                page = client.request('list', deadline=min(deadline, time.monotonic() + PAGE_DEADLINE), paged=True,
-                                      cursor=cursor, **params)
+                page = client.request(method, deadline=min(deadline, time.monotonic() + PAGE_DEADLINE), **paging,
+                                      **params)
             except (OSError, HostError, TimeoutError, ValueError) as error:
-                self.note(kind, 'list', page_began, False, error=f'{type(error).__name__}: {str(error)[:120]}')
+                self.note(kind, method, page_began, False, error=f'{type(error).__name__}: {str(error)[:120]}')
                 self.note(kind, 'walk:' + label, began, False, rows=len(rows), pages=pages, complete=False,
                           error=type(error).__name__)
                 return rows
             pages += 1
-            self.note(kind, 'list', page_began, True, rows=len(page['records']))
-            rows.extend(page['records'])
+            self.note(kind, method, page_began, True, rows=len(page.get(key) or []))
+            rows.extend(page.get(key) or [])
             if not page.get('has_more'):
                 self.note(kind, 'walk:' + label, began, True, rows=len(rows), pages=pages, complete=True)
                 return rows
@@ -182,33 +230,65 @@ class Callers:
             self.call(client, 'app_state', 'state', execution_id=streamer[0])
 
     def wait_loop(self, client, rng, mine, streamer, state):
+        """``oc_claude.wait``: ``health`` as a wait connects; a lap's ``state``, ``recoveries`` for a pending recovery
+        (``_recovery``), ``receipt`` once the session is not busy (``_receipt``); the wait's end ``_quota`` (the
+        ``quota`` question through ``quota_rows``)."""
         if mine is None:
             return
+        if state['polls'] % QUOTA_EVERY == 0:
+            self.call(client, 'wait_loop', 'health')
         record = self.call(client, 'wait_loop', 'state', execution_id=mine[0])
-        self.call(client, 'wait_loop', 'recoveries', execution_id=mine[0])
-        mid = record.get('last_input_uuid') if isinstance(record, dict) else None
-        if mid:
+        record = record if isinstance(record, dict) else {}
+        if record.get('pending_recovery'):
+            self.call(client, 'wait_loop', 'recoveries', execution_id=mine[0])
+        mid = record.get('last_input_uuid')
+        if mid and not rules.is_busy(record):
             self.call(client, 'wait_loop', 'receipt', execution_id=mine[0], message_uuid=mid)
         state['polls'] += 1
         if state['polls'] % QUOTA_EVERY == 0:
-            self.walk(client, 'wait_loop', 'quota14full')
+            self.call(client, 'wait_loop', 'quota')
 
     def seat_start(self, client, rng, mine, streamer, state):
-        self.walk(client, 'seat_start', 'socket14', summary=True)
-        self.walk(client, 'seat_start', 'quota14full')
-        self.walk(client, 'seat_start', 'run_number_all', summary=True, all=True)
+        """``oc_seat.start_quick_claude``: the run number (``sessions_on_socket``: ``inventory by socket`` as cards,
+        every page) and the socket guard (``busy_on_socket``: ``seat_facts``), each through its own connection and
+        neither refusing; then ``oc_claude.start``'s connection and ``quota_guard``: the ``quota`` question and the
+        cap's population (``busy_sessions``: v1 ``list live`` as summaries, every page)."""
+        socket = self.sockets[rng.randrange(len(self.sockets))]
+        for work in (lambda: self.walk(client, 'seat_start', 'socket_cards', 'inventory', by='socket', value=socket,
+                                       fields='card'),
+                     lambda: self.call(client, 'seat_start', 'seat_facts', socket=socket)):
+            try:
+                self.call(client, 'seat_start', 'health')
+                work()
+            except (OSError, HostError, TimeoutError, ValueError):
+                pass  # recorded by call(); the start goes on (a cosmetic number; an unreadable guard is UNKNOWN)
+        self.call(client, 'seat_start', 'health')
+        self.call(client, 'seat_start', 'quota')
+        self.walk(client, 'seat_start', 'live', summary=True, live=True)
 
     def view_tool(self, client, rng, mine, streamer, state):
+        """One script run a turn (its connection's ``health`` first): ``oc.sh view``, the NOW view (v1's 48-hour
+        window as summaries and ``inventory by fault``) or, every other view turn, ``--running``
+        (``collect_running``: v1 ``list all`` as summaries); ``oc.sh managers`` (``inventory by role`` Manager);
+        ``oc.sh usage`` (``quota`` once per annual login); then the App's ``program_activity`` (7 days)."""
         turn = state['turn'] % 4
         state['turn'] += 1
-        if turn == 0:
-            self.walk(client, 'view_tool', 'view_all', summary=True, all=True)
-        elif turn == 1:
-            self.walk(client, 'view_tool', 'managers_all_full', all=True)
-        elif turn == 2:
-            self.walk(client, 'view_tool', 'usage14', summary=True, window_days=14)
-        else:
+        if turn == 3:
             self.call(client, 'view_tool', 'program_activity', since=int((time.time() - 7 * 86400) * 1000))
+            return
+        self.call(client, 'view_tool', 'health')
+        if turn == 0:
+            state['views'] = state.get('views', 0) + 1
+            if state['views'] % 2:
+                self.walk(client, 'view_tool', 'now_window', summary=True, window_days=NOW_DAYS)
+                self.walk(client, 'view_tool', 'faults', 'inventory', by='fault', fields='summary')
+            else:
+                self.walk(client, 'view_tool', 'running_all', summary=True, all=True)
+        elif turn == 1:
+            self.walk(client, 'view_tool', 'managers', 'inventory', by='role', value='Manager', fields='summary')
+        else:
+            for _ in range(ANNUAL_LOGINS):
+                self.call(client, 'view_tool', 'quota')
 
     def timer_bell(self, client, rng, mine, streamer, state):
         target = self.sessions[rng.randrange(len(self.sessions))] if self.sessions else None

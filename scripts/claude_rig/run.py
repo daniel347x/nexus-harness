@@ -5,7 +5,7 @@ live store's record shape (``clone.py``: read-only, inert copies) and a small on
 and memory are measured flat against history; ``--live`` (500) stand-ins in today's live role mix; each read alone
 first (the quiet probes: B3, B4, B5 before load); then **the storm** for ``--seconds``: ``--streaming`` sessions
 streaming (started together), ``--idle`` sessions taking one Send a second, and ``--callers`` (200) callers
-replaying today's mix of reads (``callers.MIX``), with B1, B2, B4, B5 and B6 measured under all of it; then a warm
+replaying the mix of reads after line C (``callers.MIX``), with B1, B2, B4, B5 and B6 measured under all of it; then a warm
 restart with every stand-in running (B7: drain, start to accepting requests, what the new host adopted, one Send),
 and the host's memory at every stage (B9). Results land in ``--out`` as ``full.json`` and ``full.md``. B8 (each
 clock pass at 1,000 and 100,000 finished records) is measured in-process by ``scripts/test_claude_cost_passes.py``.
@@ -29,7 +29,8 @@ scratch start override), its first card build awaited; the quiet probes with the
 (``scripts/test_claude_reader_kit.py``: stopped, frozen ``--freeze`` s, flooded by ``--flood`` callers at once, slow and
 abandoned callers) run in turn, each its own phase beside a baseline, a recovery and a tail. Per phase: B1 at the
 stand-ins, B2's Send, B3's ``session`` and B4's live set as cards from a probe in its own process (``Probe``), B3-B5
-of today's mix at the callers through the Reader, B6 from the host's slow steps, the Reader's hand-offs, refusals
+of the mix at the callers through the Reader (B3 also its ``seat_facts`` and ``quota``, B5 its question pages beside
+v1's), B6 from the host's slow steps, the Reader's hand-offs, refusals
 and restarts, the CPU of the core, the Reader and the rig, and line B's own core probe beside it. Then the
 write-ahead log 20 and 30 s after the run (every frame checkpointed and the log still, item 33). ``b10.json``,
 ``b10.md``.
@@ -77,7 +78,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from claude_headless.client import Client, HostError  # noqa: E402
-from callers import MIX, Callers, by_verb, spread, summarize  # noqa: E402
+from callers import MIX, NOW_DAYS, Callers, by_verb, spread, summarize  # noqa: E402
 
 BUDGET_MS = 50
 TREE_PARTS = ('scripts', 'config', 'agents', 'packages')  # what a host reads from its repository at run time
@@ -1026,9 +1027,11 @@ def settle(rig, seconds=5, socket_path=None):
 
 def quiet(rig, ctx, questions=False):
     """Each read alone, one at a time, with 500 stand-ins idle: what each costs before any load (B3, B4, B5); with
-    ``questions`` (a host that announces them) also B3's ``session`` and B4's live set as cards, and ``health``."""
+    ``questions`` (a host that announces them) also B3's ``session`` and B4's live set as cards, ``health``, and the
+    questions the mix asks after line C (``seat_facts`` and ``quota``; ``inventory`` by socket, by role and by fault;
+    v1's NOW window)."""
     probe = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
-                    programs=ctx['programs'])
+                    programs=ctx['programs'], sockets=ctx.get('sockets', ()))
     client = Client(rig.socket)
     rng = random.Random(3)
 
@@ -1060,6 +1063,17 @@ def quiet(rig, ctx, questions=False):
         for _ in range(5):
             attempt(lambda: probe.call(client, 'quiet', 'live', fields='card', limit=500))
             attempt(lambda: probe.call(client, 'quiet', 'health'))
+        sockets = ctx.get('sockets') or probe.sockets
+        for index in range(10):
+            attempt(lambda: probe.call(client, 'quiet', 'seat_facts', socket=sockets[index * 37 % len(sockets)]))
+            attempt(lambda: probe.call(client, 'quiet', 'quota'))
+            attempt(lambda: probe.walk(client, 'quiet', 'socket_cards', 'inventory', by='socket',
+                                       value=sockets[index * 37 % len(sockets)], fields='card'))
+        for _ in range(3):
+            attempt(lambda: probe.walk(client, 'quiet', 'managers_role', 'inventory', by='role', value='Manager',
+                                       fields='summary'))
+            attempt(lambda: probe.walk(client, 'quiet', 'faults', 'inventory', by='fault', fields='summary'))
+            attempt(lambda: probe.walk(client, 'quiet', 'now_window', summary=True, window_days=NOW_DAYS))
     return summarize(probe.calls), probe.calls
 
 
@@ -1068,7 +1082,7 @@ def storm(rig, ctx):
     sessions taking one Send a second, and the 200 callers (callers.MIX)."""
     args = rig.args
     callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
-                      programs=ctx['programs'], scale=args.callers / 200)
+                      programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
     before = rig.call('health')
     window_start = time.time()
     samples, stop = [], threading.Event()
@@ -1133,7 +1147,7 @@ def warm_restart(rig, ctx):
 #   id=opc@rig.full,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The full scale rig (contract rev 1 §11): history cloned read-only from the live store's shape at 1000 and 100000 records, cold starts, 500 stand-ins in today's live role mix, quiet probes, the storm (150 streaming started together, Sends, 200 callers replaying today's mix) and a warm restart with every stand-in running; B1-B7 and B9 into full.json and full.md.,
+#   comment=The full scale rig (contract rev 1 §11): history cloned read-only from the live store's shape at 1000 and 100000 records, cold starts, 500 stand-ins in today's live role mix, quiet probes, the storm (150 streaming started together, Sends, 200 callers replaying the mix after line C) and a warm restart with every stand-in running; B1-B7 and B9 into full.json and full.md.,
 # ]
 def full(rig):
     """The full rig (contract rev 1 §11): history cloned from the live store's shape, 500 stand-ins, 200 callers."""
@@ -1146,16 +1160,18 @@ def full(rig):
     result['clone'] = rig.clone(rig.root, args.records)
     start_s, health = rig.start_host()
     result['cold'] = {'records': args.records, 'live': 0, 'start_s': start_s, **settle(rig)}
+    health, result['cold']['first_build_s'] = serving(rig, rig.call('health'))  # the mix asks the questions
     plan, roles = live_plan(args.live)
     sessions, launch_s = rig.launch(args.live, 'live', plan)
     managers = [s for s, role in zip(sessions, roles) if role == 'Manager']
     others = [s for s, role in zip(sessions, roles) if role != 'Manager']
     ctx = {'sessions': sessions, 'managers': managers, 'streaming': others[:args.streaming],
            'idle': others[args.streaming:args.streaming + args.idle] or others[-1:],
-           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)})}
+           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)}),
+           'sockets': [plan(i)['socket_handle'] for i in range(len(sessions))]}
     result['live'] = {'count': len(sessions), 'roles': {role: roles.count(role) for role in set(roles)},
                       'launch_s': launch_s, **settle(rig)}
-    result['quiet'], calls = quiet(rig, ctx)
+    result['quiet'], calls = quiet(rig, ctx, questions=health.get('questions') == 1)
     result['quiet_calls'] = len(calls)
     result['storm'] = storm(rig, ctx)
     result['warm_restart'] = warm_restart(rig, ctx)
@@ -1174,12 +1190,16 @@ def full_budgets(result):
                'permission_p99_ms_agent': ((s.get('agents') or {}).get('permission_ms') or {}).get('p99')},
         'B2': {'send_p99_ms_caller': (s.get('send_ms') or {}).get('p99'), 'send_p99_ms_host': window_.get('send_p99_ms_host')},
         'B3': {'state_p99_ms_quiet': p99(q, 'quiet state'), 'state_p99_ms_storm': p99(verbs, 'state'),
-               'count_or_newest_quiet_ms': p99(q, 'quiet walk:quota14full')},
+               'count_or_newest_quiet_ms': p99(q, 'quiet walk:quota14full'),
+               'seat_facts_p99_ms_quiet': p99(q, 'quiet seat_facts'), 'quota_p99_ms_quiet': p99(q, 'quiet quota'),
+               'seat_facts_p99_ms_storm': p99(verbs, 'seat_facts'), 'quota_p99_ms_storm': p99(verbs, 'quota')},
         'B4': {'live_walk_p99_ms_quiet': p99(q, 'quiet walk:live'), 'live_walk_p99_ms_storm': p99(verbs, 'walk:live'),
                'live_walks_complete_storm': f"{(s.get('by_kind') or {}).get('app_live walk:live', {}).get('complete')} of "
                                             f"{(s.get('by_kind') or {}).get('app_live walk:live', {}).get('count')}"},
         'B5': {'list_page_p99_ms_quiet': p99(q, 'quiet list'), 'list_page_p99_ms_storm': p99(verbs, 'list'),
-               'list_page_p99_ms_host_storm': (window_.get('verbs') or {}).get('list', {}).get('p99_ms')},
+               'list_page_p99_ms_host_storm': (window_.get('verbs') or {}).get('list', {}).get('p99_ms'),
+               'question_page_p99_ms_quiet': p99(q, 'quiet inventory'),
+               'question_page_p99_ms_storm': p99(verbs, 'inventory')},
         'B6': {'longest_step_ms_storm': window_.get('longest_step_ms'), 'steps_over_50ms_storm': window_.get('stalls_over_50ms'),
                'busy_fraction_storm': window_.get('busy_fraction')},
         'B7': {'start_s_small_cold': (result.get('small') or {}).get('start_s'),
@@ -1342,8 +1362,9 @@ def b10_phase(rig, kit, name, work, probe_s=None, last=None):
 
 def b10_numbers(phase, answers, probed, calls):
     """One phase's budgets from the whole run's records: B1 at the stand-ins, B2/B3/B4 at the probe, B3-B5 at the
-    callers (today's mix, through the Reader), B6 from the host's own slow steps; the Reader's hand-offs and
-    refusals in the phase (the link's counts carry across a restart, the Reader's own start again)."""
+    callers (the mix after line C, through the Reader: B3 its ``state``, ``seat_facts`` and ``quota``, B5 its v1
+    ``list`` pages and its question pages, ``inventory``), B6 from the host's own slow steps; the Reader's hand-offs
+    and refusals in the phase (the link's counts carry across a restart, the Reader's own start again)."""
     t0, t1 = phase['start'], phase['end']
     inside = [entry for entry in probed if t0 <= entry['t'] < t1]
     probe = {}
@@ -1373,9 +1394,10 @@ def b10_numbers(phase, answers, probed, calls):
     return {
         'B1': {'hook_ms': hook, 'permission_ms': permission},
         'B2': {'send_ms_caller': probe['send'], 'send_p99_ms_host': window_.get('send_p99_ms_host')},
-        'B3': {'session_ms': probe['session'], 'state_ms_callers': verbs.get('state')},
+        'B3': {'session_ms': probe['session'], 'state_ms_callers': verbs.get('state'),
+               'seat_facts_ms_callers': verbs.get('seat_facts'), 'quota_ms_callers': verbs.get('quota')},
         'B4': {'live_cards_ms': probe['live'], 'live_walk_ms_callers': verbs.get('walk:live')},
-        'B5': {'list_page_ms_callers': verbs.get('list')},
+        'B5': {'list_page_ms_callers': verbs.get('list'), 'question_page_ms_callers': verbs.get('inventory')},
         'B6': {'longest_step_ms': longest, 'steps_over_50ms': window_.get('stalls_over_50ms'),
                'busy_fraction': window_.get('busy_fraction'), 'loop_lag_ms_60s': phase.get('loop_lag_ms')},
         'callers': {'calls': len(mine), 'failed': sum(not entry['ok'] for entry in mine),
@@ -1396,7 +1418,7 @@ def b10_storm(rig, ctx, kit):
     # each under the whole load at full scale); what is left over is the tail, still streaming.
     stream_s = 6 * hold + freeze + max(30, 3 * hold) + 15 * 7
     callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
-                      programs=ctx['programs'], scale=args.callers / 200)
+                      programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
     samples, stop = [], threading.Event()
     sampling = sampler(rig, samples, stop, every=2, extra=lambda: {'wal_bytes': wal_bytes(root)})
     out = {'stream_s': stream_s, 'wal_at_start': kit.wal_state(root)}
@@ -1485,11 +1507,26 @@ def health_reader(rig):
     return rig.call('health').get('reader') or {}
 
 
+def serving(rig, health, limit=1800):
+    """``(health, seconds)`` once a host with a Catalog announces ``questions`` (its first card build done: before it,
+    the questions the mix asks are refused as "still building"); ``seconds`` None for a host with no Catalog, which
+    never will (its question rows then fail as unknown verbs)."""
+    if 'catalog' not in health and 'catalog_state' not in health:
+        return health, None
+    began = time.monotonic()
+    while health.get('questions') != 1:
+        if time.monotonic() - began > limit:
+            raise RuntimeError(f"the Catalog never served: {health.get('catalog_state')}")
+        time.sleep(1)
+        health = rig.call('health')
+    return health, round(time.monotonic() - began, 1)
+
+
 # @beacon[
 #   id=opc@rig.b10,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 from today's mix, B6 from the host's slow steps, per phase; the write-ahead log 30 s after the run.,
+#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 from the mix after line C (its questions included), B6 from the host's slow steps, per phase; the write-ahead log 30 s after the run.,
 # ]
 def b10(rig):
     """B10: the Reader stopped, then frozen for 60 s, flooded and fed slow and abandoned callers, under the whole load
@@ -1501,13 +1538,10 @@ def b10(rig):
     rig.remember_reader(health)
     if 'reader' not in health:
         raise RuntimeError('this host has no Reader (line B): B10 has nothing to stop')
-    began = time.monotonic()
-    while health.get('questions') != 1:  # the Catalog's verbs go to the Reader only once every record is carded
-        if time.monotonic() - began > 1800:
-            raise RuntimeError(f"the Catalog never served: {health.get('catalog_state')}")
-        time.sleep(1)
-        health = rig.call('health')
-    result['cold'] = {'records': args.records, 'start_s': start_s, 'first_build_s': round(time.monotonic() - began, 1),
+    health, first_build_s = serving(rig, health)  # the Catalog's verbs go to the Reader only once every record is carded
+    if first_build_s is None:
+        raise RuntimeError('this host has no Catalog: B10 measures the Reader answering its questions')
+    result['cold'] = {'records': args.records, 'start_s': start_s, 'first_build_s': first_build_s,
                       'reader': health.get('reader'), 'rss': proc(rig.host.pid)}
     if (health.get('reader') or {}).get('state') != 'serving':
         raise RuntimeError(f"the Reader is not serving: {health.get('reader')}")
@@ -1517,7 +1551,8 @@ def b10(rig):
     others = [s for s, role in zip(sessions, roles) if role != 'Manager']
     ctx = {'sessions': sessions, 'managers': managers, 'streaming': others[:args.streaming],
            'idle': others[args.streaming:args.streaming + args.idle] or others[-1:],
-           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)})}
+           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)}),
+           'sockets': [plan(i)['socket_handle'] for i in range(len(sessions))]}
     result['live'] = {'count': len(sessions), 'roles': {role: roles.count(role) for role in set(roles)},
                       'launch_s': launch_s, **settle(rig)}
     result['quiet'], calls = quiet(rig, ctx, questions=True)
@@ -1563,9 +1598,9 @@ def report_b10(result):
              f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}", '',
              '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
              '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest | >50 ms | busy | B3 session | '
-             'B3 state | B4 live cards | B4 live walk | B5 list page | callers failed | Reader handed / refused / busy | '
-             'CPU core / Reader / rig | B\'s probe p99 | case |',
-             '|' + '---|' * 20]
+             'B3 state | B3 seat_facts · quota | B4 live cards | B4 live walk | B5 list page | B5 question page | '
+             'callers failed | Reader handed / refused / busy | CPU core / Reader / rig | B\'s probe p99 | case |',
+             '|' + '---|' * 22]
 
     def p(value):
         return '' if not value else value.get('p99')
@@ -1581,8 +1616,10 @@ def report_b10(result):
             f"{p(b1.get('permission_ms'))} | "
             f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms') or '<50'} | "
             f"{b6.get('steps_over_50ms')} | {b6.get('busy_fraction')} | {p(b3.get('session_ms'))} | "
-            f"{p(b3.get('state_ms_callers'))} | {p(b4.get('live_cards_ms'))} | {p(b4.get('live_walk_ms_callers'))} | "
-            f"{p(b5.get('list_page_ms_callers'))} | {callers.get('failed')} of {callers.get('calls')} "
+            f"{p(b3.get('state_ms_callers'))} | {p(b3.get('seat_facts_ms_callers'))} · {p(b3.get('quota_ms_callers'))} | "
+            f"{p(b4.get('live_cards_ms'))} | {p(b4.get('live_walk_ms_callers'))} | "
+            f"{p(b5.get('list_page_ms_callers'))} | {p(b5.get('question_page_ms_callers'))} | "
+            f"{callers.get('failed')} of {callers.get('calls')} "
             f"{json.dumps(callers.get('errors'))} | {reader.get('handed_off')} / {refused} / {reader.get('busy')} | "
             f"{cpu.get('core')} / {cpu.get('reader')} / {cpu.get('rig')} | "
             f"{(n.get('core_probe') or {}).get('p99_ms')} | {json.dumps(case)[:160]} |")
@@ -1609,7 +1646,7 @@ def main(argv=None):
     parser.add_argument('--records', type=int, default=100000, help='full: history records cloned (B7, B9)')
     parser.add_argument('--small', type=int, default=1000, help='full: the small store, for flat start and memory')
     parser.add_argument('--live', type=int, default=500, help='full: stand-ins launched')
-    parser.add_argument('--callers', type=int, default=200, help="full: callers replaying today's mix")
+    parser.add_argument('--callers', type=int, default=200, help='full, b10: callers replaying the mix (callers.MIX)')
     parser.add_argument('--rss-cap-mb', type=float, default=24000, help="full: stop the storm if the host's RSS passes this")
     parser.add_argument('--rows', choices=('inline', 'file'), default=None, help="R1's rows mode for the scratch host")
     parser.add_argument('--sync', choices=('inline', 'group'), default=None, help="R2's sync mode for the scratch host")
