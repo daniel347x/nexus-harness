@@ -35,6 +35,7 @@ from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe 
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
 from . import adoption, channels
 from . import agenda, catalog, frontdoor, metrics, reader  # contract rev 1 §10's seams
+from . import projector  # line R1 ([ap:8QQOSQ]): the rows mode, the four row verbs' read path, the Projector's link
 from .call_timing import CallTimings
 from .stdio_probe import probe as stdio_probe_check, PROBE_BUDGET_SECONDS as STDIO_PROBE_BUDGET_SECONDS
 
@@ -2219,7 +2220,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership, skipping tombstones and finished records (finished_at_start) and counting both in startup; attach the Catalog, metrics, front door, Reader and agenda (contract rev 1 §10: each None until its line lands) before reconstruction. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership, skipping tombstones and finished records (finished_at_start) and counting both in startup; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10: each None until its line lands) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2268,7 +2269,6 @@ class Host:
         self.list_cursor_scope = secrets.token_hex(16)  # An old host's cursor cannot resume on its replacement.
         self.rows_backfill_wake = asyncio.Event()
         self.rows_backfill_wake.set()  # Startup's queued sets join the long-lived worker after bind.
-        self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()
         self.launch_builder, self.auth_check = launch_builder, auth_check
         self.login_observer = login_observer or ((lambda account, mode: (None, None, None))
@@ -2300,6 +2300,9 @@ class Host:
         self.frontdoor = frontdoor.attach(self)
         self.reader = reader.attach(self)
         self.agenda = agenda.attach(self)
+        self.projector = projector.attach(self)  # line R1 (R1.2): None inline; file mode: the Projector's link
+        # Inline, Store.event projects each frame inside its own read's transaction; file mode, nothing here does.
+        self.store.rows_writer = self.append_rows if self.projector is None else None
         self.supervisor_task = None
         self.rows_backfill_task = None
         self.forget_task = None
@@ -2418,7 +2421,7 @@ class Host:
     #   id=opc@Host.append_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Atomic bounded append projection: an index range of at most 251 events admits one 250-event page, otherwise queue and wake background catch-up; a SAVEPOINT rolls failed derived work back, reloads its cache and persists unreadable while raw events commit.,
+    #   comment=Atomic bounded append projection: an index range of at most 251 events admits one 250-event page, otherwise queue and wake background catch-up; a SAVEPOINT rolls failed derived work back, reloads its cache and persists unreadable while raw events commit. Inline it runs in each read's batch; file mode (line R1) only in the Projector's pass, unbound on its stand-in store.,
     # ]
     def append_rows(self, sid, frames=None):
         """Project at most one page in the append batch; queued history never delays raw evidence."""
@@ -2605,6 +2608,8 @@ class Host:
                 sid = self.forget_queue.popleft()
                 self.forget_current = 'cc-' + sid if sid else ''
                 try:
+                    if sid and self.projector is not None:
+                        await self.projector.forget(sid)  # line R1 (R1.6): the rows file's set first, confirmed
                     limit = 2000
                     for table in (FORGET_TABLES if sid else JUNK_TABLES):
                         while True:
@@ -2652,7 +2657,7 @@ class Host:
     #   id=opc@Host.backfill_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Long-lived wake-driven round-robin catch-up, live first: one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; freeze the retained startup heap against GC history walks until shutdown, refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets.,
+    #   comment=Inline mode's long-lived wake-driven round-robin catch-up, live first (file mode starts no such task: the Projector's pass continues queued sets with the same backfill_rows_page): one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; freeze the retained startup heap against GC history walks until shutdown, refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets.,
     # ]
     async def backfill_rows(self):
         """Share elapsed-work slices fairly for the process's life; never hold a batch across a yield."""
@@ -2758,121 +2763,47 @@ class Host:
                 'startup': dict(self.startup), 'wal_bytes': wal_bytes, 'free_bytes': free_bytes}
 
     def row_state(self, execution_id):
-        sid = native_id(execution_id)
-        state = SqliteRows(self.store, sid).state()
-        newest = self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
-        return sid, {'epoch': state['epoch'] if state else None, 'status': state['status'] if state else 'queued',
-                     'built_through': state['built_through'] if state else 0,
-                     'counts': state['counts'] if state else {}, 'as_of': newest}
+        return projector.answer(self.store, 'row_state', {'execution_id': execution_id})
 
     # @beacon[
     #   id=opc@Host.rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Read-only durable row pages: scope tail/forward position, exact origin or exclusive agent ordinal window; lossless ordinal continuation across scopes, stable epoch/status/watermark and a bounded incidents page.,
+    #   comment=Read-only durable row pages through projector.answer (line R1: one read path for the core and the Reader; file mode reads the rows file's set, as_of its built_through): scope tail/forward position, exact origin or exclusive agent ordinal window; lossless ordinal continuation across scopes, stable epoch/status/watermark and a bounded incidents page.,
     # ]
     def rows(self, execution_id, scope=None, from_seq=None, by_origin=None, agent_window=None,
              incident_offset=0, limit=100):
-        sid, result = self.row_state(execution_id)
-        limit = min(max(int(limit), 1), 500)
-        if sum(value is not None for value in (from_seq, by_origin, agent_window)) > 1:
-            raise ValueError('row selectors are mutually exclusive')
-        args, sql, order = [sid], 'SELECT body FROM rows WHERE sid=?', 'seq'
-        if agent_window is not None:
-            if scope is not None and (not isinstance(scope, str) or not scope.startswith('agent:')):
-                raise ValueError('agent_window requires absent scope or one agent: scope, never main')
-            if (not isinstance(agent_window, list) or len(agent_window) != 2 or
-                    type(agent_window[0]) is not int or agent_window[0] < -1 or
-                    (agent_window[1] is not None and
-                     (type(agent_window[1]) is not int or agent_window[1] < agent_window[0]))):
-                raise ValueError('agent_window must be exclusive [lo,hi], lo>=-1 and hi integer or null')
-            sql += " AND scope LIKE 'agent:%' AND ordinal>?"
-            args.append(agent_window[0])
-            if agent_window[1] is not None:
-                sql += ' AND ordinal<?'
-                args.append(agent_window[1])
-            if scope is not None:
-                sql += ' AND scope=?'
-                args.append(scope)
-            order = 'ordinal'
-        elif by_origin is not None:
-            sql += ' AND origin=?'
-            args.append(by_origin)
-            if scope is not None:
-                sql += ' AND scope=?'
-                args.append(scope)
-            order = 'ordinal'
-        else:
-            scope = scope or 'main'
-            if from_seq is None:
-                from_seq = max(0, result['counts'].get(scope, 0) - limit)
-            if type(from_seq) is not int or from_seq < 0:
-                raise ValueError('from_seq must be a nonnegative row position')
-            sql += ' AND scope=? AND seq>=?'
-            args.extend((scope, from_seq))
-        found = self.store.db.execute(sql + f' ORDER BY {order} LIMIT ?', (*args, limit + 1)).fetchall()
-        values = [SqliteRows.decode(row[0], self.store, sid) for row in found[:limit]]
-        offset = max(0, int(incident_offset))
-        incidents = [json.loads(r[0]) for r in self.store.db.execute(
-            'SELECT body FROM row_incidents WHERE sid=? AND n>=? ORDER BY n LIMIT 100', (sid, offset))]
-        count = self.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0]
-        result.update(rows=values, incidents=incidents, incident_count=count, has_more=len(found) > limit,
-                      next_from_seq=(values[-1]['seq'] + 1 if values and len(found) > limit and agent_window is None else None))
-        state = SqliteRows(self.store, sid).state()
-        result['agent_info'] = [{'generation': key[0], 'call': key[1], **info}
-                                for key, info in (state['agent_info'] if state else [])]
-        if agent_window is not None and result['has_more']:
-            result['next_after_ordinal'] = values[-1]['ordinal']
-        return result
+        return projector.answer(self.store, 'rows', {'execution_id': execution_id, 'scope': scope, 'from_seq': from_seq,
+            'by_origin': by_origin, 'agent_window': agent_window, 'incident_offset': incident_offset, 'limit': limit})
 
     # @beacon[
     #   id=opc@Host.rows_changed,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Read-only event-seq change pages in (changed,seq) order with an exact continuation, so capped tie groups cannot lose rows; every answer includes the committed session as_of.,
+    #   comment=Read-only event-seq change pages through projector.answer, in (changed,seq) order with an exact continuation, so capped tie groups cannot lose rows; every answer includes the set's as_of (file mode: its built_through, nothing past it).,
     # ]
     def rows_changed(self, execution_id, scope='main', since_changed=0, after_seq=-1, limit=100):
-        sid, result = self.row_state(execution_id)
-        limit = min(max(int(limit), 1), 500)
-        found = self.store.db.execute('SELECT body FROM rows WHERE sid=? AND scope=? AND '
-            '(changed,seq)>(?,?) ORDER BY changed,seq LIMIT ?',
-            (sid, scope, int(since_changed), int(after_seq), limit + 1)).fetchall()
-        values = [SqliteRows.decode(r[0], self.store, sid) for r in found[:limit]]
-        result.update(rows=values, has_more=len(found) > limit)
-        if result['has_more']:
-            result['next'] = [values[-1]['changed'], values[-1]['seq']]
-        return result
+        return projector.answer(self.store, 'rows_changed', {'execution_id': execution_id, 'scope': scope,
+            'since_changed': since_changed, 'after_seq': after_seq, 'limit': limit})
 
     # @beacon[
     #   id=opc@Host.row_witnesses,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Read-only exact-mirror content witness keys for one conversation, never an event-history replay.,
+    #   comment=Read-only exact-mirror content witness keys for one conversation through projector.answer, never an event-history replay.,
     # ]
     def row_witnesses(self, execution_id):
-        sid, result = self.row_state(execution_id)
-        result['witnesses'] = [json.loads(r[0]) for r in self.store.db.execute(
-            "SELECT k FROM row_keys WHERE sid=? AND kind='witness' ORDER BY k", (sid,))]
-        return result
+        return projector.answer(self.store, 'row_witnesses', {'execution_id': execution_id})
 
     # @beacon[
     #   id=opc@Host.row_diagnostics,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Read-only diagnostic pages, optionally scoped, in projection order; raw bodies and exception payloads are never logged.,
+    #   comment=Read-only diagnostic pages through projector.answer, optionally scoped, in projection order; raw bodies and exception payloads are never logged.,
     # ]
     def row_diagnostics(self, execution_id, scope=None, offset=0, limit=100):
-        sid, result = self.row_state(execution_id)
-        offset, limit = max(0, int(offset)), min(max(int(limit), 1), 500)
-        sql, args = 'SELECT body FROM row_diagnostics WHERE sid=?', [sid]
-        if scope is not None:
-            sql += ' AND scope=?'
-            args.append(scope)
-        found = self.store.db.execute(sql + " ORDER BY json_extract(body,'$.revision'),scope,n LIMIT ? OFFSET ?",
-                                      (*args, limit + 1, offset)).fetchall()
-        result.update(diagnostics=[json.loads(r[0]) for r in found[:limit]], has_more=len(found) > limit,
-                      next_offset=offset + limit if len(found) > limit else None)
-        return result
+        return projector.answer(self.store, 'row_diagnostics', {'execution_id': execution_id, 'scope': scope,
+            'offset': offset, 'limit': limit})
 
     def unsettled_at_start(self):
         """``(sids, watched)``: the conversations startup walks whatever their records say, or None (walk every one).
@@ -4466,6 +4397,22 @@ class Host:
             return await self.forget(params)
         if method == 'reinstate':
             return self.reinstate(params)
+        if method == 'rows_switch':
+            # Line R1 (R1.2): store the NEXT start's rows mode; this run's never changes. Nothing switches by itself.
+            to = params.get('to', 'status')
+            if set(params) - {'to'} or to not in ('inline', 'file', 'status'):
+                raise ValueError('rows_switch takes to: inline | file | status')
+            if to == 'file' and os.path.realpath(self.root) == os.path.realpath(STATE_ROOT):
+                raise ValueError('file mode on the live state root needs the fork parent (line B) to start the Projector')
+            if to != 'status':
+                with self.store.batch():
+                    self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('rows_projection', to))
+                if self.projector is not None:
+                    self.projector.next = to
+            stored = self.store.db.execute("SELECT value FROM meta WHERE key='rows_projection'").fetchone()
+            return {'mode': 'inline' if self.projector is None else 'file',
+                    'next': stored[0] if stored and stored[0] in ('inline', 'file') else 'inline',
+                    'takes_effect': 'next warm restart'}
         if method == 'quota_checks':
             return self.store.records('quota_checks')
         if method == 'watch_status':
@@ -4775,7 +4722,8 @@ class Host:
         self.publish_start_receipt('bound')
         self.ready_task = asyncio.create_task(self.finalize_start_ready())
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
-        self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
+        # Line R1: in file mode the Projector catches up, never a task on this loop.
+        self.rows_backfill_task = asyncio.create_task(self.backfill_rows()) if self.projector is None else None
         self.loop_lag_task = asyncio.create_task(self.measure_loop_lag())
         self.channel_tail_task = asyncio.create_task(channels.tail_tick(self))
         loop = asyncio.get_running_loop()
@@ -4820,8 +4768,9 @@ class Host:
             for task in publication_tasks:
                 task.cancel()
             await asyncio.gather(*publication_tasks, return_exceptions=True)
-            self.rows_backfill_task.cancel()
-            await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
+            if self.rows_backfill_task is not None:
+                self.rows_backfill_task.cancel()
+                await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
             running = [task for task in self.collection_tasks.values() if not task.done()]
             for task in running:
                 task.cancel()
