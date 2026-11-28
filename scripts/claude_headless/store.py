@@ -156,6 +156,9 @@ class Store:
     raw_hook = None
     defer = 0
     record_filter = None
+    # Line E's two record holders (slice 6), the same defaults __init__ sets: no inventory, no kept last writes.
+    inventory = None
+    keep_record = None
 
     def __init__(self, root):
         opened_at = time.monotonic()
@@ -256,10 +259,19 @@ class Store:
         self.record_filter = None
         self._rows_counters = None
         self.rows_changed, self.rows_deleted = set(), {}  # touched sids / pending events deleted in this batch
-        # sid -> (record, its committed JSON) in table order: the session records as the table holds them, filled by
-        # the first cached_sessions() (the host's, at open) and changed only when a record write commits. None = not
-        # filled yet, or dropped by a failed write or a rollback (the next read decodes the table again).
-        self.session_cache = None
+        # Line E (slice 6): the core holds what is live, never every record. session_cache: sid -> (record, its
+        # committed JSON), each live session's last committed write, the comparison base of line R2's record_filter
+        # (R2.13: the record exactly as the table holds it). Kept under group sync only, for the sids keep_record names
+        # (the host's live sessions; Host.lifecycle_tick drops the rest), so it is bounded by the live set; a failed
+        # write or a rollback empties it (each record is then written once more, and kept again).
+        self.session_cache = {}
+        self.keep_record = None
+        # inventory: sid -> (record, its committed JSON) in table order, every decodable record: the old list path's
+        # (the oracle's) inventory, asked in production only while the Catalog is not serving ([ap:BQKQDF] 89, widened
+        # by 95: a first build, a repair after another writer). Filled by its first reader (cached_sessions), never at
+        # open; changed only when a record write commits; dropped by a failed write, a rollback, or drop_inventory
+        # (the host's, once the Catalog serves), and then nothing in production fills it again.
+        self.inventory = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
         self.older_writer = False  # set by migrate_rows when it distrusts the stream-end cache: startup walks every record
         migrate_at = time.monotonic()
@@ -353,7 +365,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes session-record and row-health caches (commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the record cache and calls commit_hook False, and no later event reuses a rolled-back cursor.,
+    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes its record writes (the old path's inventory while one is held, each live session's last write under group sync) and the row-health counters (commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the inventory and the kept last writes and calls commit_hook False, and no later event reuses a rolled-back cursor.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -362,12 +374,13 @@ class Store:
         Raw bytes are appended (and fsynced) by the caller before the index rows that point at them, so the
         ordering guarantee is unchanged; a crash before the commit leaves retained bytes that startup indexes as a
         ``raw_reconciliation_gap``. Session records are written once each, at the commit (``put('sessions')``
-        inside a batch keeps the latest object), and enter the record cache (:meth:`cached_sessions`) only after it.
-        Any exception rolls the whole transaction back and re-raises: the caller declares the durability failure,
-        and the bytes of that read become a gap once storage works again. The rollback also drops the record cache,
-        so the next read decodes the table as it now is. Cursors handed out inside a rolled-back batch are never
-        reused (``seq_floor``). Row-health touches publish only after this commit; a
-        rollback leaves their previously committed counters/maps untouched.
+        inside a batch keeps the latest object), and enter the old path's inventory (:meth:`cached_sessions`, while
+        one is held) and the kept last writes (``session_cache``) only after it. Any exception rolls the whole
+        transaction back and re-raises: the caller declares the durability failure, and the bytes of that read become
+        a gap once storage works again. The rollback also drops the inventory and the kept last writes, so the next
+        read decodes the table as it now is. Cursors handed out inside a rolled-back batch are never reused
+        (``seq_floor``). Row-health touches publish only after this commit; a rollback leaves their previously
+        committed counters/maps untouched.
 
         Line R2 (contract [ap:GVRRGJ] R2.3): after those publications ``commit_seq`` counts the commit and
         ``sync_hook(deferred)`` runs, ``deferred`` being the outermost batch's ``defer_sync`` or an open
@@ -396,7 +409,7 @@ class Store:
             self.db.commit()
         except BaseException:
             self.seq_floor = max(self.seq_floor, self.batch_high)
-            self.session_cache = None
+            self.forget_cached()
             try:
                 self.db.rollback()
             except sqlite3.Error:
@@ -510,7 +523,7 @@ class Store:
                 self.record_hook(sid, body, data)  # the Catalog's card, in this same transaction
             self.commit()
         except BaseException:
-            self.session_cache = None  # what the table holds now is unknown here: the next read decodes it again
+            self.forget_cached()  # what the table holds now is unknown here: the next read decodes it again
             if self.commit_hook is not None:
                 self.commit_hook(False)
             raise
@@ -554,24 +567,80 @@ class Store:
     #   id=opc@Store.cached_sessions,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Decoded session records from memory for list/orphan/notice reads, in document order with the open batch overlaid; fill once through per-row byte decoding, omit damaged rows without changing them, then update only from committed writes; hand out fresh copies.,
+    #   comment=The old list path's inventory (the oracle's): every decodable record in table order with the open batch overlaid, asked in production only while the Catalog is not serving (a first build, a repair after another writer; item 89 widened by 95). Filled by its first call through per-row byte decoding, never at open; damaged rows omitted untouched; then changed only by committed writes, dropped by a failed write, a rollback or drop_inventory; hand out fresh copies.,
     # ]
     def cached_sessions(self):
         """Every decodable session record as ``(sid, record, text)``: what :meth:`sessions` would decode, in the same
         order with the open batch overlaid. Undecodable rows remain untouched and named in unreadable_sessions.
 
-        ``record`` is the cache's own object (mid-batch, the writer's): choose with it, never change it or hand it
-        out; ``Store.fresh(record, text)`` is the copy to hand out (``text``, its committed JSON, is None for a record
-        the open batch has not written yet). The first call fills the cache (the host's, at open); after that only a
-        committed record write changes it (:meth:`put`, :meth:`batch`), and a failed write or a rollback drops it so
-        the next call decodes the table as it now is."""
-        if self.session_cache is None:
-            self.session_cache = {sid: (record, text) for sid, record, text in self.session_records()}
+        ``record`` is the inventory's own object (mid-batch, the writer's): choose with it, never change it or hand
+        it out; ``Store.fresh(record, text)`` is the copy to hand out (``text``, its committed JSON, is None for a
+        record the open batch has not written yet). This is the old path's whole-store read (the oracle, [ap:BQKQDF]
+        89): production asks it only while the Catalog is not serving, never at open and never once it serves, and
+        the host drops it then (:meth:`drop_inventory`). The first call fills it; after that only a committed record
+        write changes it (:meth:`put`, :meth:`batch`), and a failed write or a rollback drops it so the next call
+        decodes the table as it now is."""
+        if self.inventory is None:
+            self.inventory = {sid: (record, text) for sid, record, text in self.session_records()}
         if not self.dirty:
-            return [(sid, record, text) for sid, (record, text) in self.session_cache.items()]
-        entries = dict(self.session_cache)
+            return [(sid, record, text) for sid, (record, text) in self.inventory.items()]
+        entries = dict(self.inventory)
         entries.update({sid: (record, None) for sid, record in self.dirty.items()})
         return [(sid, record, text) for sid, (record, text) in entries.items()]
+
+    def drop_inventory(self):
+        """Let go of the old path's inventory (the host's, once the Catalog serves): what is live stays in memory."""
+        self.inventory = None
+
+    def forget_cached(self):
+        """After a failed write or a rollback, what the table holds is unknown here: the inventory is dropped (the next
+        old-path read decodes the table again) and no last write stays kept (each is written once more)."""
+        self.inventory = None
+        if self.session_cache:
+            self.session_cache = {}
+
+    def keep_live(self):
+        """Keep only the live sessions' last writes (``keep_record``, the host's live set): a session that ended or
+        moved on leaves session_cache here, so it holds what is live, never what was."""
+        keep, kept = self.keep_record, self.session_cache
+        if keep is None or not kept:
+            return
+        for sid in [sid for sid in kept if not keep(sid)]:
+            del kept[sid]
+
+    def records_by_key(self, sids=None):
+        """``(sid, record, text)`` for these sids (None: every record), each read by its key when its turn comes, in
+        table order, kept nowhere: a record rewritten after its turn is not yielded again, one rewritten before it is
+        yielded as it then is. The open batch's record is yielded as :meth:`get` gives it (``text`` None); a missing
+        record is skipped, and an undecodable one is named in ``unreadable_sessions`` and skipped. Memory: the ids
+        being walked, never their records."""
+        if sids is None:
+            ordered = [sid for (sid,) in self.db.execute('SELECT sid FROM sessions ORDER BY rowid')]
+            found = set(ordered)
+            ordered += [sid for sid in self.dirty if sid not in found]  # new in the open batch
+        else:
+            wanted, chosen = sorted(set(sids)), []
+            for start in range(0, len(wanted), 500):
+                part = wanted[start:start + 500]
+                chosen.extend(tuple(row) for row in self.db.execute(
+                    f"SELECT rowid, sid FROM sessions WHERE sid IN ({','.join('?' * len(part))})", part))
+            ordered = [sid for _, sid in sorted(chosen)]
+            listed = set(ordered)
+            ordered += [sid for sid in wanted if sid in self.dirty and sid not in listed]  # new in the open batch
+        for sid in ordered:
+            if sid in self.dirty:
+                yield sid, self.get('sessions', sid), None
+                continue
+            row = self.db.execute('SELECT CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
+            if row is None:
+                continue
+            try:
+                text = row[0].decode('utf-8')
+                record = self.decode_session(text)
+            except (ValueError, TypeError, AttributeError, RecursionError) as error:
+                self.unreadable_sessions[sid] = type(error).__name__
+                continue
+            yield sid, record, text
 
     @staticmethod
     def fresh(record, text=None):
@@ -580,16 +649,29 @@ class Store:
         return json.loads(text if text is not None else json.dumps(record, ensure_ascii=False))
 
     def cache_sessions(self, written):
-        """Committed record writes enter the cache in commit order: INSERT OR REPLACE moves a row to the table's end,
-        and so does this. Anything unexpected drops the cache rather than leave it unlike the table."""
-        if self.session_cache is None:
+        """Committed record writes enter the old path's inventory, while one is held, in commit order (INSERT OR
+        REPLACE moves a row to the table's end, and so does this); under group sync (a ``record_filter``), a live
+        session's write (``keep_record``) becomes its kept last write, line R2's comparison base. Inline, with no
+        inventory held, a write decodes nothing here. Anything unexpected drops both rather than leave either unlike
+        the table."""
+        inventory, kept = self.inventory, self.session_cache
+        keep = self.keep_record if self.record_filter is not None and kept is not None else None
+        if inventory is None and keep is None:
             return
         try:
             for sid, text in written:
-                self.session_cache.pop(sid, None)
-                self.session_cache[sid] = (json.loads(text), text)
+                record = None
+                if inventory is not None:
+                    record = json.loads(text)
+                    inventory.pop(sid, None)
+                    inventory[sid] = (record, text)
+                if keep is not None:
+                    if keep(sid):
+                        kept[sid] = (record if record is not None else json.loads(text), text)
+                    else:
+                        kept.pop(sid, None)
         except Exception:
-            self.session_cache = None
+            self.forget_cached()
 
     def result_seen(self, sid, identity):
         return self.db.execute('SELECT 1 FROM results WHERE sid=? AND identity=?', (sid, identity)).fetchone() is not None

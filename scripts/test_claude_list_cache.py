@@ -142,7 +142,7 @@ def test_the_cache_is_the_table_after_every_host_write(tmp_path):
         host, serving, session, _ = await setup(tmp_path)
         store = host.store
         try:
-            assert store.session_cache is not None  # filled at open, before anything reads it
+            assert store.inventory is None  # line E (slice 6): nothing is held at open; agree() fills it, as the old path
             a1 = stored(1, program='[ap:AAAAAA]', socket='x [ap:SOCKET] y')
             a2 = stored(2, labels={'program_core': 'AAAAAA', 'title': 'w2'}, last_activity_at=NOW - 30 * 86400,
                         first_launched_at=NOW - 31 * 86400)
@@ -170,7 +170,7 @@ def test_the_cache_is_the_table_after_every_host_write(tmp_path):
                 store.put('sessions', b1['native_uuid'], {**b1, 'state': 'exited', 'owner': 'gone', 'exit_code': 0})
                 store.put('sessions', n1['native_uuid'], n1)
                 await agree(host, modes)
-                assert store.session_cache[b1['native_uuid']][0]['state'] == 'ready'  # not committed yet
+                assert store.inventory[b1['native_uuid']][0]['state'] == 'ready'  # not committed yet
             await agree(host, modes)
             assert [sid for sid, _ in table(store)][-2:] == [b1['native_uuid'], n1['native_uuid']]
 

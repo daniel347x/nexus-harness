@@ -2247,7 +2247,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. The walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched), else, during a first build or a restage or after an older writer, every record; tombstones and finished records (finished_at_start) are skipped and counted in startup. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. No record is held at open: the walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched), else, during a first build or a restage or after an older writer, every record, each read by its key and kept nowhere; tombstones and finished records (finished_at_start) are skipped and counted in startup, undecodable ones named. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2282,8 +2282,10 @@ class Host:
         self.publish_start_receipt('initializing')  # BEFORE Store open/reconstruction, never an early endpoint
         self.store = Store(self.root)
         self.startup.update(self.store.startup_timings)
-        self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
+        # Line E (slice 6): no record is held at open. Under group sync the store keeps the last write of each session
+        # this core holds (line R2's comparison base), and only those (lifecycle_tick lets go of the rest).
+        self.store.keep_record = lambda sid: sid in self.sessions
         self.stdio_proof = stdio_proof
         self.stdio_probe = stdio_probe or (None if auth_check or launch_builder or stdio_proof is not None
                                           else stdio_probe_check)
@@ -2351,34 +2353,33 @@ class Host:
         # Tombstones and finished records are skipped (read, never changed): reconstruction would leave them exactly as
         # they are. A settled card the Catalog vouches for is not even read (walk_at_start), so startup does not
         # grow with history; during a first build or a restage, or after an older writer, every record is judged.
+        # Each walked record is read by its key when its turn comes and kept nowhere (line E, slice 6).
         stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
-        for sid, error in self.store.unreadable_sessions.items():
-            self.warm['uncertain'].append('cc-' + sid)
-            self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
-                key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
-                    'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
         unsettled = self.unsettled_at_start()
-        walk = self.walk_at_start(unsettled)  # by index when the Catalog serves (line E); else every record
-        self.startup['walk'] = 'whole' if walk is None else 'index'
-        if walk is None:
-            walk = [(stored, text) for _, stored, text in self.store.cached_sessions()]
-        for stored, text in walk:
-            if stored.get('archived'):
+        wanted = self.walk_at_start(unsettled)  # by index: the sids the start owes (line E); None: every record
+        self.startup['walk'] = 'whole' if wanted is None else 'index'
+        self.store.unreadable_sessions = {}
+        for _, record, _ in self.store.records_by_key(wanted):
+            if record.get('archived'):
                 continue
             try:
-                finished = unsettled is not None and self.finished_at_start(stored, *unsettled)
+                finished = unsettled is not None and self.finished_at_start(record, *unsettled)
             except Exception:
                 finished = False  # a record shape the rule cannot read is reconstruction's to judge and mark
             if finished:
                 self.startup['finished_skipped'] += 1
                 continue
-            record = self.store.fresh(stored, text)  # never mutate the committed record cache before commit
-            self.startup['reconstructed'] += 1
+            self.startup['reconstructed'] += 1  # the record is this walk's own decoded copy: nothing else holds it
             try:
                 self.reconstruct(record)
             except Exception as error:
                 self.reconstruction_failed(record, error)
+        for sid, error in self.store.unreadable_sessions.items():  # the undecodable records this walk read
+            self.warm['uncertain'].append('cc-' + sid)
+            self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
+                key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
+                    'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
         self.startup['reconstruct_ms'] = round((time.monotonic() - reconstruct_at) * 1000, 3)
         self.startup['stream_ends_seeded'] = self.store.db.execute(
             'SELECT COUNT(*) FROM stream_ends').fetchone()[0] - stream_ends_before
@@ -2901,10 +2902,10 @@ class Host:
     #   id=opc@Host.walk_at_start,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The start by index: every card not settled and not a tombstone, every conversation the agenda names (open recoveries, armed watches) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.unverified: what another writer touched); None (walk every record) while a first build or a restage is pending, after an older writer, or with the start's facts unknown. Never reads history.,
+    #   comment=The start by index: the sids of every card not settled and not a tombstone, every conversation the agenda names (open recoveries, armed watches) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.unverified: what another writer touched); None (walk every record) while a first build or a restage is pending, after an older writer, or with the start's facts unknown. Never reads history; the caller reads each record by its key.,
     # ]
     def walk_at_start(self, unsettled):
-        """The records this start walks, as ``(stored record, its text)``, in table order: every card not settled and
+        """The sids this start walks (the caller reads each by its key, in table order): every card not settled and
         not a tombstone, every conversation ``unsettled`` names, and every record the Catalog cannot vouch for yet (a
         pending repair's records whose card is missing or behind: what another writer touched, [ap:BQKQDF] 95). None,
         and the caller walks every record, while a first build or a restage is pending (no card can be trusted), after
@@ -2919,7 +2920,7 @@ class Host:
         sids, watched = unsettled
         wanted = set(self.card_sids("settled=0 AND phase!='tombstone'")) | set(sids) | set(unverified)
         wanted |= {execution[3:] for execution, _ in watched if isinstance(execution, str) and execution.startswith('cc-')}
-        return [(record, text) for _, record, text in self.stored(wanted)]
+        return wanted
 
     CARD_SELECTIONS = {"state='ownership_unknown'": lambda record: record.get('state') == 'ownership_unknown',
                        'forget_pending=1': lambda record: bool(record.get('forget_pending')),
@@ -2936,13 +2937,20 @@ class Host:
         return [sid for (sid,) in self.store.db.execute(f'SELECT sid FROM cards WHERE {condition}')]
 
     def cards_where(self, condition):
-        """The sids one of the cards' indexes selects (CARD_SELECTIONS) while the Catalog serves; otherwise (a first
-        build, a restage, a repair after another writer: item 89's window) the same rule over the record cache."""
+        """The sids one of the cards' indexes selects (CARD_SELECTIONS), from the cards whenever they can answer: while
+        the Catalog serves, its index alone; while it repairs (another writer's records, a failed card), its index for
+        every card it vouches for and the rule over each record it cannot (``Cards.unverified``, each read by its key);
+        the open batch's records always by the rule. Only during a first build (no card answers yet: item 89's
+        window, [ap:BQKQDF] 95) the rule over the old path's inventory, which lives only that long."""
         catalog_ = getattr(self, 'catalog', None)
-        if catalog_ is not None and catalog_.serving():
-            return self.card_sids(condition)
         rule = self.CARD_SELECTIONS[condition]
-        return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
+        doubt = () if catalog_ is None or catalog_.ready else catalog_.unverified()
+        if catalog_ is None or doubt is None:
+            return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
+        doubt = set(doubt) | set(self.store.dirty)
+        chosen = set(self.card_sids(condition)) - doubt
+        chosen.update(sid for sid, record, _ in self.store.records_by_key(doubt) if rule(record))
+        return sorted(chosen)
 
     def records_where(self, condition):
         """``{sid: its stored record}`` (fresh objects, in table order) for one cards selection (:meth:`cards_where`):
@@ -2950,29 +2958,10 @@ class Host:
         return {sid: record for sid, record, _ in self.stored(self.cards_where(condition))}
 
     def stored(self, sids):
-        """``[(sid, record, text)]``: these sids' stored records read by their keys, fresh, in table order as
-        ``Store.cached_sessions`` lists them (the open batch's record as ``Store.get`` gives it, its text None). A
-        missing record is skipped, and so is an undecodable one (``Store.session_records`` names it)."""
-        found, chosen = sorted(set(sids)), []
-        for start in range(0, len(found), 500):
-            part = found[start:start + 500]
-            chosen.extend(tuple(row) for row in self.store.db.execute(
-                f"SELECT rowid, sid FROM sessions WHERE sid IN ({','.join('?' * len(part))})", part))
-        dirty, rows = self.store.dirty, []
-        ordered = [sid for _, sid in sorted(chosen)]
-        listed = set(ordered)
-        ordered += [sid for sid in found if sid in dirty and sid not in listed]  # new in the open batch
-        for sid in ordered:
-            if sid in dirty:
-                rows.append((sid, self.store.get('sessions', sid), None))
-                continue
-            row = self.store.db.execute('SELECT CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
-            try:
-                text = row[0].decode('utf-8')
-                rows.append((sid, self.store.decode_session(text), text))
-            except (ValueError, TypeError, AttributeError, RecursionError):
-                continue
-        return rows
+        """``[(sid, record, text)]``: these sids' stored records read by their keys, fresh, in table order
+        (``Store.records_by_key``: the open batch's record as ``Store.get`` gives it, its text None; a missing record
+        skipped, an undecodable one skipped and named in ``unreadable_sessions``)."""
+        return list(self.store.records_by_key(sids))
 
     # @beacon[
     #   id=opc@Host.finished_at_start,
@@ -3224,10 +3213,12 @@ class Host:
         return base
 
     def account_status(self):
-        """Default for future starts and actual logins still held by native process owners."""
+        """Default for future starts and actual logins still held by native process owners. A stored record's process
+        can be alive only while its owner is not proved gone, so only the unsettled cards' records are read, each by
+        its key (line E, [ap:BQKQDF] 87(1)), beside the live sessions this core holds."""
         from .accounts import selected_account
         accounts = {}
-        stored = {r['native_uuid']: r for _, r, _ in self.store.cached_sessions()}
+        stored = {r['native_uuid']: r for r in self.records_where("settled=0 AND phase!='tombstone'").values()}
         stored.update({sid: session.record for sid, session in self.sessions.items()})
         for sid, record in stored.items():
             session = self.sessions.get(sid)
@@ -3336,9 +3327,16 @@ class Host:
                 **({'fork_login': decision} if decision is not None else {})}
 
     async def expiry_peer(self, failed):
-        """Resolve enrolled native identities off-loop; pass only local quota evidence."""
+        """Resolve enrolled native identities off-loop; pass only local quota evidence: the Catalog's quota candidates
+        (contract rev 1 §4, item 78: each login's 4 newest frames, all ``recovery_peer``'s ``quota_snapshot`` can choose
+        from) while it serves, the old path's inventory otherwise (line E, [ap:BQKQDF] 87(1)); each live session as
+        this core holds it."""
         from .accounts import ANNUAL_OAUTH, known_login_expiry, recovery_peer
-        rows = {sid: record for sid, record, _ in self.store.cached_sessions()}
+        catalog_ = getattr(self, 'catalog', None)
+        if catalog_ is not None and catalog_.serving():
+            rows = {row.get('native_uuid'): row for row in catalog_.answer('quota', {})['stored']}
+        else:
+            rows = {sid: record for sid, record, _ in self.store.cached_sessions()}
         rows.update((sid, session.record) for sid, session in self.sessions.items())
         frames = [{k: row.get(k) for k in ('execution_id', 'last_rate_limit_info', 'last_rate_limit_account',
                                            'last_rate_limit_at', 'last_rate_limit_cursor')}
@@ -3987,11 +3985,16 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
+    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the old path's record inventory is let go once the Catalog serves and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
             return
+        # Line E (slice 6, [ap:BQKQDF] 89 and 95): the old path's inventory lives only while the Catalog is not serving;
+        # the store keeps the last writes of the sessions this core holds and no others.
+        if self.store.inventory is not None and self.catalog is not None and self.catalog.serving():
+            self.store.drop_inventory()
+        self.store.keep_live()
         self.channel_storage_tick()
         now = self.monotonic()
         if now >= self.next_observer_publish:
