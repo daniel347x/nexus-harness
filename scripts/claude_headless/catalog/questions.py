@@ -120,7 +120,7 @@ def _rows(context, entries, fields):
         if fields == 'card':
             rows.append(json.loads(entry['card']))
             continue
-        found = v1.stored_record(context.db, entry['sid'])
+        found = v1.stored_record(context.db, entry['sid'], strict=False)
         if found is None:
             continue
         row = v1.render(context, entry, found[1])
@@ -381,7 +381,7 @@ def _quota_rows(context, sids):
     """Record-shaped rows, in sid order: every field the quota choosing rule reads, as the record holds it."""
     rows = []
     for sid in sorted(set(sids)):
-        found = v1.stored_record(context.db, sid)
+        found = v1.stored_record(context.db, sid, strict=False)
         if found is not None:
             rows.append({key: found[1][key] for key in QUOTA_FIELDS if key in found[1]})
     return rows
@@ -406,7 +406,8 @@ def quota(db, **params):
     for key, group in groups:
         if group['annual'] is None and (identity is None or group['account'] is None
                                         or group['account'].get('identity') == identity):
-            stored.extend(_top4(_newest(context.db, key, 0) + _newest(context.db, key, 1)))
+            # Timed frames only: a frame with no time is never a candidate ([ap:BQKQDF] item 58).
+            stored.extend(_top4(_newest(context.db, key, 0, finite=True) + _newest(context.db, key, 1, finite=True)))
     answer = {'stored': _quota_rows(context, [row[0] for row in stored]), 'annual': None, **_head(context)}
     if annual is not None:
         mine = [(key, group) for key, group in groups if group['annual'] is not None

@@ -33,7 +33,7 @@ CARD_FORMAT = 1
 """This module's derivation of the columns and body: bumped with any change, beside ``rules.RULES_VERSION``."""
 DERIVATION = f'{rules.RULES_VERSION}.{CARD_FORMAT}'
 COALESCE_SECONDS = 1.0
-STEP_SECONDS = 0.02       # one background step's work budget; B6 allows 50 ms
+STEP_SECONDS = 0.012      # one background step's work budget (its commit adds a sync); B6 allows 50 ms
 STEP_ROWS = 64            # session rows read per fetch inside a step
 INLINE_CHECK = 2000       # at attach, rows written since the last pass are checked inline up to this many
 MEMORY = 1024             # last-written card signatures kept; a miss reads the card row back

@@ -55,10 +55,19 @@ def decode_record(raw):
     return Store.decode_session(raw)
 
 
-def stored_record(db, sid):
-    """(rowid, record) of one session, or None; an undecodable record raises, as ``Store.get`` does."""
+def stored_record(db, sid, *, strict=True):
+    """(rowid, record) of one session, or None. An undecodable record raises, as ``Store.get`` does (``state``);
+    with ``strict=False`` it is None, as an inventory omits it (``Store.session_records``), even when its bytes were
+    damaged in place after its card was written."""
     row = db.execute('SELECT rowid, CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
-    return None if row is None else (row[0], decode_record(row[1]))
+    if row is None:
+        return None
+    try:
+        return row[0], decode_record(row[1])
+    except (ValueError, TypeError, RecursionError):
+        if strict:
+            raise
+        return None
 
 
 class Context:
@@ -263,7 +272,7 @@ def candidates(context, selection, after, upper, plan_key=None):
 # ----------------------------------------------------------------------------------------------------- list
 
 def _row(context, params, entry):
-    found = stored_record(context.db, entry['sid'])
+    found = stored_record(context.db, entry['sid'], strict=False)
     if found is None:
         return None
     value = render(context, entry, found[1])
@@ -293,7 +302,7 @@ def list_v1(db, params, **context):
         upper = db.execute('SELECT max(sid) FROM cards').fetchone()[0]
         found = []
         for entry in candidates(context, selection, None, upper):
-            stored = stored_record(db, entry['sid'])
+            stored = stored_record(db, entry['sid'], strict=False)
             if stored is not None:
                 found.append((stored[0], entry, stored[1]))
         found.sort(key=lambda item: item[0])  # the table's order, as the record cache holds it

@@ -1496,6 +1496,23 @@ The host's read side, built on branch `host-architecture` to contract rev 1 (Wor
 
 ### Line A · store and cards
 
+Table `cards` (`scripts/claude_headless/catalog/`): one row per decodable session record, written by the store's
+`record_hook` inside that record's own transaction, in a savepoint, so a failure in deriving a card never fails the
+record write; the session is repaired by the next background step. `catalog_meta` holds the change number (`version`),
+the store token, the rules version, the rowid watermark and the rollout switch (`reader`). An activity-only change is
+coalesced: written with the next other change, or by the first write a second or more later. The live fields
+`Host.state` adds ride on the card and are touched when they change with no record write.
+
+A first build, a repair after another writer (rows past the watermark), and a restage after a rules change run in
+background steps of about 12 ms, never at start-up. Until every record has its card, `health` does not announce
+`catalog` or `questions`, and `list`, `state` and `program_activity` answer from the old path. Its state is
+`health.catalog_state`.
+
+From cards: v1 `list` (today's rows, paging and cursors; a window walks a cached plan from four index probes), `state`,
+`program_activity`, and the six questions (§4 of contract [ap:HHYXMF], with rulings [ap:BQKQDF] 38–52). A window, the
+`fault` set and quota candidates are answered from their indexes, never by a scan. Proofs: `scripts/test_claude_catalog_*.py`.
+Live-store check, read-only: `python3 scripts/claude_catalog_compare.py --scratch ‹empty ext4 folder›`.
+
 ### Line B · the Reader
 
 ### Line C1 · seats
