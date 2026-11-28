@@ -472,6 +472,14 @@ def list_program(record):
     return core if isinstance(core, str) and _PROGRAM_CORE.fullmatch(core) else None
 
 
+# Observer publication is background bookkeeping: one pass every OBSERVER_PUBLISH_CADENCE seconds (its own outage retry
+# is 30 s) over only the rows still due, filtered in SQLite, since each operation row can hold megabytes of evidence
+# and decoding every finished or disabled one each second once took most of the host's single event loop.
+OBSERVER_PUBLISH_CADENCE = 10
+OBSERVER_PUBLICATION_DUE = ("coalesce(json_type(body, '$.publication_enabled'), '') != 'false' "
+                            "AND coalesce(json_extract(body, '$.publication.status'), '') != 'confirmed'")
+
+
 # @beacon[
 #   id=opc@list_view,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-seats,
@@ -2272,6 +2280,7 @@ class Host:
         self.collection_tasks = {}  # sid -> its running collection check (at most one per session)
         self.next_collection = monotonic() + collection_cadence
         self.next_orphan_check = monotonic() + 60
+        self.next_observer_publish = 0  # due on the first lifecycle tick, then every OBSERVER_PUBLISH_CADENCE
         self.root, self.socket_path = Path(root), Path(socket_path)
         private_dir(self.root)
         from .host_start import start_admission
@@ -3928,14 +3937,16 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-second channel free-space observation plus independent observer publication, every-live-process collection and the 60 s orphan recheck; zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
+    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only rows still due, filtered in SQLite), every-live-process collection and the 60 s orphan recheck; zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
             return
         self.channel_storage_tick()
         now = self.monotonic()
-        self.publish_observer_reports()
+        if now >= self.next_observer_publish:
+            self.next_observer_publish = now + OBSERVER_PUBLISH_CADENCE
+            self.publish_observer_reports()
         if now >= self.next_orphan_check:
             self.next_orphan_check = now + 60
             self.recheck_orphans()
@@ -3986,8 +3997,9 @@ class Host:
         self.disk_full_sessions.intersection_update(self.sessions)
 
     def publish_observer_reports(self):
-        """Publication is background bookkeeping, never native work or a switch dependency."""
-        for record in self.store.records('observer_recoveries'):
+        """Publication is background bookkeeping, never native work or a switch dependency. Only rows still due are
+        read (OBSERVER_PUBLICATION_DUE); the checks below stay exact for each row returned."""
+        for record in self.store.records('observer_recoveries', where=OBSERVER_PUBLICATION_DUE):
             if record.get('publication_enabled') is False or record.get('publication', {}).get('status') == 'confirmed':
                 continue
             operation_id = record['operation_id']

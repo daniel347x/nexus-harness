@@ -37,6 +37,10 @@ RETRY = 30          # the publication/notice outage cadence
 SOON = 5            # after a resume: look again once the resumed Conductor is ready
 SCAN = 5            # how often the tick reads the operation rows
 OPEN = ('due', 'sending')
+# The tick decodes only rows holding a notice still open: an operation row can carry megabytes of switch evidence.
+OPEN_NOTICE_ROWS = ("json_type(body, '$.conductor_notices') = 'object' AND EXISTS (SELECT 1 FROM "
+                    "json_each(body, '$.conductor_notices') WHERE json_extract(value, '$.status') IN ("
+                    + ', '.join(f"'{status}'" for status in OPEN) + "))")
 ROWS_SHOWN = 12
 ENDED = {'stopped': 'ended', 'detached': 'ended',
          'raced_completion': 'it ended on its own as the switch ran: read its result',
@@ -151,7 +155,7 @@ class ConductorNotices:
         if now < self.next_scan:
             return
         self.next_scan = now + SCAN
-        for record in self.store.records('observer_recoveries'):
+        for record in self.store.records('observer_recoveries', where=OPEN_NOTICE_ROWS):
             for program, entry in (record.get('conductor_notices') or {}).items():
                 if entry.get('status') not in OPEN or now < (entry.get('next_attempt_at') or 0):
                     continue

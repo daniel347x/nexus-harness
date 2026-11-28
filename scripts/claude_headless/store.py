@@ -553,13 +553,19 @@ class Store:
     def receipts(self, sid):
         return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
 
-    def records(self, table, sid=None):
+    def records(self, table, sid=None, where=None):
+        """Every decoded body of one projection table (or of one sid). ``where`` is a fixed SQL condition written by
+        the caller, never outside text: a background pass uses it so SQLite skips the rows it could never act on and
+        only those it could are decoded on the host's one event loop."""
         if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries',
                          'watch_coverage', 'watch_notices'):
             raise ValueError('unsupported projection table')
-        sql, args = f'SELECT body FROM {table}', ()
+        conditions, args = [], ()
         if sid is not None:
-            sql, args = sql + ' WHERE sid=?', (sid,)
+            conditions, args = ['sid=?'], (sid,)
+        if where is not None:
+            conditions.append(f'({where})')
+        sql = f'SELECT body FROM {table}' + (' WHERE ' + ' AND '.join(conditions) if conditions else '')
         return [json.loads(row[0]) for row in self.db.execute(sql, args)]
 
     def next_watch_revision(self):
