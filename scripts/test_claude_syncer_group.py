@@ -522,6 +522,55 @@ def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mo
     asyncio.run(scenario())
 
 
+def test_the_core_tail_waits_while_a_log_round_syncs_or_after_a_slow_sync():
+    """Clarification 110(3): the core's checkpoint tail waits while a log round's syncs are in flight on the Syncer's
+    thread, and until TAIL_QUIET_SECONDS after a slow tail or log round; past LOG_BOUND_FRAMES only a sync in flight
+    holds it, so the log stays bounded."""
+    sync = syncer.Syncer.__new__(syncer.Syncer)
+    sync.log_syncing, sync.tail_quiet_until, sync.tail_skipped, sync.tail_skips = False, 0.0, 0, {}
+    frames, bound = syncer.RESTART_FRAMES, syncer.LOG_BOUND_FRAMES
+    assert sync._tail_wait(frames) is None
+    sync.log_syncing = True
+    assert sync._tail_wait(frames) == sync._tail_wait(bound) == 'log_sync_in_flight'  # even past the bound
+    sync.log_syncing, sync.tail_quiet_until = False, time.monotonic() + 60
+    assert sync._tail_wait(frames) == 'recently_slow'
+    assert sync._tail_wait(bound) is None                                     # the log's bound
+    sync.tail_quiet_until = time.monotonic() - .001
+    assert sync._tail_wait(frames) is None
+    sync._tail_skip('recently_slow')
+    sync._tail_skip('recently_slow')
+    assert (sync.tail_skipped, sync.tail_skips) == (2, {'recently_slow': 2})
+
+
+def test_a_slow_device_holds_the_core_tail_and_the_log_still_restarts_within_its_bound(tmp_path, mode, monkeypatch):
+    """Clarification 110(3) on a live host: with every sync counted slow the core's tail stays held, so no tail runs
+    below the log's bound; the log still restarts once it passes the bound, and never grows far past it."""
+    mode('group')
+    monkeypatch.setattr(syncer, 'RESTART_FRAMES', 64)  # the fixture's scale; the host's own is 4096
+    monkeypatch.setattr(syncer, 'TAIL_FRAMES', 64)
+    monkeypatch.setattr(syncer, 'BULK_FRAMES', 16)
+    monkeypatch.setattr(syncer, 'TAIL_SLOW_MS', 0.0)           # every tail and log round counts as slow ...
+    monkeypatch.setattr(syncer, 'TAIL_QUIET_SECONDS', 3600.0)  # ... so the tail stays held all run ...
+    monkeypatch.setattr(syncer, 'LOG_BOUND_FRAMES', 512)       # ... except past the log's bound
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sessions = [await launch(host, tmp_path) for _ in range(3)]
+            await asyncio.gather(*(send(session, 'stream 600 300') for session in sessions))
+            for session in sessions:
+                await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            health = (await host.dispatch({'method': 'health'}))['sync']
+            tail, log = health['checkpoints']['tail'], health['log_bytes']
+            assert tail['skipped_by'].get('recently_slow', 0) > 0 and tail['bound_runs'] >= 1, tail
+            assert tail['slow'] >= tail['count'] >= 1 and health['log_round_ms']['count'] > 0, tail
+            assert log['restarts'] >= 1, log
+            page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
+            largest = (log['largest'] - 32) / (page + 24)  # frames at the file's high-water mark
+            assert 512 <= largest < 4096, (largest, log)  # it waited for its bound, and stayed near it
+            assert largest * 2 <= log['frames_written'], (largest, log)  # reused: never one log of the whole run
+    asyncio.run(scenario())
+
+
 # ----------------------------------------- clarification 105: no sync on the read path; the barrier syncs what it needs
 
 def test_reads_make_no_sync_and_a_barrier_syncs_what_its_session_read(tmp_path, mode, monkeypatch):
@@ -627,10 +676,12 @@ def test_the_subagent_cursor_from_none_writes_at_once_and_between_cursors_is_hel
     assert records('s', {**base, 'last_subagent_cursor': 'i:3'}) is True  # nothing to compare against: written
 
 
-def test_a_record_flush_step_writes_at_most_its_limit_and_the_oldest_first():
-    """Clarification 104 (B6): one flush step writes at most FLUSH_LIMIT held records, the oldest first; a step that
-    stops there leaves due_left, so the next step comes at once; a record not yet due waits; a clean stop writes all."""
-    batches = []
+def test_a_record_flush_step_writes_about_its_time_budget_and_the_overdue_first():
+    """Clarification 110(2) (B6): one flush step writes as many due records as about FLUSH_BUDGET_MS of writing allows
+    (the budget over the measured cost of one record write, at least one), overdue ones first and the oldest first,
+    whatever order they were held in; a step that stops there leaves due_left, so the next comes at once; a record
+    not yet due waits; a clean stop writes all; the cost of a write follows what the steps measure."""
+    batches, cost = [], [0.0]
 
     class Store:
         session_cache, depth = {}, 0
@@ -644,25 +695,43 @@ def test_a_record_flush_step_writes_at_most_its_limit_and_the_oldest_first():
         def put(self, table, sid, record):
             assert table == 'sessions'
             batches[-1].append(sid)
+            time.sleep(cost[0])
 
     class Session:
         def __init__(self, sid):
             self.record = {'native_uuid': sid}
-    records, limit = syncer._Records(Store()), syncer.FLUSH_LIMIT
-    sessions = {f's{n:03d}': Session(f's{n:03d}') for n in range(2 * limit + 5)}
-    due = time.monotonic() - syncer.FLUSH_SECONDS
-    for n, (sid, session) in enumerate(sessions.items()):
-        records.held[sid] = (due + n * 1e-6, session.record)  # held in order of first hold, as hold() keeps them
+    records = syncer._Records(Store())
+    now = time.monotonic()
+    sessions = {}
+    for n in range(6):                            # due (held 220 ms), held first
+        sid = f'due{n}'
+        sessions[sid] = Session(sid)
+        records.held[sid] = (now - .22 + n * 1e-4, sessions[sid].record)
+    for n in (3, 0, 9, 1, 8, 2, 7, 4, 6, 5):      # overdue (held over 250 ms), held after them and out of order
+        sid = f'late{n}'
+        sessions[sid] = Session(sid)
+        records.held[sid] = (now - .4 + n * 1e-3, sessions[sid].record)
     sessions['young'] = Session('young')
-    records.hold('young', sessions['young'].record)           # held just now: not due
-    names = sorted(sid for sid in sessions if sid != 'young')
-    assert records.flush(sessions) == limit and records.due_left and batches[-1] == names[:limit]
-    assert records.flush(sessions) == limit and records.due_left and batches[-1] == names[limit:2 * limit]
-    assert records.flush(sessions) == 5 and not records.due_left and batches[-1] == names[2 * limit:]
-    assert list(records.held) == ['young'] and records.flush(sessions) == 0 and not records.due_left
+    records.hold('young', sessions['young'].record)  # held just now: not due
+    late, due = [f'late{n}' for n in range(10)], [f'due{n}' for n in range(6)]
+
+    def step():
+        records.record_ms = syncer.FLUSH_BUDGET_MS / 4  # pinned: a budget of four writes a step
+        return records.flush(sessions)
+    assert step() == 4 and records.due_left and batches[-1] == late[:4]
+    assert step() == 4 and records.due_left and batches[-1] == late[4:8]
+    assert step() == 4 and records.due_left and batches[-1] == late[8:] + due[:2]
+    assert step() == 4 and not records.due_left and batches[-1] == due[2:]
+    assert list(records.held) == ['young'] and step() == 0 and not records.due_left
     assert records.flush(sessions, everything=True) == 1 and batches[-1] == ['young'] and not records.held
     view = records.view()
-    assert (view['flushed'], view['flushes'], view['capped'], view['flush_limit']) == (2 * limit + 6, 4, 2, limit)
+    assert (view['flushed'], view['flushes'], view['capped'], view['flush_budget_ms']) == (17, 5, 3, syncer.FLUSH_BUDGET_MS)
+    records.record_ms, cost[0] = .01, .002        # a budget of 500 writes; each now takes 2 ms
+    for sid in due[:3]:
+        records.held[sid] = (now - .3, sessions[sid].record)
+    assert records.flush(sessions) == 3 and not records.due_left
+    assert records.record_ms > .5                 # measured: the next step's count follows (about 8 now, not 500)
+    assert max(1, int(syncer.FLUSH_BUDGET_MS / records.record_ms)) <= 9
 
 
 def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_path, mode, monkeypatch):
@@ -674,8 +743,9 @@ def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_
     checks, flush = [], syncer._Records.flush
 
     def checked(self, sessions, everything=False):
+        limit = max(1, int(syncer.FLUSH_BUDGET_MS / max(self.record_ms, .001)))
         count = flush(self, sessions, everything)
-        assert everything or count <= syncer.FLUSH_LIMIT  # one step writes at most its limit (clarification 104)
+        assert everything or count <= limit  # one step writes about its time budget (clarification 110(2))
         if count and not self.store.depth:
             for sid, session in sessions.items():
                 if sid not in self.held:  # at every flush the stored record equals memory

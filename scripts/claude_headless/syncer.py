@@ -21,11 +21,16 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
 - **The log restarts** (item 94(a)): a checkpoint thread copies the log back on its own connection, PASSIVE only, a
   thousand frames at a time; once the log holds ``RESTART_FRAMES`` frames the core's thread, right after a commit,
   copies the few frames left itself (one PASSIVE checkpoint that never waits on a lock: two syncs), so its next write
-  transaction restarts the log (SQLite syncs the log's header then). Each is counted by site.
+  transaction restarts the log (SQLite syncs the log's header then). Each is counted by site. So that a device stall
+  never becomes a long step on the core's thread (clarification 110(3)), the core skips that tail while a log round's
+  syncs are in flight on the Syncer's thread, and for ``TAIL_QUIET_SECONDS`` after a tail or a log round took over
+  ``TAIL_SLOW_MS``; the log then grows until the device recovers, and past ``LOG_BOUND_FRAMES`` only a sync in flight
+  holds the tail, so the log stays bounded.
 - **R2.13's second slice:** ``Store.batch`` writes a session record only when it changed beyond the volatile keys
-  since its last write (:class:`_Records`); a held record is written within 250 ms (at most ``FLUSH_LIMIT`` a flush
-  step, clarification 104), by its next real change, or at a clean stop, and :func:`rederive` restores those keys from
-  committed events after a crash or a rolled-back read.
+  since its last write (:class:`_Records`); a held record is written once due (held 200 ms) by its session's own next
+  batch, else by a flush step (about ``FLUSH_BUDGET_MS`` of writing a step, overdue records first: clarification
+  110(2)), so within about 250 ms; also by its next real change, or at a clean stop. :func:`rederive` restores those
+  keys from committed events after a crash or a rolled-back read.
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
 a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one, the next event's seq jumps
@@ -67,13 +72,17 @@ LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at lea
 BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)
 RESTART_FRAMES = 4096           # a log this long is finished by the core, so that it restarts (item 94(a))
 TAIL_FRAMES = 256               # ... when at most this many frames are left to copy
+TAIL_SLOW_MS = 25.0             # a tail (or a log round's syncs) this slow says the device stalls (clarification 110(3)):
+TAIL_QUIET_SECONDS = 2.0        # ... the core skips its tail this long after it, and while a log round syncs
+LOG_BOUND_FRAMES = 262_144      # past this (about 1 GiB at 4 KiB pages) a recent slowness no longer holds the tail
 CHECKPOINT_SECONDS = 5.0
 STALL_SECONDS = 5.0
 SEQ_FLOOR_GAP = 1_000_000
 TICK_SECONDS = .25              # the loop's own pass: the stall watch and retiring readers no session holds
 FLUSH_SECONDS = .25             # R2.13: a held record is written at most this long after its first held change
-FLUSH_STEP = .05                # the loop's flush pass
-FLUSH_LIMIT = 16                # records one flush step writes (clarification 104, B6); the rest go in the next step
+FLUSH_STEP = .05                # the loop's flush pass; a record held FLUSH_SECONDS - FLUSH_STEP is due
+FLUSH_BUDGET_MS = 5.0           # one flush step's writing time (clarification 110(2), B6); the rest go in the next step
+FLUSH_FIRST_MS = .5             # one record write's cost assumed until a flush step has measured it
 RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
@@ -310,12 +319,16 @@ def _volatile_only(record, last):
 #   id=opc@syncer._Records,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, a flush at most 250 ms later (at most FLUSH_LIMIT records a flush step, oldest first: clarification 104), or at a clean stop; record_hook and the cache follow the write.,
+#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, the count from the measured cost of a write) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write.,
 # ]
 class _Records:
     """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
     answers False to hold the write. The comparison base is the store's record cache, the record exactly as the table
     holds it (both record-write points keep it; a failure drops it, and then the record is written).
+
+    A held record is due once held ``FLUSH_SECONDS - FLUSH_STEP`` (200 ms). Its session's own next batch then writes
+    it (clarification 110(2): a streaming session's record never waits for a flush step, which a saturated loop runs
+    about once a turn); a session that stopped reading has it written by :meth:`flush`.
 
     ``last_subagent_cursor`` is held only between two non-null values. Its one reader, settlement's ``never_tasked``,
     decides only None against not-None, so a change from None to a cursor (or back) is written at once and that
@@ -326,9 +339,11 @@ class _Records:
         self.held = {}          # sid -> (monotonic first held, the record object held): in order of first hold
         self.forcing = None     # the sids a flush writes as they are
         self.written = self.skipped = self.flushed = self.flushes = self.dropped = self.errors = 0
-        self.capped = 0         # flush steps that stopped at FLUSH_LIMIT with due records left for the next step
+        self.carried = 0        # due records written by their own session's next batch
+        self.capped = 0         # flush steps that stopped at their time budget with due records left for the next
         self.due_left = False   # the last flush step left due records: the next comes at once
         self.flush_ms = _Hist()
+        self.record_ms = FLUSH_FIRST_MS  # one record write's cost in a flush step, a moving average
         self.oldest_ms = 0.0    # the longest a record stayed held before its write
 
     def __call__(self, sid, record):
@@ -337,9 +352,12 @@ class _Records:
             cache = self.store.session_cache
             last = cache.get(sid) if cache is not None else None
             if last is not None and last[1] is not None and _volatile_only(record, last[0]):
-                self.hold(sid, record)
-                self.skipped += 1
-                return False
+                entry = self.held.get(sid)
+                if entry is None or time.monotonic() - entry[0] < FLUSH_SECONDS - FLUSH_STEP:
+                    self.hold(sid, record)
+                    self.skipped += 1
+                    return False
+                self.carried += 1           # due: this batch writes it (clarification 110(2))
         entry = self.held.pop(sid, None)
         if entry is not None:
             self.oldest_ms = max(self.oldest_ms, (time.monotonic() - entry[0]) * 1000)
@@ -351,23 +369,27 @@ class _Records:
         self.held[sid] = (entry[0] if entry is not None else time.monotonic(), record)
 
     def flush(self, sessions, everything=False):
-        """Write the records held for a flush period, oldest first and at most ``FLUSH_LIMIT`` of them, so one flush
-        step stays short (clarification 104, for B6); ``due_left`` then says the next step comes at once.
-        ``everything`` (a clean stop, a fall back) writes all of them. One deferred batch, on the loop's thread. A
-        record whose session is gone or replaced is dropped: its own writes stand."""
+        """Write the due records (held 200 ms), overdue ones first (oldest first), as many as about
+        ``FLUSH_BUDGET_MS`` of writing allows (clarification 110(2), for B6): the budget over the measured cost of one
+        record write, at least one record; ``due_left`` then says the next step comes at once. ``everything`` (a clean
+        stop, a fall back) writes all of them. One deferred batch, on the loop's thread. A record whose session is
+        gone or replaced is dropped: its own writes stand."""
         self.due_left = False
         if not self.held or self.store.depth:
             return 0
         now = time.monotonic()
+        if everything:
+            chosen = list(self.held.items())
+        else:
+            chosen = sorted(((sid, entry) for sid, entry in self.held.items()
+                             if now - entry[0] >= FLUSH_SECONDS - FLUSH_STEP), key=lambda item: item[1][0])
+            limit = max(1, int(FLUSH_BUDGET_MS / max(self.record_ms, .001)))
+            if len(chosen) > limit:
+                chosen = chosen[:limit]
+                self.due_left = True
+                self.capped += 1
         due = []
-        for sid, (since, record) in list(self.held.items()):
-            if not everything:
-                if now - since < FLUSH_SECONDS - FLUSH_STEP:
-                    continue
-                if len(due) >= FLUSH_LIMIT:
-                    self.due_left = True
-                    self.capped += 1
-                    break
+        for sid, (since, record) in chosen:
             del self.held[sid]
             session = sessions.get(sid)
             if session is not None and session.record is record:
@@ -392,15 +414,18 @@ class _Records:
         finally:
             self.forcing = None
         done = time.monotonic()
+        ms = (done - started) * 1000
         self.flushed += len(due)
         self.flushes += 1
-        self.flush_ms.add((done - started) * 1000)
+        self.flush_ms.add(ms)
+        self.record_ms = .7 * self.record_ms + .3 * ms / len(due)  # the next step's count follows the device
         self.oldest_ms = max(self.oldest_ms, max((done - since) * 1000 for _, _, since in due))
         return len(due)
 
     def view(self):
         return {'written': self.written, 'held_writes': self.skipped, 'held_now': len(self.held),
-                'flushed': self.flushed, 'flushes': self.flushes, 'flush_limit': FLUSH_LIMIT, 'capped': self.capped,
+                'carried': self.carried, 'flushed': self.flushed, 'flushes': self.flushes,
+                'flush_budget_ms': FLUSH_BUDGET_MS, 'record_ms': round(self.record_ms, 4), 'capped': self.capped,
                 'dropped': self.dropped, 'errors': self.errors, 'flush_ms': self.flush_ms.view(),
                 'longest_held_ms': round(self.oldest_ms, 3)}
 
@@ -529,7 +554,11 @@ class Syncer:
         self.channel_syncs = self.first_syncs = self.stop_syncs = 0  # channel files synced: for barriers, owed, at stop
         self.log_frames_written = self.core_frames = 0  # the log's frames across its restarts, as the core saw them
         self.tail_checkpoints = self.tail_skipped = self.core_sync_count = 0
-        self.checkpoint_ms, self.tail_ms = _Hist(), _Hist()
+        # Clarification 110(3): the tail waits while a log round syncs (log_syncing, the Syncer's thread sets it) and
+        # until tail_quiet_until after a slow tail or log round; why each skip happened, by reason.
+        self.log_syncing, self.tail_quiet_until, self.tail_slow, self.tail_bound_runs = False, 0.0, 0, 0
+        self.tail_skips = {}
+        self.checkpoint_ms, self.tail_ms, self.log_round_ms = _Hist(), _Hist(), _Hist()
         self.inline_sites, self.core_sites = {}, {}
         self.barrier_ms, self.raw_lag_ms, self.channel_ms = _Hist(), _Hist(), _Hist()
         self.cpu = 0.0
@@ -697,7 +726,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._finish_log,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=Item 94(a) on the core's thread right after a commit: once the log holds RESTART_FRAMES frames and the checkpoint thread has left at most TAIL_FRAMES to copy, one PASSIVE checkpoint on the core's connection copies the rest (two syncs, never waiting: a held checkpoint lock or a busy log skips it), so the next write transaction restarts the log (SQLite syncs the header then, counted by site).,
+    #   comment=Item 94(a) on the core's thread right after a commit: once the log holds RESTART_FRAMES frames and the checkpoint thread has left at most TAIL_FRAMES to copy, one PASSIVE checkpoint on the core's connection copies the rest (two syncs, never waiting: a held checkpoint lock or a busy log skips it), so the next write transaction restarts the log (SQLite syncs the header then, counted by site). Clarification 110(3): it waits (skips, by reason) while a log round's syncs are in flight, and for TAIL_QUIET_SECONDS after a tail or a log round took over TAIL_SLOW_MS, so a device stall never becomes a long core step; past LOG_BOUND_FRAMES only a sync in flight holds it, so the log stays bounded.,
     # ]
     def _finish_log(self):
         frames, backfill, page, _, salt = self._shm()
@@ -709,26 +738,46 @@ class Syncer:
         self.core_frames = frames or 0
         if frames is None or frames < RESTART_FRAMES or not 0 < frames - backfill <= TAIL_FRAMES:
             return
+        wait = self._tail_wait(frames)
+        if wait is not None:
+            return self._tail_skip(wait)
         if not self.checkpoint_lock.acquire(blocking=False):
-            self.tail_skipped += 1
-            return
+            return self._tail_skip('checkpointing')
         try:
             started = time.monotonic()
+            bound_run = started < self.tail_quiet_until  # only the log's bound let it run
             try:
                 _, log, done = self.store.db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
             except sqlite3.Error:
-                self.tail_skipped += 1
-                return
+                return self._tail_skip('error')
+            ended = time.monotonic()
+            if (ended - started) * 1000 > TAIL_SLOW_MS:
+                self.tail_slow += 1
+                self.tail_quiet_until = max(self.tail_quiet_until, ended + TAIL_QUIET_SECONDS)
             if done <= backfill:
-                self.tail_skipped += 1
-                return
+                return self._tail_skip('nothing_copied')
             self.tail_checkpoints += 1
-            self.tail_ms.add((time.monotonic() - started) * 1000)
+            self.tail_bound_runs += bound_run
+            self.tail_ms.add((ended - started) * 1000)
             self._core_sync('checkpoint tail < ' + _site(), 2)  # the log's sync, then the database's
             with self.lock:
                 self._wal(_generation(salt), 32 + log * (page + 24))
         finally:
             self.checkpoint_lock.release()
+
+    def _tail_wait(self, frames):
+        """Clarification 110(3): why the core's checkpoint tail waits now (None: it may run). A log round syncing on
+        the Syncer's thread means the device is busy, so the tail's two syncs would queue behind it; a recent slow
+        tail or log round means it may be stalling. Past ``LOG_BOUND_FRAMES`` only the first holds the tail."""
+        if self.log_syncing:
+            return 'log_sync_in_flight'
+        if frames < LOG_BOUND_FRAMES and time.monotonic() < self.tail_quiet_until:
+            return 'recently_slow'
+        return None
+
+    def _tail_skip(self, reason):
+        self.tail_skipped += 1
+        self.tail_skips[reason] = self.tail_skips.get(reason, 0) + 1
 
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files (and the channel files a barrier
@@ -832,8 +881,9 @@ class Syncer:
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
 
     def _flush_tick(self):
-        """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms), at
-        most ``FLUSH_LIMIT`` a step (clarification 104); while due records remain, the next step comes at once."""
+        """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms), about
+        ``FLUSH_BUDGET_MS`` of writing a step, overdue first (clarification 110(2)); while due records remain, the next
+        step comes at once."""
         if self.state != 'running':
             return
         self.records.flush(self.host.sessions)
@@ -1010,7 +1060,9 @@ class Syncer:
                 'checkpoints': {'count': self.checkpoints, 'frames': self.checkpoint_frames,
                                 'ms': self.checkpoint_ms.view(),
                                 'tail': {'count': self.tail_checkpoints, 'skipped': self.tail_skipped,
-                                         'ms': self.tail_ms.view()}},
+                                         'skipped_by': dict(self.tail_skips), 'slow': self.tail_slow,
+                                         'bound_runs': self.tail_bound_runs, 'ms': self.tail_ms.view()}},
+                'log_round_ms': self.log_round_ms.view(),
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1190,12 +1242,14 @@ class Syncer:
 
     def _log_round(self, unmet=()):
         """Target first, then the host-appended files dirtied for it and the channel files waiting barriers need
-        (clarification 105), then the log: every commit through ``target``."""
+        (clarification 105), then the log: every commit through ``target``. While its syncs run the core's checkpoint
+        tail waits, and a slow round makes it wait a while longer (clarification 110(3))."""
         with self.raw_lock:
             target = self.store.commit_seq
             with self.lock:
                 files, self.dirty = self.dirty, set()
             opened = []                     # (path, descriptor, its length before the sync)
+            began = None
             try:
                 for path in files:
                     try:
@@ -1204,6 +1258,7 @@ class Syncer:
                         continue
                     opened.append((path, fd, os.fstat(fd).st_size))
                 frames, _, page, change, salt = self._shm()
+                self.log_syncing, began = True, time.monotonic()
                 errors = self._sync_fds([fd for _, fd, _ in opened])
                 if not errors and unmet:
                     started = time.monotonic()
@@ -1212,6 +1267,12 @@ class Syncer:
                 if not errors:
                     errors = self._sync_fds([self.log_fd])
             finally:
+                self.log_syncing = False
+                if began is not None:
+                    ended = time.monotonic()
+                    self.log_round_ms.add((ended - began) * 1000)
+                    if (ended - began) * 1000 > TAIL_SLOW_MS:
+                        self.tail_quiet_until = max(self.tail_quiet_until, ended + TAIL_QUIET_SECONDS)
                 for _, fd, _ in opened:
                     os.close(fd)
         if errors:
