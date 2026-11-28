@@ -1796,7 +1796,88 @@ def report_b10(result):
     return '\n'.join(lines) + '\n'
 
 
-SWEEP = (1, 8, 50)           # clarification 122: the same calls at 1, 8 and 50 callers
+SWEEP = (1, 2, 4, 8, 50)     # clarification 122: the same calls at 1, 8 and 50 callers, and 2 and 4 for the knee
+FUTEX = 202                  # x86_64: the system call a thread blocked on a lock (the interpreter lock or any mutex) is in
+
+
+def maps_of(pid):
+    """The process's memory map (``/proc/PID/maps``): ``[(start, end, offset, path)]``."""
+    out = []
+    try:
+        for line in Path(f'/proc/{pid}/maps').read_text().splitlines():
+            parts = line.split(None, 5)
+            start, end = (int(value, 16) for value in parts[0].split('-'))
+            out.append((start, end, int(parts[2], 16), parts[5] if len(parts) > 5 else '[anonymous]'))
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+class Blocked:
+    """What a process's threads are blocked in, sampled every ``every`` s from ``/proc/PID/task/TID/syscall`` (readable
+    by an ancestor): per thread class, running or the system call; for a futex (a lock: the interpreter lock, a
+    pthread mutex or condition) the futex word's address, mapped to the file it lies in (``/proc/PID/maps``): the
+    interpreter's own data for the interpreter lock, ``libsqlite3`` for SQLite's static mutexes, the heap for
+    per-object locks."""
+
+    def __init__(self, pid, names, every=0.01):
+        self.pid, self.every = pid, every
+        self.names = {str(tid): name for name, tid in (names or {}).items() if tid}
+        self.states, self.futexes, self.samples = {}, {}, 0
+        self.stop_event, self.thread = threading.Event(), None
+
+    def group(self, tid):
+        name = self.names.get(tid) or ''
+        return ('query workers' if name.startswith('query-') else 'bulk worker' if name.startswith('bulk-')
+                else 'loop' if tid == str(self.pid) else 'profile writer' if name == 'rig-profile' else 'other')
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                tasks = list(Path(f'/proc/{self.pid}/task').iterdir())
+            except OSError:
+                return
+            for task in tasks:
+                try:
+                    fields = (task / 'syscall').read_text().split()
+                except OSError:
+                    continue
+                if not fields:
+                    continue
+                group = self.group(task.name)
+                state = ('running' if fields[0] == 'running' else 'futex' if fields[0] == str(FUTEX)
+                         else f'syscall {fields[0]}')
+                key = (group, state)
+                self.states[key] = self.states.get(key, 0) + 1
+                if state == 'futex' and len(fields) > 1:
+                    address = int(fields[1], 16)
+                    self.futexes[(group, address)] = self.futexes.get((group, address), 0) + 1
+            self.samples += 1
+            self.stop_event.wait(self.every)
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(5)
+        maps = maps_of(self.pid)
+
+        def where(address):
+            for start, end, offset, path in maps:
+                if start <= address < end:
+                    return f'{path} +0x{address - start + offset:x}'
+            return 'unmapped'
+        by_group = {}
+        for (group, state), count in self.states.items():
+            by_group.setdefault(group, {})[state] = round(count / max(1, self.samples), 2)  # threads in it, on average
+        top = sorted(self.futexes.items(), key=lambda item: -item[1])[:6]
+        return {'samples': self.samples, 'threads_by_state': by_group,
+                'futex_words': [{'group': group, 'address': hex(address), 'where': where(address),
+                                 'threads': round(count / max(1, self.samples), 2)} for (group, address), count in top]}
 
 
 def reader_threads(pid, names=None):
@@ -1814,17 +1895,18 @@ def reader_threads(pid, names=None):
     return out
 
 
-def thread_classes(before, after, seconds):
+def thread_classes(before, after, seconds, pid=None):
     """What makes up the process's CPU over a span, per class of thread (the query workers, the bulk worker, the
-    loop, the profile's writer, any other): threads, cores on a CPU (schedstat), user and system cores, cores
-    runnable but waiting for a CPU, and context switches a second (voluntary: it blocked, on a lock or the
-    interpreter lock among others; involuntary: preempted)."""
+    loop: the process's own first thread, the profile's writer, any other): threads, cores on a CPU (schedstat), user
+    and system cores, cores runnable but waiting for a CPU, and context switches a second (voluntary: it blocked, on a
+    lock or the interpreter lock among others; involuntary: preempted)."""
     classes = {}
     for tid, end in after.items():
         start = before.get(tid) or {}
         name = end.get('name') or ''
         group = ('query workers' if name.startswith('query-') else 'bulk worker' if name.startswith('bulk-')
-                 else 'loop' if name == 'MainThread' else 'profile writer' if name == 'rig-profile' else 'other')
+                 else 'loop' if tid == str(pid) or name == 'MainThread' else 'profile writer' if name == 'rig-profile'
+                 else 'other')
         row = classes.setdefault(group, {'threads': 0, 'on_cpu': 0.0, 'user': 0.0, 'sys': 0.0, 'runqueue': 0.0,
                                          'voluntary': 0, 'involuntary': 0})
         row['threads'] += 1
@@ -1886,12 +1968,14 @@ def profile_phase(rig, kit, name, work):
     prof0 = profile_read(rig.profile_path)
     threads0, cpu0, wal0 = reader_threads(pid, prof0.get('threads')), (proc(pid) or {}).get('cpu_s'), kit.wal_state(
         rig.root)
+    blocked = Blocked(pid, prof0.get('threads')).start() if pid else None
     started = time.time()
     try:
         case = work()
     except Exception as error:  # recorded; the run goes on
         case = {'error': f'{type(error).__name__}: {str(error)[:300]}'}
     ended = time.time()
+    blocked = blocked.stop() if blocked is not None else None
     time.sleep(1.2)  # the profile is written once a second: this span's last requests are in the next write
     after = rig.call('health').get('reader') or {}
     prof1 = profile_read(rig.profile_path)
@@ -1908,7 +1992,8 @@ def profile_phase(rig, kit, name, work):
             'cpu_ms_per_answer': round(cpu * 1000 / answered, 2) if cpu is not None and answered else None,
             'handed_off': (after.get('handed_off') or 0) - (before.get('handed_off') or 0),
             'queued_at_end': after.get('queued'), 'thread_count': len(threads1),
-            'switch_interval': prof1.get('switch_interval'), 'threads': thread_classes(threads0, threads1, span),
+            'switch_interval': prof1.get('switch_interval'), 'threads': thread_classes(threads0, threads1, span, pid),
+            'blocked': blocked,
             'kinds': profile_delta(prof0, prof1), 'profile_span_s': round((prof1.get('at') or 0) - (prof0.get('at') or 0), 1),
             'wal_before': wal0, 'wal_after': wal1}
 
@@ -2092,6 +2177,15 @@ def report_reader(result):
             lines.append(f"| {phase['name']} | {group} | {row['threads']} | {row['cores']} | {row['user_cores']} | "
                          f"{row['sys_cores']} | {row['runqueue_cores']} | {row['voluntary_per_s']} | "
                          f"{row['involuntary_per_s']} |")
+    lines += ['', "## Per span: what the Reader's threads are in (threads on average, from /proc/PID/task/TID/syscall), "
+              'and the futex words they wait on most', '']
+    for phase in result.get('phases') or []:
+        blocked = phase.get('blocked') or {}
+        states = '; '.join(f"{group}: " + ', '.join(f'{state} {share}' for state, share in sorted(found.items(),
+                                                                                                  key=lambda i: -i[1]))
+                           for group, found in sorted((blocked.get('threads_by_state') or {}).items()))
+        words = '; '.join(f"{word['group']} {word['threads']} on {word['where']}" for word in blocked.get('futex_words') or [])
+        lines.append(f"- {phase['name']} ({blocked.get('samples')} samples): {states} · futex words: {words or 'none'}")
     lines += ['', "## Per span and call kind, inside the Reader (mean ms a request; wait = wall less the thread's CPU)", '',
               '| span | kind | n | queued | wall | CPU | SQLite (wall) | decode | encode | wait | rows |',
               '|---|---|---|---|---|---|---|---|---|---|---|']

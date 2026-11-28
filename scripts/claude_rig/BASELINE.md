@@ -388,6 +388,44 @@ page of 100 summaries 3.5 / 5.2**; whole selections: the live set 64, the Manage
 `CLAUDE_RIG=b10 CLAUDE_RIG_ROWS=file CLAUDE_RIG_SYNC=inline CLAUDE_RIG_HOST_REF=ec9c00b8 CLAUDE_RIG_OUT=/abs/out bash
 scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 13 minutes).
 
+**Group mode's B10** (leg 7, 16:25 EST): merge 22's head `c98f694c` (tree `7cf024b3`: R2 leg 4's group-sync tuning,
+the 100 ms read-coalescing window, the flush budget and the checkpoint-tail rule), the Reader on, rows in file mode,
+**`CLAUDE_RIG_SYNC=group`**, the same rig and mix (driver `0f2f1d16`, whose b10 path is `ad58dd4e`'s). Machine:
+21:24:57–21:37:59Z after waiting 1,555 s for line E's targeted tests; **Conversation view's U25-U26 browser lane ran
+beside it from 21:29:20Z** (6 s into the baseline phase) to past its end; load average 16.1 (max 27.4), 4.4% of 192
+cores. 100,000 records (cold start 32.6 s; first build 31.7 s); the held rows warmed in 2.2 s. p99 ms:
+
+| phase | s | B1 hook | B2 Send (host) | B6 longest | busy | B3 state · seat_facts · quota | B3 session (probe) | B4 cards · walk | B5 list · question · changes page | callers failed | Reader: handed / refused / busy | answers a second | CPU core / Reader |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| warm-up | 31 | 514 | 841 (≤ 200) | < 50 | 78% | 2,596 · 1,940 · 2,319 | 2,885 | 7,205 · 15,922 | 10,439 · 2,039 · 3,473 | 12 of 1,318 | 1,148 / 0 / 0 | 34.6 | 0.98 / 1.73 |
+| baseline | 61 | 255 | 346 (≤ 100) | < 50 | 92% | 2,655 · 1,344 · 1,986 | 2,104 | 8,262 · 19,724 | 4,883 · 4,352 · 4,489 | 28 of 2,569 | 2,239 / 0 / 0 | 37.0 | 1.11 / 1.75 |
+| stopped (back in 1.2 s) | 32 | 145 | 138 (≤ 100) | < 50 | 80% | 1,506 · 1,474 · 2,404 | 1,347 | 5,334 · 10,292 | 3,344 · 790 · 3,130 | 250 of 1,849 | 1,449 / 58 / 0 | 42.8 | 1.00 / — |
+| frozen 60 s | 62 | 141 | 160 (≤ 200) | < 50 | 81% | none answered | none | none | none | 3,622 of 4,255 | 168 / 1,592 / 0 | 0.0 | 1.00 / 0.00 |
+| recovered | 15 | 124 | 89 (≤ 50) | < 50 | 85% | 4,530 · — · 3,948 | 4,340 | 7,885 · — | 6,421 · — · — | 4 of 520 | 447 / 0 / 0 | 41.1 | 1.10 / 1.94 |
+| flooded (600 at once) | 18 | 209 | 95 (≤ 50) | < 50 | 83% | 11,981 · — · 2,652 | 3,353 | — · — | 4,439 · — · — | 292 of 457 | 660 / 233 / 221 | 21.3 | 1.02 / 1.79 |
+| slow and abandoned (16, 64) | 41 | 95 | 68 (≤ 50) | < 50 | 83% | 10,741 · 2,931 · 2,803 | 11,851 | 8,576 · — | 11,966 · 9,552 · — | 446 of 1,318 | 905 / 0 / 14 | 23.2 | 1.02 / 1.79 |
+| tail | 179 | 123 | 130 (≤ 50) | < 50 | 84% | 2,862 · 3,829 · 3,855 | 2,599 | 8,253 · 20,727 | 4,809 · 4,769 · 4,227 | 90 of 7,475 | 6,402 / 0 / 0 | 36.1 | 1.02 / 1.73 |
+| readers only | 62 | (stragglers) | 73 (≤ 50) | < 50 | 11% | 2,199 · 2,014 · 3,150 | 2,219 | 7,318 · 16,904 | 4,296 · 1,287 · 2,063 | 32 of 2,973 | 2,614 / 0 / 0 | 41.6 | 0.17 / 1.76 |
+
+- **B6 holds in every phase**: not one core step of 50 ms or more in the whole run (inline: 51–253 ms batches), and no
+  full collection ([68, 6, 0] by generation, 50 ms together; 375 objects frozen: file mode still freezes nothing,
+  item 115).
+- **B1 and B2 still fail, but 7–14 times and 6–30 times lower than inline**: B1 p99 87–514 ms (inline 1.2–2.1 s), B2
+  at the probe 68–841 ms (inline 2.6–4.3 s), the core 78–92% busy (inline 99.9%). Against R2's own W1 in group mode
+  (B1 90 ms, B2 91 ms) the baseline's B1 is 2.8 times and B2 3.8 times higher: the read storm's front door rides the
+  same loop. The Reader's four cases leave B1 and B2 at or below the baseline (the refused callers stop asking).
+- **The write-ahead log reached 21.8 GB** (5,281,532 frames; inline 1.75 GB): 3.8 GB of file at the start (945 frames
+  in use), 6.05 GB through the freeze (1,268,403 frames, 171,158 checkpointed), then about 65 MB a second from the
+  thaw to the end of the streams without one restart while the read storm ran. 20 s and 30 s after the run every
+  frame was checkpointed and the log still (item 33 **passes** as written); the file keeps its 21.8 GB on disk until
+  a clean restart (clarification 114(4)).
+- **The Reader is as in inline mode**: in `readers_only` 0 refused, 41.6 answers a second at 1.76 cores, 32 of 2,973
+  calls past their deadline, B3–B5 missed as before (`state` p99 2,199 ms, a v1 page 4,296, a question page 1,287).
+- Throughput holds: 1,002,397 frames indexed, caught up 0.38 s after; the core's memory 2,621 MB when the Catalog
+  began serving, at most 2,651 MB under the load. Evidence: `leg7/b10-file-group/` (`b10.json`, `b10.md`), log
+  `leg7/b10-file-group.log` (1 passed, 750 s); the toy smoke `leg7/smoke-b10-group/` (B1, B2 and B6 held at toy
+  scale). Command: the same as above with `CLAUDE_RIG_SYNC=group CLAUDE_RIG_HOST_REF=c98f694c`.
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |
