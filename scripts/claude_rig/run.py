@@ -167,6 +167,8 @@ class Rig:
                 '--socket-path', str(socket_path), '--reports', str(self.reports),
                 '--host-scripts', str(self.host_scripts),
                 *(['--reader', self.args.reader] if getattr(self.args, 'reader', None) else []),
+                *(['--rows', self.args.rows] if getattr(self.args, 'rows', None) else []),
+                *(['--split'] if getattr(self.args, 'split', False) else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every)]
         started = time.monotonic()
@@ -238,8 +240,19 @@ class Rig:
         self.call('send', execution_id=eid, generation=generation, mid=mid, submitted=text, original=text)
         return (time.monotonic() - started) * 1000
 
+    def progress(self):
+        """The newest event's sequence number (one index lookup): the samplers' progress reading. Never a scan while
+        measuring: a long read would hold a snapshot the host's checkpoints must wait for, which the live host,
+        whose store has no other reader, never meets."""
+        db = sqlite3.connect(f'file:{self.root / "host.sqlite3"}?mode=ro', uri=True, timeout=5)
+        try:
+            return db.execute('SELECT MAX(seq) FROM events').fetchone()[0] or 0
+        finally:
+            db.close()
+
     def indexed_frames(self):
-        """Frames the host has indexed, read from the scratch store read-only (never the live one)."""
+        """Frames the host has indexed, read from the scratch store read-only (never the live one): a whole scan of
+        the events, so only once the measuring is over."""
         db = sqlite3.connect(f'file:{self.root / "host.sqlite3"}?mode=ro', uri=True, timeout=5)
         try:
             return db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
@@ -333,6 +346,151 @@ def load_note(samples):
             'cores_busy_max': max(busy) if busy else None, 'cores': os.cpu_count()}
 
 
+def thread_stats(pid):
+    """Each thread of one process: time on a CPU and time runnable but waiting for one (``/proc/PID/task/TID/
+    schedstat``, ns), and its voluntary (it blocked) and involuntary (it was preempted) context switches."""
+    out = {}
+    try:
+        tasks = list(Path(f'/proc/{pid}/task').iterdir())
+    except OSError:
+        return out
+    for task in tasks:
+        try:
+            on, wait, slices = (int(value) for value in (task / 'schedstat').read_text().split()[:3])
+            fields = dict(line.split(':', 1) for line in (task / 'status').read_text().splitlines() if ':' in line)
+            out[task.name] = {'comm': (task / 'comm').read_text().strip(), 'on_cpu_ns': on, 'runqueue_ns': wait,
+                              'slices': slices, 'voluntary': int(fields.get('voluntary_ctxt_switches', '0')),
+                              'involuntary': int(fields.get('nonvoluntary_ctxt_switches', '0'))}
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def proc_io(pid):
+    """``/proc/PID/io``: bytes the process wrote (``wchar``: every write call; ``write_bytes``: to storage)."""
+    try:
+        return {key: int(value) for key, value in
+                (line.split(': ') for line in Path(f'/proc/{pid}/io').read_text().splitlines())}
+    except (OSError, ValueError):
+        return {}
+
+
+class WalWatch:
+    """The store's write-ahead log watched passively, every 20 ms, from its WAL-index header (``host.sqlite3-shm``,
+    read-only; SQLite's own layout: ``iChange`` counts write transactions, ``mxFrame`` the frames in the current
+    log, the salts change when the log restarts after a checkpoint, ``nBackfill`` rises as a checkpoint copies
+    frames back). It counts commits exactly, and WAL frames and checkpoints to within what 20 ms can miss."""
+
+    def __init__(self, root, every=.02):
+        self.path, self.every = Path(root) / 'host.sqlite3-shm', every
+        self.stop_event, self.thread = threading.Event(), None
+        self.samples = self.torn = self.restarts = self.backfill_passes = 0
+        self.first_change = self.change = self.salt = self.page = None
+        self.done_frames = self.generation_base = self.generation_max = 0
+        self.backfill = None
+
+    def read(self):
+        import struct
+        with open(self.path, 'rb') as handle:
+            data = handle.read(104)
+        if len(data) < 104 or data[:48] != data[48:96]:
+            self.torn += 1
+            return None
+        change, = struct.unpack_from('<I', data, 8)
+        page, = struct.unpack_from('<H', data, 14)
+        frames, = struct.unpack_from('<I', data, 16)
+        backfill, = struct.unpack_from('<I', data, 96)
+        return change, 65536 if page == 1 else page, frames, data[32:40], backfill
+
+    def sample(self):
+        try:
+            found = self.read()
+        except OSError:
+            return
+        if found is None:
+            return
+        change, page, frames, salt, backfill = found
+        self.samples += 1
+        self.page = page
+        if self.first_change is None:
+            self.first_change, self.salt = change, salt
+            self.generation_base = self.generation_max = frames
+        elif salt != self.salt:  # the log restarted: the generation that ended wrote up to its last mxFrame seen
+            self.done_frames += self.generation_max - self.generation_base
+            self.restarts += 1
+            self.salt, self.generation_base, self.generation_max = salt, 0, frames
+        else:
+            self.generation_max = max(self.generation_max, frames)
+        if self.backfill is not None and backfill > self.backfill:
+            self.backfill_passes += 1
+        self.backfill, self.change = backfill, change
+
+    def start(self):
+        def run():
+            while not self.stop_event.is_set():
+                self.sample()
+                self.stop_event.wait(self.every)
+        self.sample()
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(5)
+        self.sample()
+
+    def view(self):
+        frames = self.done_frames + self.generation_max - self.generation_base
+        commits = (self.change - self.first_change) % 2 ** 32 if self.first_change is not None else None
+        return {'commits': commits, 'wal_frames': frames, 'page_size': self.page,
+                'wal_bytes': frames * ((self.page or 0) + 24), 'log_restarts': self.restarts,
+                'checkpoint_passes': self.backfill_passes, 'samples': self.samples, 'torn_reads': self.torn}
+
+
+def split_view(before, after, seconds, frames, threads_before, threads_after, pid):
+    """The core's thread over one window, from the rig host's ``rig_split`` and its threads' schedstat: busy time
+    split into commits (their CPU and their off-CPU wait, mostly the WAL's fsync) and everything else (its CPU and
+    its off-CPU time), plus the thread's whole on-CPU and runqueue time."""
+    b, a = before.get('rig_split') or {}, after.get('rig_split') or {}
+    if not a:
+        return None
+    keys = ('steps', 'wall_ms', 'cpu_ms', 'commits', 'commit_wall_ms', 'commit_cpu_ms', 'commits_outside_steps',
+            'syncs', 'syncs_outside_steps', 'sync_wall_ms')
+    d = {key: round((a.get(key) or 0) - (b.get(key) or 0), 3) for key in keys}
+    window_ms = seconds * 1000
+    # Inside steps: a host sync (os.fsync) is all off-CPU wait; the commits' own sync is their wall minus their CPU.
+    in_step_sync = sum((row.get('sync_wall_ms') or 0) for row in a.get('by_bucket') or []) - sum(
+        (row.get('sync_wall_ms') or 0) for row in b.get('by_bucket') or [])
+    other_wall = d['wall_ms'] - d['commit_wall_ms'] - in_step_sync
+    other_cpu = d['cpu_ms'] - d['commit_cpu_ms']
+    parts = {'commit_sync_ms': d['commit_wall_ms'] - d['commit_cpu_ms'], 'commit_cpu_ms': d['commit_cpu_ms'],
+             'host_fsync_ms': in_step_sync, 'other_cpu_ms': other_cpu, 'other_off_cpu_ms': other_wall - other_cpu}
+    buckets = []
+    for index, row in enumerate(a.get('by_bucket') or []):
+        old = (b.get('by_bucket') or [{}] * len(a['by_bucket']))[index] or {}
+        buckets.append({key: round(row[key] - (old.get(key) or 0), 3) for key in row})
+    main_before, main_after = threads_before.get(str(pid)) or {}, threads_after.get(str(pid)) or {}
+    main = {key: main_after.get(key, 0) - main_before.get(key, 0)
+            for key in ('on_cpu_ns', 'runqueue_ns', 'slices', 'voluntary', 'involuntary')}
+    others = {tid: {key: value - (threads_before.get(tid) or {}).get(key, 0) for key, value in stats.items()
+                    if key != 'comm'} | {'comm': stats['comm']}
+              for tid, stats in threads_after.items() if tid != str(pid)}
+    return {'window_s': round(seconds, 1), 'frames': frames, **d,
+            'busy_share': round(d['wall_ms'] / window_ms, 4) if window_ms else None,
+            'of_busy': {key: round(value / d['wall_ms'], 4) if d['wall_ms'] else None for key, value in parts.items()},
+            'parts_ms': {key: round(value, 3) for key, value in parts.items()},
+            'mean_step_ms': round(d['wall_ms'] / d['steps'], 4) if d['steps'] else None,
+            'mean_commit_ms': round(d['commit_wall_ms'] / d['commits'], 4) if d['commits'] else None,
+            'frames_per_commit': round(frames / d['commits'], 2) if d['commits'] else None,
+            'main_thread': {'on_cpu_s': round(main['on_cpu_ns'] / 1e9, 3), 'runqueue_s': round(main['runqueue_ns'] / 1e9, 3),
+                            'on_cpu_share': round(main['on_cpu_ns'] / 1e6 / window_ms, 4) if window_ms else None,
+                            'voluntary_switches': main['voluntary'], 'involuntary_switches': main['involuntary']},
+            'other_threads': {tid: {'comm': stats['comm'], 'on_cpu_s': round(stats.get('on_cpu_ns', 0) / 1e9, 3)}
+                              for tid, stats in others.items() if stats.get('on_cpu_ns', 0) > 0},
+            'by_bucket': buckets, 'buckets_ms': a.get('buckets_ms'), 'longest': (a.get('longest') or [])[:10]}
+
+
 def w1(rig):
     args = rig.args
     start_s, health = rig.start_host()
@@ -340,6 +498,10 @@ def w1(rig):
     streaming, streaming_s = rig.launch(args.streaming, 'stream')
     idle, idle_s = rig.launch(args.idle, 'idle')
     rig.result['launch_s'] = {'streaming': streaming_s, 'idle': idle_s}
+    wal = WalWatch(rig.root)
+    wal.start()
+    threads_before, io_before, cpu_before = thread_stats(rig.host.pid), proc_io(rig.host.pid), proc(rig.host.pid)
+    lines_before = rig.agent_reports()['lines']
     before = rig.call('health')
     window_start = time.time()
     sends, rig.result['streams_started'] = start_streams(rig, streaming, args.seconds)
@@ -349,7 +511,7 @@ def w1(rig):
         while not stop.is_set():
             entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
             try:
-                entry['indexed'] = rig.indexed_frames()
+                entry['newest_event'] = rig.progress()
             except sqlite3.Error:
                 pass
             samples.append(entry)
@@ -370,6 +532,9 @@ def w1(rig):
         time.sleep(1)
     streamed_s = time.monotonic() - began
     window_health = rig.call('health')
+    window_seconds = time.time() - window_start
+    wal.stop()
+    threads_after, io_after, cpu_after = thread_stats(rig.host.pid), proc_io(rig.host.pid), proc(rig.host.pid)
     time.sleep(6)  # the agents rewrite their reports every 5 s: let the last stream lines land in them
     reports_at_end = rig.agent_reports()
     indexed_at_end = rig.indexed_frames()
@@ -397,6 +562,20 @@ def w1(rig):
         'loop_lag_ms_max_60s': (after.get('load') or {}).get('loop_lag_ms_max_60s'),
         'decision_ms': rig.decision_ms(), 'machine': load_note(samples), 'timeline': samples})
     rig.result['window'] = window(before, window_health, window_start)
+    frames = reports_at_end['lines'] - lines_before  # every line the stand-ins wrote while measured
+    cpu_s = (cpu_after or {}).get('cpu_s', 0) - (cpu_before or {}).get('cpu_s', 0)
+    wal_view = wal.view()
+    rig.result['write_path'] = {
+        'window_s': round(window_seconds, 1), 'frames': frames, 'host_cpu_s': round(cpu_s, 3),
+        'cpu_fraction': round(cpu_s / window_seconds, 3) if window_seconds else None,
+        'cpu_per_frame_us': round(cpu_s * 1e6 / frames, 1) if frames else None,
+        'mean_step_ms': rig.result['window'].get('mean_step_ms'), **wal_view,
+        'wal_bytes_per_frame': round(wal_view['wal_bytes'] / frames, 1) if frames else None,
+        'frames_per_commit': round(frames / wal_view['commits'], 2) if frames and wal_view['commits'] else None,
+        'host_wchar_per_frame': round((io_after.get('wchar', 0) - io_before.get('wchar', 0)) / frames, 1)
+        if frames and io_after else None}
+    rig.result['split'] = split_view(before, window_health, window_seconds, frames, threads_before, threads_after,
+                                     rig.host.pid)
     steps = after.get('slow_steps') or {}
     longest = rig.result['window']['longest_step_ms']
     rig.result['budgets'] = {
@@ -423,7 +602,10 @@ def window(before, after, start):
                                   'p50_ms': bucket_p(buckets, .5)}
     elapsed = (after.get('verbs') or {}).get('uptime_s', 0) - (before.get('verbs') or {}).get('uptime_s', 0)
     stalls = (a.get('stalls') or 0) - (b.get('stalls') or 0)
+    steps = (a.get('steps') or 0) - (b.get('steps') or 0)
+    busy = (a.get('busy_s') or 0) - (b.get('busy_s') or 0)
     return {'stalls_over_50ms': stalls, 'longest_step_ms': max((entry['ms'] for entry in inside), default=0),
+            'steps': steps, 'mean_step_ms': round(busy * 1000 / steps, 4) if steps else None,
             'longest_steps': sorted(inside, key=lambda entry: -entry['ms'])[:10],
             'recent_covers_window': stalls <= len(inside),
             'busy_fraction': round(((a.get('busy_s') or 0) - (b.get('busy_s') or 0)) / elapsed, 4) if elapsed else None,
@@ -456,6 +638,26 @@ def report(result):
              f"- host-side Send p99 in the window {budgets.get('B2_send_p99_ms_host')} ms (bucket bound)",
              f"- host memory max {result['host'].get('rss_mb_max')} MB · CPU {result['host'].get('cpu_fraction')} of a core",
              f"- pass: {budgets.get('pass')}"]
+    path = result.get('write_path') or {}
+    if path:
+        lines.append(f"- write path in the window: CPU {path.get('cpu_fraction')} of a core, {path.get('cpu_per_frame_us')} µs "
+                     f"a frame · mean step {path.get('mean_step_ms')} ms · {path.get('commits')} commits "
+                     f"({path.get('frames_per_commit')} frames each) · WAL {path.get('wal_bytes_per_frame')} B a frame "
+                     f"({path.get('wal_frames')} pages of {path.get('page_size')} B) · checkpoints: "
+                     f"{path.get('log_restarts')} log restarts, {path.get('checkpoint_passes')} backfill passes · host "
+                     f"writes {path.get('host_wchar_per_frame')} B a frame")
+    split = result.get('split')
+    if split:
+        part, main = split.get('of_busy') or {}, split.get('main_thread') or {}
+        lines.append(f"- the thread's busy time ({split.get('busy_share')} of the window, {split.get('steps')} steps, mean "
+                     f"{split.get('mean_step_ms')} ms), as shares of it: commits' own sync (off-CPU) "
+                     f"{part.get('commit_sync_ms')} · commits on-CPU {part.get('commit_cpu_ms')} · the host's raw fsyncs "
+                     f"{part.get('host_fsync_ms')} · other work on-CPU {part.get('other_cpu_ms')} · other off-CPU "
+                     f"{part.get('other_off_cpu_ms')} · {split.get('commits')} commits, mean {split.get('mean_commit_ms')} ms, "
+                     f"{split.get('syncs')} host fsyncs "
+                     f"· thread on a CPU {main.get('on_cpu_share')} of the window, runnable but waiting "
+                     f"{main.get('runqueue_s')} s, switches {main.get('voluntary_switches')} voluntary / "
+                     f"{main.get('involuntary_switches')} involuntary")
     return '\n'.join(lines) + '\n'
 
 
@@ -484,7 +686,7 @@ def sampler(rig, samples, stop, every=5):
         while not stop.is_set():
             entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
             try:
-                entry['indexed'] = rig.indexed_frames()
+                entry['newest_event'] = rig.progress()
             except sqlite3.Error:
                 pass
             samples.append(entry)
@@ -599,6 +801,12 @@ def warm_restart(rig, ctx):
             'after_10s': after}
 
 
+# @beacon[
+#   id=opc@rig.full,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The full scale rig (contract rev 1 §11): history cloned read-only from the live store's shape at 1000 and 100000 records, cold starts, 500 stand-ins in today's live role mix, quiet probes, the storm (150 streaming started together, Sends, 200 callers replaying today's mix) and a warm restart with every stand-in running; B1-B7 and B9 into full.json and full.md.,
+# ]
 def full(rig):
     """The full rig (contract rev 1 §11): history cloned from the live store's shape, 500 stand-ins, 200 callers."""
     args, result = rig.args, rig.result
@@ -716,6 +924,8 @@ def main(argv=None):
     parser.add_argument('--live', type=int, default=500, help='full: stand-ins launched')
     parser.add_argument('--callers', type=int, default=200, help="full: callers replaying today's mix")
     parser.add_argument('--rss-cap-mb', type=float, default=24000, help="full: stop the storm if the host's RSS passes this")
+    parser.add_argument('--rows', choices=('inline', 'file'), default=None, help="R1's rows mode for the scratch host")
+    parser.add_argument('--split', action='store_true', help="time every core step and commit (CPU and off-CPU)")
     args = parser.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

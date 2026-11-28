@@ -94,6 +94,12 @@ def _shift(value, seconds):
     return value
 
 
+# @beacon[
+#   id=opc@rig.inert_clone,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One live-store template turned into an inert history record for the rig: every UUID fresh, the home folder replaced by the scratch root, owner gone with no witness or PID and its folder recorded missing, every field startup or a clock pass acts on removed, timestamps shifted together into the past year, program socket and title re-keyed; role and bytes stay the template's.,
+# ]
 def inert_clone(text, index, now, rng, scratch_root, home=str(Path.home())):
     """One template turned into an inert history record (see the module docstring)."""
     fresh = {}

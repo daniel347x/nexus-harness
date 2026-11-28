@@ -288,6 +288,12 @@ def wall(work):
     return f"{work['wall_ms']} ms{' (metered)' if work.get('wall_metered') else ''}"
 
 
+# @beacon[
+#   id=opc@cost.check_walk,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=§8's walk bounds for the sparse window and the large selection: first page within a*W*log2(W)+b, every later page within the fixed page bound, the whole walk within c*W with every selected row returned once, and wall per page within B5; pure, so the guard test plants violations. Lines register cases in WALKS.,
+# ]
 def check_walk(case, selected, pages, complete):
     """The walk's bounds (failures as text): ``pages`` is ``[(rows, work), ...]`` in order and ``complete`` whether
     the walk reached its end. Pure, so the guard's own test can plant a violation."""

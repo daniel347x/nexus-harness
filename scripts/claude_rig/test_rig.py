@@ -9,7 +9,9 @@ stand-ins, the quiet probes, a five-minute storm, a warm restart). The ordinary 
 ``CLAUDE_RIG_RECORDS``, ``CLAUDE_RIG_SMALL``, ``CLAUDE_RIG_LIVE``, ``CLAUDE_RIG_CALLERS``. Which host:
 ``CLAUDE_RIG_HOST_REF`` (the git ref whose host is measured, default ``HEAD``: e.g. ``origin/host-architecture-r1``
 after a ``git fetch``), ``CLAUDE_RIG_HOST_SCRIPTS`` (a checkout's ``scripts`` folder as it is on disk, instead of a
-ref) and ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host).
+ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host) and ``CLAUDE_RIG_ROWS``
+(``inline``/``file``: R1's rows mode for it). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
+time (the commit/sync split in ``split``).
 """
 import os
 import sys
@@ -29,9 +31,11 @@ def options():
     for env, flag in (('CLAUDE_RIG_HOST_REF', '--host-ref'), ('CLAUDE_RIG_HOST_SCRIPTS', '--host-scripts'),
                       ('CLAUDE_RIG_READER', '--reader'), ('CLAUDE_RIG_RECORDS', '--records'),
                       ('CLAUDE_RIG_SMALL', '--small'), ('CLAUDE_RIG_LIVE', '--live'),
-                      ('CLAUDE_RIG_CALLERS', '--callers')):
+                      ('CLAUDE_RIG_CALLERS', '--callers'), ('CLAUDE_RIG_ROWS', '--rows')):
         if os.environ.get(env):
             argv += [flag, os.environ[env]]
+    if os.environ.get('CLAUDE_RIG_SPLIT'):
+        argv.append('--split')
     return argv
 
 

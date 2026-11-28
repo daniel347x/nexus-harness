@@ -53,6 +53,12 @@ MIX = (
 )
 
 
+# @beacon[
+#   id=opc@rig.Callers,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The rig's callers replaying today's mix of reads (MIX: the App's live set, Programs, Managers, open conversation and state; wait loops and their quota read; seat starts; views and tools; timers; agents' context readings), closed-loop threads with walks bounded at 60 s, every host call and walk recorded; a line that converts a caller to a question changes its row.,
+# ]
 class Callers:
     """The mix's threads over one rig: ``start()``, ``stop()``; ``calls`` holds one entry per host call and one per
     walk: ``{kind, verb, at, ms, ok, rows?, pages?, complete?, error?}``."""

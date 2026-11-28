@@ -66,6 +66,126 @@ def isolate(scratch, socket_path, scripts):
     oc_backend._quota_usage = lambda account, now: {'ok': False}
 
 
+class Split:
+    """The rig host's step split (``--split``; rig hosts only, never the live host): every step of the serving
+    loop timed in wall time and in its thread's CPU time (``time.thread_time``), and every store commit inside it
+    the same way, through a ``sqlite3.Connection`` subclass injected at connect. No host or store code is edited.
+    The host's own ``os.fsync``/``os.fdatasync`` calls (the raw bytes made durable before an index row names them)
+    are timed the same way: they run outside SQLite's commits, whose own sync is inside ``commit``. ``view()`` rides
+    ``health`` as ``rig_split``: totals (busy = commits + host syncs + everything else; off-CPU = wall - CPU),
+    steps by duration bucket and the longest steps."""
+    BUCKETS = (1, 5, 20, 50, 100)  # ms upper bounds; one more bucket beyond
+
+    def __init__(self):
+        self.loop, self.active = None, False
+        self.steps = self.commits = self.commits_outside = 0
+        self.wall = self.cpu = self.commit_wall = self.commit_cpu = self.sync_wall = 0.0
+        self.step_commit_wall = self.step_commit_cpu = self.step_sync_wall = 0.0
+        self.step_commits = self.syncs = self.syncs_outside = 0
+        # per bucket: steps, wall, cpu, commit wall, commit cpu, host sync wall
+        self.by_bucket = [[0, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(len(self.BUCKETS) + 1)]
+        self.longest = []
+
+    def install(self):
+        import asyncio
+        import sqlite3
+        from bisect import bisect_left
+        perf, thread_cpu = time.perf_counter, time.thread_time
+        split, handle_class = self, asyncio.events.Handle
+        original = handle_class._run
+
+        def timed(handle):
+            if handle._loop is not split.loop:
+                return original(handle)
+            split.active, split.step_commit_wall, split.step_commit_cpu, split.step_commits = True, 0.0, 0.0, 0
+            split.step_sync_wall = 0.0
+            wall, cpu = perf(), thread_cpu()
+            try:
+                return original(handle)
+            finally:
+                wall, cpu = perf() - wall, thread_cpu() - cpu
+                split.active = False
+                split.steps += 1
+                split.wall += wall
+                split.cpu += cpu
+                entry = split.by_bucket[bisect_left(split.BUCKETS, wall * 1000)]
+                for index, value in enumerate((1, wall, cpu, split.step_commit_wall, split.step_commit_cpu,
+                                               split.step_sync_wall)):
+                    entry[index] += value
+                if wall >= .02:
+                    split.longest.append((round(wall * 1000, 3), round(cpu * 1000, 3),
+                                          round(split.step_commit_wall * 1000, 3),
+                                          round(split.step_commit_cpu * 1000, 3), split.step_commits,
+                                          round(split.step_sync_wall * 1000, 3)))
+                    split.longest = sorted(split.longest, reverse=True)[:20]
+        handle_class._run = timed
+
+        class TimedConnection(sqlite3.Connection):
+            def commit(self):
+                wall, cpu = perf(), thread_cpu()
+                try:
+                    return super().commit()
+                finally:
+                    wall, cpu = perf() - wall, thread_cpu() - cpu
+                    split.commit_wall += wall
+                    split.commit_cpu += cpu
+                    split.commits += 1
+                    if split.active:
+                        split.step_commit_wall += wall
+                        split.step_commit_cpu += cpu
+                        split.step_commits += 1
+                    else:
+                        split.commits_outside += 1
+        connect = sqlite3.connect
+
+        def timed_connect(*args, **kwargs):
+            kwargs.setdefault('factory', TimedConnection)
+            return connect(*args, **kwargs)
+        sqlite3.connect = timed_connect
+
+        def timed_sync(real):
+            def sync(fd):
+                wall = perf()
+                try:
+                    return real(fd)
+                finally:
+                    wall = perf() - wall
+                    split.sync_wall += wall
+                    split.syncs += 1
+                    if split.active:
+                        split.step_sync_wall += wall
+                    else:
+                        split.syncs_outside += 1
+            return sync
+        os.fsync, os.fdatasync = timed_sync(os.fsync), timed_sync(os.fdatasync)
+
+    def view(self):
+        def ms(value):
+            return round(value * 1000, 3)
+        return {'steps': self.steps, 'wall_ms': ms(self.wall), 'cpu_ms': ms(self.cpu), 'commits': self.commits,
+                'commits_outside_steps': self.commits_outside, 'commit_wall_ms': ms(self.commit_wall),
+                'commit_cpu_ms': ms(self.commit_cpu), 'syncs': self.syncs, 'syncs_outside_steps': self.syncs_outside,
+                'sync_wall_ms': ms(self.sync_wall), 'buckets_ms': list(self.BUCKETS),
+                'by_bucket': [{'steps': n, 'wall_ms': ms(w), 'cpu_ms': ms(c), 'commit_wall_ms': ms(cw),
+                               'commit_cpu_ms': ms(cc), 'sync_wall_ms': ms(sw)} for n, w, c, cw, cc, sw in self.by_bucket],
+                'longest': [{'wall_ms': w, 'cpu_ms': c, 'commit_wall_ms': cw, 'commit_cpu_ms': cc, 'commits': n,
+                             'sync_wall_ms': sw} for w, c, cw, cc, n, sw in self.longest]}
+
+
+class SplitPart:
+    """K0's serve part: time only the serving loop."""
+
+    def __init__(self, split):
+        self.split = split
+
+    async def start(self):
+        import asyncio
+        self.split.loop = asyncio.get_running_loop()
+
+    async def stop(self):
+        self.split.loop = None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-root', required=True)
@@ -73,6 +193,9 @@ def main(argv=None):
     parser.add_argument('--reports', required=True)
     parser.add_argument('--host-scripts', required=True)
     parser.add_argument('--reader', choices=('on', 'off'), default=None)
+    parser.add_argument('--rows', choices=('inline', 'file'), default=None,
+                        help="R1's rows mode for this scratch host (a tree without R1's projector ignores it)")
+    parser.add_argument('--split', action='store_true', help='time every step and every commit (rig_split)')
     parser.add_argument('--frame-rate', default='15')
     parser.add_argument('--hook-every', default='5')
     parser.add_argument('--permission-every', default='10')
@@ -82,6 +205,19 @@ def main(argv=None):
             socket_path.parent.name.startswith('cc-'):
         raise SystemExit('refused: the rig runs on a scratch root and socket, never the live host')
     isolate(root.parent, socket_path, Path(args.host_scripts).resolve())
+    split = Split() if args.split else None
+    if split is not None:
+        split.install()  # before the store's connection exists
+    if args.rows:
+        # R1.2: a scratch host's rows mode; the environment form covers a host built with a test launch builder.
+        os.environ['CLAUDE_HOST_ROWS'] = args.rows
+        import importlib.util
+        if importlib.util.find_spec('claude_headless.projector') is not None:
+            from claude_headless import projector
+            projector.start_override(args.rows)
+            print(json.dumps({'rig_host': 'rows', 'mode': args.rows}), flush=True)
+        else:
+            print(json.dumps({'rig_host': 'rows', 'mode': None, 'why': 'this tree has no projector'}), flush=True)
     from claude_headless import reader
     from claude_headless.host import Host
     from claude_headless.store import private_file
@@ -100,7 +236,8 @@ def main(argv=None):
                 'env': dict(agent_env), 'safe': {'rig': True}}
 
     # Line B's Reader ([ap:BQKQDF] item 36): its fork parent is forked here, before Host(...), exactly as
-    # scripts/claude_host.py serve does; a tree without it (K0, today's host) runs with no Reader.
+    # scripts/claude_host.py serve does, and with it R1's Projector, a second child of the same fork parent
+    # (R1.4, R1.10); a tree without it (K0, today's host) runs with neither.
     if getattr(reader, 'fork_parent', None) is not None:
         try:
             print(json.dumps({'rig_host': 'fork_parent', 'mode': args.reader,
@@ -110,6 +247,9 @@ def main(argv=None):
     started = time.monotonic()
     host = Host(root, socket_path, launch_builder=builder, auth_check=auth,
                 stdio_proof={'ok': True, 'reason': 'rig stand-in agents'})
+    if split is not None:
+        host.health_parts.append(lambda: {'rig_split': split.view()})
+        host.serve_parts.insert(0, SplitPart(split))
     print(json.dumps({'rig_host': 'constructed', 'pid': os.getpid(), 'seconds': round(time.monotonic() - started, 3),
                       'startup': host.startup}), flush=True)
     asyncio.run(host.serve())

@@ -1,0 +1,223 @@
+"""B8, the clock passes (contract rev 1 [ap:HHYXMF] §9, §11): every pass costs the same at 1,000 and 100,000 records.
+
+Each periodic pass of the host runs once, directly, on an in-process ``Host`` (no socket, no session launched) over a
+fixture store of N finished records whose journal tables grow with them in the live store's proportion, while the
+cost test's ``Meter`` counts SQLite's steps and the host code's Python events, wall time beside them. B8's bound:
+the same work at 100,000 as at 1,000 (``test_claude_cost_reads.check``: within 1.2 times plus 1,000, and at most
+``b`` at every size). ``start`` measures ``Host(...)`` itself on each store (B7's "independent of history"; Python
+events and wall time: the store's connection does not exist yet to count steps on).
+
+The journal tables, per 5,459 records (read-only census of the live store, 2026-11-28 07:10 EST): ``recoveries`` 7
+rows, ``quota_checks`` 63, ``watch_coverage`` 3, ``observer_recoveries`` 59. Every row here is in a terminal state
+(completed, sent, closed, confirmed), so a pass reads it and acts on nothing; bodies are a few hundred bytes (live
+``observer_recoveries`` rows average 2 MB: SQLite's steps count rows and filters, not bytes, so the bound is the
+same and the suite stays small).
+
+**Adding a pass is one line** in ``PASSES``: ``Pass(name, run=lambda host, now: ..., known=...)``. ``run`` is called
+inside a running event loop (a pass may create tasks; they are cancelled unrun); ``due(host)`` makes every cadence
+due first. Line E adds the agenda's ``due(now)`` and its rewritten passes here, and removes each ``known=`` as that
+pass becomes flat. ``CLAUDE_COST_PASS_SIZES`` (``1000,100000``) overrides the two sizes.
+"""
+import asyncio
+import json
+import math
+import os
+import random
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+
+import pytest
+
+import test_claude_cost_reads as cost
+from claude_headless.host import Host
+from claude_headless.store import Store
+
+SIZES = tuple(int(size) for size in os.environ.get('CLAUDE_COST_PASS_SIZES', '1000,100000').split(','))
+CENSUS = 5459                                   # the live store's records when its journal tables were counted
+JOURNAL = {'recoveries': 7, 'quota_checks': 63, 'watch_coverage': 3, 'observer_recoveries': 59}
+NOW = 1_800_000_000.0
+
+
+async def auth():
+    return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}
+
+
+def builder(run_dir, **kwargs):
+    raise AssertionError('no session is launched by the pass meter')
+
+
+def journal_rows(table, index, sid, rng):
+    """One terminal journal row of ``table`` (key, sid, body): read by its pass, acted on by none."""
+    stamp = NOW - rng.uniform(0, 365 * 86400)
+    if table == 'recoveries':
+        rid = 'rec-' + uuid.UUID(int=rng.getrandbits(128)).hex[:12]
+        return rid, sid, {'execution_id': 'cc-' + sid, 'recovery_id': rid, 'status': 'completed', 'reason': 'crash',
+                          'scheduled_at': stamp, 'completed_at': stamp + 60, 'detail': 'x' * 600}
+    if table == 'quota_checks':
+        key = f'episode-{index}'
+        return key, '', {'episode_id': key, 'status': 'sent', 'due_at': stamp, 'kind': 'quota', 'detected_at': stamp,
+                         'detail': 'x' * 600}
+    if table == 'watch_coverage':
+        key = f'watch:cc-{sid}'
+        return key, '', {'session': 'cc-' + sid, 'phase': 'closed', 'updated_at': stamp}
+    key = f'operation-{index}'
+    return key, '', {'operation_id': key, 'publication_enabled': True, 'publication': {'status': 'confirmed'},
+                     'conductor_notices': {}, 'started_at': stamp, 'detail': 'x' * 600}
+
+
+def build(root, n):
+    """N finished records (two thirds tombstones) and the journal tables grown with them."""
+    rng = random.Random(n)
+    store = Store(root)
+    sids = []
+    with store.batch():
+        for index in range(n):
+            sid = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+            age = rng.uniform(3600, 365 * 86400)
+            record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'generation': 1, 'state': 'exited',
+                      'owner': 'gone', 'role': rng.choice(('worker', 'worker', 'conductor', 'helper')),
+                      'program': f'[ap:P{index % 500:05d}]', 'labels': {'title': f'session {index}'}, 'cwd': '/rig',
+                      'last_activity_at': NOW - age, 'first_launched_at': NOW - age - 60,
+                      'session_directory_missing': True, 'pending_message_uuids': []}
+            if index % 3:
+                record['archived'] = {'at': int((NOW - age + 3600) * 1000), 'key': 'claude:' + sid, 'by': 'rig'}
+            store.put('sessions', sid, record)
+            sids.append(sid)
+        for table, per_census in JOURNAL.items():
+            for index in range(math.ceil(per_census * n / CENSUS)):
+                key, sid, body = journal_rows(table, index, sids[index % len(sids)], rng)
+                store.put(table, sid, body, key)
+    store.db.close()
+
+
+def due(host):
+    """Every cadence due now: the observer publication, the orphan recheck, collection and the notice scan."""
+    host.next_observer_publish = host.next_orphan_check = host.next_collection = 0
+    host.supervisor.conductor_notices.next_scan = 0
+
+
+@dataclass
+class Pass:
+    name: str
+    run: object                  # (host, now) -> None, inside a running loop
+    b: float = 50_000            # at most this work at every size, and flat between them
+    known: str = None            # today's expected failure, stated (xfail strict)
+
+
+PASSES = [
+    Pass('Supervisor.tick, every part due', lambda host, now: due(host) or host.supervisor.tick(),
+         known='the tick reads every recovery, every quota episode and the observer rows, and the orphan recheck '
+               'walks every record'),
+    Pass('Host.lifecycle_tick, every part due', lambda host, now: due(host) or host.lifecycle_tick(),
+         known='its observer publication filters every observer row and its orphan recheck walks every record'),
+    Pass('Host.recheck_orphans', lambda host, now: host.recheck_orphans(),
+         known='walks every record in the cache for ownership_unknown'),
+    Pass('Host.publish_observer_reports', lambda host, now: host.publish_observer_reports(),
+         known='a SQL filter over every observer_recoveries row'),
+    Pass('QuotaWake.tick', lambda host, now: host.supervisor.quota_wake.tick(now),
+         known='decodes every quota episode each second'),
+    Pass('ConductorNotices.tick', lambda host, now: due(host) or host.supervisor.conductor_notices.tick(now),
+         known='a SQL filter over every observer_recoveries row'),
+    Pass('Host.channel_storage_tick', lambda host, now: host.channel_storage_tick()),
+]
+
+
+def host_on(root):
+    return Host(root, root.parent / f'{root.name}.sock', launch_builder=builder, auth_check=auth,
+                stdio_proof={'ok': True, 'reason': 'pass meter'})
+
+
+def close(host):
+    host.store.db.close()
+    os.close(host.host_lock)
+
+
+@pytest.fixture(scope='session')
+def stores(tmp_path_factory):
+    built = {}
+    for n in SIZES:
+        root = tmp_path_factory.mktemp(f'passes-{n}') / 'state'
+        build(root, n)
+        built[n] = root
+    return built
+
+
+@pytest.fixture(scope='session')
+def hosts(stores):
+    opened = {n: host_on(root) for n, root in stores.items()}
+    yield opened
+    for host in opened.values():
+        close(host)
+
+
+def inside_loop(work):
+    """Run ``work()`` (a coroutine or a plain call) in a fresh loop; tasks it creates are cancelled unrun."""
+    async def run():
+        result = work()
+        if asyncio.iscoroutine(result):
+            await result
+    asyncio.run(run())
+
+
+def pass_params():
+    return [pytest.param(item, id=item.name, marks=[pytest.mark.xfail(strict=True, raises=AssertionError,
+                                                                      reason=item.known)] if item.known else [])
+            for item in PASSES]
+
+
+@pytest.mark.parametrize('item', pass_params())
+def test_a_clock_pass_costs_the_same_whatever_is_kept(item, hosts, record_property):
+    measured = {}
+    for n, host in hosts.items():
+        meter = cost.Meter([host.store.db])
+        _, work = meter.measure(lambda: inside_loop(lambda: item.run(host, time.time())), walls=0 if item.known else 3)
+        measured[n] = (0, work)
+    record_property('cost', json.dumps({n: work for n, (_, work) in measured.items()}))
+    problems = cost.check(cost.Case(item.name, ask=None, rows=None, a=0, b=item.b), measured)
+    assert not problems, f'{item.name}: ' + '; '.join(problems)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='startup decodes every record into the cache and walks every one')
+def test_start_costs_the_same_whatever_is_kept(stores, tmp_path, record_property):
+    measured = {}
+    for n, root in stores.items():
+        copy = tmp_path / f'start-{n}' / 'state'  # its own copy: the pass meter's hosts hold each store's host lock
+        copy.mkdir(parents=True)
+        source = sqlite3.connect(f'file:{root / "host.sqlite3"}?mode=ro', uri=True)
+        target = sqlite3.connect(copy / 'host.sqlite3')
+        try:
+            source.backup(target)
+        finally:
+            source.close()
+            target.close()
+        meter = cost.Meter([])
+        opened = []
+        _, work = meter.measure(lambda: opened.append(host_on(copy)), walls=0)
+        for host in opened:
+            close(host)
+        measured[n] = (0, work)
+    record_property('cost', json.dumps({n: work for n, (_, work) in measured.items()}))
+    problems = cost.check(cost.Case('start', ask=None, rows=None, a=0, b=float('inf')), measured)
+    assert not problems, 'start: ' + '; '.join(problems)
+
+
+def test_the_fixture_holds_the_census_proportions(stores):
+    root = stores[max(stores)]
+    db = sqlite3.connect(f'file:{root / "host.sqlite3"}?mode=ro', uri=True)
+    try:
+        counts = {table: db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in JOURNAL}
+        sessions = db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
+    finally:
+        db.close()
+    assert sessions == max(stores)
+    assert counts == {table: math.ceil(rows * max(stores) / CENSUS) for table, rows in JOURNAL.items()}
+
+
+def test_the_host_skips_every_fixture_record_at_start(hosts):
+    for n, host in hosts.items():
+        assert host.startup['reconstructed'] == 0 and host.sessions == {}, host.startup
+        assert host.startup['finished_skipped'] == sum(1 for _, record, _ in host.store.cached_sessions()
+                                                        if not record.get('archived'))
