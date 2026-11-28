@@ -84,6 +84,14 @@ class Split:
         self.step_commits = self.syncs = self.syncs_outside = 0
         # per bucket: steps, wall, cpu, commit wall, commit cpu, host sync wall
         self.by_bucket = [[0, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(len(self.BUCKETS) + 1)]
+        # Read steps (a step that indexed at least one native frame), for R2.13's F + c x frames: sums for the
+        # least-squares fit of a step's thread CPU on its frames, and its outermost Store.batch exit timed apart.
+        self.step_frames = 0
+        self.step_exit_wall = self.step_exit_cpu = 0.0
+        self.step_exits = 0
+        self.reads = {'n': 0, 'frames': 0, 'cpu': 0.0, 'wall': 0.0, 'ff': 0.0, 'fc': 0.0, 'cc': 0.0,
+                      'exit_cpu': 0.0, 'exit_wall': 0.0, 'exits': 0}
+        self.frames_hist = {}
         self.longest = []
 
     def install(self):
@@ -98,7 +106,8 @@ class Split:
             if handle._loop is not split.loop:
                 return original(handle)
             split.active, split.step_commit_wall, split.step_commit_cpu, split.step_commits = True, 0.0, 0.0, 0
-            split.step_sync_wall = 0.0
+            split.step_sync_wall = split.step_exit_wall = split.step_exit_cpu = 0.0
+            split.step_frames = split.step_exits = 0
             wall, cpu = perf(), thread_cpu()
             try:
                 return original(handle)
@@ -112,6 +121,15 @@ class Split:
                 for index, value in enumerate((1, wall, cpu, split.step_commit_wall, split.step_commit_cpu,
                                                split.step_sync_wall)):
                     entry[index] += value
+                if split.step_frames:
+                    frames, reads = split.step_frames, split.reads
+                    for key, value in (('n', 1), ('frames', frames), ('cpu', cpu), ('wall', wall),
+                                       ('ff', frames * frames), ('fc', frames * cpu), ('cc', cpu * cpu),
+                                       ('exit_cpu', split.step_exit_cpu), ('exit_wall', split.step_exit_wall),
+                                       ('exits', split.step_exits)):
+                        reads[key] += value
+                    band = next(b for b in (1, 2, 5, 10, 20, 50, 10 ** 9) if frames <= b)
+                    split.frames_hist[band] = split.frames_hist.get(band, 0) + 1
                 if wall >= .02:
                     split.longest.append((round(wall * 1000, 3), round(cpu * 1000, 3),
                                           round(split.step_commit_wall * 1000, 3),
@@ -159,6 +177,37 @@ class Split:
             return sync
         os.fsync, os.fdatasync = timed_sync(os.fsync), timed_sync(os.fdatasync)
 
+    def instrument_store(self, store_class):
+        """Count the native frames each step indexes (``Store.event``) and time each outermost ``Store.batch``
+        exit (the session records encoded and written, the commit, the cache decoded again): R2.13's F."""
+        import contextlib
+        perf, thread_cpu, split = time.perf_counter, time.thread_time, self
+        real_event, real_batch = store_class.event, store_class.batch
+
+        def event(store, sid, generation, kind, *args, **kwargs):
+            if kind == 'native_frame' and split.active:
+                split.step_frames += 1
+            return real_event(store, sid, generation, kind, *args, **kwargs)
+
+        @contextlib.contextmanager
+        def batch(store, *args, **kwargs):
+            outermost = not store.depth
+            manager = real_batch(store, *args, **kwargs)
+            value = manager.__enter__()
+            try:
+                yield value
+            except BaseException:
+                if not manager.__exit__(*sys.exc_info()):
+                    raise
+            else:
+                wall, cpu = perf(), thread_cpu()
+                manager.__exit__(None, None, None)
+                if outermost and split.active:
+                    split.step_exit_wall += perf() - wall
+                    split.step_exit_cpu += thread_cpu() - cpu
+                    split.step_exits += 1
+        store_class.event, store_class.batch = event, batch
+
     def view(self):
         def ms(value):
             return round(value * 1000, 3)
@@ -169,7 +218,10 @@ class Split:
                 'by_bucket': [{'steps': n, 'wall_ms': ms(w), 'cpu_ms': ms(c), 'commit_wall_ms': ms(cw),
                                'commit_cpu_ms': ms(cc), 'sync_wall_ms': ms(sw)} for n, w, c, cw, cc, sw in self.by_bucket],
                 'longest': [{'wall_ms': w, 'cpu_ms': c, 'commit_wall_ms': cw, 'commit_cpu_ms': cc, 'commits': n,
-                             'sync_wall_ms': sw} for w, c, cw, cc, n, sw in self.longest]}
+                             'sync_wall_ms': sw} for w, c, cw, cc, n, sw in self.longest],
+                'reads': {key: (round(value, 6) if isinstance(value, float) else value)
+                          for key, value in self.reads.items()},
+                'frames_per_read': {str(band): count for band, count in sorted(self.frames_hist.items())}}
 
 
 class SplitPart:
@@ -220,7 +272,9 @@ def main(argv=None):
             print(json.dumps({'rig_host': 'rows', 'mode': None, 'why': 'this tree has no projector'}), flush=True)
     from claude_headless import reader
     from claude_headless.host import Host
-    from claude_headless.store import private_file
+    from claude_headless.store import Store, private_file
+    if split is not None:
+        split.instrument_store(Store)
 
     async def auth():
         return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}

@@ -473,6 +473,8 @@ def split_view(before, after, seconds, frames, threads_before, threads_after, pi
     for index, row in enumerate(a.get('by_bucket') or []):
         old = (b.get('by_bucket') or [{}] * len(a['by_bucket']))[index] or {}
         buckets.append({key: round(row[key] - (old.get(key) or 0), 3) for key in row})
+    reads = read_fit(b.get('reads') or {}, a.get('reads') or {}, frames / seconds if seconds else None)
+    reads['frames_per_read'] = a.get('frames_per_read')
     main_before, main_after = threads_before.get(str(pid)) or {}, threads_after.get(str(pid)) or {}
     main = {key: main_after.get(key, 0) - main_before.get(key, 0)
             for key in ('on_cpu_ns', 'runqueue_ns', 'slices', 'voluntary', 'involuntary')}
@@ -491,7 +493,68 @@ def split_view(before, after, seconds, frames, threads_before, threads_after, pi
                             'voluntary_switches': main['voluntary'], 'involuntary_switches': main['involuntary']},
             'other_threads': {tid: {'comm': stats['comm'], 'on_cpu_s': round(stats.get('on_cpu_ns', 0) / 1e9, 3)}
                               for tid, stats in others.items() if stats.get('on_cpu_ns', 0) > 0},
-            'by_bucket': buckets, 'buckets_ms': a.get('buckets_ms'), 'longest': (a.get('longest') or [])[:10]}
+            'reads': reads, 'by_bucket': buckets, 'buckets_ms': a.get('buckets_ms'),
+            'longest': (a.get('longest') or [])[:10]}
+
+
+def read_fit(before, after, frame_rate):
+    """R2.13's model of a read step, ``cpu = F + c * frames``, fitted by least squares over the window's read steps
+    (a step that indexed at least one native frame), and F measured directly as the outermost batch exit's CPU
+    (the session records encoded and written, the commit, the cache decoded again). ``load`` is frames a second
+    times F + c: at most 0.7 is R2.13's condition for B1 and B2."""
+    keys = ('n', 'frames', 'cpu', 'wall', 'ff', 'fc', 'cc', 'exit_cpu', 'exit_wall', 'exits')
+    r = {key: (after.get(key) or 0) - (before.get(key) or 0) for key in keys}
+    n, sx, sy, sxx, sxy, syy = r['n'], r['frames'], r['cpu'], r['ff'], r['fc'], r['cc']
+    out = {'read_steps': n, 'frames': sx}
+    if n < 2 or n * sxx - sx * sx <= 0:
+        return out
+    c = (n * sxy - sx * sy) / (n * sxx - sx * sx)
+    f = (sy - c * sx) / n
+    spread_y = n * syy - sy * sy
+    out.update({'F_ms': round(f * 1000, 4), 'c_ms': round(c * 1000, 4),
+                'r2': round((n * sxy - sx * sy) ** 2 / ((n * sxx - sx * sx) * spread_y), 4) if spread_y > 0 else None,
+                'frames_per_read_mean': round(sx / n, 2), 'cpu_per_read_ms': round(sy * 1000 / n, 4),
+                'wall_per_read_ms': round(r['wall'] * 1000 / n, 4),
+                'F_exit_cpu_ms': round(r['exit_cpu'] * 1000 / n, 4), 'F_exit_wall_ms': round(r['exit_wall'] * 1000 / n, 4),
+                'exits_per_read': round(r['exits'] / n, 3),
+                'c_outside_exit_ms': round((sy - r['exit_cpu']) * 1000 / sx, 4) if sx else None})
+    if frame_rate:
+        out['frame_rate'] = round(frame_rate, 1)
+        out['load_F_plus_c'] = round(frame_rate * (f + c), 3)
+        out['F_plus_c_ms'] = round((f + c) * 1000, 4)
+    return out
+
+
+def record_cost(root, reps=300):
+    """The part of F that scales with the record: one JSON encode and decode (as the store writes a record and the
+    cache decodes it again), for the median stand-in record and for one live-shaped record (an inert clone of a
+    live template, read once, read-only)."""
+    import clone
+    db = sqlite3.connect(f'file:{Path(root) / "host.sqlite3"}?mode=ro', uri=True, timeout=5)
+    try:
+        texts = sorted((text for (text,) in db.execute('SELECT record FROM sessions')), key=len)
+    finally:
+        db.close()
+
+    def cost(text):
+        record = json.loads(text)
+        started = time.thread_time()
+        for _ in range(reps):
+            json.loads(json.dumps(record, ensure_ascii=False))
+        return round((time.thread_time() - started) * 1000 / reps, 4)
+    out = {}
+    if texts:
+        median = texts[len(texts) // 2]
+        out.update(stand_in_bytes=len(median), stand_in_encode_decode_ms=cost(median))
+    try:
+        finished, tombstones, _ = clone.templates()
+        pool = sorted(finished or tombstones, key=len)
+        live = json.dumps(clone.inert_clone(pool[len(pool) // 2], 0, time.time(), random.Random(1), str(root))[1],
+                          ensure_ascii=False)
+        out.update(live_bytes=len(live), live_encode_decode_ms=cost(live))
+    except (OSError, sqlite3.Error, IndexError) as error:
+        out['live'] = f'unavailable: {type(error).__name__}'
+    return out
 
 
 def w1(rig):
@@ -579,6 +642,8 @@ def w1(rig):
         if frames and io_after else None}
     rig.result['split'] = split_view(before, window_health, window_seconds, frames, threads_before, threads_after,
                                      rig.host.pid)
+    if rig.result['split'] is not None:
+        rig.result['split']['record_cost'] = record_cost(rig.root)
     if window_health.get('rows_projection') is not None:  # R1's own account (mode, Projector, lag), R1.9 item 6
         rig.result['rows_projection'] = {'start': before.get('rows_projection'), 'end': window_health['rows_projection']}
     steps = after.get('slow_steps') or {}
@@ -665,6 +730,14 @@ def report(result):
                      f"· thread on a CPU {main.get('on_cpu_share')} of the window, runnable but waiting "
                      f"{main.get('runqueue_s')} s, switches {main.get('voluntary_switches')} voluntary / "
                      f"{main.get('involuntary_switches')} involuntary")
+        fit, cost = split.get('reads') or {}, split.get('record_cost') or {}
+        lines.append(f"- a read step (R2.13): F {fit.get('F_ms')} ms + c {fit.get('c_ms')} ms a frame (fit over "
+                     f"{fit.get('read_steps')} read steps, r² {fit.get('r2')}, {fit.get('frames_per_read_mean')} frames "
+                     f"each); the batch exit alone {fit.get('F_exit_cpu_ms')} ms CPU ({fit.get('F_exit_wall_ms')} ms wall) "
+                     f"a read; F + c {fit.get('F_plus_c_ms')} ms × {fit.get('frame_rate')} frames/s = "
+                     f"{fit.get('load_F_plus_c')} · record encode+decode: stand-in {cost.get('stand_in_bytes')} B "
+                     f"{cost.get('stand_in_encode_decode_ms')} ms, live-shaped {cost.get('live_bytes')} B "
+                     f"{cost.get('live_encode_decode_ms')} ms")
     return '\n'.join(lines) + '\n'
 
 
