@@ -74,7 +74,7 @@ def test_moved_rules_are_the_old_names():
 def test_catalog_stubs_and_empty_modules():
     assert catalog.attach(object()) is None and catalog.check_launch(object(), {}) is None
     for module in (metrics, frontdoor, reader, agenda):
-        assert module.attach(object()) is None
+        assert callable(module.attach)  # each line fills its own module; K0 only fixes the seam
     for name in ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'):
         with pytest.raises(NotImplementedError):
             getattr(catalog, name)(None)
@@ -134,7 +134,7 @@ def test_host_hooks_health_parts_serve_parts_metrics_and_front_door(tmp_path):
             return True
 
     def attach(host):
-        assert (host.catalog, host.metrics, host.frontdoor, host.reader, host.agenda) == (None,) * 5
+        host.health_parts.clear(), host.serve_parts.clear()  # only this test's doubles, whatever lines attached
         host.health_parts.append(lambda: {'k0_part': 1})
         host.serve_parts.append(Part())
         host.metrics, host.frontdoor = Metrics(), Door()

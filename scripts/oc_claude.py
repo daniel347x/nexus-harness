@@ -1712,6 +1712,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--clear-infrastructure", action="store_true",
                    help="clear a host durability failure once storage works again (the gap is journaled)")
     sub.add_parser("quota")
+    he = sub.add_parser("health", help="the host's verbs table (count, time, largest reply) and its steps over 50 ms")
+    he.add_argument("--json", action="store_true", help="print health's verbs and slow_steps as JSON")
     ro = sub.add_parser("route"); ro.add_argument("agent_or_model")
     a = ap.parse_args(argv)
     try:
@@ -1774,6 +1776,13 @@ def main(argv: list[str] | None = None) -> int:
                   f"weekly threshold {settings['claude_quota_seven_day']:.0%} (usable extra usage admits beyond it)")
             for row in busy:
                 print(f"   {row.get('execution_id')} · {row.get('role')} · {row.get('socket') or '—'}")
+            return EXIT_DONE
+        if a.cmd == "health":
+            # Line F's table printer: one fast health observation; verbs and slow_steps ride in health itself.
+            from claude_headless.metrics import render
+            health = getattr(connect(require_seats=False, wait=False), "health", None) or {}
+            print(json.dumps({key: health.get(key) for key in ("verbs", "slow_steps")}, indent=1) if a.json
+                  else render(health))
             return EXIT_DONE
         if a.cmd == "route":
             backend = backend_for(a.agent_or_model)
