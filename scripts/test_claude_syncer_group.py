@@ -1,0 +1,597 @@
+"""Line R2 · group sync on scratch hosts (contract [ap:GVRRGJ] R2.10 items 1-3 and 7; rulings [ap:IYPVIN], [ap:BQKQDF]
+84): a stand-in CLI on the channels transport, the same store either mode, the rule that bites, the held Syncer, the
+launch's barrier and the fall back. Every budget here is the fixture's own."""
+import asyncio
+from bisect import bisect_right
+from contextlib import asynccontextmanager
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+
+import pytest
+
+from claude_headless import channels, syncer
+from claude_headless.host import Host, NativeSession
+from claude_headless.store import private_file
+from test_claude_headless_host import auth, until
+
+HERE = Path(__file__).resolve()
+NS = uuid.UUID('7c0d6a52-3f0e-4c11-9a51-2b8f0b6f7a10')
+FIXED_SID = '3d2c1b0a-9f8e-4d7c-8b6a-5f4e3d2c1b0a'
+
+
+def builder(run_dir, **kwargs):
+    for name in ('settings.json', 'mcp.json', 'prompt.md'):
+        private_file(run_dir / name, b'fixture')
+    return {'argv': [sys.executable, '-u', str(HERE), '--cli', str(run_dir)], 'env': dict(os.environ),
+            'safe': {'fixture': True}}
+
+
+def lines(path):
+    complete = path.read_bytes().rpartition(b'\n')[0] if path.exists() else b''
+    return [json.loads(value) for value in complete.splitlines()]
+
+
+def seen(session):
+    """Every stdin line the stand-in received."""
+    return lines(Path(session.record['run_dir']) / 'seen.jsonl')
+
+
+def asked(session):
+    """Every request the stand-in wrote (logged before it is written)."""
+    return lines(Path(session.record['run_dir']) / 'asked.jsonl')
+
+
+def answers(session):
+    counts = {}
+    for frame in seen(session):
+        if frame.get('type') == 'control_response':
+            rid = frame['response']['request_id']
+            counts[rid] = counts.get(rid, 0) + 1
+    return counts
+
+
+def written(session):
+    """Frames the stand-in wrote: complete lines of its stdout file."""
+    return (Path(session.record['run_dir']) / 'stdout.bin').read_bytes().count(b'\n')
+
+
+def indexed(store, sid):
+    return store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND stream='stdout' AND kind IN "
+                            "('native_frame','unknown_frame','malformed_frame','unsupported_frame')", (sid,)).fetchone()[0]
+
+
+@pytest.fixture
+def mode():
+    previous = syncer.start_override(None)
+    yield syncer.start_override
+    syncer.start_override(previous)
+
+
+@asynccontextmanager
+async def hosted(root):
+    host = Host(root / 'state', root / 'host.sock', builder, auth, stdio_proof={'ok': True})
+    serving = asyncio.create_task(host.serve())
+    await until(lambda: host.supervisor_task is not None)  # bound (an old socket file proves nothing)
+    try:
+        yield host
+    finally:
+        if host.syncer is not None:
+            host.syncer.hold.clear()
+        host.supervisor_task.cancel()
+        await asyncio.gather(host.supervisor_task, return_exceptions=True)
+        for task in host.supervisor.actions.values():
+            task.cancel()
+        for session in list(host.sessions.values()):
+            if session.process.returncode is None:
+                session.process.terminate()  # the exact, owned fixture PID only
+            if session.infrastructure_error:
+                for task in session.tasks:
+                    task.cancel()
+            else:
+                await until(lambda: session.record.get('owner') == 'gone')
+            await asyncio.gather(*session.tasks, return_exceptions=True)
+            for task in session.control_tasks:
+                task.cancel()
+            await asyncio.gather(*session.control_tasks, return_exceptions=True)
+            for reader in (session.process.stdout, session.process.stderr):
+                if reader.fd is not None:
+                    os.close(reader.fd)
+                    reader.fd = None
+            session.process.stdin.close()
+            await until(lambda: session.process.returncode is not None)
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+async def launch(host, cwd, sid=None):
+    row = await host.launch(native_uuid=sid or str(uuid.uuid4()), cwd=str(cwd), model='haiku', effort='low',
+                            system_prompt='fixture')
+    session = host.sessions[row['native_uuid']]
+    await until(lambda: row.get('state') == 'ready' and not row.get('setting_control_pending')
+                and not row.get('pending_control_requests') and not session.writer_busy)
+    return session
+
+
+async def send(session, text, mid=None, steer=False, done=True):
+    mid = mid or str(uuid.uuid5(NS, f'{session.sid}-{text}-{time.monotonic_ns()}'))
+    receipt = await session.send(mid, text, text, steer=steer)
+    if done:
+        await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+    return mid, receipt
+
+
+# ------------------------------------------------------------------------------------------------- R2.10 item 1
+
+def test_inline_by_default_and_the_switch(tmp_path, mode):
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            assert host.syncer is None and 'sync' not in await host.dispatch({'method': 'health'})
+            assert host.store.sync_hook is None and host.store.raw_hook is None
+            assert host.store.db.execute('PRAGMA synchronous').fetchone()[0] == 2
+            session = await launch(host, tmp_path)
+            assert session.process.stdout.mark is None and host.channel_tail_task is not None
+            await send(session, 'hello')
+            assert await host.dispatch({'method': 'sync_switch', 'params': {}}) == {
+                'mode': 'inline', 'next': 'inline', 'takes_effect': 'next warm restart'}
+            assert (await host.dispatch({'method': 'sync_switch', 'params': {'to': 'group'}}))['next'] == 'group'
+            with pytest.raises(ValueError):
+                await host.dispatch({'method': 'sync_switch', 'params': {'to': 'fast'}})
+        async with hosted(tmp_path) as host:  # the stored key decides the next start
+            assert host.syncer is not None and host.syncer.mode == 'group'
+            health = (await host.dispatch({'method': 'health'}))['sync']
+            assert (health['mode'], health['next'], health['state'], health['epoch']) == ('group', 'group', 'running', 0)
+            assert (await host.dispatch({'method': 'sync_switch', 'params': {'to': 'inline'}}))['next'] == 'inline'
+        async with hosted(tmp_path) as host:
+            assert host.syncer is None
+            assert host.store.db.execute("SELECT value FROM meta WHERE key='sync_run'").fetchone() is None
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------------------- group mode, end to end; counters
+
+def test_group_round_trip_marks_barriers_and_counters(tmp_path, mode):
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            assert sync.state == 'running' and host.channel_tail_task is None
+            assert [host.store.db.execute(f'PRAGMA {name}').fetchone()[0]
+                    for name in ('synchronous', 'wal_autocheckpoint')] == [1, 0]
+            session = await launch(host, tmp_path)
+            assert session.process.stdout.mark is not None
+            mid, _ = await send(session, 'hello')
+            await send(session, 'stream 40 400')
+            assert [frame['uuid'] for frame in seen(session) if frame.get('type') == 'user'].count(mid) == 1
+            requests = [frame['request_id'] for frame in asked(session)]
+            assert len(requests) >= 8
+            await until(lambda: all(answers(session).get(rid) == 1 for rid in requests))
+            await until(lambda: indexed(host.store, session.sid) == written(session))
+            await until(lambda: session.process.stdout.mark == (Path(session.record['run_dir']) / 'stdout.bin').stat().st_size)
+            health = (await host.dispatch({'method': 'health'}))['sync']
+            assert health['cycles'] > 0 and health['log_syncs'] > 0 and health['raw_syncs'] > 0
+            assert health['barrier_ms']['count'] >= len(requests) and health['raw_lag_ms']['count'] > 0
+            assert health['thread'] == 'claude-syncer' and sync.thread.name == 'claude-syncer'
+            durable = health['durable']
+            stdout = Path(session.record['run_dir']) / 'stdout.bin'
+            key = str(stdout.relative_to(host.store.root))
+            assert 0 < durable[key] <= stdout.stat().st_size and durable['host.sqlite3-wal'] > 32
+            assert health['durable_seq'] <= health['commit_seq']
+    asyncio.run(scenario())
+
+
+# ----------------------------------------------------------------------------------------------- R2.10 item 2
+
+VOLATILE = {'pid', 'process_witness', 'context_binding_sha256', 'native_transcript_path_expected', 'auth'}
+SEQ_KEYS = {'built_through', 'changed', 'seq', 'events_through', 'head', 'through'}  # event seqs held as numbers
+OPAQUE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{64}|[0-9a-f]{32}')
+
+
+def dump(root):
+    """Every table of one finished store, normalized: times, pids and paths out; cursors and seqs as event ordinals;
+    opaque ids as placeholders by first appearance in event order."""
+    db = sqlite3.connect(f'file:{root / "host.sqlite3"}?mode=ro', uri=True)
+    db.row_factory = sqlite3.Row
+    identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+    seqs = [row[0] for row in db.execute('SELECT seq FROM events ORDER BY seq')]
+    ordinal = {seq: index for index, seq in enumerate(seqs)}
+
+    def rank(value):
+        return bisect_right(seqs, value)  # a watermark as the count of surviving events at or below it
+    names = {}
+
+    def name(match):
+        text = match.group(0)
+        if text == FIXED_SID or text.startswith(FIXED_SID):
+            return text
+        return names.setdefault(text, f'<{len(names)}>')
+
+    def normal(value):
+        if isinstance(value, dict):
+            return {key: rank(item) if key in SEQ_KEYS and type(item) is int else normal(item)
+                    for key, item in sorted(value.items()) if key not in VOLATILE}
+        if isinstance(value, list):
+            return [normal(item) for item in value]
+        if isinstance(value, float):
+            return 0.0
+        if isinstance(value, str):
+            value = value.replace(str(root.parent), 'ROOT')
+            value = re.sub(re.escape(identity) + r':(\d+)', lambda m: f'C{ordinal.get(int(m.group(1)), "?")}', value)
+            return OPAQUE.sub(name, value)
+        return value
+
+    def body(text):
+        try:
+            return normal(json.loads(text))
+        except (TypeError, ValueError):
+            return normal(text)
+    out = {'events': [(row['sid'], row['generation'], row['kind'], body(row['detail']), row['stream'], row['offset'],
+                       row['length']) for row in db.execute('SELECT * FROM events ORDER BY seq')]}
+    for table, key in (('receipts', 'mid'), ('permissions', 'rid'), ('controls', 'rid'), ('incidents', 'rid'),
+                       ('recoveries', 'rid')):
+        out[table] = sorted((normal(row['sid']), normal(row[key]), json.dumps(body(row['body']), sort_keys=True))
+                            for row in db.execute(f'SELECT * FROM {table}'))
+    out['sessions'] = sorted((row['sid'], json.dumps(body(row['record']), sort_keys=True))
+                             for row in db.execute('SELECT * FROM sessions'))
+    out['stream_ends'] = sorted(tuple(row) for row in db.execute('SELECT * FROM stream_ends'))
+    out['task_inputs'] = sorted((row['sid'], row['generation'], row['kind'], normal(str(row['lookup_key'])),
+                                 ordinal.get(row['seq'], row['seq'])) for row in db.execute('SELECT * FROM task_inputs'))
+    out['results'] = sorted((row['sid'], normal(row['identity']), ordinal.get(row['seq']), row['background'],
+                             json.dumps(body(row['body']), sort_keys=True)) for row in db.execute('SELECT * FROM results'))
+    for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets'):
+        out[table] = sorted(json.dumps(normal({key: (rank(row[key]) if key in SEQ_KEYS and type(row[key]) is int else
+                                                     (body(row[key]) if key == 'body' else row[key]))
+                                               for key in row.keys()}), sort_keys=True)
+                            for row in db.execute(f'SELECT * FROM {table}'))
+    db.close()
+    return out
+
+
+def test_the_same_scripted_run_leaves_the_same_rows_either_mode(tmp_path, mode, monkeypatch):
+    original, failed = NativeSession.frame, []
+
+    def frame(self, data, *args, **kwargs):
+        if data is not None and b'FAIL-ONCE' in data and not failed:
+            failed.append(True)
+            raise sqlite3.OperationalError('fixture storage failure, once')
+        return original(self, data, *args, **kwargs)
+    monkeypatch.setattr(NativeSession, 'frame', frame)
+
+    async def run(which):
+        mode(which)
+        failed.clear()
+        root = tmp_path / ('mode-i' if which == 'inline' else 'mode-g')  # equal lengths: equal frame bytes
+        root.mkdir()
+        async with hosted(root) as host:
+            assert (host.syncer is None) == (which == 'inline')
+            session = await launch(host, root, FIXED_SID)
+            await send(session, 'script 1', mid=str(uuid.uuid5(NS, 'm1')))
+            await send(session, 'hello', mid=str(uuid.uuid5(NS, 'm2')))
+            await send(session, 'steer-text', mid=str(uuid.uuid5(NS, 'm3')), steer=True)
+            m4, _ = await send(session, 'script 2', mid=str(uuid.uuid5(NS, 'm4')), done=False)
+            await until(lambda: session.infrastructure_error)  # the rollback
+            await asyncio.sleep(.2)
+            session.clear_infrastructure_error('fixture release')
+            await until(lambda: (session.store.get('receipts', session.sid, m4) or {}).get('completed'))
+            await send(session, 'exit', mid=str(uuid.uuid5(NS, 'm5')))
+            await until(lambda: session.record.get('state') == 'exited' and session.record.get('owner') == 'gone')
+            assert failed
+        return dump(root / 'state')
+    inline = asyncio.run(run('inline'))
+    group = asyncio.run(run('group'))
+    assert len(inline['events']) > 60 and any(event[2] == 'infrastructure_error_cleared' for event in inline['events'])
+    for table in inline:
+        assert group[table] == inline[table], table
+
+
+# ----------------------------------------------------------------------------------------------- R2.10 item 3
+
+class Tracer:
+    """Every fsync and fdatasync, with its thread and its first frames outside the os module."""
+
+    def __init__(self, monkeypatch):
+        self.calls, self.on = [], False
+        for name in ('fsync', 'fdatasync'):
+            real = getattr(os, name)
+
+            def traced(fd, real=real, name=name):
+                if self.on and threading.get_ident() == threading.main_thread().ident:
+                    frame, where = sys._getframe(1), []
+                    while frame is not None and len(where) < 3:
+                        where.append(f'{Path(frame.f_code.co_filename).name}:{frame.f_code.co_name}')
+                        frame = frame.f_back
+                    self.calls.append((name, ' < '.join(where)))
+                return real(fd)
+            monkeypatch.setattr(os, name, traced)
+
+    async def window(self, sessions, text):
+        """One streaming window: every session streams (Sends, frames, hook and permission answers); returns the
+        core thread's syncs in it."""
+        self.calls, self.on = [], True
+        try:
+            await asyncio.gather(*(send(session, text) for session in sessions))
+            for session in sessions:
+                await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+        finally:
+            self.on = False
+        return list(self.calls)
+
+
+def test_the_core_thread_makes_no_sync_while_streaming_and_the_guard_bites(tmp_path, mode, monkeypatch):
+    mode('group')
+    tracer = Tracer(monkeypatch)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sessions = [await launch(host, tmp_path) for _ in range(3)]
+            assert await tracer.window(sessions, 'stream 60 300') == []
+            assert [host.store.db.execute(f'PRAGMA {name}').fetchone()[0]
+                    for name in ('synchronous', 'wal_autocheckpoint')] == [1, 0]
+            retained = channels.Reader.retained
+
+            def planted(self):
+                os.fsync(self.fd)  # a planted violation: a sync on the core's thread in every read
+                return retained(self)
+            monkeypatch.setattr(channels.Reader, 'retained', planted)
+            caught = await tracer.window(sessions, 'stream 30 300')
+            assert caught and all('planted' in where for _, where in caught)
+            monkeypatch.setattr(channels.Reader, 'retained', retained)
+            assert await tracer.window(sessions, 'stream 60 300') == []
+            assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
+    asyncio.run(scenario())
+
+
+def test_no_answer_is_written_while_the_syncer_is_held(tmp_path, mode):
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            mid, _ = await send(session, 'stream 400 120', done=False)
+            await until(lambda: len(answers(session)) >= 2)
+            host.syncer.hold.set()
+            await until(lambda: not host.syncer.in_cycle)
+            await asyncio.sleep(.3)  # writes released by a cycle that ended before the hold land now
+            before, asked_before = dict(answers(session)), len(asked(session))
+            await asyncio.sleep(2.0)
+            assert answers(session) == before and len(asked(session)) > asked_before  # requests came, none answered
+            assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
+            host.syncer.hold.clear()
+            await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+            await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+    asyncio.run(scenario())
+
+
+def test_a_launch_spawns_only_after_its_journal_is_synced(tmp_path, mode, monkeypatch):
+    mode('group')
+    spawned, real = [], channels.spawn
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            def spawn(*args, **kwargs):
+                store = host.store
+                intent = store.db.execute("SELECT COUNT(*) FROM events WHERE kind='launch_intent'").fetchone()[0]
+                spawned.append((host.syncer.durable_seq, store.commit_seq, intent))
+                return real(*args, **kwargs)
+            monkeypatch.setattr(channels, 'spawn', spawn)
+            first = await launch(host, tmp_path)
+            assert len(spawned) == 1 and spawned[0][0] >= spawned[0][1] and spawned[0][2] == 1
+            host.syncer.hold.set()
+            await until(lambda: not host.syncer.in_cycle)
+            task = asyncio.create_task(launch(host, tmp_path))
+            await asyncio.sleep(.8)
+            assert len(spawned) == 1 and not task.done()  # its journal is committed, not yet synced: no process
+            host.syncer.hold.clear()
+            second = await task
+            assert len(spawned) == 2 and spawned[1][0] >= spawned[1][1] and spawned[1][2] == 2
+            await send(first, 'hello')
+            await send(second, 'hello')
+    asyncio.run(scenario())
+
+
+# ----------------------------------------------------------------------------------------------- R2.10 item 7
+
+def test_a_sync_error_falls_back_to_inline_and_keeps_the_session(tmp_path, mode, monkeypatch):
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, 'hello')
+            run = syncer._Pool.run
+
+            def failing(self, fds):
+                monkeypatch.setattr(syncer._Pool, 'run', run)
+                return [OSError(errno.EIO, 'fixture: planted sync error')]
+            host.syncer.hold.set()
+            await until(lambda: not host.syncer.in_cycle)
+            monkeypatch.setattr(syncer._Pool, 'run', failing)
+            mid = str(uuid.uuid4())
+            task = asyncio.create_task(session.send(mid, 'never written', 'never written'))
+            await asyncio.sleep(.2)
+            host.syncer.hold.clear()
+            with pytest.raises(OSError):
+                await task  # the waiting Send answers an error
+            sync = host.syncer
+            await until(lambda: sync.state == 'fallen_back' and session.infrastructure_error)
+            assert sync.mode == 'inline' and 'planted sync error' in sync.reason
+            assert [host.store.db.execute(f'PRAGMA {name}').fetchone()[0]
+                    for name in ('synchronous', 'wal_autocheckpoint')] == [2, sync.autocheckpoint]
+            assert host.channel_tail_task is not None and not host.channel_tail_task.done()
+            assert session.process.stdout.mark is None and host.store.raw_hook is None
+            assert host.store.db.execute("SELECT COUNT(*) FROM incidents WHERE body LIKE '%group_sync_fell_back%'"
+                                         ).fetchone()[0] == 1
+            assert mid not in [frame.get('uuid') for frame in seen(session)]
+            session.clear_infrastructure_error('fixture release')
+            assert session.store.get('receipts', session.sid, mid)['status'] == 'withheld'
+            # Inline now, and no session lost: the withheld input stays pending until released (today's rule), so
+            # the next input is a steer.
+            await send(session, 'stream 20 400', steer=True)
+            await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            assert (await host.dispatch({'method': 'health'}))['sync']['mode'] == 'inline'
+    asyncio.run(scenario())
+
+
+def test_a_stalled_syncer_falls_back_after_its_limit(tmp_path, mode, monkeypatch):
+    mode('group')
+    monkeypatch.setattr(syncer, 'STALL_SECONDS', 1.0)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            host.syncer.hold.set()
+            await until(lambda: not host.syncer.in_cycle)
+            with pytest.raises(OSError):
+                await session.send(str(uuid.uuid4()), 'stalled', 'stalled')
+            assert host.syncer.state == 'fallen_back' and 'no completed cycle' in host.syncer.reason
+            await until(lambda: session.infrastructure_error)
+            session.clear_infrastructure_error('fixture release')
+            await send(session, 'hello', steer=True)
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------------------------------------- the stand-in
+
+def cli(run):
+    """A stand-in Claude Code on FIFO/file stdio: answers controls like the inert fixture; logs every stdin line it
+    receives (seen.jsonl) and every request before it writes it (asked.jsonl). ``stream N RATE`` streams N frames at
+    RATE a second with a hook callback every 5th frame and a permission request every 13th, answered whenever their
+    answers come; ``script K`` is a fixed turn that waits for each answer before it goes on; ``exit`` ends it."""
+    import random
+    session = run.parent.name
+    lock, waiting = threading.Lock(), {}
+    log_in = (run / 'seen.jsonl').open('ab', buffering=0)
+    log_out = (run / 'asked.jsonl').open('ab', buffering=0)
+
+    def output(frame):
+        data = (json.dumps(frame, ensure_ascii=False) + '\n').encode()
+        with lock:
+            while data:
+                data = data[os.write(1, data):]
+
+    def reply(event, body=None):
+        output({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': event['request_id'],
+                                                         'response': body or {}}})
+
+    def delta(rng, n):
+        return {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 1, 'delta': {
+            'type': 'thinking_delta', 'thinking': f'{n} ' + ''.join(rng.choice('abcdefghij ') for _ in range(240))}},
+            'session_id': session, 'uuid': str(uuid.UUID(int=rng.getrandbits(128)))}
+
+    def request(kind, rid):
+        tool = 'toolu_' + rid.replace('-', '')[:20]
+        body = ({'subtype': 'hook_callback', 'callback_id': 'root-search-guard', 'tool_use_id': tool, 'input': {
+                    'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'tool_use_id': tool,
+                    'tool_input': {'command': 'git status --short'}, 'cwd': str(run), 'session_id': session}}
+                if kind == 'hook' else {'subtype': 'can_use_tool', 'tool_name': 'Read', 'tool_use_id': tool,
+                                        'input': {'file_path': str(run / 'x')}, 'permission_suggestions': []})
+        event = threading.Event()
+        waiting[rid] = event
+        log_out.write((json.dumps({'request_id': rid, 'kind': kind}) + '\n').encode())
+        output({'type': 'control_request', 'request_id': rid, 'request': body})
+        return event
+
+    def result(mid):
+        output({'type': 'result', 'uuid': str(uuid.uuid5(NS, 'result-' + mid)), 'subtype': 'success',
+                'is_error': False, 'terminal_reason': 'completed', 'user_message_uuid': mid,
+                'user_message_uuids': [mid], 'result_index': 0, 'result': 'done'})
+        output({'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+
+    def stream(mid, count, rate):
+        rng = random.Random()
+        for n in range(count):
+            output(delta(rng, n))
+            if n % 5 == 4:
+                request('hook', str(uuid.uuid4()))
+            if n % 13 == 12:
+                request('permission', str(uuid.uuid4()))
+            time.sleep(1 / rate)
+        result(mid)
+
+    def script(mid, number):
+        rng = random.Random(number)
+        for n, (frames, kind) in enumerate(((6, 'hook'), (6, 'permission'), (3, None))):
+            for _ in range(frames):
+                output(delta(rng, n))
+            if number == 2 and n == 1:  # alone in time, so its read is the same in either mode
+                time.sleep(.4)
+                output({'type': 'system', 'subtype': 'status', 'status': 'FAIL-ONCE'})
+                time.sleep(.4)
+            if kind and number == 1:
+                request(kind, str(uuid.uuid5(NS, f'{session}-{number}-{n}'))).wait(30)
+        result(mid)
+
+    for raw in sys.stdin.buffer:
+        log_in.write(raw)
+        frame = json.loads(raw)
+        if frame['type'] == 'control_request':
+            subtype = frame['request']['subtype']
+            if subtype == 'initialize':
+                reply(frame, {'account': {'subscriptionType': 'Claude Max'}, 'session_state': 'idle'})
+                output({'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+            elif subtype == 'get_settings':
+                reply(frame, {'applied': {'model': 'claude-haiku-5-5', 'effort': 'low'},
+                              'effective': {'effortLevel': 'low'}})
+            elif subtype == 'end_session':
+                reply(frame)
+                return
+            else:
+                reply(frame)
+        elif frame['type'] == 'control_response':
+            event = waiting.pop(frame['response']['request_id'], None)
+            if event is not None:
+                event.set()
+        elif frame['type'] == 'user':
+            mid, text = frame['uuid'], frame['message']['content']
+            output({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': frame['message']})
+            words = text.split()
+            if words[0] == 'stream':
+                threading.Thread(target=stream, args=(mid, int(words[1]), float(words[2])), daemon=True).start()
+            elif words[0] == 'script':
+                threading.Thread(target=script, args=(mid, int(words[1])), daemon=True).start()
+            else:
+                result(mid)
+                if words[0] == 'exit':
+                    time.sleep(.5)  # every frame read before the exit is seen, either mode
+                    return
+
+
+def host_main(root, socket_path):
+    """A scratch host process for the crash proofs (group mode through CLAUDE_HOST_SYNC, a test builder): SIGUSR1
+    freezes group sync at a completed cycle and writes its durable lengths beside the store, for the imitated crash."""
+    if os.environ.get('R2_FAKE_BOOT'):
+        syncer._boot_id = lambda: os.environ['R2_FAKE_BOOT']
+    host = Host(Path(root), Path(socket_path), builder, auth, stdio_proof={'ok': True})
+
+    def freeze():
+        sync = host.syncer
+        sync.hold.set()
+        sync.checkpoint_lock.acquire()
+        while sync.in_cycle:
+            time.sleep(.001)
+        path = Path(root).parent / 'durable.json'
+        path.write_text(json.dumps({'durable': sync._durable(), 'commit_seq': host.store.commit_seq,
+                                    'durable_seq': sync.durable_seq}))
+
+    async def serve():
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, freeze)
+        await host.serve()
+    asyncio.run(serve())
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == '--cli':
+        cli(Path(sys.argv[2]))
+    elif sys.argv[1] == '--host':
+        host_main(sys.argv[2], sys.argv[3])

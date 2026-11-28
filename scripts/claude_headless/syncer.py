@@ -342,13 +342,16 @@ class Syncer:
         self.entries, self.by_wd, self.fresh, self.dirty = {}, {}, [], set()
         # [ap:BQKQDF] 82: each synced file's length at the last completed cycle (the log's: its synced frames), for
         # line F's powercut, which cuts every file back to it.
-        self.durable_files = {}
-        self.wal_path = str(self.store.root / 'host.sqlite3-wal')
+        self.durable_files = {}             # keyed by path relative to the state root, as line F's cut_back reads it
+        self.wal_durable = (-1, 0)          # (salt-1 of the log's generation, its synced length)
+        self.wal_path = 'host.sqlite3-wal'
         self.durable_seq = self.store.commit_seq
         self.waiters = []                   # (seq, future, started): the loop's only
         self.loop = self.thread = self.checkpointer = self.pool = self.tick_handle = None
         self.stopping = False
         self.hold = threading.Event()       # tests only: a held Syncer completes no cycle
+        self.in_cycle = False               # a cycle is running on the Syncer's thread
+        self.checkpoint_lock = threading.Lock()  # held across each checkpoint (a crash imitation freezes them)
         self.cover_ok = True                # after a fall back: a FULL commit has covered every earlier one
         self.cycles = self.log_syncs = self.raw_syncs = self.file_syncs = self.inline_count = 0
         self.checkpoints = self.checkpoint_frames = self.log_restarts = self.overflows = self.sweeps = 0
@@ -393,7 +396,8 @@ class Syncer:
         entry = _Entry(reader, fd, wd)
         with self.lock:
             self.entries[id(reader)] = entry
-            self.durable_files[str(reader.path)] = max(self.durable_files.get(str(reader.path), 0), reader.offset)
+            key = self._key(reader.path)
+            self.durable_files[key] = max(self.durable_files.get(key, 0), reader.offset)
             if wd is not None:
                 self.by_wd.setdefault(wd, []).append(entry)
             self.fresh.append(entry)        # its first check at once: bytes may already lie past the checkpoint
@@ -429,16 +433,16 @@ class Syncer:
                 with self.lock:
                     files, self.dirty = self.dirty, set()
                 lengths = {path: _fsync_path(path) for path in files}
-            log = self._log_length()
+            log = self._log_state()
             os.fsync(self.log_fd)
         except OSError as error:
             self._fall_back(f'inline sync failed: {type(error).__name__}: {error}')
             raise
         with self.lock:
             self.durable_seq = max(self.durable_seq, target)
-            self.durable_files.update((path, size) for path, size in lengths.items() if size is not None)
+            self.durable_files.update((self._key(path), size) for path, size in lengths.items() if size is not None)
             if log is not None:
-                self.durable_files[self.wal_path] = log
+                self._wal(*log)
         self.inline_count += 1
         entry = self.inline_sites.setdefault(site, [0, 0])
         entry[0] += 1
@@ -507,8 +511,7 @@ class Syncer:
         now = time.monotonic()
         if not self.thread.is_alive():
             return self._fall_back('the Syncer thread ended')
-        if ((self.waiters or self.store.commit_seq > self.durable_seq) and not self.hold.is_set()
-                and now - self.last_cycle > STALL_SECONDS):
+        if (self.waiters or self.store.commit_seq > self.durable_seq) and now - self.last_cycle > STALL_SECONDS:
             return self._fall_back(f'no completed cycle for {STALL_SECONDS:g} s with work waiting')
         live = set()
         for session in self.host.sessions.values():
@@ -659,14 +662,27 @@ class Syncer:
                 'thread_cpu_s': round(self.cpu, 3), 'helpers_cpu_s': round(self.pool.cpu, 3) if self.pool else 0.0,
                 'thread': 'claude-syncer', 'durable': self._durable()}
 
+    def _key(self, path):
+        try:
+            return str(Path(path).relative_to(self.store.root))
+        except ValueError:
+            return str(path)
+
     def _durable(self):
         with self.lock:
             return dict(self.durable_files)
 
-    def _log_length(self):
-        """The log's bytes made durable by a sync starting now: its header and every frame written so far."""
-        frames, _, page = self._shm_read()
-        return None if frames is None else 32 + frames * (page + 24)
+    def _log_state(self):
+        """The log's generation and the bytes a sync starting now makes durable: its header and every frame so far."""
+        frames, _, page, _, salt = self._shm()
+        return None if frames is None else (struct.unpack('=I', salt[:4])[0], 32 + frames * (page + 24))
+
+    def _wal(self, generation, length):
+        """Record the log's synced length for its generation (lock held): a newer generation replaces an older one."""
+        old_generation, old_length = self.wal_durable
+        if generation > old_generation or (generation == old_generation and length > old_length):
+            self.wal_durable = (generation, length)
+            self.durable_files[self.wal_path] = length
 
     # --------------------------------------------------------------------------------------- the Syncer's thread
 
@@ -719,6 +735,13 @@ class Syncer:
     #   comment=One group-sync cycle on the Syncer's thread: the channel files inotify (or the 50 ms sweep) found past their marks, each mark the length sampled before its sync; target = commit_seq read BEFORE the dirty host-appended set is taken; up to 16 syncs at once (the log's in the same wave only when no host file is dirty); one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
     # ]
     def _cycle(self):
+        self.in_cycle = True
+        try:
+            self._round()
+        finally:
+            self.in_cycle = False
+
+    def _round(self):
         started_cpu, now = time.thread_time(), time.monotonic()
         written, overflow = self.inotify.read() if self.inotify is not None else (set(), False)
         sweep = overflow or self.inotify is None or now - self.last_sweep >= SWEEP_SECONDS
@@ -776,12 +799,12 @@ class Syncer:
                 entry.mark = size
                 moved.append((entry, size, before, now))
             with self.lock:
-                self.durable_files.update((str(entry.reader.path), size) for entry, size, _ in grown)
-                self.durable_files.update((path, size) for path, _, size in opened)
+                self.durable_files.update((self._key(entry.reader.path), size) for entry, size, _ in grown)
+                self.durable_files.update((self._key(path), size) for path, _, size in opened)
                 if log:
                     self.durable_seq = max(self.durable_seq, target)
                     if log_length is not None:
-                        self.durable_files[self.wal_path] = log_length
+                        self._wal(struct.unpack('=I', salt[:4])[0], log_length)
             if log:
                 self.log_syncs += 1
                 self.synced_change = change
@@ -815,10 +838,15 @@ class Syncer:
                         and time.monotonic() - self.last_checkpoint < CHECKPOINT_SECONDS):
                     continue
                 started = time.monotonic()
-                try:
-                    _, _, done = db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
-                except sqlite3.Error:
-                    continue
+                generation = self._log_state()
+                with self.checkpoint_lock:
+                    try:
+                        _, synced, done = db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+                    except sqlite3.Error:
+                        continue
+                    if synced > 0 and generation is not None:  # it synced the log first: those frames are durable
+                        with self.lock:
+                            self._wal(generation[0], 32 + synced * (page + 24))
                 self.last_checkpoint = time.monotonic()
                 self.checkpoints += 1
                 self.checkpoint_frames += max(0, done - backfill)
