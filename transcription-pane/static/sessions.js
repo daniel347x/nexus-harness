@@ -6223,27 +6223,29 @@
     function classify() {
       const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
       const {order,rowsById}=snapshot();
-      for(const key of order){const row=views.get(key),f=row?.facts;if(!f)continue;row.silent=f.empty && f.display.silent;}
+      for(const key of order){const row=views.get(key),f=row?.facts;if(!f || model.lookupRow(key)?.deferred)continue;row.silent=f.empty && f.display.silent;}
       let toolsAhead=false;
       for(let i=order.length-1;i>=0;i--) {
         const row=views.get(order[i]),f=row?.facts;if(!f)continue;
         let turn=null,label=String(f.kind);
         if(f.result)toolsAhead=false;
         else if(f.empty)label='';
-        else if(f.display.role==='user'){if(f.text){turn='turn-user';label=child?'Prompt':'You';toolsAhead=false;}}
+        else if(f.display.role==='user'){if(f.prose.hasProse){turn='turn-user';label=child?'Prompt':'You';toolsAhead=false;}}
         else if(f.display.role==='meta' && f.kind==='user')label='meta message'+(f.originKind?' · '+f.originKind:'');
         else if(f.oc?.quiet)label=f.oc.quiet;
         else if(f.oc?.what){label=who+' · '+f.oc.what;if(f.kind==='shell')turn='turn-tools';}
         else if(f.kind==='assistant') {
           if(f.calls){turn='turn-tools';label=who+' · tools';toolsAhead=true;}
           else if(f.isMeta===true)label=who+' · '+(f.originKind || 'recorded detail');
-          else if(f.text){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
+          else if(f.prose.hasProse){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
           else if(f.thinking){turn='turn-thinking';label=who+' · thinking';}
           else label=who;
         } else if(f.kind==='task')label='Task observation';
         for(const name of TURNS)row.node.classList.toggle(name,name===turn);
-        row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
-        row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
+        if(!model.lookupRow(order[i])?.deferred) {
+          row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
+          row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
+        }
         if(row.role)text(row.role,label);
         // Claude blocks only (answer, tools, thinking, prose): the model/level recorded on that message.
         if(row.model)text(row.model,f.kind==='assistant' && label && row.turnModel?row.turnModel.text:'');
