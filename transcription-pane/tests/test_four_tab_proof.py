@@ -379,6 +379,8 @@ class Log:
                 state = self.walks[walk]
                 state['pages'] += 1
                 state['ended'] = ended
+                for key in ('seconds', 'own', 'host'):  # the pane's own part of the whole list read
+                    state['at_pane_' + key] = state.get('at_pane_' + key, 0.0) + entry[key]
                 state['ok'] = state['ok'] and status == 200 and error is None
                 if found and status == 200:
                     self.walk_of[found[1].decode()] = walk
@@ -448,9 +450,14 @@ def summarize(log, tabs):
             'all_pages': _stats(mine), 'first_pages': _stats(first),
             'first_pages_own': _stats(first, 'own'), 'first_pages_host': _stats(first, 'host'),
             'first_pages_shared_walk': _stats(first, 'shared'),
+            # Whole list reads, first page through last: their span (the browser's own work between pages
+            # included; a tab's first read repaints per page) and the pane's part of them.
             'walks': {**_stats([{'seconds': w['ended'] - w['started']} for w in walks if w['complete']]),
                       'started': len(walks), 'complete': sum(w['complete'] for w in walks),
-                      'pages_median': statistics.median([w['pages'] for w in walks]) if walks else None},
+                      'pages_median': statistics.median([w['pages'] for w in walks]) if walks else None,
+                      'at_pane': _stats([{'seconds': w['at_pane_seconds']} for w in walks if w['complete']]),
+                      'at_pane_own': _stats([{'seconds': w['at_pane_own']} for w in walks if w['complete']]),
+                      'at_pane_host': _stats([{'seconds': w['at_pane_host']} for w in walks if w['complete']])},
             'own_share': round(sum(e['own'] for e in mine) / total, 4),
             'host_share': round(sum(e['host'] for e in mine) / total, 4),
             'shared_walk_share': round(sum(e['shared'] for e in mine) / total, 4),
@@ -497,6 +504,11 @@ def _text(report):
                      f"{f.get('max', 0):>8.3f} │ {o.get('median', 0):>10.3f} {o.get('p99', 0):>8.3f} │ "
                      f"{w.get('complete', 0):>5} {w.get('median', 0) or 0:>8.3f} {w.get('p99', 0) or 0:>8.3f} "
                      f"{w.get('max', 0) or 0:>8.3f} │ {r['own_share']:.2f}/{r['host_share']:.2f}/{r['shared_walk_share']:.2f}")
+    for route, r in report['summary']['routes'].items():
+        p, o = r['walks']['at_pane'], r['walks']['at_pane_own']
+        if p.get('n'):
+            lines.append(f"{route:<10} whole list at the pane: median {p['median']:.3f} p99 {p['p99']:.3f} max {p['max']:.3f}"
+                         f" · its own part: median {o['median']:.3f} p99 {o['p99']:.3f} max {o['max']:.3f}")
     lines.append('per tab: ' + ' · '.join(f"{tab}: {t['requests']} requests (programs {t['programs_first']}, "
                                           f"managers {t['managers_first']}, live {t['live_first']} lists)"
                                           for tab, t in report['summary']['tabs'].items()))
