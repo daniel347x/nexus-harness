@@ -259,6 +259,9 @@ def dump(root):
 
 
 def test_the_same_scripted_run_leaves_the_same_rows_either_mode(tmp_path, mode, monkeypatch):
+    # The storage path's proof, event for event: the read-coalescing window (clarification 110(5)) moves only when a
+    # read happens, and so how the reads interleave with the writer's evidence; it has its own test.
+    monkeypatch.setattr(syncer, 'COALESCE_SECONDS', 0.0)
     original, failed = NativeSession.frame, []
 
     def frame(self, data, *args, **kwargs):
@@ -784,6 +787,9 @@ def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_
     # within 20 ms instead of the host's 250 ms.
     monkeypatch.setattr(syncer, 'FLUSH_SECONDS', .02)
     monkeypatch.setattr(syncer, 'FLUSH_STEP', .01)
+    # Its stream's hook every 33 ms falls inside a read-coalescing window, so every read would carry a real change:
+    # the window off, reads come frame by frame, and most change only volatile keys (the filter's subject here).
+    monkeypatch.setattr(syncer, 'COALESCE_SECONDS', 0.0)
     checks, flush = [], syncer._Records.flush
 
     def checked(self, sessions, everything=False):
