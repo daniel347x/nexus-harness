@@ -141,6 +141,7 @@ test("P4.44 an appended page regroups only from the seam's nearest round boundar
     // The native fixture's slot 3 is a closed genuine reply; slot 4 is a tool carrier.
     // Slot 5 stays partial until the appended receipt closes its run.
     data.events[base + 5] = {...data.events[base + 5], partial: true, star: null};
+    data.events[base + 9] = {...data.events[base + 9], receipt: {...data.events[base + 9].receipt, origin: {kind: 'task-notification', runId: 'u26-seam-task'}}};
     const initial = data.events.slice(0, base + 6), appended = data.events.slice(base + 6);
     const f = scenario(data, initial);
     f.call();
@@ -233,6 +234,44 @@ test('P4.47 seam regrouping equals a full regroup at 1,290 and 5,700 rows', depe
       f.call();
       f.model.commit(resident, {phase: 'repaint', paint: [f.model.idOf(marked)]});
       f.call();
+
+      // A shared entry still takes the last carrying group's facts when only its first carrier changes.
+      const shared = resident.filter(row => row.kind === 'assistant' && row.star && !row.isMeta).slice(0, 2);
+      const sharedPair = [shared[0], {...shared[1], star: shared[0].star}];
+      const sharedRows = new Map(sharedPair.map(row => [row.seq, row]));
+      commit(resident.map(row => sharedRows.get(row.seq) || row), {upsert: sharedPair});
+      const sharedText = 'Only the first shared-entry reply changes.';
+      const sharedChange = {...sharedPair[0], text: sharedText, textBytes: Buffer.byteLength(sharedText)};
+      commit(resident.map(row => row.seq === sharedChange.seq ? sharedChange : row), {upsert: [sharedChange]});
+
+      // Replies beside calls, with no stored end marker, keep these runs open in both History modes too.
+      // This local page helper is used only by the task-map and partial-before-region arms.
+      const nativeRunPage = (start, end) => data.events.slice(start, end).map(row =>
+        row.kind === 'assistant' && row.text.trim() ? {...row, turnEnd: undefined,
+          calls: [{id: 'golden-call-' + row.seq, block: 0, name: 'Read', status: 'stored'}]} : row);
+
+      // A resident receipt first takes the fallback wake, then a new task row labels its earlier groups.
+      const taskRunStart = resident.at(-1).seq + 1;
+      page = nativeRunPage(taskRunStart, taskRunStart + 10);
+      commit([...resident, ...page], {append: page, tail: page.map(f.model.idOf)});
+      const oldReceipt = resident.findLast(row => row.kind === 'result');
+      const taskReceipt = {...oldReceipt, receipt: {...oldReceipt.receipt,
+        origin: {kind: 'task-notification', runId: 'golden-wake'}}};
+      commit(resident.map(row => row.seq === taskReceipt.seq ? taskReceipt : row), {upsert: [taskReceipt]});
+      page = data.events.slice(resident[0].seq - 10, resident[0].seq);
+      const taskText = 'description: Golden wake from a prepended task row.';
+      page[0] = {...page[0], kind: 'task', runId: 'golden-wake', originKind: 'task-notification',
+        star: null, text: taskText, textBytes: Buffer.byteLength(taskText)};
+      commit([...page, ...resident], {prepend: page, head: page.map(f.model.idOf)});
+
+      // The partial reply precedes several settled groups, not just the append's last closed group.
+      const openRunStart = resident.at(-1).seq + 1;
+      page = nativeRunPage(openRunStart, openRunStart + 9);
+      commit([...resident, ...page], {append: page, tail: page.map(f.model.idOf)});
+      const partial = {...resident.find(row => row.seq === openRunStart + 2), partial: true, star: null};
+      commit(resident.map(row => row.seq === partial.seq ? partial : row), {upsert: [partial]});
+      page = data.events.slice(openRunStart + 9, openRunStart + 20);
+      commit([...resident, ...page], {append: page, tail: page.map(f.model.idOf)});
 
       // End coverage and a partial native row exercise the actual round-under-way return fields.
       resident = data.events.slice(-20).map(row => row.seq === size - 2 ? {...row, kind: 'assistant',
