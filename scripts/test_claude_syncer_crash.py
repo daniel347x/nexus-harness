@@ -159,8 +159,19 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
         harness.host.wait(30)
         harness.stop_sends.set()
         sender.join(10)
+        db, trailing = harness.store(), 0
+        for _, generation, run in harness.streaming:  # the records as the kill left them (R2.13)
+            sid = run.parent.name
+            record = json.loads(db.execute('SELECT record FROM sessions WHERE sid=?', (sid,)).fetchone()[0])
+            assert record.get('last_subagent_cursor') is not None  # key 4, judged by its nullness: None to a cursor wrote
+            newest = db.execute("SELECT MAX(seq) FROM events WHERE sid=? AND generation=? AND kind IN "
+                                "('native_frame','unknown_frame')", (sid, generation)).fetchone()[0]
+            trailing += int(record['last_native_cursor'].rsplit(':', 1)[1]) < newest  # a held write left behind
+        db.close()
         harness.start()
-        assert harness.call('health')['sync']['epoch'] == 0  # a host crash: the machine did not go down
+        health = harness.call('health')['sync']
+        assert health['epoch'] == 0  # a host crash: the machine did not go down
+        assert health['records']['rederived'] >= trailing  # every trailing record re-derived at reconstruction
         with harness.lock:
             pending = [(mid, entry) for mid, entry in harness.tried.items() if mid not in harness.acked]
         for mid, (session, text, steer) in pending:  # the caller's retry, with its own UUID
@@ -188,7 +199,8 @@ def test_kill_9_mid_stream_loses_nothing_and_delivers_nothing_twice(tmp_path):
                                 (sid,)).fetchone()[0]
             assert frames == (run / 'stdout.bin').read_bytes().count(b'\n')
         print('R2_KILL9 ' + json.dumps({'acked': len(harness.acked), 'retried': len(pending),
-              'callbacks': sum(len(counts(run)[2]) for _, _, run in harness.streaming)}))
+              'callbacks': sum(len(counts(run)[2]) for _, _, run in harness.streaming),
+              'records_trailing_at_kill': trailing, 'rederived': health['records']['rederived']}))
         db.close()
     finally:
         harness.stop_sends.set()

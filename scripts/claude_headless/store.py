@@ -238,11 +238,13 @@ class Store:
         self.commit_hook = None
         # Line R2's seams (contract [ap:GVRRGJ] R2.3; None until syncer.attach installs group sync): commit_seq counts
         # the commits of the two funnels (batch, commit); sync_hook(deferred) runs after each, and raw_hook(path, stream)
-        # returning True replaces append_bytes' fsync. defer > 0 is an open deferred() scope.
+        # returning True replaces append_bytes' fsync. defer > 0 is an open deferred() scope. record_filter(sid, record)
+        # answering False holds a batch's record write (R2.13: only volatile keys changed since its last write).
         self.commit_seq = 0
         self.sync_hook = None
         self.raw_hook = None
         self.defer = 0
+        self.record_filter = None
         self._rows_counters = None
         self.rows_changed, self.rows_deleted = set(), {}  # touched sids / pending events deleted in this batch
         # sid -> (record, its committed JSON) in table order: the session records as the table holds them, filled by
@@ -342,7 +344,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session, each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes session-record and row-health caches (commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the record cache and calls commit_hook False, and no later event reuses a rolled-back cursor.,
+    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes session-record and row-health caches (commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the record cache and calls commit_hook False, and no later event reuses a rolled-back cursor.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -360,7 +362,9 @@ class Store:
 
         Line R2 (contract [ap:GVRRGJ] R2.3): after those publications ``commit_seq`` counts the commit and
         ``sync_hook(deferred)`` runs, ``deferred`` being the outermost batch's ``defer_sync`` or an open
-        :meth:`deferred` scope. With no hook installed (inline, today's host) the flag changes nothing."""
+        :meth:`deferred` scope. With no hook installed (inline, today's host) the flag changes nothing. Under group
+        sync ``record_filter(sid, record)`` answering False skips that record's write, its hook and its cache entry
+        (R2.13: only volatile keys changed since its last write; the filter writes it within 250 ms)."""
         if self.depth:
             self.depth += 1
             try:
@@ -373,6 +377,8 @@ class Store:
         try:
             yield
             for sid, record in self.dirty.items():
+                if self.record_filter is not None and not self.record_filter(sid, record):
+                    continue  # line R2 (R2.13): held, the table keeps its last write
                 text = json.dumps(record, ensure_ascii=False)
                 self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, text))
                 if self.record_hook is not None:

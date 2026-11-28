@@ -409,14 +409,14 @@ def test_a_sync_error_falls_back_to_inline_and_keeps_the_session(tmp_path, mode,
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
             await send(session, 'hello')
-            run = syncer._Pool.run
+            run = syncer.Syncer._sync_fds
 
             def failing(self, fds):
-                monkeypatch.setattr(syncer._Pool, 'run', run)
+                monkeypatch.setattr(syncer.Syncer, '_sync_fds', run)
                 return [OSError(errno.EIO, 'fixture: planted sync error')]
             host.syncer.hold.set()
             await until(lambda: not host.syncer.in_cycle)
-            monkeypatch.setattr(syncer._Pool, 'run', failing)
+            monkeypatch.setattr(syncer.Syncer, '_sync_fds', failing)
             mid = str(uuid.uuid4())
             task = asyncio.create_task(session.send(mid, 'never written', 'never written'))
             await asyncio.sleep(.2)
@@ -458,6 +458,192 @@ def test_a_stalled_syncer_falls_back_after_its_limit(tmp_path, mode, monkeypatch
             await until(lambda: session.infrastructure_error)
             session.clear_infrastructure_error('fixture release')
             await send(session, 'hello', steer=True)
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------------------- item 94(a): the log restarts
+
+def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mode, monkeypatch):
+    mode('group')
+    monkeypatch.setattr(syncer, 'RESTART_FRAMES', 64)  # the fixture's scale; the host's own is 4096
+    monkeypatch.setattr(syncer, 'TAIL_FRAMES', 64)
+    monkeypatch.setattr(syncer, 'BULK_FRAMES', 16)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sessions = [await launch(host, tmp_path) for _ in range(3)]
+            await asyncio.gather(*(send(session, 'stream 600 300') for session in sessions))
+            for session in sessions:
+                await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            health = (await host.dispatch({'method': 'health'}))['sync']
+            sites, tail = health['core_syncs']['by_site'], health['checkpoints']['tail']
+            assert health['log_bytes']['restarts'] >= 3 and tail['count'] >= 3, health['log_bytes']
+            assert any(site.startswith('checkpoint tail') for site in sites)
+            assert any(site.startswith('log header (restart)') for site in sites)
+            assert tail['ms']['max'] < 50  # the core's share of a restart is a short step
+            page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
+            frames = host.store.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            largest = health['log_bytes']['largest']
+            assert largest <= 32 + 1000 * (page + 24) < frames * 400, (largest, frames)  # bounded, not the run's log
+    asyncio.run(scenario())
+
+
+# ----------------------------------------------------------------------- item 94(b): channel files sync on demand
+
+def test_a_channel_file_is_synced_when_its_reader_reaches_its_mark(tmp_path, mode):
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session = await launch(host, tmp_path)
+            helpers = [thread for thread in threading.enumerate() if thread.name.startswith('claude-sync-')]
+            assert len(helpers) == syncer.HELPERS == 4
+            mid, _ = await send(session, 'stream 400 200', done=False)
+            await until(lambda: written(session) > 20)
+            before, frames = sync.raw_syncs, written(session)
+            time.sleep(.5)  # the loop held: the stand-in writes ~100 frames its reader cannot read meanwhile
+            await until(lambda: indexed(host.store, session.sid) >= frames + 80)
+            assert sync.raw_syncs - before <= 6  # what waited past the mark took a sync or two, not one a frame
+            await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+            await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+            await until(lambda: indexed(host.store, session.sid) == written(session))
+            await until(lambda: (lambda h: h['raw']['queued'] == 0)(sync.health()))
+            health = sync.health()
+            assert health['raw']['asked_by_reader'] + health['raw']['asked_by_watch'] == health['raw_syncs']
+            assert health['raw']['asked_by_reader'] > 0 and health['raw_wait_ms']['count'] == health['raw_syncs']
+            stdout = Path(session.record['run_dir']) / 'stdout.bin'
+            assert session.process.stdout.mark == stdout.stat().st_size  # every byte read lies below its mark
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------- item 94(c): the collector's commits are deferred
+
+def test_the_collectors_commits_are_deferred(tmp_path, mode, monkeypatch):
+    mode('group')
+    from claude_headless import collection
+
+    async def late(host, session, probe, **kwargs):
+        return 'late', 'fixture: no snapshot followed'
+    monkeypatch.setattr(collection, 'observe_readback', late)
+    monkeypatch.setattr(collection, 'collection_refusal', lambda session: 'fixture: refused')
+    monkeypatch.setattr(collection, 'settlement_blockers', lambda record, **kw: ['native background task level is unknown'])
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session = await launch(host, tmp_path)
+            await send(session, 'hello')
+            await until(lambda: not session.writer_busy)
+            inline, seq = sync.inline_count, host.store.commit_seq
+            assert await collection.collect_session(host, session) is False  # refused: logged, deferred
+            monkeypatch.setattr(collection, 'collection_refusal', lambda session: None)
+            assert await collection.collect_session(host, session) is False  # the seed readback, then late
+            assert host.store.commit_seq > seq + 4 and sync.inline_count == inline  # none synced on the core's thread
+            await sync.durable()
+            kinds = [row[0] for row in host.store.db.execute(
+                "SELECT kind FROM events WHERE sid=? AND kind IN ('collection_refused','collection_readback_requested',"
+                "'collection_skipped') ORDER BY seq", (session.sid,))]
+            assert kinds == ['collection_refused', 'collection_readback_requested', 'collection_skipped']
+            assert session.record['collection_refusal'] is None
+            readbacks = [row[0] for row in host.store.db.execute(
+                "SELECT rid FROM controls WHERE sid=? AND body LIKE '%settlement_readback%'", (session.sid,))]
+            assert len(readbacks) == 1
+            await until(lambda: [frame.get('request_id') for frame in seen(session)  # written once, after its sync
+                                 if frame.get('type') == 'control_request'].count(readbacks[0]) == 1)
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------- R2.13: the record is written when it changes
+
+def test_the_subagent_cursor_from_none_writes_at_once_and_between_cursors_is_held():
+    class Store:
+        session_cache, depth = {}, 0
+    store = Store()
+    records = syncer._Records(store)
+    base = {'native_uuid': 's', 'state': 'running', 'last_native_cursor': 'i:1', 'last_activity_at': 1.0,
+            'settled_age_seconds': None, 'last_subagent_cursor': None, 'tasks': {'a': [1, 2]}}
+
+    def stored(record):
+        store.session_cache = {'s': (json.loads(json.dumps(record)), json.dumps(record))}
+    stored(base)
+    assert records('s', {**base, 'last_native_cursor': 'i:2', 'last_activity_at': 2.0, 'settled_age_seconds': 3}) is False
+    assert 's' in records.held                                          # volatile keys only: held
+    assert records('s', {**base, 'last_subagent_cursor': 'i:3'}) is True  # None to a cursor: written at once
+    assert 's' not in records.held
+    stored({**base, 'last_subagent_cursor': 'i:3'})
+    assert records('s', {**base, 'last_subagent_cursor': 'i:4', 'last_native_cursor': 'i:4'}) is False  # held
+    assert records('s', {**base, 'last_subagent_cursor': None}) is True   # back to None: written
+    assert records('s', {**base, 'last_subagent_cursor': 'i:3', 'tasks': {'a': [1, 3]}}) is True  # any other key
+    assert records('s', {key: value for key, value in base.items() if key != 'state'} | {
+        'last_subagent_cursor': 'i:3'}) is True                          # a key removed
+    assert records('s', {**base, 'last_subagent_cursor': 'i:3', 'new_key': None}) is True  # a key added
+    store.session_cache = None
+    assert records('s', {**base, 'last_subagent_cursor': 'i:3'}) is True  # nothing to compare against: written
+
+
+def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_path, mode, monkeypatch):
+    mode('group')
+    checks, flush = [], syncer._Records.flush
+
+    def checked(self, sessions, everything=False):
+        count = flush(self, sessions, everything)
+        if count and not self.store.depth:
+            for sid, session in sessions.items():
+                if sid not in self.held:  # at every flush the stored record equals memory
+                    checks.append(self.store.get('sessions', sid) == json.loads(json.dumps(session.record)))
+        return count
+    monkeypatch.setattr(syncer._Records, 'flush', checked)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            records = host.store.record_filter
+            assert isinstance(records, syncer._Records)
+            sessions = [await launch(host, tmp_path) for _ in range(2)]
+            await asyncio.gather(*(send(session, 'stream 300 150') for session in sessions))
+            for session in sessions:
+                await until(lambda: indexed(host.store, session.sid) == written(session))
+            view = records.view()
+            assert view['held_writes'] > view['written'] / 2 and view['flushed'] > 0, view
+            assert checks and all(checks)
+            assert view['longest_held_ms'] < 1000, view  # FLUSH_SECONDS (250 ms) plus this busy fixture's loop delay
+            for session in sessions:
+                await until(lambda: session.sid not in records.held)
+                memory = json.loads(json.dumps(session.record))  # no await since: nothing changed in between
+                assert host.store.get('sessions', session.sid) == memory  # flushed: the table equals memory
+                assert host.store.session_cache[session.sid][0] == memory  # the cache follows the write
+                assert session.record.get('last_subagent_cursor') is not None
+    asyncio.run(scenario())
+
+
+def test_rederive_restores_what_an_inline_host_had_stored(tmp_path, mode):
+    """After kill -9 a held record trails memory by volatile keys only; reconstruction re-derives them from the
+    committed events: last_native_cursor exactly, last_activity_at within the accepted 250 ms, last_subagent_cursor
+    by its nullness (clarification 91)."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            mid, _ = await send(session, 'stream 400 200', done=False)
+            held = host.store.record_filter.held
+            await until(lambda: indexed(host.store, session.sid) > 60 and session.sid in held  # as a kill finds it
+                        and session.record.get('last_subagent_cursor') is not None)
+            memory = json.loads(json.dumps(session.record))  # what an inline host has stored: every batch's record
+            stored = host.store.get('sessions', session.sid)
+            differ = {key for key in set(stored) | set(memory) if stored.get(key) != memory.get(key)}
+            assert differ and differ <= syncer.VOLATILE | {syncer.SUBAGENT_CURSOR}, differ
+            root = os.path.realpath(host.root)
+            syncer._rederive_roots.add(root)  # as a start finds sync_run after kill -9
+            try:
+                syncer.rederive(host, stored)
+            finally:
+                syncer._rederive_roots.discard(root)
+            assert stored['last_native_cursor'] == memory['last_native_cursor']
+            assert abs(stored['last_activity_at'] - memory['last_activity_at']) <= syncer.FLUSH_SECONDS
+            assert (stored.get('last_subagent_cursor') is None) == (memory.get('last_subagent_cursor') is None)
+            assert host.syncer.rederived >= 1
+            await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
     asyncio.run(scenario())
 
 
@@ -511,7 +697,10 @@ def cli(run):
     def stream(mid, count, rate):
         rng = random.Random()
         for n in range(count):
-            output(delta(rng, n))
+            frame = delta(rng, n)
+            if n % 7 == 3:
+                frame['parent_tool_use_id'] = 'toolu_child'  # a subagent's frame: last_subagent_cursor (R2.13 key 4)
+            output(frame)
             if n % 5 == 4:
                 request('hook', str(uuid.uuid4()))
             if n % 13 == 12:

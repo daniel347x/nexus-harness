@@ -726,6 +726,7 @@ class NativeSession:
             self.record.clear()
             self.record.update(stored)
             self.pending = set(stored.get('pending_message_uuids') or [])
+            syncer.rederive(self.host, self.record, self)  # line R2 (R2.13): volatile keys a held write left behind
 
     # @beacon[
     #   id=opc@NativeSession.failed_storage,
@@ -2998,6 +2999,7 @@ class Host:
     def reconstruct(self, record):
         if record.get('archived'):
             return
+        syncer.rederive(self, record)  # line R2 (R2.13): after a group run that did not stop cleanly, its volatile keys
         was_live = bool(record.get('process_witness')) and not owner_proved_gone(record)
         if adoption.takeover(self, record):
             return  # adopted, or left uncertain: a live process's receipts, markers and raw stay as committed

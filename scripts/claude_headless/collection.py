@@ -107,7 +107,7 @@ def snapshot_refusal(probe):
 #   id=opc@collect_settled_process,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Under the Send gate reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF; unknown or late readback never closes.,
+#   comment=Under the Send gate reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input.,
 # ]
 async def collect_session(host, session):
     """No reference counts: a push-observed age followed by native state/level readback.
@@ -119,12 +119,17 @@ async def collect_session(host, session):
     if session.command_lock.locked() or session.collection_in_progress:
         return False
     async with session.command_lock:
-        refusal = collection_refusal(session)
-        if refusal != session.record.get('collection_refusal'):
-            # Logged once per change: a missing capability refuses this process, loudly.
-            if refusal:
-                session.event('collection_refused', {'reason': refusal, 'execution_action': 'none; left running'})
-            session.update(collection_refusal=refusal)
+        # Line R2 (item 94(c), a sixth converted path): the collector's commits acknowledge nothing outside the store,
+        # so each part between awaits is one deferred scope (group sync: the Syncer's next log round; the readback's
+        # stdin bytes wait at the writer's barrier). The close's own journal stays inline: the writer ends the CLI's
+        # input on its next turn, with no await after the final recheck, so that journal is on disk first.
+        with host.store.deferred():
+            refusal = collection_refusal(session)
+            if refusal != session.record.get('collection_refusal'):
+                # Logged once per change: a missing capability refuses this process, loudly.
+                if refusal:
+                    session.event('collection_refused', {'reason': refusal, 'execution_action': 'none; left running'})
+                session.update(collection_refusal=refusal)
         blockers = settlement_blockers(session.record, require_native=True)
         # The first initialize omits the task level on a never-tasked process (2.1.299, 2.1.300).
         # Seed it with a repeat readback, never close on this first observation.
@@ -141,7 +146,8 @@ async def collect_session(host, session):
         if not session.record.get('process_witness') or witness(session.process.pid) != session.record['process_witness']:
             return False
         try:
-            probe = start_readback(host, session, 'collection_readback_requested', settled_age_seconds=age)
+            with host.store.deferred():
+                probe = start_readback(host, session, 'collection_readback_requested', settled_age_seconds=age)
             revision = probe['revision']
             kind, reason = await observe_readback(host, session, probe, tolerate_unknown_level=seed_only)
             if kind == 'snapshot':
@@ -152,9 +158,10 @@ async def collect_session(host, session):
                         probe.get('snapshot_revision') == revision and
                         witness(session.process.pid) == session.record['process_witness']):
                     if seed_only:
-                        session.event('settlement_baseline_observed', {
-                            'request_id': probe['request_id'], 'snapshot_cursor': probe['snapshot_cursor'],
-                            'execution_action': 'none; start monotonic settled span, do not close'})
+                        with host.store.deferred():
+                            session.event('settlement_baseline_observed', {
+                                'request_id': probe['request_id'], 'snapshot_cursor': probe['snapshot_cursor'],
+                                'execution_action': 'none; start monotonic settled span, do not close'})
                         return False
                     # No await between the final recheck and EOF admission. Input has been
                     # gated throughout the query; the ordinary writer/drains prove exit.
@@ -166,13 +173,15 @@ async def collect_session(host, session):
                     session.event('collection_close_authorized', proof)
                     return True
                 reason = snapshot_refusal(probe)
-            session.event('collection_skipped', {'reason': reason,
-                'request_id': probe['request_id'], 'execution_action': 'none'})
+            with host.store.deferred():
+                session.event('collection_skipped', {'reason': reason,
+                    'request_id': probe['request_id'], 'execution_action': 'none'})
             return False
         finally:
             session.collection_in_progress = False
             session.settlement_probe = None
-            session.update()
+            with host.store.deferred():
+                session.update()
 
 
 CONTEXT_HELPER = 'claude_context_mcp.py'

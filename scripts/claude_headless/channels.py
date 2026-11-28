@@ -110,8 +110,10 @@ class Reader:
         self.yield_read = False
         # Line R2 (contract [ap:GVRRGJ] R2.4): under group sync a channel file is read only below its mark, the length
         # the Syncer has synced, which starts at the committed checkpoint; None (inline, or a file no group-mode host
-        # watches, such as the stdio probe's) is no limit. syncer.attach installs Reader.sync_gate.
+        # watches, such as the stdio probe's) is no limit. syncer.attach installs Reader.sync_gate, and the gate this
+        # reader's at_mark(reader, size): the read has reached its mark, so the file is synced on demand (item 94(b)).
         self.mark = None
+        self.at_mark = None
         gate = getattr(Reader, 'sync_gate', None)
         if gate is not None:
             gate(self)
@@ -156,9 +158,11 @@ class Reader:
                         self.yield_read = True
                         return data
                 # After a proved exit the file's length is final; under group sync the reader ends only once a
-                # round has synced all of it (its mark has reached that length).
+                # sync has covered all of it (its mark has reached that length).
                 if self.process.returncode is not None and (mark is None or mark >= size):
                     return b''
+                if mark is not None and self.at_mark is not None:
+                    self.at_mark(self, size)  # group sync: everything below the mark is read; sync the rest on demand
             await self.wake.wait()
 
     def retained(self):

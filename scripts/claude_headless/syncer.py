@@ -1,32 +1,43 @@
-"""Line R2 · group sync: the store's syncs leave the core's thread (contract [ap:GVRRGJ] rev 1; ruling [ap:IYPVIN]).
+"""Line R2 · group sync: the store's syncs leave the core's thread (contract [ap:GVRRGJ] rev 1; ruling [ap:IYPVIN];
+revised by clarification 94 / DECISION [ap:L6JE0A]; R2.13's second slice by clarification 91 / [ap:EDEBZA]).
 
 Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
 
 - **inline**, today's host: SQLite syncs the log at every commit (``synchronous=FULL``), ``Store.append_bytes`` fsyncs
   each host append and ``Reader.retained`` each channel read. :func:`attach` answers None and changes nothing.
-- **group**: the core's connection runs ``synchronous=NORMAL`` and ``wal_autocheckpoint=0`` and its thread makes no
-  sync. The :class:`Syncer`'s thread makes them, in cycles: the channel files that grew past their marks (inotify says
-  which; every file is swept every 50 ms) and, after ``target = store.commit_seq`` is read, the host-appended files
-  dirtied so far, up to 16 syncs at once; then one sync of the log covering every commit through ``target`` (and any
-  commit made on the connection outside the store's two funnels); then one wake of the loop: readers whose mark moved,
-  and every barrier waiter now covered. A channel file is read only below its mark, so no committed event names a
-  channel byte that is not on disk; nothing is acknowledged before the sync that covers its commit. The converted
-  paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before they write to a CLI, answer a caller
-  or start a process: the stdout/stderr read batches, the writer, ``send`` and ``Host.launch``. Every other commit is
-  synced inline before its call returns (the dirty host-appended files, then the log): as durable as today, named by
-  site in ``health``. Checkpoints are a checkpoint thread's, on its own ``synchronous=FULL`` connection, PASSIVE only.
+- **group**: the core's connection runs ``synchronous=NORMAL`` and ``wal_autocheckpoint=0``; its thread makes no sync
+  but the small ones named below. A channel file is read only below its mark, the length already on disk: when its
+  reader has read everything below the mark, that file is synced on demand by one of at most four helper threads and
+  the mark moves to the length sampled before the sync (item 94(b): one sync covers what the reader finds there, as a
+  read's sync does inline). The :class:`Syncer`'s thread syncs the log: after ``target = store.commit_seq`` is read,
+  the host-appended files dirtied so far, then one sync of the log covering every commit through ``target`` (and any
+  commit made on the connection outside the store's two funnels); at once when a barrier waits, else at least every
+  25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the sync that covers its
+  commit: the converted paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before they write to a
+  CLI, answer a caller or start a process: the stdout/stderr read batches, the writer, ``send``, ``Host.launch`` and
+  ``collection.collect_session``. Every other commit is synced inline before its call returns (the dirty
+  host-appended files, then the log): as durable as today, named by site in ``health``.
+- **The log restarts** (item 94(a)): a checkpoint thread copies the log back on its own connection, PASSIVE only, a
+  thousand frames at a time; once the log holds ``RESTART_FRAMES`` frames the core's thread, right after a commit,
+  copies the few frames left itself (one PASSIVE checkpoint that never waits on a lock: two syncs), so its next write
+  transaction restarts the log (SQLite syncs the log's header then). Each is counted by site.
+- **R2.13's second slice:** ``Store.batch`` writes a session record only when it changed beyond the volatile keys
+  since its last write (:class:`_Records`); a held record is written within 250 ms, by its next real change, or at a
+  clean stop, and :func:`rederive` restores those keys from committed events after a crash or a rolled-back read.
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
 a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one, the next event's seq jumps
-1,000,000 past the newest and one incident tells Dan, before anything else attaches. A sync error, or no completed
-cycle for 5 s with work waiting, falls back to inline for the rest of the run (R2.8).
+1,000,000 past the newest and one incident tells Dan, before anything else attaches. A sync error, a channel sync or
+a cycle stalled for 5 s with work waiting, falls back to inline for the rest of the run (R2.8).
 
-Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override`; on the
-:class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health` (``health``'s ``sync``),
-plus the serve-part pair ``start``/``stop`` and ``close`` (``Host.drain_and_exit``'s last inline sync).
+Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override` and
+:func:`rederive`; on the :class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health`
+(``health``'s ``sync``), plus the serve-part pair ``start``/``stop`` and ``close`` (``Host.drain_and_exit``'s last
+inline sync).
 """
 import asyncio
 from bisect import bisect_left
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -44,19 +55,32 @@ META_KEY = 'sync_mode'          # the next start's mode: written by sync_switch 
 RUN_KEY = 'sync_run'            # {boot_id}: group mode ran on this boot and has not stopped cleanly
 EPOCH_KEY = 'store_epoch'       # raised by one after a machine crash under group mode
 ENV_KEY = 'CLAUDE_HOST_SYNC'    # scratch hosts built with a test launch_builder or auth_check only
-SWEEP_SECONDS = .05             # every watched channel file at least this often (any session, as today's tail)
+SWEEP_SECONDS = .05             # every watched channel file at least this often (inotify finds growth at once)
 POLL_SECONDS = .005             # with no inotify: every file this often
-PARALLEL = 16                   # syncs at once
-CHECKPOINT_BYTES = 64 * 1024 * 1024
+CYCLE_SECONDS = .001            # the Syncer thread's shortest cycle: a burst of inotify wakes is one cycle
+HELPERS = 4                     # channel-file syncs at once (item 94(b))
+LOG_IDLE_SECONDS = .025         # commits no barrier waits for are synced at least this often
+BULK_FRAMES = 1000              # the checkpoint thread's batch (SQLite's own autocheckpoint size)
+RESTART_FRAMES = 4096           # a log this long is finished by the core, so that it restarts (item 94(a))
+TAIL_FRAMES = 256               # ... when at most this many frames are left to copy
 CHECKPOINT_SECONDS = 5.0
 STALL_SECONDS = 5.0
 SEQ_FLOOR_GAP = 1_000_000
 TICK_SECONDS = .25              # the loop's own pass: the stall watch and retiring readers no session holds
+FLUSH_SECONDS = .25             # R2.13: a held record is written at most this long after its first held change
+FLUSH_STEP = .05                # the loop's flush pass
+RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 IN_MODIFY, IN_Q_OVERFLOW = 0x2, 0x4000
+# R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
+# rederive restores them. last_subagent_cursor is volatile only between two non-null values: its one reader
+# (settlement's never_tasked) decides None against not-None, so None to a cursor (or back) always writes.
+VOLATILE = frozenset(('last_native_cursor', 'settled_age_seconds', 'last_activity_at'))
+SUBAGENT_CURSOR = 'last_subagent_cursor'
 
 _override = None
 _active = {}                    # str(root) -> the running Syncer of a group-mode host in this process
+_rederive_roots = set()         # realpath(root): this start found a group run that did not stop cleanly
 
 
 def start_override(mode):
@@ -104,7 +128,7 @@ def _boot_id():
 
 
 def _site():
-    """Who asked for an inline sync: the first two callers outside the store and this module."""
+    """Who asked for a sync on the core's thread: the first two callers outside the store and this module."""
     frame, names = sys._getframe(2), []
     while frame is not None and len(names) < 2:
         code = frame.f_code
@@ -127,6 +151,16 @@ def _fsync_path(path):
     finally:
         os.close(fd)
     return size
+
+
+def _generation(salt):
+    """The log's generation: salt-1 of the WAL-index header, which SQLite stores big-endian and raises by one at every
+    restart (so a newer generation compares by serial-number arithmetic, never as a plain integer)."""
+    return struct.unpack('>I', salt[:4])[0]
+
+
+def _newer(generation, than):
+    return 0 < (generation - than) % (1 << 32) < (1 << 31)
 
 
 def _machine_crash(host, run, epoch):
@@ -152,7 +186,7 @@ def _machine_crash(host, run, epoch):
 #   id=opc@syncer.attach,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=Host.__init__'s seam, first of the attaches and before reconstruction: reads this start's sync mode once (key, or a scratch host's override); in either mode a sync_run left by another boot raises store_epoch, jumps seq_floor 1M and tells Dan; inline answers None and the host is today's; group writes sync_run with an inline sync, sets synchronous=NORMAL and wal_autocheckpoint=0 on the core's connection only (read back), installs the store's sync and raw hooks and the readers' mark gate, and registers the Syncer's serve and health parts.,
+#   comment=Host.__init__'s seam, first of the attaches and before reconstruction: reads this start's sync mode once (key, or a scratch host's override); in either mode a sync_run left by another boot raises store_epoch, jumps seq_floor 1M and tells Dan, and any sync_run left behind makes reconstruction re-derive the volatile record keys; inline answers None and the host is today's; group writes sync_run with an inline sync, sets synchronous=NORMAL and wal_autocheckpoint=0 on the core's connection only (read back), installs the store's sync and raw hooks, its record filter and the readers' mark gate, and registers the Syncer's serve and health parts.,
 # ]
 def attach(host):
     """Answer the Syncer in group mode, else None (and the host is exactly today's)."""
@@ -164,7 +198,11 @@ def attach(host):
     except ValueError:
         epoch = 0
     crashed = False
+    root = os.path.realpath(host.root)
+    _rederive_roots.discard(root)
     if text is not None:
+        # The last group run did not stop cleanly: its records may trail memory by volatile keys (R2.13).
+        _rederive_roots.add(root)
         try:
             run = json.loads(text)
         except ValueError:
@@ -183,6 +221,171 @@ def attach(host):
     host.serve_parts.append(syncer)
     host.health_parts.append(lambda: {'sync': syncer.health()})
     return syncer
+
+
+# @beacon[
+#   id=opc@syncer.rederive,
+#   slice_labels=opc-claude-restart,opc-basic,
+#   kind=ast,
+#   comment=R2.13: a record that may trail memory by volatile keys gets them back from committed events: last_native_cursor from the generation's newest native or unknown frame event, last_activity_at the larger of the stored value and the newest events' time, settled_age_seconds from the live session; only after a group run that did not stop cleanly (Host.reconstruct, records that had a live process) or a rolled-back read under group sync (restore_committed). last_subagent_cursor keeps its stored nullness, exact by its write rule.,
+# ]
+def rederive(host, record, session=None):
+    """R2.13 (clarification 91): restore the volatile keys of ``record`` (in place) from what the store committed.
+
+    Called by ``Host.reconstruct`` for every record (``session`` None) and by ``NativeSession.restore_committed``
+    after a rolled-back read (with its session). It reads nothing unless the record may trail: at start only when the
+    last group run did not stop cleanly and the record had a live process; in a run only under group sync's record
+    filter. ``last_subagent_cursor`` is not touched: its None/not-None, all its one reader decides on, is written at
+    once, so the stored nullness is exact (a crash comparison judges that key by its nullness)."""
+    store = host.store
+    if session is None:
+        if (not _rederive_roots or not record.get('process_witness')
+                or os.path.realpath(host.root) not in _rederive_roots):
+            return False
+    elif getattr(store, 'record_filter', None) is None:
+        return False
+    sid, generation = record.get('native_uuid'), record.get('generation')
+    if not sid or generation is None:
+        return False
+    db, changed = store.db, False
+    try:
+        row = db.execute("SELECT seq FROM events WHERE sid=? AND generation=? AND kind IN ('native_frame','unknown_frame') "
+                         'ORDER BY seq DESC LIMIT 1', (sid, generation)).fetchone()
+        times = db.execute('SELECT MAX(time) FROM (SELECT time FROM events WHERE sid=? AND generation=? '
+                           'ORDER BY seq DESC LIMIT ?)', (sid, generation, RECENT_EVENTS)).fetchone()
+    except (sqlite3.Error, OSError):
+        return False                        # the store cannot be read: the committed record stands
+    stored = record.get('last_native_cursor')
+    try:
+        identity, seq = stored.rsplit(':', 1) if isinstance(stored, str) else (None, '0')
+        stored_seq = int(seq) if identity == store.identity else 0
+    except ValueError:
+        stored_seq = 0
+    if row is not None and row[0] > stored_seq:
+        record['last_native_cursor'] = store.cursor(row[0])
+        changed = True
+    newest = times[0] if times else None
+    if newest is not None and (not isinstance(record.get('last_activity_at'), (int, float))
+                               or newest > record['last_activity_at']):
+        record['last_activity_at'] = newest
+        changed = True
+    if session is not None:
+        record['settled_age_seconds'] = (max(0, host.monotonic() - session.settled_since)
+                                         if session.settled_since is not None else None)
+        records = store.record_filter
+        if isinstance(records, _Records):
+            records.hold(sid, record)  # memory now differs from the table in volatile keys only: flushed in 250 ms
+    if changed and isinstance(getattr(host, 'syncer', None), Syncer):
+        host.syncer.rederived += 1
+    return changed
+
+
+def _volatile_only(record, last):
+    """True when ``record`` differs from ``last`` (the record as the table holds it) in the volatile keys only."""
+    matched = 0
+    for key, value in record.items():
+        if key in last:
+            matched += 1
+            if key in VOLATILE:
+                continue
+            stored = last[key]
+            if key == SUBAGENT_CURSOR:
+                if (value is None) != (stored is None):
+                    return False
+            elif stored != value:
+                return False
+        elif not (key in VOLATILE or (key == SUBAGENT_CURSOR and value is None)):
+            return False
+    if matched != len(last):
+        return all(key in record or key in VOLATILE or (key == SUBAGENT_CURSOR and last[key] is None) for key in last)
+    return True
+
+
+# @beacon[
+#   id=opc@syncer._Records,
+#   slice_labels=opc-claude-restart,opc-basic,
+#   kind=ast,
+#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, a flush at most 250 ms later, or at a clean stop; record_hook and the cache follow the write.,
+# ]
+class _Records:
+    """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
+    answers False to hold the write. The comparison base is the store's record cache, the record exactly as the table
+    holds it (both record-write points keep it; a failure drops it, and then the record is written).
+
+    ``last_subagent_cursor`` is held only between two non-null values. Its one reader, settlement's ``never_tasked``,
+    decides only None against not-None, so a change from None to a cursor (or back) is written at once and that
+    decision stays exact after any crash. If a reader of its exact value ever appears, the key leaves the list."""
+
+    def __init__(self, store):
+        self.store = store
+        self.held = {}          # sid -> (monotonic first held, the record object held)
+        self.forcing = None     # the sids a flush writes as they are
+        self.written = self.skipped = self.flushed = self.flushes = self.dropped = self.errors = 0
+        self.flush_ms = _Hist()
+        self.oldest_ms = 0.0    # the longest a record stayed held before its write
+
+    def __call__(self, sid, record):
+        forcing = self.forcing
+        if forcing is None or sid not in forcing:
+            cache = self.store.session_cache
+            last = cache.get(sid) if cache is not None else None
+            if last is not None and last[1] is not None and _volatile_only(record, last[0]):
+                self.hold(sid, record)
+                self.skipped += 1
+                return False
+        entry = self.held.pop(sid, None)
+        if entry is not None:
+            self.oldest_ms = max(self.oldest_ms, (time.monotonic() - entry[0]) * 1000)
+        self.written += 1
+        return True
+
+    def hold(self, sid, record):
+        entry = self.held.get(sid)
+        self.held[sid] = (entry[0] if entry is not None else time.monotonic(), record)
+
+    def flush(self, sessions, everything=False):
+        """Write the records held for a flush period (``everything``: all of them), one deferred batch, on the loop's
+        thread. A record whose session is gone or replaced is dropped: its own writes stand."""
+        if not self.held or self.store.depth:
+            return 0
+        now = time.monotonic()
+        due = []
+        for sid, (since, record) in list(self.held.items()):
+            if everything or now - since >= FLUSH_SECONDS - FLUSH_STEP:
+                del self.held[sid]
+                session = sessions.get(sid)
+                if session is not None and session.record is record:
+                    due.append((sid, record, since))
+                else:
+                    self.dropped += 1
+        if not due:
+            return 0
+        started = time.monotonic()
+        self.forcing = {sid for sid, _, _ in due}
+        try:
+            with self.store.batch(defer_sync=True):
+                for sid, record, _ in due:
+                    self.store.put('sessions', sid, record)
+        except Exception as error:
+            self.errors += 1
+            for sid, record, since in due:
+                self.held.setdefault(sid, (since, record))  # the session's own failure path reports the storage
+            print(f'claude host group sync: record flush failed ({type(error).__name__}: {error})', file=sys.stderr,
+                  flush=True)
+            return 0
+        finally:
+            self.forcing = None
+        done = time.monotonic()
+        self.flushed += len(due)
+        self.flushes += 1
+        self.flush_ms.add((done - started) * 1000)
+        self.oldest_ms = max(self.oldest_ms, max((done - since) * 1000 for _, _, since in due))
+        return len(due)
+
+    def view(self):
+        return {'written': self.written, 'held_writes': self.skipped, 'held_now': len(self.held),
+                'flushed': self.flushed, 'flushes': self.flushes, 'dropped': self.dropped, 'errors': self.errors,
+                'flush_ms': self.flush_ms.view(), 'longest_held_ms': round(self.oldest_ms, 3)}
 
 
 class _Hist:
@@ -214,14 +417,16 @@ class _Hist:
 
 
 class _Entry:
-    """One watched channel file: the reader the loop owns, and the Syncer's own duplicate of its descriptor."""
-    __slots__ = ('reader', 'fd', 'wd', 'mark', 'checked', 'born', 'busy', 'dead')
+    """One watched channel file: the reader the loop owns, the Syncer's own duplicate of its descriptor, and its
+    on-demand sync's state (``want``: its reader waits at the mark for growth; ``queued``: a sync asked or running)."""
+    __slots__ = ('reader', 'fd', 'wd', 'key', 'mark', 'base', 'asked', 'born', 'busy', 'dead', 'want', 'queued')
 
-    def __init__(self, reader, fd, wd):
-        self.reader, self.fd, self.wd = reader, fd, wd
+    def __init__(self, reader, fd, wd, key):
+        self.reader, self.fd, self.wd, self.key = reader, fd, wd, key
         self.mark = reader.mark          # the Syncer's copy: the length known to be on disk
-        self.checked = self.born = time.monotonic()
-        self.busy = self.dead = False
+        self.base = self.asked = self.born = time.monotonic()
+        self.busy = self.dead = self.queued = False
+        self.want = True                 # its reader starts at the committed checkpoint: whatever lies past it is due
 
 
 class _Inotify:
@@ -268,57 +473,46 @@ class _Inotify:
         return written, overflow
 
 
-class _Pool:
-    """Up to ``PARALLEL`` threads, each syncing one descriptor at a time: one cycle's syncs at once."""
+class _Helpers:
+    """At most ``HELPERS`` threads syncing channel files on demand (item 94(b)): one request per reader that has read
+    everything below its mark, taken in order; each syncs one file and hands the length back to the loop."""
 
-    def __init__(self, size):
+    def __init__(self, syncer, size):
+        self.syncer = syncer
         self.cond = threading.Condition()
-        self.work, self.left, self.errors, self.closed, self.cpu = [], 0, [], False, 0.0
+        self.queue, self.closed, self.cpu, self.running = deque(), False, 0.0, 0
         self.threads = [threading.Thread(target=self.worker, name=f'claude-sync-{n}', daemon=True) for n in range(size)]
         for thread in self.threads:
             thread.start()
 
-    def run(self, fds):
-        """Sync every descriptor; answer the errors (none: all durable)."""
-        if len(fds) == 1:
-            try:
-                os.fsync(fds[0])
-            except OSError as error:
-                return [error]
-            return []
+    def submit(self, entries):
         with self.cond:
-            self.work, self.left, self.errors = list(fds), len(fds), []
-            self.cond.notify(min(len(fds), len(self.threads)))
-            while self.left:
-                self.cond.wait()
-            return self.errors
+            self.queue.extend(entries)
+            self.cond.notify(min(len(entries), len(self.threads)))
 
     def worker(self):
         while True:
             with self.cond:
-                while not self.work and not self.closed:
+                while not self.queue and not self.closed:
                     self.cond.wait()
                 if self.closed:
                     return
-                fd = self.work.pop()
-                if self.work:
-                    self.cond.notify()
-            started, error = time.thread_time(), None
+                entry = self.queue.popleft()
+                self.running += 1
+            started = time.thread_time()
             try:
-                os.fsync(fd)
-            except OSError as caught:
-                error = caught
-            with self.cond:
-                self.cpu += time.thread_time() - started
-                if error is not None:
-                    self.errors.append(error)
-                self.left -= 1
-                if not self.left:
-                    self.cond.notify_all()
+                self.syncer._raw_sync(entry)
+            except BaseException as error:  # never leaves a request hanging: the loop falls back
+                self.syncer._failed(f'channel sync failed: {type(error).__name__}: {error}')
+            finally:
+                with self.cond:
+                    self.running -= 1
+                    self.cpu += time.thread_time() - started
 
     def close(self):
         with self.cond:
             self.closed = True
+            self.queue.clear()
             self.cond.notify_all()
 
 
@@ -331,36 +525,40 @@ def _gate(reader):
 
 
 class Syncer:
-    """Group sync for one host: the cycle's thread, its sync helpers and checkpoints, the barrier and the fall back."""
+    """Group sync for one host: the log's thread, the channel files' helpers, the checkpoints, the barrier, the record
+    filter and the fall back."""
 
     def __init__(self, host, stored, epoch, crashed):
         self.host, self.store = host, host.store
         self.root, self.next, self.epoch, self.crashed = Path(host.root), stored, epoch, crashed
         self.mode, self.state, self.reason = 'group', 'starting', None
-        self.lock = threading.Lock()        # entries, dirty files, durable_seq, durable lengths
+        self.lock = threading.Lock()        # entries and their flags, dirty files, durable_seq, durable lengths
         self.raw_lock = threading.Lock()    # one host-appended round at a time: the Syncer's, or an inline sync
-        self.entries, self.by_wd, self.fresh, self.dirty = {}, {}, [], set()
-        # [ap:BQKQDF] 82: each synced file's length at the last completed cycle (the log's: its synced frames), for
+        self.entries, self.by_wd, self.fresh, self.dirty, self.done = {}, {}, [], set(), []
+        # [ap:BQKQDF] 82: each synced file's length at its last completed sync (the log's: its synced frames), for
         # line F's powercut, which cuts every file back to it.
         self.durable_files = {}             # keyed by path relative to the state root, as line F's cut_back reads it
-        self.wal_durable = (-1, 0)          # (salt-1 of the log's generation, its synced length)
+        self.wal_durable = (None, 0)        # (the log's generation, its synced length)
         self.wal_path = 'host.sqlite3-wal'
         self.durable_seq = self.store.commit_seq
         self.waiters = []                   # (seq, future, started): the loop's only
-        self.loop = self.thread = self.checkpointer = self.pool = self.tick_handle = None
+        self.loop = self.thread = self.checkpointer = self.helpers = self.tick_handle = self.flush_handle = None
         self.stopping = False
-        self.hold = threading.Event()       # tests only: a held Syncer completes no cycle
+        self.hold = threading.Event()       # tests only: a held Syncer completes no cycle and no channel sync
         self.in_cycle = False               # a cycle is running on the Syncer's thread
         self.checkpoint_lock = threading.Lock()  # held across each checkpoint (a crash imitation freezes them)
         self.cover_ok = True                # after a fall back: a FULL commit has covered every earlier one
         self.cycles = self.log_syncs = self.raw_syncs = self.file_syncs = self.inline_count = 0
         self.checkpoints = self.checkpoint_frames = self.log_restarts = self.overflows = self.sweeps = 0
-        self.checkpoint_ms = _Hist()
-        self.inline_sites = {}
+        self.requests_by_reader = self.requests_by_watch = self.rederived = 0
+        self.tail_checkpoints = self.tail_skipped = self.core_sync_count = 0
+        self.checkpoint_ms, self.tail_ms = _Hist(), _Hist()
+        self.inline_sites, self.core_sites = {}, {}
         self.barrier_ms, self.raw_lag_ms, self.raw_wait_ms = _Hist(), _Hist(), _Hist()
         self.cpu = 0.0
-        self.last_cycle = self.last_sweep = self.last_checkpoint = time.monotonic()
-        self.synced_change = self.salt = None
+        self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
+        self.synced_change = self.salt = self.core_salt = None
+        self.log_largest = 0
         self.log_fd = os.open(self.store.root / 'host.sqlite3-wal', os.O_RDONLY)
         self.shm_fd = os.open(self.store.root / 'host.sqlite3-shm', os.O_RDONLY)
         self.kick_r, self.kick_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -373,11 +571,13 @@ class Syncer:
         db.execute('PRAGMA synchronous=NORMAL')   # never inside a transaction: attach runs before any batch is open
         db.execute('PRAGMA wal_autocheckpoint=0')
         self.pragmas = (db.execute('PRAGMA synchronous').fetchone()[0], db.execute('PRAGMA wal_autocheckpoint').fetchone()[0])
+        self.records = _Records(self.store)
         if self.pragmas != (1, 0):
             self._restore_pragmas()
             self.mode, self.state, self.reason = 'inline', 'fallen_back', f'pragma readback {self.pragmas}'
             return
         self.store.sync_hook, self.store.raw_hook = self._sync_hook, self._raw_hook
+        self.store.record_filter = self.records
         channels.Reader.sync_gate = _gate
         _active[str(self.root)] = self
 
@@ -393,42 +593,156 @@ class Syncer:
         except OSError:
             wd = None                       # this file falls to the 50 ms sweep
         reader.mark = reader.offset         # the committed checkpoint
-        entry = _Entry(reader, fd, wd)
+        reader.at_mark = self.want
+        entry = _Entry(reader, fd, wd, self._key(reader.path))
         with self.lock:
             self.entries[id(reader)] = entry
-            key = self._key(reader.path)
-            self.durable_files[key] = max(self.durable_files.get(key, 0), reader.offset)
+            self.durable_files[entry.key] = max(self.durable_files.get(entry.key, 0), reader.offset)
             if wd is not None:
                 self.by_wd.setdefault(wd, []).append(entry)
             self.fresh.append(entry)        # its first check at once: bytes may already lie past the checkpoint
         self._kick()
         return True
 
+    # @beacon[
+    #   id=opc@syncer.Syncer.want,
+    #   slice_labels=opc-claude-restart,opc-basic,
+    #   kind=ast,
+    #   comment=Item 94(b), Reader.read's word on the loop's thread: this reader has read everything below its durable mark. A file already longer gets its sync now (one of at most four helpers samples its length, fsyncs it and moves the mark there); otherwise the Syncer's watch asks for that sync as soon as the file grows. One sync covers whatever the reader finds there; nothing past a mark is read.,
+    # ]
+    def want(self, reader, size):
+        entry = self.entries.get(id(reader))
+        if entry is None or self.state != 'running':
+            return
+        now = time.monotonic()
+        with self.lock:
+            if entry.queued or entry.dead or reader.mark is None:
+                return
+            watched = size <= reader.mark
+            if watched:
+                entry.want, entry.base = True, now  # nothing past the mark: its growth is the watch's to find
+        if watched:
+            try:
+                size = os.fstat(entry.fd).st_size  # a write the watch saw before this reader waited is found here
+            except OSError:
+                return
+        with self.lock:
+            if entry.queued or entry.dead or reader.mark is None or size <= reader.mark:
+                return
+            entry.queued, entry.asked = True, now
+            self.requests_by_reader += 1
+        self.helpers.submit((entry,))
+
+    def _raw_sync(self, entry):
+        """One channel file synced on a helper's thread: its length sampled, then its fsync; held while the Syncer is."""
+        sampled = time.monotonic()
+        size = os.fstat(entry.fd).st_size
+        os.fsync(entry.fd)
+        with self.lock:
+            while self.hold.is_set() and not self.stopping:  # a held Syncer completes nothing (tests, the crash freeze)
+                self.lock.release()
+                try:
+                    time.sleep(.01)
+                finally:
+                    self.lock.acquire()
+            if size > entry.mark:
+                entry.mark = size
+            self.durable_files[entry.key] = max(self.durable_files.get(entry.key, 0), size)
+            self.raw_syncs += 1
+            first = not self.done
+            self.done.append((entry, size, sampled))
+        if first and self.loop is not None:
+            try:
+                self.loop.call_soon_threadsafe(self._raw_done)
+            except RuntimeError:
+                pass                        # the loop is gone: the host is stopping
+
+    def _raw_done(self):
+        """Marks forward, on the loop's thread: each reader whose file a helper synced reads on to the new mark."""
+        with self.lock:
+            done, self.done = self.done, []
+            for entry, _, _ in done:
+                entry.queued = entry.want = False
+        if self.state != 'running':
+            return
+        now = time.monotonic()
+        for entry, size, sampled in done:
+            reader = entry.reader
+            if reader.mark is not None and size > reader.mark:
+                reader.mark = size
+            reader.wake.set()
+            self.raw_wait_ms.add((now - entry.asked) * 1000)  # its sync, asked to done
+            self.raw_lag_ms.add((now - entry.base) * 1000)    # bound: from the last moment nothing lay past the mark
+            entry.base = sampled
+
     def _kick(self):
+        if self.kick_w is None:
+            return                          # stopped: its pipe is closed
         try:
             os.write(self.kick_w, b'.')
         except (BlockingIOError, OSError):
             pass
 
     def _raw_hook(self, path, stream):
-        """``Store.append_bytes``: the file's sync is the next cycle's, or the next inline sync's."""
+        """``Store.append_bytes``: the file's sync is the next log round's, or the next inline sync's."""
         with self.lock:
             self.dirty.add(str(path))
         return True
 
     def _sync_hook(self, deferred):
-        """After every commit of the two funnels: a deferred one is the next cycle's; any other is synced here."""
+        """After every commit of the two funnels: a deferred one is the next log round's; any other is synced here.
+        Then the log's restart (item 94(a))."""
         if self.state == 'fallen_back':
             self.cover_ok = True            # SQLite synced this commit itself (FULL), and with it every earlier one
             return
-        if deferred and self.state == 'running':
+        if not deferred or self.state != 'running':
+            self._inline(_site())
+        if self.state == 'running':
+            self._finish_log()
+
+    def _core_sync(self, site, count):
+        self.core_sync_count += count
+        self.core_sites[site] = self.core_sites.get(site, 0) + count
+
+    # @beacon[
+    #   id=opc@syncer.Syncer._finish_log,
+    #   slice_labels=opc-claude-restart,opc-basic,
+    #   kind=ast,
+    #   comment=Item 94(a) on the core's thread right after a commit: once the log holds RESTART_FRAMES frames and the checkpoint thread has left at most TAIL_FRAMES to copy, one PASSIVE checkpoint on the core's connection copies the rest (two syncs, never waiting: a held checkpoint lock or a busy log skips it), so the next write transaction restarts the log (SQLite syncs the header then, counted by site).,
+    # ]
+    def _finish_log(self):
+        frames, backfill, page, _, salt = self._shm()
+        if salt is not None and salt != self.core_salt:
+            if self.core_salt is not None:  # a commit since the last restarted the log: SQLite synced its header here
+                self._core_sync('log header (restart) < ' + _site(), 1)
+            self.core_salt = salt
+        if frames is None or frames < RESTART_FRAMES or not 0 < frames - backfill <= TAIL_FRAMES:
             return
-        self._inline(_site())
+        if not self.checkpoint_lock.acquire(blocking=False):
+            self.tail_skipped += 1
+            return
+        try:
+            started = time.monotonic()
+            try:
+                _, log, done = self.store.db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+            except sqlite3.Error:
+                self.tail_skipped += 1
+                return
+            if done <= backfill:
+                self.tail_skipped += 1
+                return
+            self.tail_checkpoints += 1
+            self.tail_ms.add((time.monotonic() - started) * 1000)
+            self._core_sync('checkpoint tail < ' + _site(), 2)  # the log's sync, then the database's
+            with self.lock:
+                self._wal(_generation(salt), 32 + log * (page + 24))
+        finally:
+            self.checkpoint_lock.release()
 
     def _inline(self, site):
         """Today's durability for a commit no barrier covers: its host-appended files, then the log, on this thread."""
         try:
-            with self.raw_lock:             # waits for a Syncer round already syncing files this commit may need
+            with self.raw_lock:             # waits for a log round already syncing files this commit may need
                 target = self.store.commit_seq
                 with self.lock:
                     files, self.dirty = self.dirty, set()
@@ -446,7 +760,9 @@ class Syncer:
         self.inline_count += 1
         entry = self.inline_sites.setdefault(site, [0, 0])
         entry[0] += 1
-        entry[1] += sum(size is not None for size in lengths.values()) + 1
+        fsyncs = sum(size is not None for size in lengths.values()) + 1
+        entry[1] += fsyncs
+        self._core_sync('inline < ' + site, fsyncs)
         if self.loop is not None and self.waiters:
             self._release(self.durable_seq)
 
@@ -454,7 +770,7 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq) is done, never given up on a timer; kicks a cycle; a fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq) is done, never given up on a timer; kicks the log round; a fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
     # ]
     async def durable(self, seq=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now) is on disk."""
@@ -487,22 +803,22 @@ class Syncer:
                 keep.append((seq, future, started))
         self.waiters = keep
 
-    def _wake(self, moved, durable, shrunk):
-        """The cycle's one wake, on the loop's thread: marks forward, readers woken, waiters released."""
+    def _wake(self, durable, shrunk):
+        """The log round's one wake, on the loop's thread: waiters released, readers of a shrunk file woken."""
         if self.state != 'running':
             return
-        now = time.monotonic()
-        for entry, size, before, seen in moved:
-            reader = entry.reader
-            if reader.mark is not None and size > reader.mark:
-                reader.mark = size
-                reader.wake.set()
-                self.raw_lag_ms.add((now - before) * 1000)   # bound: from the last check that missed these bytes
-                self.raw_wait_ms.add((now - seen) * 1000)    # from the check that found them
         for entry in shrunk:
             entry.reader.wake.set()         # its read finds a file shorter than its checkpoint and says so
         if self.waiters:
             self._release(durable)
+
+    def _failed(self, reason):
+        """From a helper's thread: fall back on the loop's."""
+        if self.loop is not None and not self.stopping:
+            try:
+                self.loop.call_soon_threadsafe(self._fall_back, reason)
+            except RuntimeError:
+                pass
 
     def _tick(self):
         """Every 250 ms on the loop's thread: the stall watch, and retiring files no session reads any more."""
@@ -518,16 +834,29 @@ class Syncer:
             process = session.process
             live.update((id(getattr(process, 'stdout', None)), id(getattr(process, 'stderr', None))))
         with self.lock:
-            for key, entry in list(self.entries.items()):
-                if not entry.dead and (entry.reader.fd is None or key not in live) and now - entry.born > TICK_SECONDS:
-                    entry.dead = True
-                if entry.dead and not entry.busy:
-                    self._retire(entry)
-                    del self.entries[key]
+            stalled = [entry for entry in self.entries.values() if entry.queued and now - entry.asked > STALL_SECONDS]
+            if stalled:
+                self.tick_handle = None
+            else:
+                for key, entry in list(self.entries.items()):
+                    if not entry.dead and (entry.reader.fd is None or key not in live) and now - entry.born > TICK_SECONDS:
+                        entry.dead = True
+                    if entry.dead and not entry.busy and not entry.queued:
+                        self._retire(entry)
+                        del self.entries[key]
+        if stalled:
+            return self._fall_back(f'a channel sync not done for {STALL_SECONDS:g} s')
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
 
+    def _flush_tick(self):
+        """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms)."""
+        if self.state != 'running':
+            return
+        self.records.flush(self.host.sessions)
+        self.flush_handle = self.loop.call_later(FLUSH_STEP, self._flush_tick)
+
     def _retire(self, entry):
-        """Its duplicate closed and its watch removed, on the loop's thread, once no cycle uses it (lock held)."""
+        """Its duplicate closed and its watch removed, on the loop's thread, once nothing uses it (lock held)."""
         if entry.wd is not None:
             sharing = [other for other in self.by_wd.get(entry.wd, ()) if other is not entry]
             if sharing:
@@ -546,7 +875,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._fall_back,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers' marks cleared and tail_tick restarted, one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
+    #   comment=R2.8 on the loop's thread, once: a sync error or a stall (a cycle or a channel sync) makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers' marks cleared and tail_tick restarted, the record filter removed and its held records written, one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -558,6 +887,12 @@ class Syncer:
         self.hold.clear()
         _active.pop(str(self.root), None)
         self.store.raw_hook = None          # sync_hook stays: it only notes that a FULL commit covered the earlier ones
+        self.store.record_filter = None
+        if self.helpers is not None:
+            self.helpers.close()
+        for handle in (self.flush_handle,):
+            if handle is not None:
+                handle.cancel()
         waiters, self.waiters = self.waiters, []
         for _, future, _ in waiters:
             if not future.done():
@@ -567,9 +902,12 @@ class Syncer:
             entries = list(self.entries.values())
         for entry in entries:
             entry.reader.mark = None        # no limit: Reader.retained syncs again
+            entry.reader.at_mark = None
             entry.reader.wake.set()
         if self.loop is not None and self.loop.is_running() and self.host.channel_tail_task is None:
             self.host.channel_tail_task = self.loop.create_task(channels.tail_tick(self.host))
+        if self.loop is not None and self.loop.is_running():
+            self.loop.call_soon(self.records.flush, self.host.sessions, True)  # outside any open batch
         try:
             self.host.supervisor.incident(None, 'group_sync_fell_back', 'escalate', attention=True, sid='',
                 key=f'group-sync-fallback-{os.getpid()}-{int(time.time())}', detail={
@@ -597,29 +935,39 @@ class Syncer:
             return
         self.loop = asyncio.get_running_loop()
         self.state = 'running'
-        self.pool = _Pool(PARALLEL)
+        self.helpers = _Helpers(self, HELPERS)
         self.last_cycle = time.monotonic()
         self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
         self.checkpointer = threading.Thread(target=self._checkpoints, name='claude-checkpoint', daemon=True)
         self.thread.start()
         self.checkpointer.start()
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
+        self.flush_handle = self.loop.call_later(FLUSH_STEP, self._flush_tick)
 
     async def stop(self):
         self.close()
 
     def close(self):
         """A clean stop (the end of ``Host.serve``, or ``drain_and_exit`` just before ``os._exit``, which joins no
-        thread): end the cycles, one last inline sync of everything, then remove ``sync_run``. Never raises."""
+        thread): every held record written, the cycles ended, one last inline sync of everything, then ``sync_run``
+        removed. Never raises."""
         if self.state == 'stopped':
             return
         fallen = self.state == 'fallen_back'
+        self.store.record_filter = None
+        try:
+            self.records.flush(self.host.sessions, everything=True)  # R2.13: the flush at exit
+        except Exception:
+            pass
         self.stopping = True
         self.hold.clear()
         self._kick()
-        if self.tick_handle is not None:
-            self.tick_handle.cancel()
-        for thread in (self.thread, self.checkpointer):
+        for handle in (self.tick_handle, self.flush_handle):
+            if handle is not None:
+                handle.cancel()
+        if self.helpers is not None:
+            self.helpers.close()
+        for thread in (self.thread, self.checkpointer, *(self.helpers.threads if self.helpers else ())):
             if thread is not None and thread is not threading.current_thread():
                 thread.join(2)
         self.state = 'stopped'
@@ -632,13 +980,26 @@ class Syncer:
         except Exception as error:
             print(f'claude host group sync: clean stop incomplete, sync_run kept ({type(error).__name__}: {error})',
                   file=sys.stderr, flush=True)
-        if self.pool is not None:
-            self.pool.close()
+        with self.lock:                     # the duplicates, the watch and the kick pipe; the log's two stay for health
+            for entry in self.entries.values():
+                if entry.fd is not None and not entry.queued:
+                    os.close(entry.fd)
+                    entry.fd = None
+            self.entries, self.by_wd = {}, {}
+        kick, self.kick_r, self.kick_w = (self.kick_r, self.kick_w), None, None
+        for fd in (*kick, self.inotify.fd if self.inotify is not None else None):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.inotify = None
 
     def health(self):
         """``health``'s ``sync`` (R2.2)."""
         with self.lock:
             watched, dirty = len(self.entries), len(self.dirty)
+            queued = sum(entry.queued for entry in self.entries.values())
         frames, backfill, _ = self._shm_read()
         try:
             log_file = os.fstat(self.log_fd).st_size
@@ -649,17 +1010,25 @@ class Syncer:
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
                 'raw_wait_ms': self.raw_wait_ms.view(),
+                'raw': {'helpers': HELPERS, 'asked_by_reader': self.requests_by_reader,
+                        'asked_by_watch': self.requests_by_watch, 'queued': queued},
                 'inline_syncs': {'count': self.inline_count, 'by_site': {site: {'count': n, 'fsyncs': f}
                                  for site, (n, f) in sorted(self.inline_sites.items(), key=lambda item: -item[1][0])}},
+                'core_syncs': {'count': self.core_sync_count, 'by_site': dict(sorted(
+                    self.core_sites.items(), key=lambda item: -item[1]))},
                 'checkpoints': {'count': self.checkpoints, 'frames': self.checkpoint_frames,
-                                'ms': self.checkpoint_ms.view()},
-                'log_bytes': {'file': log_file, 'frames': frames, 'outstanding_frames': (frames - backfill)
+                                'ms': self.checkpoint_ms.view(),
+                                'tail': {'count': self.tail_checkpoints, 'skipped': self.tail_skipped,
+                                         'ms': self.tail_ms.view()}},
+                'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
+                              'outstanding_frames': (frames - backfill)
                               if frames is not None and backfill is not None else None,
                               'restarts': self.log_restarts},
+                'records': {**self.records.view(), 'rederived': self.rederived},
                 'watched': watched, 'dirty_files': dirty, 'waiters': len(self.waiters), 'inotify': self.inotify is not None,
                 'inotify_overflows': self.overflows, 'commit_seq': self.store.commit_seq, 'durable_seq': self.durable_seq,
                 'pragmas': {'synchronous': self.pragmas[0], 'wal_autocheckpoint': self.pragmas[1]},
-                'thread_cpu_s': round(self.cpu, 3), 'helpers_cpu_s': round(self.pool.cpu, 3) if self.pool else 0.0,
+                'thread_cpu_s': round(self.cpu, 3), 'helpers_cpu_s': round(self.helpers.cpu, 3) if self.helpers else 0.0,
                 'thread': 'claude-syncer', 'durable': self._durable()}
 
     def _key(self, path):
@@ -675,12 +1044,13 @@ class Syncer:
     def _log_state(self):
         """The log's generation and the bytes a sync starting now makes durable: its header and every frame so far."""
         frames, _, page, _, salt = self._shm()
-        return None if frames is None else (struct.unpack('=I', salt[:4])[0], 32 + frames * (page + 24))
+        return None if frames is None else (_generation(salt), 32 + frames * (page + 24))
 
     def _wal(self, generation, length):
         """Record the log's synced length for its generation (lock held): a newer generation replaces an older one."""
         old_generation, old_length = self.wal_durable
-        if generation > old_generation or (generation == old_generation and length > old_length):
+        if old_generation is None or _newer(generation, old_generation) or (
+                generation == old_generation and length > old_length):
             self.wal_durable = (generation, length)
             self.durable_files[self.wal_path] = length
 
@@ -708,7 +1078,10 @@ class Syncer:
         """Cycles until stopped or fallen back; a failure falls back on the loop's thread."""
         try:
             while not self.stopping:
-                due = self.last_sweep + (SWEEP_SECONDS if self.inotify is not None else POLL_SECONDS) - time.monotonic()
+                now = time.monotonic()
+                due = self.last_sweep + (SWEEP_SECONDS if self.inotify is not None else POLL_SECONDS) - now
+                if not self.waiters and self.store.commit_seq > self.durable_seq:
+                    due = min(due, self.last_log + LOG_IDLE_SECONDS - now)
                 watched = [self.kick_r] + ([self.inotify.fd] if self.inotify is not None else [])
                 if due > 0:
                     select.select(watched, [], [], due)
@@ -720,6 +1093,10 @@ class Syncer:
                     time.sleep(.01)
                 if self.stopping:
                     break
+                gap = self.cycle_started + CYCLE_SECONDS - time.monotonic()
+                if gap > 0:
+                    time.sleep(gap)         # a burst of writes is one cycle
+                self.cycle_started = time.monotonic()
                 self._cycle()
         except BaseException as error:
             if not self.stopping:
@@ -732,7 +1109,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One group-sync cycle on the Syncer's thread: the channel files inotify (or the 50 ms sweep) found past their marks, each mark the length sampled before its sync; target = commit_seq read BEFORE the dirty host-appended set is taken; up to 16 syncs at once (the log's in the same wave only when no host file is dirty); one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
+    #   comment=One cycle on the Syncer's thread: a waiting reader's file that inotify (or the 50 ms sweep) found grown goes to the helpers (item 94(b)); then, at once when a barrier waits or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files synced, then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop.,
     # ]
     def _cycle(self):
         self.in_cycle = True
@@ -751,90 +1128,110 @@ class Syncer:
             if sweep:
                 due = [entry for entry in self.entries.values() if not entry.dead]
             else:
-                due = {id(entry): entry for wd in written for entry in self.by_wd.get(wd, ()) if not entry.dead}
+                due = {id(entry): entry for wd in written for entry in self.by_wd.get(wd, ())
+                       if not entry.dead and entry.want and not entry.queued}
                 due.update((id(entry), entry) for entry in fresh if not entry.dead)
                 due = list(due.values())
             for entry in due:
                 entry.busy = True
         if sweep:
             self.last_sweep, self.sweeps = now, self.sweeps + 1
-        moved, shrunk = [], []
+        shrunk, asked = [], []
         try:
-            grown = []
-            for entry in due:
-                size = os.fstat(entry.fd).st_size
-                before, entry.checked = entry.checked, now
-                if size > entry.mark:
-                    grown.append((entry, size, before))
-                elif size < entry.mark:
-                    shrunk.append(entry)
-            with self.raw_lock:
-                target = self.store.commit_seq      # first the target, then the files dirtied for it
-                with self.lock:
-                    files, self.dirty = self.dirty, set()
-                opened = []                         # (path, descriptor, its length before the sync)
-                try:
-                    for path in files:
-                        try:
-                            fd = os.open(path, os.O_RDONLY)
-                        except FileNotFoundError:
-                            continue
-                        opened.append((path, fd, os.fstat(fd).st_size))
-                    frames, _, page, change, salt = self._shm()
-                    log = target > self.durable_seq or change is None or change != self.synced_change
-                    log_length = None if frames is None else 32 + frames * (page + 24)
-                    fds = [entry.fd for entry, _, _ in grown] + [fd for _, fd, _ in opened]
-                    together = log and not opened          # no host file to precede it: the log joins the wave
-                    errors = self.pool.run(fds + ([self.log_fd] if together else [])) if fds or together else []
-                    if not errors and log and not together:
-                        errors = self.pool.run([self.log_fd])
-                finally:
-                    for _, fd, _ in opened:
-                        os.close(fd)
-            if errors:
-                raise errors[0]
-            self.raw_syncs += len(grown)
-            self.file_syncs += len(opened)
-            for entry, size, before in grown:
-                entry.mark = size
-                moved.append((entry, size, before, now))
+            sizes = [(entry, os.fstat(entry.fd).st_size) for entry in due]
             with self.lock:
-                self.durable_files.update((self._key(entry.reader.path), size) for entry, size, _ in grown)
-                self.durable_files.update((self._key(path), size) for path, _, size in opened)
-                if log:
-                    self.durable_seq = max(self.durable_seq, target)
-                    if log_length is not None:
-                        self._wal(struct.unpack('=I', salt[:4])[0], log_length)
-            if log:
-                self.log_syncs += 1
-                self.synced_change = change
-            if salt is not None and self.salt is not None and salt != self.salt:
-                self.log_restarts += 1      # the core's connection synced the log's header once, reusing it
-            self.salt = salt if salt is not None else self.salt
+                for entry, size in sizes:
+                    if size < entry.mark:
+                        shrunk.append(entry)
+                    elif not entry.want or entry.queued:
+                        continue
+                    elif size > entry.mark:
+                        entry.queued, entry.asked = True, now
+                        asked.append(entry)
+                    else:
+                        entry.base = now    # nothing past its mark at this check
         finally:
             with self.lock:
                 for entry in due:
                     entry.busy = False
+        if asked:
+            self.requests_by_watch += len(asked)
+            self.helpers.submit(asked)
+        frames, _, page, change, salt = self._shm()
+        pending = self.store.commit_seq > self.durable_seq or (change is not None and change != self.synced_change)
+        if self.waiters or (pending and now - self.last_log >= LOG_IDLE_SECONDS):
+            self._log_round()
         self.cycles += 1
         self.last_cycle = time.monotonic()
         self.cpu += time.thread_time() - started_cpu
-        if moved or shrunk or self.waiters:
-            self.loop.call_soon_threadsafe(self._wake, moved, self.durable_seq, shrunk)
+        if shrunk or self.waiters:
+            self.loop.call_soon_threadsafe(self._wake, self.durable_seq, shrunk)
+
+    def _sync_fds(self, fds):
+        """Sync each descriptor in turn; answer the errors (none: all durable)."""
+        errors = []
+        for fd in fds:
+            try:
+                os.fsync(fd)
+            except OSError as error:
+                errors.append(error)
+        return errors
+
+    def _log_round(self):
+        """Target first, then the host-appended files dirtied for it, then the log: every commit through ``target``."""
+        with self.raw_lock:
+            target = self.store.commit_seq
+            with self.lock:
+                files, self.dirty = self.dirty, set()
+            opened = []                     # (path, descriptor, its length before the sync)
+            try:
+                for path in files:
+                    try:
+                        fd = os.open(path, os.O_RDONLY)
+                    except FileNotFoundError:
+                        continue
+                    opened.append((path, fd, os.fstat(fd).st_size))
+                frames, _, page, change, salt = self._shm()
+                errors = self._sync_fds([fd for _, fd, _ in opened])
+                if not errors:
+                    errors = self._sync_fds([self.log_fd])
+            finally:
+                for _, fd, _ in opened:
+                    os.close(fd)
+        if errors:
+            raise errors[0]
+        self.file_syncs += len(opened)
+        self.log_syncs += 1
+        with self.lock:
+            self.durable_files.update((self._key(path), size) for path, _, size in opened)
+            self.durable_seq = max(self.durable_seq, target)
+            if frames is not None:
+                self._wal(_generation(salt), 32 + frames * (page + 24))
+        self.synced_change = change
+        self.last_log = time.monotonic()
+        if salt is not None and self.salt is not None and salt != self.salt:
+            self.log_restarts += 1          # the log restarted since the last log round
+        self.salt = salt if salt is not None else self.salt
+        try:
+            self.log_largest = max(self.log_largest, os.fstat(self.log_fd).st_size)
+        except OSError:
+            pass
 
     def _checkpoints(self):
-        """PASSIVE checkpoints on a connection of its own (``synchronous=FULL``): when the log holds 64 MB not yet
-        checkpointed, or every 5 s while any frame is outstanding. Never RESTART or TRUNCATE (they stop the writer)."""
+        """PASSIVE checkpoints on a connection of its own (``synchronous=FULL``): once BULK_FRAMES frames are left to
+        copy, or every 5 s while any frame is. Never RESTART or TRUNCATE (they stop the writer). The core's thread
+        copies the last few itself so that the log restarts (``_finish_log``)."""
         db = None
         try:
             db = sqlite3.connect(self.store.root / 'host.sqlite3', timeout=0)
             db.execute('PRAGMA synchronous=FULL')
             while not self.stopping:
-                time.sleep(.1)
+                time.sleep(.05)
                 frames, backfill, page = self._shm_read()
                 if frames is None or frames <= backfill:
                     self.last_checkpoint = time.monotonic()
                     continue
-                if ((frames - backfill) * (page + 24) < CHECKPOINT_BYTES
+                if (frames - backfill < BULK_FRAMES
                         and time.monotonic() - self.last_checkpoint < CHECKPOINT_SECONDS):
                     continue
                 started = time.monotonic()
@@ -844,17 +1241,20 @@ class Syncer:
                         _, synced, done = db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
                     except sqlite3.Error:
                         continue
-                    if synced > 0 and generation is not None:  # it synced the log first: those frames are durable
+                    if done > backfill and generation is not None:  # it synced the log first: those frames are durable
                         with self.lock:
                             self._wal(generation[0], 32 + synced * (page + 24))
                 self.last_checkpoint = time.monotonic()
                 self.checkpoints += 1
                 self.checkpoint_frames += max(0, done - backfill)
                 self.checkpoint_ms.add((self.last_checkpoint - started) * 1000)
+                try:
+                    self.log_largest = max(self.log_largest, os.fstat(self.log_fd).st_size)
+                except OSError:
+                    pass
         except Exception as error:
             print(f'claude host group sync: checkpoints stopped ({type(error).__name__}: {error})', file=sys.stderr,
                   flush=True)
         finally:
             if db is not None:
                 db.close()
-
