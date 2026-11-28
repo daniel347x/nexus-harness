@@ -238,13 +238,15 @@ for an older read, *Loading newer messages …* only for rows ahead (never metad
 or *Still loading. Feel free to send messages while the load completes.* for a writable Manager's first
 page/indexing wait (*Still loading …* for view-only history), with the known MB source progress.
 Transient failures during that wait stay calm, with the actual retry delay. **A slow or failed read never
-blanks the rows on screen (U1.1):** a read still unanswered after 4 s, or one that timed out or failed
-without a refusal (a 5xx, the 12 s observer deadline, the network), reads *Catching up … the rows on screen
+blanks the rows on screen (U1.1), and stays silent:** a read still unanswered after 4 s, or one that timed out or failed
+without a refusal (a 5xx, the 12 s observer deadline, the network), retries on the usual backoff with nothing new on
+screen (the line coming and going under the rows every few seconds moved the whole conversation). Only a
+conversation that has not caught up after 30 s reads *Catching up … the rows on screen
 stay; newer messages follow by themselves.* (plus *Feel free to send messages meanwhile.* for a writable
-Manager), retries on the usual backoff and clears itself with the next good read; the detail status line
+Manager), which clears itself with the next good read; the detail status line
 keeps its T5.6 wording. A failed or stalled navigation keeps the last visible rows and reports that it did not reach the destination.
-If the newest turn is already loaded, an unrelated Earlier failure does not stop Latest from following it. The phone's `/m` chat keeps its rule with *Catching up … the messages on screen
-stay; newer ones follow by themselves.*, and its resync (void handles, `stale-epoch`; also the same Manager
+If the newest turn is already loaded, an unrelated Earlier failure does not stop Latest from following it. The phone's `/m` chat keeps the same rule (silent for 30 s, then *Catching up … the messages on screen
+stay; newer ones follow by themselves.*), and its resync (void handles, `stale-epoch`; also the same Manager
 rebound at a new generation, as after a Send reconnects a sleeping one) keeps the messages on screen until the same
 conversation's fresh first page arrives, instead of clearing them first. Read above the newest, the swap then keeps the
 reading place: the row being read (by its uuid; read in above the fresh page by position first when that page stops short

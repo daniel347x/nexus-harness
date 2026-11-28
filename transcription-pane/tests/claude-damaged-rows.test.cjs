@@ -79,7 +79,7 @@ function desktopFixture(srv) {
       const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
   vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,el};
+  return {api,el,advance:ms=>{clock+=ms;}};
 }
 const edgeLines=f=>f.el('history-edge').children.filter(c=>c.textContent===DAMAGED);
 const seqs=f=>f.api.state.order.map(k=>Number(String(k).replace(/^[A-Za-z0-9]+r/,'')));
@@ -130,7 +130,7 @@ test('U4.4 desktop · an ordinary page or an old host without the field shows no
   }
 });
 
-test('U4.4 desktop · the note coexists with a slow read\'s "Catching up", survives that failed read and clears on the repaired page',async()=>{
+test('U4.4 desktop · the note coexists with a slow read\'s "Catching up" once it has lasted 30 s, survives that failed read and clears on the repaired page',async()=>{
   const srv=server();srv.add(150);srv.damaged=true;
   const f=desktopFixture(srv);await f.api.browse(srv.row());
   const edge=f.el('history-edge');
@@ -142,6 +142,11 @@ test('U4.4 desktop · the note coexists with a slow read\'s "Catching up", survi
   assert.deepEqual(seqs(f),before,'every row on screen stays');
   assert.equal(f.api.state.rowsUnreadable,true,'a failed read never clears the witness');
   assert.equal(f.api.state.catchingUp!==null,true);
+  assert.doesNotMatch(edge.textContent,/Catching up/,'a short catch-up stays silent: nothing new under the rows');
+  assert.equal(edgeLines(f).length,1,'the damaged line stays, on its own');
+  // Still not caught up 30 s later: the existing quiet line shows, beside the damaged one.
+  f.advance(31000);
+  await f.api.page(f.api.state.next,'forward');
   assert.match(edge.textContent,/^Catching up … the rows on screen stay; newer messages follow by themselves\./,'the existing quiet line keeps its exact wording');
   assert.equal(edgeLines(f).length,1,'and the damaged line is its own, beside it');
   assert.notEqual(edge.dataset.kind,'stale');
@@ -314,14 +319,18 @@ test('U4.4 phone · an ordinary page or an old host without the field shows no d
   }
 });
 
-test('U4.4 phone · the note coexists with "Catching up", survives a slow read and clears on the repaired page',async()=>{
+test('U4.4 phone · the note coexists with "Catching up" once it has lasted 30 s, survives a slow read and clears on the repaired page',async()=>{
   const f=phoneFixture(),chat=f.bindManagerChat(),row=f.seedRow();
   f.answers.manager=()=>new Response(JSON.stringify(managerPage({rowsUnreadable:true})));
   await f.phone.readChat();
   assert.equal(f.damagedCount(),1);
-  // The same conversation's read is slow/refused: the existing quiet line says so, the damaged line stays beside it.
+  // The same conversation's read is slow/refused: silent at first (nothing comes and goes in the header), the damaged line stays.
   f.answers.manager=()=>failure();
   await f.phone.readChat();
+  assert.notEqual(f.el('m-read-status').textContent,'Catching up … the messages on screen stay; newer ones follow by themselves.');
+  // Still not caught up 30 s later: the existing quiet line says so, the damaged line beside it.
+  const later=[...f.timers.values()].find(t=>t.ms>4000 && t.ms<=30000);
+  assert.ok(later,'the 30 s look is scheduled');later.fn();
   assert.equal(f.el('m-read-status').textContent,'Catching up … the messages on screen stay; newer ones follow by themselves.');
   assert.equal(f.damagedCount(),1,'preserved through the failed read of the same conversation');
   assert.equal(f.el('m-messages').children[0],row.node,'the messages on screen stay');

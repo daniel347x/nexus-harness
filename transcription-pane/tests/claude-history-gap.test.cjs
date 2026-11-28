@@ -462,15 +462,20 @@ test('U5 · missing rowsAhead stays compatible; a switched generation owns both 
 // U1.1 · Monday (2026-10-26): with every host call ~0.26 s the server's 12 s read deadline expired on each
 // read. The rows already drawn must stay, with a quiet note that clears itself; the view never says
 // "Not updating" just because the host is slow, and the new rows follow when it answers again.
-test('U1.1 · a slow or failed history read never blanks the rows on screen: a quiet "Catching up" shows and clears by itself',async()=>{
+test('U1.1 · a slow or failed history read never blanks the rows on screen and stays silent; a quiet "Catching up" shows only after 30 s without a good read, and clears by itself',async()=>{
   const srv=server();srv.add(120);
   const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
   const before=resident(f),handle=srv.handle;assert.equal(before.at(-1),119);
+  const edgeBefore=f.el('history-edge').hidden;
   const deadline={__status:502,body:env({status:'read-failure',error:'pane host read deadline; native execution untouched'})};
   srv.handle=url=>url.startsWith('/api/claude/events')?deadline:handle(url);
-  await f.tick(20);
+  await f.tick(20); // 14 s of failing reads
   assert.deepEqual(resident(f),before,'every row on screen stays');
-  assert.equal(f.api.state.blocked,false);assert.equal(f.el('history-edge').dataset.kind,'loading');
+  assert.equal(f.api.state.blocked,false);assert.notEqual(f.api.state.catchingUp,null);
+  assert.equal(f.el('history-edge').hidden,edgeBefore,'a short catch-up changes nothing under the rows, so nothing jumps');
+  assert.doesNotMatch(f.el('history-edge').textContent,/Catching up/);
+  await f.tick(50); // well past 30 s without a good read: now it shows
+  assert.equal(f.el('history-edge').dataset.kind,'loading');
   assert.match(f.el('history-edge').textContent,/^Catching up … the rows on screen stay; newer messages follow by themselves\. Feel free to send messages meanwhile\./);
   assert.notEqual(f.el('history-follow-label').textContent,'Not updating');
   srv.handle=handle;srv.add(2);await f.tick(30);
