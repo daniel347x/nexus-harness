@@ -114,7 +114,11 @@ window.opcHelpContent = {
     + 'and, where they differ, the code on `main` at `9dcbab2b`: `oc_seat.py` (`manager_fork_prompt`, `cmd_report`, `fork_wait`, `cmd_fork_reads`), `oc_engage.py`, '
     + '`oc_ask.py` (`qa_home`, `asked_from_outside`, `write_pointer`), `oc_view_run.py` (`show_asked`, `show_answer`, `keep_answer`), `oc_view_find.py`, '
     + '`claude_headless/manager.py` (`NATIVE_RUNTIME`) and the `--help` texts of `oc.sh view`, `seat`, `engage` and `human`.'
-    + ' 2026-11-26 · the Archiving and backups tab\'s Workflowy layer brought to the frozen state as built and running: the two marks and who sets them, the refusal, work days, a release against a seal, the halted daily archive and the one command that turns it on, previews that are not write-free, and the check for old Manager Sessions; against `scripts/oc_freeze.py`, `oc_freeze_sweep.py`, `oc_archive_cut.py`, `oc_archive_daily.py`, `oc_archive_schedule.py`, `oc_archive_alerts.py`, `oc_carry_forward.py` and `oc_card.py` on `main` at `d1735c06`, the daemon\'s own descriptions of its `node` freeze verbs, and MasterSpec [ap:NMAS6N] rev 4.',
+    + ' 2026-11-26 · the Archiving and backups tab\'s Workflowy layer brought to the frozen state as built and running: the two marks and who sets them, the refusal, work days, a release against a seal, the halted daily archive and the one command that turns it on, previews that are not write-free, and the check for old Manager Sessions; against `scripts/oc_freeze.py`, `oc_freeze_sweep.py`, `oc_archive_cut.py`, `oc_archive_daily.py`, `oc_archive_schedule.py`, `oc_archive_alerts.py`, `oc_carry_forward.py` and `oc_card.py` on `main` at `d1735c06`, the daemon\'s own descriptions of its `node` freeze verbs, and MasterSpec [ap:NMAS6N] rev 4.'
+    + ' 2026-11-27 · the allocator tab brought to the allocator governing every running program (governed at defaults, done and dormant, `unlined`), '
+    + 'the one writer `oc.sh allocator_queue` and the launch, resume, steer and seal events that call it, holds with `release:` and `held_at`, '
+    + 'posture\'s `runaways` and the pause they allow, and its Glossary terms; the Conductors tab\'s launch, follow-up and promotion lines with them; '
+    + 'against `oc_allocator_queue.py`, `oc_posture.py`, `oc_launch.py`, `oc_steer.py`, `oc_seal.py`, `program_cards.py` and `oc_seat.py` on `main` at `9aa8f376`.',
   glance: {
     title: 'At a glance',
     sub: 'what you say, what happens, what comes back: six questions',
@@ -1752,7 +1756,7 @@ window.opcHelpContent = {
         items: [
           {group: 'Step 1 · You say it', sub: 'your words land on two pages', cat: 'al-once'},
           {text: [
-            '**You tell the Manager; it writes the status page.** 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) holds one entry per program, in your order, the most important first, as YAML a script reads: `program` (its root), `words` (a short name), `class` (`critical`, `important` or `background`), `care` (`strict`, `careful`, `flexible` or `open`), `hold` (with why) and `note` (your nuance, in your words); and at the top, `spikes:` for a heavy day you plan. The Manager rewrites it the moment you speak; a forklift adds a new full program\'s entry at its launch.',
+            '**You tell the Manager; your words go on the status page.** 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) holds one entry per program, in your order, the most important first, as YAML a script reads: `program` (its root), `words` (a short name), `class` (`critical`, `important` or `background`), `care` (`strict`, `careful`, `flexible` or `open`), `hold` (with why, and its `release:`, what ends it), `unlined` (runs on your terms, sent no line) and `note` (your nuance, in your words); and at the top, `spikes:` for a heavy day you plan. One writer, `oc.sh allocator_queue`, keeps it current: a full program\'s launch adds its entry, a resume lifts a hold that a resume releases, a seal removes the entry. The Manager writes your words the moment you speak (`--queue-note` at a launch, `oc.sh allocator_queue set --note` after). A running program with no entry is still governed, at `important, flexible`, below every listed one.',
             '**You edit your seat ladders,** yourself or through the Manager. 🪜 SEAT LADDERS ([ap:UM3CSW]) lists, for each kind of role, the seats you allow in three rungs (preferred, acceptable, last resort), which role uses which ladder, and the rules that are never traded.',
             '**A ruling for the allocator itself** (*go live*, *freeze*, a hold, a pin) goes to it as a message from the Manager: `oc.sh steer --sid ‹allocator id› --rules`. It records the ruling at the top of its page and obeys it until you lift it.',
             'What each field changes, and how to say it: {{al-you|What you say}}.',
@@ -1766,7 +1770,7 @@ window.opcHelpContent = {
           {group: 'Step 3 · The allocator decides', sub: 'one Opus 5.5 agent, about every 50 minutes', cat: 'al-correct'},
           {text: [
             '**Allocator-NNN is one Claude Code session on Opus 5.5 at max,** with its own page in the 🎛️ ALLOCATOR Dock ([ap:5HJ140]) and its whole instruction on one job page ([ap:51IP7G]). Allocator-001 ran its first wakes dry and went live at about 14:40 UTC on 18 November; Allocator-002 has covered since about 14:53 (its first wake at 15:00).',
-            '**One wake, in order:** read the posture first, then the status page, then, for each program that is not held, the cheapest record that places it (its spend, its own latest words, its state record); judge each subscription by its band; settle the logins; decide each program\'s posture by the default steps; act; write a ⏱️ record of the wake; set a timer for the next one, 50 minutes off (sooner near a reset or a wall).',
+            '**One wake, in order:** read the posture first, then the status page, then, for each running program that is neither held nor unlined, listed or not, the cheapest record that places it (its spend, its own latest words, its state record); judge each subscription by its band; settle the logins; decide each program\'s posture by the default steps; act; write a ⏱️ record of the wake; set a timer for the next one, 50 minutes off (sooner near a reset or a wall).',
             '**The default steps, in one line:** at a wall, close that subscription to the program; when hot, the lowest program in your order steps down first (a cheaper seat, then one worker fewer, then a pause); when cold with room that would go unused, step up in your order; otherwise send nothing.',
             'The rules, with their numbers: {{al-decides|What it decides}}.',
           ]},
@@ -1774,7 +1778,7 @@ window.opcHelpContent = {
           {text: [
             '**To a program\'s Conductor: one line,** only when that program\'s posture changes, at most once in 3 hours, about eight a day across all programs. Sent with `oc.sh steer "[ap:ROOT]" --allocator`, it arrives as *Seat allocator writes: 🎛️ ALLOCATOR · run · …*: how many workers at most, which subscriptions are closed, which seats by default, then a sentence or two of priced advice.',
             '**Logins:** it moves new Claude work with `oc.sh claude_accounts use ‹login›` and the ChatGPT account with `oc.sh chatgpt_accounts use ‹login›`. While it covers, the Manager no longer switches logins.',
-            '**To the Manager:** at most one batched notice a wake, only when something needs it (a start worth making, a wall, a login moved, a planned spike, the status page out of date). It arrives as *Seat allocator writes: …*, and the Manager acts as it judges and brings you what needs you.',
+            '**To the Manager:** at most one batched notice a wake, only when something needs it (a start worth making, a wall, a runaway it paused, a login moved, a planned spike, the status page out of date). It arrives as *Seat allocator writes: …*, and the Manager acts as it judges and brings you what needs you.',
             '**To a forklift that asks:** seed advice for the program it is launching. **To itself:** a ⏱️ record of every wake, quiet ones included, under its page.',
             'Each message, word for word: {{al-sends|What it sends}}.',
           ]},
@@ -1795,7 +1799,8 @@ window.opcHelpContent = {
               ['Which login should take new work', '**Code proposes; the allocator decides**', 'A sort in `oc.sh posture`; the allocator runs the switch.'],
               ['Each program\'s posture: how many workers, closed subscriptions, default seats, its next Conductor', '**The allocator**, by judgment', 'The default steps on its job page; it may depart from them with a stated reason.'],
               ['Whether a meter reading is too old to trust: over 15 minutes old, or a failed read', '**Code**', '`oc.sh posture` flags it *stale*, and still prints its band.'],
-              ['What a stale meter means for a decision (unknown, never room), whether a jump is a runaway, how long a change must stand', '**The allocator**, by judgment', 'Rules on its job page. No code computes them.'],
+              ['Whether a jump is a measured runaway, and which programs drew it', '**Code**', '`oc.sh posture` lists it under `runaways`, each program with its last-hour spend.'],
+              ['What a stale meter means for a decision (unknown, never room), pausing a measured runaway, how long a change must stand', '**The allocator**, by judgment', 'Rules on its job page.'],
               ['Starting, halting or sealing a program; spending a banked reset', '**You and the Manager**', 'Never the allocator: it only suggests.'],
               ['How a program shapes its work under its line', '**Its Conductor**', 'It obeys the line at its next start.'],
             ],
@@ -1843,7 +1848,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Read by', '`oc.sh posture`, which prints each program\'s place beside its spend (`#2 important/open`), then the allocator.'],
-              ['A program not on the page', 'Gets no line. A quick program you start without a word about its treatment is not listed; its spend still shows in the reading.'],
+              ['A program not on the page', 'Governed at defaults while it runs: `important, flexible`, below every listed entry, marked *governed at defaults*. A quick program gets an entry only when its launch or a follow-up carries your words.'],
               ['Stands', 'Until you change it.'],
             ],
             fine: [
@@ -1859,7 +1864,7 @@ window.opcHelpContent = {
             brief: [
               {title: 'What each word does', lines: [
                 '- **critical**: never paused on a forecast. At a wall it keeps one worker on the cheapest seat that still runs; with none left, it is paused at the measured wall and the Manager is told. It is not stepped down for a planned spike (the lowered line itself is the same for every program on that subscription).',
-                '- **important**: the default. Paused only at a measured wall, never on a forecast.',
+                '- **important**: the default. Paused only at a measured wall or for a measured runaway, never on a forecast.',
                 '- **background**: runs only on room that would otherwise expire unused.',
               ]},
             ],
@@ -1892,9 +1897,21 @@ window.opcHelpContent = {
           },
           {
             id: 'al-hold', cat: 'al-once', name: 'Hold',
-            in: 'Your hold on one program, with why.',
-            lives: 'Never started or resumed by the allocator, and sent no line. Mentioned to the Manager when room would go unused, or when its reason looks met.',
-            back: '**You**; the allocator obeys it.',
+            in: 'Your hold on one program, with why and what ends it.',
+            lives: 'Never started or resumed by the allocator, and sent no line; mentioned to the Manager when room would go unused. Its `release:` names what ends it, and a released hold is lifted without you.',
+            back: '**You** set it; code reports when its release is met; the allocator lifts it.',
+            brief: [
+              {title: 'What releases it', lines: [
+                '- `release: resume`, the default: a real resume of the program later than `held_at`. That is a resumed launch, a delivered steer to its halted Conductor or one that restarts its ended Claude Conductor, a delivered `follow-up [ap:F]:` steer, or an unseal. A Conductor\'s own handoff (`--self-resume`) is not a resume: it neither lifts the hold nor counts as its release.',
+                '- `release: dan`: only you lift it. `release: sealed [ap:X]`: when that program is sealed. `release: at ‹UTC time›`: at that time.',
+              ]},
+              {title: 'Who lifts it', lines: [
+                'A resume lifts a `release: resume` hold as it happens, and says so; `--keep-hold` keeps it. Any hold whose release is met but still stands, the reading lists under `released_holds` with its command, and the allocator runs that `oc.sh allocator_queue lift` itself at its next wake, with no confirmation, and says so in its notice.',
+              ]},
+              {title: 'Off the queue instead', lines: [
+                '`unlined: true` marks a program that runs on your terms: the allocator does not govern it and sends it no line. It is neither a hold nor a release, so nothing lifts it.',
+              ]},
+            ],
             runLabel: 'How it is written',
             run: [
               '  - program: "[ap:GRC9YD]"',
@@ -1902,14 +1919,18 @@ window.opcHelpContent = {
               '    class: important',
               '    care: open',
               '    hold: "until Dan\'s combined attended install restart ([ap:M0I0DE]); an allocator line must not wake its idle Conductor"',
+              '    release: dan                    # resume (the default) · dan · sealed [ap:X] · at ‹UTC time›',
+              '    held_at: 2026-11-27T13:33:00Z   # stamped on every new or replaced hold',
             ],
             fields: [
               ['A long park', 'A hold whose reason says so.'],
-              ['Stands', 'Until you lift it.'],
+              ['A hold with no `held_at`', 'Written before holds were dated: it stays held until a real resume or a `lift`, and the reading says so.'],
+              ['Stands', 'Until its release is met, or you lift it.'],
             ],
             fine: [
-              '- The reading flags a held program that is running, a hold with no reason, and a hold that names a program since sealed; the allocator tells the Manager.',
-              '- Code: `scripts/oc_posture.py` (`parse_queue`; the drift list in `build_posture`).',
+              '- A hold set at a launch or a steer by `--queue-hold` always takes `release: resume`; another release is set with `oc.sh allocator_queue hold --release …` or `set --release …`.',
+              '- The reading flags a held program that is running before its release, a hold with no reason, and a hold that names a program since sealed; the allocator tells the Manager.',
+              '- Code: `scripts/oc_posture.py` (`parse_queue`, `hold_release`; the drift list in `build_posture`); `scripts/oc_allocator_queue.py` (`lifecycle`, `run`).',
             ],
           },
           {
@@ -2048,7 +2069,7 @@ window.opcHelpContent = {
           },
           {group: 'What the Manager does', sub: 'between you and the allocator', cat: 'al-once'},
           {list: [
-            ['Writes your words', 'onto the status page, the moment you say them, in your words. It rewrites; it never appends history.'],
+            ['Writes your words', 'onto the status page, the moment you say them, in your words: `--queue-note` at a launch or a follow-up, `oc.sh allocator_queue set --note` otherwise. Launches, resumes and seals keep the rest of the page current by themselves. It rewrites; it never appends history.'],
             ['Relays your rulings', 'to the allocator as a message: go live, freeze, a hold, a pin.'],
             ['Keeps it running', 'checks `oc.sh allocator_agent status` at session start and every check-in, and restarts it when it is overdue or stopped.'],
             ['Answers its notices', 'fixes the status page when it has drifted, weighs a suggested start, and brings you what needs you.'],
@@ -2352,8 +2373,9 @@ window.opcHelpContent = {
               'oc.sh posture --at 2026-11-18T20:23:28Z          # a replay: now = that moment',
             ],
             fields: [
-              ['Reads', 'The usage database, as one read-only snapshot; the status page, live; `oc.sh view --json` for which programs run.'],
-              ['Prints', 'Per subscription and login: used, reset, LINE, LOWERED (a spike), BURN 1h · 6h, RATIO 6h · 1h, BAND and *decided by*; then balances, the login proposals, spikes, each program\'s six-hour spend by role group, spend outside programs, and drift.'],
+              ['Reads', 'The usage database, as one read-only snapshot; the status page, live; `oc.sh view --json` for which programs run; the program cards (done, halted, resumed).'],
+              ['Prints', 'Per subscription and login: used, reset, LINE, LOWERED (a spike), BURN 1h · 6h, RATIO 6h · 1h, BAND and *decided by*; then balances, the login proposals, spikes, each program\'s six-hour spend by role group with its governance (*governed*, *governed at defaults*, *done, dormant* or *not governed*) and any hold\'s release, spend outside programs, drift, released holds and measured runaways.'],
+              ['Governed', 'A program that is running (a call in the last 15 minutes, or a busy session; never a registry row alone), not held, not unlined and not sealed. One with no entry ranks below every listed one, as `important, flexible`.'],
               ['Options', '`--aim 95`, `--buffer 10`, `--next-wake 50`, `--no-view`, `--no-queue`.'],
             ],
             fine: [
@@ -2639,7 +2661,7 @@ window.opcHelpContent = {
           {
             id: 'al-dwell', cat: 'al-correct', name: 'Dwell',
             in: 'One change per program, at most every 3 hours.',
-            lives: 'No second change to one program within 3 hours, unless a wall projected within 12 hours, a reset, your word or a start\'s first correction forces it; then one step per wake.',
+            lives: 'No second change to one program within 3 hours, unless a wall projected within 12 hours, a measured runaway, a reset, your word or a start\'s first correction forces it; then one step per wake.',
             back: '**The allocator**, by its rule.',
             brief: [
               {title: 'Why', lines: [
@@ -2664,10 +2686,20 @@ window.opcHelpContent = {
           {
             id: 'al-runaway', cat: 'al-correct', name: 'A runaway spike',
             in: 'A login suddenly burning far faster than its work explains.',
-            lives: 'One-hour burn over 3 × the six-hour burn **and** at least 3 points an hour. Find the cause first; a runaway goes to the Manager at once, and no login is switched to keep it burning.',
-            back: '**The allocator**, by its rule: no code computes it.',
+            lives: 'One-hour burn over 3 × the six-hour burn **and** at least 3 points an hour, on a fresh meter. The reading names the programs drawing it; the allocator pauses the one drawing it at once and tells the Manager in the same wake. No login is switched to keep it burning.',
+            back: '**Code** measures it; **the allocator** pauses it, by its rule.',
+            brief: [
+              {title: 'The pause', lines: [
+                'A `pause` line at once, like a wall: it need not wait out the 3 hours between lines to one program, or the dwell. Never to a critical program, and never on a forecast: only on a runaway the reading has measured. A program it does not govern (held or unlined) is left to the Manager. Halt and stop stay yours. Its own next `run` line ends the pause.',
+              ]},
+            ],
             fields: [
+              ['In code', '`runaways` in `build_posture`: a fresh window with `burn_h1 >= 3` and `burn_h1 > 3 × burn_h6`, each program with its last-hour spend (`usd_h1`), largest first; the text reading prints *Measured runaway:*. The reading sends nothing.'],
               ['Seen live', '18 November, 19:26 UTC: Claude\'s one-hour burn 3.3 against a six-hour 1.0, a spike by the formula. Its cause was finished work, so nothing was done ([ap:AIKX9G]).'],
+            ],
+            fine: [
+              '- Whether a runaway\'s pause counts toward the fleet\'s eight lines a day is not settled: {{al-today|Where it stands}}.',
+              '- Code: `scripts/oc_posture.py` (`build_posture`, `render`); the rule: job page §2, §6 and §9.',
             ],
           },
           {
@@ -2691,7 +2723,7 @@ window.opcHelpContent = {
           {
             id: 'al-starts', cat: 'al-correct', name: 'Starts, openings and halts',
             in: 'What it suggests instead of doing.',
-            lives: 'It never launches, resumes or halts. A start, a hold worth lifting, a halt: told to the Manager, priced. An opening (room that would expire): offered in a line\'s advice, priced.',
+            lives: 'It never launches, resumes or halts. A start, a halt, a hold worth lifting before its release: told to the Manager, priced; a hold whose release is met it lifts itself. An opening (room that would expire): offered in a line\'s advice, priced.',
             back: '**The allocator** suggests; **you and the Manager** decide.',
             brief: [
               {title: 'An opening, as it would read', lines: [
@@ -2721,10 +2753,10 @@ window.opcHelpContent = {
             brief: [
               {title: 'The never lines', lines: [
                 '- Never kill, interrupt or restart anything: changes land at the next start.',
-                '- Never launch, resume, seal or halt a program, spend a banked reset, or edit the status page beyond its two removals (a sealed program\'s entry; a spike past its `release_by`).',
+                '- Never launch, resume, seal or halt a program, spend a banked reset, or edit the status page beyond its three mechanical edits (remove a sealed program\'s entry; remove a spike past its `release_by`; lift a released hold).',
                 '- Never pause the top-ranked running program on a forecast; never act on readings older than this wake.',
                 '- Never change one program twice within 3 hours, unless forced; never tell a program to run more than its open subscriptions can pay for.',
-                '- Never a line to a held program; never wake an idle Conductor except for a start, a pause, a resume or a large change.',
+                '- Never a line to a held or unlined program; never wake an idle Conductor except for a start, a pause, a resume or a large change.',
                 '- Never a seat off your ladders or against your rules: no model made in China in a company-facing program; Fable and Astra only where you named them; Grok never above GLM for implementers; GPT never in a deciding seat; no DeepSeek in its peak hours (weekdays 01:00–04:00 and 06:00–10:00 UTC).',
                 '- Never lower an audit you fixed; never send `halt` or `stop`; at most one question boom a day, never one on a held or quick program.',
               ]},
@@ -2794,7 +2826,7 @@ window.opcHelpContent = {
             back: '**The allocator**; its own next `run` line lifts it.',
             brief: [
               {title: 'When', lines: [
-                'Only as the last of the hot steps, or at a measured wall: never for a critical program, and for an important one only at a measured wall. A pause is about the fleet\'s budget, never the program\'s work.',
+                'As the last of the hot steps, at a measured wall, or at once for a measured runaway the program draws: never for a critical program, never on a forecast, and for an important one only at a measured wall or for a runaway. A pause is about the fleet\'s budget, never the program\'s work.',
               ]},
             ],
             runLabel: 'How it is written',
@@ -2831,7 +2863,7 @@ window.opcHelpContent = {
           {
             id: 'al-notice', cat: 'al-once', name: 'A notice to the Manager', toc: 'A notice', cmd: 'oc.sh steer --manager primary --asks --allocator --record',
             in: 'Something needs the Manager, or you.',
-            lives: 'At most one batched notice a wake, for: a start worth making, a wall, a login moved, a planned spike, drift on the status page, a program stuck.',
+            lives: 'At most one batched notice a wake, for: a start worth making, a wall, a runaway paused, a login moved, a planned spike, drift on the status page, its own status-page edits, a program stuck.',
             back: '**The allocator** sends it; **the Manager** acts as it judges.',
             runLabel: 'How it is written',
             run: [
@@ -2843,8 +2875,8 @@ window.opcHelpContent = {
             ],
             fields: [
               ['A move, as it would read', '*"ask Dan whether Conversation view restarts now: it would run Claude lean, ChatGPT normal, 2 lines, about 1.5 ChatGPT and 0.5 Claude points an hour"* (the job page\'s own example).'],
-              ['Drift', 'Where the status page and the machines disagree: a full program running but not listed; a listed one with no calls for 24 hours and no hold; a held one running; a hold whose reason looks met. Told within a day.'],
-              ['Its two removals', 'It removes two kinds of entry itself and says so in its next notice: a sealed program\'s entry, and a spike past its `release_by`. Everything else it leaves to the Manager.'],
+              ['Drift', 'Where the status page and the machines disagree: a full program running but not listed; a listed one with no calls for 24 hours and no hold, unless it waits on you, resumed within 3 hours, is done or is unlined; a held one running before its release; a hold with no reason, or one whose blocker is sealed. Told within a day.'],
+              ['Its three mechanical edits', 'Through `oc.sh allocator_queue`, each said as a fact in its next notice: remove a sealed program\'s entry (a backstop: the seal removes it already), remove a spike past its `release_by`, and lift a hold whose release is met. Everything else it leaves to the Manager.'],
               ['While the inbox covers', 'The notice reaches the [[inbox agent]] instead, `--manager primary` or not, and rides its next batch to the Manager; a runaway spike goes straight through. {{ib-reaches/ib-r-allocator|The allocator\'s notices}}'],
             ],
             fine: [
@@ -2991,14 +3023,14 @@ window.opcHelpContent = {
             back: '**Its Conductor**.',
             fine: [
               '- A `conductor` seat applies to the successor\'s launch.',
-              '- A quick program not on the status page gets no line at all.',
+              '- A quick program not on the status page is governed at defaults while it runs, so lines reach it too. It gets an entry only when its launch or a follow-up carries your words, and loses it when its card says done.',
             ],
           },
           {group: 'A new program', cat: 'al-once'},
           {
             id: 'al-o-seed', cat: 'al-once', name: 'A forklift\'s seed step', toc: 'Seed advice',
             in: 'A new program starts from the same reading. It binds any fork that launches a program (a forklift).',
-            lives: 'The forklift reads `oc.sh posture` and the priced menu (its call gathers both as it starts, among its launch reads) and writes an *Allocator seed advice* block, the cast and the lines into the Brief; it adds the program to the status page (a full one always).',
+            lives: 'The forklift reads `oc.sh posture` and the priced menu (its call gathers both as it starts, among its launch reads) and writes an *Allocator seed advice* block, the cast and the lines into the Brief; your words for the status page go in the launch\'s `--queue-note`.',
             back: '**The forklift**; it may ask the allocator.',
             brief: [
               {title: 'Its rules', lines: [
@@ -3018,7 +3050,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['The menu', '[ap:XSCRU6]: 14 recipes in three families (Q one worker · S research and spec · B build) and 5 modifiers, each priced at one decimal in points from real programs. It prices a choice; it never forecasts a program.'],
-              ['The status page', 'A full program is always added; a quick one only when you said something that changes its treatment (critical, a hold, a note).'],
+              ['The status page', 'A full program\'s launch adds its entry itself; a quick one gets one only when its launch carries `--queue-note`, `--queue-class`, `--queue-care` or `--queue-hold`. None is required: a full launch with no note only warns.'],
               ['Asking the allocator', 'Optional: `oc.sh ask ‹allocator id› --when-idle 300 --max 540`.'],
             ],
             fine: [
@@ -3086,7 +3118,7 @@ window.opcHelpContent = {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
               ['**A stale meter**', '**Yes**: code flags and heals it, judgment acts', 'Flagged after 15 minutes; its band is still printed; the allocator treats it as unknown, never room. Go\'s and Command Code\'s estimates read stale for a few minutes of most quarter-hours, since calls load every 15 minutes; their ledger wakes a load itself only after 45. Grok and Open Design wake themselves; Claude and ChatGPT renew their logins; Kimi, z.ai, Ollama and OpenRouter have no wake.'],
-              ['**A runaway spike**', '**By judgment**', 'One-hour burn over 3 × the six-hour and at least 3 points an hour. No code computes it.'],
+              ['**A runaway spike**', '**Yes**: code measures, judgment pauses', 'One-hour burn over 3 × the six-hour and at least 3 points an hour, on a fresh meter: `runaways` in `oc.sh posture`, with the programs drawing it. The allocator pauses the one drawing it at once.'],
               ['**A heavy day you plan**', '**Yes**: code', 'The status page\'s `spikes:` lower each covered line by its `pace`. Never used yet.'],
               ['**Your own Claude use**', '**Yes**: code', '10 points a day off Claude\'s line; only the programs\' share of the burn counted, a share taken by API dollars at list prices. The allocator\'s own wakes count in your lane, as a Manager job.'],
               ['**Claude\'s five-hour session limit**', '**No**', 'Not metered.'],
@@ -3099,6 +3131,9 @@ window.opcHelpContent = {
           {table: {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
+              ['**A running program not on the status page**', '**Yes**: code', 'Governed at defaults: `important, flexible`, below every listed entry, marked *governed at defaults*. Running means a call in the last 15 minutes or a busy session. Only an unlisted full program is drift.'],
+              ['**A finished program still listed**', '**Yes**: code', 'A done card with no sign of running reads *done, dormant*: not governed, not drift. Its entry goes at seal.'],
+              ['**A hold whose release has come**', '**Yes**: code and judgment', 'A real resume lifts a `release: resume` hold at once; any other met release the reading lists under `released_holds`, and the allocator lifts it.'],
               ['**A login switch\'s memory** (six hours; once per reset)', '**By judgment**', 'The script has no memory: the allocator\'s rule.'],
               ['**Kimi\'s four seats at once**', '**Yes**: code, at launch', 'Not in the reading. A Kimi Code launch, or an idle Kimi seat\'s resume, is refused at four open seats (no override), naming each one counted; an unknown count warns and lets the launch proceed. `oc.sh kimi_seats` prints the count.'],
               ['**A program just added, before its first call**', '**By judgment**', 'The code lists it as drift (*no calls for 24 h*); the allocator recognises it.'],
@@ -3125,16 +3160,19 @@ window.opcHelpContent = {
           {mark: 'Today', note: '**A hot subscription deliberately not stepped.** Kimi reads hot by its month under Conversation view\'s Kimi Conductor; the step would move about 0.6 points an hour onto Claude, the scarcer subscription ([ap:MYTJDR]). *Ends when* Kimi\'s 95% projects within 3 days, or its month resets on 9 December.'},
           {mark: 'Today', note: '**Quick launches print the posture** of their seats since 20:03 UTC on 18 November (commit `9bf3535b`). *Ends when* that check changes.'},
           {mark: 'Today', note: '**Go and Command Code are banded from estimates** since the evening of 18 November (commit `776b38dc`), from our own calls at list prices. Open Design was too, until its real weekly meter arrived at about 21:40 UTC (commit `d538f79a`). *Ends when* Go or Command Code gets a real meter.'},
+          {mark: 'Today', note: '**Every running program is governed, listed or not.** The reading marks an unlisted running one *governed at defaults*, a finished one *done, dormant*, and an `unlined` one not governed; the verdict-decider bake-off [ap:4WO61Y], never listed, reads *governed at defaults*. *Ends when* the reading\'s `governance` changes.'},
+          {mark: 'Today', note: '**One writer keeps the status page.** `oc.sh allocator_queue`: a full launch adds its entry, a resume lifts a `release: resume` hold, and a seal or a quick program\'s done card removes the entry. Sample Swarm, MCI and the iPad rounds pane are on it as `unlined`. *Ends when* that writer changes.'},
           {mark: 'Today', note: '**One handoff so far, and it was by context.** Allocator-001 handed over in its 14:50 wake, at about 280K tokens (about 28% of its window), rather than cross 300K in the next ([ap:2I58BO], [ap:Z2LHDI]); Allocator-002 registered at 14:53. None since. *Ends when* the next handoff.'},
           {group: 'Not yet', sub: 'never happened so far', cat: 'al-layer'},
           {mark: 'Not yet', note: '**No `pause` has been sent, and no subscription closed.** Every line so far is `run`, with `closed: none`. No Conductor has yet obeyed a pause or moved a role off a closed subscription.'},
           {mark: 'Not yet', note: '**No login switch by the allocator.** Every proposal so far has been *stay*; Claude\'s new work has been on `work` since 08:29 UTC on 18 November, set before the allocator went live.'},
-          {mark: 'Not yet', note: '**No planned spike, no removal from the status page, no forklift question.** `spikes: []`; no sealed program or expired spike to remove; no forklift has asked it for seed advice.'},
+          {mark: 'Not yet', note: '**No planned spike, no mechanical edit of the status page by the allocator, no forklift question.** No spike written; the allocator has removed no entry or spike and lifted no hold; no forklift has asked it for seed advice.'},
           {group: 'Not settled', sub: 'still open, with what would settle it', cat: 'al-once'},
           {mark: 'Not settled', note: '**Whether a Kimi or DeepSeek Conductor reads a line as meant:** the design\'s least-certain risk. So far, one reading test with DeepSeek playing a Conductor (it did nothing harmful and asked the right question; three phrases were fixed; *"one reading test is one data point, not a proof"*, [ap:N5V4W0] §2), and one live Kimi Conductor that applied a `run` line correctly ([ap:P2BJYD]: one primary line, nothing closed). No pause and no closed subscription has been sent yet, and no record yet shows a Conductor starting a role on a line\'s default seat. Settled by the first of each, read correctly.'},
           {mark: 'Not settled', note: '**Whether 10 Claude points a day is the right lane for you.** A constant in the code; the design said to look at it again after a week ([ap:FCRFQ6], decision 5).'},
           {mark: 'Not settled', note: '**Third\'s Claude extra usage is on**, against the ladders\' `wallets: off`: asked of the Manager at 18:33 UTC ([ap:IGLQ51]).'},
           {mark: 'Not settled', note: '**Unified archiving\'s restart** needs the Claude room Conversation view now uses; the allocator will raise it with the Manager when Claude cools or a reset makes room ([ap:MS6ARY]).'},
+          {mark: 'Not settled', note: '**Whether a runaway\'s pause counts toward the fleet\'s eight lines a day.** Nothing settles it. The job page exempts it, like a wall, only from the 3 hours between lines to one program and from the dwell.'},
         ],
       },
       {
@@ -3156,7 +3194,7 @@ window.opcHelpContent = {
               ['**The meters and the usage database**', 'Sampled every 5 minutes', '**Reused** as they were'],
               ['**Burns over 1, 6 and 24 hours**', 'The pace report', '**Reused**, with an `until` cut for replays'],
               ['**The seat ladders page**', '`seat-ladders/1`', '**Reused**, unchanged'],
-              ['**The queue page**', '`allocator-queue/1`', '**Extended**: the status page, `allocator-queue/2` (`words`, `note`, `hold` with why, `spikes:`)'],
+              ['**The queue page**', '`allocator-queue/1`', '**Extended**: the status page, `allocator-queue/2` (`words`, `note`, `hold` with why and `release:`, `unlined`, `spikes:`), kept by one writer, `oc.sh allocator_queue`: your overlay on every running program, not the gate'],
               ['**The `🎛️ ALLOCATOR` line**', 'A seat list per program', '**Reused**: now binding · default · advice; `closed:` added; `audit …` no longer sent'],
               ['**`oc.sh steer --allocator`**', 'The allocator\'s label', '**Reused**'],
               ['**Telemetry costs**', 'Prices on the cockpit', '**Reused** to price a start or a spike'],
@@ -3177,6 +3215,8 @@ window.opcHelpContent = {
             columns: ['Command', 'What it does', 'Who runs it'],
             rows: [
               ['`oc.sh posture`', 'The reading. Read-only. `--json` (schema `oc-posture/1`), `--at TIME` (a replay), `--aim`, `--buffer`, `--no-view`, `--no-queue`.', 'The allocator, first at every wake; a forklift; a quick launch; you'],
+              ['`oc.sh allocator_queue show` · `check`', 'The status page\'s entries; a prompt to reread a note older than your newest recorded ruling on that program. Read-only.', 'The allocator; the Manager; you'],
+              ['`oc.sh allocator_queue add` · `set` · `hold` · `lift` · `remove` · `move` · `spike add` · `spike remove`', 'Edits one entry of the live status page by search and replace, printing it before and after; re-reads and retries once; warns, never refuses. Only `--note` and `--why` carry words.', 'Launches, resumes and seals, by themselves; the Manager, for your words; the allocator, for its three mechanical edits'],
               ['`oc.sh allocator_agent status`', 'Who is on duty: covering · starting · overdue · stopped.', 'The Manager; you'],
               ['`oc.sh allocator_agent start --page "[ap:P]"`', 'Starts the next Allocator-NNN on Opus 5.5 max; refused while another covers, unless `--successor-of` names it.', 'The Manager; the allocator at its handoff'],
               ['`oc.sh allocator_agent beat` · `stop`', 'Registers a wake · records a stand-down (it stops nothing).', 'The allocator'],
@@ -3211,7 +3251,8 @@ window.opcHelpContent = {
           ]},
           {group: 'Code', cat: 'al-layer'},
           {list: [
-            ['`scripts/oc_posture.py`', '`build_posture`, `read_logins`, `login_line`, `family_table`, `_band`, `aggregate_spend`, `propose_logins`, `spike_state`, `parse_queue`.'],
+            ['`scripts/oc_posture.py`', '`build_posture`, `read_logins`, `login_line`, `family_table`, `_band`, `aggregate_spend`, `propose_logins`, `spike_state`, `parse_queue`, `hold_release`.'],
+            ['`scripts/oc_allocator_queue.py`', '`run`, `edit`, `lifecycle`, `check`: the one writer of the status page, called by the launch, resume and seal events.'],
             ['`scripts/usage_db_quota.py`', '`pace_report`, `_segments`, `_burns`.'],
             ['`scripts/oc_allocator_agent.py`', '`status`, `beat`, `start`, `stop`.'],
             ['`scripts/oc_seat_posture.py`', '`posture_lines`, `next_open`, `read_bands`.'],
@@ -3225,7 +3266,7 @@ window.opcHelpContent = {
         title: 'Pages and the code',
         sub: 'where a page says otherwise',
         lead: [
-          '**This tab follows the code.** These are the places where an allocator page, read on its own, would tell you something else. None of the pages has been changed; they are listed so that a page cannot mislead you.',
+          '**This tab follows the code.** These are the places where an allocator page, read on its own, would tell you something else. They are listed so that a page cannot mislead you.',
         ],
         items: [
           {group: 'The pages the allocator runs on', cat: 'al-once'},
@@ -3241,8 +3282,7 @@ window.opcHelpContent = {
               ['Job page §1', 'A stale meter is *unknown, never room*.', 'True as its rule; the code still prints a band for it.'],
               ['Job page, *Start-up*', '`allocator_agent` and `posture` *are used only once they exist*.', 'Both exist.'],
               ['Job page, *Why you exist*', 'Its list of plans.', 'It leaves out Ollama Cloud, Command Code and Open Design.'],
-              ['Status page [ap:153CP4], its first paragraph', '*Dan\'s `allocator-queue/1` page, using the locked contract*; a program\'s root policy and its exceptions take precedence.', 'Its YAML is `allocator-queue/2`; the locked contract is the old allocator\'s, and no code reads a policy\'s exceptions now.'],
-              ['Status page [ap:153CP4], *Who writes*; job page §P3', '*An unlisted quick program is treated as* `important, flexible`.', 'Page against page: job page §4 governs only the entries on the status page that are not held, so an unlisted program gets no line. The code still counts its spend, its Claude as programs\' burn.'],
+              ['Job page §6, *Starts*', '*For a long hold off the queue (MCI)*: tell the Manager when it is a good time to reconsider MCI.', 'MCI is on the status page as `unlined`: not a hold, and sent no line.'],
               ['Seat ladders [ap:UM3CSW], `pools:`', '`claude_reserve_points_a_day: 10`, `openrouter_dollars_a_day: 20`, `wallets: off`.', 'Read by no code. The 10 a day is a constant in `oc_posture.py`.'],
               ['Allocator lines [ap:1Z061L] §1', 'A line arrives as *Dan writes: … (relayed by Manager-Session-NNN)*, or *the allocator\'s own label once the steer tool has one*.', 'The label exists: *Seat allocator writes: … (from Seat allocator, not Dan)*.'],
               ['Allocator lines §7', 'Tell the Manager, *so the allocator can be set to match*, with `allocator hold`, `allocator pin`.', 'Those are the old allocator\'s commands. A hold or pin is now your word, relayed to the agent.'],
@@ -4504,7 +4544,7 @@ window.opcHelpContent = {
           {group: 'One program, start to finish', sub: 'a quick program, the simplest case', cat: 'cd-quick'},
           {code: [
             '# 1 · you ask the Manager for a job; a fork (a copy of that conversation) writes it down and launches it',
-            'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route scouted --row CODE --authority "‹your words›" --purpose "…"',
+            'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route scouted --row CODE --authority "‹your words›" --purpose "…" [--queue-note "‹your words for the allocator›"]',
             '# 2 · the script makes the program\'s root and its job note, then starts Conductor -001 with one fixed message',
             'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number 001. human_present: false.',
             '# 3 · the Conductor reads those three, then each Project Map\'s rules; it prepares the first prompt and starts one worker',
@@ -4640,6 +4680,7 @@ window.opcHelpContent = {
               '# 3 · the switch: one edit of the root note',
               'policy:        profile: quick   becomes   profile: minimal, unless the work needs more     (job, maps and authority carried over)',
               'quick_state:   becomes   quick_history:   with   state: promoted',
+              'oc.sh allocator_queue add "[ap:ROOT]"     # right after the switch: a full program\'s status-page entry (--note only for your words)',
               '# 4 · the root is retitled:   ⚡ QUICK PROGRAM · ‹title›   becomes   PROGRAM · ‹title›',
               '# 5 · continue here if there is room for the full start-up reads; otherwise hand over to a successor, which starts under INIT',
             ],
@@ -4895,8 +4936,10 @@ window.opcHelpContent = {
               'oc.sh launch "[ap:ROOT]" --resume --authority "‹your words›" --model anthropic/claude-opus-5-5 --variant xhigh --brief "[ap:BRIEF]"',
               '# a quick program: the same command; the script sees that the root is quick and sends the quick start message',
               'oc.sh launch "[ap:ROOT]" --resume --authority "‹your words›" --model anthropic/claude-opus-5-5 --variant xhigh',
+              '# either one may add [--queue-note "‹your words for the allocator›"] [--keep-hold]',
             ],
             fields: [
+              ['The status page', 'The resume lifts a hold whose release is `resume`; `--keep-hold` keeps it through this resume. `--queue-note`, `--queue-class`, `--queue-care` and `--queue-hold` carry your words onto the program\'s entry; none is required.'],
               ['What the new one picks up', 'Whatever the last Conductor saved: its baton, or a quick program\'s `quick_state`. If the old one died before writing it, the new one rebuilds from the records (every worker start is a socket, every ruling a DECISION) and says so in its report.'],
               ['One at a time', 'The launch refuses while another Conductor of the program may still be running, on either backend.'],
               ['Where it is written', 'MANAGING PROGRAMS FROM HERE [ap:8Z49BK], its status table and its section on Briefs; the Program Interface [ap:O2QNOF] §6 and §6b; ⚡ QUICK PROGRAM [ap:XUWU84], *Later, from any session*. Code: `run` in `scripts/oc_launch.py`.'],
@@ -5039,6 +5082,7 @@ window.opcHelpContent = {
             fields: [
               ['Not a second job, not a promotion', 'A request you make of a program is a follow-up. A request you did not make of it is a new job, however close its subject.'],
               ['A sealed program', 'A [[seal|sealed]] program takes none until you reopen it: 🔓 Unseal in the App, or `oc.sh seal "[ap:ROOT]" --reopen`.'],
+              ['The status page', 'The steer may carry your words for the allocator in `--queue-note` (or `--queue-class`, `--queue-care`, `--queue-hold`), which adds or updates the program\'s entry. Delivered, the `follow-up [ap:F]:` line lifts a hold whose release is `resume`; `--keep-hold` keeps it.'],
               ['Not the Follow-up of the Jobs tab', 'There, a follow-up is one more message to an idle agent (`oc.sh seat resume`). That is a tool a Conductor may use to run your request. {{jobs/follow-up|Follow-up}} · {{cd-next|The next worker}}'],
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups: Dan\'s next request*.'],
             ],
@@ -5553,8 +5597,8 @@ window.opcHelpContent = {
           {table: {
             columns: ['Command', 'What it does', 'Who runs it'],
             rows: [
-              ['`oc.sh quick …`', 'Makes a quick program (its root, card and job) and starts its Conductor; on the fresh and fork routes, its first worker too.', 'The Manager, usually through a fork'],
-              ['`oc.sh launch "[ap:ROOT]" --seeded | --resume …`', 'Starts a Conductor on an existing root: reserves the row, creates the session, sends the start message, binds its id.', 'The Manager'],
+              ['`oc.sh quick …`', 'Makes a quick program (its root, card and job) and starts its Conductor; on the fresh and fork routes, its first worker too. With a `--queue-*` flag, it also writes the program\'s status-page entry.', 'The Manager, usually through a fork'],
+              ['`oc.sh launch "[ap:ROOT]" --seeded | --resume …`', 'Starts a Conductor on an existing root: reserves the row, creates the session, sends the start message, binds its id. A full program\'s launch writes its status-page entry; a resume lifts a `release: resume` hold unless `--keep-hold`.', 'The Manager'],
               ['`oc_self_resume.sh "[ap:ROOT]"`', 'The same launch, by the outgoing Conductor, for its own successor.', 'The Conductor'],
               ['`oc.sh registry activate | close | read "[ap:ROOT]" --number N`', 'A Conductor acknowledges its row, closes it at a stop, or reads one row.', 'The Conductor'],
               ['`oc_seat.sh quick | dispatch | fork | resume | wait | info`', 'Start a quick worker, a program worker or a pre-pass; fork a pre-pass; resume an idle worker; wait on a session; look at one.', 'The Conductor'],
@@ -7222,13 +7266,17 @@ window.opcHelpContent = {
         {term: 'Wake', also: ['wakes'], text: 'One pass of the allocator, about every 50 minutes: read, judge, decide, act, record, set the next timer. Each leaves a `⏱️ HH:MM UTC` record under its page.'},
         {term: 'Covering', also: ['starting', 'overdue', 'stopped'], text: 'Whether an allocator is on duty, from `oc.sh allocator_agent status`: covering, starting, overdue or stopped (exit 0, 3, 4, 5).'},
         {term: 'Posture', also: ['postures'], text: 'A program\'s standing orders from the allocator: `run` or `pause`, its lines, its closed subscriptions, its default seats, its next Conductor. Also the name of the reading, `oc.sh posture` (schema `oc-posture/1`).'},
-        {term: 'Status page', also: ['allocator queue', 'allocator-queue'], text: 'Your page of programs, in order, each with class, care, hold and note, and any planned spikes: 🎛️ ALLOCATOR QUEUE [ap:153CP4], YAML schema `allocator-queue/2`, read by `parse_queue`.'},
+        {term: 'Status page', also: ['allocator queue', 'allocator-queue'], text: 'Your overlay on the programs the allocator governs: in order, each with class, care, a hold and its release, a note or `unlined`, and any planned spikes. 🎛️ ALLOCATOR QUEUE [ap:153CP4], YAML schema `allocator-queue/2`, read by `parse_queue`, written by `oc.sh allocator_queue`. A running program with no entry is governed at defaults.'},
         {term: 'Class', also: ['critical', 'important', 'background'], text: 'How much a program matters: critical (never paused on a forecast), important (the default), background (only room that would go unused). `ordinary` reads as important.'},
         {term: 'Care', also: ['strict', 'careful', 'flexible'], text: 'How far down a ladder a program\'s seats may go, from strict (the cast as written) to open (last resorts too); the default is flexible. It decides whether a hot subscription costs a program a cheaper seat or a worker.'},
-        {term: 'Hold', text: 'Your hold on one program, with why: the allocator never starts or resumes it, and sends it no line.'},
+        {term: 'Hold', text: 'Your hold on one program, with why and what releases it (`release:`; `held_at` dates it): the allocator never starts or resumes it and sends it no line, and lifts it once its release is met.'},
+        {term: 'Hold release', also: ['release:', 'released hold', 'released holds'], text: 'What ends a hold: `resume` (the default: a real resume later than `held_at`), `dan`, `sealed [ap:X]` or `at ‹UTC time›`. `hold_release` in `oc_posture.py`; a met one stands in `released_holds` with its `lift` command. Not the archive\'s release.'},
+        {term: 'Unlined', also: ['unlined: true'], text: 'A status-page entry for a program that runs on your terms: the allocator does not govern it and sends it no line. Neither a hold nor a release, so nothing lifts it.'},
+        {term: 'Governed at defaults', also: ['governance'], text: 'A running program with no status-page entry, governed as `important, flexible` and ranked below every listed entry: `governance` in `oc.sh posture`. Running means a call in the last 15 minutes or a busy session.'},
+        {term: 'Done, dormant', also: ['dormant'], text: 'A program whose card says done and that shows no sign of running: not governed and not drift; its entry goes at seal.'},
         {term: 'Planned spike', also: ['spike', 'spikes'], text: 'Heavy use you plan: from when it is written until a named program spends (from `from` − 2 h on) or `release_by` passes, each covered line is multiplied by `pace`. `spikes:` on the status page; `spike_state`, `spike_factor`.'},
-        {term: 'Runaway spike', also: ['runaway'], text: 'A login burning far faster than its work explains: one-hour burn over 3 × the six-hour burn, and at least 3 points an hour. The allocator\'s rule; no code computes it.'},
-        {term: 'Drift', text: 'Where the status page and the machines disagree: a program running but not listed, a listed one quiet for 24 hours, a held one running, a hold whose reason looks met. `drift[]` in `oc.sh posture`.'},
+        {term: 'Runaway spike', also: ['runaway'], text: 'A login burning far faster than its work explains: one-hour burn over 3 × the six-hour burn, and at least 3 points an hour, on a fresh meter. `runaways` in `oc.sh posture` names the programs drawing it; the allocator pauses the one drawing it at once, never a critical one.'},
+        {term: 'Drift', text: 'Where the status page and the machines disagree: a full program running but not listed, a listed one quiet for 24 hours with no hold (not one waiting on you, done or unlined), a held one running, a hold whose reason looks met. `drift[]` in `oc.sh posture`.'},
         {term: 'Seat ladder', also: ['seat ladders', 'ladder', 'ladders', 'rung', 'rungs', 'preferred', 'acceptable', 'last resort'], text: 'For one kind of role, the seats you allow in three rungs: preferred, acceptable, last resort; a seat on no rung never runs there. 🪜 SEAT LADDERS [ap:UM3CSW], schema `seat-ladders/1`; its `roles:` say which role uses which ladder.'},
         {term: 'Allocator line', also: ['🎛️ ALLOCATOR line'], text: 'The allocator\'s one-line message to a Conductor, `🎛️ ALLOCATOR · run|pause · …`, then advice: binding, default, advice. Sent with `oc.sh steer --allocator`; obeyed by the rules of the Allocator lines page [ap:1Z061L].'},
         {term: 'Lines N', also: ['lines', 'primary worker', 'primary workers'], text: 'In a line, a ceiling on the program\'s running primary workers: the roles your ladders map to implementers. Never a target.'},
@@ -7236,7 +7284,7 @@ window.opcHelpContent = {
         {term: 'Default seats', also: ['seats:'], text: 'In a line, the seat for a role from its next start: swappable for another on the same ladder, the same class or cheaper.'},
         {term: 'Advice', text: 'One or two priced sentences after a line, then three fixed sentences. Best effort: a program\'s Brief and its settings win.'},
         {term: 'Default steps', also: ['default step'], text: 'The allocator\'s rule for each band: at a wall, close the subscription; hot, a cheaper seat, then one worker fewer, then a pause; cold with room to spare, step up. Its job page §P4; it may depart from them with a stated reason.'},
-        {term: 'Dwell', text: 'At most one change to a program in 3 hours, unless a wall, a reset or your word forces it.'},
+        {term: 'Dwell', text: 'At most one change to a program in 3 hours, unless a wall, a measured runaway, a reset or your word forces it.'},
         {term: 'Start ramp', text: 'A program\'s first 3 hours after a start or a restart: never stepped up, checked at every wake.'},
         {term: 'Never lines', also: ['never-lines'], text: 'What the allocator never does, checked before anything is sent: never stop, launch, halt or seal a program; never a seat off your ladders or against your rules; no DeepSeek in its peak hours.'},
         {term: 'Menu', also: ['recipe', 'recipes', 'shape library'], text: 'The priced menu [ap:XSCRU6]: 14 recipes (Q, S, B) and 5 modifiers, priced at one decimal in points from real programs. It prices a choice; it never forecasts a program.'},

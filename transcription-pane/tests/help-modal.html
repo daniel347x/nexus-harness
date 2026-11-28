@@ -307,7 +307,7 @@
       (()=>{const t=atables('al-decides')[0];return !!t&&t.columns.join('|')==='Band|The default step|Its limits'&&t.rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='Wall|Hot|Cold, with room that will expire|On line'&&
         /closed:/.test(t.rows[0][1])&&has(t.rows[1][1],/0\.2 points an hour/,/deciding seats before doing seats/)&&has(t.rows[1][2],/two in the same line when the ratio is over 2/,/under 1\.3/)&&/^Nothing/.test(t.rows[3][1]);})()&&
       /There is no solver and no objective function/.test(asec('al-decides').lead[0])&&has(aent('al-dwell'),/within 3 hours/)&&has(aent('al-ramp'),/first 3 hours/)&&
-      has(aent('al-runaway'),/3 × the six-hour burn/,/at least 3 points an hour/,/no code computes it/)&&has(aent('al-logins'),/Neither is in the code/)&&
+      has(aent('al-runaway'),/3 × the six-hour burn/,/at least 3 points an hour/,/`runaways`/,/in the same wake/,/Never to a critical program/)&&has(aent('al-logins'),/Neither is in the code/)&&
       has(aent('al-never'),/no DeepSeek in its peak hours \(weekdays 01:00–04:00 and 06:00–10:00 UTC\)/,/never send `halt` or `stop`/)&&
       has(JSON.stringify(asec('al-decides').items.filter(i=>i.note)),/Checked in the code/,/HiGHS/)&&has(JSON.stringify(asec('al-old')),/No solver is on the decision path/,/09:15 UTC on 18 November/));
     check('allocator: what it sends, word for word (the first live line with its three parts, fixed sentences and label; the pause; the login switch; the notice to the Manager; its record) and how programs obey (a ceiling, closed, defaults, the next Conductor, kept in ConductorState or quick_state; the forklift\'s seed step; the launch posture lines)',
