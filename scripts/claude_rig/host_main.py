@@ -289,6 +289,9 @@ def main(argv=None):
     parser.add_argument('--split', action='store_true', help='time every step and every commit (rig_split)')
     parser.add_argument('--freeze-file', default=None,
                         help="powercut: on SIGUSR1 freeze R2's Syncer, write its durable map here, die (exact_cut)")
+    parser.add_argument('--boot-id', default=None,
+                        help="powercut's restart: the boot id R2's Syncer sees, so the imitated machine crash reads "
+                             "as a new boot (R2.6); a tree without the Syncer ignores it")
     parser.add_argument('--frame-rate', default='15')
     parser.add_argument('--hook-every', default='5')
     parser.add_argument('--permission-every', default='10')
@@ -318,7 +321,9 @@ def main(argv=None):
         if importlib.util.find_spec('claude_headless.syncer') is not None:
             from claude_headless import syncer
             syncer.start_override(args.sync)
-            print(json.dumps({'rig_host': 'sync', 'mode': args.sync}), flush=True)
+            if args.boot_id and hasattr(syncer, '_boot_id'):
+                syncer._boot_id = lambda: args.boot_id  # this process only: the imitated power cut is a new boot
+            print(json.dumps({'rig_host': 'sync', 'mode': args.sync, 'boot_id': args.boot_id}), flush=True)
         else:
             print(json.dumps({'rig_host': 'sync', 'mode': None, 'why': 'this tree has no syncer'}), flush=True)
     from claude_headless import reader

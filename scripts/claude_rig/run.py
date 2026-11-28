@@ -175,9 +175,9 @@ class Rig:
     def call(self, method, **params):
         return self.client.call(method, **params)
 
-    def start_host(self, root=None, socket_path=None, limit=1800):
+    def start_host(self, root=None, socket_path=None, limit=1800, extra=()):
         """Start a scratch host and answer ``(seconds from spawn to its first health answer, that health)``: start
-        to accepting requests (B7)."""
+        to accepting requests (B7). ``extra`` adds rig-host flags (powercut's restart: ``--boot-id``)."""
         root, socket_path = root or self.root, socket_path or self.socket
         argv = [sys.executable, '-X', 'utf8', str(self.rig_dir / 'host_main.py'), '--state-root', str(root),
                 '--socket-path', str(socket_path), '--reports', str(self.reports),
@@ -188,7 +188,7 @@ class Rig:
                 *(['--sync', self.args.sync] if getattr(self.args, 'sync', None) else []),
                 *(['--freeze-file', str(self.scratch / 'freeze.json')] if self.args.mode == 'powercut' else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
-                '--permission-every', str(self.args.permission_every)]
+                '--permission-every', str(self.args.permission_every), *extra]
         started = time.monotonic()
         self.host = subprocess.Popen(argv, stdout=self.log, stderr=self.log, start_new_session=True)
         client = Client(socket_path)
@@ -901,7 +901,8 @@ def crash(rig, power=False):
             result['cut_back']['freeze'] = {key: frozen.get(key) for key in ('checkpoint_lock', 'in_cycle', 'frozen_ms')}
         result['sessions'] = list(rig.sessions)
         rig.sessions = []  # the stand-ins are gone; close() has nothing to end
-    start_s, health = rig.start_host()
+    # After an imitated power cut the restarted host sees a new boot id, as after a real one (R2.6: store_epoch).
+    start_s, health = rig.start_host(extra=('--boot-id', f'rig-powercut-{uuid.uuid4().hex[:12]}') if power else ())
     result['restart'] = {'start_s': start_s, 'found': {k: len(v) for k, v in (health.get('warm') or {}).items()},
                          'startup': (health.get('load') or {}).get('startup')}
     if not power:
