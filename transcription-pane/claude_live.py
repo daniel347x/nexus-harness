@@ -158,7 +158,7 @@ def host_row_fields(record) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only local host IPC with a per-call observer deadline and a fresh socket: one connect attempt per call (HostNotSent when no byte left), the live path by default and an injected one for scratch; wait_for_host is the connect-only wait required callers take outside any deadline. Raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
+#   comment=Read-only local host IPC with a per-call observer deadline and a fresh socket: one connect attempt per call (HostNotSent when no byte left), the live path by default and an injected one for scratch; wait_for_host is the connect-only wait required callers take outside any deadline. A ReaderUnavailable reply is a HostGap (required callers wait it out, observers see it unavailable), never a refusal or an empty answer. Raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
@@ -208,6 +208,12 @@ class PaneHostClient:
             reply = json.loads(exact(size))
             if not reply.get('ok'):
                 message = str(reply.get('message', 'host read refused'))
+                if reply.get('error') == 'ReaderUnavailable':
+                    # The host is up but its Reader is gone or full, and nothing ran (contract §6): the
+                    # gap a failed connect is (ClaudeFacade._call). Required callers wait it out in
+                    # _through_gap and run again receipt first; observers report it unavailable.
+                    raise HostGap(502, 'read-failure', 'host unavailable; retained history is independent'
+                                  ) from RuntimeError('ReaderUnavailable: ' + message)
                 if reply.get('error') in ('ValueError', 'RuntimeError'):
                     raise ReaderError(409, 'refused', message)
                 status = 'gap' if 'cursor' in message or 'gap' in message else 'read-failure'

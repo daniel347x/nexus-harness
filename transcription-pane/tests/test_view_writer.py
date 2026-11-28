@@ -10,8 +10,9 @@ import pytest
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / 'scripts')]
-from view_writer import WriterSources, ancestor_nodes, resolve_writer, writing_call
+from view_writer import MANAGER, WriterSources, _seconds, ancestor_nodes, resolve_writer, writing_call
 from opencode_conversation import Message, build_rows
+from claude_headless.host import list_view
 
 SAMPLE = (HERE / 'tests/fixtures/view-writer-ancestors.md').read_text()
 SID = 'ses_e58959c18ffesBEoIZ6wwKXAbS'
@@ -296,6 +297,146 @@ def test_manager_inventory_matches_exact_number_and_real_role_not_worker_title()
                          {'id': 'ses_other123', 'title': 'Manager-Session-254-a', 'agent': 'manager'},
                          {'id': 'ses_worker123', 'title': 'Manager-Session-254', 'agent': 'worker'}]
     assert {c['id'] for c in sources.managers('Manager-Session-254 ⚓')} == {SID, CC}
+
+
+def native(n):
+    return f'{n:08x}-2222-4222-8222-222222222222'
+
+
+def host_record(n, role, *, title=None, label=None, days=1.0, first=None, created=None, archived=None):
+    record = {'execution_id': 'cc-' + native(n), 'native_uuid': native(n), 'role': role, 'generation': 1,
+              'last_activity_at': 1_800_000_000 - days * 86400, 'first_launched_at': first, 'created_at': created,
+              'launch': {'argv': ['claude'] * 8}}  # a LIST_SUMMARY_OMITS key, so summary rows differ from records
+    if title is not None:
+        record['labels'] = {'title': title}
+    if label is not None:
+        record['label'] = label
+    if archived is not None:
+        record['archived'] = archived
+    return record
+
+
+# A whole inventory: Managers of several numbers and ages (a year-old tombstone included), a sub-session
+# named by its label, a worker titled like a Manager, a Conductor and a quick worker a program binds.
+INVENTORY = [
+    host_record(1, 'Manager', title='Manager-Session-254 · primary', first=1_700_000_100),
+    host_record(2, 'Manager', label='Manager-Session-254-a', title='ignored when a label exists', first=1_700_000_300),
+    host_record(3, 'Manager', title='Manager-Session-254', days=400, created='2023-01-02T03:04:05Z',
+                archived={'at': 1_760_000_000_000, 'key': 'claude:old', 'by': 'archive'}),
+    host_record(4, 'worker', title='Manager-Session-254', first=1_700_000_900),
+    host_record(5, 'Manager', title='Manager-Session-185', created='2026-11-01T00:00:00Z'),
+    host_record(6, 'Manager'),
+    host_record(7, 'Conductor', title='⚖️ Conductor · a program', first=1_700_000_500),
+    host_record(8, 'quick', label='quick worker', first=1_700_000_700, days=90),
+]
+UNKNOWN = 'cc-' + native(99)
+MANAGER_NAMES = ['Manager-Session-254 #wfy-ns--local ⚓', 'Manager-Session-254-a ⚓', 'Manager-Session-185 ⚓',
+                 'Manager-Session-999 ⚓']
+
+
+class NarrowHost:
+    """The facade's _inventory_call over the host's real v1 selection (list_view), refusing any whole-inventory
+    read; ``honour=False`` is an older host that ignores the selectors and answers every record."""
+
+    def __init__(self, records, honour=True):
+        self.records, self.honour, self.calls, self.whole = records, honour, [], []
+
+    def _inventory_call(self, method, *, all_records=False, **params):
+        self.calls.append((method, dict(params, **({'all': True} if all_records else {}))))
+        if method != 'list' or not ({'execution_ids', 'role'} & set(params)):
+            self.whole.append(params)
+            raise AssertionError('a whole-inventory read came back: ' + repr((method, all_records, params)))
+        selection = {**params, **({'all': True} if all_records else {})}
+        return list_view(self.records, selection if self.honour else {'all': True, 'summary': True})
+
+    def _ref(self, kind, value):
+        return kind + ':' + ':'.join(map(str, value))
+
+    def events(self, **refs):
+        return {'events': [{'seq': 4, 'uuid': 'row-4'}], 'fileEpoch': 'epoch'}
+
+
+class WholeInventorySources(WriterSources):
+    """The writer's sources as they were before the narrow reads: one whole inventory per request (the oracle)."""
+
+    def host(self):
+        if getattr(self, '_host', None) is None:
+            self._host = self.claude._whole('list', all_records=True, summary=True)
+        return self._host
+
+    def candidate(self, backend, sid):
+        if backend == 'opencode':
+            return super().candidate(backend, sid)
+        record = next((s for s in self.host() if s.get('execution_id') == sid), {})
+        return {'backend': backend, 'id': sid, 'title': (record.get('labels') or {}).get('title') or record.get('label') or sid,
+                'created': _seconds(record.get('first_launched_at') or record.get('created_at'))}
+
+    def managers(self, name):
+        token = MANAGER.search(name)
+        wanted = (int(token[1]), token[2]) if token else None
+        matches = []
+        for s in self.host():
+            title = s.get('label') or (s.get('labels') or {}).get('title') or ''
+            found = MANAGER.search(title)
+            if s.get('role') == 'Manager' and found and (int(found[1]), found[2]) == wanted:
+                matches.append(self.candidate('claude', s['execution_id']))
+        return sorted(matches, key=lambda r: r['created'], reverse=True)
+
+
+class WholeHost(NarrowHost):
+    def _whole(self, method, *, all_records=False, **params):
+        assert method == 'list' and all_records
+        return list_view(self.records, {**params, 'all': True})
+
+
+def narrow_sources(host):
+    sources = WriterSources(host)
+    sources._sessions = []  # no OpenCode Managers: the Claude half alone is compared
+    return sources
+
+
+@pytest.mark.parametrize('honour', [True, False], ids=['indexed-host', 'older-host-ignores-selectors'])
+def test_narrow_claude_reads_answer_as_the_whole_inventory_did(honour):
+    oracle = WholeInventorySources(WholeHost(INVENTORY))
+    oracle._sessions = []
+    host = NarrowHost(INVENTORY, honour)
+    sources = narrow_sources(host)
+    sids = [r['execution_id'] for r in INVENTORY] + [UNKNOWN]
+    assert [sources.candidate('claude', sid) for sid in sids] == [oracle.candidate('claude', sid) for sid in sids]
+    for name in MANAGER_NAMES:
+        assert sources.managers(name) == oracle.managers(name), name
+    assert [c['id'] for c in sources.managers(MANAGER_NAMES[0])] == ['cc-' + native(1), 'cc-' + native(3)]
+    assert sources.candidate('claude', UNKNOWN) == {'backend': 'claude', 'id': UNKNOWN, 'title': UNKNOWN, 'created': 0}
+    # One read per session id and one Manager read per request, whatever is asked again.
+    assert [p for _, p in host.calls] == [{'execution_ids': [sid], 'summary': True} for sid in sids] + [
+        {'role': 'Manager', 'summary': True, 'all': True}]
+    assert not host.whole
+
+
+def test_writer_sources_never_read_the_whole_claude_inventory():
+    host = NarrowHost(INVENTORY)
+    program = f'''```yaml
+program_interface:
+  sessions:
+    - number: 1
+      execution: {{backend: claude, id: cc-{native(7)}}}
+    - number: 2
+      execution: {{backend: claude, id: {UNKNOWN}}}
+```'''
+    with patch('oc_client.oc_sessions', return_value=[]), patch('oc_seat.socket_rows', return_value=[]):
+        by_program = resolve_writer('[ap:LEAF01]', Client(chain('Root', '[ap:PROG01] Program #prog-root', '[ap:LEAF01] Report'),
+                                                          program, 1_800_000_000), WriterSources(host))
+        dock = 'Manager-Session-254 #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB ⚓ Ⓛ'
+        by_manager = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')), WriterSources(host))
+    assert by_program['found'] and by_program['via'] == 'program' and by_program['chosen']['id'] == 'cc-' + native(7)
+    assert by_program['chosen']['title'] == '⚖️ Conductor · a program'
+    assert by_manager['found'] and by_manager['via'] == 'manager' and by_manager['chosen']['id'] == 'cc-' + native(1)
+    assert by_manager['turn']['session']['descriptor']['sessionRef'] == 'session:cc-' + native(1) + ':1'
+    assert host.calls and not host.whole
+    assert all('execution_ids' in params or 'role' in params for _, params in host.calls)
+    # The guard itself bites: a whole-inventory read fails the request rather than passing quietly.
+    with pytest.raises(AssertionError, match='whole-inventory'):
+        host._inventory_call('list', all_records=True, summary=True)
 
 
 def test_unreadable_optional_history_keeps_owner_and_quiet_newest_fallback():

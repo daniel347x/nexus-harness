@@ -107,12 +107,16 @@ def writing_call(messages, node, created=0):
 
 
 class WriterSources:
-    """Adapters to existing owners; all inventories/indexes here die with this request."""
+    """Adapters to existing owners; all inventories/indexes here die with this request.
+
+    The Claude host is asked narrowly, never for its whole inventory: one session by its exact id,
+    and the Managers by role (v1 ``list`` selectors, answered from the host's indexes)."""
 
     def __init__(self, claude=None):
         self.claude = claude
         self._sessions = None
-        self._host = None
+        self._records = {}
+        self._managers = None
         self._indexes = {}
         self.warnings = []
 
@@ -143,19 +147,33 @@ class WriterSources:
                              'created': created / 1000, 'title': title}  # socket_rows' documented milliseconds
         return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
 
-    def host(self):
-        if self._host is None:
-            self._host = self.claude._inventory_call('list', all_records=True, summary=True) if self.claude else []
-        return self._host
+    def host_record(self, sid):
+        """One Claude session's summary by its exact id, any age; {} when the host holds none."""
+        if sid not in self._records:
+            records = self.claude._inventory_call('list', execution_ids=[sid], summary=True) if self.claude else []
+            # An older host may ignore the selector and answer more: the exact id still decides.
+            self._records[sid] = next((s for s in records if s.get('execution_id') == sid), {})
+        return self._records[sid]
+
+    def host_managers(self):
+        """The Claude Managers' summaries at any age, as the host narrows by role (an older host ignores
+        ``role`` and answers more, so managers keeps its own role test)."""
+        if self._managers is None:
+            self._managers = (self.claude._inventory_call('list', role='Manager', all_records=True, summary=True)
+                              if self.claude else [])
+        return self._managers
+
+    @staticmethod
+    def _claude_candidate(sid, record):
+        return {'backend': 'claude', 'id': sid, 'title': (record.get('labels') or {}).get('title') or record.get('label') or sid,
+                'created': _seconds(record.get('first_launched_at') or record.get('created_at'))}
 
     def candidate(self, backend, sid):
         if backend == 'opencode':
             record = next((s for s in self.sessions() if s.get('id') == sid), {})
             return {'backend': backend, 'id': sid, 'title': record.get('title') or sid,
                     'created': _seconds((record.get('time') or {}).get('created'))}
-        record = next((s for s in self.host() if s.get('execution_id') == sid), {})
-        return {'backend': backend, 'id': sid, 'title': (record.get('labels') or {}).get('title') or record.get('label') or sid,
-                'created': _seconds(record.get('first_launched_at') or record.get('created_at'))}
+        return self._claude_candidate(sid, self.host_record(sid))
 
     def managers(self, name):
         from oc_running import is_manager_session
@@ -171,10 +189,10 @@ class WriterSources:
             if same(s.get('title')) and is_manager_session(s):
                 matches.append(self.candidate('opencode', s['id']))
         try:
-            for s in self.host():
+            for s in self.host_managers():
                 title = s.get('label') or (s.get('labels') or {}).get('title') or ''
                 if s.get('role') == 'Manager' and same(title):
-                    matches.append(self.candidate('claude', s['execution_id']))
+                    matches.append(self._claude_candidate(s['execution_id'], s))  # the record in hand, no second read
         except (OSError, RuntimeError, ValueError, ReaderError):
             self.warnings.append('Claude inventory unavailable')
         return sorted(matches, key=lambda r: r['created'], reverse=True)

@@ -30,8 +30,12 @@ RID = '22222222-2222-4222-8222-222222222222'
 class ScratchHost:
     """One real listening socket with the host's frames; effects land even when a reply is lost."""
 
-    def __init__(self, path, *, record=None, receipts=None, lose=(), hold=(), on_request=None, answers=None):
+    def __init__(self, path, *, record=None, receipts=None, lose=(), hold=(), on_request=None, answers=None,
+                 unavailable=(), refuse=None):
         self.path, self.lose, self.hold = str(path), list(lose), set(hold)
+        # Answered once each, before the request has any effect: the core's ReaderUnavailable (its
+        # Reader gone or full, nothing run) and other error replies, {method: (error, message)}.
+        self.unavailable, self.refuse = list(unavailable), dict(refuse or {})
         self.record = record or {'execution_id': EX, 'native_uuid': NATIVE, 'role': 'Manager', 'generation': 1,
                                  'initialized': True, 'owner': 'host', 'state': 'ready'}
         self.receipts = {} if receipts is None else receipts
@@ -80,6 +84,14 @@ class ScratchHost:
                 self.requests.append((method, params))
                 if self.on_request:
                     self.on_request(method)
+                refusal = (('ReaderUnavailable', 'busy') if method in self.unavailable else
+                           self.refuse.pop(method, None))
+                if refusal is not None:
+                    if method in self.unavailable:
+                        self.unavailable.remove(method)
+                    body = json.dumps({'ok': False, 'error': refusal[0], 'message': refusal[1]}).encode()
+                    connection.sendall(struct.pack('!Q', len(body)) + body)
+                    continue
                 result = self.apply(method, params)
                 if method in self.hold:
                     self.released.wait(10)
@@ -316,6 +328,71 @@ class Observers(GapCase):
                 live.PaneHostClient(self.path).call('health')
         self.assertEqual(connect.call_count, 1)
         self.assertFalse(connect.call_args.kwargs.get('wait'))
+
+
+ROW = {'execution_id': EX, 'native_uuid': NATIVE, 'role': 'Manager', 'generation': 1, 'initialized': True,
+       'owner': 'host', 'state': 'ready', 'summary': True, 'labels': {'title': 'Manager-Session-1'}}
+
+
+class ReaderUnavailableCases(GapCase):
+    """The core's ReaderUnavailable (contract §6: its Reader gone or its queue full) is a host gap."""
+
+    def test_inventory_reads_answer_unavailable_then_rows_never_an_empty_list(self):
+        page = {'records': [ROW], 'cursor': None, 'has_more': False}
+        reads = {'live list (shared walk)': lambda: self.reader.sessions(live=True)['sessions'],
+                 'Manager list (shared walk)': lambda: self.reader.sessions(role='Manager')['sessions'],
+                 'one session by id': lambda: self.reader._inventory_call('list', execution_ids=[EX], summary=True)}
+        for name, read in reads.items():
+            with self.subTest(read=name):
+                host = self.host(unavailable=['list'], answers={'list': lambda params: page})
+                with patch.object(live.PaneHostClient, 'wait_for_host', side_effect=AssertionError('observer waited')):
+                    with self.assertRaises(ReaderError) as caught:
+                        read()
+                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'read-failure'))
+                rows = read()  # the browser's own next poll
+                self.assertEqual([r.get('executionId') or r.get('execution_id') for r in rows], [EX])
+                self.assertEqual(host.count('list'), 2)
+                host.stop()
+
+    def test_required_send_and_control_wait_it_out_and_act_once_with_their_ids(self):
+        for refused in ('state', 'receipt'):
+            with self.subTest(refused=refused):
+                host = self.host(unavailable=[refused])
+                self.assertEqual(self.send()['status'], 'accepted')
+                self.assertEqual([p['mid'] for m, p in host.requests if m == 'send'], [MID])
+                methods = [m for m, _ in host.requests]
+                second = methods[methods.index(refused) + 1:]
+                self.assertLess(second.index('receipt'), second.index('send'))  # receipt first, on the second lap
+                host.stop()
+        host = self.host(unavailable=['state'])
+        self.reader.manager_operation('control', self.target, EX, 1, requestId=RID, operation='interrupt', reason='stop')
+        self.assertEqual([p['request_id'] for m, p in host.requests if m == 'begin_control'], [RID])
+
+    def test_it_never_reads_as_no_receipt_so_a_landed_send_is_not_sent_again(self):
+        landed = {MID: {'execution_id': EX, 'generation': 1, 'durable': True, 'original': 'hello',
+                        'submitted': 'hello', 'status': 'pending'}}
+        host = self.host(receipts=landed, unavailable=['receipt'])
+        reply = self.send()  # the browser's retry of a Send whose reply was lost
+        self.assertEqual((reply['status'], reply['receipt']['original']), ('accepted', 'hello'))
+        self.assertEqual((host.count('receipt'), host.count('send', 'steer')), (2, 0))
+
+    def test_other_refusals_keep_their_mapping(self):
+        cases = {('ReaderUnavailable', 'busy'): (live.HostGap, 502, 'read-failure'),
+                 ('ValueError', 'unknown exact execution ID'): (ReaderError, 409, 'refused'),
+                 ('HostError', 'invalid or stale list cursor'): (ReaderError, 409, 'gap'),
+                 ('KeyError', 'boom'): (ReaderError, 502, 'read-failure')}
+        for (error, message), (kind, code, status) in cases.items():
+            with self.subTest(error=error):
+                host = self.host(refuse={'list': (error, message)})
+                with self.assertRaises(ReaderError) as caught:
+                    live.PaneHostClient(self.path).call('list')
+                self.assertIs(type(caught.exception), kind)
+                self.assertEqual((caught.exception.code, caught.exception.status), (code, status))
+                host.stop()
+        host = self.host(refuse={'receipt': ('ValueError', 'refused for a reason')})
+        with self.assertRaises(ReaderError) as caught:
+            self.send()  # a refusal is not a gap: no wait, no Send
+        self.assertEqual((caught.exception.status, host.count('send')), ('refused', 0))
 
 
 class Transport(GapCase):
