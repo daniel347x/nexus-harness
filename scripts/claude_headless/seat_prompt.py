@@ -355,7 +355,8 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   ask for (a retry backoff) is a background `sleep N` whose completion wakes you. TaskStop ends a
   background task you no longer need; it never stops a worker.
 - **Messages from Dan, the Manager or your workers:** `Dan rules:` / `Dan writes:` is Dan's own,
-  relayed; `Manager-Session-NNN writes:` is the Manager's own words (a question, information or an
+  relayed; a block inside it headed `Manager-Session-NNN adds (its reading, not Dan's):` is the
+  Manager's own words; `Manager-Session-NNN writes:` is the Manager's own words (a question, information or an
   answer, never a new ruling) and `Manager-Session-NNN rules, under [ap:X]:` its ruling under that
   delegation, also when its tail says `via Inbox-NNN` (the inbox agent relayed the Manager's own
   words); `Inbox-NNN writes:` is the inbox agent's own bookkeeping, and
