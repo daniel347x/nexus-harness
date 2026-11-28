@@ -4908,11 +4908,12 @@
       const source=sourceText();
       $('history-window').textContent=`${run.accounting.residentRows} resident events · viewer memory ${run.accounting.residentBytes} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded by 16 MiB, no row limit. ${atStart()?'The conversation’s first message is loaded. ':'Scroll up (or ↑ / Load earlier messages) for earlier messages; ⤒ First opens the very start. '}Eviction never changes the held call.`;
     }
+    const LIST_PAINT_MS=500; // a first load's repaints while its walk runs (list): at most two a second
     // @beacon[
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement and History's trimmed counts (loadTrimmed) (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A walk that completes records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement and History's trimmed counts (loadTrimmed) (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A page may hold any number of rows. A first load paints its first page at once, then at most once every LIST_PAINT_MS while it walks (one coalesced repaint); a refresh matches its pages against one key set per walk, taken again only when another lane has replaced the list. A walk that completes paints at once and records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -4920,13 +4921,23 @@
       void loadProgramCards();void loadManagerFamily();void loadTrimmed();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
+      // A first load repaints the whole sidebar for what it has so far: its first page at once, then at most once every
+      // LIST_PAINT_MS. A page that arrives sooner waits for one coalesced repaint (due), which only this walk, still
+      // current and still walking, runs: the walk's end, failure or supersession drops it.
+      let paintedAt=0,due=null;
+      const paint=()=>{due=null;state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();paintedAt=Date.now();};
+      // A refresh matches each page against one key set (known) for the list it last read (knownOf), taken again only when
+      // another lane has replaced state.inventory since (live activity, a source switch): each page is still matched against
+      // the list as it stands, including the sessions this walk's earlier pages added.
+      const key=row=>(row.source || '')+':'+(row.executionId || row.uuid || row.sessionRef);let known=null,knownOf=null;
       try {
         do {
           const route='/api/claude/sessions?details=0'+(withHistory?'':'&native=0')+(cursor?'&cursor='+encodeURIComponent(cursor):'');let data;
           try {data=await json(route+(state.viewSupported.claude?'&view='+selectedView:''),{signal:state.listAbort.signal,budgetMs:INVENTORY_BUDGET_MS});}
           catch(e) {if(e.code!==400 || !state.viewSupported.claude)throw e;state.viewSupported.claude=false;data=await json(route,{signal:state.listAbort.signal,budgetMs:INVENTORY_BUDGET_MS});}
           if(generation!==state.listGeneration)return; envelope(data);
-          if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
+          // A page may hold any number of rows (the server chooses its page size; pageTransport's byte limit still applies).
+          if(!Array.isArray(data.sessions) || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance; refresh scan');
           for(const row of data.sessions) {
             if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
@@ -4942,22 +4953,27 @@
           // The first scan fills the list as it arrives; a refresh replaces it only when complete, but a session it has
           // not listed yet is added as soon as its page arrives (new sessions come first; a walk can take a minute, or
           // fail on a later page): nothing is removed or replaced until the walk completes.
-          if(first && cursor){state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();}
+          if(first && cursor) {
+            const wait=pages===1?0:paintedAt+LIST_PAINT_MS-Date.now();
+            if(wait<=0)paint();
+            else if(!due){const mine=due={};setTimeout(()=>{if(due===mine && generation===state.listGeneration)paint();},wait);}
+          }
           else if(!first && cursor) {
-            const key=row=>(row.source || '')+':'+(row.executionId || row.uuid || row.sessionRef),known=new Set(state.inventory.map(key));
+            if(knownOf!==state.inventory){known=new Set(state.inventory.map(key));knownOf=state.inventory;}
             const fresh=data.sessions.filter(row=>!known.has(key(row)));
-            if(fresh.length){state.inventory=[...state.inventory,...fresh];inventory();}
+            if(fresh.length){state.inventory=[...state.inventory,...fresh];knownOf=state.inventory;for(const row of fresh)known.add(key(row));inventory();}
           }
           // A deliberate native-history walk yields between pages; current activity has its own lane.
           if(cursor)await new Promise(resolve=>setTimeout(resolve,withHistory?250:0));
         } while(cursor);
+        due=null; // the complete list paints now, never a coalesced repaint after it
         if(withHistory){state.nativeHistory=rows.filter(row=>row.source!=='host');state.nativeHistoryLoaded=true;}
         else {state.hostActivityAt=at;state.hostActivityFailure=null;}
         const ids=new Set(rows.map(row=>row.sessionRef));
         state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;
         state.listView=selectedView;inventory(); // the view this whole list was read for (🔒's count trusts only a whole Everything live)
         message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
-      } catch(e) {if(generation===state.listGeneration){
+      } catch(e) {due=null;if(generation===state.listGeneration){
         if(pages===0)paintHostLoad(null);
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         if(!withHistory && !rows.length)state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};
@@ -4971,7 +4987,7 @@
     //   id=opc-pane@pollHostActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Claude activity every three visible seconds from transcript-free live=1 host summaries: no terminal history on this lane. Publish each page/new work immediately, then mark disappeared live rows unknown. Failures stop running claims without fabricating idle; no transcript walk, target or control changes.,
+    //   comment=Claude activity every three visible seconds from transcript-free live=1 host summaries: no terminal history on this lane. A page may hold any number of rows. Publish each page/new work immediately, then mark disappeared live rows unknown. Failures stop running claims without fabricating idle; no transcript walk, target or control changes.,
     // ]
     async function pollHostActivity() {
       const store=state.hostStoreRef || state.inventory.find(row=>row.source==='host')?.storeRef;
@@ -4982,7 +4998,7 @@
         do {
           const data=await json('/api/claude/sessions?details=0&live=1&storeRef='+encodeURIComponent(store)+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
           if(source!==state.sourceGeneration)return; // the list's source changed (📦 History): never merge live rows into it
-          if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
+          if(!Array.isArray(data.sessions) || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page'); // any number of rows, as list()
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance');
           for(const row of data.sessions)if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
           rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
