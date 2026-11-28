@@ -144,3 +144,12 @@ def test_rows_switch_stores_the_next_mode_only(tmp_path):
         assert again.health_parts[-1]()['rows_projection']['next'] == 'inline'
     finally:
         close(again)
+
+
+def test_current_override_reads_what_start_override_set_and_nothing_else():
+    previous = projector.start_override('file')
+    try:
+        assert projector.current_override() == 'file' and projector.start_override(None) == 'file'
+        assert projector.current_override() is None
+    finally:
+        projector.start_override(previous)

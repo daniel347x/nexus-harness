@@ -17,8 +17,8 @@ Either way the four row verbs answer through :func:`answer`: the five ``Host`` r
 the Reader (which binds them unbound on its read-only stand-in store) answers through the same path as the core. In
 file mode a reply's ``as_of`` is its set's ``built_through``: its rows are complete through it and none lies past it.
 
-Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override`, :func:`answer`,
-:func:`ready`, :func:`open_read`, :func:`main`.
+Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override`, :func:`current_override`
+([ap:BQKQDF] 85), :func:`answer`, :func:`ready`, :func:`open_read`, :func:`main`.
 """
 import asyncio
 from collections import deque
@@ -76,6 +76,12 @@ def start_override(mode):
         raise ValueError("the rows start override is 'inline', 'file' or None")
     previous, _override = _override, mode
     return previous
+
+
+def current_override():
+    """The scratch start override :func:`start_override` set (``None``, ``'inline'`` or ``'file'``): pure, so line E can
+    read this start's mode inside ``Store.__init__`` before ``attach`` runs ([ap:BQKQDF] 85)."""
+    return _override
 
 
 def _key(db, key):
