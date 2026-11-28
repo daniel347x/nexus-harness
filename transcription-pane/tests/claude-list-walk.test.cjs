@@ -2,6 +2,8 @@
 // a first load paints its first page at once, then at most twice a second while it walks, and the whole list the moment
 // the walk completes; a refresh matches its pages against one key set per walk, exactly as against the list as it
 // stands; and a page may hold more than 100 rows, on the Programs walk and on the live lane (pollHostActivity) alike.
+// And the whole-sidebar rebuild every lane asks for (inventory() → sidebarActivity) finds each session's subagents in
+// one pass over the list, with the same rows in the same order as before.
 //
 // Runtime path only: these tests call the exported list()/poll() on the real sessions.js in an inert VM DOM (modeled on
 // claude-host-load.test.cjs), with a clock and timers the test moves itself: a zero-delay yield runs as a microtask, as
@@ -207,4 +209,53 @@ test('the live lane (pollHostActivity) accepts pages of more than 100 rows, as t
   assert.equal(f.api.state.hostActivityFailure,null,'no refusal of a 150-row live page');
   assert.ok(live.every(row=>f.api.state.hostActivity.has(row.executionId)),'every live row is observed');
   assert.equal(f.api.state.inventory.length,251,'and merged into the list');
+});
+
+test('a sidebar rebuild finds every session\'s subagents in one pass over the list: the same rows in the same order, and reads that grow with the list, not its square',async()=>{
+  // n sessions; four of them, spread through the list, have three subagents each, listed out of order and apart; two of
+  // those have running agents and one has cached child rows; and a watched native list whose parent (state.childParent)
+  // is not in the list has subagents of its own. Only n grows, so the reads that grow faster than n are the subagent search.
+  const build=n=>{
+    let reads=0;
+    const counted=row=>{const value=row.parentUuid;delete row.parentUuid;
+      Object.defineProperty(row,'parentUuid',{get(){reads++;return value;},enumerable:true,configurable:true});return row;};
+    const parents=Array.from({length:n},(_,i)=>session(i)),detached={...session(n+5000),title:'Watched parent, not listed'};
+    const sub=(p,k,tag)=>({...session(10000+p*10+k),role:'subagent',parentUuid:tag.uuid,agentId:'agent-'+p+'-'+k,executionId:null,title:'Subagent '+p+'-'+k});
+    const owners=[0,Math.floor(n/3),Math.floor(2*n/3),n-1],rowsOf=k=>owners.map(i=>sub(i,k,parents[i]));
+    for(const i of [owners[0],owners[2]])parents[i].liveState={background_tasks:{['agent-'+i+'-1']:{task_type:'local_agent'},['agent-'+i+'-9']:{task_type:'local_agent'}}};
+    // Each parent's rows come k=2, then k=0, then k=1, in four chunks far apart; the detached parent's k=1 before its k=0.
+    const chunks=new Map([[Math.floor(n*0.1),rowsOf(2)],[Math.floor(n*0.4),[sub(n+5000,1,detached)]],[Math.floor(n*0.7),rowsOf(0)],
+      [Math.floor(n*0.95),[...rowsOf(1),sub(n+5000,0,detached)]]]);
+    const listed=[];for(let i=0;i<n;i++){listed.push(parents[i]);listed.push(...(chunks.get(i) || []));}
+    const f=fixture(async(url,q)=>q.get('live')==='1'?noLive():env({sessions:[],status:'complete',hasMore:false}));
+    f.api.state.inventory=listed.map(counted);f.api.state.inventoryAt=f.now();
+    f.api.state.childCache.set(parents[owners[1]].sessionRef,{rows:[{agentId:'agent-'+owners[1]+'-cached'},{agentId:'agent-'+owners[1]+'-0'}]});
+    f.api.state.childParent=detached;f.api.state.children=[{agentId:'agent-'+(n+5000)+'-live'}];
+    reads=0;f.api.inventory();const rebuild=reads;
+    // Each parent's agents as the activity map recorded them, in the order it recorded them.
+    const agents=new Map();
+    for(const key of f.api.state.activity.keys()){const m=/^a:(.*):([^:]+)$/.exec(key);if(m){if(!agents.has(m[1]))agents.set(m[1],[]);agents.get(m[1]).push(m[2]);}}
+    // What nativeAgents lists for a parent: its running agents, then its subagent rows in list order, then its cached
+    // child rows, then the watched native list when it is that list's parent (the Set keeping each id once).
+    const expected=new Map();
+    for(const p of [...parents,detached]){
+      const running=Object.keys(p.liveState?.background_tasks || {});
+      const rows=listed.filter(r=>r.role==='subagent' && r.parentUuid===p.uuid).map(r=>r.agentId);
+      const cached=(f.api.state.childCache.get(p.sessionRef)?.rows || []).map(r=>r.agentId);
+      const watched=p===detached?[...f.api.state.children].map(r=>r.agentId):[];
+      const ids=[...new Set([...running,...rows,...cached,...watched])];
+      if(ids.length)expected.set('host:'+p.executionId,ids);
+    }
+    return {f,rebuild,rows:listed.length,agents,expected,busy:[...f.api.state.activity].filter(([k,e])=>k.startsWith('a:') && e.own==='busy').map(([k])=>k)};
+  };
+  const small=build(200),large=build(400);
+  for(const run of [small,large]){
+    assert.deepEqual([...run.agents.keys()].sort(),[...run.expected.keys()].sort(),'every parent with agents, roots and the watched parent included');
+    for(const [parent,ids] of run.expected)assert.deepEqual(run.agents.get(parent),ids,`the same agents in the same order for ${parent}`);
+    assert.ok(run.busy.length>0 && run.busy.every(key=>/:agent-\d+-[19]$/.test(key)),'the running agents are the busy ones');
+  }
+  // A rebuild reads each row's parentUuid a fixed number of times (about 57 today, through role() in every lane's
+  // render); a search of the whole list once per session adds a whole pass per session (about 260 a row at 200).
+  assert.ok(small.rebuild<=80*small.rows,`one rebuild reads each row's parentUuid a bounded number of times: ${small.rebuild} reads for ${small.rows} rows`);
+  assert.ok(large.rebuild<2.6*small.rebuild,`twice the sessions costs about twice the reads, not four times: ${small.rebuild} → ${large.rebuild}`);
 });
