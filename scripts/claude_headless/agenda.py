@@ -21,6 +21,10 @@ session). The kinds, each from its journal table:
 - ``retirement`` (``observations``, [ap:BQKQDF] 95): an observer owner's retirement in flight (``RETIREMENT_PHASES``),
   ``NULL``: owed to the start (``ObservationLedger.recover_frozen_retirements``), never to a clock pass. Its rows are
   read for ``$.retirement.phase`` alone, never decoded whole.
+- ``transition`` (``observer_recoveries``, [ap:BQKQDF] 128(2)): an operation row whose transition may still be
+  physically pending (the static half of ``restart_state.physical_pending``), or that it could not read; ``NULL``:
+  owed to the start's admission (``host_start.start_admission``, read-only before the store opens, which reads these
+  rows and those past the remembered position, each by key), never to a clock pass. Rebuilt from a few extracted keys.
 
 Every pass still reads each row it is handed and applies today's exact checks to it: the agenda only narrows which
 rows a pass reads, never what it decides. A row the agenda names but no longer exists (deleted by a forget, or by an
@@ -39,13 +43,16 @@ failed agenda write, is rebuilt in full.
 import json
 import math
 
-KINDS = ('recovery', 'quota_episode', 'notice', 'watch', 'observer_publish', 'retirement')
+KINDS = ('recovery', 'quota_episode', 'notice', 'watch', 'observer_publish', 'retirement', 'transition')
 TABLES = {'recoveries': ('recovery',), 'quota_checks': ('quota_episode',),
-          'observer_recoveries': ('observer_publish', 'notice'), 'watch_coverage': ('watch',),
+          'observer_recoveries': ('observer_publish', 'notice', 'transition'), 'watch_coverage': ('watch',),
           'observations': ('retirement',)}
 """The journal tables the agenda is derived from, and the kinds each one feeds."""
 THROUGH = 'agenda_through'
-"""``meta`` key: ``{table: the highest rowid the agenda has derived}`` ([ap:BQKQDF] 87(3))."""
+"""``meta`` key: ``{table: the highest rowid the agenda has derived, 'kinds': KINDS}`` ([ap:BQKQDF] 87(3)): a
+position written by an agenda with other kinds is no position (its table is rebuilt, and no start trusts it)."""
+TRANSITION_RELEASED = ('refused', 'cancelled')
+"""restart_state.physical_pending's release by a recorded pre-stop refusal or cancellation."""
 SCHEMA = ('CREATE TABLE IF NOT EXISTS agenda(kind TEXT NOT NULL, sid TEXT NOT NULL, rid TEXT NOT NULL, due_at REAL, '
           'PRIMARY KEY(kind, sid, rid))',
           'CREATE INDEX IF NOT EXISTS agenda_due ON agenda(due_at)')
@@ -112,7 +119,37 @@ def _retirement(body):
     return {'retirement': None} if phase in RETIREMENT_PHASES else {}
 
 
-_DERIVE = {'recoveries': _recovery, 'quota_checks': _quota_episode, 'observer_recoveries': _observer,
+def _transition(body):
+    """The static half of ``restart_state.physical_pending`` ([ap:BQKQDF] 128(2)): an entry for every operation row it
+    could answer True for, or could not read (the start then fails on it as today); the dynamic half (the old host's
+    witness, the gate file) stays the start's, on those rows only. Never raises."""
+    transition = body.get('transition')
+    if not transition:
+        return {}
+    if not isinstance(transition, dict):
+        return {'transition': None}
+    service = transition.get('service', {})
+    if not isinstance(service, dict):
+        return {'transition': None}
+    if service.get('state') == 'ready':
+        return {}
+    if transition.get('host_stop_intended') or transition.get('requested_transition') not in TRANSITION_RELEASED:
+        return {'transition': None}
+    return {}
+
+
+def _operation(body):
+    """An ``observer_recoveries`` row's entries: its publication and notices, and its transition, each judged alone
+    (a publication shape that fails to read drops only its own entries)."""
+    try:
+        kinds = _observer(body)
+    except Exception:
+        kinds = {}
+    kinds.update(_transition(body))
+    return kinds
+
+
+_DERIVE = {'recoveries': _recovery, 'quota_checks': _quota_episode, 'observer_recoveries': _operation,
            'watch_coverage': _watch, 'observations': _retirement}
 
 
@@ -120,13 +157,15 @@ _DERIVE = {'recoveries': _recovery, 'quota_checks': _quota_episode, 'observer_re
 #   id=opc@agenda.derive,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The agenda's one rule: a journal row's body to its entries ({kind: due_at}, NULL for open but no clock pass's) for the six kinds (retirement: [ap:BQKQDF] 95); pure, and a body it cannot read owes nothing.,
+#   comment=The agenda's one rule: a journal row's body to its entries ({kind: due_at}, NULL for open but no clock pass's) for the seven kinds (retirement: [ap:BQKQDF] 95; transition: 128(2)); pure; a body it cannot read owes nothing, except a recovery (open) and an operation row (the start's admission reads it, as today).,
 # ]
 def derive(table, body):
     """``{kind: due_at}``: the entries one journal row owes (none: it owes the clock nothing). Pure. A recovery row that
-    cannot be read stays open (its session is walked at the next start, where reconstruction marks it)."""
+    cannot be read stays open (its session is walked at the next start, where reconstruction marks it); an operation
+    row that cannot be read is the start admission's to read (it fails on it, as it always has)."""
     if not isinstance(body, dict):
-        return {'recovery': None} if table == 'recoveries' else {}
+        return ({'recovery': None} if table == 'recoveries' else
+                {'transition': None} if table == 'observer_recoveries' else {})
     try:
         return _DERIVE[table](body)
     except Exception:
@@ -179,7 +218,8 @@ class Agenda:
         try:
             through = json.loads(row[0]) if row else None
             self.through = ({table: int(through[table]) for table in TABLES}
-                            if isinstance(through, dict) and set(TABLES) <= set(through) else None)
+                            if isinstance(through, dict) and set(TABLES) <= set(through)
+                            and through.get('kinds') == list(KINDS) else None)  # other kinds: rebuilt once
         except (TypeError, ValueError):
             self.through = None
         return not exists
@@ -189,8 +229,9 @@ class Agenda:
                 for table in TABLES}
 
     def remember(self, heads):
-        """Inside the open transaction: the rowids derived through, persisted with the entries derived."""
-        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (THROUGH, json.dumps(heads, sort_keys=True)))
+        """Inside the open transaction: the rowids derived through, and the kinds derived, persisted with the entries."""
+        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                        (THROUGH, json.dumps({**heads, 'kinds': list(KINDS)}, sort_keys=True)))
         self.through = dict(heads)
         for table, seen in self.own.items():
             seen.difference_update([rowid for rowid in seen if rowid <= heads[table]])
@@ -278,15 +319,31 @@ class Agenda:
         def key(path, fn='json_extract'):
             return f"CASE WHEN json_valid(body) THEN {fn}(body, '{path}') END"
         if table == 'observer_recoveries':
-            for rowid, sid, rid, valid, enabled_type, enabled, status, last, notices in self.db.execute(
+            for (rowid, sid, rid, valid, enabled_type, enabled, status, last, notices, kind, members, service_kind,
+                 state, stop, requested) in self.db.execute(
                     f"SELECT rowid, sid, rid, json_valid(body), {key('$.publication_enabled', 'json_type')}, "
                     f"{key('$.publication_enabled')}, {key('$.publication.status')}, "
-                    f"{key('$.publication.last_attempt_at')}, {key('$.conductor_notices')} "
+                    f"{key('$.publication.last_attempt_at')}, {key('$.conductor_notices')}, "
+                    f"{key('$.transition', 'json_type')}, "
+                    "CASE WHEN json_valid(body) AND json_type(body, '$.transition') = 'object' "
+                    "THEN (SELECT count(*) FROM json_each(body, '$.transition')) END, "
+                    f"{key('$.transition.service', 'json_type')}, "
+                    f"{key('$.transition.service.state')}, {key('$.transition.host_stop_intended')}, "
+                    f"{key('$.transition.requested_transition')} "
                     'FROM observer_recoveries WHERE rowid > ? AND rowid <= ? ORDER BY rowid', (after, through)).fetchall():
+                if kind in (None, 'null', 'false') or (kind == 'object' and not members):
+                    transition = None
+                elif kind != 'object':
+                    transition = True  # a shape physical_pending cannot read: the start reads the row (128(2))
+                else:
+                    transition = {'host_stop_intended': stop, 'requested_transition': requested}
+                    if service_kind is not None:
+                        transition['service'] = {'state': state} if service_kind == 'object' else None
                 body = {'publication_enabled': (False if enabled_type == 'false' else True if enabled_type == 'true'
                                                 else enabled),
                         'publication': {'status': status, 'last_attempt_at': last},
-                        'conductor_notices': json.loads(notices) if isinstance(notices, str) else None}
+                        'conductor_notices': json.loads(notices) if isinstance(notices, str) else None,
+                        'transition': transition}
                 yield rowid, sid, rid, body if valid else None
             return
         if table == 'observations':

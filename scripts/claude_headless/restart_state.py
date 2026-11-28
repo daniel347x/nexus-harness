@@ -57,6 +57,42 @@ def read_operations(root, operation_id=None):
         return [json.loads(row[0]) for row in db.execute('SELECT body FROM observer_recoveries WHERE sid=?', ('',))]
 
 
+def read_operations_owed(root):
+    """The operation rows a start's admission must judge (``host_start.start_admission``; [ap:BQKQDF] 128(2)),
+    read-only even when the host is absent: when the agenda's position (``meta.agenda_through``) was written with its
+    ``transition`` kind, each row an agenda ``transition`` entry names (every row ``physical_pending`` could answer True
+    for, or could not read) and every row past that position (what was written since the agenda last derived, another
+    writer's included), each read by its key; otherwise (yesterday's store, no agenda yet, an agenda from before the
+    kind) every row, as :func:`read_operations`. A row ``physical_pending`` releases at once is never decoded."""
+    from contextlib import closing
+    from .agenda import THROUGH
+    path = Path(root) / 'host.sqlite3'
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'observer_recoveries' not in tables:
+            return []
+        position = None
+        if {'agenda', 'meta'} <= tables:
+            row = db.execute('SELECT value FROM meta WHERE key=?', (THROUGH,)).fetchone()
+            try:
+                through = json.loads(row[0]) if row else None
+                if isinstance(through, dict) and 'transition' in (through.get('kinds') or ()):
+                    position = int(through['observer_recoveries'])
+            except (TypeError, ValueError, KeyError):
+                position = None
+        if position is None:
+            return [json.loads(body) for (body,) in db.execute('SELECT body FROM observer_recoveries WHERE sid=?',
+                                                               ('',))]
+        owed = dict(db.execute("SELECT rowid, body FROM observer_recoveries WHERE sid='' AND rowid > ?", (position,)))
+        for (rid,) in db.execute("SELECT rid FROM agenda WHERE kind='transition' AND sid=''").fetchall():
+            found = db.execute("SELECT rowid, body FROM observer_recoveries WHERE sid='' AND rid=?", (rid,)).fetchone()
+            if found is not None:
+                owed[found[0]] = found[1]
+        return [json.loads(body) for _, body in sorted(owed.items())]
+
+
 def read_receipt(root, operation_id, *, public=False):
     """Canonical row + independent delivery episode, read-only for pane/status consumers."""
     record = read_operations(root, operation_id)

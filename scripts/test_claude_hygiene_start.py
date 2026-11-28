@@ -4,8 +4,8 @@ On line F's fixture stores (``test_claude_cost_passes.build``: N finished record
 proportion) with ``observations`` grown too (11,421 rows per 5,480 records, the live store's census of 2026-11-28),
 after one start has built every card: a second start walks by index and reads no record, and its walk, the start's
 facts and the in-flight retirements ([ap:BQKQDF] 95) cost the same steps and events at both sizes. The whole
-``Host(...)`` start still grows until the store slices (the record cache's fill, the store open's scans): line F's
-``test_start_costs_the_same_whatever_is_kept`` keeps its ``known=`` for that. Also measured: the one UPDATE a record
+``Host(...)`` start is flat too since its admission reads operation rows by key (128(2)): line F's
+``test_start_costs_the_same_whatever_is_kept`` no longer carries a known failure. Also measured: the one UPDATE a record
 write whose card does not change now makes (95 (ii)), beside a whole record write, for R2.13's F.
 """
 import asyncio

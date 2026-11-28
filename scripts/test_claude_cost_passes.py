@@ -216,9 +216,8 @@ def test_a_clock_pass_costs_the_same_whatever_is_kept(item, hosts, record_proper
 
 # Line E leg 3: no record is held at open, the walk goes by index and reads each record by its key, and the store's open
 # reads no history (no requeue, no result-copy scan, no stream-end count): 233 events at 1,000 against 3,443 at 100,000,
-# where the cache made 1.7 million. What still grows is the start admission's read of every operation row.
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="host_start.start_admission decodes every observer_recoveries row (restart_state.read_operations)")
+# where the cache made 1.7 million. Line E leg 5 ([ap:BQKQDF] 128(2)): the start admission reads the operation rows the
+# agenda's transition kind names and those past its position, each by key, never every operation row.
 def test_start_costs_the_same_whatever_is_kept(stores, tmp_path, record_property):
     measured = {}
     for n, root in stores.items():

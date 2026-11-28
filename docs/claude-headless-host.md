@@ -1596,10 +1596,13 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 The core's own work grows with what is live, not with what it keeps. **The agenda** (`agenda.py`, table `agenda`,
 contract §9) holds one entry per journal row that still owes the clock or a start something: `recovery` (open
 recoveries), `quota_episode`, `notice` (Conductor notices due), `observer_publish` (reports to publish), `watch`
-(armed registrations) and `retirement` (an observer owner's retirement in flight, owed to the start). Each entry is
-derived from its row by one rule (`agenda.derive`) and written where the row is written, in the row's own
-transaction; rows another process or an older host wrote are found by rowid (`meta.agenda_through`) at the next
-`due`, and a new or dropped table is rebuilt at start. `health` announces `agenda: 1`. **The clock passes**
+(armed registrations), `retirement` (an observer owner's retirement in flight, owed to the start) and `transition`
+(an operation row whose restart or switch may still be physically pending: the start's admission,
+`host_start.start_admission`, reads those rows and the ones written past the agenda's position, each by key, never
+every operation row; with no such position it reads them all, as before). Each entry is derived from its row by one
+rule (`agenda.derive`) and written where the row is written, in the row's own transaction; rows another process or an
+older host wrote are found by rowid (`meta.agenda_through`, which names the kinds it was derived with) at the next
+`due`, and a new or dropped table, or one derived with other kinds, is rebuilt at start. `health` announces `agenda: 1`. **The clock passes**
 (`Supervisor.tick`'s recoveries, `QuotaWake.tick`, `ConductorNotices.tick`, `publish_observer_reports`, the watch
 coordination's registrations) read `agenda.due(now)` and live sessions only; the orphan recheck and `resume_forgets`
 read the cards' `ownership_unknown` and `forget_pending` indexes while the Catalog serves, and the watch directory, the

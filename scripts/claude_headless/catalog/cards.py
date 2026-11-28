@@ -18,8 +18,9 @@ pending touches in one small commit, unless a record write covered the session f
 catalog_meta lists the cards carrying one (``LIVELY``, kept in each card write's transaction), and the next core's
 attach clears exactly those before it adopts anything, so a restarted host never answers its predecessor's fields.
 
-A store's first build, a repair after an older writer, and a rules-version restage run in background steps of about
-20 ms (B6), never on the start-up path; until every record has its card the host does not announce ``catalog`` or
+A store's first build, a repair after an older writer, and a rules-version restage run in background steps (B6: 12 ms of
+work and its commit's sync inline, about 28 ms; 6 ms and the log write under group sync, about 10 ms), never on the
+start-up path; until every record has its card the host does not announce ``catalog`` or
 ``questions`` and v1 answers from the old path ([ap:BQKQDF] items 6, 24).
 """
 import asyncio
@@ -38,7 +39,8 @@ LIVELY = 'lively'
 """catalog_meta's key for the sids whose card carries a live field: one core's memory, cleared when the next attaches."""
 DERIVATION = f'{rules.RULES_VERSION}.{CARD_FORMAT}'
 COALESCE_SECONDS = 1.0
-STEP_SECONDS = 0.012      # one background step's work budget (its commit adds a sync); B6 allows 50 ms
+STEP_SECONDS = 0.012      # one background step's work budget inline (its commit adds a sync); B6 allows 50 ms
+STEP_SECONDS_GROUP = 0.006  # under group sync (its commit writes the log only, and a smaller one stalls less; 128(1))
 STEP_ROWS = 64            # session rows read per fetch inside a step
 INLINE_CHECK = 2000       # at attach, rows written since the last pass are checked inline up to this many
 MEMORY = 1024             # last-written card signatures kept; a miss reads the card row back
@@ -497,10 +499,19 @@ class Cards:
     def has_work(self):
         return bool(self.work or self.stale or self.pending)
 
-    def step(self, budget=STEP_SECONDS):
-        """One bounded slice of owed work on the core's thread; never while the store's transaction is open."""
+    def step_budget(self):
+        """This step's work budget, by the host's sync mode now ([ap:BQKQDF] 128(1)): ``STEP_SECONDS_GROUP`` while
+        line R2's group sync runs (the commit writes the log only), else ``STEP_SECONDS`` (inline, or after a fall
+        back: each commit is a sync, so fewer, larger steps)."""
+        syncer = getattr(self.host, 'syncer', None)
+        return STEP_SECONDS_GROUP if syncer is not None and syncer.state != 'fallen_back' else STEP_SECONDS
+
+    def step(self, budget=None):
+        """One bounded slice of owed work on the core's thread (``budget`` seconds of work, else
+        :meth:`step_budget`'s); never while the store's transaction is open."""
         if self.store.depth or self.db.in_transaction:
             return False
+        budget = self.step_budget() if budget is None else budget
         started = time.monotonic()
         self.flush()
         try:
@@ -577,7 +588,7 @@ class Cards:
 
     def run_pending(self, budget=None):
         """Every owed step now (tests and tools; the host runs them in the background)."""
-        while self.has_work() and self.step(STEP_SECONDS if budget is None else budget):
+        while self.has_work() and self.step(budget):
             pass
         return self.ready
 
