@@ -428,6 +428,30 @@ from .catalog.rules import start_settled  # noqa: E402  (line E: the card's sett
 START_BY_INDEX = True
 """Line E's start by index (``Host.walk_at_start``): a start reads the unsettled cards, what the agenda names and what
 another writer touched, never every record; False restores the whole walk (a test's comparison)."""
+CATALOG_WAIT_SECONDS = 0.02
+"""How often a v1 ``list`` or ``program_activity`` waiting for the Catalog's build looks again (``Host.catalog_built``)."""
+
+
+def malloc_trim():
+    """Hand the heap pages freed when the start's window closes back to the system (glibc); nothing elsewhere."""
+    try:
+        import ctypes
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+class StartHeapFrozen:
+    """The serve part that freezes the start's retained heap ([ap:BQKQDF] 115), in both rows modes: started once the
+    start is done (Host.__init__ appends it last, so it starts before the socket binds), it moves every object the start
+    kept into GC's permanent generation, so a full collection never walks it; refcounts still free what is replaced.
+    It unfreezes at stop, so a host that never serves (a test's) freezes nothing and none outlives its host."""
+
+    async def start(self):
+        gc.freeze()
+
+    async def stop(self):
+        gc.unfreeze()
 
 
 # Observer publication is background bookkeeping: one pass every OBSERVER_PUBLISH_CADENCE seconds (its own outage retry
@@ -2262,7 +2286,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. No record is held at open: the walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched), else, during a first build or a restage or after an older writer, every record, each read by its key and kept nowhere; tombstones and finished records (finished_at_start) are skipped and counted in startup, undecodable ones named. Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. No record is held at open: the walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched), else, during a first build or a restage or after an older writer, every record, each read by its key and kept nowhere (that whole walk notes the sids each card selection picks, cards_where's answer while no card does); tombstones and finished records (finished_at_start) are skipped and counted in startup, undecodable ones named; the start's retained heap is frozen once the start is done, in both rows modes (StartHeapFrozen, a serve part). Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2377,7 +2401,15 @@ class Host:
         wanted = self.walk_at_start(unsettled)  # by index: the sids the start owes (line E); None: every record
         self.startup['walk'] = 'whole' if wanted is None else 'index'
         self.store.unreadable_sessions = {}
-        for _, record, _ in self.store.records_by_key(wanted):
+        # A whole walk (a first build, a restage, an older writer) notes which records each card selection picks, so
+        # that while no card answers for them cards_where reads these notes, never the whole store ([ap:BQKQDF] 116).
+        self.start_noted = ({condition: set() for condition in self.CARD_SELECTIONS}
+                            if wanted is None and getattr(self, 'catalog', None) is not None else None)
+        for sid, record, _ in self.store.records_by_key(wanted):
+            if self.start_noted is not None:
+                for condition, rule in self.CARD_SELECTIONS.items():
+                    if rule(record):
+                        self.start_noted[condition].add(sid)
             if record.get('archived'):
                 continue
             try:
@@ -2401,6 +2433,7 @@ class Host:
         self.startup['stream_ends_seeded'] = self.store.db.execute(
             'SELECT COALESCE(MAX(rowid), 0) FROM stream_ends').fetchone()[0] - stream_ends_before
         self.observations.recover_frozen_retirements()
+        self.serve_parts.append(StartHeapFrozen())  # last: frozen once the start is done, in both rows modes (115)
 
     # @beacon[
     #   id=opc@Host.publish_start_receipt,
@@ -2723,19 +2756,15 @@ class Host:
     #   id=opc@Host.backfill_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Inline mode's long-lived wake-driven round-robin catch-up, live first (file mode starts no such task: the Projector's pass continues queued sets with the same backfill_rows_page): one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; freeze the retained startup heap against GC history walks until shutdown, refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets.,
+    #   comment=Inline mode's long-lived wake-driven round-robin catch-up, live first (file mode starts no such task: the Projector's pass continues queued sets with the same backfill_rows_page): one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets. The start's heap is frozen by StartHeapFrozen in both rows modes, not here.,
     # ]
     async def backfill_rows(self):
         """Share elapsed-work slices fairly for the process's life; never hold a batch across a yield."""
-        # This task starts after bind. The retained record cache is a large, long-lived graph: repeatedly
-        # walking it in a full cyclic-GC pass made even tiny projected frames take 20-28 ms on the real copy.
-        # freeze() moves the existing heap to GC's permanent generation without a heap walk. Refcounts still
-        # free replaced acyclic records, and new allocations/cycles keep ordinary GC. One Host owns this
-        # process; unfreeze on task exit so fixture/embedded lifetimes do not retain that graph afterwards.
+        # This task starts after bind. The start's retained heap is already frozen against full-collection walks, in
+        # both rows modes, by the StartHeapFrozen serve part ([ap:BQKQDF] 115): this task no longer freezes it.
         try:
             self.rows_backfill_status = 'running'
             self.rows_backfill_error = None
-            gc.freeze()
             self.rows_backfill_wake.set()
             pending = {}
             while True:
@@ -2766,8 +2795,6 @@ class Host:
         except Exception as error:
             self.rows_backfill_status = 'failed'
             self.rows_backfill_error = f'{type(error).__name__}: {str(error)[:200]}'
-        finally:
-            gc.unfreeze()
 
     # @beacon[
     #   id=opc@Host.rows_health,
@@ -2946,28 +2973,79 @@ class Host:
                                                                            and not start_settled(record))}
     """The cards' indexes line E reads (contract rev 1 §2, §10), each with the record rule it indexes."""
 
-    def card_sids(self, condition):
+    def card_sids(self, condition, current=False):
         """The sids one of the cards' indexes (CARD_SELECTIONS) selects, read from the cards: the one place line E's
-        code reads the cards table."""
+        code reads the cards table. ``current``: only cards that follow their record's present row."""
         if condition not in self.CARD_SELECTIONS:
             raise ValueError('not a cards selection line E reads: ' + str(condition))
+        if current:
+            return [sid for (sid,) in self.store.db.execute(
+                f'SELECT c.sid FROM cards c JOIN sessions s ON s.sid = c.sid WHERE {condition} '
+                'AND c.record_rowid = s.rowid')]
         return [sid for (sid,) in self.store.db.execute(f'SELECT sid FROM cards WHERE {condition}')]
+
+    def cards_behind(self, sids):
+        """Of these sids, the records whose card is missing or behind their present row (read by key, 500 a query)."""
+        wanted, behind = sorted(sids), set()
+        for start in range(0, len(wanted), 500):
+            part = wanted[start:start + 500]
+            behind.update(sid for (sid,) in self.store.db.execute(
+                f"SELECT s.sid FROM sessions s LEFT JOIN cards c ON c.sid = s.sid WHERE s.sid IN "
+                f"({','.join('?' * len(part))}) AND (c.sid IS NULL OR c.record_rowid != s.rowid)", part))
+        return behind
 
     def cards_where(self, condition):
         """The sids one of the cards' indexes selects (CARD_SELECTIONS), from the cards whenever they can answer: while
         the Catalog serves, its index alone; while it repairs (another writer's records, a failed card), its index for
         every card it vouches for and the rule over each record it cannot (``Cards.unverified``, each read by its key);
-        the open batch's records always by the rule. Only during a first build (no card answers yet: item 89's
-        window, [ap:BQKQDF] 95) the rule over the old path's inventory, which lives only that long."""
+        the open batch's records always by the rule. During a first build or a restage (item 89's window, [ap:BQKQDF]
+        95, 116) the cards that follow their record's present row, plus what the start's whole walk noted for the rest
+        (a record without a present card was not written since that walk, so the walk's reading of it stands): never
+        the whole store. A stand-in host with no Catalog reads the old path's inventory."""
         catalog_ = getattr(self, 'catalog', None)
         rule = self.CARD_SELECTIONS[condition]
-        doubt = () if catalog_ is None or catalog_.ready else catalog_.unverified()
-        if catalog_ is None or doubt is None:
+        if catalog_ is None:
             return [sid for sid, record, _ in self.store.cached_sessions() if rule(record)]
+        doubt = () if catalog_.ready else catalog_.unverified()
+        if doubt is None:
+            chosen = set(self.card_sids(condition, current=True))
+            noted = (getattr(self, 'start_noted', None) or {}).get(condition)
+            if noted:
+                chosen |= self.cards_behind(noted)
+            doubt = set(catalog_.stale)
+        else:
+            chosen = set(self.card_sids(condition))
         doubt = set(doubt) | set(self.store.dirty)
-        chosen = set(self.card_sids(condition)) - doubt
+        chosen -= doubt
         chosen.update(sid for sid, record, _ in self.store.records_by_key(doubt) if rule(record))
         return sorted(chosen)
+
+    # @beacon[
+    #   id=opc@Host.catalog_built,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Item 89's window, option (iii): a v1 list or program_activity asked while the Catalog builds or repairs its cards waits for it (health, state and sends answer meanwhile), then answers from the cards: no whole-store inventory, no long step, flat memory. A host with no runner (one that does not serve) drives the owed steps itself; a stand-in host or a batch open on the core gets None (the old path, the mid-batch oracle); a host stopping mid-wait refuses.,
+    # ]
+    async def catalog_built(self):
+        """The Catalog once it serves, for a v1 ``list`` or ``program_activity`` asked during its build ([ap:BQKQDF]
+        114(2), 116: "answered when the build completes"): no old-path inventory is filled, no long step runs and memory
+        stays flat, while ``health``, ``state`` and every send answer. The Catalog's runner advances the build; a host
+        that does not serve (a test's) has none, and this wait then runs one bounded step a loop turn itself. None for
+        a stand-in host (no Catalog), a batch open on this core (a test awaits inside one: the old path is the
+        mid-batch oracle) or a Catalog held not ready with nothing owed (line A's oracle comparison). A host that
+        starts stopping mid-wait refuses rather than read the whole store."""
+        attached = getattr(self, 'catalog', None)
+        if attached is None or self.store.depth:
+            return None
+
+        def owed():  # what keeps the Catalog not ready (Cards.step's own rule): a build, a repair or a stale card
+            return bool(attached.stale) or any(work['kind'] in ('build', 'repair') for work in attached.work)
+        while not attached.ready and owed():  # a Catalog held not ready with nothing owed: the oracle's old path
+            if self.stopping:
+                raise RuntimeError('host stopping while the Catalog builds its cards: not answered from the old path')
+            stepped = attached.wake is None and attached.step()
+            await asyncio.sleep(0 if stepped else CATALOG_WAIT_SECONDS)
+        return attached if attached.serving() else None
 
     def records_where(self, condition):
         """``{sid: its stored record}`` (fresh objects, in table order) for one cards selection (:meth:`cards_where`):
@@ -4002,15 +4080,19 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the old path's record inventory is let go once the Catalog serves and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
+    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the start's selection notes (and any old-path inventory) are let go, with one malloc_trim, once the Catalog serves with no build or restage owed, and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
             return
-        # Line E (slice 6, [ap:BQKQDF] 89 and 95): the old path's inventory lives only while the Catalog is not serving;
-        # the store keeps the last writes of the sessions this core holds and no others.
-        if self.store.inventory is not None and self.catalog is not None and self.catalog.serving():
+        # Line E (slice 6, [ap:BQKQDF] 89, 95 and 116): the start's notes (and an old-path inventory a test or stand-in
+        # filled) live only while the Catalog cannot answer; once it serves with no build or restage owed they go, and
+        # the heap pages they freed go back to the system once. The store keeps the live sessions' last writes only.
+        if ((self.store.inventory is not None or getattr(self, 'start_noted', None) is not None)
+                and self.catalog is not None and self.catalog.serving() and self.catalog.unverified() is not None):
             self.store.drop_inventory()
+            self.start_noted = None
+            malloc_trim()
         self.store.keep_live()
         self.channel_storage_tick()
         now = self.monotonic()
@@ -4670,6 +4752,8 @@ class Host:
             record['last_synthetic_result'] = self.store.last_background_result(record['native_uuid'])
             return record
         if method == 'list':
+            if (built := await self.catalog_built()) is not None:  # line E, [ap:BQKQDF] 116: answered when built
+                return built.answer(method, params)
             # Chosen on the cached records (a live session on its state, as before); only the rows answered are copied
             # and completed, so a narrow answer costs what it returns, not the whole store.
             stored = {record.get('native_uuid'): (record, text) for _, record, text in self.store.cached_sessions()}
@@ -4685,6 +4769,8 @@ class Host:
             return list_view(list(chosen.values()), params, now=self.supervisor.clock(), answer=answer,
                              cursor_scope=self.list_cursor_scope)
         if method == 'program_activity':
+            if (built := await self.catalog_built()) is not None:  # line E, [ap:BQKQDF] 116: answered when built
+                return built.answer(method, params)
             # Wave-1 ruling R5, its own branch beside `list`'s: one pass over the records the host already holds
             # (`Store.cached_sessions`: no SQL, no decode, no copy). Nothing is capped, expired or refused.
             return program_activity(self.store.cached_sessions(), params, now=self.supervisor.clock())
