@@ -190,7 +190,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@deliverDictated,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One 🎙 chunk into its draft (dictation.js calls it strictly in recorded order, one at a time): at the very end of the draft the recording began on as it stands now (typed or Wispr text anywhere in it simply stays where it is), after a blank line (none in an empty draft); the box's draft, with a status line saying so, if that one is gone. Then straight on to the ordinary phoneRefine as a highlighted passage (the chunk selected, everything above it going as its draft-before context, so its headings continue theirs); resolves with Refine's outcome only once it is through, so the next chunk waits. With the keyboard up (⌨, Wispr) the chunk is selected only while phoneRefine reads its passage: then Dan's own caret comes back (one at the old end moves past the chunk), so a key or Wispr's words never replace the chunk; an edit during its Refine parks the result, the chunk's words staying in the box. A Refine of Dan's own already running on that draft is waited out first, so its result can still apply. Since Leg 18 a draft not shown in the box (＋ opened the next turn's pill while this one finishes) takes its chunk through the SAME Refine by id (phoneRefine's forDraft: the passage the appended words, the context the text above), so a detached turn's last chunk lands refined too. doubted (the words ElevenLabs doubted in this chunk, dictation.py doubted_spans) rides along to that Refine, which tells the model they are likely mis-transcriptions (phoneRefine, doubtedWords); the chunk's words land in the box exactly as they came, never marked.,
+  //   comment=One 🎙 chunk into its draft, strictly in recorded order: append to that draft's current end after a blank line, or to the box's draft with a notice if its original draft is gone. The ordinary phoneRefine refines only that chunk with the earlier draft as context, by forDraft when off screen, and the next chunk waits for its outcome. The keyboard-up caret returns immediately after passage capture so typing or Wispr never replaces the selected chunk. Later edits elsewhere can coexist with the refined chunk under phoneRefine's exact-once, long-enough match; an altered, repeated or short chunk still parks. An existing Refine on that draft is waited out first. ElevenLabs doubted_spans travels as doubtedWords to Refine; raw chunk words are never marked in the box. Chunk ordering, detached-turn routing and structure-pass scheduling stay unchanged.,
   // ]
   async function deliverDictated(text, id, doubted=null) {
     const words=String(text || '').trim(); if (!words) return 'empty';
@@ -292,6 +292,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!drafts) return rev === state.draftRevision && $('draft').value === text;
     const d=drafts.get(id);
     return !!d && d.rev === rev && d.text === text && (id !== drafts.activeId() || $('draft').value === text);
+  }
+  // Wait only for the keyboard's composition to commit (or this Refine's Cancel), never on a timer.
+  function waitForDraftComposition(box, signal) {
+    return new Promise(resolve => {
+      const done=()=>{ box.removeEventListener('compositionend',done); signal.removeEventListener('abort',done); resolve(); };
+      box.addEventListener('compositionend',done,{once:true});
+      signal.addEventListener('abort',done,{once:true});
+      if (signal.aborted) done();
+    });
   }
   // A note about a draft the box no longer shows names it by its colour.
   function draftWho(id) {
@@ -3568,12 +3577,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Settings are one activation snapshot taken before the first await (model, thinking, output cap, budget and parts); a later edit in this origin does not change this job. Genuine whole/budgeted Manager prose, or explicit no-context without target validation. With drafts it is bound to the Manager selected at its start (originHolds): selecting another Manager meanwhile neither discards nor retargets it, and RA&S sends to that Manager (chain.origin); its own conversation, still selected, must still be that generation. A host Claude target re-checks the server frozen pin (GET /api/claude/events with that read's targetRef, leafRef and fileEpoch (contextIdentity is compared from the reply, never sent; never leafUuid)) after the context read and again before apply: a replaced generation or targetRef (bindManager, even with no selection bump), a rewritten prefix, or a pin read that cannot finish never applies, while append-only growth and a streaming leaf taking its record UUID still do. At the second check the desktop's order holds: an edited draft (drafts present and its text changed) whose pin read fails for a non-stale reason parks the finished result (Use Refine result, outcome discarded) instead of failing; an unedited draft's outage still fails, parks nothing and applies nothing. The context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session. doubted (deliverDictated: the words ElevenLabs doubted in the chunk that is the passage) goes to Refine as its DOUBTED WORDS block (doubtedWords; nothing when they do not match the passage), and any ⟦ ⟧ mark the model echoes is taken out of the result (unmarkDoubted).,
+  //   comment=Phone Refine, one per draft, bound to its starting Manager and activation-time settings. Complete plain output also lands after edits elsewhere when its exact submitted passage (at least 80 characters and 12 words) occurs once in that draft's current text, in the box or stored off screen. The replacement and verified current/original tuple are synchronous after the Manager and Claude frozen-pin checks; IME composition finishes first. Focus, mapped caret/selection and scroll stay where Dan put them, and Undo Refine includes his later edits. An altered, repeated or short passage or invalid pin/target still parks as Use Refine result; an edited draft's pin outage also parks, while an unchanged draft's outage fails as before. RA&S still requires an unchanged draft and sends nothing after an edit. Unedited apply keeps today's end caret/scroll or middle-selection cue; After --- uses breakPassage. Genuine whole/budgeted context or explicit no-context and the context View use the same request; no provider deadline is added. Resolves applied, cancelled, failed, discarded or refused. deliverDictated's chunk and forDraft use the same exact-span rule without changing chunk ordering, routing, doubtedWords or unmarkDoubted. Routine progress and success are quiet Status messages.,
   // ]
   async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null, doubted=null) {
     // forDraft (Leg 18): a Refine of a draft the box does not show — a detached turn's chunk (deliverDictated). Its id,
     // its whole text and the passage's span come in already; every read, guard and apply below is by that id, and the
-    // box is touched only if it happens to show that draft again unchanged when the result lands.
+    // box is touched only if it happens to show that draft again when the result lands.
     // doubted: a 🎙 chunk's words ElevenLabs doubted, offsets into that chunk (the passage); see doubtedWords.
     if (!forDraft) $('draft').classList.remove('m-refined');
     // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
@@ -3618,7 +3627,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           throw e;
         }
       }
-      if (!holds() || !draftSame(id,rev,original))
+      if (!holds() || (chained && !draftSame(id,rev,original)))
         throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
       const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved),doubt);
       say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context')+'…'+(backupNote ? ' '+backupNote : ''),false,!backupNote);
@@ -3626,20 +3635,34 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,routerCache:true,
         cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      const cleaned=unmarkDoubted(result.text.replace(/\s+$/,''),doubt,transcription), next=original.slice(0,start)+cleaned+original.slice(end);
+      const cleaned=unmarkDoubted(result.text.replace(/\s+$/,''),doubt,transcription), orig=original.slice(start,end);
+      let next=original.slice(0,start)+cleaned+original.slice(end);
+      const here=()=>!drafts || id === drafts.activeId();
+      const matchIn=text=>{
+        if (chained || typeof text !== 'string' || orig.trim().length < 80 || (orig.match(/\S+/g) || []).length < 12) return -1;
+        const at=text.indexOf(orig);
+        return at < 0 || text.indexOf(orig,at+1) !== -1 ? -1 : at;
+      };
       // Checkpoint 2: the same pin, after inference and before apply. A known-stale result follows the
       // existing park (never presented as current). An outage fails with the words left as they are,
       // except an edited draft, which takes that same edit park (the desktop's order: edited first).
-      let stalePin=false;
-      if (!omit && backendOf(t) === 'claude') {
-        try { await revalidatePhonePin(t,pin,controller.signal); }
-        catch (e) {
-          if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-          if (e?.stale) stalePin=true;
-          else if (!(drafts && !draftSame(id,rev,original))) throw e;
+      let stalePin=false, pinValid=true;
+      do {
+        while (!chained && here() && state.draftComposing && !controller.signal.aborted) await waitForDraftComposition(box,controller.signal);
+        if (!omit && backendOf(t) === 'claude') {
+          try { await revalidatePhonePin(t,pin,controller.signal); }
+          catch (e) {
+            if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
+            if (e?.stale) stalePin=true;
+            else if (!(drafts && !draftSame(id,rev,original))) throw e;
+            pinValid=false;  // an edited draft's outage still parks; it cannot take the new apply path
+          }
         }
-      }
-      if (stalePin || !holds() || !draftSame(id,rev,original)) {
+      } while (pinValid && !chained && here() && state.draftComposing && !controller.signal.aborted);
+      if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
+      // One synchronous current-text read, exact match, replacement and store transition, wherever this draft is.
+      const before=draftText(id), changed=!draftSame(id,rev,original), at=changed && pinValid && holds() ? matchIn(before) : -1;
+      if (stalePin || !pinValid || !holds() || (changed && at < 0)) {
         // An edit keeps the edits and parks the finished result in that draft's menu. A known-stale pin
         // uses the same park and is never applied or sent; without drafts the box is simply left. The
         // stopped mark names what actually happened, so a stale pin never claims an edit that did not occur.
@@ -3651,20 +3674,29 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         stop(stated('Refine completed, but the Manager or text changed'+(stalePin ? ', or its frozen context' : '')+'; your text was kept.'+kept)); remindThinking(thinking); return 'discarded';
       }
       // Its own draft gets the result, wherever the box is: the box itself when it shows that draft.
-      if (!drafts || id === drafts.activeId()) {
-        box.value=next; state.draftRevision++;
+      if (changed) next=before.slice(0,at)+cleaned+before.slice(at+orig.length);
+      if (here()) {
+        const {selectionStart,selectionEnd,selectionDirection,scrollTop,scrollLeft}=box;
+        if (changed) {
+          const end=at+orig.length, map=pos=>pos <= at ? pos : pos >= end ? pos+cleaned.length-orig.length : at+cleaned.length;
+          box.setRangeText(cleaned,at,end,'preserve');
+          // Native 'preserve' alone can highlight the replacement when the caret was inside it.
+          box.setSelectionRange(map(selectionStart),map(selectionEnd),selectionDirection);
+        } else box.value=next;
+        state.draftRevision++;
         try { saveDraft(next); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
         fitDraft();
         // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
-        if (end === original.length || passage.sinceBreak) {
+        if (changed) { box.scrollTop=scrollTop; box.scrollLeft=scrollLeft; }
+        else if (end === original.length || passage.sinceBreak) {
           box.setSelectionRange(box.value.length,box.value.length);
           box.scrollTop=box.scrollHeight;  // no focus(): Refine must not open the keyboard just to show the end
         } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
       }
-      if (drafts) { drafts.transition(id,{text:next,alt:{text:original,kind:'original'}}); drafts.mark(id,chained ? null : 'refined'); }
+      if (drafts) { drafts.transition(id,{text:next,alt:{text:before,kind:'original'}}); drafts.mark(id,chained ? null : 'refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
-      say(stated((passage.sinceBreak ? 'Refined the part after the last break line (---, ... or …).' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
+      say(stated((passage.sinceBreak ? 'Refined the part after the last break line (---, ... or …).' : usingSelection ? 'Refined selection.' : 'Refined.')+(changed ? ' The result landed; your later edits were kept.' : '')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
       remindThinking(thinking);
       return 'applied';
     } catch (e) {
@@ -6260,9 +6292,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the one-line chat status disclosure, the composer, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, six-view navigation and keyboard. Browser visibility also pauses/resumes a mounted Running strip. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
+  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the one-line chat status disclosure, the composer and its composition state, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, six-view navigation and keyboard. Browser visibility also pauses/resumes a mounted Running strip. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
   // ]
   async function phoneStart() {
+    $('draft').addEventListener('compositionstart',()=>{ state.draftComposing=true; });
+    $('draft').addEventListener('compositionend',()=>{ state.draftComposing=false; });
     try {
       state.selected=read(KEYS.target);
       state.selectionEpoch=Math.max(0,parseInt(read(KEYS.selectionEpoch) || '0',10) || 0);

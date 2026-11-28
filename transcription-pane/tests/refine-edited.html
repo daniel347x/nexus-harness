@@ -1,0 +1,123 @@
+<!doctype html><meta charset="utf-8"><title>Refine beside later dictation — actual desktop and phone editors, inert IO</title>
+<style>body{margin:0;background:#111}iframe{display:inline-block;width:900px;height:850px;border:0;vertical-align:top}iframe.phone{width:390px}pre{white-space:pre-wrap;color:white}</style>
+<div id="editors"></div><pre id="results">running…</pre>
+<script>
+// Native textarea ranges, scroll and focus on the actual editor shells. Every Refine provider is held and inert;
+// no production pane, Manager, microphone, key or browser profile participates.
+(async()=>{
+  const checks=[],sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
+  const until=async(fn,what)=>{for(let n=0;n<200;n++){if(fn())return;await sleep(10);}throw Error(what+' did not settle');};
+  const RAW='This is the first long paragraph that Dan asked to refine while he keeps dictating the next section of his message.';
+  const CLEAN='The first paragraph, refined.';
+  const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+  const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+  window.refineEditedFixture={};
+  try {
+    for(const kind of ['desktop','phone']){
+      const mobile=kind==='phone',fx=refineEditedFixture[kind]={errors:[],calls:[],requests:[]};
+      const names=['refine-defaults.js','refine-core.js','refine-settings.js','edit-records.js','drafts.js','conversation-reader.js'];
+      const [html,css,...scripts]=await Promise.all([mobile?'m.html':'index.html',mobile?'m.css':'style.css',...names,mobile?'m.js':'app.js'].map(read));
+      const mock=`{
+        const fx=parent.refineEditedFixture[${JSON.stringify(kind)}],store=new Map([
+          ['refine_anthropic_api_key','offline-not-a-key'],['pane_m_v1:no_context','true']]);
+        fx.storage=store;
+        addEventListener('error',event=>fx.errors.push(event.message));
+        addEventListener('unhandledrejection',event=>fx.errors.push(String(event.reason?.message||event.reason)));
+        Object.defineProperty(window,'localStorage',{configurable:true,value:{
+          get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+          setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+        Object.defineProperty(navigator,'sendBeacon',{configurable:true,value:()=>true});
+        window.fetch=async url=>{
+          url=String(url);fx.requests.push(url);
+          const backend=url.startsWith('/api/opencode/')?'opencode':'claude';
+          if(url.startsWith('/api/claude/sessions')||url.startsWith('/api/opencode/programs'))
+            return new Response(JSON.stringify({schemaVersion:1,backend,sessions:[],hasMore:false,status:'complete'}));
+          if(url==='/api/usage') return new Response(JSON.stringify({error:'Fixture has no account usage.'}),{status:403});
+          throw Error('No real transport permitted: '+url);
+        };
+      }`;
+      const stub=`{
+        const fx=parent.refineEditedFixture[${JSON.stringify(kind)}],core=opcRefineCore;
+        window.opcRefineCore={...core,callWithRetry:options=>new Promise((resolve,reject)=>{
+          fx.calls.push({options,resolve,reject});
+          options.signal?.addEventListener('abort',()=>reject(Object.assign(Error('Refine canceled.'),{userCanceled:true})),{once:true});
+        })};
+      }`;
+      let app=scripts.at(-1),tail;
+      if(mobile) tail=app+'\nparent.refineEditedFixture.phone.api=phoneManager;';
+      else tail=app.replace(/main\(\);\s*$/,'')+`
+        wire(); state.backend='claude'; localStorage.setItem(K.nativeNoContext,'true');
+        parent.refineEditedFixture.desktop.api={state,refine,drafts:()=>drafts,switchDraft};
+      `;
+      const frame=document.createElement('iframe');frame.className=kind;frame.title=kind+' editor';document.getElementById('editors').append(frame);
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+css+'\ntextarea{overflow-anchor:none!important}</style></head>')
+        .replace('</body>',()=>[mock,...scripts.slice(0,2),stub,...scripts.slice(2,-1),tail].map(text=>'<script>'+safe(text)+'<\/script>').join('')+'</body>');
+      await new Promise(resolve=>frame.onload=resolve);
+      await until(()=>fx.api?.drafts()?.active(),'the '+kind+' draft store');
+      const w=frame.contentWindow,d=w.document,box=d.getElementById(mobile?'m-draft':'transcript'),store=fx.api.drafts();
+      const edit=text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));};
+      const start=()=>{const n=fx.calls.length,pending=fx.api.refine();return {pending,n};};
+      const answer=async run=>{await until(()=>fx.calls.length>run.n,'provider');fx.calls[run.n].resolve({text:CLEAN,cost:0.001,estimated:true,cache:{read:0,write:0}});return run.pending;};
+      const status=()=>d.getElementById(mobile?'m-status':'status').textContent;
+      const tag=name=>kind+' · '+name;
+      check(tag('actual shell started with the real draft store and composition listeners'),!!box&&fx.errors.length===0);
+
+      for(const position of ['before','after','inside','selection']){
+        const prefix=Array.from({length:40},(_,n)=>'Earlier paragraph '+n+'.').join('\n')+'\n\n';
+        const suffix='\n\n'+Array.from({length:60},(_,n)=>'Later paragraph '+n+'.').join('\n');
+        edit(prefix+RAW+suffix);box.setSelectionRange(prefix.length,prefix.length+RAW.length);
+        const id=store.activeId(),run=start();await until(()=>fx.calls.length>run.n,'provider');
+        const before='New heading.\n'+prefix+RAW+suffix+'\nNew dictation.';
+        edit(before);box.focus();
+        const at=before.indexOf(RAW),end=at+RAW.length;
+        const [a,b]=position==='before'?[3,3]:position==='after'?[end+10,end+10]:position==='inside'?[at+20,at+20]:[end+3,end+20];
+        box.setSelectionRange(a,b,'backward');box.scrollTop=123;box.scrollLeft=0;
+        const top=box.scrollTop,left=box.scrollLeft,map=p=>p<=at?p:p>=end?p+CLEAN.length-RAW.length:at+CLEAN.length;
+        const focus=d.activeElement;
+        await answer(run);
+        const next=before.slice(0,at)+CLEAN+before.slice(end);
+        check(tag(position+': only the original passage was replaced, with later words intact'),box.value===next&&store.get(id).text===next);
+        check(tag(position+': native caret or selection mapped without selecting the new passage'),box.selectionStart===map(a)&&box.selectionEnd===map(b));
+        check(tag(position+': focus and both scroll axes stayed put'),d.activeElement===focus&&box.scrollTop===top&&box.scrollLeft===left);
+        check(tag(position+': Undo keeps the entire pre-apply draft, saved with the refined mark'),store.get(id).alt?.text===before&&store.get(id).alt.kind==='original'&&store.get(id).mark==='refined'&&/later edits were kept/.test(status()));
+        check(tag(position+': one durable version contains both current and Undo words'),[...fx.storage.values()].some(raw=>{try{const r=JSON.parse(raw);return r.text===next&&r.original===before;}catch{return false;}}));
+        if(position==='inside'){
+          d.execCommand('insertText',false,' NEXT WISPR WORDS ');
+          check(tag('the next native paste inserts at the collapsed caret, never over the refined passage'),box.value===next.slice(0,at+CLEAN.length)+' NEXT WISPR WORDS '+next.slice(at+CLEAN.length));
+        }
+      }
+
+      for(const problem of ['short','repeated','altered']){
+        const orig=problem==='short'?'E':RAW;
+        edit(orig);box.setSelectionRange(0,0);const id=store.activeId(),run=start();await until(()=>fx.calls.length>run.n,'provider');
+        const before=problem==='repeated'?orig+'\n\n'+orig:problem==='altered'?orig.replace('first','changed')+'\nNew words.':orig+'\nNew words.';
+        edit(before);box.setSelectionRange(before.length,before.length);await answer(run);
+        check(tag(problem+': current words stay and the complete result is parked'),box.value===before&&store.get(id).alt?.kind==='refined'&&store.get(id).alt.text===CLEAN);
+      }
+
+      edit(RAW);box.setSelectionRange(0,0);
+      const compId=store.activeId(),composing=start();await until(()=>fx.calls.length>composing.n,'provider');
+      box.dispatchEvent(new w.CompositionEvent('compositionstart',{bubbles:true}));edit(RAW+'\n\nStill composing.');
+      fx.calls[composing.n].resolve({text:CLEAN,cost:0,estimated:false});await sleep(50);
+      check(tag('an active IME composition is not interrupted by the finished Refine'),box.value===RAW+'\n\nStill composing.'&&store.get(compId).mark==='refining');
+      const committed=RAW+'\n\nCommitted words.';edit(committed);box.setSelectionRange(committed.length,committed.length);
+      box.dispatchEvent(new w.CompositionEvent('compositionend',{bubbles:true,data:'Committed words.'}));
+      await composing.pending;
+      check(tag('compositionend lands beside the committed words with an unselected caret'),box.value===CLEAN+committed.slice(RAW.length)&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length);
+
+      edit(RAW);box.setSelectionRange(0,0);
+      const old=store.activeId(),background=start();await until(()=>fx.calls.length>background.n,'provider');
+      const before=RAW+'\n\nMore words on the first draft.';edit(before);fx.api.switchDraft(null);edit('An unrelated active draft.');
+      const active=store.activeId(),focus=d.activeElement;await answer(background);
+      check(tag('an edited background draft lands in its own store, leaving the box and focus alone'),store.get(old).text===CLEAN+before.slice(RAW.length)&&store.get(old).alt.text===before&&store.activeId()===active&&box.value==='An unrelated active draft.'&&d.activeElement===focus);
+      check(tag('all transports were inert and the real scripts raised no errors: '+JSON.stringify({errors:fx.errors,requests:fx.requests})),fx.errors.length===0&&fx.requests.every(url=>url.startsWith('/api/claude/sessions')||url.startsWith('/api/opencode/programs')||url==='/api/usage'));
+    }
+  } catch(error) { checks.push({name:error.stack||error.message,passed:false}); }
+  window.testResults={passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,checks};
+  document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  document.body.dataset.testPassed=String(testResults.failed===0);
+})();
+</script>

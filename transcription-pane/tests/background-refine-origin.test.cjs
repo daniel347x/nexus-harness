@@ -313,3 +313,242 @@ test('phone · two Managers refine at once, the second finishes first; each RA&S
   await chainOne;
   assert.deepEqual(f.posts.map(p => [p.to, p.submitted]), [['Manager-Session-305-a', 'Two, clean.'], ['Manager-Session-305', 'One, clean.']]);
 });
+
+// Same-draft editing while Refine runs (Manager-Session-335). The browser fixture checks native textarea behavior;
+// this VM matrix schedules the provider, context reads, storage and both adapters independently.
+const RAW = 'This is the first long paragraph that Dan asked to refine while he keeps dictating the next section of his message.';
+const CLEAN = 'The first paragraph, refined.';
+function editedFixture(kind) {
+  const f = kind === 'desktop' ? desktop() : phone(), listeners = new Map();
+  f.store = kind === 'desktop' ? f.run('drafts') : f.drafts;
+  f.state = kind === 'desktop' ? f.api.state : f.p.state;
+  f.start = () => kind === 'desktop' ? f.api.refine() : f.p.refine();
+  f.chain = () => kind === 'desktop' ? f.run("refineAndSend('refine')") : f.p.refineSend('refine');
+  f.switch = id => kind === 'desktop' ? f.run(`switchDraft(${id === null ? 'null' : JSON.stringify(id)})`) : f.p.switchDraft(id);
+  f.box.selectionDirection = 'none'; f.box.scrollTop = 0; f.box.scrollLeft = 0; f.rangeWrites = 0; f.focuses = 0;
+  f.box.addEventListener = (name, fn) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(fn); };
+  f.box.removeEventListener = (name, fn) => listeners.get(name)?.delete(fn);
+  f.fire = name => { for (const fn of [...(listeners.get(name) || [])]) fn(); };
+  f.box.addEventListener('compositionstart', () => { f.state.draftComposing = true; });
+  f.box.addEventListener('compositionend', () => { f.state.draftComposing = false; });
+  f.box.setSelectionRange = function (a, b, direction = 'none') { this.selectionStart = a; this.selectionEnd = b; this.selectionDirection = direction; };
+  f.box.focus = () => { f.focuses++; f.ctx.document.activeElement = f.box; };
+  f.box.setRangeText = function (text, start, end, mode) {
+    assert.equal(mode, 'preserve');
+    const a = this.selectionStart, b = this.selectionEnd, delta = text.length - (end - start);
+    this.value = this.value.slice(0, start) + text + this.value.slice(end);
+    // The HTML native preserve rule: an inside selection start goes to start, its end to the replacement end.
+    this.setSelectionRange(a > end ? a + delta : a > start ? start : a, b > end ? b + delta : b > start ? start + text.length : b);
+    this.scrollTop = 0; this.scrollLeft = 0; f.rangeWrites++;
+  };
+  f.pinMode = 'match';
+  const fetch = f.ctx.fetch;
+  f.ctx.fetch = async (url, options) => {
+    if (String(url).startsWith('/api/claude/events?')) {
+      if (f.holdPin) await f.holdPin();
+      if (f.pinMode === 'outage') return {ok:false, status:502, text:async () => '{"error":"offline pin outage"}', json:async () => ({error:'offline pin outage'})};
+      if (f.pinMode === 'changed') {
+        const info = {...f.A, contextIdentity:ref('D')}, data = {...info, status:'complete', targetInfo:info};
+        return {ok:true, status:200, text:async () => JSON.stringify(data), json:async () => data};
+      }
+    }
+    return fetch(url, options);
+  };
+  return f;
+}
+
+for (const kind of ['desktop', 'phone']) {
+  test(kind + ' · plain whole-draft Refine lands beside later dictation, saves the exact pre-apply text for Undo and sends nothing', async () => {
+    const f = editedFixture(kind);
+    f.type(RAW); const id = f.id(), pending = f.start();
+    await f.provider(1);
+    const before = RAW + '\n\n---\n\nWords dictated while the first paragraph was being refined.';
+    f.type(before); f.box.focus(); f.box.setSelectionRange(before.length, before.length);
+    f.box.scrollTop = 137; f.box.scrollLeft = 9; f.focuses = 0;
+    f.gates[0].release(CLEAN);
+    assert.equal(await pending, 'applied');
+    const next = CLEAN + before.slice(RAW.length), d = f.store.get(id);
+    assert.equal(f.box.value, next); assert.equal(d.text, next); assert.equal(d.mark, 'refined');
+    assert.equal(d.alt.kind, 'original'); assert.equal(d.alt.text, before);
+    assert.equal(f.box.selectionStart, next.length); assert.equal(f.box.selectionEnd, next.length);
+    assert.equal(f.box.scrollTop, 137); assert.equal(f.box.scrollLeft, 9); assert.equal(f.focuses, 0);
+    assert.equal(f.rangeWrites, 1); assert.equal(f.posts.length, 0);
+    assert.match(f.el(kind === 'desktop' ? 'status' : 'm-status').textContent, /later edits were kept/);
+    assert.equal(f.store.swapAlt(id).text, before, 'Undo includes every later word, not just the submitted snapshot');
+  });
+
+  for (const where of ['before', 'after', 'inside', 'selection after', 'selection crossing', 'selection inside']) {
+    test(kind + ' · edited selection maps the current ' + where + ' caret or selection and keeps a newer focus', async () => {
+      const f = editedFixture(kind), prefix = 'Earlier draft.\n\n', tail = '\n\nLater draft.';
+      f.type(prefix + RAW + tail); f.box.setSelectionRange(prefix.length, prefix.length + RAW.length);
+      const id = f.id(), landed = [];
+      if (kind === 'desktop') { f.ctx.landed = landed; f.run('structure = {landed: id => landed.push(id)}'); }
+      const pending = f.start(); await f.provider(1);
+      const before = 'Edited ' + prefix + RAW + tail + ' More dictation.', at = before.indexOf(RAW), end = at + RAW.length;
+      f.type(before);
+      const positions = {before:[2,2], after:[end+3,end+3], inside:[at+20,at+20],
+        'selection after':[end+1,before.length], 'selection crossing':[2,end+4], 'selection inside':[at+3,at+30]};
+      const [a,b] = positions[where], map = p => p <= at ? p : p >= end ? p + CLEAN.length - RAW.length : at + CLEAN.length;
+      f.box.setSelectionRange(a,b,'backward'); f.box.scrollTop = 91; f.box.scrollLeft = 5;
+      const newer = {}; f.ctx.document.activeElement = newer; f.focuses = 0;
+      f.gates[0].release(CLEAN);
+      assert.equal(await pending, 'applied');
+      assert.equal(f.box.value, before.slice(0,at) + CLEAN + before.slice(end));
+      assert.deepEqual([f.box.selectionStart,f.box.selectionEnd,f.box.selectionDirection], [map(a),map(b),'backward']);
+      assert.equal(f.box.scrollTop, 91); assert.equal(f.box.scrollLeft, 5);
+      assert.equal(f.ctx.document.activeElement, newer); assert.equal(f.focuses, 0);
+      assert.equal(f.store.get(id).alt.text, before);
+      if (kind === 'desktop') assert.deepEqual(landed, [id], 'an applied region still schedules its structure pass');
+    });
+  }
+
+  for (const reason of ['missing', 'repeated', 'short characters', 'short words', 'overlapping']) {
+    test(kind + ' · ' + reason + ' passage keeps today’s parked result and all current words', async () => {
+      const f = editedFixture(kind);
+      const orig = reason === 'short characters' ? 'one two three four five six seven eight nine ten eleven twelve' :
+        reason === 'short words' ? 'extraordinarily '.repeat(7) :
+        reason === 'overlapping' ? 'the ordinary passage '.repeat(12) : RAW;
+      f.type(orig); const id = f.id(), pending = f.start(); await f.provider(1);
+      const before = reason === 'missing' ? orig.replace('first','altered') + ' Added.' :
+        reason === 'repeated' ? orig + '\n\n' + orig :
+        reason === 'overlapping' ? orig + 'the ordinary passage ' : orig + '\n\nMore.';
+      f.type(before); f.box.setSelectionRange(before.length,before.length);
+      f.gates[0].release(CLEAN);
+      assert.equal(await pending, 'discarded');
+      assert.equal(f.box.value, before); assert.equal(f.store.get(id).text, before);
+      assert.equal(f.store.get(id).alt.kind, 'refined'); assert.equal(f.store.get(id).alt.text, CLEAN);
+      assert.equal(f.rangeWrites, 0); assert.equal(f.posts.length, 0);
+    });
+  }
+
+  test(kind + ' · an edited RA&S still parks a unique long passage and sends nothing', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.chain();
+    await f.provider(1); const before = RAW + '\n\nNew words.'; f.type(before);
+    f.gates[0].release(CLEAN); await pending;
+    assert.equal(f.box.value, before); assert.equal(f.store.get(id).alt.kind, 'refined');
+    assert.equal(f.store.get(id).alt.text, CLEAN); assert.equal(f.posts.length, 0); assert.equal(f.rangeWrites, 0);
+  });
+
+  for (const pinMode of ['changed', 'outage']) {
+    test(kind + ' · a unique long match with a ' + pinMode + ' final pin check still parks', async () => {
+      const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+      const before = RAW + '\n\nNew words.'; f.type(before); f.pinMode = pinMode;
+      f.gates[0].release(CLEAN);
+      assert.equal(await pending, 'discarded');
+      assert.equal(f.store.get(id).text, before); assert.equal(f.box.value, before);
+      assert.equal(f.store.get(id).alt.kind, 'refined'); assert.equal(f.rangeWrites, 0);
+    });
+  }
+
+  test(kind + ' · a changed Manager generation still parks an edited result', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+    const before = RAW + '\n\nNew words.'; f.type(before); f.A.generation++;
+    f.gates[0].release(CLEAN);
+    assert.equal(await pending, 'discarded'); assert.equal(f.store.get(id).text, before);
+    assert.equal(f.store.get(id).alt.kind, 'refined'); assert.equal(f.posts.length, 0);
+  });
+
+  test(kind + ' · an edited draft off screen receives the same exact-span replacement and Undo tuple', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+    const before = RAW + '\n\nLater words on the first draft.'; f.type(before);
+    f.switch(null); f.type('Unrelated draft on screen.'); const active = f.id();
+    f.gates[0].release(CLEAN);
+    assert.equal(await pending, 'applied');
+    assert.equal(f.store.get(id).text, CLEAN + before.slice(RAW.length));
+    assert.equal(f.store.get(id).alt.text, before); assert.equal(f.store.get(id).mark, 'refined');
+    assert.equal(f.box.value, 'Unrelated draft on screen.'); assert.equal(f.id(), active); assert.equal(f.rangeWrites, 0);
+  });
+
+  test(kind + ' · words pasted while the final pin read is in flight are included in the synchronous apply and Undo', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+    let release; f.holdPin = () => new Promise(resolve => { release = resolve; });
+    f.gates[0].release(CLEAN); await until(() => release, 'held final pin read');
+    const before = RAW + '\n\nWispr pasted these words during revalidation.'; f.type(before); f.box.setSelectionRange(before.length,before.length);
+    release(); f.holdPin = null;
+    assert.equal(await pending, 'applied'); assert.equal(f.box.value, CLEAN + before.slice(RAW.length));
+    assert.equal(f.store.get(id).alt.text, before); assert.equal(f.box.selectionStart, f.box.value.length);
+  });
+
+  test(kind + ' · dictation during the initial context read does not stop a plain Refine of the frozen passage', async () => {
+    const f = editedFixture(kind), fetch = f.ctx.fetch;
+    let release;
+    f.ctx.fetch = async (url,options) => {
+      if (String(url).startsWith('/api/claude/context?')) await new Promise(resolve => { release = resolve; });
+      return fetch(url,options);
+    };
+    f.type(RAW); const id = f.id(), pending = f.start();
+    await until(() => release, 'initial context read');
+    const before = RAW + '\n\nWords added while reading context.'; f.type(before); release();
+    await f.provider(1); assert.ok(f.gates[0].user.includes(RAW), 'the submitted passage did not change');
+    f.gates[0].release(CLEAN);
+    assert.equal(await pending, 'applied'); assert.equal(f.store.get(id).text, CLEAN + before.slice(RAW.length));
+    assert.equal(f.store.get(id).alt.text, before);
+  });
+
+  test(kind + ' · a match added again during the final pin read is checked anew and parks', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+    f.type(RAW + '\n\nNew words.');
+    let release; f.holdPin = () => new Promise(resolve => { release = resolve; });
+    f.gates[0].release(CLEAN); await until(() => release, 'held final pin read');
+    const before = RAW + '\n\nNew words.\n\n' + RAW; f.type(before);
+    release(); f.holdPin = null;
+    assert.equal(await pending, 'discarded'); assert.equal(f.box.value, before);
+    assert.equal(f.store.get(id).alt.kind, 'refined'); assert.equal(f.rangeWrites, 0);
+  });
+
+  test(kind + ' · composition beginning during revalidation waits too, and a stale pin after its end still parks', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+    f.type(RAW + '\n\nNew words.');
+    let release; f.holdPin = () => new Promise(resolve => { release = resolve; });
+    f.gates[0].release(CLEAN); await until(() => release, 'held final pin read');
+    f.fire('compositionstart'); release(); f.holdPin = null;
+    for (let i = 0; i < 8; i++) await turn();
+    assert.equal(f.rangeWrites, 0); assert.equal(f.store.get(id).mark, 'refining');
+    const before = RAW + '\n\nNew words, committed.'; f.type(before); f.pinMode = 'changed'; f.fire('compositionend');
+    assert.equal(await pending, 'discarded'); assert.equal(f.box.value, before);
+    assert.equal(f.store.get(id).alt.kind, 'refined'); assert.equal(f.rangeWrites, 0);
+  });
+
+  for (const length of [79,80]) test(kind + ' · the 12-word match threshold is inclusive at 80 characters, not 79', async () => {
+    const f = editedFixture(kind), words = Array(12).fill('word').join(' '), orig = words + 'x'.repeat(length-words.length);
+    assert.equal(orig.length,length); assert.equal(orig.split(/\s+/).length,12);
+    f.type(orig); const id = f.id(), pending = f.start(); await f.provider(1);
+    const before = orig + '\n\nAdded words.'; f.type(before); f.gates[0].release(CLEAN);
+    assert.equal(await pending, length === 80 ? 'applied' : 'discarded');
+    assert.equal(f.store.get(id).text, length === 80 ? CLEAN + before.slice(orig.length) : before);
+    assert.equal(f.store.get(id).alt.kind, length === 80 ? 'original' : 'refined');
+  });
+
+  test(kind + ' · active composition defers apply until its end, then includes the committed words', async () => {
+    const f = editedFixture(kind); f.type(RAW); const id = f.id(), pending = f.start(); await f.provider(1);
+    f.fire('compositionstart'); f.type(RAW + '\n\nComposing');
+    f.gates[0].release(CLEAN); for (let i = 0; i < 8; i++) await turn();
+    assert.equal(f.rangeWrites, 0); assert.equal(f.store.get(id).mark, 'refining');
+    const before = RAW + '\n\nComposing words committed.'; f.type(before); f.box.setSelectionRange(before.length,before.length);
+    f.fire('compositionend');
+    assert.equal(await pending, 'applied'); assert.equal(f.box.value, CLEAN + before.slice(RAW.length));
+    assert.equal(f.store.get(id).alt.text, before); assert.equal(f.box.selectionStart, f.box.value.length);
+  });
+
+  test(kind + ' · Cancel during composition wait finishes without touching the composing words', async () => {
+    const f = editedFixture(kind); f.type(RAW); const pending = f.start(); await f.provider(1);
+    const before = RAW + '\n\nUncommitted words.'; f.fire('compositionstart'); f.type(before);
+    f.gates[0].release(CLEAN); for (let i = 0; i < 8; i++) await turn();
+    f.state.refineAbort.abort();
+    assert.equal(await pending, 'cancelled'); assert.equal(f.box.value, before); assert.equal(f.rangeWrites, 0);
+    f.fire('compositionend'); await turn(); assert.equal(f.box.value, before);
+  });
+}
+
+for (const detached of [false, true]) test('phone · a long ElevenLabs chunk ' + (detached ? 'off screen' : 'in the box') + ' uses the same exact-span rule beside later typing', async () => {
+  const f = editedFixture('phone'); f.type('Earlier draft.'); const id = f.id();
+  if (detached) { f.switch(null); f.type('Next draft.'); }
+  const pending = f.p.deliverDictated(RAW, id);
+  await f.provider(1);
+  const before = f.store.get(id).text + '\n\nTyped during the chunk Refine.';
+  if (detached) f.store.setText(id,before); else { f.type(before); f.box.setSelectionRange(before.length,before.length); }
+  f.gates[0].release(CLEAN);
+  assert.equal(await pending, 'applied'); assert.equal(f.store.get(id).text, before.replace(RAW,CLEAN));
+  assert.equal(f.store.get(id).alt.text, before);
+  if (detached) assert.equal(f.box.value, 'Next draft.'); else assert.equal(f.box.selectionStart, f.box.value.length);
+});

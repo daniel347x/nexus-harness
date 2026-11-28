@@ -2204,9 +2204,13 @@ and ＋'s tooltip says the same.
 
 Each draft refines on its own (`jobs` in both pages): switch drafts while one refines and write, refine or send in
 another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with its own deadline) and holds Send. A
-Refine freezes its draft, passage and Manager and applies its complete result to **that draft** only if it is
-unchanged (its own text revision), in the box when shown, else in the stored draft (chip ✨). The box is never read-only
-during Refine; an edit meanwhile keeps the edit and parks the result as that draft's *Use Refine result*. RA&S sends
+Refine freezes its draft, passage and Manager and applies its complete result to **that draft**, in the box when shown,
+else in the stored draft (chip ✨). Keep dictating during a plain Refine: after edits elsewhere, its exact submitted
+passage is replaced if it has at least **80 characters and 12 words** and occurs **once** in the current draft.
+Later words, focus, caret/selection and scroll stay put; an active IME composition finishes first. **Undo Refine**
+restores the whole draft just before replacement, later edits included. A short, altered or repeated passage, or a
+failed Manager/frozen-context check, still parks as *Use Refine result*. The same rule covers a phone 🎙 chunk.
+The box is never read-only during Refine. **An edited RA&S still parks and sends nothing.** RA&S sends
 the draft it began on, by id, even from the background; its stops send nothing (as before). Chip marks: pulse = refining, ✨ = refined, not
 sent, → = sent, awaiting its receipt, ✓ = delivered (the chip then goes; the others close up and keep their colours),
 ! = stopped (a failed Refine, a stopped RA&S, a refused Send, or a Refine a reload cut off; text kept). The exact-receipt
@@ -5732,11 +5736,12 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   prompt-part overrides with the PC's placeholder fallback rule; there is no phone prompt editor.
   **Pasting automatically selects exactly the newly pasted text**, including multiline text or a
   replacement, so the next Refine acts only on it. The surrounding unsent draft is read-only
-  `<draft-before>` / `<draft-after>` context, and only the selection is replaced. If the replacement
+  `<draft-before>` / `<draft-after>` context, and only the selection is replaced. With no edits while Refine runs, if the replacement
   reaches the end (the whole box or a selected tail), the caret lands at the end and the box scrolls
   to its bottom, with no selection or green ring and without opening the keyboard. Only a selection
   in the middle stays selected and gets the green Refine ring; tapping Refine again or Send clears
-  that ring. The maximized phone box follows the same rule; desktop behavior is unchanged.
+  that ring. The maximized phone box follows the same rule. An edited plain Refine instead keeps the current caret and
+  scroll through the exact-span replacement described under *Several drafts*.
   **Last original** holds the full untrimmed original as read-only text for recovery; its **Copy** copies all of it.
   With drafts it is the draft in the box's own text before its last applied Refine (that draft's menu also offers
   Undo Refine); a Send no longer overwrites it.
@@ -5750,7 +5755,7 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   finished result; an unedited one does not.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
-  Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
+  Incomplete/failed/cancelled output does not replace text. An edited plain Refine uses the exact-span rule above.
 - **After ---** refines only the text after the last line that is just `---` or three dots (`...`,
   or `…` if your iPhone converts them). A break inside a code fence does not count. It sends
   everything above it as `<draft-before>` context exactly as a selection would; only that block is

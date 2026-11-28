@@ -221,7 +221,7 @@ test('actual button, restored button and Alt+R / Alt+Shift+R use the same select
   }
 });
 
-test('surroundings are frozen from the original draft; an edit outside the selection still blocks application', async () => {
+test('surroundings are frozen from the original draft; a short selection still parks after an edit elsewhere', async () => {
   const f = fixture(); select(f, 'Original prefix.', 'selected', 'Original suffix.');
   const original = f.box.value;
   const fetch = f.ctx.fetch;

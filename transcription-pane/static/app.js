@@ -262,6 +262,17 @@ function draftText(id) { return !drafts || id === drafts.activeId() ? $('transcr
 function draftUnchanged(frozen) {
   return drafts && frozen.draftId ? drafts.get(frozen.draftId)?.rev === frozen.draftRev : state.draftRevision === frozen.draftRevision;
 }
+// A finished plain Refine waits for the keyboard's composition to commit, or for its own Cancel.
+function waitForDraftComposition(box, signal) {
+  return new Promise(resolve => {
+    const done = () => {
+      box.removeEventListener('compositionend', done); signal.removeEventListener('abort', done); resolve();
+    };
+    box.addEventListener('compositionend', done, { once: true });
+    signal.addEventListener('abort', done, { once: true });
+    if (signal.aborted) done();
+  });
+}
 function draftWho(id) {
   if (!drafts || id === drafts.activeId() || drafts.list().length < 2) return '';
   const name = drafts.nameOf(id); return name[0].toUpperCase() + name.slice(1) + ' draft · ';
@@ -1518,7 +1529,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: bound to the Manager selected at its start, so selecting another Manager meanwhile neither stops nor retargets it and RA&S's Send goes there (chainFocus.origin); its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result, both in one verified write of the current text and its original or parked result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. An applied region Refine (a selection or After ---) schedules the 🧱 structure pass (desktopStructure). Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background, bound to its starting Manager. Complete plain Refine output also lands after edits elsewhere when its exact submitted passage (at least 80 characters and 12 words) occurs once in the current box or stored draft; target and frozen-context revalidation still precede that synchronous replacement. It waits out IME composition, keeps focus and maps the caret/selection and scroll without highlighting the result; Undo Refine keeps the entire text just before apply, including later edits. A missing, repeated or short passage, or an invalid target/pin, parks the result as Use Refine result. RA&S (mode 'send') still requires an unchanged draft and sends nothing after an edit. Requests use refineRequest and the shared provider core, Anthropic text-block caching, selection-side context bounds, original recovery and the existing Cancel/+30s deadline (2/4/6 min); costs and cache figures are provider-reported. An applied region Refine schedules desktopStructure. A chain's captured focus/origin stays on chainFocus so its Send never steals a newer editor. Resolves applied, cancelled, discarded or failed (undefined when refused before running); routine progress and clean success are quiet Status messages.,
 // ]
 async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1541,7 +1552,7 @@ async function refine(mode, passage, chainFocus) {
   // A draft's own clipboard copies and notes: none while the box shows another draft (Dan is working there).
   const here = () => !drafts || id === drafts.activeId(), who = () => draftWho(id);
   if (drafts) {
-    // In the background, per draft: the box stays editable (an edit only stops the result applying), and only the
+    // In the background, per draft: the box stays editable, and only the
     // draft on screen shows its Cancel / +30s and holds Send (syncRefine makes it state.refineAbort).
     ctrl.end = Date.now() + refineDeadlineMs();
     jobs.set(id, ctrl); drafts.mark(id, 'refining'); syncRefine();
@@ -1558,12 +1569,12 @@ async function refine(mode, passage, chainFocus) {
   try {
     if (here()) await copyText(target);
     if (here()) status('reading context…', 'info', null, true);
-    if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
+    if (!sameRefineTarget(frozen, chained)) throw new Error('Refine target/draft changed; original retained');
     // The legacy session's context: its own read once it is no longer the one on screen (refreshContext reads the current one).
     const ctx = frozen.backend === 'claude' ? (frozen.noContext ? null : await buildContext(frozen, ctrl.signal)) :
       !frozen.target ? null : !frozen.origin || state.target?.id === frozen.target.id ? await refreshContext(false) :
       await buildContext(frozen.target.id).catch(() => null);
-    await revalidateRefineTarget(frozen, ctrl.signal, ctx);
+    await revalidateRefineTarget(frozen, ctrl.signal, ctx, chained);
     if (frozen.backend === 'claude' && ctx && selectedNow(frozen)) {
       state.ctx = ctx;
       $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · ' + (usingSel ? 'conversation context read' : 'submitted context') + replayExclusions(ctx);
@@ -1581,20 +1592,39 @@ async function refine(mode, passage, chainFocus) {
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context'))
       + (substitutions ? ' · ' + substitutions : ''), 'info', null, true);
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
-    // With drafts, an edit to this draft while it ran (the target unchanged) is no failure: the edits stay and the
-    // finished result is parked below; a changed target, page or backend still fails the revalidation.
-    const edited = () => !!drafts && sameRefineTarget(frozen) && (!draftUnchanged(frozen) || draftText(id) !== full);
-    if (!edited()) await revalidateRefineTarget(frozen, ctrl.signal, ctx);
+    const edited = () => !draftUnchanged(frozen) || draftText(id) !== full;
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const copied = here() ? await copyText(cleaned) : false;
-    if (!edited()) await revalidateRefineTarget(frozen, ctrl.signal, ctx);
+    const orig = full.substring(a, b);
+    // Match verbatim, including whitespace, and count overlapping occurrences too. Short snippets still park.
+    const matchIn = text => {
+      if (chained || typeof text !== 'string' || orig.trim().length < 80 || (orig.match(/\S+/g) || []).length < 12) return -1;
+      const at = text.indexOf(orig);
+      return at < 0 || text.indexOf(orig, at + 1) !== -1 ? -1 : at;
+    };
+    let targetValid = false;
+    do {
+      while (!chained && here() && state.draftComposing && !ctrl.signal.aborted) await waitForDraftComposition(box, ctrl.signal);
+      if (edited() && matchIn(draftText(id)) < 0) break;  // today's park, including every edited RA&S
+      try {
+        // The target/pin must still hold, but the draft may change during this read. Re-read it only after all awaits.
+        await revalidateRefineTarget(frozen, ctrl.signal, ctx, false);
+        targetValid = true;
+      } catch (err) {
+        if (!edited()) throw err;
+        targetValid = false;  // a stale target/pin or unavailable check never blesses an edited result
+      }
+    } while (targetValid && !chained && here() && state.draftComposing && !ctrl.signal.aborted);
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     showCost(res.cost, res.estimated, Date.now() - t0, res.cache);
-    const next = full.substring(0, a) + cleaned + full.substring(b);
-    if (edited() || draftText(id) !== full) {
-      // Edited while it ran: the edits stay; with drafts the finished result waits in that draft's menu (Use Refine result).
+    // No await from this current-text read through replacement and storage: a Wispr paste cannot slip between them.
+    const before = draftText(id), changed = edited();
+    const at = changed && targetValid && sameRefineTarget(frozen) ? matchIn(before) : -1;
+    let next = full.substring(0, a) + cleaned + full.substring(b);
+    if (changed && at < 0) {
+      // The passage cannot be applied: keep the edits and today's complete parked result.
       let parked = false;
       if (drafts?.get(id)) try { drafts.transition(id, { alt: { text: next, kind: 'refined' } }); drafts.mark(id, 'failed', 'Refine finished after an edit: its result is in the menu'); parked = true; } catch (_) {}
       status(who() + 'input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : here() ? '; clipboard unavailable' : '')
@@ -1603,14 +1633,25 @@ async function refine(mode, passage, chainFocus) {
       doneLabel = '⚠ Selection changed'; outcome = 'discarded';
     } else {
       let draftSaved = true;
+      if (changed) next = before.substring(0, at) + cleaned + before.substring(at + orig.length);
       if (here()) {
-        box.value = next; state.draftRevision++;
-        if (!windowOverBox() && document.activeElement === focused) box.focus({ preventScroll: true });
-        box.setSelectionRange(a, a + cleaned.length);
+        if (changed) {
+          const { selectionStart, selectionEnd, selectionDirection, scrollTop, scrollLeft } = box, end = at + orig.length;
+          const map = pos => pos <= at ? pos : pos >= end ? pos + cleaned.length - orig.length : at + cleaned.length;
+          box.setRangeText(cleaned, at, end, 'preserve');
+          // Native 'preserve' may select the replacement for a caret inside it. Both inside endpoints go to its end.
+          box.setSelectionRange(map(selectionStart), map(selectionEnd), selectionDirection);
+          box.scrollTop = scrollTop; box.scrollLeft = scrollLeft;
+        } else {
+          box.value = next;
+          if (!windowOverBox() && document.activeElement === focused) box.focus({ preventScroll: true });
+          box.setSelectionRange(a, a + cleaned.length);
+        }
+        state.draftRevision++;
         draftSaved = saveDraft();
       }
-      if (drafts) try { drafts.transition(id, { text: next, alt: { text: full, kind: 'original' } }); drafts.mark(id, chained ? null : 'refined'); } catch (_) { draftSaved = false; }
-      status(who() + '✨ refined ✓ · original ' + (drafts ? 'kept with the draft (hold its chip: Undo Refine)' : 'in recovery') + (copied || !here() ? '' : ' · clipboard unavailable')
+      if (drafts) try { drafts.transition(id, { text: next, alt: { text: before, kind: 'original' } }); drafts.mark(id, chained ? null : 'refined'); } catch (_) { draftSaved = false; }
+      status(who() + '✨ refined ✓' + (changed ? ' · result landed; your later edits were kept' : '') + ' · original ' + (drafts ? 'kept with the draft (hold its chip: Undo Refine)' : 'in recovery') + (copied || !here() ? '' : ' · clipboard unavailable')
         + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err', null, draftSaved && (copied || !here()));
       remindThinking(think);
       doneLabel = sinceBreak ? '✓ Refined after ---' : usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
@@ -3787,7 +3828,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The editor's dictation and drafts, Reply's read-only Programs lookup and staged ordinary Send with per-attempt outcome, backend-qualified controls and recovery, and global shortcuts. Reply owns its shortcuts while open. RA&S, held Send controls and the dictation menu keep their existing actions and close rules.,
+//   comment=The editor's dictation, composition state and drafts, Reply's read-only Programs lookup and staged ordinary Send with per-attempt outcome, backend-qualified controls and recovery, and global shortcuts. Reply owns its shortcuts while open. RA&S, held Send controls and the dictation menu keep their existing actions and close rules.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3831,6 +3872,8 @@ function wire() {
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
+  box.addEventListener('compositionstart', () => { state.draftComposing = true; });
+  box.addEventListener('compositionend', () => { state.draftComposing = false; });
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); renderOlderManager(); });
   $('refine-btn').onclick = refine;
   // 🧱 The structure pass (desktopStructure): Send waits for a pass running on its draft; #structure's ↶ and ✕ Cancel send.
