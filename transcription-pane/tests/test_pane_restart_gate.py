@@ -462,6 +462,72 @@ class PaneQuietToolTests(unittest.TestCase):
         self.assertEqual(seen, [('list', {'live': True, 'role': 'Manager', 'summary': True, 'paged': True,
                                           'cursor': None})])
 
+    def test_a_slow_manager_list_on_a_host_that_answers_cannot_say_and_the_gate_waits(self):
+        """[ap:BQKQDF] 116(b): a host that answers (its health does) but whose live Manager list ran past its deadline
+        or met ReaderUnavailable is a busy reason ("cannot say"), never "no live Manager reply to wait for"; the gate
+        waits and asks again within --max and says why. No host keeps today's note; a healthy host today's answer."""
+        from claude_headless.client import HostNotSent
+        deadline = TimeoutError('host reader deadline')
+        gap = claude_live.HostGap(502, 'read-failure', 'host unavailable; retained history is independent')
+        gone = HostNotSent(FileNotFoundError(2, 'No such file or directory'))
+
+        def host(lists, health=None):
+            seen = []
+
+            def call(self, method, **params):
+                seen.append(method)
+                if method == 'health':
+                    if health is not None:
+                        raise health
+                    return {'protocol_version': 1}
+                answer = lists.pop(0) if len(lists) > 1 else lists[0]
+                if isinstance(answer, BaseException):
+                    raise answer
+                return copy.deepcopy(answer)
+            return call, seen
+        cannot = ("the Claude host answers, but its live Manager list did not answer in time (the list may still be "
+                  "building, or the host is slow; {}): cannot say whether a Manager's reply is running")
+        running = 'Manager Manager-Session-7: its reply is still running'
+        cases = {  # name: (list answer, health error, reasons, note, the host's calls)
+            'the list past its deadline': (deadline, None, [cannot.format('TimeoutError')], None, ['list', 'health']),
+            'the Reader refuses the list': (gap, None, [cannot.format('HostGap')], None, ['list', 'health']),
+            'no host': (gone, gone, [], 'not answering (HostNotSent): no live Manager reply to wait for', ['list']),
+            'a frozen host: its health silent too': (deadline, deadline, [],
+                                                     'not answering (TimeoutError): no live Manager reply', ['list', 'health']),
+            'healthy, a reply running': ([self.manager(primary_turn_open=True)], None, [running], None, ['list']),
+            'healthy, quiet': ([self.manager()], None, [], None, ['list']),
+        }
+        for name, (answer, health, reasons, note, calls) in cases.items():
+            with self.subTest(case=name):
+                call, seen = host([answer], health)
+                with patch.object(claude_live.PaneHostClient, 'call', call):
+                    got, said = pane_quiet.manager_busy()
+                self.assertEqual(got, reasons)
+                if note is None:
+                    self.assertIsNone(said)
+                else:
+                    self.assertIn(note, said)
+                self.assertEqual(seen, calls)
+        # The gate waits on it, says why, asks again and restarts once the list answers quiet ...
+        call, seen = host([deadline, [self.manager()]])
+        out = io.StringIO()
+        with patch.object(claude_live.PaneHostClient, 'call', call), \
+                patch.object(pane_quiet, 'pane_busy', return_value=([], None)), \
+                patch.object(pane_quiet.time, 'sleep', lambda seconds: None), contextlib.redirect_stdout(out):
+            self.assertEqual(pane_quiet.wait(None), 0)
+        self.assertIn('waiting for a quiet moment', out.getvalue())
+        self.assertIn(cannot.format('TimeoutError'), out.getvalue())
+        self.assertEqual(seen, ['list', 'health', 'list', 'list'])
+        # ... and within its --max it restarts nothing while the host cannot say.
+        call, seen = host([deadline])
+        out = io.StringIO()
+        with patch.object(claude_live.PaneHostClient, 'call', call), \
+                patch.object(pane_quiet, 'pane_busy', return_value=([], None)), \
+                patch.object(pane_quiet.time, 'sleep', lambda seconds: None), contextlib.redirect_stdout(out):
+            self.assertEqual(pane_quiet.wait(0), 3)
+        self.assertIn(cannot.format('TimeoutError'), out.getvalue())
+        self.assertIn('nothing was restarted', out.getvalue())
+
     def test_pane_busy_404_predates(self):
         error = urllib.error.HTTPError(pane_quiet.PANE + '/api/pane-quiet', 404, 'Not Found', {}, None)
         with patch.object(pane_quiet.urllib.request, 'urlopen', side_effect=error):

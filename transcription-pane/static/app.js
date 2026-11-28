@@ -488,7 +488,8 @@ function validatedClaudeTarget(data, ref) {
   }
   return {schemaVersion:1, backend:'claude', targetRef:ref, ...Object.fromEntries(refs.map(k => [k,t[k]])),
      uuid:t.uuid, leafUuid:t.leafUuid, scope:'main', title:t.title, source:t.source, bindingRef:null,
-        ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,cwd:t.cwd,lifecycle:t.lifecycle,successor:t.successor,contextIdentity:t.contextIdentity,capabilities:{...t.capabilities},
+        ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,cwd:t.cwd,lifecycle:t.lifecycle,successor:t.successor,
+          ...(t.successorUnknown === true ? {successorUnknown:true} : {}),contextIdentity:t.contextIdentity,capabilities:{...t.capabilities},
           reconnectBlocked:typeof t.reconnectBlocked === 'string' && t.reconnectBlocked ? t.reconnectBlocked.slice(0,800) : null} : {})};
 }
 // @beacon[
@@ -1846,16 +1847,20 @@ function reconnectableManager(t = state.claudeTarget) {
     Number.isSafeInteger(t.generation) && t.generation > 0 &&
     (t.lifecycle === 'sleeping' || t.lifecycle === 'ended') && t.capabilities?.reconnect === true;
 }
+// The host answered but its Manager list did not in time (targetInfo.successorUnknown, [ap:BQKQDF] 116(a)): said only
+// when no successor is named, and never as "no live Manager".
+const SUCCESSOR_UNKNOWN_TEXT = 'The Claude host did not answer its Manager list in time (the list may still be building, or the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.';
 function sleepingManagerText(t) {
   return 'This Manager is sleeping (reconnects on Send).' +
-    (t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
+    (t?.successor ? ' The live Manager is '+t.successor.title+'.' : t?.successorUnknown === true ? ' '+SUCCESSOR_UNKNOWN_TEXT : '');
 }
 function endedManagerText(t) {
   // The host's own reason, in plain words, when Send cannot reconnect this conversation.
   if (t?.capabilities?.reconnect !== true && typeof t?.reconnectBlocked === 'string' && t.reconnectBlocked)
     return 'This Manager has ended and Send cannot reconnect it: '+t.reconnectBlocked+(t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
   if (t?.lifecycle === 'sleeping') return sleepingManagerText(t);
-  return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
+  return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' :
+    t?.successorUnknown === true ? SUCCESSOR_UNKNOWN_TEXT : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
 // ---------------------------------------------------------------- OpenCode Manager device adapter (the same editor/viewer)
 let ocManagerJournal = null;

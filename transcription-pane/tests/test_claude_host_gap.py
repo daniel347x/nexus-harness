@@ -395,6 +395,73 @@ class ReaderUnavailableCases(GapCase):
         self.assertEqual((caught.exception.status, host.count('send')), ('refused', 0))
 
 
+OTHER = '33333333-3333-4333-8333-333333333333'
+ENDED = {'execution_id': EX, 'native_uuid': NATIVE, 'role': 'Manager', 'generation': 1, 'initialized': True,
+         'owner': 'gone', 'state': 'exited', 'cwd': '/fixture/work', 'summary': True}
+SUCCESSOR = {'execution_id': 'cc-' + OTHER, 'native_uuid': OTHER, 'role': 'Manager', 'generation': 1,
+             'initialized': True, 'owner': 'host', 'state': 'ready', 'cwd': '/fixture/work',
+             'label': 'Manager-Session-9', 'summary': True}
+
+
+class SuccessorCannotSay(GapCase):
+    """[ap:BQKQDF] 116(a): an ended Manager's successor from a host that answers (its health does) but whose Manager
+    list ran past its deadline or met ReaderUnavailable reads "cannot say", in the 409 exit text and as targetInfo's
+    successorUnknown, never "No live Manager"; no host and a list that answered keep today's words, key and calls."""
+
+    CANNOT = ('The Claude host did not answer its Manager list in time (the list may still be building, or the host '
+              'is slow), so the live Manager cannot be named yet; the list refreshes automatically.')
+    NONE = 'No live Manager in this workspace is ready yet; the list refreshes automatically.'
+
+    def test_a_slow_manager_list_reads_cannot_say_never_no_live_manager(self):
+        def page(*rows):
+            return lambda params: {'records': [dict(row) for row in rows], 'cursor': None, 'has_more': False}
+        real = live.PaneHostClient.call
+
+        def failing(list_error, health_error=None):  # what the transport raises, the host itself never asked
+            def call(client, method, **params):
+                if method == 'list':
+                    raise list_error
+                if method == 'health' and health_error is not None:
+                    raise health_error
+                return real(client, method, **params)
+            return call
+        deadline, gone = TimeoutError('host reader deadline'), HostNotSent(FileNotFoundError(2, 'No such file'))
+        named = 'The live Manager is Manager-Session-9.'
+        cases = {  # name: (scratch host fields, transport, words, successor named, host's (list, health) reads)
+            'the list past its deadline': ({}, failing(deadline), self.CANNOT, False, (0, 2)),
+            'the Reader refuses the list': ({'unavailable': ['list', 'list']}, real, self.CANNOT, False, (2, 2)),
+            'no host for the list': ({}, failing(gone, gone), self.NONE, False, (0, 0)),
+            'a frozen host: its health silent too': ({}, failing(deadline, deadline), self.NONE, False, (0, 0)),
+            'healthy, a live Manager': ({}, real, named, True, (2, 0)),
+            'healthy, none ready': ({'answers': {'list': page(ENDED)}}, real, self.NONE, False, (2, 0)),
+        }
+        for name, (fields, transport, words, has_successor, reads) in cases.items():
+            with self.subTest(case=name):
+                host = self.host(record=dict(ENDED), **{'answers': {'list': page(ENDED, SUCCESSOR)}, **fields})
+                archive = self.reader._ref('archive', (EX, 1))
+                try:
+                    with patch.object(live.PaneHostClient, 'call', transport):
+                        info = self.reader.target_authority(targetRef=archive)['targetInfo']
+                        with self.assertRaises(ReaderError) as caught:  # Send to the ended Manager: the 409 exit text
+                            self.reader.manager_operation('send', archive, EX, 1, messageUuid=MID, original='hello',
+                                                          submitted='hello')
+                finally:
+                    host.stop()
+                self.assertEqual((caught.exception.code, caught.exception.status), (409, 'exit'))
+                message = str(caught.exception)
+                self.assertIn('This Manager has ended. ' + words, message)
+                if words == self.CANNOT:
+                    self.assertNotIn(self.NONE, message)
+                    self.assertIs(info['successorUnknown'], True)
+                else:
+                    self.assertNotIn('successorUnknown', info)  # absent: today's targetInfo, key for key
+                self.assertEqual(info['successor'] is not None, has_successor)
+                if has_successor:
+                    self.assertEqual(info['successor']['executionId'], 'cc-' + OTHER)
+                self.assertEqual((host.count('list'), host.count('health')), reads)
+                self.assertEqual(host.count('send', 'steer'), 0)
+
+
 class Transport(GapCase):
     def test_default_socket_stays_the_live_path_and_scratch_is_injected(self):
         self.assertEqual(live.PaneHostClient()._path(), f'/tmp/opencode/cc-{os.getuid()}/host.sock')

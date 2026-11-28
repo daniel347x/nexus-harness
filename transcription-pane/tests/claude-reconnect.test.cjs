@@ -426,6 +426,39 @@ test('guard sweep: a refused reconnect keeps the host reason on screen with the 
   assert.match(f.el('status').textContent,/Not sent — Claude would not reconnect Manager-Session-181: the running Claude host/); // a repaint keeps it
 });
 
+// [ap:BQKQDF] 116(a): the host answered but its Manager list did not in time (targetInfo.successorUnknown).
+const CANNOT='The Claude host did not answer its Manager list in time (the list may still be building, or the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.';
+const NONE='No live Manager in this workspace is ready yet; the list refreshes automatically.';
+
+test('116(a): the target copy keeps the host\'s cannot-say flag only when true, and the ended text says so only with no successor named',()=>{
+  const f=pane();
+  const envelope=t=>({...t,status:'complete',targetInfo:t,events:[],diagnostics:[],branches:[]});
+  const ended=extra=>sleepingTarget({lifecycle:'ended',successor:null,...extra});
+  const unknown=f.api.validatedClaudeTarget(envelope(ended({successorUnknown:true})),ref('T'));
+  assert.equal(unknown.successorUnknown,true);
+  assert.equal(f.api.endedManagerText(unknown),'This Manager has ended. '+CANNOT+' Send to it reconnects the conversation.');
+  const today=f.api.validatedClaudeTarget(envelope(ended({})),ref('T'));
+  for(const extra of [{successorUnknown:false},{successorUnknown:'true'},{successorUnknown:null}]){
+    const copy=f.api.validatedClaudeTarget(envelope(ended(extra)),ref('T'));
+    assert.deepEqual(copy,today);                                      // absent unless true: today's target, key for key
+    assert.equal(f.api.endedManagerText(copy),'This Manager has ended. '+NONE+' Send to it reconnects the conversation.');
+  }
+  assert.equal('successorUnknown' in today,false);
+  const named=f.api.validatedClaudeTarget(envelope(ended({successorUnknown:true,successor:{title:'Manager-Session-182',executionId:'cc-'+OTHER}})),ref('T'));
+  assert.equal(f.api.endedManagerText(named),'This Manager has ended. The live Manager is Manager-Session-182. Send to it reconnects the conversation.');
+  const blocked=ended({successorUnknown:true,capabilities:{nativeInput:false,controls:false,reconnect:false},reconnectBlocked:'it was trimmed into 📦 History.'});
+  assert.equal(f.api.endedManagerText(blocked),'This Manager has ended and Send cannot reconnect it: it was trimmed into 📦 History.');
+});
+
+test('116(a): a sleeping Manager says the host could not name the live Manager only with the flag and no successor named',()=>{
+  const f=pane();
+  assert.equal(f.api.sleepingManagerText(sleepingTarget({successor:null,successorUnknown:true})),'This Manager is sleeping (reconnects on Send). '+CANNOT);
+  assert.equal(f.api.endedManagerText(sleepingTarget({successor:null,successorUnknown:true})),'This Manager is sleeping (reconnects on Send). '+CANNOT);
+  assert.equal(f.api.sleepingManagerText(sleepingTarget({successor:null})),'This Manager is sleeping (reconnects on Send).');
+  assert.equal(f.api.sleepingManagerText(sleepingTarget({successor:null,successorUnknown:false})),'This Manager is sleeping (reconnects on Send).');
+  assert.equal(f.api.sleepingManagerText(sleepingTarget({successorUnknown:true})),'This Manager is sleeping (reconnects on Send). The live Manager is Manager-Session-182.');
+});
+
 test('guard sweep: an ended Manager the host will not reconnect says why instead of promising a reconnect',()=>{
   const f=setup({target:sleepingTarget({lifecycle:'ended',capabilities:{nativeInput:false,controls:false,reconnect:false},
     reconnectBlocked:'its previous Claude process is not proved gone yet (owner \'unknown\', state \'ownership_unknown\'); wait a moment and Send again.'})});

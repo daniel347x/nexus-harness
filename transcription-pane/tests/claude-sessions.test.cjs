@@ -442,6 +442,28 @@ test('Dan: ended Manager explicitly identifies and links its live replacement; a
   assert.match(f.el('history-activity').textContent,/This Manager has ended.*live Manager is New live Manager/);assert.match(f.el('history-capabilities').textContent,/Archived.*Refine/);
   assert.equal(f.el('history-successor').hidden,false);assert.match(f.el('history-successor').textContent,/Select live Manager: New live Manager/);assert.equal(f.el('history-target').disabled,false);assert.equal(f.messages.length,0);
 });
+test('116(a): an ended Manager whose host could not answer its Manager list in time says so on its own page, only with no successor named',async()=>{
+  const CANNOT='The Claude host did not answer its Manager list in time (the list may still be building, or the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.';
+  const NONE='No live Manager in this workspace is ready yet; the list refreshes automatically.';
+  const old={...session,source:'host',role:'Manager',state:'exited',lifecycle:'ended',cwd:'/private',executionId:'cc-old',title:'Ended old Manager',capabilities:{nativeInput:false,controls:false}};
+  const live={...old,sessionRef:'live',title:'New live Manager',executionId:'cc-new',state:'ready',lifecycle:'live',capabilities:{nativeInput:true,controls:true}};
+  const shown=async(info,inventory=[old])=>{const f=fixture(()=>page([],{targetRef:'archived',targetInfo:info,liveState:{state:'exited'}}));
+    f.api.state.inventory=inventory;await f.api.browse(old);return f.el('history-activity').textContent+'\n'+f.el('history-capabilities').textContent;};
+  const unknown=await shown({...old,successor:null,successorUnknown:true});
+  assert.match(unknown,/^This Manager has ended\. The Claude host did not answer its Manager list in time/);
+  assert.ok(unknown.includes('This Manager has ended. '+CANNOT+' Send to it reconnects the conversation.'));
+  assert.ok(!unknown.includes(NONE));
+  // Today's words: no flag, a false one, or another Manager's page carrying it.
+  for(const info of [{...old,successor:null},{...old,successor:null,successorUnknown:false},{...old,executionId:'cc-other',successor:null,successorUnknown:true}]){
+    const text=await shown(info);
+    assert.ok(text.includes('This Manager has ended. '+NONE),text);assert.ok(!text.includes(CANNOT),text);
+  }
+  // A named successor always wins, from the page or from the list.
+  for(const [info,inventory] of [[{...old,successor:live,successorUnknown:true},[old]],[{...old,successor:null,successorUnknown:true},[old,live]]]){
+    const text=await shown(info,inventory);
+    assert.match(text,/This Manager has ended\. The live Manager is New live Manager\./);assert.ok(!text.includes(CANNOT),text);
+  }
+});
 test('Dan 216: selecting a reconnectable ended Manager replaces the previous Send target without waking either conversation',async()=>{
   for(const lifecycle of ['ended','sleeping']){
     const {pane}=require('./pane-fixture.cjs'),editor=pane();

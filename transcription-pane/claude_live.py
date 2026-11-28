@@ -2085,21 +2085,37 @@ class ClaudeFacade:
         return found
 
     def _successor_for(self, state):
-        """One bounded inventory read; successor metadata never breaks a live page."""
+        """(successor, known): this Manager's newest ready same-cwd Manager (_successors) from one bounded Manager-list
+        read, and whether that read could say. Successor metadata never breaks a live page.
+
+        known is False only when the host is up (its ``health`` answers) but the list ran past its deadline or the
+        Reader could not take it, as during a store's first card build or on a slow host ([ap:BQKQDF] 116(a)): that
+        is "cannot say", never "no live Manager". A host that is not running, any other failed read, and a list that
+        names none keep today's reading, (None, True); a healthy host's answer and calls are unchanged."""
         if state.get('role') != 'Manager':
-            return None
+            return None, True
         try:
             records = self._host_list(role='Manager')
-        except ReaderError:
-            return None
-        return self._successors(records).get(state.get('execution_id'))
+        except ReaderError as error:
+            # A deadline (_inventory_read chains the TimeoutError) or the transport's HostGap for ReaderUnavailable
+            # reached a host; only its health answering tells a slow list from a host that is gone or frozen.
+            slow = isinstance(error, HostGap) or isinstance(error.__cause__, TimeoutError)
+            if slow:
+                try:
+                    slow = isinstance(self._inventory_call('health'), dict)
+                except ReaderError:
+                    slow = False
+            return None, not slow
+        return self._successors(records).get(state.get('execution_id')), True
 
     def _ended_message(self, state):
         if self._lifecycle(state) not in ('ended', 'sleeping') or state.get('role') != 'Manager':
             return 'host session exited or ownership is unknown; reselect'
-        successor = self._successor_for(state)
+        successor, known = self._successor_for(state)
         replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
-                       'No live Manager in this workspace is ready yet; the list refreshes automatically.')
+                       'No live Manager in this workspace is ready yet; the list refreshes automatically.' if known else
+                       'The Claude host did not answer its Manager list in time (the list may still be building, or '
+                       'the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.')
         if state.get('archived'):
             return 'This Manager was trimmed into 📦 History; Send cannot reconnect it. ' + replacement
         if self._sleeping(state):
@@ -3175,9 +3191,13 @@ class ClaudeFacade:
             'contextIdentity': self._ref('context', (execution, generation, idx.epoch, boundary, revision))})
 
     def _target_fields(self, ref, execution, generation, state, archived):
-        """A host target's session authority, from its registry state alone (no history field)."""
+        """A host target's session authority, from its registry state alone (no history field).
+
+        An archived target names its live successor; ``successorUnknown: true`` is added only when the host could not
+        say ([ap:BQKQDF] 116(a), _successor_for), so the browser never reads that as "no live Manager"."""
         cwd = state.get('cwd')
         cwd = cwd if isinstance(cwd, str) and len(cwd.encode()) <= 4096 else 'unknown'
+        successor, known = self._successor_for(state) if archived else (None, True)
         return dict(targetRef=ref, storeRef=self.store_ref,
             sessionRef=self._ref('session', (execution, generation)),
             scopeRef=self._ref('scope', (execution, generation, 'main')), scope='main',
@@ -3186,9 +3206,10 @@ class ClaudeFacade:
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
             capabilities=self._capabilities(state), bindingRef=None,
             authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state),
-            successor=self._successor_for(state) if archived else None,
+            successor=successor,
             reconnectBlocked=((self._reconnect_blockers(state) or [None])[0]
-                              if state.get('role') == 'Manager' and self._ended(state) else None))
+                              if state.get('role') == 'Manager' and self._ended(state) else None),
+            **({} if known else {'successorUnknown': True}))
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.target_authority,

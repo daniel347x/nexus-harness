@@ -288,7 +288,11 @@
     function sleeping(row) { return !isOpenCode(row) && row?.trimmed!==true && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
     function reconnectable(row) { return !isOpenCode(row) && row?.source==='host' && row.trimmed!==true && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
     function successor(row) { return isOpenCode(row) ? null : row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
-    function endedText(row) { const live=successor(row);const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':' No live Manager in this workspace is ready yet; the list refreshes automatically.';
+    // This Manager's own page said its host answered but its Manager list did not in time (targetInfo.successorUnknown,
+    // [ap:BQKQDF] 116(a)): only with no successor named, and never as "no live Manager".
+    function endedText(row) { const live=successor(row),info=state.targetInfo;const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':
+        info?.successorUnknown===true && info.executionId===row?.executionId?' The Claude host did not answer its Manager list in time (the list may still be building, or the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.':
+        ' No live Manager in this workspace is ready yet; the list refreshes automatically.';
       if(row?.trimmed===true)return 'This Manager was trimmed into 📦 History; Send cannot reconnect it.'+replacement;
       if(row?.capabilities?.reconnect!==true && typeof row?.reconnectBlocked==='string' && row.reconnectBlocked)
         return 'This Manager has ended and Send cannot reconnect it: '+row.reconnectBlocked+replacement;

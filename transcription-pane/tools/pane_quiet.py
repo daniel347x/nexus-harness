@@ -46,11 +46,28 @@ def manager_busy():
 
     Asks the host for the live Managers alone (v1 `list` with `live` and `role`), never its whole window: a Manager
     this gate can wait for is ready and owned, so its owner is not proved gone and v1 `live` always holds it. The
-    checks below still re-read every row, so a host that ignores either key answers the same."""
+    checks below still re-read every row, so a host that ignores either key answers the same.
+
+    A host that answers (its `health` does) but whose list ran past its deadline or met ReaderUnavailable, as during
+    a store's first card build or on a slow host ([ap:BQKQDF] 116(b)), cannot say whether a reply is running: that is
+    a busy reason, so the gate waits and asks again within its --max. A host that is not running, or any other failed
+    read, has nothing to cut off: a note and no reason, as before."""
+    call = None
     try:
-        from claude_live import PaneHostClient, list_all
-        records = list_all(PaneHostClient().call, live=True, role="Manager", summary=True)
+        from claude_live import HostGap, PaneHostClient, list_all
+        call = PaneHostClient().call
+        records = list_all(call, live=True, role="Manager", summary=True)
     except Exception as error:  # noqa: BLE001 - no host means no live Manager to cut off
+        slow = call is not None and isinstance(error, (TimeoutError, HostGap))
+        if slow:
+            try:
+                slow = isinstance(call("health"), dict)
+            except Exception:  # noqa: BLE001 - its health is silent too: not answering
+                slow = False
+        if slow:
+            return [f"the Claude host answers, but its live Manager list did not answer in time (the list may still be "
+                    f"building, or the host is slow; {type(error).__name__}): cannot say whether a Manager's reply is "
+                    "running"], None
         return [], f"the Claude host is not answering ({type(error).__name__}): no live Manager reply to wait for"
     reasons = []
     for record in records if isinstance(records, list) else []:
