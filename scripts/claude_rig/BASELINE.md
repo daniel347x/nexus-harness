@@ -96,6 +96,14 @@ So today's host loses nothing acknowledged across a `kill -9` or an imitated pow
 Send side of the check is thin at full scale (16 Sends), because the write path saturates the thread (W1). From
 leg 4 on, the verdict also names the receipt state of each acknowledged Send its stand-in never read.
 
+**Interim, on the merged head `19e0537e`** (R2's legs 1–3, before its leg 4's tuning; 16 senders, the kill at 30 s,
+18:59–19:08Z, load average 12–18, 3% of the cores): `crash` with inline sync, 50 Sends acknowledged, 0 lost, 0 never
+delivered, 0 delivered twice, frames 139,253 written = indexed; `crash` with group sync, 450 acknowledged, 0 lost, 0
+twice, 10 never delivered (all `accepted`: today's recovery, [ap:BQKQDF] item 108, not R2's); `powercut` with group
+sync, the exact cut (29.1 MB cut back), 410 acknowledged, 0 lost, 0 never delivered, 0 twice, 17 callbacks
+unanswered (their stand-ins died), `store_epoch` 1, `quick_check` ok. Evidence: `host-architecture-f/b10-head-gc/`
+(`crash-*`, `powercut-*`, `summary.md`). Group mode's final bytes (R2 leg 4) are still to run.
+
 **On R1's branch, the same runs are one command each** (from a checkout holding this rig, after `git fetch
 origin`; `CLAUDE_RIG_ROWS=inline` for the back-to-back comparison, `CLAUDE_RIG_READER=on` if its Projector needs it):
 
@@ -283,8 +291,9 @@ from the probe. Against leg 4 two things changed: the mix and the rows mode. p99
   runs in its own process: inline sync keeps W1's write path on the core's thread (R2's group mode, still being
   tuned, is the next measurement). Against leg 4 B1 and B2 are about halved (1.7–1.9 s against 3.0–3.8 s; 3.7–6.4 s
   against 5.9–17.5 s) and the longest steps are mostly lower (`NativeSession.stdout` batches, 66–180 ms), but for one
-  **3,011 ms step in `BaseSelectorEventLoop._accept_connection` while the Reader was stopped** (once; the cause is
-  not identified here; the front door's).
+  **3,011 ms step in `BaseSelectorEventLoop._accept_connection` while the Reader was stopped**, 5.3 s after the kill,
+  on the CPU (the core's 2 s sample over it 105% busy against about 33% around it). **The rerun below shows what it
+  is: a full garbage collection** over the core's whole heap, which file mode never freezes.
 - **The flood** raises B2 1.45 times (5.4 s against 3.7 s; leg 4: 2 times); 251 connects found the listen backlog
   full (`HostNotSent`), and the Reader refused 452 of the 600 as busy.
 - **The Reader at the mix after line C, with the core idle** (`readers_only`, item 73): it **refuses nothing** (0 of
@@ -310,6 +319,18 @@ hold; a question page holds B5, a v1 page is just over (53 ms). Evidence:
 `oc-scratch/opencode-companion/host-architecture-f/b10-postc/` (`b10.json`, `b10.md`), log `b10-postc.log`; the toy
 smoke `smoke-b10-postc/`. Command: `CLAUDE_RIG=b10 CLAUDE_RIG_ROWS=file CLAUDE_RIG_HOST_REF=<sha>
 CLAUDE_RIG_OUT=/abs/out bash scripts/run_tests.sh scripts/claude_rig/test_rig.py` (background, about 13 minutes).
+
+**The rerun on `19e0537e`** (tree `aafd7f1d`: R2 merged, its group sync off; rows file, sync inline; 13:47 EST, after
+waiting 523 s for another rig and 90 s for Conversation view's lane, then alone: load average 14.4, max 41.0; 3% of
+the cores), with the rig host's collection recorder (`rig_gc`), repeats run 1: B1 1.7–3.6 s, B2 3.2–5.6 s and the
+core 99.9% busy under the streams; in `readers_only` 0 refusals, 64 of 1,881 calls (3.4%) past their deadline, p99
+7.4–11.9 s for every verb, the Reader at 1.75 cores answering 21 a second, 139 queued; B2 with the core idle 7.2 /
+46.7 ms (n 64: B2 holds). **The core's one full (generation 2) collection took 2,090.9 ms, inside the run's one long
+step (2,095 ms, a `NativeSession.stdout` batch, again in the `stopped` phase)**; the other 405 collections took
+349 ms together. Only 375 objects were frozen: inline mode's `Host.backfill_rows` calls `gc.freeze()` on the
+retained start-up heap, and file mode starts no such task, so a full collection walks all of it (6.9 GB). Every
+other step over 50 ms was a `NativeSession.stdout` batch (53–281 ms). The log reached 5.9 GB, all checkpointed and
+still at 20 and 30 s. Evidence: `host-architecture-f/b10-head-gc/` (`summary.md`, `b10-file-inline/b10.json`).
 
 ## The budgets, before
 

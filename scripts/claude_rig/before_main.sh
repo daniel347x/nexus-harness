@@ -14,8 +14,9 @@
 # Narrow it with MODES (rows/sync pairs, default "inline/inline file/inline inline/group file/group"), RUNS (default
 # "w1 full b10": W1; B1-B7 and B9 under the whole load; B10), DURABILITY (default "crash/inline crash/group
 # powercut/group": a powercut cuts exactly only on a host whose Syncer runs, group sync) and COST=0 (skip the cost
-# proofs). The cost proofs import the scripts of the checkout this file sits in, so they run only when its HEAD is
-# the measured commit; otherwise they are skipped and the summary says why.
+# proofs); an empty MODES, RUNS or DURABILITY (set, but empty) runs none of that kind. The cost proofs import the
+# scripts of the checkout this file sits in, so they run only when its HEAD is the measured commit; otherwise they
+# are skipped and the summary says why.
 #
 # The machine (rigs one at a time): before each run it waits while another rig runs (pgrep claude_rig, this
 # script's own processes excluded), noting how long; while Conversation view's U25-U26 lane runs
@@ -28,10 +29,10 @@ REF=${2:-origin/host-architecture}
 case "$OUT" in /*) ;; *) echo "the output folder must be absolute: $OUT" >&2; exit 2 ;; esac
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-MODES=${MODES:-"inline/inline file/inline inline/group file/group"}
-RUNS=${RUNS:-"w1 full b10"}
-DURABILITY=${DURABILITY:-"crash/inline crash/group powercut/group"}
-COST=${COST:-1}
+MODES=${MODES-"inline/inline file/inline inline/group file/group"}
+RUNS=${RUNS-"w1 full b10"}
+DURABILITY=${DURABILITY-"crash/inline crash/group powercut/group"}
+COST=${COST-1}
 SHA=$(git -C "$REPO" rev-parse --verify "$REF^{commit}") || { echo "cannot resolve $REF" >&2; exit 2; }
 TREE=$(git -C "$REPO" rev-parse "$SHA^{tree}")
 mkdir -p "$OUT"
