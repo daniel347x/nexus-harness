@@ -537,7 +537,7 @@ def parse_since(spec: str) -> float:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. Unavailable OpenCode and unreadable selections do not hide readable copies.,
+#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's). Unavailable OpenCode and unreadable selections do not hide readable copies.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -551,13 +551,15 @@ async def run(args: argparse.Namespace) -> int:
     if args.sid and args.sid.startswith(('claude:', 'opencode:')):
         args.sid = args.sid.split(':', 1)[1]
     claude_only = bool(args.sid) and is_claude_handle(args.sid)
+    # A ses_ id can only name an OpenCode session: never walk the Claude host's whole inventory for it.
+    opencode_only = bool(args.sid) and args.sid.startswith('ses_')
     try:
         sessions = [] if claude_only else oc_sessions()
     except Exception as e:  # noqa: BLE001
         print(f"  (note: OpenCode unavailable: {e})")
         sessions = []
     status_ok, status = (True, {}) if claude_only else oc_status()
-    claude = claude_inventory()
+    claude = {"sessions": [], "status": {}, "note": ""} if opencode_only else claude_inventory()
     if claude["note"]:
         print(f"  (note: {claude['note']})")
     sessions = sessions + claude["sessions"]
