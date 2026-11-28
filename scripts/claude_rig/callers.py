@@ -220,6 +220,59 @@ class Callers:
             self.call(client, 'agent_context', 'get_context_usage', execution_id=streamer[0], generation=streamer[1])
 
 
+def probe_until_eof(socket_path, idle, live_ids, out_path, every=1.0, live_every=3.0):
+    """B10's own probe, run in a process of its own (no caller thread shares its interpreter lock) until its stdin
+    closes: one Send a second to the idle sessions in turn (B2 at the caller), one ``session`` question a second for a
+    live session (B3) and the live set as cards every ``live_every`` seconds (B4). Each call is one JSON line in
+    ``out_path`` as it ends (``k`` kind, ``t`` wall time it began, ``ms``, ``ok``, ``e`` the error), so a run cut off
+    keeps what it measured. Questions are observers: one attempt each, a ``ReaderUnavailable`` recorded as such."""
+    import json
+    import sys
+    import uuid
+    done, lock = threading.Event(), threading.Lock()
+    threading.Thread(target=lambda: (sys.stdin.read(), done.set()), daemon=True).start()
+    out = open(out_path, 'a', buffering=1)
+
+    def note(kind, began_wall, began, ok, **extra):
+        entry = {'k': kind, 't': round(began_wall, 3), 'ms': round((time.monotonic() - began) * 1000, 3), 'ok': ok,
+                 **extra}
+        with lock:
+            out.write(json.dumps(entry) + '\n')
+
+    def loop(kind, cadence, work):
+        client, index = Client(socket_path), 0
+        while not done.is_set():
+            began_wall, began = time.time(), time.monotonic()
+            try:
+                note(kind, began_wall, began, True, **(work(client, index) or {}))
+            except Exception as error:  # recorded, never fatal: the probe goes on
+                note(kind, began_wall, began, False, e=f'{type(error).__name__}: {str(error)[:80]}')
+            index += 1
+            done.wait(max(0.0, cadence - (time.monotonic() - began)))
+
+    def send(client, index):
+        eid, generation = idle[index % len(idle)]
+        client.request('send', execution_id=eid, generation=generation, mid=str(uuid.uuid4()), submitted='rig:ping',
+                       original='rig:ping')
+
+    def session(client, index):
+        client.request('session', deadline=time.monotonic() + PAGE_DEADLINE, id=live_ids[(index * 7919) % len(live_ids)],
+                       fields='card')
+
+    def live(client, index):
+        page = client.request('live', deadline=time.monotonic() + PAGE_DEADLINE, fields='card', limit=500)
+        return {'rows': len(page.get('rows') or []), 'more': bool(page.get('has_more'))}
+    threads = [threading.Thread(target=loop, args=spec, daemon=True)
+               for spec in (('send', every, send), ('session', every, session), ('live', live_every, live))]
+    for thread in threads:
+        thread.start()
+    done.wait()
+    for thread in threads:
+        thread.join(PAGE_DEADLINE + 5)
+    out.close()
+    return {'ended': time.time(), 'still_running': sum(thread.is_alive() for thread in threads)}
+
+
 def summarize(calls, since=None, until=None):
     """Per kind and verb: count, failures, p50/p99/max ms; walks also pages, rows and how many completed."""
     groups = {}

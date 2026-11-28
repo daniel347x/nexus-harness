@@ -22,6 +22,18 @@ against frames the host indexed, and the backlog when streaming stops). Results 
 The streams start together: every stream's Send goes out at once, one thread each, so full load holds for the whole
 window.
 
+``b10`` is B10 (the Reader stopped, then frozen for 60 s, under a continuing read storm with slow and abandoned
+callers): the full rig's history and 500 stand-ins on a host started with line B's Reader on (``--reader on``, the
+scratch start override), its first card build awaited; the quiet probes with the questions; then the whole load
+(``--streaming`` streaming, the 200 callers, one Send a second) while line B's four cases
+(``scripts/test_claude_reader_kit.py``: stopped, frozen ``--freeze`` s, flooded by ``--flood`` callers at once, slow and
+abandoned callers) run in turn, each its own phase beside a baseline, a recovery and a tail. Per phase: B1 at the
+stand-ins, B2's Send, B3's ``session`` and B4's live set as cards from a probe in its own process (``Probe``), B3-B5
+of today's mix at the callers through the Reader, B6 from the host's slow steps, the Reader's hand-offs, refusals
+and restarts, the CPU of the core, the Reader and the rig, and line B's own core probe beside it. Then the
+write-ahead log 20 and 30 s after the run (every frame checkpointed and the log still, item 33). ``b10.json``,
+``b10.md``.
+
 **Which host is measured.** ``--host-ref REF`` (default ``HEAD``) extracts that commit's ``scripts``, ``config``,
 ``agents`` and ``packages`` with ``git archive`` into the run's scratch folder and runs the host from there, so a run
 names exactly the bytes it measured (commit and tree hash in the result) and later edits cannot reach it; another
@@ -154,8 +166,9 @@ class Rig:
         # This run's own copies: an edit to the rig or the host during a run never reaches it.
         self.rig_dir = self.scratch / 'rig'
         self.rig_dir.mkdir()
-        for name in ('agent.py', 'host_main.py', 'clone.py'):
+        for name in ('agent.py', 'host_main.py', 'clone.py', 'callers.py'):
             shutil.copy2(HERE / name, self.rig_dir / name)
+        self.reader_pids = set()  # the scratch host's fork parent and Readers, as its own health named them
         self.host_scripts, self.result['host_tree'] = host_tree(self.scratch, getattr(args, 'host_ref', None),
                                                                 getattr(args, 'host_scripts', None))
 
@@ -295,6 +308,12 @@ class Rig:
                 'bytes': wrote,
                 'late_frame_resets': late}
 
+    def remember_reader(self, health):
+        """Note the fork parent's and the Reader's pids from one of this rig's own host's ``health`` answers, so
+        ``close`` can make sure they followed the host out (never a pid by pattern)."""
+        reader = (health or {}).get('reader') or {}
+        self.reader_pids.update(pid for pid in (reader.get('pid'), reader.get('fork_parent_pid')) if pid)
+
     def close(self):
         for eid, generation in self.sessions:
             try:
@@ -319,6 +338,18 @@ class Rig:
                 self.host.wait(60)
             except subprocess.TimeoutExpired:
                 self.host.kill()
+        # The Reader and its fork parent end on the host's end-of-file; one left behind (a Reader stopped by a case
+        # the run never resumed) is ended by its exact pid, only while its comm says it is one.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(Path(f'/proc/{pid}').exists() for pid in self.reader_pids):
+            time.sleep(.2)
+        for pid in self.reader_pids:
+            try:
+                if Path(f'/proc/{pid}/comm').read_text().strip() in ('claude-reader', 'claude-forker'):
+                    os.kill(pid, signal.SIGCONT)
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def start_streams(rig, streaming, seconds):
@@ -917,7 +948,9 @@ def live_plan(total):
     return plan, roles
 
 
-def sampler(rig, samples, stop, every=5):
+def sampler(rig, samples, stop, every=5, extra=None):
+    """The host's memory and CPU, the machine's load and the store's progress every ``every`` seconds (plus
+    ``extra()``'s readings, which must be cheap)."""
     def run():
         while not stop.is_set():
             entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
@@ -925,6 +958,8 @@ def sampler(rig, samples, stop, every=5):
                 entry['newest_event'] = rig.progress()
             except sqlite3.Error:
                 pass
+            if extra is not None:
+                entry.update(extra())
             samples.append(entry)
             stop.wait(every)
     thread = threading.Thread(target=run, daemon=True)
@@ -940,8 +975,9 @@ def settle(rig, seconds=5, socket_path=None):
             'warm': {key: len(value) for key, value in (health.get('warm') or {}).items()}}
 
 
-def quiet(rig, ctx):
-    """Each read alone, one at a time, with 500 stand-ins idle: what each costs before any load (B3, B4, B5)."""
+def quiet(rig, ctx, questions=False):
+    """Each read alone, one at a time, with 500 stand-ins idle: what each costs before any load (B3, B4, B5); with
+    ``questions`` (a host that announces them) also B3's ``session`` and B4's live set as cards, and ``health``."""
     probe = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
                     programs=ctx['programs'])
     client = Client(rig.socket)
@@ -968,6 +1004,13 @@ def quiet(rig, ctx):
         attempt(lambda: probe.walk(client, 'quiet', 'window7', summary=True, window_days=7))
         attempt(lambda: probe.walk(client, 'quiet', 'quota14full'))
     attempt(lambda: probe.walk(client, 'quiet', 'run_number_all', summary=True, all=True))
+    if questions:
+        for _ in range(20):
+            eid, _ = ctx['sessions'][rng.randrange(len(ctx['sessions']))]
+            attempt(lambda: probe.call(client, 'quiet', 'session', id=eid, fields='card'))
+        for _ in range(5):
+            attempt(lambda: probe.call(client, 'quiet', 'live', fields='card', limit=500))
+            attempt(lambda: probe.call(client, 'quiet', 'health'))
     return summarize(probe.calls), probe.calls
 
 
@@ -1142,9 +1185,347 @@ def report_full(result):
     return '\n'.join(lines) + '\n'
 
 
+# --- B10: the Reader stopped, frozen, flooded and fed slow and abandoned callers under the whole load -----------------
+B10_CASES = ('baseline', 'stopped', 'frozen', 'flooded', 'slow_and_abandoned')  # the phases B1, B2 and B6 must hold in
+FLOOD = {'method': 'replay', 'params': {'limit': 100}}     # line B's own storm packet (test_claude_reader_failures.py)
+SLOW = {'method': 'replay', 'params': {'limit': 500}}      # and its large reply, which a slow caller never reads
+
+
+def wal_bytes(root):
+    try:
+        return os.stat(Path(root) / 'host.sqlite3-wal').st_size
+    except OSError:
+        return None
+
+
+class Probe:
+    """``callers.probe_until_eof`` (B2's Sends, B3's ``session``, B4's live set as cards) in a process of its own,
+    from this run's copy of ``callers.py``; ``stop()`` closes its stdin, ``entries()`` reads what it measured."""
+
+    def __init__(self, rig, idle, sessions, every=1.0):
+        self.path = rig.scratch / 'probe.jsonl'
+        code = ('import json, sys; sys.path[:0] = [sys.argv[2], sys.argv[3]]; import callers; '
+                'print(json.dumps(callers.probe_until_eof(*json.loads(sys.argv[1]))))')
+        params = [str(rig.socket), [list(entry) for entry in idle], [eid for eid, _ in sessions], str(self.path), every]
+        self.proc = subprocess.Popen([sys.executable, '-I', '-c', code, json.dumps(params), str(rig.rig_dir),
+                                      str(HERE.parent)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def stop(self, timeout=60):
+        try:
+            out, _ = self.proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            out, _ = self.proc.communicate()
+        lines = (out or '').strip().splitlines()
+        return json.loads(lines[-1]) if lines else {'exit': self.proc.returncode}
+
+    def entries(self):
+        found = []
+        for line in self.path.read_text().splitlines() if self.path.exists() else []:
+            try:
+                found.append(json.loads(line))
+            except ValueError:
+                pass
+        return found
+
+
+def agent_answers(rig):
+    """Every callback answer the stand-ins timed, with the wall time it arrived: ``{'hook': [(t, ms)], ...}``."""
+    out = {'hook': [], 'permission': []}
+    for path in rig.reports.glob('*.json'):
+        try:
+            body = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        for kind in out:
+            out[kind] += list(zip(body.get(kind + '_t') or [], body.get(kind + '_ms') or []))
+    return out
+
+
+def tally(errors):
+    """Failures by kind: the error's type, the text before its first colon."""
+    counts = {}
+    for error in errors:
+        key = (error or 'unknown').split(':', 1)[0]
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: -item[1]))
+
+
+def b10_phase(rig, kit, name, work, probe_s=None):
+    """One phase of B10: ``work()`` (line B's case, or a hold) with the host's ``health`` at both ends (its slow
+    steps, verbs and Reader numbers), the core's, the Reader's and the rig's own CPU over it, and line B's core probe
+    (``probe_core``, its stand-in for B1/B2: ``health`` four times a second) in a process of its own beside it. The
+    callers', the probe's and the stand-ins' numbers are cut to the phase afterwards (``b10_numbers``)."""
+    before = rig.call('health')
+    rig.remember_reader(before)
+    pids = {'core': rig.host.pid, 'reader': (before.get('reader') or {}).get('pid'), 'rig': os.getpid()}
+    cpu = {key: (proc(pid) or {}).get('cpu_s') if pid else None for key, pid in pids.items()}
+    side = kit.Background('probe_core', str(rig.socket), probe_s, 0.25) if probe_s else None
+    started = time.time()
+    try:
+        case = work()
+    except Exception as error:  # a case that fails is recorded, and the run goes on to the next
+        case = {'error': f'{type(error).__name__}: {str(error)[:300]}'}
+    ended = time.time()
+    after = rig.call('health')
+    rig.remember_reader(after)
+    span = max(1e-9, ended - started)
+    same_reader = pids['reader'] and pids['reader'] == (after.get('reader') or {}).get('pid')
+    share = {}
+    for key, pid in pids.items():
+        now = (proc(pid) or {}).get('cpu_s') if pid and (key != 'reader' or same_reader) else None
+        share[key] = round((now - cpu[key]) / span, 3) if now is not None and cpu[key] is not None else None
+    out = {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case,
+           'window': window(before, after, started), 'loop_lag_ms': (after.get('load') or {}).get('loop_lag_ms_max_60s'),
+           'reader_before': before.get('reader'), 'reader_after': after.get('reader'), 'cpu_share': share,
+           'wal_bytes': (after.get('load') or {}).get('wal_bytes')}
+    if side is not None:
+        try:
+            out['core_probe'] = side.result(timeout=probe_s + 120)
+        except Exception as error:
+            out['core_probe'] = {'error': f'{type(error).__name__}: {str(error)[:200]}'}
+    return out
+
+
+def b10_numbers(phase, answers, probed, calls):
+    """One phase's budgets from the whole run's records: B1 at the stand-ins, B2/B3/B4 at the probe, B3-B5 at the
+    callers (today's mix, through the Reader), B6 from the host's own slow steps; the Reader's hand-offs and
+    refusals in the phase (the link's counts carry across a restart, the Reader's own start again)."""
+    t0, t1 = phase['start'], phase['end']
+    inside = [entry for entry in probed if t0 <= entry['t'] < t1]
+    probe = {}
+    for kind in ('send', 'session', 'live'):
+        rows = [entry for entry in inside if entry['k'] == kind]
+        probe[kind] = {**spread([entry['ms'] for entry in rows if entry['ok']]),
+                       'failed': sum(not entry['ok'] for entry in rows),
+                       'errors': tally(entry.get('e') for entry in rows if not entry['ok'])}
+    mine = [entry for entry in calls if t0 <= entry['at'] < t1]
+    verbs = by_verb(mine)
+    before, after = phase.get('reader_before') or {}, phase.get('reader_after') or {}
+    link = {'handed_off': (after.get('handed_off') or 0) - (before.get('handed_off') or 0),
+            **{f'refused_{key}': ((after.get('refused') or {}).get(key) or 0) - ((before.get('refused') or {}).get(key) or 0)
+               for key in ('not_running', 'not_answering', 'one_request')}}
+    own = ('answered', 'busy', 'cut', 'later_refused')
+    restarted = before.get('pid') != after.get('pid')
+    reader = {key: (after.get(key) or 0) - (0 if restarted else (before.get(key) or 0)) for key in own}
+    reader.update({f'dropped_{key}': ((after.get('dropped') or {}).get(key) or 0)
+                   - (0 if restarted else ((before.get('dropped') or {}).get(key) or 0)) for key in ('slow', 'gone', 'idle')})
+    window_ = phase.get('window') or {}
+    hook = spread([ms for t, ms in answers['hook'] if t0 <= t < t1])
+    permission = spread([ms for t, ms in answers['permission'] if t0 <= t < t1])
+    longest = window_.get('longest_step_ms')
+
+    def held(value):
+        return None if value is None else value <= BUDGET_MS
+    return {
+        'B1': {'hook_ms': hook, 'permission_ms': permission},
+        'B2': {'send_ms_caller': probe['send'], 'send_p99_ms_host': window_.get('send_p99_ms_host')},
+        'B3': {'session_ms': probe['session'], 'state_ms_callers': verbs.get('state')},
+        'B4': {'live_cards_ms': probe['live'], 'live_walk_ms_callers': verbs.get('walk:live')},
+        'B5': {'list_page_ms_callers': verbs.get('list')},
+        'B6': {'longest_step_ms': longest, 'steps_over_50ms': window_.get('stalls_over_50ms'),
+               'busy_fraction': window_.get('busy_fraction'), 'loop_lag_ms_60s': phase.get('loop_lag_ms')},
+        'callers': {'calls': len(mine), 'failed': sum(not entry['ok'] for entry in mine),
+                    'errors': tally(entry.get('error') for entry in mine if not entry['ok'])},
+        'reader': {'state': after.get('state'), 'pid': after.get('pid'), 'restarted': restarted, **link, **reader,
+                   'queued': after.get('queued'), 'held': after.get('held'), 'in_flight': after.get('in_flight')},
+        'cpu_share': phase.get('cpu_share'), 'core_probe': phase.get('core_probe'),
+        'held': {'B1': held(max(hook['p99'] or 0, permission['p99'] or 0)) if hook['n'] or permission['n'] else None,
+                 'B2': held(probe['send']['p99']), 'B6': held(longest)}}
+
+
+def b10_storm(rig, ctx, kit):
+    """The whole load (``--streaming`` streaming, started together; Sends from the probe; the 200 callers) while
+    line B's four cases run in turn, each in its own phase, then the write-ahead log 20 and 30 s after the run."""
+    args, sock, root = rig.args, str(rig.socket), rig.root
+    hold, freeze = args.hold, args.freeze
+    stream_s = 6 * hold + freeze + max(30, 3 * hold)  # every phase below, room for a slow flood; the rest is the tail
+    callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
+                      programs=ctx['programs'], scale=args.callers / 200)
+    samples, stop = [], threading.Event()
+    sampling = sampler(rig, samples, stop, every=2, extra=lambda: {'wal_bytes': wal_bytes(root)})
+    out = {'stream_s': stream_s, 'wal_at_start': kit.wal_state(root)}
+    probe = Probe(rig, ctx['idle'], ctx['sessions'])
+    stream_sends, out['streams_started'] = start_streams(rig, ctx['streaming'], stream_s)
+    accepted = out['streams_started']
+    streams_end = time.time() + stream_s  # the last stream accepted ends then; the first one this much earlier:
+    first_end = streams_end - ((accepted.get('last_accepted_s') or 0) - (accepted.get('first_accepted_s') or 0))
+    callers.start()
+    phases, held = [], []
+
+    def recovered():
+        found = kit.until(lambda: health_reader(rig).get('in_flight', 99) < 32, timeout=120, every=.5)
+        time.sleep(hold / 2)
+        return {'in_flight_below_32': bool(found)}
+
+    def slow_and_abandoned():
+        held.extend(kit.case_slow_and_abandoned(sock, SLOW, slow=args.slow, abandoned=args.abandoned))
+        time.sleep(hold + 10)  # past the Reader's 30 s drop of a caller that stops reading, at full scale
+        return {'slow': args.slow, 'abandoned': args.abandoned}
+    try:
+        phases.append(b10_phase(rig, kit, 'warmup', lambda: time.sleep(hold), hold))
+        phases.append(b10_phase(rig, kit, 'baseline', lambda: time.sleep(2 * hold), 2 * hold))
+        phases.append(b10_phase(rig, kit, 'stopped', lambda: {**kit.case_stopped(sock), 'then_s': (time.sleep(hold), hold)[1]}, 4))
+        phases.append(b10_phase(rig, kit, 'frozen', lambda: kit.case_frozen(
+            sock, freeze, during=lambda: (time.sleep(freeze), kit.wal_state(root))[1]), freeze))
+        phases.append(b10_phase(rig, kit, 'recovered', recovered, None))
+        phases.append(b10_phase(rig, kit, 'flooded', lambda: kit.Background('case_flooded', sock, FLOOD,
+                                                                            args.flood).result(timeout=600), 8))
+        phases.append(b10_phase(rig, kit, 'slow_and_abandoned', slow_and_abandoned, 5))
+    finally:
+        for conn in held:
+            conn.close()
+    out['streams_outlasted_cases'] = first_end > time.time()
+    if streams_end - time.time() > 1:
+        phases.append(b10_phase(rig, kit, 'tail', lambda: time.sleep(max(0.0, streams_end - time.time())), None))
+    out['callers_still_in_a_call'] = callers.stop()
+    out['probe'] = probe.stop()
+    out['window_end'] = time.time()
+    # The run is over: 30 s later every frame is checkpointed and the log no longer grows (item 33).
+    time.sleep(20)
+    early = kit.wal_state(root)
+    time.sleep(10)
+    late = kit.wal_state(root)
+    stop.set()
+    sampling.join(10)
+    final = rig.call('health')
+    rig.remember_reader(final)
+    reports = rig.agent_reports()
+    catch_up = time.monotonic()
+    while time.monotonic() - catch_up < 600 and rig.indexed_frames() < rig.agent_reports()['lines']:
+        time.sleep(1)
+    answers, probed = agent_answers(rig), probe.entries()
+    for phase in phases:
+        phase['numbers'] = b10_numbers(phase, answers, probed, callers.calls)
+    worst = max((s.get('wal_bytes') or 0 for s in samples), default=None)
+    frozen = next((phase.get('case') or {} for phase in phases if phase['name'] == 'frozen'), {})
+    out.update({
+        'phases': phases, 'wal': {'at_start': out.pop('wal_at_start'), 'max_bytes_during': worst,
+                                  'end_of_freeze': frozen.get('during') if isinstance(frozen, dict) else None,
+                                  'after_20s': early, 'after_30s': late, 'growing': late['wal_bytes'] > early['wal_bytes'],
+                                  'checkpointed': late['frames'] == late['checkpointed']},
+        'reader_final': final.get('reader'), 'agents': reports, 'frames_indexed': rig.indexed_frames(),
+        'catch_up_s': round(time.monotonic() - catch_up, 3), 'stream_sends_ms': spread(stream_sends),
+        'callers': callers.counts(), 'by_kind': summarize(callers.calls, until=out['window_end']),
+        'machine': load_note(samples), 'rss_mb_max': max((s.get('rss_mb', 0) for s in samples), default=None),
+        'timeline': samples})
+    return out
+
+
+def health_reader(rig):
+    return rig.call('health').get('reader') or {}
+
+
+# @beacon[
+#   id=opc@rig.b10,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 from today's mix, B6 from the host's slow steps, per phase; the write-ahead log 30 s after the run.,
+# ]
+def b10(rig):
+    """B10: the Reader stopped, then frozen for 60 s, flooded and fed slow and abandoned callers, under the whole load
+    (``--streaming`` streaming, 200 callers, 500 live, ``--records`` of history), its numbers per phase."""
+    import test_claude_reader_kit as kit  # line B's four cases and probes (ruling 36), from this checkout
+    args, result = rig.args, rig.result
+    result['clone'] = rig.clone(rig.root, args.records)
+    start_s, health = rig.start_host()
+    rig.remember_reader(health)
+    if 'reader' not in health:
+        raise RuntimeError('this host has no Reader (line B): B10 has nothing to stop')
+    began = time.monotonic()
+    while health.get('questions') != 1:  # the Catalog's verbs go to the Reader only once every record is carded
+        if time.monotonic() - began > 1800:
+            raise RuntimeError(f"the Catalog never served: {health.get('catalog_state')}")
+        time.sleep(1)
+        health = rig.call('health')
+    result['cold'] = {'records': args.records, 'start_s': start_s, 'first_build_s': round(time.monotonic() - began, 1),
+                      'reader': health.get('reader'), 'rss': proc(rig.host.pid)}
+    if (health.get('reader') or {}).get('state') != 'serving':
+        raise RuntimeError(f"the Reader is not serving: {health.get('reader')}")
+    plan, roles = live_plan(args.live)
+    sessions, launch_s = rig.launch(args.live, 'live', plan)
+    managers = [s for s, role in zip(sessions, roles) if role == 'Manager']
+    others = [s for s, role in zip(sessions, roles) if role != 'Manager']
+    ctx = {'sessions': sessions, 'managers': managers, 'streaming': others[:args.streaming],
+           'idle': others[args.streaming:args.streaming + args.idle] or others[-1:],
+           'programs': sorted({plan(i)['program'][4:10] for i in range(args.live) if 'program' in plan(i)})}
+    result['live'] = {'count': len(sessions), 'roles': {role: roles.count(role) for role in set(roles)},
+                      'launch_s': launch_s, **settle(rig)}
+    result['quiet'], calls = quiet(rig, ctx, questions=True)
+    result['quiet_calls'] = len(calls)
+    result['storm'] = b10_storm(rig, ctx, kit)
+    result['budgets'] = b10_budgets(result)
+
+
+def b10_budgets(result):
+    storm = result.get('storm') or {}
+    phases = {phase['name']: phase['numbers'] for phase in storm.get('phases') or []}
+    wal = storm.get('wal') or {}
+    held = {name: (phases.get(name) or {}).get('held') for name in B10_CASES}
+    # A phase that did not run, or one with no sample of a budget, holds nothing.
+    every_case = all(flags and all(value is True for value in flags.values()) for flags in held.values())
+    return {'phases': {name: (numbers or {}).get('held') for name, numbers in phases.items()},
+            'B10': {'B1_B2_B6_held_in_every_case': every_case,
+                    'wal_checkpointed_and_still': bool(wal.get('checkpointed')) and not wal.get('growing'),
+                    'wal_bytes_after_30s': (wal.get('after_30s') or {}).get('wal_bytes'),
+                    'wal_bytes_max_during': wal.get('max_bytes_during'),
+                    'reader_restarts': (storm.get('reader_final') or {}).get('restarts'),
+                    'reader_state_at_end': (storm.get('reader_final') or {}).get('state')}}
+
+
+def report_b10(result):
+    tree, storm = result.get('host_tree') or {}, result.get('storm') or {}
+    load, budgets, cold = storm.get('machine') or {}, result.get('budgets') or {}, result.get('cold') or {}
+    lines = [f"# Rig b10 · {time.strftime('%Y-%m-%d %H:%M', time.localtime(result['started_at']))}", '',
+             f"- host measured: {tree.get('ref') or tree.get('scripts')} · commit {tree.get('commit')} · tree "
+             f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')} · Reader start override "
+             f"{result['args'].get('reader')} · rows {result['args'].get('rows')} · sync {result['args'].get('sync')}",
+             f"- history {(result.get('clone') or {}).get('written')} records · cold start {cold.get('start_s')} s · the "
+             f"Catalog's first build {cold.get('first_build_s')} s · live {(result.get('live') or {}).get('count')} "
+             f"{(result.get('live') or {}).get('roles')}",
+             f"- load: {result['args'].get('streaming')} streaming for {storm.get('stream_s')} s (started together "
+             f"{(storm.get('streams_started') or {}).get('first_accepted_s')}–"
+             f"{(storm.get('streams_started') or {}).get('last_accepted_s')} s), callers {storm.get('callers')}, one "
+             f"Send a second from the probe; streams outlasted the cases: {storm.get('streams_outlasted_cases')}",
+             f"- machine during the storm: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · "
+             f"all cores busy {load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}",
+             f"- B10: {json.dumps(budgets.get('B10'))}",
+             f"- write-ahead log: {json.dumps(storm.get('wal'))}",
+             f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}", '',
+             '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
+             '| phase | s | B1 hook | B1 perm | B2 Send | B2 host | B6 longest | >50 ms | busy | B3 session | B3 state '
+             '| B4 live cards | B4 live walk | B5 list page | callers failed | Reader handed / refused / busy | CPU core / '
+             'Reader / rig | B\'s probe p99 | case |',
+             '|' + '---|' * 19]
+
+    def p(value):
+        return '' if not value else value.get('p99')
+    for phase in storm.get('phases') or []:
+        n = phase.get('numbers') or {}
+        b1, b2, b3, b4, b5, b6 = (n.get(key) or {} for key in ('B1', 'B2', 'B3', 'B4', 'B5', 'B6'))
+        reader, cpu, callers = n.get('reader') or {}, n.get('cpu_share') or {}, n.get('callers') or {}
+        refused = sum(reader.get(f'refused_{key}') or 0 for key in ('not_running', 'not_answering', 'one_request'))
+        case = {key: value for key, value in (phase.get('case') or {}).items() if key not in ('during',)} \
+            if isinstance(phase.get('case'), dict) else phase.get('case')
+        lines.append(
+            f"| {phase['name']} | {phase['seconds']} | {p(b1.get('hook_ms'))} | {p(b1.get('permission_ms'))} | "
+            f"{p(b2.get('send_ms_caller'))} | {b2.get('send_p99_ms_host')} | {b6.get('longest_step_ms')} | "
+            f"{b6.get('steps_over_50ms')} | {b6.get('busy_fraction')} | {p(b3.get('session_ms'))} | "
+            f"{p(b3.get('state_ms_callers'))} | {p(b4.get('live_cards_ms'))} | {p(b4.get('live_walk_ms_callers'))} | "
+            f"{p(b5.get('list_page_ms_callers'))} | {callers.get('failed')} of {callers.get('calls')} "
+            f"{json.dumps(callers.get('errors'))} | {reader.get('handed_off')} / {refused} / {reader.get('busy')} | "
+            f"{cpu.get('core')} / {cpu.get('reader')} / {cpu.get('rig')} | "
+            f"{(n.get('core_probe') or {}).get('p99_ms')} | {json.dumps(case)[:160]} |")
+    lines += ['', '## Quiet, the Reader on: each read alone, 500 stand-ins idle', '',
+              '| read | n | failed | p50 ms | p99 ms | max ms |', '|---|---|---|---|---|---|']
+    for key, row in (result.get('quiet') or {}).items():
+        lines.append(f"| {key} | {row['count']} | {row['failed']} | {row.get('p50')} | {row.get('p99')} | {row.get('max')} |")
+    return '\n'.join(lines) + '\n'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('w1', 'full', 'crash', 'powercut'))
+    parser.add_argument('mode', choices=('w1', 'full', 'crash', 'powercut', 'b10'))
     parser.add_argument('--out', required=True)
     parser.add_argument('--streaming', type=int, default=150)
     parser.add_argument('--idle', type=int, default=10)
@@ -1164,12 +1545,22 @@ def main(argv=None):
     parser.add_argument('--sync', choices=('inline', 'group'), default=None, help="R2's sync mode for the scratch host")
     parser.add_argument('--kill-after', type=float, default=20, help='crash, powercut: seconds of streaming before the kill')
     parser.add_argument('--split', action='store_true', help="time every core step and commit (CPU and off-CPU)")
+    parser.add_argument('--hold', type=float, default=30, help='b10: seconds of each hold (warm-up; baseline twice it)')
+    parser.add_argument('--freeze', type=float, default=60, help="b10: seconds the Reader is frozen")
+    parser.add_argument('--flood', type=int, default=600, help='b10: callers at once in the flood')
+    parser.add_argument('--slow', type=int, default=16, help='b10: callers that never read their reply')
+    parser.add_argument('--abandoned', type=int, default=64, help='b10: callers that hang up after sending')
     args = parser.parse_args(argv)
+    if args.mode == 'b10':
+        if args.reader == 'off':
+            parser.error('b10 stops and freezes the Reader: it runs with the Reader on')
+        args.reader = 'on'  # the scratch host's start override (ruling 30)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rig = Rig(args)
     try:
-        {'w1': w1, 'full': full, 'crash': crash, 'powercut': lambda rig: crash(rig, power=True)}[args.mode](rig)
+        {'w1': w1, 'full': full, 'crash': crash, 'powercut': lambda rig: crash(rig, power=True),
+         'b10': b10}[args.mode](rig)
     except BaseException as error:
         rig.result['error'] = f'{type(error).__name__}: {error}'
         raise
@@ -1177,7 +1568,8 @@ def main(argv=None):
         rig.close()
         (out / f'{args.mode}.json').write_text(json.dumps(rig.result, indent=1, default=str))
         if 'budgets' in rig.result:
-            (out / f'{args.mode}.md').write_text((report_full if args.mode == 'full' else report)(rig.result))
+            (out / f'{args.mode}.md').write_text({'full': report_full, 'b10': report_b10}.get(args.mode, report)(
+                rig.result))
         elif 'verdict' in rig.result:
             (out / f'{args.mode}.md').write_text(f"# Rig {args.mode}\n\n- host: {rig.result.get('host_tree')}\n- kill: "
                                                  f"{rig.result.get('kill')}\n- restart: {rig.result.get('restart')}\n"

@@ -265,7 +265,8 @@ def attach(host):
 
 
 def render(health, *, limit=40):
-    """The verbs table and the slow steps from one ``health`` answer, as plain text (the rig's report, an operator)."""
+    """The verbs table and the slow steps from one ``health`` answer, as plain text (the rig's report, an operator),
+    and below them line B's Reader, when the host has one: what it was handed and what it refused."""
     lines = []
     load = (health or {}).get('load') or {}
     startup = load.get('startup') or {}
@@ -291,6 +292,8 @@ def render(health, *, limit=40):
                      f"{row['reply_total_bytes'] / 1e6:>10.2f}")
     if len(verbs['rows']) > limit:
         lines.append(f"… {len(verbs['rows']) - limit} more verbs")
+    if health.get('reader'):
+        lines.append('(requests handed off to the Reader are not in this table: see Reader below)')
     if steps.get('available') is False:
         lines.append(f"\nstep recorder unavailable: {steps.get('reason')}")
     if steps['by_step']:
@@ -304,4 +307,34 @@ def render(health, *, limit=40):
             lines.append(f"  {time.strftime('%H:%M:%S', time.localtime(entry['at']))} {entry['ms']:>8.1f} ms "
                          f"{entry['step']}{' [' + entry['verb'] + ']' if entry.get('verb') else ''}"
                          f"{' @ ' + entry['suspended_at'] if entry.get('suspended_at') else ''}")
+    if health.get('reader'):
+        lines += ['', render_reader(health['reader'])]
+    return '\n'.join(lines)
+
+
+def render_reader(reader):
+    """Line B's Reader from ``health.reader`` (its own health part, [ap:BQKQDF] item 37): the requests its front door
+    hands off never reach the verbs table, so its hand-offs, refusals and drops are counted here. The core's counts
+    (hand-offs, refusals) carry across a Reader's restart; the Reader's own (answered, busy, cut, dropped) are this
+    Reader's since it started."""
+    if reader.get('state') == 'failed':
+        return (f"Reader: failed this run ({reader.get('error')}); every verb is answered by the core · stored switch "
+                f"{reader.get('mode')}")
+    refused, dropped = reader.get('refused') or {}, reader.get('dropped') or {}
+
+    def n(table, key):
+        return f"{table.get(key) or 0:,}"
+    lines = [f"Reader: {reader.get('state')} · switch {reader.get('mode')} · pid {reader.get('pid')} (fork parent "
+             f"{reader.get('fork_parent_pid')}, {reader.get('fork_parent')}) · restarts {reader.get('restarts') or 0}"
+             f"{' · spawn failures ' + n(reader, 'spawn_failed') if reader.get('spawn_failed') else ''}",
+             f"  handed off {n(reader, 'handed_off')} · refused at the core: not running {n(refused, 'not_running')} · "
+             f"not answering {n(refused, 'not_answering')} · a second request on a connection {n(refused, 'one_request')}",
+             f"  this Reader: answered {n(reader, 'answered')} · busy {n(reader, 'busy')} · cut {n(reader, 'cut')} · "
+             f"dropped slow {n(dropped, 'slow')} / gone {n(dropped, 'gone')} / idle {n(dropped, 'idle')} · later "
+             f"refused {n(reader, 'later_refused')}",
+             f"  now: queued {n(reader, 'queued')} · running {n(reader, 'running')} · sending {n(reader, 'sending')} · "
+             f"held {n(reader, 'held')} (peak {n(reader, 'held_peak')}) · in flight {n(reader, 'in_flight')}"]
+    for name, child in sorted((reader.get('children') or {}).items()):
+        lines.append(f"  child {name}: {child.get('state')} · pid {child.get('pid')} · restarts "
+                     f"{child.get('restarts') or 0}")
     return '\n'.join(lines)

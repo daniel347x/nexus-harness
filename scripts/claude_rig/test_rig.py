@@ -12,7 +12,9 @@ after a ``git fetch``), ``CLAUDE_RIG_HOST_SCRIPTS`` (a checkout's ``scripts`` fo
 ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host) and ``CLAUDE_RIG_ROWS``
 (``inline``/``file``: R1's rows mode for it), ``CLAUDE_RIG_SYNC`` (``inline``/``group``: R2's sync mode, which
 sets ``CLAUDE_HOST_SYNC`` for the rig's host). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
-time (the commit/sync split in ``split``).
+time (the commit/sync split in ``split``). ``CLAUDE_RIG=b10`` is B10 on the full rig with the Reader on (about twenty
+minutes); its phases take ``CLAUDE_RIG_HOLD`` (30), ``CLAUDE_RIG_FREEZE`` (60), ``CLAUDE_RIG_FLOOD`` (600),
+``CLAUDE_RIG_SLOW`` (16) and ``CLAUDE_RIG_ABANDONED`` (64).
 """
 import os
 import sys
@@ -21,7 +23,7 @@ from pathlib import Path
 import pytest
 
 MODE = os.environ.get('CLAUDE_RIG')
-pytestmark = pytest.mark.skipif(MODE not in ('w1', 'full', 'crash', 'powercut'),
+pytestmark = pytest.mark.skipif(MODE not in ('w1', 'full', 'crash', 'powercut', 'b10'),
                                 reason='the rig runs only when CLAUDE_RIG names a mode')
 
 
@@ -34,7 +36,9 @@ def options():
                       ('CLAUDE_RIG_READER', '--reader'), ('CLAUDE_RIG_RECORDS', '--records'),
                       ('CLAUDE_RIG_SMALL', '--small'), ('CLAUDE_RIG_LIVE', '--live'),
                       ('CLAUDE_RIG_CALLERS', '--callers'), ('CLAUDE_RIG_ROWS', '--rows'),
-                      ('CLAUDE_RIG_SYNC', '--sync'), ('CLAUDE_RIG_KILL_AFTER', '--kill-after')):
+                      ('CLAUDE_RIG_SYNC', '--sync'), ('CLAUDE_RIG_KILL_AFTER', '--kill-after'),
+                      ('CLAUDE_RIG_HOLD', '--hold'), ('CLAUDE_RIG_FREEZE', '--freeze'), ('CLAUDE_RIG_FLOOD', '--flood'),
+                      ('CLAUDE_RIG_SLOW', '--slow'), ('CLAUDE_RIG_ABANDONED', '--abandoned')):
         if os.environ.get(env):
             argv += [flag, os.environ[env]]
     if os.environ.get('CLAUDE_RIG_SPLIT'):

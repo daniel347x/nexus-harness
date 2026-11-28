@@ -35,8 +35,8 @@ permission_every = float(os.environ.get('RIG_PERMISSION_EVERY', '10'))
 cwd = os.getcwd()
 sent = {}             # request_id -> (kind, monotonic sent)
 stats = {'session': session, 'pid': os.getpid(), 'started': time.time(), 'frames': 0, 'lines': 0, 'bytes': 0, 'hook_ms': [],
-         'permission_ms': [], 'context_requests': 0, 'pings': 0, 'streams': 0, 'unanswered': 0, 'late_frames': 0,
-         'initialized_at': None}
+         'permission_ms': [], 'hook_t': [], 'permission_t': [], 'context_requests': 0, 'pings': 0, 'streams': 0,
+         'unanswered': 0, 'late_frames': 0, 'initialized_at': None}
 stream_until = 0.0
 stream_mid = None
 wake = threading.Event()
@@ -166,7 +166,8 @@ def write_report():
         return
     with lock:
         body = dict(stats, unanswered=len(sent), written=time.time())
-        body['hook_ms'], body['permission_ms'] = list(stats['hook_ms']), list(stats['permission_ms'])
+        for key in ('hook_ms', 'permission_ms', 'hook_t', 'permission_t'):
+            body[key] = list(stats[key])
     path = os.path.join(report_dir, session + '.json')
     temporary = path + '.tmp'
     with open(temporary, 'w') as handle:
@@ -261,8 +262,11 @@ def main():
             with lock:
                 entry = sent.pop(rid, None)
             if entry:
-                elapsed = (time.monotonic() - entry[1]) * 1000
-                (stats['hook_ms'] if entry[0] == 'hook' else stats['permission_ms']).append(round(elapsed, 3))
+                # Each answer's round trip and the wall time it arrived (``*_t``, same index): B10 splits B1 by phase.
+                elapsed, kind = (time.monotonic() - entry[1]) * 1000, 'hook' if entry[0] == 'hook' else 'permission'
+                with lock:
+                    stats[kind + '_ms'].append(round(elapsed, 3))
+                    stats[kind + '_t'].append(round(time.time(), 3))
         elif kind == 'user':
             user(event)
     write_report()

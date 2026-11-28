@@ -188,3 +188,31 @@ def test_oc_claude_health_prints_the_table(monkeypatch, capsys):
     assert 'pid 7' in out and 'list' in out and '1,234' in out
     assert oc_claude.main(['health', '--json']) == 0
     assert '"verbs"' in capsys.readouterr().out
+
+
+def test_the_table_shows_the_readers_hand_offs(monkeypatch, capsys):
+    """Line B's hand-off counts ride in health.reader (item 37: the front door's requests never reach the verbs
+    table): the table shows them, a failed fork says so, and --json carries them."""
+    import oc_claude
+    metrics = Metrics()
+    reader = {'mode': 'on', 'state': 'serving', 'pid': 41, 'fork_parent_pid': 40, 'fork_parent': 'alive',
+              'restarts': 1, 'queued': 3, 'held': 2, 'running': 5, 'sending': 1, 'in_flight': 4, 'handed_off': 12345,
+              'refused': {'not_running': 7, 'not_answering': 2048, 'one_request': 1}, 'answered': 9999, 'busy': 300,
+              'cut': 2, 'dropped': {'slow': 16, 'gone': 64, 'idle': 0}, 'later_refused': 0, 'held_peak': 9,
+              'spawn_failed': 0, 'children': {'projector': {'state': 'serving', 'pid': 42, 'restarts': 0}}}
+    health = {'host_pid': 7, 'socket_path': '/rig/h.sock', 'load': {}, **metrics.health(), 'reader': reader}
+    text = render(health)
+    for shown in ('Reader: serving', 'pid 41', 'restarts 1', 'handed off 12,345', 'not running 7',
+                  'not answering 2,048', 'answered 9,999', 'busy 300', 'dropped slow 16 / gone 64', 'in flight 4',
+                  'child projector: serving'):
+        assert shown in text, (shown, text)
+    failed = render({**health, 'reader': {'mode': 'on', 'state': 'failed', 'error': 'OSError: no fork'}})
+    assert 'Reader: failed this run (OSError: no fork)' in failed
+
+    class Connection:
+        pass
+    connection = Connection()
+    connection.health = health
+    monkeypatch.setattr(oc_claude, 'connect', lambda **kwargs: connection)
+    assert oc_claude.main(['health', '--json']) == 0
+    assert '"handed_off": 12345' in capsys.readouterr().out

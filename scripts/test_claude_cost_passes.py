@@ -8,10 +8,13 @@ the same work at 100,000 as at 1,000 (``test_claude_cost_reads.check``: within 1
 events and wall time: the store's connection does not exist yet to count steps on).
 
 The journal tables, per 5,459 records (read-only census of the live store, 2026-11-28 07:10 EST): ``recoveries`` 7
-rows, ``quota_checks`` 63, ``watch_coverage`` 3, ``observer_recoveries`` 59. Every row here is in a terminal state
-(completed, sent, closed, confirmed), so a pass reads it and acts on nothing; bodies are a few hundred bytes (live
-``observer_recoveries`` rows average 2 MB: SQLite's steps count rows and filters, not bytes, so the bound is the
-same and the suite stays small).
+rows, ``quota_checks`` 63, ``watch_coverage`` 3, ``observer_recoveries`` 59; and, for line E's passes and start
+(asked at [ap:BQKQDF] item 87, counted at 5,478 records at 09:25 EST and scaled to the same 5,459): ``observations``
+11,356, ``controls`` 10,481, ``receipts`` 3,852, ``watch_notices`` 123. Every row here is in a terminal state
+(completed, sent, closed, confirmed, success, raced_completion or stopped; the live store also holds armed
+observations, about 39%, kept terminal here so a pass still acts on none), so a pass reads it and acts on nothing;
+bodies are a few hundred bytes (live ``observer_recoveries`` rows average 2 MB and receipts 31 KB: SQLite's steps
+count rows and filters, not bytes, so the bound is the same and the suite stays small).
 
 **Adding a pass is one line** in ``PASSES``: ``Pass(name, run=lambda host, now: ..., known=...)``. ``run`` is called
 inside a running event loop (a pass may create tasks; they are cancelled unrun); ``due(host)`` makes every cadence
@@ -36,7 +39,10 @@ from claude_headless.store import Store
 
 SIZES = tuple(int(size) for size in os.environ.get('CLAUDE_COST_PASS_SIZES', '1000,100000').split(','))
 CENSUS = 5459                                   # the live store's records when its journal tables were counted
-JOURNAL = {'recoveries': 7, 'quota_checks': 63, 'watch_coverage': 3, 'observer_recoveries': 59}
+JOURNAL = {'recoveries': 7, 'quota_checks': 63, 'watch_coverage': 3, 'observer_recoveries': 59,
+           'observations': 11356, 'controls': 10481, 'receipts': 3852, 'watch_notices': 123}
+CONTROLS = (('initialize', 3968), ('mcp_status', 2370), ('get_settings', 1761), ('get_context_usage', 1507),
+            ('end_session', 889))  # the live mix of control subtypes (all success)
 NOW = 1_800_000_000.0
 
 
@@ -48,9 +54,40 @@ def builder(run_dir, **kwargs):
     raise AssertionError('no session is launched by the pass meter')
 
 
-def journal_rows(table, index, sid, rng):
-    """One terminal journal row of ``table`` (key, sid, body): read by its pass, acted on by none."""
+def journal_rows(table, index, sid, rng, cursor=None):
+    """One terminal journal row of ``table`` (key, sid, body): read by its pass, acted on by none. ``cursor`` is a
+    valid durable cursor of the fixture store (its events are empty)."""
     stamp = NOW - rng.uniform(0, 365 * 86400)
+    eid = 'cc-' + sid
+    if table == 'observations':
+        key = 'obs-' + uuid.UUID(int=rng.getrandbits(128)).hex[:16]
+        status = 'raced_completion' if rng.random() < 6217 / 6960 else 'stopped'  # the live split of the terminal two
+        return key, '', {'schema': 1, 'observation_id': key, 'status': status, 'kind': 'unclassified',
+                         'owner': {'session': eid, 'generation': 1, 'task_id': f'task-{index}', 'run_id': f'run-{index}'},
+                         'processes': [], 'detachable': False, 'obligations': [], 'watched_work': [],
+                         'terminal_evidence': [{'status': 'completed', 'cursor': cursor, 'run_id': f'run-{index}'}],
+                         'outcome': {'task': ['completed'], 'observation_ended': True}, 'created_at': stamp,
+                         'updated_at': stamp + 60, 'last_event_cursor': cursor, 'detail': 'x' * 200}
+    if table == 'controls':
+        key = 'req-' + uuid.UUID(int=rng.getrandbits(128)).hex[:16]
+        subtype = rng.choices([name for name, _ in CONTROLS], [weight for _, weight in CONTROLS])[0]
+        return key, sid, {'request_id': key, 'subtype': subtype, 'generation': 1, 'status': 'success',
+                          'intent_cursor': cursor, 'response': {}, 'response_cursor': cursor, 'response_at': stamp,
+                          'detail': 'x' * 200}
+    if table == 'receipts':
+        mid = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+        return mid, sid, {'execution_id': eid, 'generation': 1, 'message_uuid': mid, 'status': 'completed',
+                          'completed': True, 'durable': True, 'written': True, 'acknowledged': True, 'started': True,
+                          'queued': False, 'results': [{'subtype': 'success', 'cursor': cursor}], 'lifecycle': [],
+                          'intent_cursor': cursor, 'settlement_cursor': cursor, 'queued_at': stamp,
+                          'detail': 'x' * 200}
+    if table == 'watch_notices':
+        key = uuid.UUID(int=rng.getrandbits(128)).hex
+        return key, '', {'notice_id': key, 'revision': index + 1, 'recipient': eid, 'attempt': 0,
+                         'message_uuid': str(uuid.UUID(int=rng.getrandbits(128), version=4)),
+                         'status': 'sent' if rng.random() < 108 / 115 else 'superseded', 'created_at': stamp,
+                         'generation': 1, 'attempted': stamp, 'submitted': 'watch coverage notice',
+                         'receipt': {'status': 'completed'}}
     if table == 'recoveries':
         rid = 'rec-' + uuid.UUID(int=rng.getrandbits(128)).hex[:12]
         return rid, sid, {'execution_id': 'cc-' + sid, 'recovery_id': rid, 'status': 'completed', 'reason': 'crash',
@@ -85,9 +122,10 @@ def build(root, n):
                 record['archived'] = {'at': int((NOW - age + 3600) * 1000), 'key': 'claude:' + sid, 'by': 'rig'}
             store.put('sessions', sid, record)
             sids.append(sid)
+        cursor = store.cursor(0)
         for table, per_census in JOURNAL.items():
             for index in range(math.ceil(per_census * n / CENSUS)):
-                key, sid, body = journal_rows(table, index, sids[index % len(sids)], rng)
+                key, sid, body = journal_rows(table, index, sids[index % len(sids)], rng, cursor)
                 store.put(table, sid, body, key)
     store.db.close()
 
