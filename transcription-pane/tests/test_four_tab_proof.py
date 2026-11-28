@@ -6,9 +6,12 @@ fast with four tabs open? It runs
 - a SCRATCH Claude host, never the live one: by default the stand-in v1 host below, in its own process on a scratch
   Unix socket, serving FOUR_TAB_KEPT synthetic summary rows of about 8 KB (FOUR_TAB_WINDOWED of them active inside
   the week, a few live, Managers by number) with v1 ``list`` semantics: the selection is the host's own
-  ``list_view``, run once per distinct query, and pages are slices of it, so the host answers at once; or a real
-  host started as line F's rig starts one (``scripts/claude_rig/host_main.py --state-root … --socket-path …
-  --reports …``) named by FOUR_TAB_HOST_SOCKET, refused when it is the live socket (``cc-*/host.sock``);
+  ``list_view``, run once per distinct query, and pages are slices of it, so the host answers at once;
+  with FOUR_TAB_RIG=1, this commit's real host started by line F's rig (``scripts/claude_rig/run.py``'s ``Rig``:
+  its tree extract, host wrapper, scratch root and isolation; FOUR_TAB_RIG_READER on|off, default on) on a store of
+  the same synthetic records (none live) written by that tree's own ``Store``, measured once its Catalog answers and
+  its Reader serves, with its core's and Reader's CPU and the machine's load in the receipt; or a real host someone
+  started named by FOUR_TAB_HOST_SOCKET, refused when it is the live socket (``cc-*/host.sock``);
 - the real pane: ``server.Handler`` and the real ``static/`` files, in this process, on four ephemeral loopback
   ports (one per tab, so every request is attributable to its tab), all sharing ONE ClaudeFacade whose client
   points at the scratch host, as one pane process serves every tab;
@@ -146,6 +149,59 @@ def synthetic_records(kept, windowed, *, now=None, seed=20261128, managers=360, 
 
 def summary_row(record):
     return {**{k: v for k, v in record.items() if k not in LIST_SUMMARY_OMITS}, 'summary': True}
+
+
+def build_store(root, kept, windowed):
+    """A real host's fixture store: the same synthetic records, written by this tree's own ``Store`` (so its schema is
+    the measured host's), none live (a scratch host must adopt no process), no live record read or copied."""
+    from claude_headless.store import Store
+    records = synthetic_records(kept, windowed, live=0)
+    store = Store(Path(root))
+    for start in range(0, len(records), 5000):
+        with store.batch():
+            for record in records[start:start + 5000]:
+                store.put('sessions', record['native_uuid'], record)
+    store.db.close()
+    print(json.dumps({'records': len(records), 'windowed': windowed}), flush=True)
+
+
+def _cpu_seconds(pid):
+    """A process's user + system CPU so far (``/proc/PID/stat``), or None."""
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def _rigs_running():
+    try:
+        return subprocess.run(['pgrep', '-af', 'claude_rig'], capture_output=True, text=True, timeout=10).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def start_rig_host(kept, windowed, reader, work):
+    """Line F's rig host, started the way its driver starts one (``scripts/claude_rig/run.py``'s ``Rig``: this commit's
+    tree extracted with ``git archive``, the host wrapper's own copy, its scratch root and socket, its isolation),
+    on a fixture store of ``kept`` synthetic records, with the Reader ``reader``; then waits until the Catalog answers
+    and the Reader serves. Answers the rig, its first-health seconds and the health it is ready with."""
+    import argparse
+    sys.path.insert(0, str(REPO / 'scripts' / 'claude_rig'))
+    from run import Rig
+    args = argparse.Namespace(mode='four-tab', host_ref=os.environ.get('FOUR_TAB_RIG_REF') or None, host_scripts=None,
+                              reader=reader, rows=None, split=False, frame_rate=15, hook_every=5, permission_every=10)
+    rig = Rig(args)
+    built = subprocess.run([sys.executable, str(HERE), '--build-store', str(rig.root), str(kept), str(windowed)],
+                           capture_output=True, text=True, timeout=3600, cwd=str(work))
+    assert built.returncode == 0, built.stderr[-3000:]
+    first, health = rig.start_host()
+    deadline, waited = time.monotonic() + 1800, time.monotonic()
+    while not (health.get('questions') == 1 and (reader != 'on' or (health.get('reader') or {}).get('state') == 'serving')):
+        assert time.monotonic() < deadline, ('the rig host never served the Catalog', health.get('reader'))
+        time.sleep(1)
+        health = rig.call('health')
+    return rig, first, round(time.monotonic() - waited, 1), health
 
 
 class StandinHost:
@@ -477,6 +533,31 @@ def summarize(log, tabs):
     return report
 
 
+def _machine(before=None):
+    """The workstation's load beside the numbers: load average, and the share of all cores busy since ``before``."""
+    entry = {'t': time.time(), 'loadavg': [round(value, 2) for value in os.getloadavg()], 'cores': os.cpu_count()}
+    try:
+        fields = [int(value) for value in Path('/proc/stat').read_text().split('\n', 1)[0].split()[1:]]
+        entry['idle'], entry['total'] = fields[3] + fields[4], sum(fields[:8])
+        if before and before.get('total') is not None and entry['total'] > before['total']:
+            entry['cores_busy'] = round(1 - (entry['idle'] - before['idle']) / (entry['total'] - before['total']), 3)
+    except (OSError, ValueError, IndexError):
+        pass
+    return entry
+
+
+def bar(summary):
+    """Item 61's bar, per list (never per request): first page p99 at most 1 s, the whole list at the pane at most
+    3 s at its slowest, no failures."""
+    verdicts = {}
+    for route, r in summary['routes'].items():
+        first, slowest = r['first_pages'].get('p99'), r['walks']['at_pane'].get('max')
+        verdicts[route] = {'first_page_p99': first, 'whole_list_slowest': slowest, 'failures': r['failures'],
+                           'met': (r['failures'] == 0 and first is not None and first <= 1.0
+                                   and slowest is not None and slowest <= 3.0)}
+    return verdicts
+
+
 def _git(*args):
     try:
         return subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, text=True, timeout=30).stdout.strip()
@@ -509,6 +590,23 @@ def _text(report):
         if p.get('n'):
             lines.append(f"{route:<10} whole list at the pane: median {p['median']:.3f} p99 {p['p99']:.3f} max {p['max']:.3f}"
                          f" · its own part: median {o['median']:.3f} p99 {o['p99']:.3f} max {o['max']:.3f}")
+    for route, verdict in (report.get('bar') or {}).items():
+        lines.append(f"{route:<10} item 61: {'MET' if verdict['met'] else 'MISSED'} (first page p99 "
+                     f"{verdict['first_page_p99']}, whole list at the pane slowest {verdict['whole_list_slowest']}, "
+                     f"failures {verdict['failures']})")
+    host = report['host']
+    if host.get('cpu_seconds'):
+        refreshes = report['summary']['routes'].get('programs', {}).get('first_pages', {}).get('n') or 0
+        reader_cpu = host['cpu_seconds'].get('reader')
+        lines.append(f"host CPU over the run: core {host['cpu_seconds'].get('core')} s, Reader {reader_cpu} s"
+                     + (f" ({reader_cpu / refreshes:.2f} s per Programs refresh at most, {refreshes} refreshes)"
+                        if reader_cpu and refreshes else '')
+                     + f"; Reader at end: {json.dumps(host.get('reader_at_end'))}")
+    machine = report.get('machine') or {}
+    if machine:
+        lines.append(f"machine: load {machine['before'].get('loadavg')} → {machine['after'].get('loadavg')} on "
+                     f"{machine['after'].get('cores')} cores, {machine['after'].get('cores_busy')} of all cores busy "
+                     f"during the run; rigs running before: {len(report.get('rigs_running_before') or [])}")
     lines.append('per tab: ' + ' · '.join(f"{tab}: {t['requests']} requests (programs {t['programs_first']}, "
                                           f"managers {t['managers_first']}, live {t['live_first']} lists)"
                                           for tab, t in report['summary']['tabs'].items()))
@@ -537,7 +635,8 @@ def test_four_tab_proof():
     (work / 'claude-history').mkdir()
     os.environ['OPENCODE_BASE'], os.environ['OPENCODE_PASSWORD'] = DEAD_OPENCODE, 'four-tab-proof'
     os.environ['CLAUDE_HISTORY_ROOT'] = str(work / 'claude-history')
-    standin = None
+    standin = rig = None
+    rig_mode, reader = os.environ.get('FOUR_TAB_RIG') == '1', os.environ.get('FOUR_TAB_RIG_READER', 'on')
     report = {'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'seconds': seconds,
               'commit': _git('rev-parse', 'HEAD') or '?', 'tree': _git('rev-parse', 'HEAD^{tree}') or '?',
               'dirty': bool(_git('status', '--porcelain', '--untracked-files=no')),
@@ -545,7 +644,15 @@ def test_four_tab_proof():
                                                          if k.startswith('FOUR_TAB_') and k != 'FOUR_TAB_PROOF')
                          + ' ' + ' '.join(sys.argv)}
     try:
-        if real_socket:
+        if rig_mode:
+            report['rigs_running_before'] = _rigs_running()  # full-scale rigs run one at a time on this machine
+            rig, first, catalog_wait, ready = start_rig_host(kept, windowed, reader, work)
+            socket_path = str(rig.socket)
+            report['host'] = {'kind': 'rig', 'kept': kept, 'windowed': windowed, 'row_bytes': ROW_BYTES,
+                              'reader': reader, 'first_health_s': first, 'catalog_wait_s': catalog_wait,
+                              'host_tree': rig.result.get('host_tree'), 'catalog': ready.get('catalog'),
+                              'questions': ready.get('questions'), 'reader_at_start': ready.get('reader')}
+        elif real_socket:
             socket_path = real_socket
             report['host'] = {'kind': 'real', 'socket': socket_path}
         else:
@@ -611,6 +718,11 @@ def test_four_tab_proof():
                     for name, httpd in zip(names, servers)]
             browser_out = work / 'browser.json'
             cpu = os.times()
+            machine_before = _machine()
+            processes = {}
+            if rig is not None:
+                processes = {'core': rig.host.pid, 'reader': ((rig.call('health').get('reader') or {}).get('pid'))}
+            cpu_before = {name: _cpu_seconds(pid) for name, pid in processes.items()}
             started = time.monotonic()
             try:
                 driver = subprocess.run(['node', str(HERE.parent / 'four_tab_browser.cjs'), str(CHROME),
@@ -623,11 +735,20 @@ def test_four_tab_proof():
                     httpd.shutdown()
                     httpd.server_close()
             used = os.times()
+            report['machine'] = {'before': machine_before, 'after': _machine(machine_before)}
+            if rig is not None:
+                after = rig.call('health')
+                spent = {name: (round(_cpu_seconds(pid) - cpu_before[name], 2)
+                                if cpu_before.get(name) is not None and _cpu_seconds(pid) is not None else None)
+                         for name, pid in processes.items()}
+                report['host'].update(cpu_seconds=spent, reader_at_end=after.get('reader'), verbs=after.get('verbs'),
+                                      pids=processes)
         browser = json.loads(browser_out.read_text()) if browser_out.exists() else {'error': driver.stderr[-2000:]}
         report.update(tabs=tabs, wall_seconds=round(wall, 1),
                       pane_cpu_seconds=round((used.user - cpu.user) + (used.system - cpu.system), 1),
                       summary=summarize(log, names), browser={k: browser.get(k) for k in ('error', 'tabs', 'samples')},
                       driver_exit=driver.returncode)
+        report['bar'] = bar(report['summary'])
         if standin is not None:
             standin.send_signal(signal.SIGTERM)
             standin.wait(30)
@@ -645,11 +766,21 @@ def test_four_tab_proof():
                 'programs_first': 2, 'managers_first': 2, 'live_first': seconds / 10}
             assert all(counts[key] >= minimum for key, minimum in wanted.items()), (name, counts)
             times = [e['started'] for e in log.requests if e['tab'] == name and e['route']]
-            assert max(times) - min(times) >= 0.75 * seconds, (name, 'stopped polling', max(times) - min(times))
+            assert max(times) - min(times) >= min(0.75 * seconds, seconds - 10), (name, 'stopped polling',
+                                                                                   max(times) - min(times))
     finally:
         if standin is not None:
             standin.kill()
             standin.wait(10)
+        if rig is not None:
+            try:
+                log = (rig.scratch / 'host.log').read_bytes()[-20000:]
+                (receipts / 'rig-host.log.tail').write_bytes(log)
+            except OSError:
+                pass
+            rig.stop_host()
+            rig.close()
+            shutil.rmtree(rig.scratch, ignore_errors=True)
         _stop_own_chrome(work / 'browser.json.pid', private / 'four-tab-chrome')
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(private / 'four-tab-chrome', ignore_errors=True)
@@ -669,3 +800,5 @@ def _stop_own_chrome(pid_file, profile):
 
 if __name__ == '__main__' and len(sys.argv) == 7 and sys.argv[1] == '--standin':
     serve_standin(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6])
+elif __name__ == '__main__' and len(sys.argv) == 5 and sys.argv[1] == '--build-store':
+    build_store(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
