@@ -1501,7 +1501,8 @@ Table `cards` (`scripts/claude_headless/catalog/`): one row per decodable sessio
 record write; the session is repaired by the next background step. `catalog_meta` holds the change number (`version`),
 the store token, the rules version, the rowid watermark and the rollout switch (`reader`). An activity-only change is
 coalesced: written with the next other change, or by the first write a second or more later. The live fields
-`Host.state` adds ride on the card and are touched when they change with no record write.
+`Host.state` adds ride on the card and are touched when they change with no record write. They are one core's memory: a
+restarted core clears the ones its predecessor left (listed in `catalog_meta`, never a scan) and restages what it adopts.
 
 A first build, a repair after another writer (rows past the watermark), and a restage after a rules change run in
 background steps of about 12 ms, never at start-up. Until every record has its card, `health` does not announce

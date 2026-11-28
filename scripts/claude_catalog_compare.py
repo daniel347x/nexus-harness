@@ -1,7 +1,8 @@
 """Line A's live-store comparison (contract rev 1 [ap:HHYXMF] §4, §8, §11): the Catalog's answers against today's, on
 a scratch copy of the live store's small tables, the live store itself opened read-only and never written.
 
-    bash scripts/oc.sh claude_catalog_compare --scratch /home/me/oc-scratch-line-a/compare   (or python3 -m …)
+    python3 -I scripts/claude_catalog_compare.py --scratch /home/me/oc-scratch-line-a/compare
+    (not an oc_* script: oc.sh does not launch it)
 
 It opens ``host.sqlite3`` with ``mode=ro`` and ``query_only``, copies only ``sessions`` and the few rows today's answers
 read (``meta``; each record's pending recovery, last receipt and newest background result) into a scratch store on
