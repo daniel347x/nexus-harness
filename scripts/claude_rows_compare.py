@@ -591,7 +591,7 @@ def proof_sample(store, args):
         for sid in candidates:
             if picked >= args.sample:
                 break
-            if sid in chosen or rows_eligibility(store, sid) is not None or idle_reason(store, sid, args):
+            if sid in chosen or rows_eligibility(store, sid) is not None or file_reason(store, sid, args):
                 continue
             if store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] > args.max_events:
                 continue
@@ -600,9 +600,13 @@ def proof_sample(store, args):
     return chosen
 
 
-def idle_reason(store, sid, args):
-    """'live' while a conversation's newest event is younger than ``--idle-seconds`` (0: no bound): it may move under
-    the proof."""
+def file_reason(store, sid, args):
+    """Why the file proof leaves an eligible conversation out: 'tombstone' (a forgotten record, which the Projector
+    never projects or seeds, so file and inline both answer its legacy set), or 'live' while its newest event is
+    younger than ``--idle-seconds`` (0: no bound), since it may move under the proof."""
+    archived = store.db.execute("SELECT json_extract(record,'$.archived') FROM sessions WHERE sid=?", (sid,)).fetchone()
+    if archived is not None and archived[0] not in (None, 0):
+        return 'tombstone'
     if not args.idle_seconds:
         return None
     newest = store.db.execute('SELECT time FROM events WHERE sid=? ORDER BY seq DESC LIMIT 1', (sid,)).fetchone()
@@ -654,13 +658,12 @@ def file_read_only(args):
     projector = importlib.import_module('claude_headless.projector')
     if not Path(projector.__file__).resolve().is_relative_to(tree):
         raise ValueError('reference-tree import was shadowed by an already imported module')
-    started = time.time()
     store = open_copy(storage.Store, root, root)  # mode=ro, one snapshot for choosing
     try:
         sids = proof_sample(store, args)
         included, excluded = [], []
         for sid in sids:
-            reason = rows_eligibility(store, sid) or idle_reason(store, sid, args)
+            reason = rows_eligibility(store, sid) or file_reason(store, sid, args)
             if reason is None:
                 included.append(sid)
             else:
@@ -669,7 +672,7 @@ def file_read_only(args):
     finally:
         store.db.rollback()
         store.db.close()
-    events = 0
+    events, started = 0, time.time()
     numbers = projector.main(None, {'root': str(root), 'rows_path': str(rows_path), 'sessions': included,
                                     'until_idle': True}) if included else None
     projected_s = round(time.time() - started, 3)

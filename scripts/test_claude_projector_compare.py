@@ -120,6 +120,19 @@ def test_a_conversation_that_moves_under_the_proof_is_named_and_not_compared(sto
     assert {'sid': SID2, 'reason': 'moved:events'} in report['excluded'] and report['compared_sessions'] == 1
 
 
+def test_a_tombstone_is_named_and_never_projected(store_root):
+    """A forgotten record whose events remain (the live store holds such): the Projector never projects or seeds it,
+    so the proof names it rather than counting a missing set as a failure."""
+    db = sqlite3.connect(store_root / 'host.sqlite3')
+    db.execute("UPDATE sessions SET record=json_set(record,'$.archived',json('{\"at\":1,\"by\":\"forget\"}')) WHERE sid=?",
+               (SID2,))
+    db.commit()
+    db.close()
+    result, report, sets = run(store_root, '--sessions', 'all')
+    assert result == report['exit'] == 0 and report['compared_sessions'] == 1 and sets == [SID]
+    assert {'sid': SID2, 'reason': 'tombstone'} in report['excluded'] and report['failed'] == []
+
+
 def test_a_scratch_rows_path_is_refused_inside_the_live_state_root(store_root, monkeypatch):
     monkeypatch.setattr(host_module, 'STATE_ROOT', store_root)
     names = sorted(p.name for p in store_root.iterdir())
