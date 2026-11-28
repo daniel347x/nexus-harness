@@ -877,7 +877,7 @@ class _WorkerLink(ChildLink):
         attached = self.state == 'serving' and self.front.state == 'serving' and self.epoch == self.front.epoch
         return {'role': self.role, 'slot': self.slot, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
                 'attached': attached,  # busy: the front has given it a request it has not answered yet
-                'busy': attached and f'{self.role}-{self.slot}' in (self.front.status.get('busy') or ()),
+                'busy': attached and f'{self.role}-{self.slot}' in (self.front.status.get('holding') or ()),
                 'answered': numbers.get('answered', 0), 'cpu_s': self.numbers.get('cpu_s'),  # its last word, kept
                 'rss_mb': numbers.get('rss_mb')}                                            # until the next one starts
 
@@ -1798,8 +1798,8 @@ class _Reader:
         queued = self._queued()
         message = {'op': op, 'pid': os.getpid(), 'taken': self.taken, 'queued': queued,
                    'running': max(0, self.pending - queued), 'held': len(self.held), 'sending': len(self.sending),
-                   'workers': len(self.workers),
-                   'busy': sorted(f'{w.role}-{w.slot}' for w in self.workers.values() if w.job is not None),
+                   'workers': len(self.workers),  # holding: the workers the front has given a request not answered yet
+                   'holding': sorted(f'{w.role}-{w.slot}' for w in self.workers.values() if w.job is not None),
                    **_usage(), **self.counts}
         try:
             self.sock.send(json.dumps(message).encode(), socket.MSG_DONTWAIT)

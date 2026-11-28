@@ -128,7 +128,8 @@ def test_b10_the_reader_killed_frozen_flooded_and_slow_leaves_the_core_answering
             numbers['stopped']['health'] = probe.result()
             frozen = case_frozen(sock, 60, during=lambda: {'health': _probe(sock, 60).result(),
                                                            'wal_worst': wal_state(root)})
-            numbers['frozen'] = {**frozen['during'], 'pid': frozen['frozen_pid'], 'loop_lag_ms': loop_lag(sock)}
+            numbers['frozen'] = {**frozen['during'], 'pid': frozen['frozen_pid'], 'loop_lag_ms': loop_lag(sock),
+                                 'slow_steps': health(sock).get('slow_steps')}  # which core step, if one was long
             until(lambda: health(sock)['reader']['in_flight'] < 32, timeout=60)
             probe = _probe(sock, 8)
             numbers['flooded'] = case_flooded(sock, storm_packet, callers=600)
