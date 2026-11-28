@@ -15,14 +15,15 @@ DEAD = {'pid': 2 ** 30 + 7, 'start_ticks': '1', 'boot_id': 'not-this-boot'}  # n
 
 def snapshot(store):
     """Every table but meta and the Catalog's own attach bookkeeping (catalog_meta: its clock anchor moves at every
-    attach), order-free: what a walk could have written. A card's record_rowid is left out as a record's own rowid is
-    (SELECT * omits it): a record rewritten unchanged takes a new rowid, and its card follows it ([ap:BQKQDF] 95)."""
+    attach), order-free: what a walk could have written. A card's record_rowid and version are left out as a record's
+    own rowid is (SELECT * omits it): a record rewritten unchanged takes a new rowid, its card follows it, and a
+    finished record's card is written again with the next version ([ap:BQKQDF] 95, 97(1)); its contents still count."""
     tables = [r[0] for r in store.db.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta','sqlite_sequence','catalog_meta')")]
 
     def columns(table):
         return ', '.join(r[1] for r in store.db.execute(f'PRAGMA table_info({table})')
-                         if not (table == 'cards' and r[1] == 'record_rowid'))
+                         if not (table == 'cards' and r[1] in ('record_rowid', 'version')))
     return {t: sorted(repr(tuple(row)) for row in store.db.execute(f'SELECT {columns(t)} FROM {t}')) for t in tables}
 
 

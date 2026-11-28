@@ -8,6 +8,7 @@ facts and the in-flight retirements ([ap:BQKQDF] 95) cost the same steps and eve
 ``test_start_costs_the_same_whatever_is_kept`` keeps its ``known=`` for that. Also measured: the one UPDATE a record
 write whose card does not change now makes (95 (ii)), beside a whole record write, for R2.13's F.
 """
+import asyncio
 import json
 import math
 import sqlite3
@@ -85,8 +86,11 @@ def test_a_card_that_does_not_change_follows_its_records_rowid_at_one_small_upda
     primary-key UPDATE (no version), so a card behind its record means another writer only. Its cost beside a whole
     record write (encode, write, card stage, commit), for R2.13's F."""
     host = started[max(started)]
-    sid = host.store.db.execute("SELECT sid FROM cards WHERE phase='finished' LIMIT 1").fetchone()[0]
-    record = host.store.get('sessions', sid)
+    sid = str(uuid.uuid4())
+    record = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'role': 'worker', 'state': 'ready',
+              'owner': 'host', 'first_launched_at': 1, 'last_activity_at': 2, 'pending_message_uuids': []}
+    host.store.put('sessions', sid, record)  # live: §2's coalescing and the no-change skip are for live records (97(1))
+    assert host.store.db.execute('SELECT phase FROM cards WHERE sid=?', (sid,)).fetchone()[0] == 'live'
     version = host.catalog.version
 
     def write():
@@ -116,3 +120,23 @@ def test_a_card_that_does_not_change_follows_its_records_rowid_at_one_small_upda
     record_property('cost', json.dumps({'update': update, 'record_write': whole}))
     print('card rowid UPDATE', update, 'whole record write', whole)
     assert update['sql_steps'] <= 200 and update['sql_steps'] < whole['sql_steps']
+
+
+def test_a_finished_record_written_again_moves_its_version_into_changes(tmp_path):
+    """[ap:BQKQDF] 97(1): a finished record rewritten with equal card bytes still writes its card, so ``version`` moves
+    and ``changes`` names it (the App's mirror keeps finished rows exact); a live record's equal rewrite stays skipped."""
+    from test_claude_forget import ended
+    from test_claude_rows_backfill import close as close_host, host_at
+    host = host_at(tmp_path)
+    try:
+        record = ended(host)
+        live = ended(host, owner='host', state='ready')
+        before = host.catalog.version
+        host.store.put('sessions', record['native_uuid'], record)  # equal card bytes
+        assert host.catalog.version == before + 1
+        answer = asyncio.run(host.dispatch({'method': 'changes', 'params': {'since': before}}))
+        assert [row['execution_id'] for row in answer['rows']] == [record['execution_id']]
+        host.store.put('sessions', live['native_uuid'], live)  # a live record's equal rewrite: skipped, as before
+        assert host.catalog.version == before + 1
+    finally:
+        close_host(host)

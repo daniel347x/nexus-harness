@@ -355,12 +355,15 @@ class Cards:
         return signature(columns, json.loads(row[-1])), columns['recency'], -math.inf
 
     def stage_record(self, sid, record, rowid, *, force=False):
-        """Derive and, unless coalescing or no change says otherwise, write one record's card (open transaction)."""
+        """Derive and, unless coalescing or no change says otherwise, write one record's card (open transaction).
+        Coalescing and the no-change skip are for live records only (§2's streaming sessions): a record that is not
+        live always writes its card, so ``version`` moves at every write of a finished record and ``changes`` names
+        it ([ap:BQKQDF] 97(1): the App's mirror follows ``changes`` to keep finished rows exact)."""
         columns, body = derive(record, self.live_of(sid))
         self.pending.discard(sid)
         now = self.host.monotonic()
         mark = signature(columns, body)
-        if not force:
+        if not force and columns['phase'] == 'live':
             last = self.last_written(sid)
             if last is not None and last[0] == mark:
                 deferred = last[1] != columns['recency']
