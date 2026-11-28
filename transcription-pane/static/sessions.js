@@ -852,14 +852,18 @@
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One per-render activity map drives badges counts Running now and minimal paths: OpenCode busy turns take precedence, idle owners of freshly observed shells are waiting, and known-idle ancestors may infer child waiting; Claude keeps host turn/task evidence.,
+    //   comment=One per-render activity map drives badges counts Running now and minimal paths: OpenCode busy turns take precedence, idle owners of freshly observed shells are waiting, and known-idle ancestors may infer child waiting; Claude keeps host turn/task evidence. Each session's subagent rows come from one index of state.inventory built per call in one pass (list order; never kept past the call).,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
       const entry=(own='quiet',kids={busy:0,waiting:0},agents=0)=>({own,kids,agents,any:own!=='quiet' || kids.busy+kids.waiting+agents>0});
+      // state.inventory's subagent rows by parent UUID, in list order: one pass over the list as it stands for this call,
+      // so nativeAgents reads each parent's rows instead of scanning the whole list once per session. Never kept.
+      const subagentsOf=new Map();
+      for(const r of state.inventory)if(role(r)==='subagent'){const rows=subagentsOf.get(r.parentUuid);if(rows)rows.push(r);else subagentsOf.set(r.parentUuid,[r]);}
       const nativeAgents=parent=>{
         const identity=identityOf(parent),running=runningAgents(parent);parents.add(identity);
-        const rows=[...state.inventory.filter(r=>role(r)==='subagent' && r.parentUuid===parent.uuid),
+        const rows=[...(subagentsOf.get(parent.uuid) || []),
           ...(state.childCache.get(parent.sessionRef)?.rows || []),...(identityOf(state.childParent)===identity?state.children:[])];
         const ids=new Set([...running,...rows.map(r=>r.agentId).filter(id=>typeof id==='string')]);
         for(const id of ids)map.set('a:'+identity+':'+id,entry(running.has(id)?'busy':'quiet'));
