@@ -18,6 +18,10 @@ are counted.
 - **The same shapes on line F's window store** (``CARD_WALKS``, line F's leg 2: 500,000 records, 10 active in the last
   hour, 50,010 in the 14-day window, nothing kept), every page metered and judged by line F's own ``check_walk``. The
   list is empty until line F's leg 2 is on this branch (``WINDOW_STORE``).
+- **A union of keys** (``UNION_WALKS``, [ap:BQKQDF] 107): a fixed-size ``programs`` union (``build_union``: 367
+  programs of 12, the shape of line D's Programs week, the same at every size), alone and with ``live`` and one id,
+  every page metered: line F's ``check_walk`` at each size (later pages within the fixed page bound, the whole walk
+  within c·W) and its ``check`` across sizes (the first page, page 2 and a middle page within 1.2 times).
 - **A record write** adds the same few steps at every size and no commit. **The first full build at 100,000** runs in
   bounded background steps (B6), and its attach does no build on the start-up path (B7).
 - **Item 78** ([ap:BQKQDF] 65, 78): ``quota`` answers by login, never refused; its bytes and cost at 28, 64 and 500
@@ -26,8 +30,8 @@ are counted.
 **How another line runs these cases.** Each case is ``ask(t) -> answer`` on a target with ``t.ro`` (any read-only
 connection on the fixture store), ``t.fx`` (line F's ``Fixture``) and ``t.head`` (the store's card version, for
 ``changes``). Line F: ``PREPARE.append(prepare_cards)`` gives every fixture store its cards. ``FIXED`` and
-``SPARSE_CASES`` are ``cost.Case`` objects its ``check`` judges as they stand, and ``CARD_WALKS`` are its own ``Walk``
-objects. ``STORE_WALKS`` are judged by ``check_store_walk`` here, and the sparse shape is ``build_sparse``. Line B: the
+``SPARSE_CASES`` are ``cost.Case`` objects its ``check`` judges as they stand, and ``CARD_WALKS`` and ``UNION_WALKS``
+are its own ``Walk`` objects (``UNION_WALKS`` on ``build_union``'s store). ``STORE_WALKS`` are judged by ``check_store_walk`` here, and the sparse shape is ``build_sparse``. Line B: the
 same cases, with ``t.ro`` a Reader worker's connection; the functions they call (``catalog.list_v1`` and the six
 questions) are the Reader's code, unchanged. ``CLAUDE_CATALOG_COST_REPORT=/path.json`` writes every measurement into
 one JSON file. No test reads ``cards``: every answer comes through the Catalog's entry points.
@@ -284,6 +288,38 @@ CARD_WALKS = [] if not WINDOW_STORE else [
 ]
 """§8's sparse window and large selection on line F's window store, judged by its ``check_walk`` (every page)."""
 
+UNION_PROGRAMS, UNION_MEMBERS = 367, 12   # line D's Programs week: the 367 programs the pane asks for, a dozen each
+UNION_W = UNION_PROGRAMS * UNION_MEMBERS  # 4,404 rows at every size
+UNION_CORES = [f'U{index:05d}' for index in range(UNION_PROGRAMS)]
+
+
+def build_union(root, n):
+    """Line F's records (``cost.synthetic``) with UNION_W of the history moved into UNION_PROGRAMS programs of
+    UNION_MEMBERS each, the same at every size, their ids scattered through the table among all the rest (whose 500
+    programs grow with history): a fixed-size ``programs`` union."""
+    rng = random.Random(n)
+    records = cost.synthetic(n, NOW, rng)
+    for index, record in enumerate(records[cost.LIVE + cost.MANAGERS:][:UNION_W]):
+        record['program'] = f'[ap:{UNION_CORES[index % UNION_PROGRAMS]}]'
+    fx = write_store(root, records)
+    fx.live_ids = fx.all_ids[:cost.LIVE]
+    return fx
+
+
+def union_page(t, params):
+    """One page of a union that also names the store's last id (neither in the union's programs nor live)."""
+    return cards_page(t, {**params, 'execution_ids': [t.fx.all_ids[-1]]})
+
+
+UNION_WALKS = [
+    cost.Walk(f'cards: v1 list a programs union ({UNION_PROGRAMS} programs of {UNION_MEMBERS}), summary',
+              *cost.walk_of(cards_page, programs=UNION_CORES, summary=True, paged=True), selected=lambda t: UNION_W),
+    cost.Walk('cards: v1 list a programs union with live and one id, full rows',
+              *cost.walk_of(union_page, programs=UNION_CORES, live=True, paged=True),
+              selected=lambda t: UNION_W + cost.LIVE + 1),
+]
+"""§8's large-selection clause for a union of keys ([ap:BQKQDF] 107), on ``build_union``'s store at every size."""
+
 
 def walk_pages(t, params):
     """Every page of one paged selection, as the client walks it, from a fresh plan: (rows, pages, cursors)."""
@@ -416,6 +452,43 @@ def test_a_window_walk_costs_its_selection(walk, standard):
     note(walk.name, measured)
     problems = check_store_walk(walk, measured)
     assert not problems, f'{walk.name}: ' + '; '.join(problems)
+
+
+@pytest.fixture(scope='module')
+def union(tmp_path_factory):
+    built = {n: Reader(build_union(tmp_path_factory.mktemp(f'catalog-union-{n}'), n)) for n in SIZES}
+    yield built
+    for target in built.values():
+        target.close()
+
+
+@pytest.mark.parametrize('case', UNION_WALKS, ids=[case.name for case in UNION_WALKS])
+def test_a_union_of_keys_walks_a_plan_at_its_selection_cost(case, union):
+    """A fixed-size union of programs ([ap:BQKQDF] 107) at every size. At each, line F's ``check_walk``: the first page
+    within a·W·log W, every later page within the fixed page bound, the whole walk within c·W with every selected row
+    returned once, and wall per page within B5. Across sizes, line F's ``check``: the first page, page 2 and a middle
+    page each within 1.2 times its smallest-store cost. Before line A2 every page reopened one keyset per program and
+    re-read what remained of each, so page 2 cost about the whole selection."""
+    measured, problems = {}, []
+    for n, t in union.items():
+        selected, pages, complete = cost.walk(case, t)
+        problems += [f'{n}: {problem}' for problem in cost.check_walk(case, selected, pages, complete)]
+        measured[n] = (selected, pages, complete)
+    note(case.name, {n: {
+        'W': selected, 'pages': len(pages), 'complete': complete, 'first': {'rows': pages[0][0], **pages[0][1]},
+        'later_max': {unit: max((work[unit] for _, work in pages[1:]), default=0)
+                      for unit in ('sql_steps', 'py_events', 'wall_ms')},
+        'whole': {unit: round(sum(work[unit] for _, work in pages), 3) for unit in ('sql_steps', 'py_events',
+                                                                                   'wall_ms')}}
+        for n, (selected, pages, complete) in measured.items()})
+    selected, shortest = measured[min(measured)][0], min(len(pages) for _, pages, _ in measured.values())
+    for index, bound in ((0, Case('first page', None, None, a=0, b=case.a * cost.wlog(selected) + case.b)),
+                         (1, Case('page 2', None, None, a=case.page_a, b=case.page_b)),
+                         (shortest // 2, Case('a middle page', None, None, a=case.page_a, b=case.page_b))):
+        if index < shortest:
+            problems += [f'{bound.name}: {problem}' for problem in
+                         cost.check(bound, {n: pages[index] for n, (_, pages, _) in measured.items()})]
+    assert not problems, f'{case.name}: ' + '; '.join(problems)
 
 
 def test_the_core_answers_from_cards_at_the_same_cost(standard):

@@ -8,20 +8,23 @@ fence with its frozen window clock, byte-fit to ``wire.IPC_LIMIT``; cursor token
 host incarnation (``cursor_scope``, the core's ``Host.list_cursor_scope``, passed in) and the query; the unpaged call
 answers the plain array in table order.
 
-Access strategy (§8): a single-key selection pages straight off its index (``all`` the primary key, ``role``,
-``socket``, each program, ``live`` the kept rows, ``execution_ids`` by primary key). A window builds a walk plan on
+Access strategy (§8, [ap:BQKQDF] 107): a single key pages straight off its index (``all`` the primary key, ``role``,
+``socket``, one program, ``live`` the kept rows, ``execution_ids`` by primary key). A window builds a walk plan on
 its first page: the ids from four probes (``recency`` at or after the cutoff, ``kept``, a tombstone archived inside
 the window, and ``recency`` NULL, never taken for old), each reading only its index, then the ids read once in rowid
 order, sorted once and cached under the cursor's identity (64 plans, 120 s); each page is a slice, a missing plan is
 rebuilt from the cursor alone, and every row is re-checked against its current card, so a record that left the
-selection is skipped. A ``role`` or ``socket`` narrowing small enough
+selection is skipped. A union of two or more keys (several programs, or programs, ``execution_ids`` and ``live``
+together) walks a plan the same way, its ids gathered once from the keys' own indexes up to the fence: never one
+stream per key reopened on every page, which re-read what remained of every key (W squared). Like a window's, its
+plan is fixed at its first page, so a record that joins the selection mid-walk is not returned, while every
+continuously present selected record is returned exactly once. A ``role`` or ``socket`` narrowing small enough
 (at most 4,096 rows) drives the walk instead, so the Manager App's Manager list costs its Managers.
 """
 import base64
 import bisect
 import collections
 import hashlib
-import heapq
 import json
 import math
 import threading
@@ -197,15 +200,6 @@ def _listed(db, sids, after, upper, start=0):
                 yield entry
 
 
-def _merged(streams):
-    """One sid-ordered stream from several, each card once."""
-    last = None
-    for entry in heapq.merge(*streams, key=lambda entry: entry['sid']):
-        if entry['sid'] != last:
-            last = entry['sid']
-            yield entry
-
-
 def _small(db, index, where, args):
     found = db.execute(f'SELECT count(*) FROM (SELECT 1 FROM cards INDEXED BY {index} WHERE {where} '
                        f'LIMIT {NARROW + 1})', args).fetchone()[0]
@@ -241,6 +235,23 @@ def window_ids(db, cutoff, upper):
     return ids_of(db, rowids, ' AND sid <= ?', (upper,))
 
 
+def union_ids(db, selection, upper):
+    """§8's walk plan for a union of keys ([ap:BQKQDF] 107): every id the union names up to the fence, gathered once
+    from the keys' own indexes and sorted once. ``(program, sid)`` and the kept index carry each card's sid, so each
+    probe reads only its index; a named id is its card's primary key, kept as named (a page skips one with no card)."""
+    if upper is None:
+        return []
+    sids = {sid for sid in (wanted[3:] for wanted in selection.wanted or () if wanted.startswith('cc-'))
+            if sid <= upper}
+    for program in selection.programs or ():
+        sids.update(map(itemgetter(0), db.execute(
+            'SELECT sid FROM cards INDEXED BY cards_by_program WHERE program=? AND sid <= ?', (program, upper))))
+    if selection.live:
+        sids.update(map(itemgetter(0), db.execute(
+            'SELECT sid FROM cards INDEXED BY cards_kept WHERE kept=1 AND sid <= ?', (upper,))))
+    return sorted(sids)
+
+
 def _plan(key, build):
     """A cached walk plan (64 plans, 120 s); a missing one is rebuilt from the cursor alone."""
     now = time.monotonic()
@@ -258,20 +269,41 @@ def _plan(key, build):
     return plan
 
 
+def _sliced(db, key, build, after, upper):
+    """A walk plan's cards inside (after, upper]: the plan ``build()`` makes, cached under ``key`` (the cursor's
+    identity; None builds it for this one call), each page a slice of it from the cursor on."""
+    ids = _plan(key, build) if key is not None else build()
+    return _listed(db, ids, after, upper, 0 if after is None else bisect.bisect_right(ids, after))
+
+
+# @beacon[
+#   id=opc@catalog.candidates,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=§8's access strategy for v1 list: one key pages straight off its index (role, socket, one program, live, execution_ids, all); a union of two or more keys and a window each slice one walk plan built on the first page and cached under the cursor's identity (64 plans, 120 s; a missing one rebuilt from the cursor alone); every card re-checked by Selection.admits.,
+# ]
 def candidates(context, selection, after, upper, plan_key=None):
-    """The selection's cards in sid order inside (after, upper], each admitted by its current card."""
+    """The selection's cards in sid order inside (after, upper], each admitted by its current card. One key pages
+    straight off its index. A union of two or more keys (``union_ids``: several programs, or programs, ids and
+    ``live`` together) and a window (``window_ids``) each walk a plan built on the first page and cached under
+    ``plan_key``, the cursor's identity, so every page is a slice of it and a missing plan is rebuilt from the cursor
+    alone; with no ``plan_key`` (the unpaged answer) the plan is built for that one call."""
     db = context.db
     if upper is None:
         return iter(())
     if selection.selectors:
-        streams = []
-        if selection.wanted is not None:
-            streams.append(_listed(db, sorted(w[3:] for w in selection.wanted if w.startswith('cc-')), after, upper))
-        for program in sorted(selection.programs or ()):
-            streams.append(_keyset(db, 'cards_by_program', 'program=? AND', (program,), after, upper))
-        if selection.live:
-            streams.append(_keyset(db, 'cards_kept', 'kept=1 AND', (), after, upper))
-        stream = _merged(streams)
+        keys = len(selection.programs or ()) + (selection.wanted is not None) + selection.live
+        if keys > 1:
+            stream = _sliced(db, None if plan_key is None else ('union',) + plan_key,
+                             lambda: union_ids(db, selection, upper), after, upper)
+        elif selection.wanted is not None:
+            stream = _listed(db, sorted(w[3:] for w in selection.wanted if w.startswith('cc-')), after, upper)
+        elif selection.programs:
+            stream = _keyset(db, 'cards_by_program', 'program=? AND', tuple(selection.programs), after, upper)
+        elif selection.live:
+            stream = _keyset(db, 'cards_kept', 'kept=1 AND', (), after, upper)
+        else:
+            stream = iter(())  # an empty programs list names no card
     elif selection.role is not None and (not selection.windowed or _small(db, 'cards_by_role', 'role=?',
                                                                             (selection.role,))):
         stream = _keyset(db, 'cards_by_role', 'role=? AND', (selection.role,), after, upper)
@@ -281,10 +313,7 @@ def candidates(context, selection, after, upper, plan_key=None):
     elif not selection.windowed:
         stream = _primary(db, after, upper)
     else:
-        build = lambda: window_ids(db, selection.cutoff, upper)  # noqa: E731
-        ids = _plan(plan_key, build) if plan_key is not None else build()
-        start = 0 if after is None else bisect.bisect_right(ids, after)
-        stream = _listed(db, ids, after, upper, start)
+        stream = _sliced(db, plan_key, lambda: window_ids(db, selection.cutoff, upper), after, upper)
     return (entry for entry in stream if selection.admits(entry))
 
 
@@ -306,7 +335,7 @@ def _encode(cursor):
 #   id=opc@catalog.list_v1,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=v1 list from the cards: list_view's rows, union selectors, window, role and socket narrowing, unpaged table order, byte-fit pages inside the first page's fence with today's cursor form (bound to the host incarnation passed in context); a window walks a cached plan from four index probes.,
+#   comment=v1 list from the cards: list_view's rows, union selectors, window, role and socket narrowing, unpaged table order, byte-fit pages inside the first page's fence with today's cursor form (bound to the host incarnation passed in context); a window walks a cached plan from four index probes, and a union of two or more keys one from the keys' own indexes (candidates).,
 # ]
 def list_v1(db, params, **context):
     """v1 ``list`` from the cards: the same answer ``host.list_view`` gives over every record, at indexed cost.

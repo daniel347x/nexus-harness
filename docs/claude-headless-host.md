@@ -1512,8 +1512,11 @@ background steps of about 12 ms, never at start-up. Until every record has its c
 `catalog` or `questions`, and `list`, `state` and `program_activity` answer from the old path. Its state is
 `health.catalog_state`.
 
-From cards: v1 `list` (today's rows, paging and cursors; a window walks a cached plan from four index probes), `state`,
-`program_activity`, and the six questions (§4 of contract [ap:HHYXMF], with rulings [ap:BQKQDF] 38–52). A window, the
+From cards: v1 `list` (today's rows, paging and cursors), `state`, `program_activity`, and the six questions (§4 of
+contract [ap:HHYXMF], with rulings [ap:BQKQDF] 38–52). For `list`, one key (`role`, `socket`, one program,
+`execution_ids`, `live`, `all`) pages straight off its index; a window, or a union of two or more keys, walks a plan
+built on its first page and cached under the cursor (a window's from four index probes, a union's from the keys' own
+indexes), so each later page costs its own rows ([ap:BQKQDF] 107). A window, the
 `fault` set and quota candidates are answered from their indexes, never by a scan. `quota` answers by login: for each
 login identity its 4 newest frames across all its epochs, for each identity-less group and the legacy group its own 4,
 bounded by logins and never refused for group count ([ap:BQKQDF] 78). Proofs: `scripts/test_claude_catalog_*.py`.
