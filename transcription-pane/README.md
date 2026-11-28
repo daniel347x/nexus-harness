@@ -352,7 +352,12 @@ dim red ground, tool calls a gentle blue. Hovering a block lights its left bar b
 content is already shown under its call; those records fold away. Other records without
 prose (meta messages, attachments, system records) collapse to a one-line flag whose
 disclosure lists their metadata; native task observations (a background command finished) are such
-one-line flags too. Every turn's header is always shown (a little fainter on tool and thinking
+one-line flags too. A turn's colour comes from its stored facts (its role, and whether it has prose of its own),
+never from the words the page happens to hold, so a message whose body is too large to show keeps its colour beside
+its *Stored body unavailable* line. While a selection holds a row, a newer version that would fold it to a flag or
+hide its words waits for the release, as the words do. A page re-colours only its own rows and their round, from the
+change to the nearest round boundary (your message or a turn's end receipt). Every
+turn's header is always shown (a little fainter on tool and thinking
 turns) with its full **date and time** (`Mon, Dec 4th, 2026 3:07 PM ET`, browser time zone)
 where its UUID used to be; the UUID stays on hover. Every Claude block's header names, right after its role and
 dimmer, the **model and thinking level recorded on that message** — `Claude · answer (Opus 5.5 · high)`, or
