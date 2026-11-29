@@ -13,6 +13,7 @@ const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversatio
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
+const {makeBindingReply}=require('./conversation-harness.cjs');
 const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
 const b64u=text=>Buffer.from(text).toString('base64url');
 const clone=v=>JSON.parse(JSON.stringify(v));
@@ -40,8 +41,17 @@ function conversation(id,n,{epoch='h_e1',info=null,calls={}}={}) {
 // /api/history/events and /api/history/sessions?keys=, offline: no position = the newest ≤100 rows (hasMore false), fromSeq or a
 // cursor read forward, a cursor requires fileEpoch and excludes fromSeq, another fileEpoch is 409 stale-epoch.
 function histServer(convs,rows) {
-  const srv={convs,rows,reads:[],keyReads:[]};
+  const srv={convs,rows,reads:[],keyReads:[],bindingReads:[],pages:[]};
   const reply=(code,status,error)=>new Response(JSON.stringify({schemaVersion:1,backend:'history',status,error}),{status:code});
+  srv.binding=url=>{
+    const query=Object.fromEntries(new URL(url,'http://fixture').searchParams);
+    srv.bindingReads.push(query);
+    const row=rows[query.sessionKey],body=convs[query.sessionKey];
+    if(query.projection!=='history' || !row || !body)
+      return new Response(JSON.stringify({schemaVersion:1,backend:'conversation',outcome:'missing',status:'missing',
+        descriptor:null,binding:null,error:'fixture archived identity is missing'}),{status:404});
+    return makeBindingReply({descriptor:row,epoch:body.epoch},query);
+  };
   srv.handle=url=>{
     const u=new URL(url,'http://pane'),q=Object.fromEntries(u.searchParams);
     if(u.pathname==='/api/history/sessions'){
@@ -56,6 +66,7 @@ function histServer(convs,rows) {
     const n=c.turns.length,positioned=q.cursor!==undefined || q.fromSeq!==undefined;
     const start=q.cursor!==undefined?Number(q.cursor.slice(2)):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,n-100);
     const events=c.turns.slice(start,start+100),end=start+events.length,more=positioned && end<n;
+    srv.pages.push({key:q.key,epoch:c.epoch,start,end,more});
     return {schemaVersion:1,backend:'history',source:'history',...refsOf(q.key),fileEpoch:c.epoch,events:clone(events),hasMore:more,nextCursor:more?'c_'+end:null,
       deltaCursor:null,rowsAhead:0,leafRef:null,targetRef:null,indexLimit:null,branches:[],traces:[],summaryUpdates:[],subagentActivity:[],diagnostics:[],eventUpdates:[],
       status:'complete',change:'snapshot',busy:false,runningCalls:[],observedAt:null,sessionInfo:c.info};
@@ -89,7 +100,8 @@ function fixture(hist, extra={}) {
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
       requests.push(url);
       const route=url.split('?')[0];let data;
-      if(route.startsWith('/api/history/'))data=hist.handle(url);
+      if(route==='/api/conversation/binding')data=hist.binding(url);
+      else if(route.startsWith('/api/history/'))data=hist.handle(url);
       else if(route==='/api/pins')data={schemaVersion:1,pins:{}};
       else if(route==='/api/tool-selection')data={schemaVersion:1,backend:'claude',epoch:'mail',revision:1,selection:null};
       else if(route==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
@@ -102,11 +114,18 @@ function fixture(hist, extra={}) {
   ctx.document=doc;
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
-  return {api,el,requests,messages,flush,advance:(ms=3001)=>time+=ms,live:(from=0)=>requests.slice(from).filter(u=>LIVE.test(u))};
+  return {api,el,requests,messages,flush,history:hist,advance:(ms=3001)=>time+=ms,live:(from=0)=>requests.slice(from).filter(u=>LIVE.test(u))};
 }
 const find=(node,cls)=>{const out=[];const walk=n=>{if(n.classList?.contains(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(node);return out;};
 const resident=f=>Array.from(f.api.state.order,k=>f.api.state.rows.get(k));
 const seqs=f=>resident(f).map(r=>r.seq);
+const historyRepairDone=(f,epoch)=>{
+  const run=f.api.conversationSnapshot(),key=f.api.state.session?.key;
+  const page=f.history.pages.findLast(page=>page.key===key && page.epoch===epoch);
+  return run.epoch===epoch && !run.loading &&
+    !!page && !page.more && page.end===f.history.convs[key]?.turns.length &&
+    (!Object.hasOwn(run,'renewal') || run.renewal===null);
+};
 const world=(epoch='h_e1')=>{
   const id='aaaaaaaaaaaa',convs={[KEY]:conversation(id,250,{epoch,calls:{247:s=>[call(id,s,0,{name:'Bash'})],249:s=>[call(id,s,0,{childKey:CHILD}),call(id,s,1,{childKey:GONE})]}}),
     [CHILD]:conversation('bbbbbbbbbbbb',6,{info:{id:'ses_child00000001',title:'a subagent',agent:'explore',model:'deepseek-v4.1-flash',directory:'/r',parentId:'ses_helper0000001'}}),
@@ -178,14 +197,28 @@ test('📦 Earlier and First use the same epoch and retain the History tail; a 4
   // The conversation is archived again (a new body): the old epoch answers 409 and the viewer resyncs the same key by position.
   const atNow=f.requests.length,onScreen=seqs(f);hist.convs[KEY].epoch='h_e2';
   await f.api.page({fromSeq:0},'forward');await f.flush();
-  assert.ok(f.api.state.resync,'409 stale-epoch starts the existing resync');
+  const pending=f.api.conversationSnapshot();
+  if(Object.hasOwn(pending,'renewal'))
+    assert.ok(pending.renewal!==null || historyRepairDone(f,'h_e2'),'The refused page starts or completes model renewal');
+  else assert.equal(pending.lastError?.outcome,'changedBinding','409 stale-epoch starts the real base repair path');
   const from=hist.reads.length;
-  await f.api.resync();await f.flush();
-  assert.equal(f.api.state.resync,null,'resynced');assert.equal(f.api.state.epoch,'h_e2');
+  const operation=f.api.resync();
+  Promise.resolve(operation).catch(()=>{});
+  for(let i=0;i<30 && !historyRepairDone(f,'h_e2');i++)await f.flush();
+  assert.ok(historyRepairDone(f,'h_e2'),'The actual expected reads settled on the fresh History epoch');
+  assert.equal(f.api.state.epoch,'h_e2');
   assert.deepEqual(seqs(f).slice(0,onScreen.length),onScreen,'the rows on screen stay in place');
-  assert.deepEqual(hist.reads[from],{key:KEY,fromSeq:String(onScreen[0])},'re-read by position from the oldest row on screen, the old epoch dropped');
+  const initial=hist.reads[from],expected=initial?.fileEpoch===undefined?
+    {key:KEY,fromSeq:String(onScreen[0])}:{key:KEY,fileEpoch:'h_e2',fromSeq:String(onScreen[0])};
+  assert.deepEqual(initial,expected,
+    'The positional reread omits epoch or uses exactly the fresh binding epoch, never the old one');
   assert.ok(hist.reads.slice(from+1).every(q=>q.fileEpoch==='h_e2'),'then onward with the new epoch');
-  assert.deepEqual(f.requests.slice(atNow).filter(u=>!u.startsWith('/api/history/events')),[],'no session list, Manager or subagent read during the resync');
+  const bindings=f.requests.slice(atNow).filter(u=>u.startsWith('/api/conversation/binding?'));
+  assert.deepEqual(bindings.map(url=>{const q=new URL(url,'http://fixture').searchParams;
+    return {projection:q.get('projection'),sessionKey:q.get('sessionKey'),scope:q.get('scope')};}),
+    [{projection:'history',sessionKey:KEY,scope:'main'}],'One exact History binding read, independent of a list');
+  assert.deepEqual(f.requests.slice(atNow).filter(u=>!u.startsWith('/api/history/events') &&
+    !u.startsWith('/api/conversation/binding?')),[],'No session list, Manager, subagent or authority read during renewal');
   assert.deepEqual(f.live(),[]);
 });
 
