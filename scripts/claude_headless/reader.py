@@ -1673,24 +1673,46 @@ class _Reads:
 
     def answer(self, packet, context=None):
         """The core's reply to ``packet``, as ``Host.connection`` would build it: result or error envelope.
-        ``context`` is the core's Catalog context for a Catalog verb (its clocks and cursor scope at the hand-off)."""
+        ``context`` is the core's Catalog context for a Catalog verb (its clocks and cursor scope at the hand-off).
+        Under group sync an answer reporting an admission (a receipt not yet written, ``session``'s last one, a
+        callback's decision) is sent only once the Syncer's published boundary covers its snapshot: the fence is
+        taken inside the snapshot and waited on after it ended, holding no read transaction (line R2, clarification
+        143: ``syncer.reader_fence``, ``syncer.wait_fence``)."""
+        from . import syncer
         self.host.catalog.given = context
         try:
-            return {'ok': True, 'result': self.snapshot(lambda: complete(self.host.dispatch(packet)))}
+            fence = []
+
+            def read():
+                result = complete(self.host.dispatch(packet))
+                fence.append(syncer.reader_fence(self.store, packet.get('method'), result))
+                return result
+            result = self.snapshot(read)
+            if fence and fence[0] is not None:
+                syncer.wait_fence(self.store, fence[0])
+            return {'ok': True, 'result': result}
         except Exception as error:
             return envelope(error)
 
     def look(self, packet, ready, since, context=None):
         """One snapshot for a held request: its ordinary answer (so its own refusals come at once, never after a
         wait) and whether it already has something past ``since`` (``catalog.hold_ready``). Raises what dispatch
-        raises."""
+        raises. An answer reporting an admission waits for the boundary covering it after the snapshot, as in
+        :meth:`answer` (line R2, clarification 143)."""
+        from . import syncer
         self.host.catalog.given = context
         method, params = packet['method'], packet.get('params', {})
+        fence = []
 
         def read():
             result = complete(self.host.dispatch(json.loads(json.dumps(packet))))  # dispatch consumes its params
-            return result, bool(ready(self.db, method, json.loads(json.dumps(params)), since, store=self.store))
-        return self.snapshot(read)
+            found = bool(ready(self.db, method, json.loads(json.dumps(params)), since, store=self.store))
+            fence.append(syncer.reader_fence(self.store, method, result))
+            return result, found
+        answer = self.snapshot(read)
+        if fence and fence[0] is not None:
+            syncer.wait_fence(self.store, fence[0])
+        return answer
 
 
 class _Conn:

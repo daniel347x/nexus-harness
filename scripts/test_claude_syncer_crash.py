@@ -9,7 +9,8 @@ and permission requests in flight) and two idle ones taking Sends, Sends and ste
   which the Claude CLI drops silently; frames indexed equal frames written.
 - **Machine crash, imitated:** group sync frozen at a completed cycle, then the host and every stand-in killed, and the
   log and raw files cut back to the Syncer's durable lengths (the shared-memory index dropped). The store opens and
-  passes quick_check; no acknowledged Send lost; no input written whose intent is gone; every answer a stand-in received
+  passes quick_check; no acknowledged Send lost, by its reply or by a receipt read (``receipt``, ``session``'s
+  ``last_receipt``: clarification 141); no input written whose intent is gone; every answer a stand-in received
   answers a request whose bytes survived the cut; store_epoch rose by one and the next events jump past the lost
   cursors. Clarification 105's relaxation is shown, not avoided: events past a cut channel file are named, with what
   each reader answers for them (raw, raw_frames, replay, rows, adoption's recovery, forget)."""
@@ -43,6 +44,7 @@ class Harness:
         self.log = open(tmp_path / 'host.log', 'ab')
         self.host, self.streaming, self.idle = None, [], []
         self.acked, self.tried, self.lock, self.stop_sends = [], {}, threading.Lock(), threading.Event()
+        self.read_acked = set()  # clarification 141: acknowledged by a receipt read (receipt_reader)
 
     def start(self, **env):
         self.host = subprocess.Popen([sys.executable, '-u', str(GROUP), '--host', str(self.root), str(self.socket)],
@@ -105,6 +107,29 @@ class Harness:
             return self.call('receipt', execution_id=session[0], message_uuid=mid)
         except (OSError, HostError):
             return None
+
+    def receipt_reader(self):
+        """Clarification 141 (Audit 3 F2): reads as a lost reply's caller would, until stopped: the receipts of Sends
+        still in flight, and each idle session's last receipt (``session``). Every message one of them reports accepted
+        and durable is acknowledged too (``read_acked``), whatever its own reply said."""
+        while not self.stop_sends.is_set():
+            with self.lock:
+                pending = [(session, mid) for mid, (session, _, _) in self.tried.items()
+                           if mid not in self.acked and mid not in self.read_acked][-8:]
+            for session, mid in pending:
+                receipt = self.receipt(session, mid)
+                if receipt and receipt.get('durable') is True and receipt.get('status') == 'accepted':
+                    with self.lock:
+                        self.read_acked.add(mid)
+            for session in self.idle:
+                try:
+                    last = self.call('session', id=session[0], include=['last_receipt']).get('last_receipt')
+                except (OSError, HostError):
+                    continue
+                if last and last.get('durable') is True and last.get('status') == 'accepted':
+                    with self.lock:
+                        self.read_acked.add(last['message_uuid'])
+            time.sleep(.01)
 
     def pids(self):
         return [self.call('state', execution_id=eid).get('pid') for eid, _, _ in self.streaming + self.idle]
@@ -381,6 +406,9 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
     harness = Harness(tmp_path)
     try:
         sender = begin(harness)
+        reading = threading.Thread(target=harness.receipt_reader, daemon=True)  # clarification 141: receipt reads
+        reading.start()
+        time.sleep(1)
         pids = harness.pids()
         before = harness.call('health')['sync']
         harness.host.send_signal(signal.SIGUSR1)  # freeze group sync at a completed cycle; its durable lengths
@@ -394,6 +422,9 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         kill_exact(pids)
         harness.stop_sends.set()
         sender.join(10)
+        reading.join(10)
+        with harness.lock:
+            read_acked = set(harness.read_acked)  # every one a read reported before the host died, frozen or not
         durable = json.loads(frozen.read_text())['durable']
         record = tmp_path / 'post_freeze.json'  # clarification 136: inline syncs the freeze made inert, and released
         post = json.loads(record.read_text()) if record.exists() else {'inline_syncs': 0, 'released': 0}
@@ -426,6 +457,11 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         assert incident['seq'] > newest
         receipts = {row['mid'] for row in db.execute('SELECT mid FROM receipts')}
         assert set(acked) <= receipts
+        # Clarification 141: every admission any route reported durable survives too, a receipt read's included.
+        assert read_acked <= receipts, sorted(read_acked - receipts)
+        intents_of = {json.loads(row[0]).get('message_uuid') for row in db.execute(
+            "SELECT detail FROM events WHERE kind='stdin_intent'")}
+        assert read_acked <= intents_of, sorted(read_acked - intents_of)  # its whole admission, its intent included
         intents = {json.loads(row[0]).get('message_uuid') for row in db.execute(
             "SELECT detail FROM events WHERE kind='stdin_intent'")}
         decided = {row[0] for row in db.execute('SELECT rid FROM permissions')}
@@ -469,7 +505,8 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         result = harness.call('forget', execution_ids=['cc-' + sid])
         harness.wait(lambda: not (harness.root / sid).exists(), 60)
         answers['forget'] = {'accepted': len(result.get('accepted', [])), 'files_removed': True}
-        print('R2_POWERCUT ' + json.dumps({'acked': len(acked), 'answers_checked': answered, 'files_cut': cut,
+        print('R2_POWERCUT ' + json.dumps({'acked': len(acked), 'read_acked': len(read_acked),
+              'read_acked_beyond_replies': len(read_acked - set(acked)), 'answers_checked': answered, 'files_cut': cut,
               'post_freeze': post,
               'epoch': health['epoch'], 'wal_cut_to': durable['host.sqlite3-wal'], 'events_resume_after': newest,
               'readers': answers}, default=str))

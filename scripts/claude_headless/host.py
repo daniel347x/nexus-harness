@@ -2077,7 +2077,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)).,
+    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)); a duplicate's stored receipt not yet written is answered after the barrier too (clarification 141).,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False, reply=None):
@@ -2094,6 +2094,9 @@ class NativeSession:
             if previous:
                 if previous['submitted'] != submitted or previous['original'] != original:
                     raise ValueError('message UUID already bound to different original/submission')
+                barrier = getattr(self.host, 'syncer', None)
+                if barrier is not None and syncer.unsynced_acceptance('receipt', previous):
+                    await barrier.durable()  # line R2 (clarification 141): a duplicate's acceptance, once on disk
                 return previous  # no second semantic write, including uncertain receipts
             if self.record.get('observation_transition') or getattr(self.host, 'observer_switch', None):
                 raise RuntimeError('account transition is retiring this exact observer-only owner; reconnect after its exit')
@@ -4663,7 +4666,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; send and steer carry their connection's one-shot reply to the Send's barrier (line R2, clarification 125(b)); after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; send and steer carry their connection's one-shot reply to the Send's barrier (line R2, clarification 125(b)); under group sync receipt, session's last_receipt, permission_receipt and a pending control_receipt are answered only after the barrier covering what they report (clarifications 141, 143: syncer.unsynced_acceptance; they wait, never refuse); after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
     async def dispatch(self, packet, reply=None):
         method, params = packet.get('method'), packet.get('params', {})
@@ -4849,7 +4852,13 @@ class Host:
             # §8); until then, and while a batch is open on this core, the old path below is the answer and the oracle.
             attached = getattr(self, 'catalog', None)  # a stand-in host (line F's cost stub) has none: the old path
             if attached is not None and attached.serving():
-                return attached.answer(method, params)
+                answer = attached.answer(method, params)
+                barrier = getattr(self, 'syncer', None)
+                if barrier is not None and syncer.unsynced_acceptance(method, answer):
+                    # Line R2 (clarifications 141, 143): a session's last receipt is answered once its admission is
+                    # on disk; what was read before the barrier is then covered (it waits, never refuses).
+                    await barrier.durable()
+                return answer
             if method in catalog.QUESTIONS:
                 raise RuntimeError('the Catalog is still building its cards: questions are not announced yet')
         if method == 'state':
@@ -4920,7 +4929,13 @@ class Host:
                 return unavailable(record, 'unknown', 'no completed model call yet in this generation')
             return await read_native_context(session)
         if method == 'receipt':
-            return self.store.get('receipts', native_id(params['execution_id']), native_id(params['message_uuid']))
+            receipt = self.store.get('receipts', native_id(params['execution_id']), native_id(params['message_uuid']))
+            barrier = getattr(self, 'syncer', None)  # a Reader's stand-in host has none: its own fence (_Reads)
+            if barrier is not None and syncer.unsynced_acceptance(method, receipt):
+                # Line R2 (clarification 141): under group sync a committed receipt is not acceptance; it is answered
+                # once the sync covering its admission (receipt, texts, intent) holds, as the Send's own reply is.
+                await barrier.durable()
+            return receipt
         if method == 'control_receipt':
             sid = native_id(params['execution_id'])
             receipt = self.store.get('controls', sid, params['request_id'])
@@ -4930,9 +4945,16 @@ class Host:
                 session = self.sessions.get(sid) or self.stored_session(sid)
                 if session is not None:
                     receipt['settlement'] = interrupt_settlement(session, params['request_id'])
+            barrier = getattr(self, 'syncer', None)
+            if barrier is not None and syncer.unsynced_acceptance(method, receipt):
+                await barrier.durable()  # line R2 (clarification 143): a pending control, once its commits are on disk
             return receipt
         if method == 'permission_receipt':
-            return self.store.permission(native_id(params['execution_id']), params['generation'], params['request_id'])
+            receipt = self.store.permission(native_id(params['execution_id']), params['generation'], params['request_id'])
+            barrier = getattr(self, 'syncer', None)
+            if barrier is not None and syncer.unsynced_acceptance(method, receipt):
+                await barrier.durable()  # line R2 (clarification 143): a callback's decision, once it is on disk
+            return receipt
         if method in ('replay', 'subscribe'):
             raw_sid = params.pop('execution_id', None)
             sid = native_id(raw_sid) if raw_sid is not None else None

@@ -51,8 +51,17 @@ name a channel byte that never reached the disk, one no acknowledgement depended
 is left after one. A sync error, or a cycle stalled for 5 s with work waiting, falls back to inline for the rest of
 the run (R2.8).
 
+Clarifications 141 and 143, the acknowledgement fence: under group sync a committed row is not acceptance, on any
+route. :func:`unsynced_acceptance` is the one rule naming the answers that report an admission (a Send's or steer's
+receipt not yet written, ``session``'s ``last_receipt``, a callback's decision, a pending control); the core answers
+them after :meth:`Syncer.durable`, and the Reader, another process that sees a commit before its sync, after the
+boundary the Syncer publishes (``BOUNDARY`` in the state root, rewritten only after a sync completed) covers its
+snapshot: :func:`reader_fence` inside the snapshot, :func:`wait_fence` once it ended. A file of another run is never
+trusted; inline there is nothing to fence.
+
 Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override` and
-:func:`rederive`; on the :class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health`
+:func:`rederive`; :func:`unsynced_acceptance`, :func:`reader_fence` and :func:`wait_fence` (clarification 143); on the
+:class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health`
 (``health``'s ``sync``), ``Host.launch``'s :meth:`Syncer.private_dir`, :meth:`Syncer.private_file`,
 :meth:`Syncer.write_private` (the builder's writer) and :meth:`Syncer.laps` (with :data:`NO_LAPS` inline), plus the
 serve-part pair ``start``/``stop`` and ``close`` (``Host.drain_and_exit``'s last
@@ -62,6 +71,7 @@ import asyncio
 from bisect import bisect_left
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -321,6 +331,177 @@ def _newer(generation, than):
     return 0 < (generation - than) % (1 << 32) < (1 << 31)
 
 
+def _wal_header(fd):
+    """The WAL-index header (``host.sqlite3-shm``, read only; SQLite's own layout, two copies compared against a torn
+    read): the log's frames, frames checkpointed, page size, write-transaction counter and salts."""
+    for _ in range(3):
+        try:
+            data = os.pread(fd, 104, 0)
+        except OSError:
+            break
+        if len(data) >= 104 and data[:48] == data[48:96]:
+            page = struct.unpack_from('=H', data, 14)[0]
+            return (struct.unpack_from('=I', data, 16)[0], struct.unpack_from('=I', data, 96)[0],
+                    65536 if page == 1 else page, struct.unpack_from('=I', data, 8)[0], data[32:40])
+    return None, None, None, None, None
+
+
+def _position(frames, page, salt):
+    """A log position as the boundary names it: (generation, bytes through its last frame); (None, None) unknown."""
+    if frames is None or page is None or salt is None:
+        return None, None
+    return _generation(salt), 32 + frames * (page + 24)
+
+
+# Clarifications 141 and 143, the acknowledgement fence: under group sync a committed row is not acceptance. The Syncer
+# publishes its synced boundary for the Reader (another process, whose read-only connection sees a commit before it is
+# synced): BOUNDARY in the state root, one record written twice in place (a torn read never matches its copy), rewritten
+# with no sync only after a sync completed (so it never runs ahead of the disk), never moving back: the log position
+# through which every commit is on disk with its host-appended files (a log round's position is sampled before it takes
+# its dirty set), or ``inline`` (every visible commit synced: after a fall back's last sync, or a clean stop's), and the
+# digest of this run's ``meta.sync_run``, so a file left by another run is never trusted. An inline start removes one.
+BOUNDARY = 'sync-boundary'
+BOUNDARY_MAGIC, BOUNDARY_VERSION, BOUNDARY_GROUP, BOUNDARY_INLINE = b'R2SB', 1, 0, 1
+_BOUNDARY = struct.Struct('<4sBBxxIxxxxQ32sQ')   # magic, version, mode, generation, bytes, run digest, publications
+FENCE_POLL_SECONDS = .001       # a Reader's wait on the boundary: no deadline (a sync, a fall back or a stop ends it)
+FENCE_RUN_POLLS = 50            # ... and every this many polls it reads meta.sync_run again, as a statement of its own
+
+
+def _run_digest(text):
+    return hashlib.sha256(text.encode()).digest()
+
+
+def _boundary_open(root):
+    """This run's boundary file, made new (a file left by another run is overwritten); owner-only, never followed."""
+    return os.open(Path(root) / BOUNDARY, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+
+
+def _boundary_unlink(root):
+    try:
+        os.unlink(Path(root) / BOUNDARY)
+    except FileNotFoundError:
+        pass
+
+
+def _boundary_read(root):
+    """The published record, ``(mode, generation, bytes, run digest, publications)``, or None (absent, torn, unknown)."""
+    try:
+        fd = os.open(Path(root) / BOUNDARY, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        data = os.pread(fd, 2 * _BOUNDARY.size, 0)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) != 2 * _BOUNDARY.size or data[:_BOUNDARY.size] != data[_BOUNDARY.size:]:
+        return None
+    magic, version, mode, generation, length, run, seq = _BOUNDARY.unpack(data[:_BOUNDARY.size])
+    if magic != BOUNDARY_MAGIC or version != BOUNDARY_VERSION or mode not in (BOUNDARY_GROUP, BOUNDARY_INLINE):
+        return None
+    return mode, generation, length, run, seq
+
+
+# @beacon[
+#   id=opc@syncer.unsynced_acceptance,
+#   slice_labels=opc-claude-restart,opc-basic,
+#   kind=ast,
+#   comment=Clarifications 141 and 143, the one rule of every read route (Host.dispatch and the Reader's _Reads alike): does this answer report a Send's or steer's acceptance (a receipt, a duplicate's, session's last_receipt), a callback's decision (permission_receipt) or an admitted control (control_receipt, pending) whose covering sync may not have completed? A receipt written to its CLI was written only after its barrier: answered at once. True only names the answer to fence; inline has nothing to fence.,
+# ]
+def unsynced_acceptance(method, result):
+    """Clarifications 141 and 143: True when ``result``, the answer to ``method``, reports an admission whose covering
+    sync may not be complete, so the answer must wait for it: a Send's or steer's receipt not yet written to its CLI
+    (``receipt``, a duplicate Send's, ``session``'s ``last_receipt``; a written one was written only after its barrier),
+    a callback's stored decision (``permission_receipt``) or a control still pending (``control_receipt``)."""
+    if not isinstance(result, dict):
+        return False
+    if method == 'receipt':
+        return not result.get('written')
+    if method == 'session':
+        receipt = result.get('last_receipt')
+        return isinstance(receipt, dict) and not receipt.get('written')
+    if method == 'permission_receipt':
+        return True
+    if method == 'control_receipt':
+        return result.get('status') == 'pending'
+    return False
+
+
+# @beacon[
+#   id=opc@syncer.reader_fence,
+#   slice_labels=opc-claude-restart,opc-basic,
+#   kind=ast,
+#   comment=Clarification 143, the Reader's fence, inside the answer's snapshot (a read-only store, no Syncer): None when the answer may go at once (no acceptance to fence, or no group run: meta.sync_run absent, every commit synced as made), else this run's sync_run text and the log position its snapshot can see (the WAL-index header read now, at or past the snapshot's own); wait_fence, after the snapshot ends, waits for the published boundary to cover it.,
+# ]
+def reader_fence(store, method, result):
+    """Clarification 143, in the Reader, inside the answer's read snapshot: ``None`` when the answer may be sent at
+    once, else the fence :func:`wait_fence` waits on once the snapshot has ended: this run's ``meta.sync_run`` and the
+    log position read now (the snapshot's own or later: it holds its read mark, so the log cannot restart under it)."""
+    if not unsynced_acceptance(method, result):
+        return None
+    row = store.db.execute('SELECT value FROM meta WHERE key=?', (RUN_KEY,)).fetchone()
+    if row is None:
+        return None             # no group run: inline, every commit synced as it was made
+    try:
+        fd = os.open(Path(store.root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        frames = page = salt = None
+    else:
+        try:
+            frames, _, page, _, salt = _wal_header(fd)
+        finally:
+            os.close(fd)
+    return row[0], (frames, page, salt)
+
+
+def _covered(record, text, where):
+    """Does the published ``record`` of the run ``text`` cover the log position ``where``?"""
+    if record is None or record[3] != _run_digest(text):
+        return False            # absent, torn, or another run's: never trusted
+    if record[0] == BOUNDARY_INLINE:
+        return True
+    frames, page, salt = where
+    if frames == 0:
+        return True             # the snapshot read the database alone: checkpointed pages are synced
+    generation, length = _position(frames, page, salt)
+    return generation is not None and (_newer(record[1], generation) or (
+        record[1] == generation and record[2] >= length))
+
+
+# @beacon[
+#   id=opc@syncer.wait_fence,
+#   slice_labels=opc-claude-restart,opc-basic,
+#   kind=ast,
+#   comment=Clarification 143, the Reader's wait after its snapshot ended: no read transaction is held, no deadline; it ends once this run's published boundary covers the snapshot's log position (or is marked inline: a fall back's last sync, a clean stop), or when meta.sync_run, read again every FENCE_RUN_POLLS polls as a statement of its own, no longer names this run (its clean stop synced everything first); a file of another run is never trusted. The core's death ends the Reader itself.,
+# ]
+def wait_fence(store, fence):
+    """Clarification 143: wait, holding no read transaction and with no deadline, until the boundary this run's
+    Syncer published covers the fence's log position (a position unknown at the snapshot is read again here: later
+    is only more). Ends too when ``meta.sync_run`` no longer names this run: a clean stop removes it after its last
+    sync. Answers the polls it took (0: covered at once)."""
+    text, where = fence
+    polls = 0
+    while not _covered(_boundary_read(store.root), text, where):
+        if where[0] is None:
+            try:
+                fd = os.open(Path(store.root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    frames, _, page, _, salt = _wal_header(fd)
+                finally:
+                    os.close(fd)
+                where = (frames, page, salt) if frames is not None else where
+            except OSError:
+                pass
+        time.sleep(FENCE_POLL_SECONDS)
+        polls += 1
+        if polls % FENCE_RUN_POLLS == 0:
+            row = store.db.execute('SELECT value FROM meta WHERE key=?', (RUN_KEY,)).fetchone()
+            if row is None or row[0] != text:
+                break           # this run stopped cleanly: its last sync covered every commit
+    return polls
+
+
 def _machine_crash(host, run, epoch):
     """A boot other than the one that ran group mode: commits after its last completed cycle may be gone. Before
     anything else: the epoch rises, no cursor handed out for a lost commit can name another event, one incident."""
@@ -344,7 +525,7 @@ def _machine_crash(host, run, epoch):
 #   id=opc@syncer.attach,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=Host.__init__'s seam, first of the attaches and before reconstruction: reads this start's sync mode once (key, or a scratch host's override); in either mode a sync_run left by another boot raises store_epoch, jumps seq_floor 1M and tells Dan, and any sync_run left behind makes reconstruction re-derive the volatile record keys; inline answers None and the host is today's; group writes sync_run with an inline sync, sets synchronous=NORMAL and wal_autocheckpoint=0 on the core's connection only (read back), installs the store's sync and raw hooks, its record filter and the readers' gate (read as inline, no sync on the read path; when a sync_run was left behind, adopted channel files count as durable only once synced again), and registers the Syncer's serve and health parts.,
+#   comment=Host.__init__'s seam, first of the attaches and before reconstruction: reads this start's sync mode once (key, or a scratch host's override); in either mode a sync_run left by another boot raises store_epoch, jumps seq_floor 1M and tells Dan, and any sync_run left behind makes reconstruction re-derive the volatile record keys; inline answers None and the host is today's (a boundary file left by a group run removed: clarification 143); group makes this run's boundary file (none can be made: the start is inline), then writes sync_run with an inline sync, sets synchronous=NORMAL and wal_autocheckpoint=0 on the core's connection only (read back), installs the store's sync and raw hooks, its record filter and the readers' gate (read as inline, no sync on the read path; when a sync_run was left behind, adopted channel files count as durable only once synced again), and registers the Syncer's serve and health parts.,
 # ]
 def attach(host):
     """Answer the Syncer in group mode, else None (and the host is exactly today's)."""
@@ -367,15 +548,24 @@ def attach(host):
             run = {'unreadable': text[:200]}
         if not isinstance(run, dict) or run.get('boot_id') != _boot_id():
             epoch, crashed = _machine_crash(host, run, epoch), True
+    if mode == 'group':
+        run = json.dumps({'boot_id': _boot_id(), 'pid': os.getpid(), 'at': time.time()})
+        try:
+            boundary = _boundary_open(store.root)  # clarification 143: before sync_run names this run
+        except OSError as error:
+            # Without its boundary a Reader could not tell what is synced: this start runs inline instead.
+            print(f'claude host group sync: no sync boundary file ({type(error).__name__}: {error}); this start is '
+                  'inline', file=sys.stderr, flush=True)
+            mode = 'inline'
     if mode != 'group':
         if text is not None:
             with store.batch():
                 store.db.execute('DELETE FROM meta WHERE key=?', (RUN_KEY,))
+        _boundary_unlink(store.root)  # clarification 143: no group run, no boundary (none is trusted without one)
         return None
     with store.batch():
-        store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (RUN_KEY, json.dumps(
-            {'boot_id': _boot_id(), 'pid': os.getpid(), 'at': time.time()})))
-    syncer = Syncer(host, stored, epoch, crashed, trusted=text is None)
+        store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (RUN_KEY, run))
+    syncer = Syncer(host, stored, epoch, crashed, trusted=text is None, boundary=(boundary, run))
     host.serve_parts.append(syncer)
     host.health_parts.append(lambda: {'sync': syncer.health()})
     return syncer
@@ -864,8 +1054,14 @@ class Syncer:
     """Group sync for one host: the log's thread (also the channel files' tail), the checkpoints, the barrier, the
     record filter and the fall back."""
 
-    def __init__(self, host, stored, epoch, crashed, trusted=True):
+    def __init__(self, host, stored, epoch, crashed, trusted=True, boundary=None):
         self.host, self.store = host, host.store
+        # Clarification 143: this run's boundary file (attach made it) and its sync_run digest; what was last published,
+        # once inline always inline, and how many publications and write errors (health's boundary).
+        self.boundary_fd, run = boundary if boundary is not None else (None, None)
+        self.boundary_run = _run_digest(run) if run is not None else bytes(32)
+        self.boundary, self.boundary_inline = (None, 0), False
+        self.boundary_seq = self.boundary_errors = 0
         self.trusted = trusted              # the committed checkpoints are on disk (the last run inline or clean)
         self.root, self.next, self.epoch, self.crashed = Path(host.root), stored, epoch, crashed
         self.mode, self.state, self.reason = 'group', 'starting', None
@@ -969,11 +1165,14 @@ class Syncer:
         if self.pragmas != (1, 0):
             self._restore_pragmas()
             self.mode, self.state, self.reason = 'inline', 'fallen_back', f'pragma readback {self.pragmas}'
+            self._publish(inline=True)      # clarification 143: every commit of this run is synced as it is made
             return
         self.store.sync_hook, self.store.raw_hook = self._sync_hook, self._raw_hook
         self.store.record_filter = self.records
         channels.Reader.sync_gate = _gate
         _active[str(self.root)] = self
+        frames, _, page, _, salt = self._shm()
+        self._publish(*_position(frames, page, salt))  # 143: every commit so far was synced (FULL) before NORMAL
 
     # ------------------------------------------------------------------------------------------ the loop's side
 
@@ -1393,11 +1592,63 @@ class Syncer:
         self.tail_skipped += 1
         self.tail_skips[reason] = self.tail_skips.get(reason, 0) + 1
 
+    # @beacon[
+    #   id=opc@syncer.Syncer._publish,
+    #   slice_labels=opc-claude-restart,opc-basic,
+    #   kind=ast,
+    #   comment=Clarification 143, after a sync completed and never before: the boundary file a Reader waits on, rewritten in place with no sync (one record twice, so a torn read never matches): the log position through which every commit is on disk with its host-appended files, never moving back, or inline (a fall back's last sync, a clean stop: every visible commit synced; once inline, always). It follows the Syncer's own state and decides nothing; a write error is counted, never raised.,
+    # ]
+    def _publish(self, generation=None, length=None, inline=False):
+        """Clarification 143: publish the synced boundary for the Reader, called only once a sync has completed (a log
+        round's, an inline sync's, the start's): ``(generation, length)`` the log position every commit through which
+        is on disk with its host-appended files, or ``inline``. Never moves back; once inline, always inline. Any
+        thread; a write error is counted (``health.sync.boundary.errors``), never raised: a Reader then waits on."""
+        if self.boundary_fd is None:
+            return
+        with self.lock:
+            if inline:
+                self.boundary_inline = True
+            elif not self.boundary_inline:
+                if generation is None:
+                    return
+                old_generation, old_length = self.boundary
+                if old_generation is not None and not (_newer(generation, old_generation) or (
+                        generation == old_generation and length > old_length)):
+                    return
+                self.boundary = (generation, length)
+            self.boundary_seq += 1
+            generation, length = self.boundary
+            record = _BOUNDARY.pack(BOUNDARY_MAGIC, BOUNDARY_VERSION,
+                                    BOUNDARY_INLINE if self.boundary_inline else BOUNDARY_GROUP,
+                                    generation or 0, length or 0, self.boundary_run, self.boundary_seq)
+            try:
+                os.pwrite(self.boundary_fd, record + record, 0)
+            except OSError:
+                self.boundary_errors += 1
+
+    def _settle(self):
+        """Clarification 143, after a fall back, on a thread of its own (a round stalled on the device may still hold
+        ``raw_lock``, and the loop never waits on it): the host-appended files and a launch's new ones left unsynced at
+        the fall back, then the log; only then is the boundary marked inline, every later commit being synced as it is
+        made (FULL, and the store's own appends). A failed sync marks nothing: a Reader waits on, never early."""
+        try:
+            with self.raw_lock:
+                with self.lock:
+                    files, self.dirty = self.dirty, set()
+                    created, self.created = self.created, set()
+                for path in (*files, *created):
+                    _fsync_path(path)
+                os.fsync(self.log_fd)
+        except OSError:
+            return
+        self._publish(inline=True)
+
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files and a launch's new files and
         directories (clarification 134(2)(ii)), and the channel files a barrier outside a run needs, then the log, on
         this thread. Counted by site with its wall time (clarification 132(2)(c): which launch-phase commits sync
-        inline, and what they cost a step)."""
+        inline, and what they cost a step). Its log position is then the boundary a Reader may answer through
+        (clarification 143; inline once this run fell back or stopped)."""
         began = time.monotonic()
         try:
             with self.raw_lock:             # waits for a log round already syncing files this commit may need
@@ -1418,6 +1669,8 @@ class Syncer:
             self.durable_files.update((self._key(path), size) for path, size in lengths.items() if size is not None)
             if log is not None:
                 self._wal(*log)
+        # Clarification 143: on the loop's thread no commit came between taking the files and reading the log's state.
+        self._publish(*(log or (None, None)), inline=self.state in ('fallen_back', 'stopped'))
         self.created_syncs += made
         self.inline_count += 1
         entry = self.inline_sites.setdefault(site, [0, 0, 0.0, 0.0])
@@ -1609,7 +1862,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._fall_back,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit). No session is lost; nothing was acknowledged early.,
+    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit), then a thread of its own syncs the files left unsynced and the log and marks the Reader's boundary inline (clarification 143; the loop never waits on a stalled round's raw_lock). No session is lost; nothing was acknowledged early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -1650,6 +1903,8 @@ class Syncer:
         except Exception as error:
             print(f'claude host group sync: fall back incident unrecorded ({type(error).__name__})', file=sys.stderr,
                   flush=True)
+        # Clarification 143: the files left unsynced, then the log, off the loop's thread; then the boundary is inline.
+        threading.Thread(target=self._settle, name='claude-syncer-settle', daemon=True).start()
 
     def _stop_pool(self):
         """The wave's pool ends (a stop, a fall back): a wave already running finishes, and none starts after."""
@@ -1702,8 +1957,9 @@ class Syncer:
     def close(self):
         """A clean stop (the end of ``Host.serve``, or ``drain_and_exit`` just before ``os._exit``, which joins no
         thread): every held record written, the cycles ended, every channel file read past what is known durable
-        synced (so a clean stop leaves no event naming an unsynced channel byte), one last inline sync of everything,
-        then ``sync_run`` removed. Never raises."""
+        synced (so a clean stop leaves no event naming an unsynced channel byte), one last inline sync of everything
+        (the Reader's boundary then inline: clarification 143), then ``sync_run`` removed and the boundary file with
+        it. Never raises."""
         if self.state == 'stopped':
             return
         fallen = self.state == 'fallen_back'
@@ -1737,6 +1993,9 @@ class Syncer:
                 self._inline('clean stop')
             with self.store.batch():        # its own commit: inline (or FULL after a fall back), so durable
                 self.store.db.execute('DELETE FROM meta WHERE key=?', (RUN_KEY,))
+            # Clarification 143: no run, no boundary (a Reader answers at once without sync_run). Its descriptor stays
+            # open, as the log's two do, so a late publication never writes into a reused one.
+            _boundary_unlink(self.store.root)
         except Exception as error:
             print(f'claude host group sync: clean stop incomplete, sync_run kept ({type(error).__name__}: {error})',
                   file=sys.stderr, flush=True)
@@ -1830,6 +2089,10 @@ class Syncer:
                               if frames is not None and backfill is not None else None,
                               'restarts': self.log_restarts},
                 'records': {**self.records.view(), 'rederived': self.rederived},
+                # Clarification 143: the boundary published for the Reader's acknowledgement fence.
+                'boundary': {'mode': 'inline' if self.boundary_inline else 'group', 'generation': self.boundary[0],
+                             'bytes': self.boundary[1], 'publications': self.boundary_seq,
+                             'errors': self.boundary_errors},
                 'watched': watched, 'dirty_files': dirty, 'waiters': len(self.waiters), 'inotify': self.inotify is not None,
                 'inotify_overflows': self.overflows, 'commit_seq': self.store.commit_seq, 'durable_seq': self.durable_seq,
                 'pragmas': {'synchronous': self.pragmas[0], 'wal_autocheckpoint': self.pragmas[1]},
@@ -1863,17 +2126,8 @@ class Syncer:
 
     def _shm(self):
         """The log's frames, frames checkpointed, page size, write-transaction counter and salts, from the WAL-index
-        header (``host.sqlite3-shm``, read only; SQLite's own layout, two copies compared against a torn read)."""
-        for _ in range(3):
-            try:
-                data = os.pread(self.shm_fd, 104, 0)
-            except OSError:
-                break
-            if len(data) >= 104 and data[:48] == data[48:96]:
-                page = struct.unpack_from('=H', data, 14)[0]
-                return (struct.unpack_from('=I', data, 16)[0], struct.unpack_from('=I', data, 96)[0],
-                        65536 if page == 1 else page, struct.unpack_from('=I', data, 8)[0], data[32:40])
-        return None, None, None, None, None
+        header (``host.sqlite3-shm``, read only: :func:`_wal_header`, which the Reader's fence reads too)."""
+        return _wal_header(self.shm_fd)
 
     def _shm_read(self):
         """Frames, frames checkpointed and page size alone (the checkpoint thread's, health's)."""
@@ -2124,6 +2378,10 @@ class Syncer:
         with self.raw_lock:
             target = self.store.commit_seq
             read_at = time.monotonic()
+            # Clarification 143: where the log stands before the dirty set is taken. Every frame through it was committed
+            # first, its host-appended bytes already in that set, so once this round's log sync is done it is the
+            # boundary a Reader may answer through (the later sample below may name frames whose files it did not take).
+            boundary = self._shm()
             with self.lock:
                 files, self.dirty = self.dirty, set()
                 created, self.created = self.created, set()
@@ -2176,6 +2434,7 @@ class Syncer:
             self.durable_seq = max(self.durable_seq, target)
             if frames is not None:
                 self._wal(_generation(salt), 32 + frames * (page + 24))
+        self._publish(*_position(boundary[0], boundary[2], boundary[4]))  # clarification 143: its sync is done
         self.synced_change = change
         self.last_log = time.monotonic()
         if salt is not None and self.salt is not None and salt != self.salt:

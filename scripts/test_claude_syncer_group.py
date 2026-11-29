@@ -19,7 +19,7 @@ import uuid
 
 import pytest
 
-from claude_headless import channels, syncer
+from claude_headless import channels, reader, syncer
 from claude_headless.host import Host, NativeSession
 from claude_headless.store import private_file
 from claude_headless.wire import read_packet, write_packet
@@ -993,6 +993,214 @@ def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write
             assert not host.store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_written' AND "
                                              "json_extract(detail,'$.intent_cursor')=?",
                                              (session.sid, detail['intent_cursor'])).fetchone()[0]
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------- clarifications 141 and 143: the acknowledgement fence
+
+def receipt_packet(session, mid):
+    return {'method': 'receipt', 'params': {'execution_id': session.record['execution_id'], 'message_uuid': mid}}
+
+
+def session_packet(session):
+    return {'method': 'session', 'params': {'id': session.record['execution_id'], 'include': ['last_receipt']}}
+
+
+def foreign_boundary(root, mode, run='another run'):
+    """A boundary file as another run's Syncer would have left it (never to be trusted by this run's Reader)."""
+    record = syncer._BOUNDARY.pack(syncer.BOUNDARY_MAGIC, syncer.BOUNDARY_VERSION, mode, 0, 0,
+                                   syncer._run_digest(run), 1)
+    (Path(root) / syncer.BOUNDARY).write_bytes(record + record)
+
+
+def test_receipt_reads_do_not_acknowledge_an_unsynced_send(tmp_path, mode):
+    """Audit 3 F2, the auditor's reproduction (WorkOrder [ap:8G00K9] item 2; clarifications 141 and 143): a Send
+    committed and waiting at its barrier (the Syncer held) is reported accepted by no route. The core's receipt and
+    session (last_receipt) and the Reader's actual read-only answers (_Reads.answer, and a held session's look) all
+    wait, holding no read transaction. Once the round is released each gives the ordinary exact receipt, the Send
+    answers, and its line is written once."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync, loop = host.syncer, asyncio.get_running_loop()
+            await until(lambda: getattr(host, 'catalog', None) is not None and host.catalog.serving())
+            readers = [reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope}) for _ in range(3)]
+            try:
+                with sync.lock:
+                    sync.hold.set()
+                await until(lambda: not sync.in_cycle)
+                mid, published = str(uuid.uuid4()), getattr(sync, 'boundary_seq', 0)
+                sending = asyncio.create_task(session.send(mid, 'Audit early receipt', 'Audit early receipt'))
+                await until(lambda: any(waiter[0] > sync.durable_seq for waiter in sync.waiters))
+                assert host.store.get('receipts', session.sid, mid)['durable']  # committed and visible, not synced
+                context = host.catalog.context()
+                routes = {
+                    'core receipt': asyncio.ensure_future(host.dispatch(receipt_packet(session, mid))),
+                    'core session': asyncio.ensure_future(host.dispatch(session_packet(session))),
+                    'reader receipt': loop.run_in_executor(None, readers[0].answer, receipt_packet(session, mid)),
+                    'reader session': loop.run_in_executor(None, readers[1].answer, session_packet(session), context),
+                    'reader look': loop.run_in_executor(None, readers[2].look, session_packet(session),
+                                                        lambda *args, **kwargs: True, 0, context)}
+                await asyncio.sleep(.5)
+                early = sorted(name for name, future in routes.items() if future.done())
+                assert not early, f'reported accepted before the covering sync: {early}'
+                assert not sending.done() and mid not in [frame.get('uuid') for frame in seen(session)]
+                assert not any(reads.db.in_transaction for reads in readers)  # no snapshot held across the wait
+                sync.hold.clear()
+                got = {name: await asyncio.wait_for(future, 10) for name, future in routes.items()}
+                receipt = await asyncio.wait_for(sending, 10)
+                assert receipt['status'] == 'accepted' and receipt['durable']
+                found = {'core receipt': got['core receipt'], 'core session': got['core session']['last_receipt'],
+                         'reader receipt': got['reader receipt']['result'],
+                         'reader session': got['reader session']['result']['last_receipt'],
+                         'reader look': got['reader look'][0]['last_receipt']}
+                for name, value in found.items():
+                    assert value['message_uuid'] == mid and value['status'] == 'accepted' and value['durable'], name
+                    assert value['original'] == value['submitted'] == 'Audit early receipt', name
+                assert sync.boundary_seq > published
+                await until(lambda: mid in [frame.get('uuid') for frame in seen(session)])
+                await until(lambda: (host.store.get('receipts', session.sid, mid) or {}).get('completed'))
+                assert [frame.get('uuid') for frame in seen(session)].count(mid) == 1
+            finally:
+                sync.hold.clear()
+                for reads in readers:
+                    reads.db.close()
+    asyncio.run(scenario())
+
+
+def test_permission_and_control_receipts_wait_for_their_sync_on_every_route(tmp_path, mode):
+    """Clarification 143: a callback's stored decision (permission_receipt, the core and the Reader) and a pending
+    control's row (control_receipt, a core verb), committed but not yet synced, are answered only once the round
+    covering them is done; the same rule (syncer.unsynced_acceptance) in the same functions."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync, loop = host.syncer, asyncio.get_running_loop()
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            try:
+                with sync.lock:
+                    sync.hold.set()
+                await until(lambda: not sync.in_cycle)
+                rid, cid, eid = str(uuid.uuid4()), str(uuid.uuid4()), session.record['execution_id']
+                with host.store.deferred():  # as a read's batch commits them: on disk only with the next round
+                    host.store.permission(session.sid, session.generation, rid, {'request_id': rid, 'behavior': 'allow'})
+                    host.store.put('controls', session.sid, {'request_id': cid, 'subtype': 'get_settings',
+                                                             'generation': session.generation, 'status': 'pending'}, cid)
+                assert host.store.commit_seq > sync.durable_seq
+                permission = {'method': 'permission_receipt',
+                              'params': {'execution_id': eid, 'generation': session.generation, 'request_id': rid}}
+                control = {'method': 'control_receipt', 'params': {'execution_id': eid, 'request_id': cid}}
+                routes = {'core permission': asyncio.ensure_future(host.dispatch(json.loads(json.dumps(permission)))),
+                          'reader permission': loop.run_in_executor(None, reads.answer, permission),
+                          'core control': asyncio.ensure_future(host.dispatch(control))}
+                await asyncio.sleep(.5)
+                early = sorted(name for name, future in routes.items() if future.done())
+                assert not early, f'answered before the covering sync: {early}'
+                sync.hold.clear()
+                got = {name: await asyncio.wait_for(future, 10) for name, future in routes.items()}
+                assert got['core permission']['request_id'] == got['reader permission']['result']['request_id'] == rid
+                assert got['core control']['request_id'] == cid and got['core control']['status'] == 'pending'
+            finally:
+                sync.hold.clear()
+                reads.db.close()
+    asyncio.run(scenario())
+
+
+def test_a_boundary_file_of_another_run_is_never_trusted(tmp_path, mode):
+    """Clarification 143: a boundary file another run left never lets this run's Reader answer early (marked inline,
+    it is ignored and the answer waits for this run's own boundary) nor makes it wait (an inline run, no sync_run,
+    answers at once whatever the file says)."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync, loop = host.syncer, asyncio.get_running_loop()
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            try:
+                with sync.lock:
+                    sync.hold.set()
+                await until(lambda: not sync.in_cycle)
+                mid = str(uuid.uuid4())
+                sending = asyncio.create_task(session.send(mid, 'stale boundary', 'stale boundary'))
+                await until(lambda: any(waiter[0] > sync.durable_seq for waiter in sync.waiters))
+                foreign_boundary(host.store.root, syncer.BOUNDARY_INLINE)  # "everything synced", by another run
+                waiting = loop.run_in_executor(None, reads.answer, receipt_packet(session, mid))
+                await asyncio.sleep(.4)
+                assert not waiting.done(), 'a boundary of another run let the Reader answer early'
+                sync.hold.clear()  # this run's next round publishes its own record over it
+                answer = await asyncio.wait_for(waiting, 10)
+                assert answer['ok'] and answer['result']['message_uuid'] == mid
+                await asyncio.wait_for(sending, 10)
+            finally:
+                sync.hold.clear()
+                reads.db.close()
+    asyncio.run(scenario())
+
+
+def test_an_inline_start_removes_a_left_boundary_and_its_reader_answers_at_once(tmp_path, mode):
+    """Clarification 143, inline byte-identical: an inline start removes a boundary file a group run left; with no
+    sync_run its Reader answers at once whatever a file says (one of another run that would never cover anything), the
+    same answer as the core's, which waits for nothing."""
+    mode('inline')
+    root = tmp_path / 'state'
+    root.mkdir(mode=0o700)
+    foreign_boundary(root, syncer.BOUNDARY_GROUP)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            assert host.syncer is None and not (host.store.root / syncer.BOUNDARY).exists()
+            session = await launch(host, tmp_path)
+            mid = str(uuid.uuid4())
+            host.store.put('receipts', session.sid, {'execution_id': session.record['execution_id'], 'message_uuid': mid,
+                           'status': 'accepted', 'durable': True, 'written': False}, mid)  # an input not yet written
+            foreign_boundary(host.store.root, syncer.BOUNDARY_GROUP)
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            try:
+                began = time.monotonic()
+                remote = reads.answer(receipt_packet(session, mid))
+                assert time.monotonic() - began < .5  # no wait: nothing to fence inline
+                assert remote == {'ok': True, 'result': await host.dispatch(receipt_packet(session, mid))}
+            finally:
+                reads.db.close()
+    asyncio.run(scenario())
+
+
+def test_a_fall_back_while_a_reader_waits_ends_its_wait(tmp_path, mode):
+    """Clarification 143: a Reader waiting on an unsynced receipt is answered once a fall back's own thread has synced
+    what was left and the log and marked the boundary inline; the waiting Send answers an error (R2.8), its input
+    withheld, as before."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync, loop = host.syncer, asyncio.get_running_loop()
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            try:
+                with sync.lock:
+                    sync.hold.set()
+                await until(lambda: not sync.in_cycle)
+                mid = str(uuid.uuid4())
+                sending = asyncio.create_task(session.send(mid, 'fall back', 'fall back'))
+                await until(lambda: any(waiter[0] > sync.durable_seq for waiter in sync.waiters))
+                waiting = loop.run_in_executor(None, reads.answer, receipt_packet(session, mid))
+                await asyncio.sleep(.3)
+                assert not waiting.done()
+                sync._fall_back('fixture: a fall back while a Reader waits')
+                with pytest.raises(OSError):
+                    await asyncio.wait_for(sending, 10)
+                answer = await asyncio.wait_for(waiting, 10)
+                assert answer['ok'] and answer['result']['message_uuid'] == mid
+                health = (await host.dispatch({'method': 'health'}))['sync']
+                assert health['state'] == 'fallen_back' and health['boundary']['mode'] == 'inline'
+                assert mid not in [frame.get('uuid') for frame in seen(session)]
+            finally:
+                reads.db.close()
     asyncio.run(scenario())
 
 
