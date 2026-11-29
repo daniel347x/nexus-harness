@@ -985,7 +985,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close is never re-attempted: unless its stdin_closed commit counted, it is resolved as its revocation, and the release returns the session to ready.,
+    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close is never re-attempted; one that does not end input (revoked, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -1001,16 +1001,24 @@ class NativeSession:
         the writer on to its next item, so a storage error never ends it and it serves again once storage is released.
         A close it took is never re-attempted. It stands once its ``stdin_closed`` commit is counted (the store's commit
         witness; adoption likewise keeps a close only if ``stdin_closed`` is journaled). Before that it is resolved as
-        its revocation is: the release returns the session to ready with no close fields, and on channels its end
-        request is dropped (an end_session it queued is withheld by the storage guard in this same pass, never
-        written), so the next admitted close sends the only one. A close revoked while storage has failed leaves the
-        failed state standing and sets that release target instead."""
+        its revocation is, with no close fields, and on channels its end request is dropped (an end_session it queued is
+        withheld by the storage guard in this same pass, never written), so the next admitted close sends the only one.
+        A close revoked while storage has failed leaves the failed state standing and sets the release target instead.
+
+        A close that does not end input (revoked with storage working or while storage has failed, or failed before its
+        ``stdin_closed`` commit counted) returns the session to the readiness its facts warrant by adoption's rule,
+        :func:`adoption.restored_state` with the storage error set aside (clarification 147): its state at once, or the
+        release target. A launch-blocked session (its route unconfirmed) stays blocked; a session whose facts warrant
+        ready gets today's record update, the same call, fields and order."""
         if getattr(self, 'on_channels', False):
             try:
                 await self.process.connect()
             except OSError as error:
                 self.failed_storage(error)
         revoked = {'close_reason': None, 'collected_settled_age_seconds': None, 'collection_proof': None}
+
+        def readiness():  # 147: what a close that did not end input returns to, by adoption's rule once released
+            return adoption.restored_state({**self.record, 'infrastructure_error': None}, False)
         while True:
             self.writer_busy = False
             item = await self.writes.get()
@@ -1023,10 +1031,10 @@ class NativeSession:
                     blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
                     if blockers or self.close_revision != self.work_revision:
                         self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
-                        if self.infrastructure_error:  # P1: it stays storage-failed; its release returns it to ready
-                            self.update(state_before_infrastructure_error='ready', **revoked)
+                        if self.infrastructure_error:  # P1: it stays storage-failed; its release restores readiness
+                            self.update(state_before_infrastructure_error=readiness(), **revoked)
                         else:
-                            self.update(state='ready', **revoked)
+                            self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
                         continue
                     self.process.end_input()
                     ending = self.store.commit_seq
@@ -1120,8 +1128,8 @@ class NativeSession:
                 self.failed_storage(error)
                 if item == 'close_input' and not ended:
                     # Not journaled as ended, and never re-attempted: resolved as its revocation, as adoption would
-                    # restore it; the release returns the session to ready.
-                    self.record.update(state_before_infrastructure_error='ready', **revoked)
+                    # restore it; the release returns the session to the readiness its facts warrant (147).
+                    self.record.update(state_before_infrastructure_error=readiness(), **revoked)
                     if getattr(self, 'on_channels', False):
                         self.process.end_request = None  # an end_session it queued meets the storage guard next
 

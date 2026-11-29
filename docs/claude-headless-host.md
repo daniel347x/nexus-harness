@@ -1288,8 +1288,10 @@ withholds new input/durable-acceptance claims. Pipes keep draining where possibl
 channels pause and retain their unread suffix, with unknown loss if the native output disk was full.
 Neither is called silence or retried. The session's one writer never ends on it: a failure while it takes
 any item, a close's own writes and an uncertain write's evidence included, marks the session the same way,
-and a close it took is never re-attempted (unless its `stdin_closed` committed, the release returns the
-session to `ready`; clarification 146). Once storage works again, `clear_infrastructure_error`
+and a close it took is never re-attempted. A close that does not end input (revoked, or failed before its
+`stdin_closed` committed) returns the session, at once or at its release, to the readiness its facts warrant
+by adoption's `restored_state`, never simply to `ready`: a launch-blocked session stays blocked
+(clarifications 146–147). Once storage works again, `clear_infrastructure_error`
 releases it with the gap journaled (above). Raw records contain **full private tool inputs**; do not publish them.
 
 **One transaction per read.** Each stdout or stderr read is fsynced first (appended by the host only on
