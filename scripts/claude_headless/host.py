@@ -2143,8 +2143,13 @@ class NativeSession:
                 return None  # stale coordination must not disposition a recovery or admit input
             # Line R2 (R2.4 path 4): every commit from here to the intent is deferred, and no await may come inside
             # this scope; the caller is told accepted only after the barrier, still under the command lock, so a
-            # duplicate Send waits and then finds this receipt on disk.
-            with self.store.deferred():
+            # duplicate Send waits and then finds this receipt on disk. Under group sync (R2 leg 11, WorkOrder
+            # [ap:KE8UDC] §1) the whole admission is one transaction: the same rows and events in the same order, so
+            # no snapshot (a Reader's, in another process) ever sees its receipt without its texts' intent and the
+            # stdin.bin bytes that intent names, and a failure leaves no partial admission. Inline (no Syncer) the
+            # second scope is another deferred one, neutral there: its commits are today's.
+            group = getattr(self.host, 'syncer', None) is not None
+            with self.store.deferred(), (self.store.batch() if group else self.store.deferred()):
                 superseded = None
                 if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
                     # Dan's own message replaces a still-scheduled automatic `continue` (two inputs

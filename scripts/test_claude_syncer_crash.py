@@ -45,6 +45,11 @@ class Harness:
         self.host, self.streaming, self.idle = None, [], []
         self.acked, self.tried, self.lock, self.stop_sends = [], {}, threading.Lock(), threading.Event()
         self.read_acked = set()  # clarification 141: acknowledged by a receipt read (receipt_reader)
+        # R2 leg 11 ([ap:KE8UDC] §1): the Reader's own route (another process's read-only answers) as a source too,
+        # read only while reader_route is set; reader_idle says no Reader answer is in flight.
+        self.reader_route, self.reader_idle = threading.Event(), threading.Event()
+        self.reader_idle.set()
+        self.reads, self.reader_acked = None, set()
 
     def start(self, **env):
         self.host = subprocess.Popen([sys.executable, '-u', str(GROUP), '--host', str(self.root), str(self.socket)],
@@ -121,6 +126,23 @@ class Harness:
                 if receipt and receipt.get('durable') is True and receipt.get('status') == 'accepted':
                     with self.lock:
                         self.read_acked.add(mid)
+                if self.reader_route.is_set():
+                    self.reader_idle.clear()
+                    try:
+                        if self.reads is None:
+                            from claude_headless import reader
+                            self.reads = reader._Reads(self.root, {})
+                        answer = self.reads.answer({'method': 'receipt', 'params': {
+                            'execution_id': session[0], 'message_uuid': mid}})
+                        found = answer.get('result') if answer.get('ok') else None
+                        if found and found.get('durable') is True and found.get('status') == 'accepted':
+                            with self.lock:
+                                self.read_acked.add(mid)
+                                self.reader_acked.add(mid)
+                    except Exception:
+                        pass  # not an acknowledgement
+                    finally:
+                        self.reader_idle.set()
             for session in self.idle:
                 try:
                     last = self.call('session', id=session[0], include=['last_receipt']).get('last_receipt')
@@ -407,8 +429,13 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
     try:
         sender = begin(harness)
         reading = threading.Thread(target=harness.receipt_reader, daemon=True)  # clarification 141: receipt reads
+        harness.reader_route.set()  # R2 leg 11: the Reader's route too, until just before the freeze
         reading.start()
         time.sleep(1)
+        harness.reader_route.clear()
+        harness.reader_idle.wait(30)  # its last answer given (a covered one): none waits across the freeze
+        if harness.reads is not None:
+            harness.reads.db.close()  # no read connection of the test's stays open across the cut
         pids = harness.pids()
         before = harness.call('health')['sync']
         harness.host.send_signal(signal.SIGUSR1)  # freeze group sync at a completed cycle; its durable lengths
@@ -506,6 +533,7 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         harness.wait(lambda: not (harness.root / sid).exists(), 60)
         answers['forget'] = {'accepted': len(result.get('accepted', [])), 'files_removed': True}
         print('R2_POWERCUT ' + json.dumps({'acked': len(acked), 'read_acked': len(read_acked),
+              'reader_acked': len(harness.reader_acked),
               'read_acked_beyond_replies': len(read_acked - set(acked)), 'answers_checked': answered, 'files_cut': cut,
               'post_freeze': post,
               'epoch': health['epoch'], 'wal_cut_to': durable['host.sqlite3-wal'], 'events_resume_after': newest,

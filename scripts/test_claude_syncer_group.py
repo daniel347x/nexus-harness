@@ -2108,3 +2108,198 @@ if __name__ == '__main__':
         cli(Path(sys.argv[2]))
     elif sys.argv[1] == '--host':
         host_main(sys.argv[2], sys.argv[3])
+
+
+# ------------------------------------- R2 leg 11 (Audit 3 check 2, WorkOrder [ap:KE8UDC]): the complete admission
+
+def accepted(answer, mid):
+    """Does a Reader answer (``_Reads.answer``'s envelope) report ``mid`` accepted and durable?"""
+    result = (answer or {}).get('result') if (answer or {}).get('ok') else None
+    receipt = (result or {}).get('last_receipt') if isinstance(result, dict) and 'row' in result else result
+    return isinstance(receipt, dict) and receipt.get('message_uuid') == mid and receipt.get('durable') is True
+
+
+@pytest.mark.parametrize('method', ['receipt', 'session'])
+def test_a_reader_cannot_accept_the_first_receipt_before_its_input_intent_exists(tmp_path, mode, monkeypatch, method):
+    """WorkOrder [ap:KE8UDC] §1, the auditor's reproduction (check 2, case A): a Reader snapshot taken inside the
+    Send's admission, before ``enqueue`` makes its intent, with an actual covering round let run then, never reports
+    the Send accepted: under group sync the admission is one transaction, so that snapshot sees none of it (no receipt,
+    or the session's earlier one). Once the admission is complete and synced both routes give the ordinary exact
+    receipt, and the line is written once."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=session)
+            with sync.lock:
+                sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            mid = str(uuid.uuid4())
+            start, sampled, answered = threading.Event(), threading.Event(), threading.Event()
+            result, observed = {}, {}
+            snapshot = reads.snapshot
+
+            def observing_snapshot(work):
+                value = snapshot(work)
+                sampled.set()
+                return value
+            monkeypatch.setattr(reads, 'snapshot', observing_snapshot)
+            packet = receipt_packet(session, mid) if method == 'receipt' else session_packet(session)
+
+            def read():
+                try:
+                    if start.wait(5):
+                        result['answer'] = reads.answer(json.loads(json.dumps(packet)))
+                except BaseException as error:
+                    result['error'] = repr(error)
+                finally:
+                    answered.set()
+            worker = threading.Thread(target=read, daemon=True)
+            worker.start()
+            enqueue = session.enqueue
+
+            def before_intent(data, kind, detail=None):
+                if kind == 'user' and (detail or {}).get('message_uuid') == mid:
+                    start.set()
+                    assert sampled.wait(5), 'the Reader took no snapshot inside the admission'
+                    sync.hold.clear()  # an actual covering round may run now
+                    observed['answered'] = answered.wait(1)
+                    observed['intents'] = host.store.db.execute(
+                        "SELECT COUNT(*) FROM events WHERE kind='stdin_intent' AND json_extract(detail,'$.message_uuid')=?",
+                        (mid,)).fetchone()[0]
+                    observed['answer'] = dict(result)
+                return enqueue(data, kind, detail)
+            monkeypatch.setattr(session, 'enqueue', before_intent)
+            try:
+                receipt = await session.send(mid, 'The complete admission', 'The exact original text')
+                await until(lambda: answered.is_set())
+                assert receipt['intent_cursor'] and observed['intents'] == 0
+                assert not accepted(observed['answer'].get('answer'), mid), (
+                    'The Reader reported accepted and durable while the admission had no input intent.')
+                after = reads.answer(json.loads(json.dumps(packet)))  # complete and synced: the ordinary receipt
+                assert accepted(after, mid), after
+                core = await host.dispatch(json.loads(json.dumps(packet)))
+                core = core['last_receipt'] if method == 'session' else core
+                assert core['message_uuid'] == mid and core['original'] == 'The exact original text'
+                await until(lambda: mid in [frame.get('uuid') for frame in seen(session)])
+                assert [frame.get('uuid') for frame in seen(session)].count(mid) == 1
+            finally:
+                sync.hold.clear()
+                start.set()
+                await asyncio.to_thread(worker.join, 5)
+                reads.db.close()
+    asyncio.run(scenario())
+
+
+def test_a_reader_is_not_released_by_settle_when_the_failed_round_dropped_its_raw_file(tmp_path, mode, monkeypatch):
+    """WorkOrder [ap:KE8UDC] §2, the auditor's reproduction (check 2, case B): a log round takes the dirty set and its
+    sync of the admission's stdin.bin fails (one EIO). The failed round gives the file back, so the fall back's settle
+    syncs it before it publishes the inline boundary; the Send keeps today's error, and the waiting Reader answers only
+    after that raw sync succeeded."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=session)
+            with sync.lock:
+                sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            raw = str(host.store.path(session.sid, session.generation, 'stdin'))
+            real_fd_sync, real_path_sync = syncer._fsync_fd, syncer._fsync_path
+            failed, retried = [], []
+
+            def fail_this_raw_sync(fd):
+                if str(Path(f'/proc/self/fd/{fd}').resolve()) == raw and not failed:
+                    failed.append(raw)
+                    raise OSError(errno.EIO, 'Fixture: the round could not sync the new input bytes.')
+                return real_fd_sync(fd)
+
+            def record_retry(path):
+                if str(path) == raw and failed:
+                    retried.append(getattr(sync, 'boundary_inline', None))  # inline already published at the retry?
+                return real_path_sync(path)
+            monkeypatch.setattr(syncer, '_fsync_fd', fail_this_raw_sync)
+            monkeypatch.setattr(syncer, '_fsync_path', record_retry)
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            mid = str(uuid.uuid4())
+            sending = asyncio.create_task(session.send(mid, 'The raw file that failed', 'The exact original text'))
+            waiting = None
+            try:
+                await until(lambda: any(waiter[4] is not None for waiter in sync.waiters))
+                waiting = asyncio.get_running_loop().run_in_executor(None, reads.answer, receipt_packet(session, mid))
+                await asyncio.sleep(.1)
+                assert not waiting.done()
+                sync.hold.clear()
+                with pytest.raises(OSError):
+                    await asyncio.wait_for(sending, 10)  # the primary Send keeps today's error
+                answer = await asyncio.wait_for(waiting, 10)
+                assert failed, 'the intended raw-file sync did not fail'
+                assert retried or not accepted(answer, mid), (
+                    "The Reader reported durable acceptance although the failed round's raw file was never synced.")
+                assert retried and retried[0] is False  # synced again before the inline boundary that released it
+                assert sync.health()['boundary']['mode'] == 'inline'
+                assert mid not in [frame.get('uuid') for frame in seen(session)]  # withheld, as before
+            finally:
+                sync.hold.clear()
+                await asyncio.gather(sending, return_exceptions=True)
+                if waiting is not None:
+                    await asyncio.wait_for(asyncio.shield(waiting), 10)
+                reads.db.close()
+    asyncio.run(scenario())
+
+
+def test_a_fallen_back_barrier_does_not_pass_a_raw_file_still_syncing_in_settle(tmp_path, mode, monkeypatch):
+    """Audit 3 check 2 F2 (assigned to leg 11): an input admitted just before a fall back, its stdin.bin sync taken by
+    the settle thread and still in flight: neither the Send's barrier nor its writer's passes until that sync is done,
+    so the Send is reported durable, and the line written, only after its raw bytes are on disk."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=session)
+            with sync.lock:
+                sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            raw = str(host.store.path(session.sid, session.generation, 'stdin'))
+            entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+            real_fsync = syncer._fsync_path
+
+            def delayed_sync(path):
+                if str(path) == raw and threading.current_thread().name == 'claude-syncer-settle':
+                    entered.set()
+                    release.wait(10)
+                    value = real_fsync(path)
+                    completed.set()
+                    return value
+                return real_fsync(path)
+            monkeypatch.setattr(syncer, '_fsync_path', delayed_sync)
+            mid, enqueue = str(uuid.uuid4()), session.enqueue
+
+            def fall_back_before_writer(data, kind, detail=None):
+                cursor = enqueue(data, kind, detail)
+                if kind == 'user' and (detail or {}).get('message_uuid') == mid:
+                    sync._fall_back('Fixture: the queued input precedes the fall back.')
+                return cursor
+            monkeypatch.setattr(session, 'enqueue', fall_back_before_writer)
+            try:
+                sending = asyncio.create_task(session.send(mid, 'The input before a fall back', 'The exact original text'))
+                await until(lambda: entered.is_set())  # the settle holds this input's raw file, its sync in flight
+                await asyncio.sleep(.3)
+                assert not sending.done(), 'the Send was answered while its raw file was still syncing'
+                assert mid not in [frame.get('uuid') for frame in seen(session)]
+                release.set()
+                receipt = await asyncio.wait_for(sending, 10)
+                assert completed.is_set() and receipt['durable']  # durable only once its bytes are on disk
+                await until(lambda: mid in [frame.get('uuid') for frame in seen(session)])
+                assert [frame.get('uuid') for frame in seen(session)].count(mid) == 1
+            finally:
+                release.set()
+                await until(lambda: completed.is_set())
+    asyncio.run(scenario())

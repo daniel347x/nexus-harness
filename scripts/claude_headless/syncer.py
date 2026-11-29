@@ -1062,6 +1062,7 @@ class Syncer:
         self.boundary_run = _run_digest(run) if run is not None else bytes(32)
         self.boundary, self.boundary_inline = (None, 0), False
         self.boundary_seq = self.boundary_errors = 0
+        self.settled = None     # R2 leg 11: a fall back's settle, a future on the loop the barriers after it await
         self.trusted = trusted              # the committed checkpoints are on disk (the last run inline or clean)
         self.root, self.next, self.epoch, self.crashed = Path(host.root), stored, epoch, crashed
         self.mode, self.state, self.reason = 'group', 'starting', None
@@ -1626,11 +1627,22 @@ class Syncer:
             except OSError:
                 self.boundary_errors += 1
 
+    def _give_back(self, files, created):
+        """R2 leg 11 (WorkOrder [ap:KE8UDC] §2): host-appended files and a launch's new ones a sync took and did not
+        complete (it failed, or never ran) return to the shared sets, so they stay owned until a sync covers them: an
+        empty shared set is never taken as proof they are on disk. Any thread."""
+        with self.lock:
+            self.dirty.update(files)
+            self.created.update(created)
+
     def _settle(self):
         """Clarification 143, after a fall back, on a thread of its own (a round stalled on the device may still hold
-        ``raw_lock``, and the loop never waits on it): the host-appended files and a launch's new ones left unsynced at
-        the fall back, then the log; only then is the boundary marked inline, every later commit being synced as it is
-        made (FULL, and the store's own appends). A failed sync marks nothing: a Reader waits on, never early."""
+        ``raw_lock``, and the loop never waits on it): once any round in flight has ended (its files synced, or given
+        back if it failed: WorkOrder [ap:KE8UDC] §2), every host-appended file and launch file left unsynced, then the
+        log; only then is the boundary marked inline, every later commit being synced as it is made (FULL, and the
+        store's own appends), and the barriers after the fall back go on. A failed sync gives its files back, marks
+        nothing and fails those barriers with the OSError: a Reader waits on, never early; inputs are withheld."""
+        files = created = ()
         try:
             with self.raw_lock:
                 with self.lock:
@@ -1639,9 +1651,24 @@ class Syncer:
                 for path in (*files, *created):
                     _fsync_path(path)
                 os.fsync(self.log_fd)
-        except OSError:
+        except OSError as error:
+            self._give_back(files, created)
+            self._settled(error)
             return
         self._publish(inline=True)
+        self._settled(None)
+
+    def _settled(self, error):
+        """The fall back's settle ended (``error`` None: every raw obligation it took is on disk, then the log): the
+        barriers waiting on it go on, or answer that OSError (their input withheld, their Send an error). Any thread."""
+        future, loop = self.settled, self.loop
+        if future is None or loop is None or loop.is_closed():
+            return
+
+        def done():
+            if not future.done():
+                future.set_result(None) if error is None else future.set_exception(error)
+        loop.call_soon_threadsafe(done)
 
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files and a launch's new files and
@@ -1656,8 +1683,12 @@ class Syncer:
                 with self.lock:
                     files, self.dirty = self.dirty, set()
                     created, self.created = self.created, set()
-                lengths = {path: _fsync_path(path) for path in files}
-                made = sum(_fsync_path(path) is not None for path in created)
+                try:
+                    lengths = {path: _fsync_path(path) for path in files}
+                    made = sum(_fsync_path(path) is not None for path in created)
+                except OSError:
+                    self._give_back(files, created)  # WorkOrder [ap:KE8UDC] §2: still owed, never forgotten
+                    raise
                 channels_synced = self._sync_paths({key: path for key, path, _ in needs}.items())
             log = self._log_state()
             os.fsync(self.log_fd)
@@ -1688,7 +1719,7 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written', 'withheld' (the writer's own storage guard, checked at that write: Audit 3 F3) or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones (a launch's new files handed over before it synced then: clarification 134(2)(ii)).,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written', 'withheld' (the writer's own storage guard, checked at that write: Audit 3 F3) or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones and the fall back's settle synced every raw obligation left (pending, in flight or given back by a failed round: R2 leg 11; its failure their OSError), then a launch's new files or anything still owed (clarification 134(2)(ii)).,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
@@ -1722,7 +1753,12 @@ class Syncer:
         if self.state == 'fallen_back':
             if not self.cover_ok:
                 raise OSError('group sync fell back before these commits were synced')
-            if needs or self.created:       # a launch's files handed over before the fall back (134(2)(ii))
+            if self.settled is not None:
+                # R2 leg 11 (Audit 3 check 2 F2, WorkOrder [ap:KE8UDC] §2): every raw obligation left at the fall back
+                # (pending, taken by a round in flight, or given back by a failed one) is synced by the settle first;
+                # an empty dirty set proves nothing. Its failure is this barrier's OSError (the input withheld).
+                await asyncio.shield(self.settled)
+            if needs or self.created or self.dirty:  # a launch's files (134(2)(ii)); anything still owed
                 self._inline('barrier after a fall back', needs)
             return None
         if self.state != 'running':
@@ -1862,7 +1898,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._fall_back,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit), then a thread of its own syncs the files left unsynced and the log and marks the Reader's boundary inline (clarification 143; the loop never waits on a stalled round's raw_lock). No session is lost; nothing was acknowledged early.,
+    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit), then a thread of its own syncs the files left unsynced (a failed round's given back: R2 leg 11) and the log and marks the Reader's boundary inline (clarification 143; the loop never waits on a stalled round's raw_lock); the barriers after the fall back await that settle, its failure their OSError. No session is lost; nothing was acknowledged early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -1903,7 +1939,10 @@ class Syncer:
         except Exception as error:
             print(f'claude host group sync: fall back incident unrecorded ({type(error).__name__})', file=sys.stderr,
                   flush=True)
-        # Clarification 143: the files left unsynced, then the log, off the loop's thread; then the boundary is inline.
+        # Clarification 143: the files left unsynced, then the log, off the loop's thread; then the boundary is inline,
+        # and (R2 leg 11) the barriers after the fall back go on, once that settle is done.
+        if self.loop is not None and not self.loop.is_closed():
+            self.settled = self.loop.create_future()
         threading.Thread(target=self._settle, name='claude-syncer-settle', daemon=True).start()
 
     def _stop_pool(self):
@@ -2408,6 +2447,9 @@ class Syncer:
                     self.channel_ms.add((files_at - began) * 1000)  # the wave that synced them
                 if not errors:
                     errors = self._sync_fds([self.log_fd])
+            except BaseException:
+                self._give_back(files, created)  # R2 leg 11 ([ap:KE8UDC] §2): an interrupted round's files stay owed
+                raise
             finally:
                 self.log_syncing = False
                 if began is not None:
@@ -2420,6 +2462,8 @@ class Syncer:
                 for fd in made:
                     os.close(fd)
         if errors:
+            # R2 leg 11 (WorkOrder [ap:KE8UDC] §2): a failed round's files stay owed; the fall back's settle syncs them.
+            self._give_back(files, created)
             raise errors[0]
         parts = self.round_parts
         parts[0] += 1
