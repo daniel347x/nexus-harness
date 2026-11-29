@@ -150,7 +150,7 @@
     if (!choice) return s;
     let out = s;
     if (Object.hasOwn(DEFAULT_MODELS, choice.provider || '')) {
-      const p = choice.provider, model = choice.model || refineModels(p)[0];
+      const p = choice.provider, model = choice.model || opcRefineResolver.modelFor(resolverStorage, p).model;
       if (p !== s.provider || model !== s.model)
         out = { ...out, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
     }
@@ -889,7 +889,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice, a provider-only choice showing the resolver's saved model. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -940,7 +940,7 @@
     function paint() {
       const v = view; if (!v) return;
       const groups = [option('', 'Same as Refine')];
-      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + (v.rewrite.model || refineModels(v.rewrite.provider)[0] || '') : '';
+      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + (v.rewrite.model || opcRefineResolver.modelFor(resolverStorage, v.rewrite.provider).model || '') : '';
       for (const p of Object.keys(DEFAULT_MODELS)) {
         const g = element(doc, 'optgroup', null, null, { label: PROVIDER_LABEL[p] });
         const models = refineModels(p);
