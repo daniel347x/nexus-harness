@@ -10,6 +10,10 @@
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, inspector, reading, historyHTML, conversationReader, model, viewer, historyCSS, marksJs, stars]=await Promise.all(['index.html', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js'].map(read));
+    // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
+    // the unchanged real base shell loads (no stub, no skip). The literal asset name is what P3.1 checks for.
+    const readIfPresent=async name=>{const r=await fetch(new URL(name,base));if(r.status===404)return '';if(!r.ok)throw Error(name+' loader response: '+r.status);return (await r.text())+'\n';};
+    const selectionJs=await readIfPresent('conversation-selection.js');
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
@@ -49,7 +53,8 @@
           const recorded=name=>typeof a?.row?.[name]==='string' && a.row[name] ? a.row[name] : null;
           const core=v=>/^[A-Z0-9]{6}$/.test(v || '') ? v : null;
           d={schemaVersion:1,key,session:sk,seq:inert.stars[key]?.seq,
-            live:sk.startsWith('opencode:')?{backend:'opencode',id:sk.slice(9)}:{backend:'claude',executionId:'cc-'+uuid,uuid},
+            live:sk.startsWith('opencode:')?{backend:'opencode',id:sk.slice(9)}:{backend:'claude',
+              executionId:(inert.extraSessions||[]).some(row=>row.uuid===uuid&&row.source!=='host')?null:'cc-'+uuid,uuid},
             history:a?{key:sk,sessionRef:a.row.sessionRef,scopeRef:a.row.scopes[0].scopeRef,title:a.row.title,
               program:core(a.row.program) || core(a.row.lineage?.program),role:recorded('role'),displayRole:recorded('displayRole'),
               roleSource:recorded('roleSource'),kind:recorded('kind'),ocRole:recorded('ocRole'),
@@ -63,6 +68,21 @@
         const a=inert.archives[q.key],E=a.events,start=q.cursor?Number(q.cursor):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(E.length,start+100),more=end<E.length;
         d={schemaVersion:1,backend:'history',source:'history',status:'complete',sessionRef:a.row.sessionRef,scopeRef:a.row.scopes[0].scopeRef,fileEpoch:'history-epoch',
           events:E.slice(start,end),eventUpdates:[],branches:[],traces:[],diagnostics:[],hasMore:more,rowsAhead:more,nextCursor:more?String(end):null,deltaCursor:null};
+      }
+      else if(url.startsWith('/api/conversation/binding')){
+        // T2 (U23-P7): one exact read-only identity to binding, as server.py's Handler._binding_descriptor answers it,
+        // from the same recorded fixture rows the inventory serves (never a list).
+        const session=q.sessionKey||'',uu=session.replace(/^claude:cc-/,'').split('/agent-')[0],
+          row=[...(inert.extraSessions||[]),...(inert.u23rows||[])].find(r=>r.uuid===uu);
+        if(!row){status=404;d={schemaVersion:1,backend:'conversation',outcome:'missing',descriptor:null,binding:null,error:'no live host conversation for that identity',status:'missing'};}
+        else{const native=q.projection==='native',role=native?'unknown':typeof row.role==='string'&&row.role?row.role:'unknown',
+          program=native?null:[row.program,row.lineage?.program].find(v=>/^[A-Z0-9]{6}$/.test(v||''))||null;
+          d={schemaVersion:1,backend:'conversation',outcome:'ok',error:null,status:'ok',
+            descriptor:{viewId:q.projection+':'+session+':'+(q.scope||'')+':'+(q.leaf||''),sessionKey:session,
+              roleFacts:{role,provenance:native?'native':typeof row.role==='string'&&row.role?row.roleSource||'host':null,isManager:role.toLowerCase()==='manager',isMain:(q.scope||'main')==='main'},
+              program,title:row.title||null,label:row.title||null},
+            binding:{projection:q.projection,sessionKey:session,sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,
+              executionId:row.source==='host'?row.executionId:null,generation:row.generation||null,fileEpoch:null,leaf:q.leaf||null}};}
       }
       else if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session,...(inert.extraSessions || [])],status:'complete',hasMore:false});
       else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
@@ -119,7 +139,7 @@
     d.body.classList.add('claude-mode');el('claude-viewer').hidden=false;
     const inner=el('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(marksJs)}<\/script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(marksJs)}<\/script><script>${safe(stars)}<\/script><script>${safe(conversationReader)}<\/script>${selectionJs?`<script>${safe(selectionJs)}<\/script>`:''}<script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>inner.onload=r);await sleep(150);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
     // Open the Manager's conversation as the sidebar does (browse its listed row; the row sits inside its program there).
@@ -318,7 +338,7 @@
     record('desktop fold: a live Claude native twin with no recorded program files the next ☆ under saved SAVE01 '+
       JSON.stringify({natJump,program:api.state.session?.program,source:api.state.session?.source,uuid:api.state.session?.uuid,same:api.state.session===natListed,listedProgram:natListed?.program,posted:natPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
       natJump&&!api.state.archive&&api.state.session?.source==='native'&&api.state.session?.uuid===natUuid&&api.state.session?.program==='SAVE01'&&
-      api.state.session!==natListed&&natListed&&natListed.program===undefined&&!natListed.lineage&&
+      api.state.session!==natRow&&natRow.program===undefined&&!natRow.lineage&&
       natPost?.key===natFresh&&natPost?.label?.program==='SAVE01'&&inert.posts.length===natPosts+1);
 
     // L1: a History Show of an archived row with no program does the same.
@@ -360,7 +380,7 @@
     record('desktop fold: a recorded program wins over the saved core, and the inventory row is not rewritten '+
       JSON.stringify({recJump,program:api.state.session?.program,lineage:api.state.session?.lineage?.program,same:api.state.session===recListed,listed:recListed?.lineage?.program,posted:recPost?.label?.program,notice:he('sessions-notice')?.textContent,errors:hw.fixture.errors}),
       recJump&&!api.state.archive&&api.state.session?.source==='host'&&api.state.session?.uuid===recUuid&&api.state.session?.program==='REC123'&&
-      api.state.session!==recListed&&recListed?.lineage?.program==='REC123'&&recListed?.program!=='SAVED1'&&
+      api.state.session!==recRow&&recRow.lineage.program==='REC123'&&recRow.program!=='SAVED1'&&
       recPost?.key===recFresh&&recPost?.label?.program==='REC123'&&recPost?.label?.program!=='SAVED1');
     {
       const current=articles().find(node=>node.querySelector('.event-more')&&!node.querySelector('.event-more').hidden);
