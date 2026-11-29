@@ -1189,6 +1189,7 @@
               const entry = { index: i, title: h[2], level: h[1].length };
               const row = element(doc, 'button', entry.title, 'ra-contents-row', { type: 'button', 'data-index': String(i), 'data-level': String(entry.level) });
               row.onclick = () => { if (view.player && !selection()) { textTouched = false; closeContents(); view.player.jump(i); } };
+              entry.detail = element(doc, 'span'); row.append(entry.detail);
               entry.node = row; view.contents.push(entry); topicEntries.append(row);
             }
           }
@@ -1229,6 +1230,13 @@
       let topicAt = -1;
       for (let i = 0; i < view.contents.length; i++) if (view.contents[i].index <= index) topicAt = i;
       for (const [i, entry] of view.contents.entries()) entry.node.setAttribute('aria-current', String(i === topicAt));
+      for (const [i, entry] of view.contents.entries()) {
+        if (!view.player) { entry.detail.textContent = ''; continue; }
+        const next = view.contents[i + 1], end = next ? next.index : view.item.chunks.length;
+        const seconds = (next ? view.player.startOf(end) : view.player.total()) - view.player.startOf(entry.index);
+        const state = entry.index <= index && index < end ? 'Playing' : end <= index ? 'Heard' : 'Not started';
+        entry.detail.textContent = Math.max(1, Math.ceil(seconds / 60)) + ' min · ' + state;
+      }
       for (const [i, row] of sectionNodes.entries()) {
         const s = plan.sections[i], state = sectionStates[i] || 'Not started';
         row.title.textContent = (i + 1) + '. ' + s.title;
