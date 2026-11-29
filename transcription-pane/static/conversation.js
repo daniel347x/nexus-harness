@@ -404,7 +404,7 @@
     //   id=opc-conversation@resync,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Renews the current binding inside the same model: reacquires the exact identity through the reader's binding route, rereads the rows on screen on the fresh handles, matches each by its stable own names and aliases, and commits only what the fresh source proves. A failure or a stalled read keeps every last-good row readable and leaves the work pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner.,
+    //   comment=Renews the current binding inside the same model through the reader's exact binding route and stable row identities. Unlocated residents extend the contiguous traversal to find relocated survivors; removal requires absence from the whole fresh source. A page hole or the old order proves nothing. A failed or stalled repair keeps every last-good row readable and pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner.,
     // ]
     function resync(reason) {
       if (!binding) return Promise.resolve();
@@ -436,6 +436,9 @@
         const {live, stop, fail} = owner;
         // a. Position-less residents have no address to reread from.
         const residentList = order.map(key => rowsById.get(key));
+        const orderAtStart = [...order];
+        const orderChanged = () => order.length !== orderAtStart.length ||
+          order.some((key, index) => key !== orderAtStart[index]);
         if (residentList.some(row => !row || !Number.isSafeInteger(row.seq)))
           return fail(Object.assign(new Error('the rows on screen carry no positions'), {positionless:true}));
         const base = work.oldBinding;
@@ -454,6 +457,7 @@
         if (!answer || answer.outcome !== 'ok')
           return fail(Object.assign(new Error((answer && answer.error) || (answer && answer.outcome) || 'binding read failed'),
             {outcome:answer && answer.outcome}));
+        if (orderChanged()) return restartRenewal(work);
         const b = answer.binding || {};
         // c. Fresh handles in the same view; host facts travel to the shell separately.
         const fresh = Object.freeze({...base,
@@ -465,7 +469,6 @@
           generation:Number.isSafeInteger(b.generation) ? b.generation : null};
         let attemptEpoch = b.fileEpoch ?? null;
         const descriptor = answer.descriptor ?? null;
-        const orderAtStart = [...order];
 
         const stopJob = () => {
           const previous = job;
@@ -473,22 +476,11 @@
           previous?.controller.abort();
           previous?.finish();
         };
-        if (!residentList.length) {
-          if (!live()) return;
-          stopJob();
-          binding = fresh; epoch = attemptEpoch;
-          next = delta = indexingContinuation = null; pages.length = 0; pageAt = -1;
-          rowsAhead = newestKnown = null; tailEvicted = dropped = startKnown = earlierEvicted = false;
-          lastError = null; renewalWork = null; status = 'ready';
-          publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert:[], remove:[],
-            aliases:[], rebound:[], paint:[], head:[], tail:[], order:[], inserted:[], binding, descriptor, hostFacts,
-            result:null, startedAt:null});
-          return settleRenewal(work);
-        }
 
         // d. One ordinary read lane: a page on the fresh handles, checked as a page.
         const knownPositions = new Set(), bySeq = new Map(), located = new Map(), matchedBySeq = new Map();
         const ownIndex = new Map(), ranges = [], usedCursors = new Set();
+        let anchorSeq = null, endSeq = null, lastPage = null;
         for (const row of residentList) for (const id of row.ownNames) {
           if (!ownIndex.has(id)) ownIndex.set(id, new Set());
           ownIndex.get(id).add(row.key);
@@ -497,10 +489,10 @@
         const unproven = () => Object.assign(new Error('repair did not reach proof'), {unproven:true});
         const conflict = () => Object.assign(new Error('conflicting event identity; reload/reselect'), {code:409});
         const checkedRange = () => {
-          let best = null;
-          for (const range of ranges) if (!best || range.hi > best.hi) best = range;
-          return best ? {lo:best.lo, hi:best.hi, located:located.size} : null;
+          const chain = anchorSeq == null ? null : ranges.find(range => range.lo <= anchorSeq && anchorSeq <= range.hi);
+          return chain ? {lo:chain.lo, hi:chain.hi, located:located.size} : null;
         };
+        const exhausted = () => endSeq !== null && checkedRange()?.hi === endSeq;
         const noteRange = (lo, hi) => {
           ranges.push({lo, hi});
           ranges.sort((left, right) => left.lo - right.lo || left.hi - right.hi);
@@ -575,8 +567,38 @@
             if (!Number.isSafeInteger(event?.seq)) { fail(new Error('a source row came back without its position')); return null; }
             try { validate(event); } catch (error) { fail(error); return null; }
           }
-          return {result, events, startedAt};
+          lastPage = {result, events, startedAt};
+          return lastPage;
         };
+
+        if (!residentList.length) {
+          const page = await readFresh(null, {fromSeq:0});
+          if (stop() || !page) return;
+          if (orderChanged()) return restartRenewal(work);
+          stopJob();
+          binding = fresh; epoch = attemptEpoch; pages.length = 0; pageAt = -1;
+          tailEvicted = dropped = earlierEvicted = false;
+          lastError = null;
+          if (!page.events.length) {
+            const result = page.result, raw = result.envelope;
+            startKnown = result.coverage.atStart === true;
+            next = result.coverage.atEnd ? null : result.forwardCursor;
+            delta = result.deltaCursor ?? null;
+            indexingContinuation = result.metadataContinuation ?? null;
+            rowsAhead = typeof raw?.rowsAhead === 'boolean' ? raw.rowsAhead : raw ? null : result.coverage.newerKnown;
+            newestKnown = result.coverage.newerKnown;
+            if (newestKnown === false) tailEvicted = false;
+          } else {
+            next = {fromSeq:0}; delta = indexingContinuation = null;
+            rowsAhead = newestKnown = true; startKnown = false;
+          }
+          renewalWork = null; status = 'ready';
+          publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert:[], remove:[],
+            aliases:[], rebound:[], paint:[], head:[], tail:[], order:[...order], inserted:[], binding, descriptor, hostFacts,
+            result:lastPage.result, startedAt:lastPage.startedAt});
+          return settleRenewal(work);
+        }
+
         const note = page => {
           let added = 0;
           for (const event of page.events) {
@@ -586,23 +608,36 @@
             bySeq.set(event.seq, event);
             matchEvent(event);
           }
-          if (page.events.length) noteRange(page.events[0].seq, page.events.at(-1).seq);
+          const positions = [...new Set(page.events.map(event => event.seq))].sort((left, right) => left - right);
+          for (let index = 0; index < positions.length;) {
+            const lo = positions[index];
+            let hi = lo;
+            while (++index < positions.length && positions[index] === hi + 1) hi = positions[index];
+            noteRange(lo, hi);
+          }
           work.checked = checkedRange();
           publish({phase:'renewal', mode:'renewal', renewal:renewalSnapshot()});
           return added;
         };
 
         // e. Forward from the old low edge, following that traversal's own cursors.
-        let forwardLast = null, forwardAtEnd = false, forwardExhausted = false;
+        let forwardLast = null, forwardAtEnd = false;
+        const noteForward = page => {
+          forwardAtEnd = page.result.coverage.atEnd === true;
+          if (forwardAtEnd) endSeq = page.events.length ?
+            Math.max(...page.events.map(event => event.seq)) : checkedRange()?.hi ?? null;
+          const added = note(page);
+          forwardLast = page;
+          return added;
+        };
         let page = await readFresh(null, {fromSeq:work.desired.lo});
         if (stop() || !page) return;
+        if (page.events.length) anchorSeq = Math.min(...page.events.map(event => event.seq));
         for (;;) {
-          const added = note(page);
+          const added = noteForward(page);
           if (stop()) return;
-          forwardLast = page;
-          forwardAtEnd = page.result.coverage.atEnd === true;
           if (located.has(work.desired.lastKey)) break;
-          if (forwardAtEnd || !page.result.forwardCursor) { forwardExhausted = true; break; }
+          if (forwardAtEnd || !page.result.forwardCursor) break;
           if (!added) return fail(stalled());
           const cursor = page.result.forwardCursor, mark = cursorKey(cursor);
           if (usedCursors.has(mark)) return fail(stalled());
@@ -611,15 +646,9 @@
           if (stop() || !page) return;
         }
 
-        // f. Earlier edge: a resident before the first located resident that the forward run never reached.
-        while (!stop()) {
-          const chain = checkedRange();
-          if (!chain || chain.lo <= 0) break;
-          const firstLocatedIndex = orderAtStart.findIndex(key => located.has(key));
-          const unlocatedHead = firstLocatedIndex > 0 &&
-            orderAtStart.slice(0, firstLocatedIndex).some(key => !located.has(key));
-          if (!unlocatedHead) break;
-          const target = chain.lo;
+        // Extend the earlier edge with the same inner traversal in phases 2 and 3b.
+        const extendEarlier = async () => {
+          const target = checkedRange().lo;
           let step = {fromSeq:Math.max(0, target - limits.pageRows)}, reached = false;
           for (;;) {
             if (stop()) return;
@@ -631,19 +660,45 @@
             const added = note(earlier);
             if (stop()) return;
             if (!added) return fail(stalled());
-            const hi = earlier.events.length ? earlier.events.at(-1).seq : null;
+            const hi = earlier.events.length ? Math.max(...earlier.events.map(event => event.seq)) : null;
             if (hi != null && hi >= target - 1) { reached = true; break; }
             if (earlier.result.coverage.atEnd || !earlier.result.forwardCursor) break;
             step = {cursor:earlier.result.forwardCursor};
           }
           const after = checkedRange();
           if (!reached || !after || after.lo >= target) return fail(stalled());
+        };
+
+        // f. Earlier edge: a resident before the first located resident that the forward run never reached.
+        while (!stop()) {
+          const chain = checkedRange();
+          if (!chain || chain.lo <= 0) break;
+          const firstLocatedIndex = orderAtStart.findIndex(key => located.has(key));
+          const unlocatedHead = firstLocatedIndex > 0 &&
+            orderAtStart.slice(0, firstLocatedIndex).some(key => !located.has(key));
+          if (!unlocatedHead) break;
+          await extendEarlier();
         }
         if (stop()) return;
 
+        // Relocation: an old-order bracket is not absence. Continue forward, then down to the source start.
+        while (located.size < residentList.length && !exhausted() && forwardLast.result.forwardCursor) {
+          const cursor = forwardLast.result.forwardCursor, mark = cursorKey(cursor);
+          if (usedCursors.has(mark)) return fail(stalled());
+          usedCursors.add(mark);
+          page = await readFresh(cursor, null);
+          if (stop() || !page) return;
+          const added = noteForward(page);
+          if (stop()) return;
+          if (located.size === residentList.length || exhausted() || !page.result.forwardCursor) break;
+          if (!added) return fail(stalled());
+        }
+        while (!stop() && located.size < residentList.length && checkedRange()?.lo > 0)
+          await extendEarlier();
+        if (stop()) return;
+
         // The run itself must be the one this attempt matched against.
-        if (order.length !== orderAtStart.length || order.some((key, index) => key !== orderAtStart[index]))
-          return restartRenewal(work);
+        if (orderChanged()) return restartRenewal(work);
 
         // g/h. The span and the removal proof, before anything is mutated.
         const chain = checkedRange();
@@ -658,9 +713,7 @@
         for (let index = 0; index < orderAtStart.length; index++) {
           const key = orderAtStart[index];
           if (located.has(key)) continue;
-          const preceded = orderAtStart.slice(0, index).some(other => located.has(other));
-          const followed = orderAtStart.slice(index + 1).some(other => located.has(other));
-          if ((!preceded && chain.lo !== 0) || (!followed && !forwardExhausted)) return fail(unproven());
+          if (chain.lo !== 0 || !exhausted()) return fail(unproven());
           removed.push(key);
         }
         const removedSet = new Set(removed), kept = new Set(orderAtStart.filter(key => !removedSet.has(key)));
@@ -723,6 +776,9 @@
             items:itemKeys(event), deferred:null, bodyBytes:bytes(signature), heldBytes:0,
             size:bytes(signature), paint:false});
         }
+
+        if (stop()) return;
+        if (orderChanged()) return restartRenewal(work);
 
         // The anchor and the reading point move to the nearest surviving neighbour when theirs left.
         const nearest = id => {
@@ -790,7 +846,7 @@
         publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert,
           remove:removed.map(rowId => ({rowId, reason:'sourceRemoved'})), aliases:[], rebound, paint,
           head:[], tail:[], order:[...order], inserted:insertedEvents.map(entry => entry.key), binding, descriptor,
-          hostFacts, result:forwardLast?.result ?? null, startedAt:forwardLast?.startedAt ?? null,
+          hostFacts, result:lastPage.result, startedAt:lastPage.startedAt,
           anchorAction:saved ? {type:'restore', anchor} : undefined});
         settleRenewal(work);
       }
