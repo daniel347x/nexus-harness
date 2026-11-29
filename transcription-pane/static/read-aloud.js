@@ -15,6 +15,7 @@
   // Auto-play the next unread reply when one plays to its end: this browser's choice ('on'; off by default), and its countdown.
   const AUTO_KEY = 'pane_read_aloud_autoplay_v1', AUTO_SECONDS = 5;
   const LEAD_KEY = 'pane_read_aloud_lead_ins_v1';
+  const leadPainters = new Set();
   const SECTION = Symbol('read-aloud section'), PREPARED = Symbol('read-aloud preparation');
   // Its spoken cue: a fixed short text kept as an ordinary saved reading under one fixed key, in the pane server's voice.
   const CUE_TEXT = 'Next unread in five seconds.';
@@ -894,7 +895,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice, a provider-only choice showing the resolver's saved model. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice, a provider-only choice showing the resolver's saved model. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; every mounted switch shows the stored value (a press and a storage event repaint them all); the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -919,11 +920,12 @@
     leadToggle.className = 'ra-set-lead-ins';
     const paintLead = () => { const on = leadInsOn(); leadToggle.textContent = 'Spoken lead-ins: ' + (on ? 'On' : 'Off'); leadToggle.setAttribute('aria-pressed', String(on)); };
     paintLead();
+    leadPainters.add(paintLead);
     leadToggle.onclick = () => {
       const on = !leadInsOn();
       try { store()?.setItem(LEAD_KEY, on ? 'on' : 'off'); } catch (_) {}
       if (!on) current?.interruptCue?.(false);
-      paintLead();
+      for (const paint of leadPainters) paint();
     };
     const status = element(doc, 'div', '', 'ra-set-status', { role: 'status' });
     body.append(
@@ -1650,6 +1652,8 @@
   }
 
   function close() { const view = current; current = null; if (view) view.dispose(); }
+
+  globalThis.addEventListener?.('storage', e => { if (e.key === LEAD_KEY) for (const paint of leadPainters) paint(); });
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
     settingsPanel, mountSettings, refineModels, withChoice, warnRewrite, splitPasses, continueHeadings, PASSES,
